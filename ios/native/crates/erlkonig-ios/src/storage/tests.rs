@@ -343,21 +343,33 @@ fn native_incremental_composition_matches_oracle_and_eligible_scope() -> Result<
     let expected = CompositionSample::new(snapshot.clone(), key.verifying_key())?.step(4096).unwrap();
     let mut initial = IncrementalCompositionSample::new(snapshot.clone(), key.verifying_key(), None)?;
     assert!(initial.measured().is_none());
-    let mut saw_partial = false;
+    let mut previous: Option<Composition> = None;
+    let mut reclassified = false;
     let (actual, summary) = loop {
-        if let Some(result) = initial.step(1) {
-            break result;
-        }
-        if let Some(progress) = initial.measured() {
-            saw_partial = true;
-            assert!(progress.partial);
+        let completed = initial.step(1);
+        let observation = completed.as_ref().map(|(result, _)| result.clone())
+            .or_else(|| initial.measured());
+        if let Some(progress) = observation {
+            assert_eq!(progress.partial, completed.is_none());
             assert!(progress.known_bytes <= expected.known_bytes);
             assert_eq!(progress.known_bytes,
                 progress.shared_bytes + progress.segments.iter().map(|s| s.bytes).sum::<u64>());
             assert!(progress.attributed_bytes(&hex::encode(denied.raw)).is_none());
+            if let Some(previous) = previous.replace(progress.clone()) {
+                assert!(progress.known_bytes >= previous.known_bytes);
+                assert!(progress.shared_bytes >= previous.shared_bytes);
+                if progress.shared_bytes > previous.shared_bytes {
+                    reclassified |= previous.segments.iter().any(|segment| {
+                        progress.attributed_bytes(&segment.root).unwrap_or(0) < segment.bytes
+                    });
+                }
+            }
+        }
+        if let Some(result) = completed {
+            break result;
         }
     };
-    assert!(saw_partial);
+    assert!(reclassified, "a measured exclusive blob should move to Shared when its second owner arrives");
     assert!(!actual.partial);
     assert!(actual.shared_bytes > 0);
     assert_eq!(serde_json::to_value(&actual)?, serde_json::to_value(&expected)?);

@@ -90,7 +90,7 @@ impl Fixture {
                     root: r.root.clone(),
                     name: r.name.clone(),
                     bytes: match i {
-                        0 if partial_storage => 9_600_000_000,
+                        0 if partial_storage => 14_400_000_000,
                         0 => 12_000_000_000,
                         1 => 0,
                         2 => 8_000_000_000,
@@ -98,7 +98,7 @@ impl Fixture {
                     },
                 })
                 .collect();
-            let shared_bytes = if partial_storage { 4_800_000_000 } else { 4_000_000_000 };
+            let shared_bytes = if partial_storage { 960_000_000 } else { 4_000_000_000 };
             status.composition = Some(Arc::new(storage::Composition {
                 shared_bytes,
                 known_bytes: shared_bytes + segments.iter().map(|s| s.bytes).sum::<u64>(),
