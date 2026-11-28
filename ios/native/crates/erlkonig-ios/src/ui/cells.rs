@@ -189,45 +189,32 @@ impl Model {
             .find(|s| s.root == row.root)
             .filter(|_| self.list_status().replay_complete);
         let composition = self.storage_composition();
-        let attributed = composition
-            .and_then(|c| {
-                let size = c.attributed_bytes(&row.root)?;
-                let used = self
-                    .used_space()
-                    .filter(|&used| c.unattributed_bytes(used).is_some());
-                Some(storage_detail(
-                    size,
-                    used,
-                    if c.partial {
-                        " attributed so far"
-                    } else {
-                        " attributed"
-                    },
-                ))
-            })
-            .unwrap_or_else(|| {
-                if sample.is_some_and(|s| s.pending)
-                    || composition.map_or(self.error().is_none(), |c| c.partial)
-                {
-                    "Storage pending".into()
+        let mut detail = Vec::with_capacity(4);
+        if let Some((c, size)) =
+            composition.and_then(|c| c.attributed_bytes(&row.root).map(|size| (c, size)))
+        {
+            let used = self
+                .used_space()
+                .filter(|&used| c.unattributed_bytes(used).is_some());
+            detail.push(storage_detail(
+                size,
+                used,
+                if c.partial {
+                    " attributed so far"
                 } else {
-                    "Storage unknown".into()
-                }
-            });
-        let records = row.counts.as_ref().map_or_else(
-            || {
-                if row.count_error.is_none() && !self.list_status().replay_complete {
-                    "Records pending".into()
-                } else {
-                    "Records unavailable".into()
-                }
-            },
-            |n| format!("{}/{} records", n.direct_present, n.records),
-        );
-        let mut detail = format!("{attributed}\n{records}");
+                    " attributed"
+                },
+            ));
+        } else if composition.is_some_and(|c| !c.partial) && !sample.is_some_and(|s| s.pending) {
+            detail.push("Storage unknown".into());
+        }
+        if let Some(n) = &row.counts {
+            detail.push(format!("{}/{} records", n.direct_present, n.records));
+        } else if self.list_status().replay_complete && row.count_error.is_none() {
+            detail.push("Records unavailable".into());
+        }
         if let Some(incoming) = self.collection_rate_label(&row.handle) {
-            detail.push('\n');
-            detail.push_str(&incoming);
+            detail.push(incoming);
         }
         for error in [
             sample.and_then(|s| s.resident_error.as_deref()),
@@ -236,10 +223,9 @@ impl Model {
         .into_iter()
         .flatten()
         {
-            detail.push('\n');
-            detail.push_str(error);
+            detail.push(error.to_owned());
         }
-        Item::Choice(row.clone(), detail)
+        Item::Choice(row.clone(), detail.join("\n"))
     }
 }
 fn copy_action(view: &UIView, root: &str, mtm: MainThreadMarker) {
@@ -318,7 +304,11 @@ impl Phone {
                 let model = self.ivars().model.borrow();
                 let on = model.desired(&row);
                 let change = model.accepts_intent();
-                let mut detail = format!("{}\n{measures}", abbrev(&row.root));
+                let mut detail = abbrev(&row.root);
+                if !measures.is_empty() {
+                    detail.push('\n');
+                    detail.push_str(&measures);
+                }
                 legend(&cell, collection_color(&row.root), mtm);
                 copy_action(&cell, &row.root, mtm);
                 if model.list_status().replay_complete && !row.readable {
@@ -354,7 +344,9 @@ impl Phone {
                         b.setTag(enabled as isize);
                         copy_action(&b, &row.root, mtm);
                         b.setAccessibilityIdentifier(Some(&NSString::from_str(&row.root)));
-                        b.setAccessibilityHint(Some(&NSString::from_str(&measures)), mtm);
+                        if !measures.is_empty() {
+                            b.setAccessibilityHint(Some(&NSString::from_str(&measures)), mtm);
+                        }
                         b.setAccessibilityLabel(
                             Some(&NSString::from_str(&format!("{title} {}", row.name))),
                             mtm,
@@ -390,10 +382,12 @@ impl Phone {
                         })),
                         mtm,
                     );
-                    toggle.setAccessibilityHint(
-                        Some(&NSString::from_str(&format!("{measures}. {hint}"))),
-                        mtm,
-                    );
+                    let hint = if measures.is_empty() {
+                        hint
+                    } else {
+                        format!("{measures}. {hint}")
+                    };
+                    toggle.setAccessibilityHint(Some(&NSString::from_str(&hint)), mtm);
                     unsafe {
                         toggle.addTarget_action_forControlEvents(
                             Some(self),

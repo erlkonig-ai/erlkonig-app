@@ -37,6 +37,65 @@ fn run_script(root: PathBuf, commands: mpsc::Receiver<Command>, status: Arc<Mute
 }
 
 #[test]
+fn chart_drops_a_root_hidden_mid_sample_without_waiting_for_network() {
+    use triblespace_core::collection::HeldStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (phone, mut pile) = open_local(dir.path()).unwrap();
+    let owner = SigningKey::from_bytes(&[49; 32]);
+    let kept = pile.collection("kept", private_policy(phone.verifying_key())).unwrap();
+    pile.commit(kept, &phone, entity! { metadata::name: "kept" }).unwrap();
+    let hidden = pile.collection("conflicted", private_policy(owner.verifying_key())).unwrap().handle();
+    let config = pile.collection(selection::CONFIG_COLLECTION_NAME, private_policy(phone.verifying_key())).unwrap();
+    for value in [true, false] {
+        pile.commit(config, &phone, entity! { &genid() @
+            selection::sync_collection: hidden, selection::sync_selected: value,
+        }).unwrap();
+    }
+    pile.close().unwrap();
+
+    let (sender, commands) = mpsc::channel();
+    let (observations, received) = mpsc::channel();
+    let pending = observations.clone();
+    sender.send(Command::Active(true, 1)).unwrap();
+    sender.send(Command::StorageCheckpoint(Box::new(move |peer, _, _| {
+        let mut pile = peer.store();
+        pile.track_held([kept.handle(), hidden]);
+        for i in 0..4100 {
+            let blob = pile.put::<blobencodings::UTF8String, _>(format!("scoped held {i}")).unwrap();
+            pile.note_held(hidden, *blob.as_transmute());
+        }
+        pile.snapshot().unwrap();
+        assert!(pile.drive_held().unwrap().run_until_idle());
+        assert!(pile.snapshot().unwrap().held(hidden).unwrap().len() > 4096);
+    }))).unwrap();
+    sender.send(Command::StorageActive(true)).unwrap();
+    sender.send(Command::StorageCheckpoint(Box::new(move |peer, _, status| {
+        pending.send(status.lock().unwrap().test_value()).unwrap();
+        let mut pile = peer.store();
+        selection::write_sync_selection(&mut *pile, config, &phone, hidden, false).unwrap();
+    }))).unwrap();
+    sender.send(Command::Page(0)).unwrap();
+    sender.send(Command::StorageCheckpoint(Box::new(move |_, _, status| {
+        observations.send(status.lock().unwrap().test_value()).unwrap();
+    }))).unwrap();
+    sender.send(Command::Stop).unwrap();
+    drop(sender);
+    run_script(dir.path().into(), commands, Arc::new(Mutex::new(Status::default())));
+
+    let [before, after] = received.try_iter().collect::<Vec<_>>().try_into().unwrap();
+    let root = hex::encode(hidden.raw);
+    assert_eq!(before["network_started"], false);
+    assert_eq!(before["composition"]["partial"], true);
+    assert!(before["composition"]["segments"].as_array().unwrap().iter().any(|s| s["root"] == root));
+    assert_eq!(after["network_started"], false);
+    assert_eq!(after["collections"]["total"], 1);
+    assert_eq!(after["composition"]["partial"], false);
+    assert!(after["composition"]["segments"].as_array().unwrap().iter().all(|s| s["root"] != root),
+        "composition published a root hidden by the new selection");
+}
+
+#[test]
 fn local_replay_meter_measures_complete_physical_records() {
     let (dir, key, _, _) = fixture();
     let path = dir.path().join("replica.pile");

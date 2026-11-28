@@ -152,15 +152,18 @@ impl IncrementalSample {
 }
 
 pub struct IncrementalCompositionSample {
+    pub authority: (PileSnapshot, StoreDependencies),
     roots: Vec<(CollectionHandle, String)>,
     sample: StorageSample<PileSnapshot>,
 }
 impl IncrementalCompositionSample {
     pub fn new(snapshot: PileSnapshot, reader: VerifyingKey, previous: Option<&Statistics>) -> Result<Self> {
-        let roots = crate::collections::chart_roots(&snapshot, reader)?;
+        let tracked = ObservedStore::new(snapshot.clone());
+        let roots = crate::collections::chart_roots(&snapshot, &tracked, reader)?;
+        let authority = (snapshot.clone(), tracked.dependencies());
         let scope: Vec<_> = roots.iter().map(|(root, _)| *root).collect();
         let sample = Statistics::begin(snapshot, &[], &scope, previous).map_err(anyhow::Error::msg)?;
-        Ok(Self { roots, sample })
+        Ok(Self { authority, roots, sample })
     }
     pub fn measured(&self) -> Option<Composition> {
         let totals = self.sample.measured_composition()?;

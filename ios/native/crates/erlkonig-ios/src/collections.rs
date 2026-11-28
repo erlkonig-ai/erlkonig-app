@@ -202,9 +202,9 @@ fn project_observation(source: &PileSnapshot, snapshot: &impl StoreRead, reader:
 
 /// Storage composition needs the visible root handles and names only. It has
 /// its own explicit visibility demand and never constructs list rows or counts.
-pub(crate) fn chart_roots(snapshot: &PileSnapshot, reader: VerifyingKey) -> Result<Vec<(CollectionHandle, String)>> {
+pub(crate) fn chart_roots(source: &PileSnapshot, snapshot: &impl StoreRead, reader: VerifyingKey) -> Result<Vec<(CollectionHandle, String)>> {
     let mut roots = Vec::new();
-    visit_visible(snapshot, snapshot, reader, 0, usize::MAX, true, |root, name, _, _| roots.push((root, name)))?;
+    visit_visible(source, snapshot, reader, 0, usize::MAX, true, |root, name, _, _| roots.push((root, name)))?;
     Ok(roots)
 }
 

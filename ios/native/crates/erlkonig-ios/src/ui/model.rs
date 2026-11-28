@@ -190,8 +190,8 @@ impl Model {
         self.displayed.as_ref().unwrap_or(&self.status)
     }
 
-    pub fn storage_composition(&self) -> Option<&crate::storage::Composition> {
-        self.status.composition.as_deref().filter(|_| self.status.replay_complete)
+    pub fn storage_composition(&self) -> Option<&Arc<crate::storage::Composition>> {
+        self.status.composition.as_ref().filter(|_| self.status.replay_complete)
     }
 
     pub fn used_space(&self) -> Option<u64> {

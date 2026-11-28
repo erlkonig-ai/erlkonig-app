@@ -478,6 +478,7 @@ fn worker_with_cleanup(
         let mut chart_published = Instant::now();
         let mut chart_sample = None;
         let mut chart_statistics = None;
+        let mut chart_authority = None;
         let operation = (|| -> Result<()> {
         loop {
             let command = if !paused && opening.is_some() && !replay_complete {
@@ -565,6 +566,7 @@ fn worker_with_cleanup(
                     if !next {
                         chart_sample = None;
                         chart_changed = false;
+                        chart_authority = None;
                         publish(&status, |s| s.composition = None);
                     }
                 }
@@ -773,9 +775,23 @@ fn worker_with_cleanup(
                         // race our selection writes; a newer snapshot was not all examined.
                         previous = Some(snapshot.clone());
                     }
+                    // Configuration, grant or descriptor changes invalidate
+                    // the old chart scope. Ordinary arrivals still coalesce.
+                    let chart_invalidated = changed_view.is_some()
+                        && chart_authority.as_ref().is_some_and(|(old, reads)| {
+                            !snapshot.changes_for(old, reads).is_empty()
+                        });
+                    if chart_invalidated {
+                        chart_sample = None;
+                        chart_requested = true;
+                        chart_authority = None;
+                    }
                     // Expose the immutable snapshot before optional inventory
                     // setup or byte steps. No byte batch owns their readiness.
                     publish(&status, |s| {
+                        if chart_invalidated {
+                            s.composition = None;
+                        }
                         if let Some(sync) = changed_view {
                             s.offer_snapshot(&snapshot, key.verifying_key(), true);
                             s.sync_progress = Some(sync);
@@ -819,6 +835,7 @@ fn worker_with_cleanup(
                         (chart_changed && chart_sampled.elapsed() >= Duration::from_secs(5))) {
                         match storage::IncrementalCompositionSample::new(snapshot.clone(), key.verifying_key(), chart_statistics.as_ref()) {
                             Ok(sample) => {
+                                chart_authority = Some(sample.authority.clone());
                                 chart_sample = Some(sample);
                                 started_chart = true;
                             }

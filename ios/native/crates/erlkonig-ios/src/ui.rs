@@ -116,13 +116,19 @@ impl Controls {
         }
     }
 }
+struct ChartKey {
+    capacity: Option<(u64, u64)>,
+    volume_error: Option<String>,
+    composition: Option<Arc<crate::storage::Composition>>,
+}
+
 struct State {
     model: RefCell<Model>,
     ui: Controls,
     status_timer: RefCell<Option<Retained<NSTimer>>>,
     animation_timer: RefCell<Option<Retained<NSTimer>>>,
     painted: Cell<Option<(u64, bool)>>,
-    chart_key: Cell<Option<(Option<(u64, u64)>, usize, bool)>>,
+    chart_key: RefCell<Option<ChartKey>>,
     progress_key: Cell<Option<(bool, u64, u64)>>,
     crown_key: Cell<Option<(Option<erlkonig_crown::WorkActivity>, bool, bool)>>,
 }
@@ -492,15 +498,21 @@ impl Phone {
             } else {
                 text(&u.header, &summary);
             }
-            let key = (
-                m.capacity,
-                m.status
-                    .composition
-                    .as_ref()
-                    .map_or(0, |c| Arc::as_ptr(c) as usize),
-                m.status.replay_complete,
-            );
-            if st.chart_key.replace(Some(key)) != Some(key) {
+            let composition = m.storage_composition();
+            let chart_current = st.chart_key.borrow().as_ref().is_some_and(|old| {
+                old.capacity == m.capacity && old.volume_error == m.volume_error
+                    && match (old.composition.as_ref(), composition) {
+                        (Some(old), Some(now)) => Arc::ptr_eq(old, now),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            if !chart_current {
+                st.chart_key.replace(Some(ChartKey {
+                    capacity: m.capacity,
+                    volume_error: m.volume_error.clone(),
+                    composition: composition.cloned(),
+                }));
                 let mut parts = vec![];
                 let mut value = "Unavailable".into();
                 if let Some((total, free)) = m.capacity {
@@ -510,8 +522,7 @@ impl Phone {
                         free,
                         total
                     );
-                    if let Some((c, unattributed)) = m
-                        .storage_composition()
+                    if let Some((c, unattributed)) = composition
                         .and_then(|c| c.unattributed_bytes(total - free).map(|left| (c, left)))
                     {
                         for s in &c.segments {
@@ -735,7 +746,7 @@ pub(crate) fn make_root(
         status_timer: Default::default(),
         animation_timer: Default::default(),
         painted: Cell::new(None),
-        chart_key: Cell::new(None),
+        chart_key: RefCell::new(None),
         progress_key: Cell::new(None),
         crown_key: Cell::new(None),
     });
