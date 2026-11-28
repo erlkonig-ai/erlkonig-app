@@ -190,6 +190,14 @@ impl Model {
         self.displayed.as_ref().unwrap_or(&self.status)
     }
 
+    pub fn storage_composition(&self) -> Option<&crate::storage::Composition> {
+        self.status.composition.as_deref().filter(|_| self.status.replay_complete)
+    }
+
+    pub fn used_space(&self) -> Option<u64> {
+        self.capacity.map(|(total, available)| total - available)
+    }
+
     fn invalidate_window(&mut self) {
         // Dropping the receiver prevents results from a previous owner or authorization
         // scope being adopted, even if two replicas have the same local serial.
@@ -818,16 +826,18 @@ impl Model {
     pub fn fresh_network(&self) -> bool {
         self.peer_observation().is_some_and(|n| n.age_ms() <= 5000)
     }
-    pub fn collection_rate_label(&self, handle: &crate::CollectionHandle) -> String {
-        let rate = self.peer_observation().and_then(|n| n.collection_receive_rate(handle));
-        let reading = match rate {
-            None => "—".into(),
-            Some(0.) => "0 MB/s".into(),
-            Some(v) if v < 10_000. => "<0.01 MB/s".into(),
-            Some(v) => format!("{:.2} MB/s", v / 1_000_000.),
+    pub fn collection_rate_label(&self, handle: &crate::CollectionHandle) -> Option<String> {
+        let rate = self.peer_observation()?.collection_receive_rate(handle)?;
+        if rate == 0. {
+            return None;
+        }
+        let reading = if rate < 10_000. {
+            "<0.01 MB/s".into()
+        } else {
+            format!("{:.2} MB/s", rate / 1_000_000.)
         };
-        let age = if rate.is_some() && !self.fresh_network() { " · last measured" } else { "" };
-        format!("Sync payload ↓ {reading}{age}")
+        let age = if self.fresh_network() { "" } else { " · last measured" };
+        Some(format!("Sync payload ↓ {reading}{age}"))
     }
     pub fn phase(&self) -> String {
         let s = &self.status;

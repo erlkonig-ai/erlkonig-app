@@ -342,16 +342,71 @@ fn native_incremental_composition_matches_oracle_and_eligible_scope() -> Result<
     let snapshot = pile.snapshot()?;
     let expected = CompositionSample::new(snapshot.clone(), key.verifying_key())?.step(4096).unwrap();
     let mut initial = IncrementalCompositionSample::new(snapshot.clone(), key.verifying_key(), None)?;
-    assert!(initial.step(1).is_none());
-    let (actual, summary) = initial.step(4096).unwrap();
+    assert!(initial.measured().is_none());
+    let mut saw_partial = false;
+    let (actual, summary) = loop {
+        if let Some(result) = initial.step(1) {
+            break result;
+        }
+        if let Some(progress) = initial.measured() {
+            saw_partial = true;
+            assert!(progress.partial);
+            assert!(progress.known_bytes <= expected.known_bytes);
+            assert_eq!(progress.known_bytes,
+                progress.shared_bytes + progress.segments.iter().map(|s| s.bytes).sum::<u64>());
+            assert!(progress.attributed_bytes(&hex::encode(denied.raw)).is_none());
+        }
+    };
+    assert!(saw_partial);
+    assert!(!actual.partial);
+    assert!(actual.shared_bytes > 0);
     assert_eq!(serde_json::to_value(&actual)?, serde_json::to_value(&expected)?);
     assert_eq!(actual.segments.len(), 2);
     assert!(actual.segments.iter().any(|s| s.root == hex::encode(roots[1].raw)));
     assert!(!actual.segments.iter().any(|s| s.root == hex::encode(denied.raw)));
     let summary = summary.unwrap();
+    let mut reduced = Statistics::begin(snapshot.clone(), &[], &roots[1..], Some(&summary))
+        .map_err(anyhow::Error::msg)?;
+    assert!(reduced.step(1).map_err(anyhow::Error::msg)?.is_none());
+    assert!(reduced.measured_composition().is_none(), "partly removed bytes are not current");
+    let reduced = reduced.step(4096).map_err(anyhow::Error::msg)?.unwrap();
+    assert_eq!(reduced.composition().shared_bytes, 0);
+    assert_eq!(reduced.resident_bytes(roots[1]), reduced.exclusive_bytes(roots[1]));
     let mut warm = IncrementalCompositionSample::new(snapshot, key.verifying_key(), Some(&summary))?;
     let (again, next) = warm.step(0).unwrap();
     assert_eq!(serde_json::to_value(&again)?, serde_json::to_value(&actual)?);
     assert_eq!(next.unwrap().work(), triblespace_net::storage_snapshot::StorageWork::default());
     drop(work); pile.close()?; Ok(())
+}
+
+#[test]
+fn used_space_shares_keep_zero_unknown_and_unattributed_distinct() {
+    let mut composition = Composition {
+        known_inventories: 1,
+        unknown_inventories: 1,
+        partial: true,
+        ..Composition::default()
+    };
+    assert_eq!(composition.unattributed_bytes(100), Some(100));
+    assert_eq!(composition.attributed_bytes("unknown"), None);
+    assert_eq!(composition.attributed_bytes("known"), None);
+    composition.partial = false;
+    composition.segments.push(Segment {
+        root: "known".into(),
+        name: "Known empty".into(),
+        bytes: 0,
+    });
+    assert_eq!(composition.attributed_bytes("known"), Some(0));
+    assert_eq!(used_percentage(0, 100).as_deref(), Some("0%"));
+    assert_eq!(used_percentage(0, 0), None);
+    assert_eq!(used_percentage(12, 96).as_deref(), Some("12.5%"));
+    assert_eq!(used_percentage(12, 120).as_deref(), Some("10%"));
+    assert_eq!(used_percentage(1, 10_000).as_deref(), Some("<0.1%"));
+    assert_eq!(used_percentage(9_999, 10_000).as_deref(), Some("99.9%"));
+    assert_eq!(used_percentage(u64::MAX, u64::MAX).as_deref(), Some("100%"));
+    composition.shared_bytes = 20;
+    composition.known_bytes = 20;
+    assert_eq!(composition.unattributed_bytes(100), Some(80));
+    assert_eq!(composition.unattributed_bytes(10), None);
+    assert_eq!(used_percentage(20, 10), None);
 }

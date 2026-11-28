@@ -16,7 +16,7 @@ fn collections_measurements_follow_the_visible_page_and_clear_on_pause() {
     let other = crate::CollectionHandle::new([11; 32]);
     model.set_screen(Screen::Collections);
     assert!(model.storage_active);
-    assert_eq!(model.collection_rate_label(&root), "Sync payload ↓ —");
+    assert_eq!(model.collection_rate_label(&root), None);
     let mut h = crate::network::synthetic_health();
     h.collections = [root, other].map(|collection| CollectionHealth {
         collection, local_frontier: None, last_local_change_at: None, peers: Default::default(),
@@ -27,12 +27,12 @@ fn collections_measurements_follow_the_visible_page_and_clear_on_pause() {
     crate::network::Observation::update(
         crate::network::Subject::Collections(&[]), &mut model.peer_view, Some(Arc::new(h)),
     );
-    assert_eq!(model.collection_rate_label(&root), "Sync payload ↓ <0.01 MB/s");
-    assert_eq!(model.collection_rate_label(&other), "Sync payload ↓ 0 MB/s");
+    assert_eq!(model.collection_rate_label(&root).as_deref(), Some("Sync payload ↓ <0.01 MB/s"));
+    assert_eq!(model.collection_rate_label(&other), None);
     model.set_screen(Screen::Peers);
     assert!(!model.storage_active && model.peer_view.is_some());
     model.set_active(false);
-    assert_eq!(model.collection_rate_label(&root), "Sync payload ↓ —");
+    assert_eq!(model.collection_rate_label(&root), None);
     assert!(model.peer_view.is_none());
 }
 

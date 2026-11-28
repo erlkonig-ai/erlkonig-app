@@ -1,4 +1,3 @@
-use crate::storage::Composition;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObjectProtocol, NSString};
@@ -34,19 +33,9 @@ pub(super) fn collection_color(root: &str) -> u32 {
     PALETTE[(hash % 24) as usize]
 }
 
-pub(super) fn other_used(total: u64, free: u64, c: &Composition) -> Option<u64> {
-    if total == 0 || c.error.is_some() || c.known_inventories == 0 {
-        return None;
-    }
-    let used = total.checked_sub(free)?;
-    let sum = c
-        .segments
-        .iter()
-        .try_fold(c.shared_bytes, |sum, seg| sum.checked_add(seg.bytes))?;
-    (sum == c.known_bytes)
-        .then(|| used.checked_sub(sum))
-        .flatten()
-}
+pub(super) const STORAGE_SHARED: u32 = 0x888888;
+pub(super) const STORAGE_UNATTRIBUTED: u32 = 0x484848;
+pub(super) const STORAGE_AVAILABLE: u32 = 0x242424;
 pub(super) enum Drawing {
     Crown {
         origin: Instant,

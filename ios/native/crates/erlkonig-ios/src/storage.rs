@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::{cmp::Reverse, collections::{BTreeSet, BinaryHeap}};
 #[cfg(test)]
 use triblespace_core::{inline::encodings::hash::Handle, collection::{CollectionRead, CollectionRecordSelector, HeldRead}, repo::BlobStoreList};
-use triblespace_net::storage_snapshot::{StorageSample, StorageSnapshot};
+use triblespace_net::storage_snapshot::{StorageComposition, StorageSample, StorageSnapshot};
 use triblespace_core::{
     capability::QuorumOutcome,
     collection::{self, CollectionHandle,
@@ -162,16 +162,42 @@ impl IncrementalCompositionSample {
         let sample = Statistics::begin(snapshot, &[], &scope, previous).map_err(anyhow::Error::msg)?;
         Ok(Self { roots, sample })
     }
+    pub fn measured(&self) -> Option<Composition> {
+        let totals = self.sample.measured_composition()?;
+        (totals.known_bytes > 0)
+            .then(|| self.project(totals, true, |root| self.sample.measured_exclusive_bytes(root)))
+    }
+    fn project(
+        &self,
+        totals: &StorageComposition,
+        partial: bool,
+        bytes: impl Fn(CollectionHandle) -> Option<u64>,
+    ) -> Composition {
+        let segments = self.roots.iter()
+            .filter_map(|(root, name)| {
+                bytes(*root).map(|bytes| Segment {
+                    root: hex::encode(root.raw),
+                    name: name.clone(),
+                    bytes,
+                })
+            })
+            .collect();
+        Composition {
+            segments,
+            shared_bytes: totals.shared_bytes,
+            known_bytes: totals.known_bytes,
+            known_inventories: totals.known_inventories,
+            unknown_inventories: totals.unknown_inventories,
+            partial,
+            error: None,
+        }
+    }
     pub fn step(&mut self, budget: usize) -> Option<(Composition, Option<Statistics>)> {
         match self.sample.step(budget) {
             Ok(None) => None,
             Err(error) => Some((Composition::unavailable(error), None)),
             Ok(Some(summary)) => {
-                let totals = summary.composition();
-                let segments = self.roots.iter().filter_map(|(root, name)| summary.exclusive_bytes(*root)
-                    .map(|bytes| Segment { root: hex::encode(root.raw), name: name.clone(), bytes })).collect();
-                let result = Composition { segments, shared_bytes: totals.shared_bytes, known_bytes: totals.known_bytes,
-                    known_inventories: totals.known_inventories, unknown_inventories: totals.unknown_inventories, error: None };
+                let result = self.project(summary.composition(), false, |root| summary.exclusive_bytes(root));
                 Some((result, Some(summary)))
             }
         }
@@ -257,12 +283,45 @@ pub struct Composition {
     pub known_bytes: u64,
     pub known_inventories: usize,
     pub unknown_inventories: usize,
+    /// This pinned observation is still measuring local bytes.
+    pub partial: bool,
     pub error: Option<String>,
 }
 impl Composition {
     pub fn unavailable(error: impl std::fmt::Display) -> Self {
         Self { error: Some(error.to_string()), ..Self::default() }
     }
+
+    /// Segments are in the native row order (root handle).
+    pub fn attributed_bytes(&self, root: &str) -> Option<u64> {
+        let index = self.segments
+            .binary_search_by(|segment| segment.root.as_str().cmp(root))
+            .ok()?;
+        Some(self.segments[index].bytes)
+    }
+
+    /// Bytes outside the measured union, including unmeasured inventories.
+    pub fn unattributed_bytes(&self, used: u64) -> Option<u64> {
+        if self.error.is_some() || self.known_inventories == 0 {
+            return None;
+        }
+        used.checked_sub(self.known_bytes)
+    }
+}
+
+/// Uses device used space (capacity minus available) as the denominator.
+pub fn used_percentage(bytes: u64, used: u64) -> Option<String> {
+    if used == 0 || bytes > used {
+        return None;
+    }
+    let tenths = u128::from(bytes) * 1000 / u128::from(used);
+    Some(if bytes > 0 && tenths == 0 {
+        "<0.1%".into()
+    } else if tenths % 10 == 0 {
+        format!("{}%", tenths / 10)
+    } else {
+        format!("{}.{}%", tenths / 10, tenths % 10)
+    })
 }
 
 /// One transient ordered merge. Memory is one native cursor/head per eligible

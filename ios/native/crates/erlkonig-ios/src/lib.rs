@@ -475,6 +475,7 @@ fn worker_with_cleanup(
         let mut chart_requested = false;
         let mut chart_changed = false;
         let mut chart_sampled = Instant::now();
+        let mut chart_published = Instant::now();
         let mut chart_sample = None;
         let mut chart_statistics = None;
         let operation = (|| -> Result<()> {
@@ -813,10 +814,14 @@ fn worker_with_cleanup(
                     }
                     // Chart roots come from the complete native row projection,
                     // independently of viewport and current replication choices.
+                    let mut started_chart = false;
                     if chart_active && chart_sample.is_none() && (chart_requested ||
                         (chart_changed && chart_sampled.elapsed() >= Duration::from_secs(5))) {
                         match storage::IncrementalCompositionSample::new(snapshot.clone(), key.verifying_key(), chart_statistics.as_ref()) {
-                            Ok(sample) => chart_sample = Some(sample),
+                            Ok(sample) => {
+                                chart_sample = Some(sample);
+                                started_chart = true;
+                            }
                             Err(error) => publish(&status, |s| s.composition = Some(Arc::new(storage::Composition::unavailable(error)))),
                         }
                         chart_requested = false;
@@ -828,6 +833,10 @@ fn worker_with_cleanup(
                             if summary.is_some() { chart_statistics = summary; }
                             publish(&status, |s| s.composition = Some(Arc::new(composition)));
                             chart_sample = None;
+                        } else if started_chart || chart_published.elapsed() >= Duration::from_millis(250) {
+                            let measured = sample.measured().map(Arc::new);
+                            publish(&status, |s| s.composition = measured);
+                            chart_published = Instant::now();
                         }
                     }
                     let progress = if listening || !roots.is_empty() {

@@ -2,7 +2,9 @@
 
 The foreground replica runs a native TribleSpace store inside the app sandbox. It displays collections, storage and passive connection statistics. The user selects which readable collections to replicate. Rust creates the UIKit scene, native controls and collection views. Xcode links the Rust static library through the process entry point in `app/main.c`.
 
-Swipe from the crown to Collections to select a replica, view its direct record progress and local storage, and see its incoming sync payload in MB/s. The rate covers measured collection-scoped payload over a trailing 10-second window. Hash-only transfers and uploads have no per-collection attribution. A dash indicates an unavailable measurement.
+Swipe from the crown to Collections to select a replica and view its direct record progress and local storage. Storage shares use iPhone used space as their denominator. Attribution appears as local inventories are measured. Shared content is counted once, and space outside the measured union stays unattributed. An inventory that has yet to be measured has an unknown size.
+
+Collections with incoming sync payload show their rate over a trailing 10-second window. Hash-only transfers and uploads have no per-collection attribution.
 
 Swipe again to Peers to see current connections. Each row reads the host’s immutable health snapshot for an authenticated peer’s trailing 10-second receive and send rates, including time disconnected. A recently disconnected peer stays in the list until its window expires. RTT comes from the current connection.
 

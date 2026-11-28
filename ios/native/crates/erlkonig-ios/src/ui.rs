@@ -498,7 +498,7 @@ impl Phone {
                     .composition
                     .as_ref()
                     .map_or(0, |c| Arc::as_ptr(c) as usize),
-                m.list_status().replay_complete,
+                m.status.replay_complete,
             );
             if st.chart_key.replace(Some(key)) != Some(key) {
                 let mut parts = vec![];
@@ -510,12 +510,9 @@ impl Phone {
                         free,
                         total
                     );
-                    if let Some((c, other)) = m
-                        .list_status()
-                        .composition
-                        .as_ref()
-                        .filter(|_| m.list_status().replay_complete)
-                        .and_then(|c| art::other_used(total, free, c).map(|o| (c, o)))
+                    if let Some((c, unattributed)) = m
+                        .storage_composition()
+                        .and_then(|c| c.unattributed_bytes(total - free).map(|left| (c, left)))
                     {
                         for s in &c.segments {
                             if s.bytes > 0 {
@@ -525,17 +522,19 @@ impl Phone {
                                 ));
                             }
                         }
-                        parts.push((c.shared_bytes as f64 / total as f64, 0x888888));
-                        parts.push((other as f64 / total as f64, 0x484848));
+                        parts.push((c.shared_bytes as f64 / total as f64, art::STORAGE_SHARED));
+                        parts.push((unattributed as f64 / total as f64, art::STORAGE_UNATTRIBUTED));
                     } else {
-                        parts.push(((total - free) as f64 / total as f64, 0x888888));
+                        parts.push(((total - free) as f64 / total as f64, art::STORAGE_UNATTRIBUTED));
                     }
-                    parts.push((free as f64 / total as f64, 0x242424));
+                    parts.push((free as f64 / total as f64, art::STORAGE_AVAILABLE));
                 }
                 u.chart.update(Drawing::Storage(parts));
                 u.chart
                     .setAccessibilityValue(Some(&NSString::from_str(&value)), self.mtm());
-                u.chart.setAccessibilityHint(Some(&NSString::from_str(m.volume_error.as_deref().unwrap_or("Known local content. Shared counts overlapping inventories. Other used includes system and unmeasured data."))),self.mtm());
+                u.chart.setAccessibilityHint(Some(&NSString::from_str(m.volume_error.as_deref().unwrap_or(
+                    "Shared content counts once. Unattributed used space includes system and unmeasured data."
+                ))), self.mtm());
             }
         }
         let discover = screen == Screen::Collections

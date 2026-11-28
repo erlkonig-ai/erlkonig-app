@@ -21,6 +21,8 @@ impl Fixture {
             .unwrap_or("working");
         let many = has("--collections-fixture-many");
         let prefix = has("--collections-fixture-prefix");
+        let partial_storage = has("--collections-fixture-partial");
+        let zero_storage = has("--collections-fixture-zero");
         let collections = args.iter().any(|s| s.starts_with("--collections-fixture"));
         status.ready = true;
         status.replay_complete = !prefix;
@@ -83,22 +85,26 @@ impl Fixture {
             let segments: Vec<_> = rows
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| *i != 1)
+                .filter(|(i, _)| if partial_storage { *i == 0 } else { *i != 1 || zero_storage })
                 .map(|(i, r)| storage::Segment {
                     root: r.root.clone(),
                     name: r.name.clone(),
                     bytes: match i {
+                        0 if partial_storage => 9_600_000_000,
                         0 => 12_000_000_000,
+                        1 => 0,
                         2 => 8_000_000_000,
                         _ => 100_000_000,
                     },
                 })
                 .collect();
+            let shared_bytes = if partial_storage { 4_800_000_000 } else { 4_000_000_000 };
             status.composition = Some(Arc::new(storage::Composition {
-                shared_bytes: 4_000_000_000,
-                known_bytes: 4_000_000_000 + segments.iter().map(|s| s.bytes).sum::<u64>(),
-                known_inventories: segments.len(),
-                unknown_inventories: 1,
+                shared_bytes,
+                known_bytes: shared_bytes + segments.iter().map(|s| s.bytes).sum::<u64>(),
+                known_inventories: rows.len() - usize::from(!zero_storage),
+                unknown_inventories: usize::from(!zero_storage),
+                partial: partial_storage,
                 error: None,
                 segments,
             }));

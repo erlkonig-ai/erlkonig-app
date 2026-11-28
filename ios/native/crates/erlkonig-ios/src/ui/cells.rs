@@ -1,9 +1,9 @@
 use super::{
     Phone,
-    art::{collection_color, other_used, rect, rgb},
+    art::{STORAGE_SHARED, STORAGE_UNATTRIBUTED, collection_color, rect, rgb},
     model::{Model, Screen, bytes},
 };
-use crate::collections::Row;
+use crate::{collections::Row, storage::used_percentage};
 use block2::RcBlock;
 use objc2::{DefinedClass, MainThreadOnly, rc::Retained, sel};
 use objc2::{MainThreadMarker, runtime::Bool};
@@ -26,6 +26,23 @@ fn abbrev(s: &str) -> String {
         s.into()
     }
 }
+fn storage_detail(size: u64, used: Option<u64>, qualifier: &str) -> String {
+    let mut detail = format!("{}{qualifier}", bytes(size));
+    if let Some(share) = used.and_then(|used| used_percentage(size, used)) {
+        detail.push_str(&format!(" · {share} of used space"));
+    }
+    detail
+}
+
+#[allow(deprecated)]
+fn legend(cell: &UITableViewCell, color: u32, mtm: MainThreadMarker) {
+    if let Some(image) = cell.imageView() {
+        image.setIsAccessibilityElement(false, mtm);
+        image.setAccessibilityElementsHidden(true, mtm);
+        image.setImage(UIImage::systemImageNamed(&NSString::from_str("circle.fill")).as_deref());
+        unsafe { image.setTintColor(Some(&rgb(color))) };
+    }
+}
 pub(super) enum Item {
     Text(String, String),
     Copy(String, String, String),
@@ -38,6 +55,13 @@ impl Model {
         let mut items = vec![];
         if let Some(e) = self.error() {
             items.push(Item::Copy(e.into(), "Copy error".into(), e.into()));
+        }
+        if let Some(e) = self.storage_composition().and_then(|c| c.error.as_ref()) {
+            items.push(Item::Copy(
+                "Storage measurement failed".into(),
+                e.clone(),
+                e.clone(),
+            ));
         }
         items
     }
@@ -65,29 +89,30 @@ impl Model {
                 String::new(),
             ));
         }
-        if let Some((total, free)) = self.capacity {
-            match self
-                .list_status()
-                .composition
-                .as_ref()
-                .filter(|_| self.list_status().replay_complete)
-                .and_then(|c| other_used(total, free, c).map(|other| (c.shared_bytes, other)))
-            {
-                Some((shared, other)) => {
-                    if shared > 0 {
-                        items.push(Item::Volume("Shared".into(), bytes(shared), 0x888888))
-                    }
-                    if other > 0 {
-                        items.push(Item::Volume("Other used".into(), bytes(other), 0x484848))
-                    }
-                }
-                None if total > free => {
-                    items.push(Item::Volume("Used".into(), bytes(total - free), 0x888888))
-                }
-                _ => {}
+        let used = self.used_space();
+        let mut unattributed = used;
+        if let Some(c) = self.storage_composition().filter(|c| c.error.is_none()) {
+            let remainder = used.and_then(|used| c.unattributed_bytes(used));
+            if c.shared_bytes > 0 && (used.is_none() || remainder.is_some()) {
+                items.push(Item::Volume(
+                    "Shared".into(),
+                    storage_detail(
+                        c.shared_bytes,
+                        used,
+                        if c.partial { " measured so far" } else { "" },
+                    ),
+                    STORAGE_SHARED,
+                ));
             }
+            unattributed = remainder.or(used);
         }
-        items.push(Item::Text("Local data".into(), "Collections can share local content. Counts show direct records present out of records known. Rates measure incoming collection sync payload over 10 seconds. Hash-only transfers are unattributed.".into()));
+        if let Some(unattributed) = unattributed.filter(|&size| size > 0) {
+            items.push(Item::Volume(
+                "Unattributed used".into(),
+                storage_detail(unattributed, used, ""),
+                STORAGE_UNATTRIBUTED,
+            ));
+        }
         items
     }
     pub fn number_of_rows(&self, section: isize) -> isize {
@@ -163,35 +188,58 @@ impl Model {
             .iter()
             .find(|s| s.root == row.root)
             .filter(|_| self.list_status().replay_complete);
-        let resident = sample
-            .and_then(|s| s.resident_bytes)
-            .map(bytes)
+        let composition = self.storage_composition();
+        let attributed = composition
+            .and_then(|c| {
+                let size = c.attributed_bytes(&row.root)?;
+                let used = self
+                    .used_space()
+                    .filter(|&used| c.unattributed_bytes(used).is_some());
+                Some(storage_detail(
+                    size,
+                    used,
+                    if c.partial {
+                        " attributed so far"
+                    } else {
+                        " attributed"
+                    },
+                ))
+            })
             .unwrap_or_else(|| {
-                if sample.is_some_and(|s| s.pending) {
-                    "Measuring…"
+                if sample.is_some_and(|s| s.pending)
+                    || composition.map_or(self.error().is_none(), |c| c.partial)
+                {
+                    "Storage pending".into()
                 } else {
-                    "—"
+                    "Storage unknown".into()
                 }
-                .into()
             });
-        let updating = if sample.is_some_and(|s| s.pending && s.resident_bytes.is_some()) {
-            " · Updating"
-        } else {
-            ""
-        };
         let records = row.counts.as_ref().map_or_else(
-            || "Record counts unavailable".into(),
+            || {
+                if row.count_error.is_none() && !self.list_status().replay_complete {
+                    "Records pending".into()
+                } else {
+                    "Records unavailable".into()
+                }
+            },
             |n| format!("{}/{} records", n.direct_present, n.records),
         );
-        let detail = sample
-            .and_then(|s| s.resident_error.as_deref())
-            .or(row.count_error.as_deref())
-            .map_or_else(String::new, |e| format!("\n{e}"));
-        let incoming = self.collection_rate_label(&row.handle);
-        Item::Choice(
-            row.clone(),
-            format!("Local {resident}{updating} · {records}\n{incoming}{detail}"),
-        )
+        let mut detail = format!("{attributed}\n{records}");
+        if let Some(incoming) = self.collection_rate_label(&row.handle) {
+            detail.push('\n');
+            detail.push_str(&incoming);
+        }
+        for error in [
+            sample.and_then(|s| s.resident_error.as_deref()),
+            row.count_error.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            detail.push('\n');
+            detail.push_str(error);
+        }
+        Item::Choice(row.clone(), detail)
     }
 }
 fn copy_action(view: &UIView, root: &str, mtm: MainThreadMarker) {
@@ -263,10 +311,7 @@ impl Phone {
                 (name, detail)
             }
             Item::Volume(name, detail, color) => {
-                let swatch = UIView::initWithFrame(UIView::alloc(mtm), rect(0., 0., 12., 12.));
-                swatch.setBackgroundColor(Some(&rgb(color)));
-                swatch.setIsAccessibilityElement(false, mtm);
-                cell.setAccessoryView(Some(&swatch));
+                legend(&cell, color, mtm);
                 (name, detail)
             }
             Item::Choice(row, measures) => {
@@ -274,15 +319,7 @@ impl Phone {
                 let on = model.desired(&row);
                 let change = model.accepts_intent();
                 let mut detail = format!("{}\n{measures}", abbrev(&row.root));
-                #[allow(deprecated)]
-                if let Some(image) = cell.imageView() {
-                    image.setIsAccessibilityElement(false, mtm);
-                    image.setAccessibilityElementsHidden(true, mtm);
-                    image.setImage(
-                        UIImage::systemImageNamed(&NSString::from_str("circle.fill")).as_deref(),
-                    );
-                    unsafe { image.setTintColor(Some(&rgb(collection_color(&row.root)))) };
-                }
+                legend(&cell, collection_color(&row.root), mtm);
                 copy_action(&cell, &row.root, mtm);
                 if model.list_status().replay_complete && !row.readable {
                     detail += "\nRead access unavailable";

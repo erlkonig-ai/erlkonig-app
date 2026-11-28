@@ -5108,9 +5108,10 @@ diff --git a/triblespace-net/src/reconcile.rs b/triblespace-net/src/reconcile.rs
  use std::time::Duration;
 diff --git a/triblespace-net/src/storage_snapshot.rs b/triblespace-net/src/storage_snapshot.rs
 new file mode 100644
+index 0000000..e685d97
 --- /dev/null
 +++ b/triblespace-net/src/storage_snapshot.rs
-@@ -0,0 +1,527 @@
+@@ -0,0 +1,550 @@
 +//! Incremental local storage statistics pinned to one immutable store snapshot.
 +//!
 +//! Scope is supplied by the caller after its own access checks. This module
@@ -5563,7 +5564,8 @@ new file mode 100644
 +    add: bool,
 +    handles: Box<dyn Iterator<Item = Raw>>,
 +}
-+/// A disposable, bounded byte-aggregate update. No partial summary escapes.
++/// A disposable, bounded byte-aggregate update. Only completed snapshots are
++/// reusable as the base of another update.
 +/// Dropping this job preserves the previous completed observation unchanged.
 +pub struct StorageSample<R> {
 +    next: Option<StorageSnapshot<R>>,
@@ -5589,6 +5591,28 @@ new file mode 100644
 +    /// `count_status` to display exact prefix counts with their incomplete flag.
 +    pub fn counts(&self, root: CollectionHandle) -> Option<DirectCounts> {
 +        self.next.as_ref()?.counts(root)
++    }
++
++    // All removal jobs precede additions. Until they have drained, the
++    // aggregate can include bytes that no longer belong to this observation.
++    fn measured(&self) -> Option<&StorageSnapshot<R>> {
++        self.next.as_ref().filter(|next| {
++            next.work.held_memberships > 0
++                && self.jobs.get(self.cursor).is_some_and(|job| job.add)
++        })
++    }
++
++    /// Deduplicated bytes measured in the current observation so far.
++    /// Additional memberships can move exclusive bytes into Shared.
++    /// The inventory counts describe the scope, not the amount of work done.
++    pub fn measured_composition(&self) -> Option<&StorageComposition> {
++        Some(self.measured()?.composition())
++    }
++
++    /// Positive exclusive attribution so far. Zero in an unfinished batch
++    /// cannot distinguish an empty share from a collection still to measure.
++    pub fn measured_exclusive_bytes(&self, root: CollectionHandle) -> Option<u64> {
++        self.measured()?.exclusive_bytes(root).filter(|&bytes| bytes > 0)
 +    }
 +
 +    /// An error is terminal: any partially updated aggregate is discarded.
