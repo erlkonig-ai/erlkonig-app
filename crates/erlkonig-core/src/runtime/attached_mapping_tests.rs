@@ -5,7 +5,7 @@ use super::{maintenance_driver, AllAccessible, Event, Target, discovery_due};
 use ed25519_dalek::SigningKey;
 use faculties::archive_bm25::ArchiveTextBm25Mapping;
 use faculties::schemas::blockdag::content_fact;
-use triblespace::core::blob::encodings::succinctarchive::SuccinctArchiveBlob;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{
     registered_targets, AdmissionPolicy, CollectionPolicy, CollectionSnapshotExt, CollectionStoreExt,
 };
@@ -23,8 +23,8 @@ fn registered_archive_mapping_retargets_with_ordinary_app_targets() {
     )).unwrap();
     let ordinary = store.collection("ordinary app root",
         faculties::collection_names::private_policy(host.verifying_key())).unwrap();
-    let index = store.attach_with(archive, ArchiveTextBm25Mapping).unwrap();
-    let ordinary_index = store.attach::<SuccinctArchiveBlob>(ordinary, ()).unwrap();
+    let index = store.attach(archive, ArchiveTextBm25Mapping).unwrap();
+    let ordinary_index = store.attach(ordinary, simple_to_succinct()).unwrap();
     store.commit(archive, &author, entity! { content_fact::payload: "first comet" }).unwrap();
     store.commit(ordinary, &host, entity! { metadata::name: "first ordinary" }).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
@@ -80,7 +80,7 @@ fn registered_archive_mapping_does_not_bypass_parent_read_admission() {
     let mut store = MemoryRepo::for_host(owner.verifying_key());
     let archive = store.collection("private Archive",
         faculties::collection_names::private_policy(owner.verifying_key())).unwrap();
-    let index = store.attach_with(archive, ArchiveTextBm25Mapping).unwrap();
+    let index = store.attach(archive, ArchiveTextBm25Mapping).unwrap();
     store.commit(archive, &owner, entity! { content_fact::payload: "private comet" }).unwrap();
     tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
         store.maintain_attached_with::<ArchiveTextBm25Mapping>(index, &owner),
@@ -117,7 +117,7 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
     store
         .commit(visible, &host, entity! { metadata::name: "initial" })
         .unwrap();
-    let index = store.attach::<SuccinctArchiveBlob>(visible, ()).unwrap();
+    let index = store.attach(visible, simple_to_succinct()).unwrap();
 
     let mut remote = MemoryRepo::for_host(owner.verifying_key());
     let invited = remote

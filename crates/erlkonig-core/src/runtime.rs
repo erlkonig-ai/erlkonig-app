@@ -1973,7 +1973,6 @@ mod tests {
 
     #[test]
     fn maintenance_metrics_feedback_settles_with_real_merges_and_attached_maps() {
-        use triblespace::core::blob::encodings::succinctarchive::SuccinctArchiveBlob;
         use triblespace::core::collection::CollectionStoreExt;
         use triblespace::core::metadata;
         use triblespace::prelude::*;
@@ -1990,7 +1989,8 @@ mod tests {
             let value = Sample::now(None, "fixture", "seed", genid().id, Duration::ZERO).unwrap();
             node.append_metrics(&[value]).unwrap();
         }
-        let attached = node.pile.attach::<SuccinctArchiveBlob>(node.metrics, ()).unwrap();
+        let mapping = triblespace::core::collection::succinctarchive_union::simple_to_succinct();
+        let attached = node.pile.attach(node.metrics, mapping).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         // A native MAP makes the attachment discoverable; subsequent metrics
         // writes and root MERGEs demand real attached work during the loop.

@@ -16,7 +16,7 @@ use faculties::schemas::compass::board;
 use faculties::storage::{FacultySnapshot, FacultyStore, Storage};
 use hifitime::{Duration, Epoch};
 use serde::Serialize;
-use triblespace::core::collection::{Collection, CollectionHandle, CollectionStoreExt};
+use triblespace::core::collection::{Collection, CollectionHandle, CollectionSnapshotExt, CollectionStoreExt};
 use triblespace::core::inline::encodings::money::{Amount, Currency, Euro, UsDollar};
 use triblespace::core::inline::TryToInline;
 use triblespace::core::metadata;
@@ -257,7 +257,7 @@ impl Bookkeeping {
             if write {
                 open_workspace_write_in(&snapshot, signer.verifying_key(), handle)?;
             }
-            let facts = collection.read(&snapshot)?;
+            let facts = snapshot.collection(collection)?.view()?;
             f(store, signer, collection, &facts, &snapshot)
         })
     }
@@ -411,7 +411,7 @@ impl Bookkeeping {
             } else {
                 use faculties::schemas::files::{file as file_schema, KIND_FILE, KIND_MEDIA_TYPE};
                 let files = open_workspace_read_in(snapshot, signer.verifying_key(), files_handle)?;
-                let files_facts: TribleSet = files.read(snapshot)?;
+                let files_facts: TribleSet = snapshot.collection(files)?.view()?;
                 ensure!(exists!(pattern!(&files_facts, [
                     { file @ metadata::tag: KIND_FILE, file_schema::content: content,
                         file_schema::media_type: _?format },
@@ -673,7 +673,7 @@ mod tests {
                     let handle = self.storage.collection_routes().unwrap()
                         [&faculties::schemas::files::DEFAULT_SCOPE_ID];
                     let files = open_workspace_read_in(snapshot, signer.verifying_key(), handle)?;
-                    Ok(files.read(snapshot)?)
+                    Ok(snapshot.collection(files)?.view()?)
                 })
                 .unwrap()
         }
@@ -1273,7 +1273,7 @@ mod tests {
         f.storage.with_store(|store, signer, _| {
             let snapshot = store.snapshot()?;
             let files = open_workspace_read_in(&snapshot, signer.verifying_key(), f.storage.collection_routes().unwrap()[&faculties::schemas::files::DEFAULT_SCOPE_ID])?;
-            let facts: TribleSet = files.read(&snapshot)?;
+            let facts: TribleSet = snapshot.collection(files)?.view()?;
             for content in find!(content: Content, pattern!(&facts, [{ file @ faculties::schemas::files::file::content: ?content }])) {
                 let original: Bytes = BlobStoreGet::get(&snapshot, content)?;
                 assert_eq!(original.as_ref(), months.as_ref());

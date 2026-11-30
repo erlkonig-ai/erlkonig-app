@@ -1022,7 +1022,7 @@ fn erp_tools_and_files_stay_in_the_exact_request_workspace() {
         f.dispatch.owners.borrow().get(&a.id).unwrap().storage.clone(),
     );
     let file_id = imported["file"].as_str().unwrap();
-    let original_before = a_files.get(file_id).unwrap().bytes;
+    let original_before = &a_files.get(file_id).unwrap().bytes;
     assert_eq!(original_before.as_ref(), ERP_CSV.as_bytes());
 
     // Read the selected native roots directly: this does not attach either
@@ -1042,7 +1042,7 @@ fn erp_tools_and_files_stay_in_the_exact_request_workspace() {
                 let handle = workspace.routes[&scope];
                 let collection =
                     faculties::collection_names::open_workspace_in(&snapshot, handle).unwrap();
-                let facts: TribleSet = collection.read(&snapshot).unwrap();
+                let facts: TribleSet = snapshot.collection(collection).unwrap().view().unwrap();
                 let coverage = triblespace::core::collection::CoverageRead::coverage(
                     &snapshot,
                     &BTreeSet::from([handle]),

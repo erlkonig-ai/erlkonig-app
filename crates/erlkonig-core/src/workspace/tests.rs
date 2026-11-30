@@ -1,5 +1,6 @@
 use super::*;
 use ed25519_dalek::SigningKey;
+use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::StorageFlush;
@@ -288,7 +289,6 @@ fn invitation_without_descriptor_or_definition_is_pending_not_permission() {
 
 #[test]
 fn local_attachments_follow_readable_parent_without_policy_or_write_gate() {
-    use triblespace::core::blob::encodings::succinctarchive::SuccinctArchiveBlob;
     use triblespace::core::repo::SnapshotSource;
     let host = SigningKey::from_bytes(&[31; 32]);
     let owner = SigningKey::from_bytes(&[32; 32]);
@@ -305,7 +305,7 @@ fn local_attachments_follow_readable_parent_without_policy_or_write_gate() {
     store
         .commit(root, &owner, entity! {metadata::name:"row"})
         .unwrap();
-    let attached = store.attach::<SuccinctArchiveBlob>(root, ()).unwrap();
+    let attached = store.attach(root, simple_to_succinct()).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -323,7 +323,6 @@ fn local_attachments_follow_readable_parent_without_policy_or_write_gate() {
 #[test]
 fn derived_roots_are_read_selected_and_unknown_mapping_does_not_stop_supported_dependencies() {
     use trible::maintenance::{Driver, Event, SuccinctBackend, Target};
-    use triblespace::core::blob::encodings::succinctarchive::SuccinctArchiveBlob;
     use triblespace::core::capability::policy;
     use triblespace::core::collection::{CollectionSnapshotExt, records};
     use triblespace::core::metadata::MetaDescribe;
@@ -339,7 +338,7 @@ fn derived_roots_are_read_selected_and_unknown_mapping_does_not_stop_supported_d
     store
         .commit(root, &host, entity! {metadata::name:"row"})
         .unwrap();
-    let attachment = store.attach::<SuccinctArchiveBlob>(root, ()).unwrap();
+    let attachment = store.attach(root, simple_to_succinct()).unwrap();
     // A descriptor with an explicitly unsupported mapping is still an
     // authorized derived collection, not an attachment or false denial.
     let descriptor = entity! {
