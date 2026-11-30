@@ -846,6 +846,10 @@ fn maintenance_driver<R: StoreSnapshot>(
         .with_registered(faculties::maintenance::mappings()))
 }
 
+fn discovery_due<R: StoreSnapshot>(snapshot: &R, previous: Option<&R>) -> bool {
+    previous.is_none_or(|previous| snapshot.changes_since(previous) != StoreChanges::NONE)
+}
+
 // A key-only projection of native descriptor relationships, retained between
 // snapshots in PATCH. It controls reporting only, never maintenance selection.
 fn metrics_maintenance_targets<S: triblespace::core::repo::StoreRead>(
@@ -1119,7 +1123,7 @@ fn node_session(
                         }
                         peer.try_refresh()?;
                         let snapshot = peer.snapshot()?;
-                        if previous_snapshot.as_ref().is_none_or(|previous| snapshot.changes_since(previous) != StoreChanges::NONE) {
+                        if discovery_due(&snapshot, previous_snapshot.as_ref()) {
                             metrics_targets = metrics_maintenance_targets(&snapshot, metrics_root)?;
                             let roots = with_node(&node, NodeStore::workspace_roots)?;
                             let mut next = AllAccessible::discover(&snapshot, signer.verifying_key(), roots)?;
@@ -1216,7 +1220,7 @@ fn node_session(
                     result = async {
                         store.refresh()?;
                         let snapshot = store.snapshot()?;
-                        if previous_snapshot.as_ref().is_none_or(|previous| snapshot.changes_since(previous) != StoreChanges::NONE) {
+                        if discovery_due(&snapshot, previous_snapshot.as_ref()) {
                             metrics_targets = metrics_maintenance_targets(&snapshot, metrics_root)?;
                             let next = AllAccessible::discover(&snapshot, signer.verifying_key(),
                                 with_node(&node, NodeStore::workspace_roots)?)?;

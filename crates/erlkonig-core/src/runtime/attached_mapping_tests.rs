@@ -1,7 +1,7 @@
 //! CPU-only in-memory tests of the driver shared by both service modes.
 //! No Runtime startup, peer, filesystem, environment, credentials or keychain.
 
-use super::{maintenance_driver, AllAccessible, Event, Target};
+use super::{maintenance_driver, AllAccessible, Event, Target, discovery_due};
 use ed25519_dalek::SigningKey;
 use faculties::archive_bm25::ArchiveTextBm25Mapping;
 use faculties::schemas::blockdag::content_fact;
@@ -91,4 +91,136 @@ fn registered_archive_mapping_does_not_bypass_parent_read_admission() {
     assert!(selected.denied.contains(&archive.handle()));
     assert!(!selected.maintenance.contains(&archive.handle()));
     assert!(!selected.maintenance.contains(&index.handle()));
+}
+
+#[test]
+fn attachment_discovery_retargets_maintenance_on_store_changes() {
+    use triblespace::core::collection::{CollectionRead, attached_to, grant_collection_read};
+    use triblespace::core::repo::{BlobStoreGet, BlobStorePut, CapabilityProofStore};
+    use triblespace::prelude::{TribleSet, blobencodings::SimpleArchive};
+
+    let host = SigningKey::from_bytes(&[85; 32]);
+    let owner = SigningKey::from_bytes(&[86; 32]);
+    let mut store = MemoryRepo::for_host(host.verifying_key());
+    let visible = store
+        .collection(
+            "public fixture",
+            CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open),
+        )
+        .unwrap();
+    let denied = store
+        .collection(
+            "denied fixture",
+            faculties::collection_names::private_policy(owner.verifying_key()),
+        )
+        .unwrap();
+    store
+        .commit(visible, &host, entity! { metadata::name: "initial" })
+        .unwrap();
+    let index = store.attach::<SuccinctArchiveBlob>(visible, ()).unwrap();
+
+    let mut remote = MemoryRepo::for_host(owner.verifying_key());
+    let invited = remote
+        .collection(
+            "invited fixture",
+            faculties::collection_names::private_policy(owner.verifying_key()),
+        )
+        .unwrap();
+    let proof =
+        grant_collection_read(&mut remote, invited.handle(), &owner, host.verifying_key()).unwrap();
+    let descriptor: TribleSet = remote.snapshot().unwrap().get(invited.handle()).unwrap();
+    store.insert_proof(proof).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut driver = maintenance_driver([]).unwrap();
+    let mut previous = None;
+    let mut poll = |store: &mut MemoryRepo| {
+        let snapshot = store.snapshot().unwrap();
+        let selected = discovery_due(&snapshot, previous.as_ref()).then(|| {
+            let selected = AllAccessible::discover(&snapshot, host.verifying_key(), []).unwrap();
+            let mut expected = selected.sync.clone();
+            for root in &selected.sync {
+                expected.extend(
+                    attached_to(&snapshot, *root)
+                        .unwrap()
+                        .into_iter()
+                        .map(|a| a.handle),
+                );
+            }
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(selected.maintenance, expected);
+            driver.retarget(selected.maintenance.iter().copied().map(Target::Handle));
+            selected
+        });
+        previous = Some(snapshot);
+        selected
+    };
+
+    let initial = poll(&mut store).unwrap();
+    assert_eq!(initial.sync, [visible.handle()]);
+    assert_eq!(initial.maintenance, [visible.handle()]);
+    assert_eq!(initial.pending.len(), 1);
+    assert_eq!(
+        store.snapshot().unwrap().collections().unwrap(),
+        [visible.handle()]
+    );
+    assert!(poll(&mut store).is_none());
+
+    assert_eq!(
+        store.put::<SimpleArchive, _>(descriptor).unwrap(),
+        invited.handle()
+    );
+    let descriptor_arrival = poll(&mut store).unwrap();
+    assert_eq!(descriptor_arrival.sync.len(), 2);
+    assert!(descriptor_arrival.sync.contains(&invited.handle()));
+    assert_eq!(descriptor_arrival.maintenance, descriptor_arrival.sync);
+    assert!(descriptor_arrival.pending.is_empty());
+    assert_eq!(
+        store.snapshot().unwrap().collections().unwrap(),
+        [visible.handle()]
+    );
+
+    store
+        .commit(denied, &owner, entity! { metadata::name: "unrelated" })
+        .unwrap();
+    let unrelated = poll(&mut store).unwrap();
+    assert_eq!(unrelated.sync, descriptor_arrival.sync);
+    assert_eq!(unrelated.maintenance, descriptor_arrival.maintenance);
+    assert_eq!(unrelated.denied, [denied.handle()]);
+    assert_eq!(store.snapshot().unwrap().collections().unwrap().len(), 2);
+    assert!(poll(&mut store).is_none());
+
+    runtime
+        .block_on(store.maintain_attached(index, &host))
+        .unwrap();
+    let first_map = poll(&mut store).unwrap();
+    assert_eq!(first_map.sync, unrelated.sync);
+    assert_eq!(first_map.maintenance.len(), 3);
+    assert!(first_map.maintenance.contains(&index.handle()));
+    assert_eq!(store.snapshot().unwrap().collections().unwrap().len(), 3);
+    store
+        .commit(visible, &host, entity! { metadata::name: "second" })
+        .unwrap();
+    assert_eq!(poll(&mut store).unwrap(), first_map);
+    let mut events = Vec::new();
+    let pass = runtime
+        .block_on(driver.tick(&mut store, &host, &mut |event| events.push(event)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pass.failures, 0, "{events:?}");
+    assert!(events.iter().any(|event| matches!(event,
+        Event::HopFinished { collection, publications, .. }
+            if *collection == index.handle() && publications.maps > 0)));
+    assert!(
+        store
+            .snapshot()
+            .unwrap()
+            .attached(index)
+            .unwrap()
+            .residual()
+            .is_empty()
+    );
 }

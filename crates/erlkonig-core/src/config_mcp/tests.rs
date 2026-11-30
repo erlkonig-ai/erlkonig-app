@@ -425,6 +425,12 @@ fn sharing_read_only_enrolls_same_roots_and_reads_without_write_or_delegation() 
     // Native evidence acquisition and local enrollment did not copy member data.
     assert!(!call(&recipient.dispatch, "goals_list", json!({"workspace":local_id})).unwrap().contains("Shared evidence"));
     owner.replicate_to(&recipient, &original);
+    {
+        let mut guard = recipient.config.node.lock().unwrap();
+        let snapshot = guard.as_mut().unwrap().pile.snapshot().unwrap();
+        let goals = local.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID];
+        assert!(triblespace::core::collection::attached_to(&snapshot, goals).unwrap().is_empty());
+    }
     assert!(call(&recipient.dispatch, "goals_list", json!({"workspace":local_id})).unwrap().contains("Shared evidence"));
     assert!(call(&recipient.dispatch, "goals_add", json!({"workspace":local_id,"title":"Denied write"})).is_err());
     assert!(call(&recipient.dispatch, "erp_review", json!({"workspace":local_id,"month":"2026-09"})).is_ok());
