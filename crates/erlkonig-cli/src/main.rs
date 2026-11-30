@@ -45,7 +45,7 @@ fn run() -> Result<bool> {
         bail!("--data-dir must be an absolute path");
     }
     if args.command == command::Command::Serve {
-        serve::run(&Layout::application(dir)?)?;
+        serve::run(&Layout::application(dir)?, args.zooids)?;
         return Ok(true);
     }
     let url = args

@@ -1,7 +1,11 @@
 use anyhow::{Result, anyhow};
 use erlkonig_core::{
-    local_import::ImportAnswer, paths::Layout, pile_upgrade::StartupControl, protected_access,
-    runtime::Runtime, secret_entry::EntryAnswer,
+    local_import::ImportAnswer,
+    paths::Layout,
+    pile_upgrade::StartupControl,
+    protected_access,
+    runtime::{PlacementExecutor, Runtime},
+    secret_entry::EntryAnswer,
 };
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
@@ -9,8 +13,15 @@ use signal_hook::{
 };
 use std::{thread, time::Duration};
 
-pub fn run(layout: &Layout) -> Result<()> {
-    let control = StartupControl::new(false);
+pub fn run(layout: &Layout, zooids: Option<crate::command::Zooids>) -> Result<()> {
+    let mut control = StartupControl::new(false);
+    if let Some(zooids) = zooids {
+        control = control.with_placement_executor(PlacementExecutor::from_local_account(
+            &zooids.workspace,
+            zooids.workdir,
+            &zooids.provider,
+        )?);
+    }
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     let handle = signals.handle();
     let cancellation = control.clone();

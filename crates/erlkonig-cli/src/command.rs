@@ -10,6 +10,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
   erlkonig erp --help
   erlkonig --version
   erlkonig serve [--data-dir ABSOLUTE_PATH]
+      [--zooid-workspace ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH]
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig tools list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig call TOOL --url http://127.0.0.1:PORT/ [--workspace LABEL_OR_ID]
@@ -23,7 +24,10 @@ Without --workspace, an explicit JSON workspace argument is passed unchanged.
 Tools and schemas come from the owner; `tools list --output json` shows both.
 serve stays in the foreground until Ctrl-C or SIGTERM. It uses the same node,
 workspaces and locks as the desktop app. GUI prompts are unavailable; storage
-upgrades needing approval are refused. No command installs a daemon.";
+upgrades needing approval are refused. No command installs a daemon.
+The three --zooid-* options provision one Linux node to realise declarations
+addressed to its signing identity in an exact workspace revision. Provider
+credentials and launcher configuration come from the local service account.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -41,6 +45,13 @@ pub struct Args {
     pub workspace: Option<String>,
     pub json: Option<String>,
     pub output_json: bool,
+    pub zooids: Option<Zooids>,
+}
+
+pub struct Zooids {
+    pub workspace: String,
+    pub provider: String,
+    pub workdir: PathBuf,
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
@@ -61,12 +72,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                 workspace: None,
                 json: None,
                 output_json: false,
+                zooids: None,
             });
         }
         if word.starts_with('-') {
             if !matches!(
                 word,
                 "--data-dir" | "--url" | "--workspace" | "--json" | "--output"
+                    | "--zooid-workspace" | "--zooid-provider" | "--zooid-workdir"
             ) {
                 bail!("unknown option; use --help");
             }
@@ -110,6 +123,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         Some("json") => true,
         _ => bail!("--output supports json"),
     };
+    let zooids = match (
+        text("--zooid-workspace")?,
+        text("--zooid-provider")?,
+        options.remove("--zooid-workdir"),
+    ) {
+        (None, None, None) => None,
+        (Some(workspace), Some(provider), Some(workdir)) if command == Command::Serve => Some(Zooids {
+            workspace,
+            provider,
+            workdir: workdir.into(),
+        }),
+        _ => bail!("serve requires all three --zooid-* options to provision placement"),
+    };
     if !matches!(command, Command::Call(_)) && (workspace.is_some() || json.is_some()) {
         bail!("--workspace and --json apply only to call");
     }
@@ -123,6 +149,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         workspace,
         json,
         output_json,
+        zooids,
     })
 }
 
@@ -245,6 +272,7 @@ mod tests {
         assert_eq!(args(&["serve"]).unwrap().command, Command::Serve);
         for words in [
             vec!["serve", "--url", "http://127.0.0.1:1/"],
+            vec!["serve", "--zooid-workspace", "workspace"],
             vec!["tools", "list", "--workspace", "x"],
             vec!["call", "knowledge_list", "--json", "{}", "--json", "{}"],
             vec!["daemon"],
@@ -264,6 +292,21 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.workspace.as_deref(), Some("My work"));
         assert!(parsed.output_json);
+
+        let options = [
+            "--zooid-workspace",
+            "workspace",
+            "--zooid-provider",
+            "codex",
+            "--zooid-workdir",
+            "/work",
+        ];
+        let parsed = args(&[&["serve"][..], &options].concat()).unwrap();
+        let zooids = parsed.zooids.unwrap();
+        assert_eq!(zooids.workspace, "workspace");
+        assert_eq!(zooids.provider, "codex");
+        assert_eq!(zooids.workdir, PathBuf::from("/work"));
+        assert!(args(&[&["tools", "list"][..], &options].concat()).is_err());
     }
     #[test]
     fn ambiguous_labels_and_id_label_collisions_refuse_selection() {

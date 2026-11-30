@@ -36,6 +36,9 @@ use triblespace::core::{
 use triblespace_net::peer::{Peer, PeerConfig};
 use triblespace_net::reconcile::{CLIMB_STEP_BYTES, Hydration, ReplicationMode, climb};
 
+mod placement;
+pub use placement::PlacementExecutor;
+
 pub(crate) type SharedNode = Arc<Mutex<Option<NodeStore>>>;
 type ResourceCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
@@ -250,6 +253,21 @@ impl Runtime {
             "erlkonig-endpoint-{}.lock",
             hex::encode(binding.signer)
         ));
+        let placements = if let Some(executor) = control.placement_executor() {
+            let binding = app.binding.clone();
+            let node = app.node.clone();
+            let state = app.status.clone();
+            let stop = app.stop.subscribe();
+            let (refresh, observe) = watch::channel(());
+            app.workers.push(
+                thread::Builder::new()
+                    .name("erlkonig-zooids".into())
+                    .spawn(move || placement::run(executor, binding, node, state, stop, observe))?,
+            );
+            Some(refresh)
+        } else {
+            None
+        };
         app.workers.push(
             thread::Builder::new()
                 .name("erlkonig-controller".into())
@@ -267,6 +285,7 @@ impl Runtime {
                         guard,
                         fd_diagnostics,
                         viewer_interests,
+                        placements,
                     );
                     if let Err(error) = &result {
                         update(&state, |s| {
@@ -580,6 +599,7 @@ fn controller(
     guard: ResourceCheck,
     fd_diagnostics: Arc<Diagnostics>,
     viewer_interests: crate::faculties_browser::ViewerInterests,
+    placements: Option<watch::Sender<()>>,
 ) -> Result<()> {
     let (reports, receiver) = mpsc::channel();
     let mut last_fd_sample = Instant::now() - Duration::from_secs(1);
@@ -607,6 +627,10 @@ fn controller(
                 if let Some(task) = &task {
                     task.cancel(StopCause::guard(&error), &status, &node);
                 }
+            } else if let Some(placements) = &placements {
+                // Observation and launcher calls run off the service controller.
+                // Coalesce refreshes while the workspace executor is busy.
+                placements.send_replace(());
             }
             last_guard = Instant::now();
         }

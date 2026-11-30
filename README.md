@@ -15,6 +15,21 @@ Toolchain and platform requirements are recorded in `ci/source-inputs.json`.
 [Run the headless owner in a rootless Podman pod](container/README.md) to give
 a sandboxed AI client access to a dedicated node.
 
+On Linux, a headless node can realise zooid declarations addressed to its
+signing identity. Use the exact current revision of a trusted workspace and
+the local service account's provider.
+
+```sh
+erlkonig serve --zooid-workspace WORKSPACE_ID --zooid-provider PROVIDER \
+  --zooid-workdir /absolute/path
+```
+
+The node needs a compatible installed `zooid` and `faculties` cohort and write
+access to the workspace's Spawn, Archive, Relations and Message collections.
+An accepted run records the explicit declaration it realises. A recorded
+realisation prevents another initial context for that declaration. The
+provider's existing settlement and rollover paths own subsequent contexts.
+
 The desktop shells share their UI and backend with the crates in this workspace.
 Desktop packaging targets macOS ARM64 and Linux x86-64 and ARM64.
 The [Rust iOS client](ios/README.md) runs a foreground replica with

@@ -58,6 +58,7 @@ pub struct StartupControl {
     cancelled: Arc<AtomicBool>,
     state: Arc<Mutex<StartupState>>,
     interactive: bool,
+    placement_executor: Option<crate::runtime::PlacementExecutor>,
 }
 
 impl StartupControl {
@@ -71,7 +72,17 @@ impl StartupControl {
                 locator_published: false,
             })),
             interactive,
+            placement_executor: None,
         }
+    }
+
+    pub fn with_placement_executor(mut self, executor: crate::runtime::PlacementExecutor) -> Self {
+        self.placement_executor = Some(executor);
+        self
+    }
+
+    pub(crate) fn placement_executor(&self) -> Option<crate::runtime::PlacementExecutor> {
+        self.placement_executor.clone()
     }
 
     pub fn cancel(&self) {

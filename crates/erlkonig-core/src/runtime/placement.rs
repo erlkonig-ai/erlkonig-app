@@ -1,0 +1,253 @@
+//! A locally provisioned executor for one exact workspace.
+
+use super::{SharedNode, with_node};
+use crate::{config::NodeBinding, status::Status};
+use anyhow::{Context, Result, ensure};
+use ed25519_dalek::VerifyingKey;
+use faculties::spawn::{
+    CoverWish, LaunchConfig, Launcher, Provider, RealiseRequest, Realised, Refusal, Spawn,
+    Standing, SystemdLauncher,
+};
+use faculties::storage::Storage;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+use triblespace::core::id::Id;
+use triblespace::core::repo::SnapshotSource;
+use triblespace::prelude::IntoInline;
+
+/// Only the node operator supplies this binding. A replicated placement
+/// cannot choose a local command, account, working directory or workspace.
+#[derive(Clone)]
+pub struct PlacementExecutor {
+    workspace: Id,
+    workdir: PathBuf,
+    provider: Provider,
+    launch: LaunchConfig,
+    launcher: Arc<dyn Launcher>,
+    #[cfg(test)]
+    renderer: Option<Arc<dyn faculties::spawn::Renderer>>,
+}
+
+impl PlacementExecutor {
+    pub fn from_local_account(workspace: &str, workdir: PathBuf, provider: &str) -> Result<Self> {
+        ensure!(
+            cfg!(target_os = "linux"),
+            "the zooid executor requires Linux systemd"
+        );
+        let workspace = Id::from_hex(workspace)
+            .context("zooid executor needs an exact workspace revision ID")?;
+        Self::new(
+            workspace,
+            workdir,
+            Provider::parse(provider)?,
+            LaunchConfig::from_home_env()?,
+        )
+    }
+
+    pub fn new(
+        workspace: Id,
+        workdir: PathBuf,
+        provider: Provider,
+        mut launch: LaunchConfig,
+    ) -> Result<Self> {
+        ensure!(
+            workdir.is_absolute() && workdir.is_dir(),
+            "zooid executor needs an existing absolute working directory"
+        );
+        ensure!(
+            provider != Provider::Auto,
+            "zooid executor needs one locally configured provider"
+        );
+        // The workspace supplies the full role map. A separate colony route
+        // file may refer to a different pile or to unselected roles.
+        launch.colony_env = None;
+        Ok(Self {
+            workspace,
+            workdir,
+            provider,
+            launch,
+            launcher: Arc::new(SystemdLauncher),
+            #[cfg(test)]
+            renderer: None,
+        })
+    }
+
+    fn open(&self, node: &SharedNode, binding: &NodeBinding) -> Result<Storage> {
+        let signer = VerifyingKey::from_bytes(&binding.signer)?;
+        let workspace = with_node(node, |node| {
+            node.config()?
+                .workspace(self.workspace)?
+                .with_context(|| format!("zooid workspace {:X} is unavailable", self.workspace))
+        })?;
+        Ok(
+            Storage::shared_local(binding.pile.clone(), Some(binding.key.clone())).with_workspace(
+                faculties::workspace::Workspace {
+                    id: workspace.id,
+                    anchor: workspace.anchor,
+                    label: workspace.label,
+                    routes: workspace.routes,
+                },
+                signer,
+            ),
+        )
+    }
+}
+
+pub(super) fn run(
+    provision: PlacementExecutor,
+    binding: NodeBinding,
+    node: SharedNode,
+    state: Arc<Mutex<Status>>,
+    mut stop: watch::Receiver<bool>,
+    mut refresh: watch::Receiver<()>,
+) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let result = (|| {
+        let signer = VerifyingKey::from_bytes(&binding.signer)?;
+        let storage = provision.open(&node, &binding)?;
+        let spawn =
+            Spawn::new(storage, provision.launch.clone()).with_launcher(provision.launcher.clone());
+        #[cfg(test)]
+        let spawn = match &provision.renderer {
+            Some(renderer) => spawn.with_renderer(renderer.clone()),
+            None => spawn,
+        };
+        let mut last_problem = None;
+        while runtime.block_on(async {
+            if *stop.borrow() {
+                return false;
+            }
+            tokio::select! {
+                biased;
+                _ = stop.changed() => false,
+                pending = refresh.changed() => pending.is_ok(),
+            }
+        }) {
+            let problem = observe(&spawn, &provision, signer.to_inline(), &stop, &state)
+                .err()
+                .map(|error| format!("{error:#}"));
+            if problem != last_problem {
+                if let Some(problem) = &problem {
+                    eprintln!("Zooid placement: {problem}");
+                }
+                super::update(&state, |status| {
+                    status.zooid_placement_problem = problem.clone()
+                });
+                last_problem = problem;
+            }
+        }
+        spawn.storage().close()
+    })();
+    if let Err(error) = &result {
+        eprintln!("Zooid placement worker: {error:#}");
+        super::update(&state, |status| {
+            status.zooid_placement_problem = Some(format!("{error:#}"))
+        });
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests;
+
+fn observe(
+    spawn: &Spawn,
+    provision: &PlacementExecutor,
+    host: faculties::spawn::HostKey,
+    stop: &watch::Receiver<bool>,
+    state: &Arc<Mutex<Status>>,
+) -> Result<()> {
+    let placed = spawn.placed(host)?;
+    if placed.here().next().is_some() {
+        let storage = spawn.storage();
+        let workspace = storage
+            .selected_workspace()
+            .context("missing zooid workspace binding")?;
+        storage.with_store(|store, signer, _| {
+            let snapshot = store.snapshot()?;
+            for (role, label) in [
+                (faculties::schemas::spawn::DEFAULT_SCOPE_ID, "Spawn"),
+                (faculties::schemas::blockdag::DEFAULT_SCOPE_ID, "Archive"),
+                (faculties::schemas::relations::DEFAULT_SCOPE_ID, "Relations"),
+                (faculties::schemas::message::DEFAULT_SCOPE_ID, "Message"),
+            ] {
+                let root = *workspace
+                    .routes
+                    .get(&role)
+                    .with_context(|| format!("zooid workspace has no {label} route"))?;
+                faculties::collection_names::open_workspace_write_in(
+                    &snapshot,
+                    signer.verifying_key(),
+                    root,
+                )
+                .with_context(|| format!("zooid executor needs {label} WRITE"))?;
+            }
+            Ok(())
+        })?;
+    }
+    let mut problems = Vec::new();
+    for zooid in &placed.zooids {
+        if *stop.borrow() {
+            break;
+        }
+        let placement = match &zooid.standing {
+            Standing::Here(placement) => placement,
+            Standing::Nothing { reason } => {
+                if zooid.heads.iter().any(|head| head.host.contains(&host)) {
+                    problems.push(format!("zooid {:x}: {reason}", zooid.zooid));
+                }
+                continue;
+            }
+        };
+        let request = RealiseRequest {
+            name: placement.name.clone(),
+            workdir: Some(provision.workdir.clone()),
+            effort: None,
+            provider: Some(provision.provider),
+            cover: CoverWish::default(),
+            resident: false,
+            spawner: None,
+            declaration: Some(placement.declaration),
+            first_only: true,
+        };
+        match spawn.realise(&request) {
+            Ok(Realised::Started(run)) => {
+                eprintln!(
+                    "Zooid {} started run {:x} in {}.",
+                    run.name, run.run, run.unit
+                );
+                for warning in &run.warnings {
+                    eprintln!("Zooid {}: {warning}", run.name);
+                }
+                super::update(state, |status| {
+                    status.last_zooid_start = Some(crate::status::ZooidStart {
+                        name: run.name.clone(),
+                        declaration: run.realises.map(|id| format!("{id:x}")),
+                        run: format!("{:x}", run.run),
+                        unit: run.unit.clone(),
+                        resumes: run.resumes.map(|id| format!("{id:x}")),
+                        warnings: run.warnings.clone(),
+                    });
+                });
+                if run.realises != Some(placement.declaration) {
+                    problems.push(format!(
+                        "run {:x} started without the expected declaration {:x}",
+                        run.run, placement.declaration,
+                    ));
+                }
+            }
+            Ok(Realised::Refused(Refusal::BindsModel(model))) => problems.push(format!(
+                "declaration {:x} binds model {model:x}, which this provider executor cannot run",
+                placement.declaration,
+            )),
+            Ok(Realised::Refused(_)) => {}
+            Err(error) => problems.push(format!(
+                "declaration {:x}: {error:#}",
+                placement.declaration
+            )),
+        }
+    }
+    ensure!(problems.is_empty(), "{}", problems.join("\n"));
+    Ok(())
+}

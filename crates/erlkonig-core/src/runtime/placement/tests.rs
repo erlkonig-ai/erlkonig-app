@@ -1,0 +1,550 @@
+use super::*;
+use crate::runtime::Runtime;
+use crate::{
+    init,
+    node_store::{NodeSettings, NodeStore},
+    paths::Layout,
+    pile_upgrade::StartupControl,
+};
+use anyhow::bail;
+use ed25519_dalek::SigningKey;
+use faculties::orient::WakeTint;
+use faculties::relations::{ProfileInput, person_fragment};
+use faculties::schemas::{archive_v3, blockdag, relations, spawn as schema};
+use faculties::spawn::{
+    DeclareWish, DespawnRequest, Exit, Place, PlaceWish, Renderer, SettleRequest, SpawnRequest,
+    UnitSpec, WaiterSpec,
+};
+use std::{
+    path::Path,
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
+};
+use triblespace::core::collection::{
+    AdmissionPolicy, CollectionPolicy, CollectionRead, CollectionRecord, CollectionRecordSelector,
+    CollectionStoreExt,
+};
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+use triblespace::prelude::*;
+
+const PUBLISHER: &str = "Fixture publisher";
+
+#[derive(Default)]
+struct FixtureLauncher {
+    starts: Mutex<Vec<(String, String)>>,
+    child: Mutex<Option<Child>>,
+}
+
+impl Launcher for FixtureLauncher {
+    fn start(&self, unit: &UnitSpec) -> Result<()> {
+        let mut command = Command::new("/bin/bash");
+        command
+            .arg(&unit.script)
+            .current_dir(&unit.workdir)
+            .env_clear();
+        if unit.unit == faculties::spawn::unit_for("fixture-active") {
+            let mut active = self.child.lock().unwrap();
+            ensure!(
+                active.is_none(),
+                "fixture launcher received a duplicate active unit"
+            );
+            *active = Some(command.spawn()?);
+            self.starts
+                .lock()
+                .unwrap()
+                .push((unit.unit.clone(), String::new()));
+            return Ok(());
+        }
+        let output = command.output()?;
+        ensure!(
+            output.status.success(),
+            "fixture executor failed: {:?}",
+            output
+        );
+        self.starts
+            .lock()
+            .unwrap()
+            .push((unit.unit.clone(), String::from_utf8(output.stdout)?));
+        Ok(())
+    }
+
+    fn start_waiter(&self, _: &WaiterSpec) -> Result<()> {
+        bail!("fixture executor does not roll over")
+    }
+
+    fn state(&self, unit: &str) -> Result<String> {
+        if unit == faculties::spawn::unit_for("fixture-active") {
+            if let Some(child) = self.child.lock().unwrap().as_mut() {
+                if child.try_wait()?.is_none() {
+                    return Ok("active".into());
+                }
+            }
+        }
+        Ok("inactive".into())
+    }
+}
+
+impl Drop for FixtureLauncher {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.get_mut().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct FixtureWake;
+
+impl Renderer for FixtureWake {
+    fn tint(&self, _: &Storage, _: &str) -> Result<WakeTint> {
+        Ok(WakeTint::default())
+    }
+
+    fn wake(&self, _: &Storage, _: Option<&WakeTint>, _: usize, _: Option<Id>) -> Result<String> {
+        Ok("Synthetic wake for the fixture executor.".into())
+    }
+}
+
+struct Scratch {
+    layout: Layout,
+    signer: SigningKey,
+    provision: PlacementExecutor,
+    launcher: Arc<FixtureLauncher>,
+}
+
+impl Scratch {
+    fn configure(
+        layout: Layout,
+        signer: SigningKey,
+        policy: CollectionPolicy,
+        person: Id,
+        history: &Fragment,
+        sync_enabled: bool,
+    ) -> Result<Self> {
+        let mut node = NodeStore::open(&layout.default_pile(), signer.clone())?;
+        let view = node.config()?;
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                sync_enabled,
+                maintenance_enabled: sync_enabled,
+            },
+        )?;
+        let mut workspace = crate::workspace::Workspace::new("Placement fixture");
+        let spawn = node.pile.collection("spawn", policy.clone())?;
+        let archive = node.pile.collection("archive", policy.clone())?;
+        let relations = node.pile.collection("relations", policy.clone())?;
+        let messages = node.pile.collection("message", policy)?;
+        workspace
+            .routes
+            .insert(schema::DEFAULT_SCOPE_ID, spawn.handle());
+        workspace
+            .routes
+            .insert(blockdag::DEFAULT_SCOPE_ID, archive.handle());
+        workspace
+            .routes
+            .insert(relations::DEFAULT_SCOPE_ID, relations.handle());
+        workspace.routes.insert(
+            faculties::schemas::message::DEFAULT_SCOPE_ID,
+            messages.handle(),
+        );
+        node.pile.commit(archive, &signer, history.clone())?;
+        let (profile, _, _) = person_fragment(
+            person,
+            ProfileInput {
+                label: PUBLISHER.into(),
+                ..Default::default()
+            },
+        )?;
+        node.pile.commit(relations, &signer, profile)?;
+        // These are direct fixture writes. Ordinary publishers keep their
+        // own attachments usable as part of the Faculty write.
+        let upkeep = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        for root in [archive, relations] {
+            upkeep.block_on(faculties::storage::ensure_downstream(
+                &mut node.pile,
+                root,
+                &signer,
+            ))?;
+        }
+        let view = node.config()?;
+        workspace.id = node.put_workspace(&view, &workspace)?;
+        node.close()?;
+
+        let mut launch = LaunchConfig::under_home(&layout.dir);
+        launch.faculties = "/bin/true".into();
+        launch.local = Some(vec![
+            "/usr/bin/printf".into(),
+            "fixture resume=%s\\n".into(),
+            "{resume}".into(),
+        ]);
+        let mut provision =
+            PlacementExecutor::new(workspace.id, layout.dir.clone(), Provider::Local, launch)?;
+        let launcher = Arc::new(FixtureLauncher::default());
+        provision.launcher = launcher.clone();
+        provision.renderer = Some(Arc::new(FixtureWake));
+        Ok(Self {
+            layout,
+            signer,
+            provision,
+            launcher,
+        })
+    }
+
+    fn fixture_spawn(&self) -> Result<Spawn> {
+        let node = NodeStore::open(&self.layout.default_pile(), self.signer.clone())?;
+        let binding = NodeBinding {
+            pile: self.layout.default_pile(),
+            key: self.layout.default_key(),
+            signer: self.signer.verifying_key().to_bytes(),
+        };
+        let shared = Arc::new(Mutex::new(Some(node)));
+        let storage = self.provision.open(&shared, &binding);
+        shared.lock().unwrap().take().unwrap().close()?;
+        Ok(
+            Spawn::new(storage?, self.provision.launch.clone())
+                .with_launcher(self.launcher.clone()),
+        )
+    }
+
+    fn start(&self) -> Result<Runtime> {
+        let control = StartupControl::new(false).with_placement_executor(self.provision.clone());
+        Runtime::start_controlled_with_guard(&self.layout, &control, Arc::new(|| Ok(())))
+    }
+}
+
+fn publish(spawn: &Spawn, name: &str, place: PlaceWish) -> Result<faculties::spawn::Spawned> {
+    spawn.spawn(&SpawnRequest {
+        name: Some(name.into()),
+        brief: Some(format!("Non-model fixture {name}")),
+        spawner: PUBLISHER.into(),
+        place,
+        declare: DeclareWish::default(),
+    })
+}
+
+fn wait_for_start(runtime: &Runtime) -> crate::status::ZooidStart {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = runtime.status();
+        if let Some(started) = status.last_zooid_start {
+            return started;
+        }
+        assert!(Instant::now() < deadline, "placement timed out: {status:?}");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn exact_workspace_with_read_only_archive_starts_nothing() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let mut fixture = Scratch::configure(
+        layout,
+        signer,
+        policy,
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let root = node.pile.collection(
+        "read-only archive",
+        CollectionPolicy::new(
+            AdmissionPolicy::Open,
+            AdmissionPolicy::direct(SigningKey::from_bytes(&[24; 32]).verifying_key()),
+        ),
+    )?;
+    let config = node.config()?;
+    let mut workspace = config.workspace(fixture.provision.workspace)?.unwrap();
+    workspace
+        .routes
+        .insert(blockdag::DEFAULT_SCOPE_ID, root.handle());
+    fixture.provision.workspace = node.put_workspace(&config, &workspace)?;
+    node.close()?;
+
+    let publisher = fixture.fixture_spawn()?;
+    let intent = publish(&publisher, "fixture-read-only", PlaceWish::Here)?;
+    let mut runtime = fixture.start()?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let status = runtime.status();
+        if status
+            .zooid_placement_problem
+            .as_deref()
+            .is_some_and(|error| error.contains("Archive WRITE"))
+        {
+            assert!(status.last_zooid_start.is_none());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "placement did not report missing WRITE: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(publisher.show(&intent.name)?.runs.is_empty());
+    assert!(fixture.launcher.starts.lock().unwrap().is_empty());
+    runtime.finish()?;
+    publisher.storage().close()?;
+    Ok(())
+}
+
+fn archived_tail(name: &str) -> Result<(Fragment, Id)> {
+    let context = genid();
+    let mut facts =
+        faculties::archive_v3::node(None, faculties::archive_v3::sense("Earlier fixture input"))?;
+    let tail = facts.root().unwrap();
+    let witness = faculties::archive_v3::witness(genid().id, tail)?;
+    let occurrence =
+        faculties::archive_v3::occurrence(witness.root().unwrap(), Default::default())?;
+    let occurrence_id = occurrence.root().unwrap();
+    facts += witness;
+    facts += occurrence;
+    facts += entity! { &context @ archive_v3::context::zooid: name.to_owned() };
+    facts += entity! { ExclusiveId::force_ref(&occurrence_id) @ archive_v3::context::in_context: context.id };
+    Ok((facts, tail))
+}
+
+fn scratch_identity(root: &Path) -> Result<(Layout, SigningKey)> {
+    std::fs::create_dir(root)?;
+    let layout = Layout::new(root);
+    let signer = init::prepare(&layout.bootstrap()).map_err(anyhow::Error::msg)?;
+    Ok((layout, signer))
+}
+
+#[test]
+fn local_default_and_explicit_key_use_one_declaration_and_one_initial_context() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
+    let host = signer.verifying_key().to_inline();
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let fixture = Scratch::configure(
+        layout,
+        signer,
+        policy,
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+    let publisher = fixture.fixture_spawn()?;
+    let here = publish(&publisher, "fixture-here", PlaceWish::Here)?;
+    let explicit = publish(&publisher, "fixture-here", PlaceWish::At(Place::Host(host)))?;
+    assert_eq!(here.declaring.declaration, explicit.declaring.declaration);
+    assert_eq!(here.declaring.place, Place::Host(host));
+    assert!(publisher.show(&here.name)?.runs.is_empty());
+    let rested = publish(&publisher, "fixture-rested-here", PlaceWish::Here)?;
+    publisher.despawn(&DespawnRequest {
+        name: rested.name.clone(),
+        persona: PUBLISHER.into(),
+        report: None,
+        reason: None,
+    })?;
+    assert!(fixture.launcher.starts.lock().unwrap().is_empty());
+    publisher.storage().close()?;
+    let mut runtime = fixture.start()?;
+    let start = wait_for_start(&runtime);
+    assert_eq!(
+        start.declaration,
+        Some(format!("{:x}", here.declaring.declaration))
+    );
+    runtime.finish()?;
+
+    // A restart forgets all node-process state. The signed run observation
+    // still prevents launching the same initial context again.
+    let mut runtime = fixture.start()?;
+    thread::sleep(Duration::from_millis(2200));
+    assert!(runtime.status().zooid_placement_problem.is_none());
+    assert_eq!(fixture.launcher.starts.lock().unwrap().len(), 1);
+    runtime.finish()?;
+    let publisher = fixture.fixture_spawn()?;
+    let rested = publisher.show(&rested.name)?;
+    assert!(rested.runs.is_empty());
+    assert_eq!(rested.declared.heads[0].single_place()?, Place::Rest);
+    publisher.storage().close()?;
+    Ok(())
+}
+
+#[test]
+fn synced_declaration_starts_once_on_the_receiving_node() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (a_layout, a_key) = scratch_identity(&directory.path().join("publisher"))?;
+    let (b_layout, b_key) = scratch_identity(&directory.path().join("receiver"))?;
+    let other_key = SigningKey::from_bytes(&[23; 32]);
+    let roots = AdmissionPolicy::quorum([a_key.verifying_key(), b_key.verifying_key()], 1, None)?;
+    let policy = CollectionPolicy::new(roots.clone(), roots);
+    let person = genid().id;
+    let name = "fixture-remote";
+    let (history, tail) = archived_tail(name)?;
+    let a = Scratch::configure(a_layout, a_key, policy.clone(), person, &history, true)?;
+    let b = Scratch::configure(b_layout, b_key, policy, person, &history, true)?;
+    let publisher = a.fixture_spawn()?;
+    let b_host = b.signer.verifying_key().to_inline();
+    let expected = publish(&publisher, name, PlaceWish::At(Place::Host(b_host)))?;
+    let elsewhere = PlaceWish::At(Place::Host(other_key.verifying_key().to_inline()));
+    let wrong = publish(&publisher, "fixture-wrong-host", elsewhere)?;
+    let rest = publish(&publisher, "fixture-at-rest", elsewhere)?;
+    publisher.despawn(&DespawnRequest {
+        name: rest.name.clone(),
+        persona: PUBLISHER.into(),
+        report: None,
+        reason: None,
+    })?;
+    for row in [&expected, &wrong, &rest] {
+        assert!(publisher.show(&row.name)?.runs.is_empty());
+    }
+    assert!(a.launcher.starts.lock().unwrap().is_empty());
+    let receiver = b.fixture_spawn()?;
+    assert!(
+        receiver.placed(b_host)?.zooids.is_empty(),
+        "nothing is preseeded in Spawn"
+    );
+    receiver.storage().close()?;
+
+    let mut source = a.start()?;
+    let mut target = b.start()?;
+    let start = wait_for_start(&target);
+    eprintln!(
+        "scratch sync sockets: publisher {:?}, receiver {:?}",
+        source.status().node.bound_sockets,
+        target.status().node.bound_sockets,
+    );
+    assert_eq!(
+        start.declaration,
+        Some(format!("{:x}", expected.declaring.declaration))
+    );
+    assert_eq!(start.resumes, Some(format!("{tail:x}")));
+    assert_eq!(
+        b.launcher.starts.lock().unwrap()[0].1.trim(),
+        format!("fixture resume={tail:x}")
+    );
+
+    // Realization replicates back, and the sender still starts nothing.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let runs = publisher.show(name)?.runs;
+        if let [run] = runs.as_slice() {
+            assert_eq!(format!("{:x}", run.id), start.run);
+            assert_eq!(run.realises, [expected.declaring.declaration]);
+            assert_eq!(run.resumes, [tail]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "realization did not sync back");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let run = Id::from_hex(&start.run).unwrap();
+    assert_run_signer(&publisher, run, b.signer.verifying_key())?;
+    publisher.storage().close()?;
+
+    let receiver = b.fixture_spawn()?;
+    assert!(receiver.show(&wrong.name)?.runs.is_empty());
+    let rested = receiver.show(&rest.name)?;
+    assert!(rested.runs.is_empty());
+    assert_eq!(rested.declared.heads[0].single_place()?, Place::Rest);
+    receiver.storage().close()?;
+    thread::sleep(Duration::from_millis(2200));
+    assert!(a.launcher.starts.lock().unwrap().is_empty());
+    assert_eq!(b.launcher.starts.lock().unwrap().len(), 1);
+    assert!(target.status().zooid_placement_problem.is_none());
+    target.finish()?;
+    source.finish()?;
+    Ok(())
+}
+
+fn assert_run_signer(spawn: &Spawn, run: Id, signer: VerifyingKey) -> Result<()> {
+    use faculties::schemas::spawn::spawn as attrs;
+    use triblespace::prelude::blobencodings::SimpleArchive;
+
+    spawn.storage().with_store(|store, _, _| {
+        let root = spawn.storage().collection_routes().unwrap()[&schema::DEFAULT_SCOPE_ID];
+        let selection = [CollectionRecordSelector::Collection(root)]
+            .into_iter()
+            .collect();
+        let snapshot = store.snapshot()?;
+        let mut signers = Vec::new();
+        for record in snapshot.select_records(&selection)? {
+            let CollectionRecord::Commit(commit) = record else {
+                continue;
+            };
+            let facts: TribleSet = BlobStoreGet::get(
+                &snapshot,
+                inlineencodings::Handle::<SimpleArchive>::from_hash(commit.data()),
+            )?;
+            if exists!(pattern!(&facts, [{ run @ attrs::realises: _?declaration }])) {
+                commit.verify_strict()?;
+                signers.push(commit.public_key());
+            }
+        }
+        assert_eq!(signers, [signer.to_inline()]);
+        Ok(())
+    })
+}
+
+#[test]
+fn rest_admits_no_successor_and_leaves_the_active_child_to_finish() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let mut fixture = Scratch::configure(
+        layout,
+        signer,
+        policy,
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+    let release = fixture.layout.dir.join("release");
+    fixture.provision.launch.local = Some(vec![
+        "/bin/bash".into(),
+        "-c".into(),
+        "until test -e \"$1\"; do sleep 0.02; done".into(),
+        "fixture".into(),
+        release.to_str().unwrap().into(),
+    ]);
+
+    let publisher = fixture.fixture_spawn()?;
+    let declaration = publish(&publisher, "fixture-active", PlaceWish::Here)?;
+    let mut runtime = fixture.start()?;
+    let start = wait_for_start(&runtime);
+    assert_eq!(
+        start.declaration,
+        Some(format!("{:x}", declaration.declaring.declaration))
+    );
+    assert_eq!(fixture.launcher.state(&start.unit)?, "active");
+
+    let rested = publisher.despawn(&DespawnRequest {
+        name: declaration.name.clone(),
+        persona: PUBLISHER.into(),
+        report: None,
+        reason: None,
+    })?;
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(fixture.launcher.state(&start.unit)?, "active");
+    std::fs::write(&release, [])?;
+    let mut child = fixture.launcher.child.lock().unwrap().take().unwrap();
+    assert!(child.wait()?.success());
+    let run = Id::from_hex(&start.run).unwrap();
+    publisher.settle(&SettleRequest {
+        name: declaration.name.clone(),
+        run,
+        exit: Exit::from_systemd("exited", "0", "success"),
+        report: None,
+        usage: None,
+    })?;
+
+    thread::sleep(Duration::from_millis(1200));
+    let observed = publisher.show(&declaration.name)?;
+    assert_eq!(observed.declared.heads[0].id, rested.declaration);
+    assert_eq!(observed.runs.len(), 1);
+    assert!(observed.runs[0].ended());
+    assert_eq!(fixture.launcher.starts.lock().unwrap().len(), 1);
+    assert!(runtime.status().zooid_placement_problem.is_none());
+    publisher.storage().close()?;
+    runtime.finish()?;
+    Ok(())
+}

@@ -73,9 +73,23 @@ pub struct Status {
     pub metrics_problem: Option<String>,
     pub health_reporting_problem: Option<String>,
     pub sync_telemetry_problem: Option<String>,
+    /// Failure of the locally provisioned declaration executor.
+    pub zooid_placement_problem: Option<String>,
+    /// The last launch the executor observed. Presence does not imply liveness.
+    pub last_zooid_start: Option<ZooidStart>,
     /// Service-event persistence is separate from periodic counter samples.
     /// A successful sample must not erase a lost failure diagnostic.
     pub service_events_problem: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZooidStart {
+    pub name: String,
+    pub declaration: Option<String>,
+    pub run: String,
+    pub unit: String,
+    pub resumes: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 impl Status {
@@ -94,7 +108,7 @@ impl Status {
         if self.problem.is_some() || self.config_problem.is_some()
             || self.metrics_problem.is_some() || self.service_events_problem.is_some()
             || self.health_reporting_problem.is_some() || self.sync_telemetry_problem.is_some()
-            || self.node.problem.is_some()
+            || self.node.problem.is_some() || self.zooid_placement_problem.is_some()
         {
             Some("Attention needed")
         } else {
@@ -145,6 +159,9 @@ impl Status {
         }
         if let Some(problem) = &self.sync_telemetry_problem {
             text.push_str(&format!(" · sync telemetry could not be saved: {problem}"));
+        }
+        if let Some(problem) = &self.zooid_placement_problem {
+            text.push_str(&format!(" · Zooid placement: {problem}"));
         }
         if let Some(problem) = &self.service_events_problem {
             text.push_str(&format!(" · service diagnostics could not be saved: {problem}"));
