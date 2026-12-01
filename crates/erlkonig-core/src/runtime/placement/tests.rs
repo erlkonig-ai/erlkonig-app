@@ -46,7 +46,7 @@ fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() ->
     let alias = temp.path().join("current");
     symlink(&generation, &alias)?;
     let provision = PlacementExecutor::new(
-        genid(),
+        *genid(),
         temp.path().into(),
         Provider::Local,
         LaunchConfig::under_home(temp.path()),
@@ -69,7 +69,7 @@ fn provisioned_tools_refuse_missing_nonexecutable_or_relative_paths() -> Result<
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir()?;
     let provision = PlacementExecutor::new(
-        genid(),
+        *genid(),
         temp.path().into(),
         Provider::Local,
         LaunchConfig::under_home(temp.path()),
