@@ -30,6 +30,30 @@ An accepted run records the explicit declaration it realises. A recorded
 realisation prevents another initial context for that declaration. The
 provider's existing settlement and rollover paths own subsequent contexts.
 
+The Linux GUI can own that same executor, so a desktop node does not need a
+second headless sync owner. It remains off by default. Bind existing custody to
+the app with the normal `bind-node` command first, checking its expected public
+key. Then opt in explicitly at the local GUI launch boundary:
+
+```sh
+erlkonig bind-node --data-dir /absolute/app-data --pile /absolute/self.pile \
+  --key /absolute/signing.key --expect-public EXPECTED_PUBLIC_KEY
+erlkonig gui --data-dir /absolute/app-data \
+  --zooid-workspace WORKSPACE_ID --zooid-provider PROVIDER \
+  --zooid-workdir /absolute/work-root --zooid-tools /absolute/cohort-generation
+```
+
+All four `--zooid-*` options are required together. The tools directory must
+contain executable `zooid`, `faculties` and `secrets`; their canonical paths are
+fixed for this owner lifetime, instead of following active cohort aliases.
+Provider credentials and commands still come from the trusted local account.
+Replicated declarations cannot enable this executor or change its local
+workspace, provider policy or tool generation. The existing workspace WRITE
+checks and host-local path restrictions still apply. A missing workspace is
+reported by the placement worker without launching a child; a missing or
+mismatched bound key refuses node startup without creating a replacement key.
+This command does not edit a service, login item or cohort activation.
+
 The desktop shells share their UI and backend with the crates in this workspace.
 Desktop packaging targets macOS ARM64 and Linux x86-64 and ARM64.
 The [Rust iOS client](ios/README.md) runs a foreground replica with

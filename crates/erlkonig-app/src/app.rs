@@ -252,6 +252,7 @@ pub struct View {
 pub struct App<S: Shell> {
     pub shell: S,
     layout: Layout,
+    placement_executor: Option<erlkonig_core::runtime::PlacementExecutor>,
     runtime: Option<Runtime>,
     faculties_browser: Option<crate::faculties_browser::BrowserWindow>,
     open_faculties: bool,
@@ -337,6 +338,7 @@ impl<S: Shell> App<S> {
         App {
             shell,
             layout,
+            placement_executor: None,
             runtime: None,
             faculties_browser: None,
             open_faculties: false,
@@ -361,6 +363,15 @@ impl<S: Shell> App<S> {
             #[cfg(test)]
             test_url: None,
         }
+    }
+
+    /// Local shell provisioning; absent for ordinary launches and Mac callers.
+    pub fn with_placement_executor(
+        mut self,
+        executor: erlkonig_core::runtime::PlacementExecutor,
+    ) -> Self {
+        self.placement_executor = Some(executor);
+        self
     }
 
     /// The native menu for the platform's status item, built on first call.
@@ -396,7 +407,10 @@ impl<S: Shell> App<S> {
             self.problem = Some("Move Erlkonig to Applications, then open it again.".into());
         } else {
             let layout = self.layout.clone();
-            let control = StartupControl::new(true);
+            let mut control = StartupControl::new(true);
+            if let Some(executor) = &self.placement_executor {
+                control = control.with_placement_executor(executor.clone());
+            }
             let worker = control.clone();
             match std::thread::Builder::new().name("erlkonig-startup".into())
                 .spawn(move || Runtime::start_controlled(&layout, &worker).map_err(|error| format!("{error:#}")))
@@ -1467,6 +1481,234 @@ mod tests {
     fn app(shell: Fake) -> App<Fake> {
         let dir = std::env::temp_dir().join("erlkonig-app-tests-unused");
         App::new(shell, Layout::new(dir), Arc::new(AtomicBool::new(false)))
+    }
+
+    // These enter App::start, the same startup thread used by the Linux GUI,
+    // but do not poll client discovery, updates or native display/hardware.
+    // The tiny scratch node explicitly disables sync and maintenance.
+    #[cfg(target_os = "linux")]
+    struct GuiNode {
+        _temp: tempfile::TempDir,
+        bootstrap: erlkonig_core::config::Bootstrap,
+        public: String,
+        workspace: String,
+        tools: PathBuf,
+        workdir: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl GuiNode {
+        fn new() -> Self {
+            use erlkonig_core::{
+                init,
+                node_store::{NodeSettings, NodeStore},
+            };
+            use std::os::unix::fs::PermissionsExt;
+            let temp = tempfile::tempdir().unwrap();
+            let bootstrap = erlkonig_core::config::Bootstrap::new(&temp.path().join("custody"));
+            std::fs::create_dir(bootstrap.pile.parent().unwrap()).unwrap();
+            let signer = init::prepare(&bootstrap).unwrap();
+            let public = signer
+                .verifying_key()
+                .to_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let mut node = NodeStore::open(&bootstrap.pile, signer).unwrap();
+            let view = node.config().unwrap();
+            node.put_settings(
+                &view,
+                &NodeSettings {
+                    mcp_port: 0,
+                    sync_enabled: false,
+                    maintenance_enabled: false,
+                },
+            )
+            .unwrap();
+            let view = node.config().unwrap();
+            let workspace = format!("{:X}", node.create_workspace(&view, "GUI scratch").unwrap());
+            node.close().unwrap();
+            let tools = temp.path().join("tools");
+            let workdir = temp.path().join("work");
+            std::fs::create_dir(&tools).unwrap();
+            std::fs::create_dir(&workdir).unwrap();
+            for name in ["zooid", "faculties", "secrets"] {
+                let path = tools.join(name);
+                std::fs::write(&path, "#!/bin/sh\nexit 97\n").unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            Self {
+                _temp: temp,
+                bootstrap,
+                public,
+                workspace,
+                tools,
+                workdir,
+            }
+        }
+
+        fn bind(&self, data: &Path) {
+            // Use the ordinary operator command, including identity/settings
+            // validation and atomic locator publication, not a fixture alias.
+            assert!(
+                erlkonig_core::node_cli::run(&[
+                    "bind-node".into(),
+                    "--data-dir".into(),
+                    data.into(),
+                    "--pile".into(),
+                    self.bootstrap.pile.clone().into_os_string(),
+                    "--key".into(),
+                    self.bootstrap.key.clone().into_os_string(),
+                    "--expect-public".into(),
+                    self.public.clone().into(),
+                ])
+                .unwrap()
+            );
+        }
+
+        fn arguments(&self, data: &Path, workspace: &str) -> Vec<std::ffi::OsString> {
+            vec![
+                "gui".into(),
+                "--data-dir".into(),
+                data.into(),
+                "--zooid-workspace".into(),
+                workspace.into(),
+                "--zooid-provider".into(),
+                "local".into(),
+                "--zooid-workdir".into(),
+                self.workdir.clone().into_os_string(),
+                "--zooid-tools".into(),
+                self.tools.clone().into_os_string(),
+            ]
+        }
+
+        fn start(&self, data: &Path, workspace: &str) -> Result<Runtime, String> {
+            let startup = crate::gui_startup::GuiStartup::parse(&self.arguments(data, workspace))?
+                .expect("GUI startup");
+            let mut app = App::new(
+                Fake::default(),
+                startup.layout,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .with_placement_executor(startup.executor.expect("explicit provisioning"));
+            app.start();
+            // Join the actual startup worker directly: finish_startup_task
+            // would also discover the user's installed assistant clients.
+            app.startup_task
+                .take()
+                .expect("startup thread")
+                .join()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn gui_bound_owner_startup_preserves_identity_for_default_and_service_data_paths() {
+        let fixture = GuiNode::new();
+        // The two old service forms differ in app-data location, not in the
+        // custody identity selected by the new explicit locator.
+        for relative in [
+            "home/.local/share/erlkonig",
+            "home/.local/share/erlkonig/stars-owner",
+        ] {
+            let data = fixture._temp.path().join(relative);
+            fixture.bind(&data);
+            let locator = std::fs::read(data.join("node.json")).unwrap();
+            let key = std::fs::read(&fixture.bootstrap.key).unwrap();
+            let mut runtime = fixture.start(&data, &fixture.workspace).unwrap();
+            assert_eq!(runtime.binding().pile, fixture.bootstrap.pile);
+            assert_eq!(runtime.binding().key, fixture.bootstrap.key);
+            assert_eq!(
+                runtime.status().node_id.as_deref(),
+                Some(fixture.public.as_str())
+            );
+            assert!(runtime.status().running);
+            runtime.finish().unwrap();
+            assert_eq!(std::fs::read(data.join("node.json")).unwrap(), locator);
+            assert_eq!(std::fs::read(&fixture.bootstrap.key).unwrap(), key);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn gui_executor_missing_workspace_is_reported_by_the_actual_startup_worker() {
+        let fixture = GuiNode::new();
+        let data = fixture._temp.path().join("app");
+        fixture.bind(&data);
+        let mut missing = fixture.workspace.clone();
+        missing.replace_range(..1, if missing.starts_with('A') { "B" } else { "A" });
+        let mut runtime = fixture.start(&data, &missing).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.status().zooid_placement_problem.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = runtime.status();
+        let settled = runtime.finish();
+        assert!(
+            status
+                .zooid_placement_problem
+                .as_deref()
+                .is_some_and(|p| p.contains(&missing) && p.contains("unavailable")),
+            "{status:?}"
+        );
+        assert!(status.last_zooid_start.is_none());
+        assert!(settled.unwrap_err().to_string().contains("unavailable"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn gui_bound_missing_or_wrong_identity_refuses_without_replacement_and_can_restore_locator() {
+        let fixture = GuiNode::new();
+        let data = fixture._temp.path().join("app");
+        fixture.bind(&data);
+        let locator_path = data.join("node.json");
+        let locator = std::fs::read(&locator_path).unwrap();
+        let key = std::fs::read(&fixture.bootstrap.key).unwrap();
+        std::fs::remove_file(&fixture.bootstrap.key).unwrap();
+        assert!(fixture.start(&data, &fixture.workspace).is_err());
+        assert!(
+            !fixture.bootstrap.key.exists(),
+            "must not silently create a new identity"
+        );
+        assert_eq!(std::fs::read(&locator_path).unwrap(), locator);
+        std::fs::write(&fixture.bootstrap.key, &key).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &fixture.bootstrap.key,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let mut wrong: serde_json::Value = serde_json::from_slice(&locator).unwrap();
+        wrong["expected_signer"] = ed25519_dalek::SigningKey::from_bytes(&[22; 32])
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            .into();
+        std::fs::write(&locator_path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert!(
+            fixture
+                .start(&data, &fixture.workspace)
+                .err()
+                .unwrap()
+                .contains("signing identity mismatch")
+        );
+        assert_eq!(std::fs::read(&fixture.bootstrap.key).unwrap(), key);
+        // Explicit scratch rollback uses the same validated operator front door.
+        fixture.bind(&data);
+        assert_eq!(std::fs::read(&locator_path).unwrap(), locator);
+        fixture
+            .start(&data, &fixture.workspace)
+            .unwrap()
+            .finish()
+            .unwrap();
+        for (index, invalid) in [(4, "not-an-id"), (6, "auto"), (8, "relative")] {
+            let mut args = fixture.arguments(&data, &fixture.workspace);
+            args[index] = invalid.into();
+            assert!(crate::gui_startup::GuiStartup::parse(&args).is_err());
+        }
     }
 
     #[test]

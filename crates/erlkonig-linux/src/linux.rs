@@ -8,7 +8,7 @@ mod window;
 
 use erlkonig_app::app::{App, Login, Shell};
 use erlkonig_app::crown::{self, WorkActivity};
-use erlkonig_core::paths::{self, Layout};
+use erlkonig_core::paths;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -298,7 +298,7 @@ impl ApplicationHandler<UserEvent> for Linux {
     }
 }
 
-pub fn main() {
+pub fn main(startup: erlkonig_app::gui_startup::GuiStartup) {
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
@@ -350,10 +350,12 @@ pub fn main() {
         bus,
         autostart: autostart::dir(),
     };
-    let layout = Layout::application(paths::default_data_dir().expect("data directory"))
-        .expect("node bootstrap location");
+    let mut app = App::new(shell, startup.layout, terminate);
+    if let Some(executor) = startup.executor {
+        app = app.with_placement_executor(executor);
+    }
     let mut linux = Linux {
-        app: App::new(shell, layout, terminate),
+        app,
         window: None,
     };
     if let Err(error) = event_loop.run_app(&mut linux) {

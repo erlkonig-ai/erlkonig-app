@@ -32,6 +32,46 @@ pub struct PlacementExecutor {
 }
 
 impl PlacementExecutor {
+    /// Pin the operator-selected tool generation rather than using installed
+    /// cohort aliases. Resolving each executable also freezes symlink targets.
+    pub fn with_tools(mut self, directory: &std::path::Path) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            directory.is_absolute(),
+            "zooid tools directory must be absolute"
+        );
+        let directory = directory
+            .canonicalize()
+            .context("resolve zooid tools directory")?;
+        let executable = |name: &str| -> Result<PathBuf> {
+            let path = directory
+                .join(name)
+                .canonicalize()
+                .with_context(|| format!("resolve provisioned {name}"))?;
+            let metadata = std::fs::metadata(&path)?;
+            ensure!(
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+                "provisioned {name} is not an executable file"
+            );
+            Ok(path)
+        };
+        self.launch.spawn = executable("zooid")?
+            .to_str()
+            .context("zooid path is not UTF-8")?
+            .to_owned();
+        self.launch.faculties = executable("faculties")?;
+        self.launch.secrets = executable("secrets")?
+            .to_str()
+            .context("secrets path is not UTF-8")?
+            .to_owned();
+        self.launch.path = format!(
+            "{}:{}",
+            directory.to_str().context("tools path is not UTF-8")?,
+            self.launch.path
+        );
+        Ok(self)
+    }
+
     pub fn from_local_account(workspace: &str, workdir: PathBuf, provider: &str) -> Result<Self> {
         ensure!(
             cfg!(target_os = "linux"),

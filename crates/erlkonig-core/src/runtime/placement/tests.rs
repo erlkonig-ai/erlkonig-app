@@ -32,6 +32,70 @@ const PUBLISHER: &str = "Fixture publisher";
 
 mod recurring;
 
+#[test]
+fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir()?;
+    let generation = temp.path().join("generation");
+    std::fs::create_dir(&generation)?;
+    for name in ["zooid", "faculties", "secrets"] {
+        let path = generation.join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let alias = temp.path().join("current");
+    symlink(&generation, &alias)?;
+    let provision = PlacementExecutor::new(
+        genid(),
+        temp.path().into(),
+        Provider::Local,
+        LaunchConfig::under_home(temp.path()),
+    )?
+    .with_tools(&alias)?;
+    std::fs::remove_file(&alias)?;
+    symlink(temp.path().join("different-generation"), &alias)?;
+    assert_eq!(Path::new(&provision.launch.spawn), generation.join("zooid"));
+    assert_eq!(provision.launch.faculties, generation.join("faculties"));
+    assert_eq!(
+        Path::new(&provision.launch.secrets),
+        generation.join("secrets")
+    );
+    assert_eq!(provision.launch.path.split(':').next(), generation.to_str());
+    Ok(())
+}
+
+#[test]
+fn provisioned_tools_refuse_missing_nonexecutable_or_relative_paths() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir()?;
+    let provision = PlacementExecutor::new(
+        genid(),
+        temp.path().into(),
+        Provider::Local,
+        LaunchConfig::under_home(temp.path()),
+    )?;
+    assert!(provision.clone().with_tools(Path::new("relative")).is_err());
+    assert!(provision.clone().with_tools(temp.path()).is_err());
+    for name in ["zooid", "faculties", "secrets"] {
+        let path = temp.path().join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    std::fs::set_permissions(
+        temp.path().join("secrets"),
+        std::fs::Permissions::from_mode(0o600),
+    )?;
+    assert!(
+        provision
+            .with_tools(temp.path())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("not an executable")
+    );
+    Ok(())
+}
+
 #[derive(Default)]
 struct FixtureLauncher {
     starts: Mutex<Vec<(String, String)>>,
