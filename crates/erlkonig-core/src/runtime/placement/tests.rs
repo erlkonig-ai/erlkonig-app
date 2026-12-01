@@ -30,6 +30,8 @@ use triblespace::prelude::*;
 
 const PUBLISHER: &str = "Fixture publisher";
 
+mod recurring;
+
 #[derive(Default)]
 struct FixtureLauncher {
     starts: Mutex<Vec<(String, String)>>,
@@ -43,7 +45,8 @@ impl Launcher for FixtureLauncher {
             .arg(&unit.script)
             .current_dir(&unit.workdir)
             .env_clear();
-        if unit.unit == faculties::spawn::unit_for("fixture-active") {
+        if unit.unit == faculties::spawn::unit_for("fixture-active")
+            || unit.unit == faculties::spawn::unit_for("fixture-recurring") {
             let mut active = self.child.lock().unwrap();
             ensure!(
                 active.is_none(),
@@ -74,7 +77,8 @@ impl Launcher for FixtureLauncher {
     }
 
     fn state(&self, unit: &str) -> Result<String> {
-        if unit == faculties::spawn::unit_for("fixture-active") {
+        if unit == faculties::spawn::unit_for("fixture-active")
+            || unit == faculties::spawn::unit_for("fixture-recurring") {
             if let Some(child) = self.child.lock().unwrap().as_mut() {
                 if child.try_wait()?.is_none() {
                     return Ok("active".into());
@@ -224,6 +228,7 @@ fn publish(spawn: &Spawn, name: &str, place: PlaceWish) -> Result<faculties::spa
         spawner: PUBLISHER.into(),
         place,
         declare: DeclareWish::default(),
+        occurrence: None,
     })
 }
 

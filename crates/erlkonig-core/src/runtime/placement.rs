@@ -17,7 +17,9 @@ use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::IntoInline;
 
 /// Only the node operator supplies this binding. A replicated placement
-/// cannot choose a local command, account, working directory or workspace.
+/// cannot choose a local executable, account or workspace. Portable declaration
+/// directories resolve under this operator's root; host-local occurrence paths
+/// retain their explicit host binding. Provider names use local LaunchConfig.
 #[derive(Clone)]
 pub struct PlacementExecutor {
     workspace: Id,
@@ -200,16 +202,36 @@ fn observe(
                 continue;
             }
         };
+        if let Some(refusal) = &placement.pending_refusal {
+            problems.push(refusal.line(&placement.name));
+            continue;
+        }
+        let occurrence_workdir = match placement.pending {
+            Some(id) => spawn
+                .occurrences(placement.zooid)?
+                .into_iter()
+                .find(|occurrence| occurrence.id == id)
+                .with_context(|| format!("pending occurrence {id:x} is no longer visible"))?
+                .workdir_on(host)?,
+            None => None,
+        };
         let request = RealiseRequest {
             name: placement.name.clone(),
-            workdir: Some(provision.workdir.clone()),
+            workdir: (occurrence_workdir.is_none() && placement.launch.relative_workdir.is_none())
+                .then(|| provision.workdir.clone()),
             effort: None,
-            provider: Some(provision.provider),
+            provider: placement
+                .launch
+                .provider
+                .is_none()
+                .then_some(provision.provider),
             cover: CoverWish::default(),
             resident: false,
             spawner: None,
             declaration: Some(placement.declaration),
             first_only: true,
+            occurrence: placement.pending,
+            workdir_root: Some(provision.workdir.clone()),
         };
         match spawn.realise(&request) {
             Ok(Realised::Started(run)) => {
@@ -241,6 +263,9 @@ fn observe(
                 "declaration {:x} binds model {model:x}, which this provider executor cannot run",
                 placement.declaration,
             )),
+            Ok(Realised::Refused(refusal @ Refusal::NotPlacedHere(_))) => {
+                problems.push(refusal.line(&placement.name));
+            }
             Ok(Realised::Refused(_)) => {}
             Err(error) => problems.push(format!(
                 "declaration {:x}: {error:#}",

@@ -42,14 +42,14 @@
     {
       "path": "faculties",
       "url": "https://github.com/triblespace/faculties.git",
-      "commit": "c65ce425eb0c7e9aeb3cd89df74d1bccf397c1f7",
-      "tree": "bd42d533622213fd30038b779f5280355d5b7341",
+      "commit": "34c510b922415f5d3076b4477e84f35b5c34bac7",
+      "tree": "6eae0abcbc81a04c4d9746a6005e7a9ebb0bacc0",
       "public_ref_verified": true,
-      "public_ref_status": "Public lane/spawn-declares-candidate-20261201 c65ce425eb0c7e9aeb3cd89df74d1bccf397c1f7 verified on 2026-12-01 UTC. This merges the declaration and explicit execution candidate with the public Quota viewer changes. Native release qualification is separate.",
+      "public_ref_status": "Public lane/zooid-occurrence-move-20261201 34c510b922415f5d3076b4477e84f35b5c34bac7 verified on 2026-12-01 UTC. Recurring occurrence integration candidate; source promotion and native release qualification are separate.",
       "overlay": {
         "path": "ci/overlays/faculties-wiki-images.patch",
         "sha256": "2e5fa95b7748b9edd1cb6aa40c1a6d54415b4259861ce7c8a35e1d2d004b7ae4",
-        "tree": "6c1c675539963ac6745eae48a5af6c715a6bdf85"
+        "tree": "1513eaa037403671fd6d439cadd4b67f113426ed"
       }
     },
     {
