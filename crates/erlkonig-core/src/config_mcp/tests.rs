@@ -317,6 +317,48 @@ impl Fixture {
         }
         target.pile.flush().unwrap();
     }
+
+    /// Execute the real maintenance selection/registration/driver without
+    /// starting network services. Disabled maintenance is deliberately inert.
+    fn run_node_maintenance(&self) -> bool {
+        use crate::runtime::{maintenance_driver, register_workspace_targets};
+        use crate::workspace::AllAccessible;
+        use trible::maintenance::Target;
+        let mut guard = self.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        if !node.config().unwrap().settings().unwrap().maintenance_enabled {
+            return false;
+        }
+        node.pile.refresh().unwrap();
+        let signer = node.signer.clone();
+        let roots = node.workspace_roots().unwrap();
+        let mut selected = AllAccessible::discover(
+            &node.pile.snapshot().unwrap(), signer.verifying_key(), roots,
+        ).unwrap();
+        let routes = node.maintenance_routes().unwrap();
+        register_workspace_targets(&mut node.pile, &mut selected, routes).unwrap();
+        let mut driver = maintenance_driver(selected.maintenance.into_iter().map(Target::Handle)).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            for _ in 0..8 {
+                match driver.tick(&mut node.pile, &signer, &mut |_| {}).await.unwrap() {
+                    Some(pass) => assert_eq!(pass.failures, 0),
+                    None => return,
+                }
+            }
+            panic!("fixture maintenance did not settle");
+        });
+        node.pile.flush().unwrap();
+        true
+    }
+
+    fn reopen_node(&self) {
+        let mut guard = self.config.node.lock().unwrap();
+        let old = guard.take().unwrap();
+        let signer = old.signer.clone();
+        old.close().unwrap();
+        *guard = Some(NodeStore::open(&self.config.binding.pile, signer).unwrap());
+    }
 }
 
 impl Drop for Fixture {
@@ -431,6 +473,10 @@ fn sharing_read_only_enrolls_same_roots_and_reads_without_write_or_delegation() 
         let goals = local.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID];
         assert!(triblespace::core::collection::attached_to(&snapshot, goals).unwrap().is_empty());
     }
+    assert!(!call(&recipient.dispatch, "goals_list", json!({"workspace":local_id})).unwrap().contains("Shared evidence"),
+        "ordinary routed reads do not derive raw received foundations");
+    recipient.reopen_node();
+    assert!(recipient.run_node_maintenance(), "saved roles reconstruct first targets after reopen");
     assert!(call(&recipient.dispatch, "goals_list", json!({"workspace":local_id})).unwrap().contains("Shared evidence"));
     assert!(call(&recipient.dispatch, "goals_add", json!({"workspace":local_id,"title":"Denied write"})).is_err());
     assert!(call(&recipient.dispatch, "erp_review", json!({"workspace":local_id,"month":"2026-09"})).is_ok());
@@ -488,6 +534,9 @@ fn sharing_read_write_admits_authored_commit_and_opt_in_delegation_is_bounded() 
     // The grantor already persisted recipient evidence; an imported recipient
     // foundation is admitted without re-signing or copying a key.
     recipient.replicate_to(&owner, &local);
+    assert!(!recipient.run_node_maintenance(), "explicitly disabled services remain disabled");
+    assert!(!call(&owner.dispatch, "goals_list", json!({"workspace":id})).unwrap().contains("Recipient authored"));
+    assert!(owner.run_node_maintenance());
     assert!(call(&owner.dispatch, "goals_list", json!({"workspace":id})).unwrap().contains("Recipient authored"));
     recipient.share(local_id, &third, "read_only", Some(true)).unwrap();
     let accepted_third = third.enroll_native(&recipient, &local).unwrap();

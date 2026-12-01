@@ -120,7 +120,7 @@ impl Bookkeeping {
             change += fragment;
             activities.push(hex(transaction_id));
         }
-        self.with_view(true, |store, signer, collection, facts, snapshot| {
+        let result = self.with_view(true, |store, signer, collection, facts, snapshot| {
             for (_, account_id) in &selected {
                 ensure!(
                     exists!(pattern!(facts, [{ account_id @ metadata::tag: KIND_ACCOUNT }])),
@@ -143,7 +143,9 @@ impl Bookkeeping {
                 rows: activities.len(),
                 activities,
             })
-        })
+        })?;
+        self.ensure_files_after_commit()?;
+        Ok(result)
     }
 
     /// Read-only by default. Apply publishes the whole selected batch as one

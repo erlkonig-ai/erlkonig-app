@@ -262,6 +262,21 @@ impl Bookkeeping {
         })
     }
 
+    /// Finish an explicit Files publication before returning its ready
+    /// reference. Failure is post-publication; callers must not replay the
+    /// entire ERP operation as though nothing was committed.
+    fn ensure_files_after_commit(&self) -> Result<()> {
+        self.storage.with_store(|store, signer, runtime| {
+            let files = self.storage.open_collection_write(
+                store, faculties::schemas::files::DEFAULT_SCOPE_ID,
+                signer.verifying_key(), runtime,
+            )?;
+            drop(runtime.block_on(faculties::storage::ensure_downstream(store, files, signer))
+                .context("ERP original was committed, but ensuring Files views failed")?);
+            Ok(())
+        })
+    }
+
     /// New account identity is opaque and independent of its display label.
     pub fn add_account(&self, label: &str, actor: Id) -> Result<Id> {
         ensure!(!label.trim().is_empty(), "account label must not be empty");
@@ -395,7 +410,8 @@ impl Bookkeeping {
         };
         let metadata_claim = observation.root().expect("metadata assertion has a root");
         change += observation;
-        self.with_view(true, |store, signer, collection, facts, snapshot| {
+        let wrote_original = original.is_some();
+        let result = self.with_view(true, |store, signer, collection, facts, snapshot| {
             for previous in supersedes {
                 ensure!(exists!(pattern!(facts, [{ previous @ metadata::tag: KIND_INVOICE_METADATA, invoice: invoice_id }])), "superseded metadata claim is not for this invoice");
             }
@@ -427,7 +443,11 @@ impl Bookkeeping {
                 invoice: hex(invoice_id),
                 metadata_claim: hex(metadata_claim),
             })
-        })
+        })?;
+        if wrote_original {
+            self.ensure_files_after_commit()?;
+        }
+        Ok(result)
     }
 
     /// Purpose attaches to the WHOLE subject. Unknown is absence of a claim;
@@ -2192,6 +2212,8 @@ mod tests {
         let path = f._dir.path().join("statement.csv");
         fs::write(&path, original.as_ref()).unwrap();
         let (file, _) = f.put_file(original.as_ref(), "statement.csv", "text/csv");
+        let files = faculties::files::Files::with_storage(f.storage.clone());
+        assert!(files.get(&hex(file)).is_err(), "raw fixture input remains pending before an owner acts");
         let adapter = mcp::Erp::with_storage(f.storage.clone());
         let mut responses = Vec::new();
         for source in [serde_json::json!({"path":path}), serde_json::json!({"file_id":hex(file)})] {
@@ -2203,6 +2225,10 @@ mod tests {
                 &mut Out::new(&mut |part| { parts.push(part); Ok(()) })).unwrap();
             let Part::Text { text } = &parts[0] else { panic!("expected JSON"); };
             responses.push(serde_json::from_str::<serde_json::Value>(text).unwrap());
+            let before_read = f.length();
+            assert_eq!(files.get(&hex(file)).unwrap().bytes.as_ref(), original.as_ref(),
+                "the ordinary ERP writer publishes durable Files cover before returning");
+            assert_eq!(f.length(), before_read, "Files read never publishes the missing cover");
         }
         assert_eq!(responses[0]["activities"], responses[1]["activities"]);
         assert_eq!(responses[0]["file"], responses[1]["file"]);

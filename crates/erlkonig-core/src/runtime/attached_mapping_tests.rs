@@ -14,6 +14,57 @@ use triblespace::core::repo::{memoryrepo::MemoryRepo, SnapshotSource};
 use triblespace::macros::entity;
 
 #[test]
+fn saved_workspace_targets_create_first_local_cover_without_source_write() {
+    use super::register_workspace_targets;
+    use faculties::schemas::compass;
+    use triblespace::core::collection::{CollectionRead, CollectionRecordSelector, attached_to};
+    use triblespace::macros::{exists, pattern};
+
+    let host = SigningKey::from_bytes(&[91; 32]);
+    let author = SigningKey::from_bytes(&[92; 32]);
+    let mut store = MemoryRepo::for_host(host.verifying_key());
+    let source = store.collection("received Goals", CollectionPolicy::new(
+        AdmissionPolicy::direct(host.verifying_key()),
+        AdmissionPolicy::direct(author.verifying_key()),
+    )).unwrap();
+    let denied = store.collection("not admitted", CollectionPolicy::new(
+        AdmissionPolicy::direct(author.verifying_key()),
+        AdmissionPolicy::direct(author.verifying_key()),
+    )).unwrap();
+    store.commit(source, &author, entity! { metadata::name: "received evidence" }).unwrap();
+    let before = store.snapshot().unwrap();
+    assert!(!source.writer_is_admitted(&before, host.verifying_key()).unwrap());
+    assert!(attached_to(&before, source.handle()).unwrap().is_empty());
+    let selectors = [CollectionRecordSelector::Foundations(source.handle())].into_iter().collect();
+    let originals = before.select_records(&selectors).unwrap();
+    let mut selected = AllAccessible::discover(&before, host.verifying_key(), [source.handle(), denied.handle()]).unwrap();
+    let routes = [(compass::DEFAULT_SCOPE_ID, source.handle()), (compass::DEFAULT_SCOPE_ID, denied.handle())];
+    register_workspace_targets(&mut store, &mut selected, routes).unwrap();
+    let (succinct, rank9) = faculties::storage::fact_pair(&mut store, source).unwrap();
+    assert!(selected.maintenance.contains(&rank9.handle()));
+    assert!(!selected.maintenance.contains(&denied.handle()));
+    assert!(attached_to(&store.snapshot().unwrap(), source.handle()).unwrap().is_empty(),
+        "registration alone publishes no image or source record");
+    assert_eq!(store.snapshot().unwrap().select_records(&selectors).unwrap(), originals);
+
+    let mut driver = maintenance_driver(selected.maintenance.into_iter().map(Target::Handle)).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let pass = driver.tick(&mut store, &host, &mut |_| {}).await.unwrap().unwrap();
+        assert_eq!(pass.failures, 0);
+    });
+    let after = store.snapshot().unwrap();
+    assert!(after.attached(succinct).unwrap().residual().is_empty());
+    assert!(after.attached(rank9).unwrap().residual().is_empty());
+    let facts: faculties::storage::FactArchive = after.attached(rank9).unwrap().view().unwrap();
+    assert!(exists!(pattern!(&facts, [{ metadata::name: "received evidence" }])));
+    assert_eq!(after.select_records(&selectors).unwrap(), originals,
+        "local host upkeep does not republish the author's foundations");
+    assert!(attached_to(&after, denied.handle()).unwrap().is_empty());
+    assert!(attached_to(&before, source.handle()).unwrap().is_empty(), "old snapshot stays frozen");
+}
+
+#[test]
 fn registered_archive_mapping_retargets_with_ordinary_app_targets() {
     let host = SigningKey::from_bytes(&[81; 32]);
     let author = SigningKey::from_bytes(&[82; 32]);

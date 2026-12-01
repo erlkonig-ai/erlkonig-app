@@ -37,6 +37,8 @@ use triblespace_net::peer::{Peer, PeerConfig};
 use triblespace_net::reconcile::{CLIMB_STEP_BYTES, Hydration, ReplicationMode, climb};
 
 mod placement;
+mod workspace_upkeep;
+pub(crate) use workspace_upkeep::register_workspace_targets;
 pub use placement::PlacementExecutor;
 
 pub(crate) type SharedNode = Arc<Mutex<Option<NodeStore>>>;
@@ -863,7 +865,7 @@ fn sample(
 
 // Both service modes use the same executable Faculty mappings. Discovery
 // still chooses the full admitted app target set, including ordinary roots.
-fn maintenance_driver<R: StoreSnapshot>(
+pub(crate) fn maintenance_driver<R: StoreSnapshot>(
     targets: impl IntoIterator<Item = Target>,
 ) -> Result<Driver<R, ((), faculties::maintenance::Mappings)>> {
     Ok(Driver::new(targets, true, SuccinctBackend::Cpu)?
@@ -1163,6 +1165,8 @@ fn node_session(
                                 }
                             }
                             if settings.maintenance_enabled {
+                                let routes = with_node(&node, NodeStore::maintenance_routes)?;
+                                register_workspace_targets(&mut peer, &mut next, routes)?;
                                 driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
                             }
                             update(status, |s| {
@@ -1246,8 +1250,10 @@ fn node_session(
                         let snapshot = store.snapshot()?;
                         if discovery_due(&snapshot, previous_snapshot.as_ref()) {
                             metrics_targets = metrics_maintenance_targets(&snapshot, metrics_root)?;
-                            let next = AllAccessible::discover(&snapshot, signer.verifying_key(),
+                            let mut next = AllAccessible::discover(&snapshot, signer.verifying_key(),
                                 with_node(&node, NodeStore::workspace_roots)?)?;
+                            let routes = with_node(&node, NodeStore::maintenance_routes)?;
+                            register_workspace_targets(&mut store, &mut next, routes)?;
                             driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
                             update(status, |s| { s.maintenance_targets = next.maintenance.len(); s.warnings = next.pending.clone(); });
                         }

@@ -490,6 +490,23 @@ impl NodeStore {
         Ok(roots.into_iter().collect())
     }
 
+    /// Current understood role bindings for the node's maintenance owner.
+    /// Recomputed from persisted workspace revisions, not a separate registry.
+    pub(crate) fn maintenance_routes(&mut self) -> Result<Vec<(Id, CollectionHandle)>> {
+        let view = self.config()?;
+        let mut routes = Vec::new();
+        for revision in view.workspace_ids()? {
+            // Match enrolled_roots: an unsupported/conflicting binding is
+            // reported by Config inspection, not guessed by maintenance.
+            if let Ok(Some(workspace)) = view.workspace(revision) {
+                routes.extend(workspace.routes);
+            }
+        }
+        routes.sort_unstable();
+        routes.dedup();
+        Ok(routes)
+    }
+
     /// Bootstrap legacy bundles only where no native choice exists. A manual
     /// unselection or concurrent native fork is never implicitly overwritten.
     pub fn initialize_workspace_sync(&mut self) -> Result<usize> {
