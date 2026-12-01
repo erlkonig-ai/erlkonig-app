@@ -420,6 +420,18 @@ Its frozen collection observation remains unchanged while exact bytes arrive.
 Workspace replacement/withdrawal and app shutdown close those clients and their
 safe pile handles.
 
+The explicitly routed `message_list` operation first performs bounded local
+host upkeep for its Message and Relations fact views. It checks READ admission
+to both sources; it does not need source WRITE, acknowledge messages, enable
+background services or change sync selection. Per request it asks for at most
+eight missing foundation blobs per source, then runs the existing Succinct and
+Rank9 attachment passes with a 16 MiB successful-source budget per pass. The
+native budget allows one oversized leaf and does not bound metadata traversal,
+allocation or wall time. Published MAPs are reused by later reads. Remaining
+foundations are reported as pending; a partial result is not a complete empty
+inbox. Ordinary Faculty readers still query only stored cover from a fresh
+snapshot, and earlier snapshots remain unchanged.
+
 Maintenance uses a dedicated four-worker CPU pool, dependency-first ordering,
 and value-change gating at a one-second cadence. Native held sets are maintained
 at the store snapshot boundary; there is no separate held-walker worker.

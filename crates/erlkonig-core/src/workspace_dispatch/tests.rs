@@ -1925,6 +1925,20 @@ fn unavailable_revision_does_not_hide_healthy_workspaces_and_can_be_withdrawn() 
 
 #[test]
 fn cold_message_foundation_acquires_without_background_sync() {
+    cold_message_fixture(true, false);
+}
+
+#[test]
+fn unavailable_foreground_message_foundation_stays_explicitly_pending() {
+    cold_message_fixture(false, false);
+}
+
+#[test]
+fn foreground_message_fetch_budget_leaves_unfetched_input_pending() {
+    cold_message_fixture(true, true);
+}
+
+fn cold_message_fixture(provider_has_foundation: bool, test_fetch_budget: bool) {
     use ed25519_dalek::SigningKey;
     use triblespace::core::blob::encodings::UnknownBlob;
     use triblespace::core::collection::{CollectionRead, CollectionStore};
@@ -1952,15 +1966,24 @@ fn cold_message_foundation_acquires_without_background_sync() {
     for collection in [relations, messages] {
         runtime.block_on(faculties::storage::ensure_downstream(&mut source, collection, &writer)).unwrap();
     }
-    // This later source foundation has no derived attachment. The app's signer
-    // cannot maintain the foreign writer's views, so message_list must acquire
-    // this exact residual through the already-selected Rank9 observation.
+    // This later source foundation has no attachment. Source WRITE belongs
+    // only to the foreign author; this host may nevertheless publish its own
+    // MAPs after exact READ admission and bounded foreground acquisition.
     let (fragment, _) = faculties::message::message_fragment(
         sender, &faculties::message::Recipient::Person(reader),
         "cold foundation arrived on demand", faculties::clock::point_now().unwrap(),
     );
     let commit = source.commit(messages, &writer, fragment).unwrap();
     let foundation = Inline::<inlineencodings::Handle<UnknownBlob>>::new(commit.data().raw);
+    let mut missing = vec![foundation];
+    if test_fetch_budget {
+        let (second, _) = faculties::message::message_fragment(
+            sender, &faculties::message::Recipient::Person(reader),
+            "another bounded cold input", faculties::clock::point_now().unwrap(),
+        );
+        let second = source.commit(messages, &writer, second).unwrap();
+        missing.push(Inline::<inlineencodings::Handle<UnknownBlob>>::new(second.data().raw));
+    }
     let unrelated = source.put::<UnknownBlob, _>(Bytes::from(b"unrequested provider bytes".to_vec())).unwrap();
     let snapshot = source.snapshot().unwrap();
     let mut workspace = Workspace::new("Cold read fixture");
@@ -1971,7 +1994,7 @@ fn cold_message_foundation_acquires_without_background_sync() {
         let node = guard.as_mut().unwrap();
         for info in snapshot.blobs() {
             let handle = info.unwrap().handle;
-            if handle != foundation && handle != unrelated {
+            if !missing.contains(&handle) && handle != unrelated {
                 let bytes: Bytes = snapshot.get(handle).unwrap();
                 node.pile.put::<UnknownBlob, _>(bytes).unwrap();
             }
@@ -1984,6 +2007,32 @@ fn cold_message_foundation_acquires_without_background_sync() {
         node.put_settings(&view, &settings).unwrap();
     }
     f.configure(&mut workspace);
+    if !provider_has_foundation {
+        // keep() intentionally protects resident COMMIT references. Model a
+        // peer that received the records but never received these exact bytes,
+        // rather than trying to evict a protected foundation from its author.
+        let mut partial = MemoryRepo::for_host(writer.verifying_key());
+        for info in snapshot.blobs() {
+            let handle = info.unwrap().handle;
+            if !missing.contains(&handle) {
+                let bytes: Bytes = snapshot.get(handle).unwrap();
+                partial.put::<UnknownBlob, _>(bytes).unwrap();
+            }
+        }
+        for record in snapshot.records().unwrap() {
+            partial.insert(record.unwrap()).unwrap();
+        }
+        let selectors = [relations, messages].into_iter()
+            .map(|root| triblespace::core::collection::CollectionRecordSelector::Foundations(root.handle()))
+            .collect();
+        let partial_snapshot = partial.snapshot().unwrap();
+        assert_eq!(partial_snapshot.select_records(&selectors).unwrap(), snapshot.select_records(&selectors).unwrap(),
+            "the unavailable provider retains the exact signed source records");
+        assert!(missing.iter().all(|handle| !partial_snapshot.contains_blob(*handle).unwrap()),
+            "none of the requested foundation bytes is present in the only provider");
+        source = partial;
+    }
+    drop(snapshot);
     let daemon = f.node.lock().unwrap().as_ref().unwrap().signer.clone();
     let provider = Peer::new(source, daemon, PeerConfig {
         daemon: None, provider_publication_budget: Some(0), bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -2012,25 +2061,177 @@ fn cold_message_foundation_acquires_without_background_sync() {
     assert!(!before.contains_blob(foundation).unwrap());
     assert!(!before.contains_blob(unrelated).unwrap());
     let records_before = before.records().unwrap().count();
-    let result = f.call("message_list", json!({
+    let node_key = f.node.lock().unwrap().as_ref().unwrap().signer.verifying_key();
+    for collection in [relations, messages] {
+        assert!(collection.reader_is_admitted(&before, node_key).unwrap());
+        assert!(!collection.writer_is_admitted(&before, node_key).unwrap());
+    }
+    let source_selectors = [relations, messages].into_iter()
+        .map(|root| triblespace::core::collection::CollectionRecordSelector::Foundations(root.handle()))
+        .collect();
+    let source_records = before.select_records(&source_selectors).unwrap();
+    if test_fetch_budget {
+        let owner = f.dispatch.open(workspace.clone()).unwrap();
+        let partial = message_preparation::prepare_with_limits(&owner.storage, 1, 16 * 1024 * 1024).unwrap();
+        assert_eq!((partial.relations, partial.messages), (0, 1));
+        owner.storage.with_store(|store, _, _| {
+            let after = store.snapshot()?;
+            assert_eq!(missing.iter().filter(|handle| after.contains_blob(**handle).unwrap()).count(), 1,
+                "one bounded preparation acquires one input, not the whole cold backlog");
+            Ok(())
+        }).unwrap();
+        owner.catalog.close().unwrap();
+    }
+    // Keep advisory notes separate from answer text, as native frontends do.
+    // Fixture::call intentionally collects only Text for its other callers.
+    let mut parts = Vec::new();
+    let result = f.dispatch.call("message_list", Bytes::from(serde_json::to_vec(&json!({
         "workspace": format!("{:X}", workspace.id), "reader": "cold reader",
+    })).unwrap()), &mut Out::new(&mut |part| {
+        parts.push(part);
+        Ok(())
     }));
     // Always join the synthetic provider, including the failing-first run.
     drop(provider);
-    let text = result.unwrap_or_else(|error| panic!("cold message_list: {error:#}"));
-    assert!(text.contains("cold foundation arrived on demand"), "{text}");
+    result.unwrap_or_else(|error| panic!("cold message_list: {error:#}"));
+    let text: String = parts.iter().filter_map(|part| match part {
+        Part::Text { text } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    if provider_has_foundation {
+        assert!(text.contains("cold foundation arrived on demand"), "{text}");
+    } else {
+        assert!(!text.contains("cold foundation arrived on demand"));
+        assert!(matches!(parts.first(), Some(Part::Note { text })
+            if text.contains("remains partial") && text.contains("0 Relations and 1 Message foundation(s) pending")),
+            "the partial-result advisory must precede the ordinary answer: {parts:?}");
+    }
     assert!(!before.contains_blob(foundation).unwrap(), "the frozen view never advances");
     assert_eq!(before.records().unwrap().count(), records_before);
     let owners = f.dispatch.owners.borrow();
     owners.get(&workspace.id).unwrap().storage.with_store(|store, _, _| {
         let after = store.snapshot()?;
-        assert!(after.contains_blob(foundation)?);
+        assert_eq!(after.contains_blob(foundation)?, provider_has_foundation);
         assert!(!after.contains_blob(unrelated)?);
         assert!(after.wants()?.next().is_none());
+        assert_eq!(after.select_records(&source_selectors)?, source_records,
+            "foreground upkeep does not republish another writer's source records");
+        for (collection, expected_pending) in [(relations, 0), (messages, usize::from(!provider_has_foundation))] {
+            let (_, rank9) = faculties::storage::fact_pair(store, collection)?;
+            use triblespace::core::collection::CollectionSnapshotExt;
+            assert_eq!(store.snapshot()?.attached(rank9)?.residual().len(), expected_pending,
+                "the fresh read uses this host's durable attachment cover");
+        }
         let health = store.health();
         assert!(!health.store.serving_snapshot);
         assert!(health.collections.is_empty());
         assert!(health.peerings.is_empty());
         Ok(())
     }).unwrap();
+    let mut guard = f.node.lock().unwrap();
+    let settings = guard.as_mut().unwrap().config().unwrap().settings().unwrap();
+    assert!(!settings.sync_enabled && !settings.maintenance_enabled);
+}
+
+#[test]
+fn foreground_message_checks_both_read_permissions_before_publishing() {
+    use ed25519_dalek::SigningKey;
+    use triblespace::core::collection::{CollectionRead, attached_to};
+    use triblespace::core::repo::SnapshotSource;
+    use triblespace::core::metadata;
+    let f = Fixture::new();
+    let foreign = SigningKey::from_bytes(&[89; 32]);
+    let mut workspace = Workspace::new("Foreground admission");
+    let (relations, messages) = {
+        let mut guard = f.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let relations = node.pile.collection("readable Relations", CollectionPolicy::new(
+            AdmissionPolicy::Open, AdmissionPolicy::direct(foreign.verifying_key()),
+        )).unwrap();
+        let messages = node.pile.collection("denied Message", CollectionPolicy::new(
+            AdmissionPolicy::direct(foreign.verifying_key()),
+            AdmissionPolicy::direct(node.signer.verifying_key()),
+        )).unwrap();
+        node.pile.commit(relations, &foreign, entity! { metadata::name: "pending person" }).unwrap();
+        (relations, messages)
+    };
+    workspace.routes.insert(faculties::schemas::relations::DEFAULT_SCOPE_ID, relations.handle());
+    workspace.routes.insert(faculties::schemas::message::DEFAULT_SCOPE_ID, messages.handle());
+    f.configure(&mut workspace);
+    let before = f.node.lock().unwrap().as_mut().unwrap().pile.snapshot().unwrap();
+    let error = f.call("message_list", json!({
+        "workspace":format!("{:X}", workspace.id), "reader":"pending person",
+    })).unwrap_err();
+    assert!(format!("{error:#}").contains("READ"), "{error:#}");
+    let after = f.node.lock().unwrap().as_mut().unwrap().pile.snapshot().unwrap();
+    assert_eq!(before.records().unwrap().count(), after.records().unwrap().count());
+    assert!(attached_to(&after, relations.handle()).unwrap().is_empty(),
+        "denied second root cannot cause first root's MAP publication");
+    assert!(attached_to(&after, messages.handle()).unwrap().is_empty());
+}
+
+#[test]
+fn foreground_message_invalid_arguments_do_not_prepare() {
+    use triblespace::core::collection::{CollectionRead, attached_to};
+    use triblespace::core::repo::SnapshotSource;
+    let f = Fixture::new();
+    let workspace = f.workspace("Invalid foreground arguments");
+    let before = f.node.lock().unwrap().as_mut().unwrap().pile.snapshot().unwrap();
+    for mut args in [
+        json!({"reader":" "}),
+        json!({"reader":"someone", "unexpected":true}),
+        json!({"reader":"someone", "limit":-1}),
+        json!({"reader":"someone", "unread":null}),
+    ] {
+        args["workspace"] = json!(format!("{:X}", workspace.id));
+        assert!(f.call("message_list", args).is_err());
+    }
+    let after = f.node.lock().unwrap().as_mut().unwrap().pile.snapshot().unwrap();
+    assert_eq!(before.records().unwrap().count(), after.records().unwrap().count());
+    for role in [faculties::schemas::relations::DEFAULT_SCOPE_ID, faculties::schemas::message::DEFAULT_SCOPE_ID] {
+        assert!(attached_to(&after, workspace.routes[&role]).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn foreground_message_budget_leaves_explicit_lag_then_reuses_durable_cover() {
+    use triblespace::core::collection::{CollectionRead, CollectionRecordSelector};
+    use triblespace::core::repo::SnapshotSource;
+    use triblespace::core::metadata;
+    let f = Fixture::new();
+    let workspace = f.workspace("Bounded foreground fixture");
+    let roots = [faculties::schemas::relations::DEFAULT_SCOPE_ID, faculties::schemas::message::DEFAULT_SCOPE_ID];
+    {
+        let mut guard = f.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        for role in roots {
+            let source = faculties::collection_names::open_workspace_in(
+                &node.pile.snapshot().unwrap(), workspace.routes[&role],
+            ).unwrap();
+            for index in 0..3 {
+                node.pile.commit(source, &node.signer,
+                    entity! { metadata::name: format!("foundation {index}") }).unwrap();
+            }
+        }
+    }
+    let owner = f.dispatch.open(workspace.clone()).unwrap();
+    let selectors = roots.into_iter().map(|role| CollectionRecordSelector::Foundations(workspace.routes[&role])).collect();
+    let original = f.node.lock().unwrap().as_mut().unwrap().pile.snapshot().unwrap()
+        .select_records(&selectors).unwrap();
+    // Tiny test price exercises the native first-oversized-leaf rule without
+    // allocating large blobs. No raw read is substituted for pending cover.
+    let partial = message_preparation::prepare_with_limits(&owner.storage, 0, 1).unwrap();
+    assert_eq!((partial.relations, partial.messages), (2, 2));
+    assert!(partial.note().unwrap().contains("partial"));
+    let ready = message_preparation::prepare(&owner.storage).unwrap();
+    assert!(ready.note().is_none());
+    let records = owner.storage.with_store(|store, _, _| Ok(store.snapshot()?.records()?.count())).unwrap();
+    assert!(message_preparation::prepare(&owner.storage).unwrap().note().is_none());
+    owner.storage.with_store(|store, _, _| {
+        let snapshot = store.snapshot()?;
+        assert_eq!(snapshot.records()?.count(), records, "ready cover is reused without MAP churn");
+        assert_eq!(snapshot.select_records(&selectors)?, original);
+        Ok(())
+    }).unwrap();
+    owner.catalog.close().unwrap();
 }

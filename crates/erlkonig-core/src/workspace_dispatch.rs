@@ -26,6 +26,8 @@ use crate::secret_entry::{EntryAnswer, EntryInput, EntryKind, EntryRequest, Secr
 use crate::local_import::{ImportAnswer, ImportRequest, LocalImport};
 use crate::workspace::Workspace;
 
+mod message_preparation;
+
 const LIST: Tool = Tool {
     name: "list_workspaces",
     description: "List explicitly configured Erlkonig workspaces, exact revision IDs, collection roles, alongside unavailable revisions. This reads app configuration only; it does not open the store or key. Pass one returned workspace ID on every faculty tool call. Names are labels, never selectors; each call resolves and freezes the current binding value.",
@@ -532,6 +534,17 @@ impl Faculty for WorkspaceDispatch {
             .into_iter()
             .find(|faculty| faculty.tools().iter().any(|tool| tool.name == name))
             .context("registered workspace tool has no native adapter")?;
+        if name == "message_list" {
+            // This explicitly routed foreground operation owns a bounded
+            // preparation step. The ordinary Faculty reader below still
+            // selects only persisted host cover from a fresh observation.
+            message_preparation::validate_list_arguments(selected.arguments.clone())?;
+            let prepared = message_preparation::prepare(&owner.storage)?;
+            if let Some(note) = prepared.note() {
+                out.note(note.clone())?;
+                return faculty.call(name, selected.arguments, out).context(note);
+            }
+        }
         faculty.call(name, selected.arguments, out)
     }
 }

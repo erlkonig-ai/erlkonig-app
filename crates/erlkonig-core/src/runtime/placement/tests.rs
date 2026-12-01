@@ -427,12 +427,23 @@ fn synced_declaration_starts_once_on_the_receiving_node() -> Result<()> {
     // Realization replicates back, and the sender still starts nothing.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let runs = publisher.show(name)?.runs;
-        if let [run] = runs.as_slice() {
-            assert_eq!(format!("{:x}", run.id), start.run);
-            assert_eq!(run.realises, [expected.declaring.declaration]);
-            assert_eq!(run.resumes, [tail]);
-            break;
+        match publisher.show(name) {
+            Ok(view) => {
+                if let [run] = view.runs.as_slice() {
+                    assert_eq!(format!("{:x}", run.id), start.run);
+                    assert_eq!(run.realises, [expected.declaring.declaration]);
+                    assert_eq!(run.resumes, [tail]);
+                    break;
+                }
+            }
+            // A received record can precede its body or this host's MAP.
+            // Keep the existing replication wait, not a fixture-side upkeep
+            // or an assumption that incomplete history means no run exists.
+            Err(error) if error.downcast_ref::<faculties::storage::IncompleteAttachedRead>().is_some() => {
+                assert!(Instant::now() < deadline,
+                    "realization synced but its stored view remained pending: {error:#}");
+            }
+            Err(error) => return Err(error),
         }
         assert!(Instant::now() < deadline, "realization did not sync back");
         thread::sleep(Duration::from_millis(100));
