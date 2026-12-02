@@ -43,7 +43,7 @@ where
             continue;
         }
         let source = Collection::<SimpleArchive>::open(&snapshot, root)?;
-        let (succinct, rank9) = faculties::storage::fact_pair(store, source)?;
+        let (succinct, rank9) = faculties::storage::attach_fact_indexes(store, source)?;
         selection
             .maintenance
             .extend([succinct.handle(), rank9.handle()]);

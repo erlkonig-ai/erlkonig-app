@@ -40,7 +40,7 @@ fn saved_workspace_targets_create_first_local_cover_without_source_write() {
     let mut selected = AllAccessible::discover(&before, host.verifying_key(), [source.handle(), denied.handle()]).unwrap();
     let routes = [(compass::DEFAULT_SCOPE_ID, source.handle()), (compass::DEFAULT_SCOPE_ID, denied.handle())];
     register_workspace_targets(&mut store, &mut selected, routes).unwrap();
-    let (succinct, rank9) = faculties::storage::fact_pair(&mut store, source).unwrap();
+    let (succinct, rank9) = faculties::storage::attach_fact_indexes(&mut store, source).unwrap();
     assert!(selected.maintenance.contains(&rank9.handle()));
     assert!(!selected.maintenance.contains(&denied.handle()));
     assert!(attached_to(&store.snapshot().unwrap(), source.handle()).unwrap().is_empty(),

@@ -911,6 +911,58 @@ fn secure_entry_output_never_contains_plaintext() {
 }
 
 #[test]
+fn code_navigation_schemas_keep_repo_relative_files_and_explicit_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = dir.path().join("absent.pile");
+    let key = dir.path().join("absent.key");
+    let dispatch = WorkspaceDispatch::new(
+        NodeBinding {
+            pile: pile.clone(),
+            key: key.clone(),
+            signer: [0; 32],
+        },
+        || panic!("tools/list must not request configuration"),
+    )
+    .unwrap();
+    let mut server = session(&dispatch);
+    let response = server
+        .dispatch(Bytes::from(
+            br#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#.to_vec(),
+        ))
+        .unwrap()
+        .unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    for name in ["code_definition", "code_references"] {
+        let matches: Vec<_> = tools.iter().filter(|tool| tool["name"] == name).collect();
+        assert_eq!(matches.len(), 1, "{name}");
+        let schema = &matches[0]["inputSchema"];
+        assert_eq!(schema["properties"]["file"]["type"], "string");
+        assert!(schema["properties"].get("path").is_none());
+        for field in ["file", "line", "column", "workspace"] {
+            assert!(schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field)));
+        }
+        assert_eq!(schema["properties"]["line"]["minimum"], 1);
+        assert_eq!(schema["properties"]["column"]["minimum"], 1);
+        assert_eq!(schema["additionalProperties"], false);
+    }
+    let ingest = tools
+        .iter()
+        .find(|tool| tool["name"] == "code_ingest")
+        .unwrap();
+    assert_eq!(ingest["inputSchema"]["properties"]["refs"]["type"], "array");
+    assert_eq!(
+        ingest["inputSchema"]["properties"]["refs"]["items"]["type"],
+        "string"
+    );
+    assert!(!pile.exists());
+    assert!(!key.exists());
+}
+
+#[test]
 fn schema_registration_does_not_open_a_pile_key_or_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let pile = dir.path().join("absent.pile");
@@ -2117,7 +2169,7 @@ fn cold_message_fixture(provider_has_foundation: bool, test_fetch_budget: bool) 
         assert_eq!(after.select_records(&source_selectors)?, source_records,
             "foreground upkeep does not republish another writer's source records");
         for (collection, expected_pending) in [(relations, 0), (messages, usize::from(!provider_has_foundation))] {
-            let (_, rank9) = faculties::storage::fact_pair(store, collection)?;
+            let (_, rank9) = faculties::storage::attach_fact_indexes(store, collection)?;
             use triblespace::core::collection::CollectionSnapshotExt;
             assert_eq!(store.snapshot()?.attached(rank9)?.residual().len(), expected_pending,
                 "the fresh read uses this host's durable attachment cover");

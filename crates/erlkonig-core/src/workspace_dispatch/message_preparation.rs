@@ -82,7 +82,7 @@ pub(super) fn prepare_with_limits(
         )?;
         let mut pending = [0; 2];
         for (i, source) in [relations, messages].into_iter().enumerate() {
-            let (succinct, rank9) = faculties::storage::fact_pair(store, source)?;
+            let (succinct, rank9) = faculties::storage::attach_fact_indexes(store, source)?;
             let before = store.snapshot()?;
             let selected = before.attached(rank9)?;
             if selected.residual().is_empty() {
