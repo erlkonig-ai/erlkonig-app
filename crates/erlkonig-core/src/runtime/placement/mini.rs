@@ -40,6 +40,10 @@ struct Provision {
     total_context_tokens: NonZeroUsize,
     resident_kv_tokens: NonZeroUsize,
     tensor_pool_bytes: NonZeroU64,
+    /// Optional retained upload-copy bound, independent of the device pool.
+    /// Absence preserves existing loading behavior; zero is invalid.
+    #[serde(default)]
+    host_upload_bytes: Option<NonZeroUsize>,
     #[serde(default)]
     vision: bool,
 }
@@ -231,12 +235,13 @@ impl Mini {
             .check(&before, true, None)
             .map_err(|why| anyhow::anyhow!("{why}"))?;
         stop.reads().check()?;
-        host::serve_in_process(
+        host::serve_in_process_with_host_upload_limit(
             self.options.clone(),
             self.slots(),
             p.total_context_tokens.get(),
             p.resident_kv_tokens,
             p.tensor_pool_bytes,
+            p.host_upload_bytes,
             stop.flag(),
             ready,
         )
