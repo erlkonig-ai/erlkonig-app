@@ -324,6 +324,44 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
     let model = Model::default();
     let (fixture, publisher) = declared(&temp, &model, &NAMES)?;
     let host = fixture.signer.verifying_key().to_inline();
+    // Same physical node, signer, target host and model. This declaration is
+    // routed through a different workspace's Spawn collection.
+    let foreign = {
+        let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+        let view = node.config()?;
+        let mut workspace = crate::workspace::Workspace::new("other placement");
+        workspace.routes = view.workspace(fixture.provision.workspace)?.unwrap().routes;
+        let other_spawn = node.pile.collection(
+            "other-spawn",
+            triblespace::core::collection::private_policy(fixture.signer.verifying_key()),
+        )?;
+        workspace
+            .routes
+            .insert(schema::DEFAULT_SCOPE_ID, other_spawn.handle());
+        let id = node.put_workspace(&view, &workspace)?;
+        node.close()?;
+        let other = Scratch {
+            layout: fixture.layout.clone(),
+            signer: fixture.signer.clone(),
+            launcher: fixture.launcher.clone(),
+            provision: PlacementExecutor {
+                workspace: id,
+                ..fixture.provision.clone()
+            },
+        };
+        other.fixture_spawn()?
+    };
+    foreign.spawn(&SpawnRequest {
+        name: Some("outside-resident".into()),
+        brief: Some("other route".into()),
+        spawner: PUBLISHER.into(),
+        place: PlaceWish::Here,
+        declare: DeclareWish {
+            model_spec: Some(model.spec()),
+            ..Default::default()
+        },
+        occurrence: None,
+    })?;
     let mut runtime = fixture.start()?;
     wait(&runtime, || {
         model
@@ -374,5 +412,7 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
     }
     restarted.finish()?;
     assert!(fixture.launcher.starts.lock().unwrap().is_empty());
+    assert!(foreign.show("outside-resident")?.runs.is_empty());
+    foreign.storage().close()?;
     publisher.storage().close()
 }
