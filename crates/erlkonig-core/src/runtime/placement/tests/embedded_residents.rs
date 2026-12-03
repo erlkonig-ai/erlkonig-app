@@ -194,7 +194,7 @@ fn wait(runtime: &Runtime, condition: impl Fn() -> bool) {
         thread::sleep(Duration::from_millis(10));
     }
 }
-fn declared(temp: &tempfile::TempDir, model: &Model) -> Result<(Scratch, Spawn)> {
+fn declared(temp: &tempfile::TempDir, model: &Model, names: &[&str]) -> Result<(Scratch, Spawn)> {
     let (layout, signer) = scratch_identity(&temp.path().join("node"))?;
     let policy = triblespace::core::collection::private_policy(signer.verifying_key());
     let mut fixture = Scratch::configure(
@@ -227,27 +227,33 @@ fn declared(temp: &tempfile::TempDir, model: &Model) -> Result<(Scratch, Spawn)>
         .clone()
         .with_model(Arc::new(model.clone()))?;
     let publisher = fixture.fixture_spawn()?;
-    for (i, name) in NAMES.iter().enumerate() {
-        publisher.spawn(&SpawnRequest {
-            name: Some((*name).into()),
-            brief: Some(format!("Brief for {name}")),
-            spawner: PUBLISHER.into(),
-            place: PlaceWish::Here,
-            declare: DeclareWish {
-                model_spec: Some(model.spec()),
-                ..Default::default()
-            },
-            occurrence: None,
-        })?;
-        model.0.permits[i].store(1, Ordering::Release);
+    for name in names {
+        declare_named(&publisher, model, name)?;
     }
     Ok((fixture, publisher))
+}
+
+fn declare_named(publisher: &Spawn, model: &Model, name: &str) -> Result<()> {
+    publisher.spawn(&SpawnRequest {
+        name: Some(name.into()),
+        brief: Some(format!("Brief for {name}")),
+        spawner: PUBLISHER.into(),
+        place: PlaceWish::Here,
+        declare: DeclareWish {
+            model_spec: Some(model.spec()),
+            ..Default::default()
+        },
+        occurrence: None,
+    })?;
+    let index = NAMES.iter().position(|&n| n == name).unwrap();
+    model.0.permits[index].store(1, Ordering::Release);
+    Ok(())
 }
 
 #[test]
 fn workspace_wake_uses_its_life_control_and_a_fresh_life_can_retry() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let (_fixture, publisher) = declared(&temp, &Model::default())?;
+    let (_fixture, publisher) = declared(&temp, &Model::default(), &[])?;
     let storage = publisher.storage();
     let archive = storage.selected_workspace().unwrap().routes
         [&faculties::schemas::blockdag::DEFAULT_SCOPE_ID];
@@ -287,11 +293,11 @@ fn node_shutdown_interrupts_preparation_while_a_peer_is_running() -> Result<()> 
     let temp = tempfile::tempdir()?;
     let model = Model::default();
     model.0.hold_first.store(true, Ordering::Release);
-    let (fixture, publisher) = declared(&temp, &model)?;
+    let (fixture, publisher) = declared(&temp, &model, &NAMES[..1])?;
     let mut runtime = fixture.start()?;
-    wait(&runtime, || {
-        model.0.preparing.load(Ordering::Acquire) && model.0.queries[1].load(Ordering::Acquire) >= 2
-    });
+    wait(&runtime, || model.0.preparing.load(Ordering::Acquire));
+    declare_named(&publisher, &model, NAMES[1])?;
+    wait(&runtime, || model.0.queries[1].load(Ordering::Acquire) >= 2);
     assert!(
         runtime
             .config()?
@@ -316,7 +322,7 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
     use faculties::spawn::DeclareRequest;
     let temp = tempfile::tempdir()?;
     let model = Model::default();
-    let (fixture, publisher) = declared(&temp, &model)?;
+    let (fixture, publisher) = declared(&temp, &model, &NAMES)?;
     let host = fixture.signer.verifying_key().to_inline();
     let mut runtime = fixture.start()?;
     wait(&runtime, || {
