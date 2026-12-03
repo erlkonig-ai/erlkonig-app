@@ -254,8 +254,7 @@ impl ResidentSessions for Sessions {
             .native()
             .context("missing admitted workspace")?
             .clone();
-        let admitted =
-            startup::prepare_shared(self.mini.options.clone(), prepared, native.catalog())?;
+        let admitted = startup::prepare(self.mini.options.clone(), prepared, native.catalog())?;
         ensure!(
             admitted.model_spec() == self.mini.spec,
             "prepared release differs from the declared model"
