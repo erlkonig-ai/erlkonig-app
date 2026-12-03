@@ -1,0 +1,279 @@
+//! The one locally provisioned Mini behind the node's placement executor.
+mod resource;
+
+use super::embedded::{ResidentModel, ResidentSessions, ResidentStop};
+use anyhow::{Context, Result, ensure};
+use drive::{
+    context::ModelBudget,
+    mind::Mind,
+    mini::{
+        host::{self, LocalSessions},
+        startup::{self, ModelOptions},
+    },
+    shell::PreparedShell,
+};
+use serde::Deserialize;
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, atomic::Ordering},
+    thread,
+    time::Duration,
+};
+use triblespace::prelude::Id;
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Provision {
+    workspace: String,
+    model_spec: String,
+    model_pile: PathBuf,
+    model_collection: String,
+    model_root: String,
+    system_prompt: String,
+    context_window_tokens: NonZeroU64,
+    memory_chars: usize,
+    initial_token_price_limit: NonZeroUsize,
+    required_available_bytes: NonZeroU64,
+    resource_policy: resource::ResourcePolicy,
+    max_sessions: NonZeroUsize,
+    total_context_tokens: NonZeroUsize,
+    resident_kv_tokens: NonZeroUsize,
+    tensor_pool_bytes: NonZeroU64,
+    #[serde(default)]
+    vision: bool,
+}
+
+#[derive(Clone)]
+struct Mini {
+    spec: Id,
+    options: ModelOptions,
+    provision: Arc<Provision>,
+}
+
+impl super::PlacementExecutor {
+    /// Add one operator-selected shared model to this exact workspace.
+    pub fn with_local_mind(self, path: &Path) -> Result<Self> {
+        ensure!(
+            path.is_absolute(),
+            "local mind configuration needs an absolute path"
+        );
+        let p: Provision =
+            serde_json::from_slice(&std::fs::read(path)?).context("read shared Mini provision")?;
+        ensure!(
+            Id::from_hex(&p.workspace) == Some(self.workspace),
+            "local mind belongs to another workspace"
+        );
+        ensure!(
+            p.model_pile.is_absolute() && !p.system_prompt.trim().is_empty(),
+            "local mind needs an absolute model pile and system prompt"
+        );
+        crate::config::parse_handle(&p.model_collection)?;
+        p.resource_policy.validate()?;
+        ensure!(
+            p.max_sessions.get() <= 16,
+            "Mini supports at most 16 resident sessions"
+        );
+        ensure!(
+            usize::try_from(p.context_window_tokens.get())? <= p.total_context_tokens.get(),
+            "one context exceeds total context tokens"
+        );
+        let mini = Mini {
+            spec: Id::from_hex(&p.model_spec).context("invalid model specification ID")?,
+            options: ModelOptions {
+                path: p.model_pile.clone(),
+                root: Id::from_hex(&p.model_root).context("invalid model root")?,
+                collection: p.model_collection.clone(),
+                vision: p.vision,
+            },
+            provision: Arc::new(p),
+        };
+        self.with_model(Arc::new(mini))
+    }
+}
+
+impl ResidentModel for Mini {
+    fn spec(&self) -> Id {
+        self.spec
+    }
+    fn slots(&self) -> usize {
+        self.provision.max_sessions.get()
+    }
+    fn system(&self, _: &str) -> String {
+        self.provision.system_prompt.clone()
+    }
+    fn memory_budget(&self) -> Option<(ModelBudget, usize)> {
+        Some((
+            ModelBudget::for_window(self.provision.context_window_tokens.get()),
+            self.provision.memory_chars,
+        ))
+    }
+    fn folds(&self) -> bool {
+        false
+    }
+    fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>> {
+        Ok(Arc::new(Sessions {
+            mini: self.clone(),
+            stop,
+            state: Default::default(),
+            worker: Default::default(),
+        }))
+    }
+}
+
+struct Sessions {
+    mini: Mini,
+    stop: ResidentStop,
+    state: Arc<(Mutex<Option<Result<LocalSessions, String>>>, Condvar)>,
+    worker: Mutex<Option<thread::JoinHandle<Result<()>>>>,
+}
+
+impl Sessions {
+    /// Start at most once, after a wake has passed logical and physical pricing.
+    /// A withdrawing resident can leave the wait while its peer keeps the owner.
+    fn owner(&self, session: &ResidentStop) -> Result<LocalSessions> {
+        let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+        self.stop.reads().check()?;
+        session.reads().check()?;
+        if worker.is_none() {
+            let mini = self.mini.clone();
+            let stop = self.stop.clone();
+            let state = self.state.clone();
+            *worker = Some(
+                thread::Builder::new()
+                    .name("mini-model-owner".into())
+                    .spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            mini.serve(&stop, |sessions| {
+                                *state.0.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(Ok(sessions));
+                                state.1.notify_all();
+                                Ok(())
+                            })
+                        }))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Mini owner panicked")));
+                        let reason = result
+                            .as_ref()
+                            .err()
+                            .map(|e| format!("{e:#}"))
+                            .unwrap_or_else(|| "Mini owner stopped".into());
+                        *state.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Err(reason));
+                        state.1.notify_all();
+                        stop.cancel();
+                        result
+                    })?,
+            );
+        }
+        drop(worker);
+        let mut slot = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(result) = slot.as_ref() {
+                return result.clone().map_err(anyhow::Error::msg);
+            }
+            session.reads().check()?;
+            slot = self
+                .state
+                .1
+                .wait_timeout(slot, Duration::from_millis(50))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+}
+
+impl Mini {
+    fn serve(
+        &self,
+        stop: &ResidentStop,
+        ready: impl FnOnce(LocalSessions) -> Result<()>,
+    ) -> Result<()> {
+        let p = &self.provision;
+        let before = resource::sample()?;
+        ensure!(
+            before
+                .available
+                .is_some_and(|bytes| bytes >= p.required_available_bytes.get()),
+            "insufficient or unknown available bytes at model bind"
+        );
+        p.resource_policy
+            .check(&before, true, None)
+            .map_err(|why| anyhow::anyhow!("{why}"))?;
+        stop.reads().check()?;
+        thread::scope(|scope| {
+            let (done, finished) = std::sync::mpsc::channel();
+            let guard = scope.spawn(move || -> Result<()> {
+                let mut previous = before;
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    finished.recv_timeout(Duration::from_millis(250))
+                {
+                    let reading = resource::sample().and_then(|now| {
+                        p.resource_policy
+                            .check(&now, false, Some(&previous))
+                            .map_err(|why| anyhow::anyhow!("{why}"))?;
+                        Ok(now)
+                    });
+                    match reading {
+                        Ok(now) => previous = now,
+                        Err(error) => {
+                            stop.cancel();
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(())
+            });
+            let run = host::serve_in_process(
+                self.options.clone(),
+                self.slots(),
+                p.total_context_tokens.get(),
+                p.resident_kv_tokens,
+                p.tensor_pool_bytes,
+                stop.flag(),
+                ready,
+            );
+            drop(done);
+            guard
+                .join()
+                .map_err(|_| anyhow::anyhow!("Mini resource observer panicked"))??;
+            run
+        })
+    }
+}
+
+impl ResidentSessions for Sessions {
+    fn attach(
+        &self,
+        prepared: PreparedShell,
+        stop: ResidentStop,
+    ) -> Result<(PreparedShell, Box<dyn Mind>)> {
+        stop.reads().check()?;
+        let native = prepared
+            .native()
+            .context("missing admitted workspace")?
+            .clone();
+        let admitted =
+            startup::prepare_shared(self.mini.options.clone(), prepared, native.catalog())?;
+        ensure!(
+            admitted.model_spec() == self.mini.spec,
+            "prepared release differs from the declared model"
+        );
+        let (prompt, floor) = admitted.initial_token_counts();
+        ensure!(
+            prompt
+                .checked_add(floor)
+                .is_some_and(|n| n <= self.mini.provision.initial_token_price_limit.get()),
+            "initial prompt plus floor exceeds operator price"
+        );
+        let sessions = self.owner(&stop)?;
+        stop.reads().check()?;
+        admitted.attach_in_process(&sessions, move || stop.flag().load(Ordering::Acquire))
+    }
+    fn finish(&self) -> Result<()> {
+        self.stop.cancel();
+        if let Some(join) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            join.join()
+                .map_err(|_| anyhow::anyhow!("Mini owner panicked"))??;
+        }
+        Ok(())
+    }
+}

@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+embedded-mini = ["erlkonig-core/embedded-mini"]
+
 [[bin]]
 name = "erlkonig"
 path = "src/main.rs"

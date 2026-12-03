@@ -18,6 +18,8 @@ use triblespace::prelude::IntoInline;
 
 #[cfg(feature = "embedded-drive")]
 pub(super) mod embedded;
+#[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+mod mini;
 
 /// Only the node operator supplies this binding. A replicated placement
 /// cannot choose a local executable, account or workspace. Portable declaration
@@ -183,8 +185,17 @@ pub(super) fn run(
                 pending = refresh.changed() => pending.is_ok(),
             }
         }) {
-            let problem = observe(&spawn, &provision, signer.to_inline(), &stop, &state,
-                #[cfg(feature = "embedded-drive")] &mut residents)
+            let problem = (|| {
+                #[cfg(feature = "embedded-drive")]
+                if provision.model.is_some()
+                    && !with_node(&node, |node| Ok(node.config()?.workspace(provision.workspace)?.is_some()))?
+                {
+                    residents.cancel_sessions();
+                    anyhow::bail!("the provisioned zooid workspace {:x} is no longer enrolled", provision.workspace);
+                }
+                observe(&spawn, &provision, signer.to_inline(), &stop, &state,
+                    #[cfg(feature = "embedded-drive")] &mut residents)
+            })()
                 .err()
                 .map(|error| format!("{error:#}"));
             if problem != last_problem {
@@ -198,8 +209,11 @@ pub(super) fn run(
             }
         }
         #[cfg(feature = "embedded-drive")]
-        residents.finish()?;
-        spawn.storage().close()
+        let residents_result = residents.finish();
+        let closed = spawn.storage().close();
+        #[cfg(feature = "embedded-drive")]
+        residents_result?;
+        closed
     })();
     if let Err(error) = &result {
         eprintln!("Zooid placement worker: {error:#}");
@@ -273,7 +287,7 @@ fn observe(
         if let (Some(model), Some(spec)) = (&provision.model, placement.model_spec) {
             if model.spec() != spec {
                 problems.push(format!("{} binds model {spec:x}, absent from this node", placement.name));
-            } else if let Err(error) = residents.start(spawn, placement, model.clone(), host, state.clone()) {
+            } else if let Err(error) = residents.start(spawn, placement, model.clone(), host, provision.launcher.clone(), state.clone()) {
                 problems.push(format!("{}: {error:#}", placement.name));
             }
             continue;

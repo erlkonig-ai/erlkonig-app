@@ -9,7 +9,7 @@ use drive::shell::{Extent, PreparedShell, Shell};
 use faculties::relations::{ProfileInput, Relations};
 use faculties::schemas::{blockdag, spawn as schema};
 use faculties::spawn::{
-    Exit, HostKey, Placed, Placement, Reported, Spawn, declaration::realises_fragment,
+    Exit, HostKey, Launcher, Placed, Placement, Reported, Spawn, declaration::realises_fragment,
     occurrence::started_fragment, settlement_fragment,
 };
 use faculties::storage::Storage;
@@ -28,7 +28,7 @@ pub trait ResidentModel: Send + Sync {
     fn spec(&self) -> Id;
     fn slots(&self) -> usize;
     fn system(&self, name: &str) -> String;
-    fn memory_budget(&self) -> Option<ModelBudget>;
+    fn memory_budget(&self) -> Option<(ModelBudget, usize)>;
     fn folds(&self) -> bool;
     fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>>;
 }
@@ -50,12 +50,14 @@ pub struct ResidentStop(Arc<Signal>);
 struct Signal {
     flag: AtomicBool,
     read: AcquiringReadControl,
+    children: Mutex<Vec<Weak<Signal>>>,
 }
 impl Default for ResidentStop {
     fn default() -> Self {
         Self(Arc::new(Signal {
             flag: AtomicBool::new(false),
             read: AcquiringReadControl::new(None),
+            children: Default::default(),
         }))
     }
 }
@@ -66,20 +68,28 @@ impl ResidentStop {
     pub fn reads(&self) -> &AcquiringReadControl {
         &self.0.read
     }
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
+        let children = self.0.children.lock().unwrap_or_else(|p| p.into_inner());
         self.0.flag.store(true, Ordering::Release);
         self.0.read.cancel();
+        for child in children.iter().filter_map(Weak::upgrade) {
+            ResidentStop(child).cancel();
+        }
     }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Stops {
     owner: ResidentStop,
-    sessions: Arc<Mutex<Vec<Weak<Signal>>>>,
 }
 impl Stops {
     fn session(&self) -> Result<ResidentStop> {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let mut sessions = self
+            .owner
+            .0
+            .children
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         self.owner.reads().check()?;
         sessions.retain(|session| session.strong_count() > 0);
         let stop = ResidentStop::default();
@@ -87,11 +97,7 @@ impl Stops {
         Ok(stop)
     }
     pub(crate) fn close(&self) {
-        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         self.owner.cancel();
-        for session in sessions.iter().filter_map(Weak::upgrade) {
-            ResidentStop(session).cancel();
-        }
     }
 }
 
@@ -136,12 +142,19 @@ impl Residents {
         Ok(())
     }
 
+    pub fn cancel_sessions(&self) {
+        for worker in &self.workers {
+            worker.stop.cancel();
+        }
+    }
+
     pub fn start(
         &mut self,
         spawn: &Spawn,
         placement: &Placement,
         model: Arc<dyn ResidentModel>,
         host: HostKey,
+        launcher: Arc<dyn Launcher>,
         state: Arc<Mutex<Status>>,
     ) -> Result<()> {
         if self.workers.iter().any(|w| w.zooid == placement.zooid) {
@@ -168,6 +181,7 @@ impl Residents {
                     owner_stop,
                     &life_stop,
                     host,
+                    launcher.as_ref(),
                 );
                 if let Err(error) = &result {
                     if !life_stop.flag().load(Ordering::Acquire) {
@@ -230,6 +244,7 @@ fn live(
     owner_stop: ResidentStop,
     stop: &ResidentStop,
     host: HostKey,
+    launcher: &dyn Launcher,
 ) -> Result<()> {
     let storage = spawn.storage();
     let workspace = storage
@@ -240,22 +255,66 @@ fn live(
         .get(&blockdag::DEFAULT_SCOPE_ID)
         .context("missing Archive route")?;
     let mut native =
-        NativeFaculties::with_storage(storage.clone(), placement.name.clone(), destination)?;
+        NativeFaculties::with_storage(storage.clone(), placement.name.clone(), destination)?
+            .with_read_control(stop.reads().clone());
     if let Some(tail) = placement.tip {
         native = native.resuming(tail);
     }
-    let memory = model.memory_budget().map(|budget| {
-        let mut config = MemoryConfig::new(storage.path());
-        config.budget = budget;
-        config
-    });
     stop.reads().check()?;
     let view = spawn.show(&placement.name)?;
+    let people = Relations::with_storage(storage.clone());
+    let existing = people.person_state(&placement.name)?;
+    let memory = model.memory_budget().map(|(budget, chars)| {
+        let mut config = MemoryConfig::new(storage.path());
+        config.budget = budget;
+        config.recall_budget_chars = Some(chars);
+        config.wake_selection.about = view.brief_text.clone();
+        config.wake_selection.preferred_author = existing.as_ref().map(|state| state.person);
+        config
+    });
+    ensure!(
+        placement
+            .launch
+            .provider
+            .is_none_or(|p| p == faculties::spawn::Provider::Local)
+            && placement.launch.effort.is_none()
+            && placement.launch.relative_workdir.is_none(),
+        "the provisioned embedded model cannot satisfy this provider, effort or working directory"
+    );
+    if let Some(id) = placement.pending {
+        let occurrence = spawn
+            .occurrences(placement.zooid)?
+            .into_iter()
+            .find(|item| item.id == id)
+            .context("pending occurrence unavailable")?;
+        ensure!(
+            occurrence.workdir_on(host)?.is_none(),
+            "the embedded session has no command working directory"
+        );
+    }
+    let hosted = || -> Result<()> {
+        let ordinary = faculties::spawn::unit_for(&placement.name);
+        for unit in std::iter::once(&ordinary).chain(
+            view.runs
+                .iter()
+                .filter(|r| r.finished.is_empty())
+                .flat_map(|r| &r.unit),
+        ) {
+            let state = launcher.state(unit)?;
+            ensure!(
+                !faculties::spawn::operations::is_running(&state),
+                "hosted unit {unit} is {state}"
+            );
+        }
+        Ok(())
+    };
+    hosted()?;
     let mut prepared =
         PreparedShell::workspace(native, model.system(&placement.name), memory, model.folds())?;
     if placement.tip.is_none() {
         let brief = view
             .brief_text
+            .clone()
             .context("the declaration's brief cannot be read")?;
         prepared = prepared.with_brief("declaration", brief)?;
     }
@@ -275,7 +334,7 @@ fn live(
         "declaration or Archive tail changed during preparation"
     );
     stop.reads().check()?;
-    let people = Relations::with_storage(storage.clone());
+    hosted()?;
     let person = match people.person_state(&placement.name)? {
         Some(state) => {
             if state.retired {

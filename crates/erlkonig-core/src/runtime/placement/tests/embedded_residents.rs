@@ -20,6 +20,8 @@ struct Measurements {
     permits: [AtomicUsize; 2],
     queries: [AtomicUsize; 2],
     resumed: Mutex<Vec<(usize, Id, Vec<String>)>>,
+    hold_first: std::sync::atomic::AtomicBool,
+    preparing: std::sync::atomic::AtomicBool,
 }
 #[derive(Clone, Default)]
 struct Model(Arc<Measurements>);
@@ -33,7 +35,7 @@ impl ResidentModel for Model {
     fn system(&self, name: &str) -> String {
         format!("Test window for {name}")
     }
-    fn memory_budget(&self) -> Option<drive::context::ModelBudget> {
+    fn memory_budget(&self) -> Option<(drive::context::ModelBudget, usize)> {
         None
     }
     fn folds(&self) -> bool {
@@ -56,6 +58,13 @@ impl ResidentSessions for Model {
             .position(|name| *name == native.persona())
             .unwrap();
         let tail = native.resumes();
+        if index == 0 && self.0.hold_first.load(Ordering::Acquire) {
+            self.0.preparing.store(true, Ordering::Release);
+            tokio::runtime::Builder::new_current_thread()
+                .build()?
+                .block_on(stop.reads().cancelled());
+            stop.reads().check()?;
+        }
         Ok((
             prepared,
             Box::new(Script {
@@ -185,12 +194,8 @@ fn wait(runtime: &Runtime, condition: impl Fn() -> bool) {
         thread::sleep(Duration::from_millis(10));
     }
 }
-#[test]
-fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -> Result<()> {
-    use faculties::spawn::DeclareRequest;
-    let temp = tempfile::tempdir()?;
+fn declared(temp: &tempfile::TempDir, model: &Model) -> Result<(Scratch, Spawn)> {
     let (layout, signer) = scratch_identity(&temp.path().join("node"))?;
-    let host = signer.verifying_key().to_inline();
     let policy = triblespace::core::collection::private_policy(signer.verifying_key());
     let mut fixture = Scratch::configure(
         layout,
@@ -210,7 +215,6 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
     );
     fixture.provision.workspace = node.put_workspace(&view, &workspace)?;
     node.close()?;
-    let model = Model::default();
     fixture.provision = fixture
         .provision
         .clone()
@@ -230,6 +234,45 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
         })?;
         model.0.permits[i].store(1, Ordering::Release);
     }
+    Ok((fixture, publisher))
+}
+
+#[test]
+fn node_shutdown_interrupts_preparation_while_a_peer_is_running() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let model = Model::default();
+    model.0.hold_first.store(true, Ordering::Release);
+    let (fixture, publisher) = declared(&temp, &model)?;
+    let mut runtime = fixture.start()?;
+    wait(&runtime, || {
+        model.0.preparing.load(Ordering::Acquire) && model.0.queries[1].load(Ordering::Acquire) >= 2
+    });
+    assert!(
+        runtime
+            .config()?
+            .workspace(fixture.provision.workspace)?
+            .is_some()
+    );
+    runtime.begin_shutdown();
+    runtime.finish()?;
+    assert!(publisher.show(NAMES[0])?.runs.is_empty());
+    assert!(
+        publisher
+            .show(NAMES[1])?
+            .runs
+            .iter()
+            .any(|r| !r.finished.is_empty())
+    );
+    publisher.storage().close()
+}
+
+#[test]
+fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -> Result<()> {
+    use faculties::spawn::DeclareRequest;
+    let temp = tempfile::tempdir()?;
+    let model = Model::default();
+    let (fixture, publisher) = declared(&temp, &model)?;
+    let host = fixture.signer.verifying_key().to_inline();
     let mut runtime = fixture.start()?;
     wait(&runtime, || {
         model

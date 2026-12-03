@@ -10,7 +10,8 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
   erlkonig erp --help
   erlkonig --version
   erlkonig serve [--data-dir ABSOLUTE_PATH]
-      [--zooid-workspace ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH]
+      [--zooid-workspace ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
+       [--local-mind ABSOLUTE_JSON_PATH]]
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig tools list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig call TOOL --url http://127.0.0.1:PORT/ [--workspace LABEL_OR_ID]
@@ -52,6 +53,7 @@ pub struct Zooids {
     pub workspace: String,
     pub provider: String,
     pub workdir: PathBuf,
+    pub local_mind: Option<PathBuf>,
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
@@ -79,7 +81,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
             if !matches!(
                 word,
                 "--data-dir" | "--url" | "--workspace" | "--json" | "--output"
-                    | "--zooid-workspace" | "--zooid-provider" | "--zooid-workdir"
+                    | "--zooid-workspace" | "--zooid-provider" | "--zooid-workdir" | "--local-mind"
             ) {
                 bail!("unknown option; use --help");
             }
@@ -127,12 +129,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         text("--zooid-workspace")?,
         text("--zooid-provider")?,
         options.remove("--zooid-workdir"),
+        options.remove("--local-mind"),
     ) {
-        (None, None, None) => None,
-        (Some(workspace), Some(provider), Some(workdir)) if command == Command::Serve => Some(Zooids {
+        (None, None, None, None) => None,
+        (Some(workspace), Some(provider), Some(workdir), local_mind) if command == Command::Serve => Some(Zooids {
             workspace,
             provider,
             workdir: workdir.into(),
+            local_mind: local_mind.map(PathBuf::from),
         }),
         _ => bail!("serve requires all three --zooid-* options to provision placement"),
     };
@@ -306,6 +310,9 @@ mod tests {
         assert_eq!(zooids.workspace, "workspace");
         assert_eq!(zooids.provider, "codex");
         assert_eq!(zooids.workdir, PathBuf::from("/work"));
+        let with_mind = [&["serve"][..], &options, &["--local-mind", "/provision/mini.json"]].concat();
+        assert_eq!(args(&with_mind).unwrap().zooids.unwrap().local_mind, Some(PathBuf::from("/provision/mini.json")));
+        assert!(args(&["serve", "--local-mind", "/provision/mini.json"]).is_err());
         assert!(args(&[&["tools", "list"][..], &options].concat()).is_err());
     }
     #[test]

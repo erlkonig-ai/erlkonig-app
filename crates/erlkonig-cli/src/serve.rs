@@ -16,11 +16,19 @@ use std::{thread, time::Duration};
 pub fn run(layout: &Layout, zooids: Option<crate::command::Zooids>) -> Result<()> {
     let mut control = StartupControl::new(false);
     if let Some(zooids) = zooids {
-        control = control.with_placement_executor(PlacementExecutor::from_local_account(
+        let executor = PlacementExecutor::from_local_account(
             &zooids.workspace,
             zooids.workdir,
             &zooids.provider,
-        )?);
+        )?;
+        #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+        let executor = match zooids.local_mind {
+            Some(path) => executor.with_local_mind(&path)?,
+            None => executor,
+        };
+        #[cfg(not(all(feature = "embedded-mini", target_os = "linux")))]
+        anyhow::ensure!(zooids.local_mind.is_none(), "this build has no embedded-mini support");
+        control = control.with_placement_executor(executor);
     }
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     let handle = signals.handle();
