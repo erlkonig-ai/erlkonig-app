@@ -208,11 +208,18 @@ fn declared(temp: &tempfile::TempDir, model: &Model) -> Result<(Scratch, Spawn)>
     let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
     let view = node.config()?;
     let mut workspace = view.workspace(fixture.provision.workspace)?.unwrap();
-    let cognition = node.pile.collection("cognition", policy)?;
-    workspace.routes.insert(
-        faculties::schemas::cognition::DEFAULT_SCOPE_ID,
-        cognition.handle(),
-    );
+    for (role, name) in [
+        (faculties::schemas::cognition::DEFAULT_SCOPE_ID, "cognition"),
+        (faculties::schemas::compass::DEFAULT_SCOPE_ID, "compass"),
+        (
+            faculties::schemas::memory::DEFAULT_SCOPE_ID,
+            "memory-journal",
+        ),
+    ] {
+        workspace
+            .routes
+            .insert(role, node.pile.collection(name, policy.clone())?.handle());
+    }
     fixture.provision.workspace = node.put_workspace(&view, &workspace)?;
     node.close()?;
     fixture.provision = fixture
@@ -235,6 +242,44 @@ fn declared(temp: &tempfile::TempDir, model: &Model) -> Result<(Scratch, Spawn)>
         model.0.permits[i].store(1, Ordering::Release);
     }
     Ok((fixture, publisher))
+}
+
+#[test]
+fn workspace_wake_uses_its_life_control_and_a_fresh_life_can_retry() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_fixture, publisher) = declared(&temp, &Model::default())?;
+    let storage = publisher.storage();
+    let archive = storage.selected_workspace().unwrap().routes
+        [&faculties::schemas::blockdag::DEFAULT_SCOPE_ID];
+    let owner = drive::native_faculties::NativeFaculties::with_storage(
+        storage.clone(),
+        NAMES[0].into(),
+        archive,
+    )?;
+    let mut memory = drive::context::MemoryConfig::new(storage.path());
+    memory.wake_selection.about = Some("scratch resident".into());
+    memory.recall_budget_chars = Some(0);
+    let prepare = |signal: ResidentStop| {
+        PreparedShell::workspace(
+            owner.clone().with_read_control(signal.reads().clone()),
+            "scratch".into(),
+            Some(memory.clone()),
+            false,
+        )
+    };
+    let stopped = ResidentStop::default();
+    stopped.reads().cancel();
+    let refusal = prepare(stopped)
+        .err()
+        .context("stopped life acquired a wake")?;
+    assert!(
+        refusal.is::<triblespace::core::repo::async_store::AcquiringReadInterrupted>(),
+        "{refusal:#}"
+    );
+    let resumed = prepare(ResidentStop::default())?;
+    assert!(resumed.wake().system_prompt.contains("scratch"));
+    drop(resumed);
+    storage.close()
 }
 
 #[test]
