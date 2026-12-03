@@ -64,6 +64,7 @@ impl ResidentSessions for Model {
                 stop,
                 tail,
                 epoch: 0,
+                position: 0,
             }),
         ))
     }
@@ -74,6 +75,7 @@ struct Script {
     stop: ResidentStop,
     tail: Option<Id>,
     epoch: u64,
+    position: u64,
 }
 impl Mind for Script {
     fn label(&self) -> &str {
@@ -132,19 +134,25 @@ impl Mind for Script {
                 .push((self.index, tail, words));
         }
         self.epoch = next;
+        self.position = image.monologue_end;
         Ok(())
     }
-    fn observe(&mut self, _: MergedView<'_>) -> Turn {
+    fn observe(&mut self, view: MergedView<'_>) -> Turn {
         let n = self.model.0.queries[self.index].fetch_add(1, Ordering::SeqCst) + 1;
         while self.model.0.permits[self.index].load(Ordering::Acquire) < n
             && !self.stop.flag().load(Ordering::Acquire)
         {
             thread::sleep(Duration::from_millis(5));
         }
-        Turn::new(
-            format!("{} turn {n}", NAMES[self.index]),
-            Decision::no_action(0, 0, 0, "test"),
-        )
+        let text = format!("{} turn {n}", NAMES[self.index]);
+        if self.stop.flag().load(Ordering::Acquire) {
+            return Turn::new(text, Decision::no_action(0, self.position, view.watermark, "stop"));
+        }
+        let call = ToolInvocation::host("tool_schema", serde_json::from_value(serde_json::json!({"name":"knowledge_show"})).unwrap()).unwrap();
+        let span = format!("{}\n", call.label());
+        let start = self.position + text.len() as u64;
+        self.position = start + span.len() as u64;
+        Turn::new(format!("{text}{span}"), Decision::fire_projected(call, span, start, self.position, view.watermark, "read the named tool"))
     }
 }
 fn wait(runtime: &Runtime, condition: impl Fn() -> bool) {
