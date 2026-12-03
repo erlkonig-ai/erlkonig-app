@@ -335,19 +335,19 @@ fn live(
     );
     stop.reads().check()?;
     hosted()?;
-    let person = match people.person_state(&placement.name)? {
+    let (person, made_live) = match people.person_state(&placement.name)? {
         Some(state) => {
             if state.retired {
                 people.unretire(&format!("{:x}", state.person))?;
             }
-            state.person
+            (state.person, state.retired)
         }
         None => {
             ensure!(
                 placement.tip.is_none(),
                 "a continuation requires its existing person"
             );
-            people
+            let person = people
                 .add(
                     ProfileInput {
                         label: placement.name.clone(),
@@ -357,40 +357,78 @@ fn live(
                     &[],
                 )?
                 .value
-                .person
+                .person;
+            (person, true)
         }
     };
-    stop.reads().check()?;
-    let mut startup = drive::telemetry::SessionStartup::open(&prepared.config().pile, None)?;
-    let label = mind.label().to_owned();
-    let shell = Shell::open_prepared(prepared, mind, &mut startup)?;
     let mut started = None;
-    let result = drive::resident::live(shell, |shell| {
-        let run = record_start(storage, placement, person, &label)?;
-        started = Some(run);
-        shell.run_each(Extent::Live, stop.flag(), |_| {})
+    let result = drive::resident::caught("resident opening and life", || {
+        stop.reads().check()?;
+        let mut startup = drive::telemetry::SessionStartup::open(&prepared.config().pile, None)?;
+        let label = mind.label().to_owned();
+        let shell = Shell::open_prepared(prepared, mind, &mut startup)?;
+        drive::resident::live(shell, |shell| {
+            stop.reads().check()?;
+            record_start(storage, placement, person, &label, &mut started)?;
+            shell.run_each(Extent::Live, stop.flag(), |_| {})
+        })
     });
-    if let Some(run) = started {
-        let exit = Exit {
-            code: Some(u64::from(result.is_err())),
-            signal: None,
-            result: Some(if result.is_ok() { "success" } else { "failure" }.into()),
-        };
-        let end = settlement_fragment(
-            run,
-            faculties::clock::point_now()?,
-            &exit,
-            None,
-            None,
-            &Reported::default(),
-        )
-        .0;
-        publish(storage, end)?;
+    let settled = (|| -> Result<()> {
+        if let Some(run) = started {
+            let exit = Exit {
+                code: Some(u64::from(result.is_err())),
+                signal: None,
+                result: Some(if result.is_ok() { "success" } else { "failure" }.into()),
+            };
+            let end = settlement_fragment(
+                run,
+                faculties::clock::point_now()?,
+                &exit,
+                None,
+                None,
+                &Reported::default(),
+            )
+            .0;
+            publish(storage, end, || {})?;
+        }
+        Ok(())
+    })();
+    let retired = (|| -> Result<()> {
+        if made_live || started.is_some() {
+            let current = spawn.show(&placement.name)?;
+            let successor = current.runs.iter().any(|r| {
+                r.finished.is_empty()
+                    && Some(r.id) != started
+                    && !view.runs.iter().any(|old| old.id == r.id)
+            });
+            let unit = faculties::spawn::unit_for(&placement.name);
+            if !successor && !faculties::spawn::operations::is_running(&launcher.state(&unit)?) {
+                people.retire(&format!("{person:x}"))?;
+            }
+        }
+        Ok(())
+    })();
+    match (result, settled, retired) {
+        (result, Ok(()), Ok(())) => result,
+        (result, settled, retired) => anyhow::bail!(
+            "{}",
+            [result, settled, retired]
+                .into_iter()
+                .filter_map(Result::err)
+                .map(|e| format!("{e:#}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
     }
-    result
 }
 
-fn record_start(storage: &Storage, placement: &Placement, person: Id, label: &str) -> Result<Id> {
+fn record_start(
+    storage: &Storage,
+    placement: &Placement,
+    person: Id,
+    label: &str,
+    started: &mut Option<Id>,
+) -> Result<()> {
     let core = entity! { _ @ metadata::tag: schema::KIND_RUN, schema::spawn::of: placement.zooid,
     metadata::started_at: faculties::clock::point_now()? };
     let run = core.root().context("missing run identity")?;
@@ -403,11 +441,10 @@ fn record_start(storage: &Storage, placement: &Placement, person: Id, label: &st
     if let Some(occurrence) = placement.pending {
         fragment += started_fragment(run, occurrence);
     }
-    publish(storage, fragment)?;
-    Ok(run)
+    publish(storage, fragment, || *started = Some(run))
 }
 
-fn publish(storage: &Storage, fragment: Fragment) -> Result<()> {
+fn publish(storage: &Storage, fragment: Fragment, flushed: impl FnOnce()) -> Result<()> {
     storage.with_store(|store, signer, runtime| {
         let collection = storage.open_collection_write(
             store,
@@ -417,6 +454,7 @@ fn publish(storage: &Storage, fragment: Fragment) -> Result<()> {
         )?;
         store.commit(collection, signer, fragment)?;
         store.flush()?;
+        flushed();
         runtime.block_on(faculties::storage::ensure_downstream(
             store, collection, signer,
         ))?;
