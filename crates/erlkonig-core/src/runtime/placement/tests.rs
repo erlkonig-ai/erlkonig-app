@@ -101,7 +101,7 @@ fn provisioned_tools_refuse_missing_nonexecutable_or_relative_paths() -> Result<
 #[derive(Default)]
 struct FixtureLauncher {
     starts: Mutex<Vec<(String, String)>>,
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<(String, Child)>>,
 }
 
 impl Launcher for FixtureLauncher {
@@ -118,7 +118,7 @@ impl Launcher for FixtureLauncher {
                 active.is_none(),
                 "fixture launcher received a duplicate active unit"
             );
-            *active = Some(command.spawn()?);
+            *active = Some((unit.unit.clone(), command.spawn()?));
             self.starts
                 .lock()
                 .unwrap()
@@ -143,21 +143,27 @@ impl Launcher for FixtureLauncher {
     }
 
     fn state(&self, unit: &str) -> Result<String> {
-        if unit == faculties::spawn::unit_for("fixture-active")
-            || unit == faculties::spawn::unit_for("fixture-recurring") {
-            if let Some(child) = self.child.lock().unwrap().as_mut() {
-                if child.try_wait()?.is_none() {
-                    return Ok("active".into());
-                }
+        if let Some((owned, child)) = self.child.lock().unwrap().as_mut() {
+            if owned == unit && child.try_wait()?.is_none() {
+                return Ok("active".into());
             }
         }
         Ok("inactive".into())
+    }
+
+    fn stop(&self, unit: &str) -> Result<()> {
+        if let Some((owned, child)) = self.child.lock().unwrap().as_mut() {
+            if owned == unit && child.try_wait()?.is_none() {
+                child.kill()?;
+            }
+        }
+        Ok(())
     }
 }
 
 impl Drop for FixtureLauncher {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.get_mut().unwrap().take() {
+        if let Some((_, mut child)) = self.child.get_mut().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -608,7 +614,7 @@ fn rest_admits_no_successor_and_leaves_the_active_child_to_finish() -> Result<()
     thread::sleep(Duration::from_millis(1200));
     assert_eq!(fixture.launcher.state(&start.unit)?, "active");
     std::fs::write(&release, [])?;
-    let mut child = fixture.launcher.child.lock().unwrap().take().unwrap();
+    let (_, mut child) = fixture.launcher.child.lock().unwrap().take().unwrap();
     assert!(child.wait()?.success());
     let run = Id::from_hex(&start.run).unwrap();
     publisher.settle(&SettleRequest {

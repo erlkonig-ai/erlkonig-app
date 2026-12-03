@@ -113,7 +113,7 @@ fn started(
 
 fn finish_child(node: &Scratch, spawn: &Spawn, run: Id, ordinal: usize) -> Result<()> {
     std::fs::write(node.layout.dir.join(format!("release{ordinal}")), [])?;
-    let mut child = node
+    let (_, mut child) = node
         .launcher
         .child
         .lock()
