@@ -1,0 +1,219 @@
+//! Model-bound declarations in the provisioned workspace. The placement
+//! observer owns the workers; the model owner never chooses a storage route.
+use super::super::{Status, update};
+use anyhow::{Context, Result, ensure};
+use drive::context::{MemoryConfig, ModelBudget};
+use drive::mind::Mind;
+use drive::native_faculties::NativeFaculties;
+use drive::shell::{Extent, PreparedShell, Shell};
+use faculties::relations::{ProfileInput, Relations};
+use faculties::schemas::{blockdag, spawn as schema};
+use faculties::spawn::{Exit, HostKey, Placed, Placement, Reported, Spawn, declaration::realises_fragment, occurrence::started_fragment, settlement_fragment};
+use faculties::storage::Storage;
+use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicBool, Ordering}};
+use std::thread::JoinHandle;
+use triblespace::core::collection::CollectionStoreExt;
+use triblespace::core::repo::{StorageFlush, async_store::AcquiringReadControl};
+use triblespace::prelude::*;
+
+/// One local, operator-provisioned model selection per node.
+pub trait ResidentModel: Send + Sync {
+    fn spec(&self) -> Id;
+    fn slots(&self) -> usize;
+    fn system(&self, name: &str) -> String;
+    fn memory_budget(&self) -> Option<ModelBudget>;
+    fn folds(&self) -> bool;
+    fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>>;
+}
+
+/// One successful bind serves all compatible prepared contexts.
+pub trait ResidentSessions: Send + Sync {
+    fn attach(&self, prepared: PreparedShell, stop: ResidentStop) -> Result<(PreparedShell, Box<dyn Mind>)>;
+    fn finish(&self) -> Result<()> { Ok(()) }
+}
+
+#[derive(Clone)]
+pub struct ResidentStop(Arc<Signal>);
+struct Signal { flag: AtomicBool, read: AcquiringReadControl }
+impl Default for ResidentStop {
+    fn default() -> Self {
+        Self(Arc::new(Signal { flag: AtomicBool::new(false), read: AcquiringReadControl::new(None) }))
+    }
+}
+impl ResidentStop {
+    pub fn flag(&self) -> &AtomicBool { &self.0.flag }
+    pub fn reads(&self) -> &AcquiringReadControl { &self.0.read }
+    fn cancel(&self) {
+        self.0.flag.store(true, Ordering::Release);
+        self.0.read.cancel();
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Stops {
+    owner: ResidentStop,
+    sessions: Arc<Mutex<Vec<Weak<Signal>>>>,
+}
+impl Stops {
+    fn session(&self) -> Result<ResidentStop> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        self.owner.reads().check()?;
+        sessions.retain(|session| session.strong_count() > 0);
+        let stop = ResidentStop::default();
+        sessions.push(Arc::downgrade(&stop.0));
+        Ok(stop)
+    }
+    pub(crate) fn close(&self) {
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        self.owner.cancel();
+        for session in sessions.iter().filter_map(Weak::upgrade) { ResidentStop(session).cancel(); }
+    }
+}
+
+struct Worker { zooid: Id, declaration: Id, stop: ResidentStop, join: Option<JoinHandle<Result<()>>> }
+type Bound = Arc<OnceLock<Result<Arc<dyn ResidentSessions>, String>>>;
+pub(super) struct Residents { workers: Vec<Worker>, stops: Stops, bound: Bound }
+impl Residents {
+    pub fn new(stops: Stops) -> Self { Self { workers: Vec::new(), stops, bound: Default::default() } }
+
+    pub fn reconcile(&mut self, placed: &Placed) -> Result<()> {
+        let mut failures = Vec::new();
+        self.workers.retain_mut(|worker| {
+            let current = placed.here().any(|p| p.zooid == worker.zooid && p.declaration == worker.declaration);
+            if !current { worker.stop.cancel(); }
+            if worker.join.as_ref().is_some_and(JoinHandle::is_finished) {
+                if let Err(error) = join_worker(worker) { failures.push(format!("{error:#}")); }
+            }
+            current || worker.join.is_some()
+        });
+        ensure!(failures.is_empty(), "{}", failures.join("; "));
+        Ok(())
+    }
+
+    pub fn start(&mut self, spawn: &Spawn, placement: &Placement, model: Arc<dyn ResidentModel>,
+        host: HostKey, state: Arc<Mutex<Status>>) -> Result<()> {
+        if self.workers.iter().any(|w| w.zooid == placement.zooid) { return Ok(()); }
+        ensure!(self.workers.iter().filter(|w| w.join.is_some()).count() < model.slots(),
+            "all provisioned model sessions are occupied");
+        let stop = self.stops.session()?;
+        let life_stop = stop.clone();
+        let owner_stop = self.stops.owner.clone();
+        let bound = self.bound.clone();
+        let named = placement.clone();
+        let spawn = spawn.clone();
+        let join = std::thread::Builder::new().name(format!("resident-{:x}", placement.zooid))
+            .spawn(move || {
+                let result = live(&spawn, &named, model.as_ref(), &bound, owner_stop, &life_stop, host);
+                if let Err(error) = &result {
+                    if !life_stop.flag().load(Ordering::Acquire) {
+                        update(&state, |s| s.zooid_placement_problem = Some(format!("{}: {error:#}", named.name)));
+                    }
+                }
+                result
+            })?;
+        self.workers.push(Worker { zooid: placement.zooid, declaration: placement.declaration, stop, join: Some(join) });
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        self.stops.close();
+        let mut failures = Vec::new();
+        for worker in &mut self.workers {
+            if let Err(error) = join_worker(worker) { failures.push(format!("{error:#}")); }
+        }
+        if let Some(Ok(bound)) = self.bound.get() {
+            if let Err(error) = bound.finish() { failures.push(format!("{error:#}")); }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join("; "));
+        Ok(())
+    }
+}
+fn join_worker(worker: &mut Worker) -> Result<()> {
+    let Some(join) = worker.join.take() else { return Ok(()); };
+    match join.join().map_err(|_| anyhow::anyhow!("resident {:x} panicked", worker.zooid))? {
+        Err(error) if error.is::<triblespace::core::repo::async_store::AcquiringReadInterrupted>() && worker.stop.flag().load(Ordering::Acquire) => Ok(()),
+        result => result,
+    }
+}
+
+fn live(spawn: &Spawn, placement: &Placement, model: &dyn ResidentModel, bound: &Bound,
+    owner_stop: ResidentStop, stop: &ResidentStop, host: HostKey) -> Result<()> {
+    let storage = spawn.storage();
+    let workspace = storage.selected_workspace().context("missing admitted workspace")?;
+    let destination = *workspace.routes.get(&blockdag::DEFAULT_SCOPE_ID).context("missing Archive route")?;
+    let mut native = NativeFaculties::with_storage(storage.clone(), placement.name.clone(), destination)?;
+    if let Some(tail) = placement.tip { native = native.resuming(tail); }
+    let memory = model.memory_budget().map(|budget| {
+        let mut config = MemoryConfig::new(storage.path());
+        config.budget = budget;
+        config
+    });
+    stop.reads().check()?;
+    let view = spawn.show(&placement.name)?;
+    let mut prepared = PreparedShell::workspace(native, model.system(&placement.name), memory, model.folds())?;
+    if placement.tip.is_none() {
+        let brief = view.brief_text.context("the declaration's brief cannot be read")?;
+        prepared = prepared.with_brief("declaration", brief)?;
+    }
+    stop.reads().check()?;
+    let sessions = bound.get_or_init(|| model.bind(owner_stop).map_err(|e| format!("{e:#}")))
+        .as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (prepared, mind) = sessions.attach(prepared, stop.clone())?;
+    ensure!(mind.archive_model().and_then(|f| f.root()) == placement.model_spec, "attached model differs from declaration");
+    let current = spawn.placed(host)?;
+    ensure!(current.here().any(|now| now == placement), "declaration or Archive tail changed during preparation");
+    stop.reads().check()?;
+    let people = Relations::with_storage(storage.clone());
+    let person = match people.person_state(&placement.name)? {
+        Some(state) => {
+            if state.retired { people.unretire(&format!("{:x}", state.person))?; }
+            state.person
+        }
+        None => {
+            ensure!(placement.tip.is_none(), "a continuation requires its existing person");
+            people.add(ProfileInput { label: placement.name.clone(), ..Default::default() }, None, &[])?.value.person
+        }
+    };
+    stop.reads().check()?;
+    let mut startup = drive::telemetry::SessionStartup::open(&prepared.config().pile, None)?;
+    let label = mind.label().to_owned();
+    let shell = Shell::open_prepared(prepared, mind, &mut startup)?;
+    let mut started = None;
+    let result = drive::resident::live(shell, |shell| {
+        let run = record_start(storage, placement, person, &label)?;
+        started = Some(run);
+        shell.run_each(Extent::Live, stop.flag(), |_| {})
+    });
+    if let Some(run) = started {
+        let exit = Exit { code: Some(u64::from(result.is_err())), signal: None,
+            result: Some(if result.is_ok() { "success" } else { "failure" }.into()) };
+        let end = settlement_fragment(run, faculties::clock::point_now()?, &exit, None, None, &Reported::default()).0;
+        publish(storage, end)?;
+    }
+    result
+}
+
+fn record_start(storage: &Storage, placement: &Placement, person: Id, label: &str) -> Result<Id> {
+    let core = entity! { _ @ metadata::tag: schema::KIND_RUN, schema::spawn::of: placement.zooid,
+        metadata::started_at: faculties::clock::point_now()? };
+    let run = core.root().context("missing run identity")?;
+    let mut fragment = core;
+    let provider = fragment.put::<blobencodings::UTF8String, _>("local".to_owned());
+    let model = fragment.put::<blobencodings::UTF8String, _>(label.to_owned());
+    fragment += entity! { ExclusiveId::force_ref(&run) @ schema::spawn::persona: person,
+        schema::spawn::provider: provider, schema::spawn::model: model, schema::spawn::resumes?: placement.tip };
+    fragment += realises_fragment(run, placement.declaration);
+    if let Some(occurrence) = placement.pending { fragment += started_fragment(run, occurrence); }
+    publish(storage, fragment)?;
+    Ok(run)
+}
+
+fn publish(storage: &Storage, fragment: Fragment) -> Result<()> {
+    storage.with_store(|store, signer, runtime| {
+        let collection = storage.open_collection_write(store, schema::DEFAULT_SCOPE_ID, signer.verifying_key(), runtime)?;
+        store.commit(collection, signer, fragment)?;
+        store.flush()?;
+        runtime.block_on(faculties::storage::ensure_downstream(store, collection, signer))?;
+        Ok(())
+    })
+}

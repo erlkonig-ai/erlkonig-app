@@ -16,6 +16,9 @@ use triblespace::core::id::Id;
 use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::IntoInline;
 
+#[cfg(feature = "embedded-drive")]
+pub(super) mod embedded;
+
 /// Only the node operator supplies this binding. A replicated placement
 /// cannot choose a local executable, account or workspace. Portable declaration
 /// directories resolve under this operator's root; host-local occurrence paths
@@ -27,11 +30,20 @@ pub struct PlacementExecutor {
     provider: Provider,
     launch: LaunchConfig,
     launcher: Arc<dyn Launcher>,
+    #[cfg(feature = "embedded-drive")]
+    model: Option<Arc<dyn embedded::ResidentModel>>,
     #[cfg(test)]
     renderer: Option<Arc<dyn faculties::spawn::Renderer>>,
 }
 
 impl PlacementExecutor {
+    #[cfg(feature = "embedded-drive")]
+    pub fn with_model(mut self, model: Arc<dyn embedded::ResidentModel>) -> Result<Self> {
+        ensure!(model.slots() > 0, "the local model needs a resident slot");
+        self.model = Some(model);
+        Ok(self)
+    }
+
     /// Pin the operator-selected tool generation rather than using installed
     /// cohort aliases. Resolving each executable also freezes symlink targets.
     pub fn with_tools(mut self, directory: &std::path::Path) -> Result<Self> {
@@ -110,6 +122,8 @@ impl PlacementExecutor {
             provider,
             launch,
             launcher: Arc::new(SystemdLauncher),
+            #[cfg(feature = "embedded-drive")]
+            model: None,
             #[cfg(test)]
             renderer: None,
         })
@@ -143,6 +157,7 @@ pub(super) fn run(
     state: Arc<Mutex<Status>>,
     mut stop: watch::Receiver<bool>,
     mut refresh: watch::Receiver<()>,
+    #[cfg(feature = "embedded-drive")] resident_stops: embedded::Stops,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let result = (|| {
@@ -156,6 +171,8 @@ pub(super) fn run(
             None => spawn,
         };
         let mut last_problem = None;
+        #[cfg(feature = "embedded-drive")]
+        let mut residents = embedded::Residents::new(resident_stops);
         while runtime.block_on(async {
             if *stop.borrow() {
                 return false;
@@ -166,7 +183,8 @@ pub(super) fn run(
                 pending = refresh.changed() => pending.is_ok(),
             }
         }) {
-            let problem = observe(&spawn, &provision, signer.to_inline(), &stop, &state)
+            let problem = observe(&spawn, &provision, signer.to_inline(), &stop, &state,
+                #[cfg(feature = "embedded-drive")] &mut residents)
                 .err()
                 .map(|error| format!("{error:#}"));
             if problem != last_problem {
@@ -179,6 +197,8 @@ pub(super) fn run(
                 last_problem = problem;
             }
         }
+        #[cfg(feature = "embedded-drive")]
+        residents.finish()?;
         spawn.storage().close()
     })();
     if let Err(error) = &result {
@@ -199,8 +219,11 @@ fn observe(
     host: faculties::spawn::HostKey,
     stop: &watch::Receiver<bool>,
     state: &Arc<Mutex<Status>>,
+    #[cfg(feature = "embedded-drive")] residents: &mut embedded::Residents,
 ) -> Result<()> {
     let placed = spawn.placed(host)?;
+    #[cfg(feature = "embedded-drive")]
+    residents.reconcile(&placed)?;
     if placed.here().next().is_some() {
         let storage = spawn.storage();
         let workspace = storage
@@ -244,6 +267,15 @@ fn observe(
         };
         if let Some(refusal) = &placement.pending_refusal {
             problems.push(refusal.line(&placement.name));
+            continue;
+        }
+        #[cfg(feature = "embedded-drive")]
+        if let (Some(model), Some(spec)) = (&provision.model, placement.model_spec) {
+            if model.spec() != spec {
+                problems.push(format!("{} binds model {spec:x}, absent from this node", placement.name));
+            } else if let Err(error) = residents.start(spawn, placement, model.clone(), host, state.clone()) {
+                problems.push(format!("{}: {error:#}", placement.name));
+            }
             continue;
         }
         let occurrence_workdir = match placement.pending {

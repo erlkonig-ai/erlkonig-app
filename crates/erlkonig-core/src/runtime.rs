@@ -40,6 +40,8 @@ mod placement;
 mod workspace_upkeep;
 pub(crate) use workspace_upkeep::register_workspace_targets;
 pub use placement::PlacementExecutor;
+#[cfg(feature = "embedded-drive")]
+pub use placement::embedded::{ResidentModel, ResidentSessions, ResidentStop};
 
 pub(crate) type SharedNode = Arc<Mutex<Option<NodeStore>>>;
 type ResourceCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
@@ -50,6 +52,8 @@ pub struct Runtime {
     activity: ActiveWork,
     node: SharedNode,
     stop: watch::Sender<bool>,
+    #[cfg(feature = "embedded-drive")]
+    resident_stops: placement::embedded::Stops,
     services: ServiceControl,
     secret_entry: crate::secret_entry::SecretEntry,
     protected_access: crate::protected_access::ProtectedAccessBridge,
@@ -203,6 +207,8 @@ impl Runtime {
             activity: ActiveWork::default(),
             node,
             stop,
+            #[cfg(feature = "embedded-drive")]
+            resident_stops: Default::default(),
             services,
             secret_entry: crate::secret_entry::SecretEntry::default(),
             protected_access: crate::protected_access::ProtectedAccessBridge::default(),
@@ -261,10 +267,13 @@ impl Runtime {
             let state = app.status.clone();
             let stop = app.stop.subscribe();
             let (refresh, observe) = watch::channel(());
+            #[cfg(feature = "embedded-drive")]
+            let resident_stops = app.resident_stops.clone();
             app.workers.push(
                 thread::Builder::new()
                     .name("erlkonig-zooids".into())
-                    .spawn(move || placement::run(executor, binding, node, state, stop, observe))?,
+                    .spawn(move || placement::run(executor, binding, node, state, stop, observe,
+                        #[cfg(feature = "embedded-drive")] resident_stops))?,
             );
             Some(refresh)
         } else {
@@ -415,6 +424,8 @@ impl Runtime {
         self.services.retry()
     }
     pub fn begin_shutdown(&self) {
+        #[cfg(feature = "embedded-drive")]
+        self.resident_stops.close();
         // Release a queued/visible local-entry waiter before the HTTP drain.
         self.secret_entry.close();
         self.protected_access.close();

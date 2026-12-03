@@ -7,11 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+embedded-drive = ["dep:drive"]
+embedded-mini = ["embedded-drive", "drive/mini-native"]
+
 [[example]]
 name = "accept-fixture"
 path = "../../scripts/accept/fixture.rs"
 
 [dependencies]
+drive = { path = "../../../drive", default-features = false, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 toml.workspace = true
