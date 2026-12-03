@@ -241,6 +241,36 @@ fn join_worker(worker: &mut Worker) -> Result<()> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn joining_a_stopped_life_accepts_only_its_wrapped_cancellation() {
+    use triblespace::core::{
+        collection::CollectionDescriptorError, repo::async_store::AcquiringReadInterrupted,
+    };
+    let join = |error: anyhow::Error, stopped: bool| {
+        let stop = ResidentStop::default();
+        if stopped {
+            stop.cancel();
+        }
+        join_worker(&mut Worker {
+            zooid: genid().id,
+            declaration: genid().id,
+            stop,
+            join: Some(std::thread::spawn(move || Err(error))),
+        })
+    };
+    let wrapped = || {
+        anyhow::Error::new(CollectionDescriptorError::Get {
+            collection: Inline::new([0; 32]),
+            source: AcquiringReadInterrupted::Cancelled,
+        })
+        .context("open exact workspace root")
+    };
+    assert!(join(wrapped(), true).is_ok());
+    assert!(join(wrapped(), false).is_err());
+    assert!(join(std::io::Error::other("storage read failed").into(), true).is_err());
+}
+
 fn live(
     spawn: &Spawn,
     placement: &Placement,
