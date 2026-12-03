@@ -112,11 +112,42 @@ impl ResidentModel for Mini {
         false
     }
     fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>> {
+        let policy = self.provision.resource_policy.clone();
+        let mut previous = resource::sample()?;
+        policy
+            .check(&previous, false, None)
+            .map_err(|why| anyhow::anyhow!("{why}"))?;
+        let observed = stop.clone();
+        let monitor = thread::Builder::new()
+            .name("mini-resource-observer".into())
+            .spawn(move || {
+                while !observed.flag().load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(250));
+                    if observed.flag().load(Ordering::Acquire) {
+                        break;
+                    }
+                    let reading = resource::sample().and_then(|now| {
+                        policy
+                            .check(&now, false, Some(&previous))
+                            .map_err(|why| anyhow::anyhow!("{why}"))?;
+                        Ok(now)
+                    });
+                    match reading {
+                        Ok(now) => previous = now,
+                        Err(error) => {
+                            observed.cancel();
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
         Ok(Arc::new(Sessions {
             mini: self.clone(),
             stop,
             state: Default::default(),
             worker: Default::default(),
+            monitor: Mutex::new(Some(monitor)),
         }))
     }
 }
@@ -126,6 +157,7 @@ struct Sessions {
     stop: ResidentStop,
     state: Arc<(Mutex<Option<Result<LocalSessions, String>>>, Condvar)>,
     worker: Mutex<Option<thread::JoinHandle<Result<()>>>>,
+    monitor: Mutex<Option<thread::JoinHandle<Result<()>>>>,
 }
 
 impl Sessions {
@@ -199,44 +231,15 @@ impl Mini {
             .check(&before, true, None)
             .map_err(|why| anyhow::anyhow!("{why}"))?;
         stop.reads().check()?;
-        thread::scope(|scope| {
-            let (done, finished) = std::sync::mpsc::channel();
-            let guard = scope.spawn(move || -> Result<()> {
-                let mut previous = before;
-                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    finished.recv_timeout(Duration::from_millis(250))
-                {
-                    let reading = resource::sample().and_then(|now| {
-                        p.resource_policy
-                            .check(&now, false, Some(&previous))
-                            .map_err(|why| anyhow::anyhow!("{why}"))?;
-                        Ok(now)
-                    });
-                    match reading {
-                        Ok(now) => previous = now,
-                        Err(error) => {
-                            stop.cancel();
-                            return Err(error);
-                        }
-                    }
-                }
-                Ok(())
-            });
-            let run = host::serve_in_process(
-                self.options.clone(),
-                self.slots(),
-                p.total_context_tokens.get(),
-                p.resident_kv_tokens,
-                p.tensor_pool_bytes,
-                stop.flag(),
-                ready,
-            );
-            drop(done);
-            guard
-                .join()
-                .map_err(|_| anyhow::anyhow!("Mini resource observer panicked"))??;
-            run
-        })
+        host::serve_in_process(
+            self.options.clone(),
+            self.slots(),
+            p.total_context_tokens.get(),
+            p.resident_kv_tokens,
+            p.tensor_pool_bytes,
+            stop.flag(),
+            ready,
+        )
     }
 }
 
@@ -270,10 +273,20 @@ impl ResidentSessions for Sessions {
     }
     fn finish(&self) -> Result<()> {
         self.stop.cancel();
-        if let Some(join) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            join.join()
-                .map_err(|_| anyhow::anyhow!("Mini owner panicked"))??;
+        let mut failures = Vec::new();
+        for (name, worker) in [
+            ("model owner", &self.worker),
+            ("resource observer", &self.monitor),
+        ] {
+            if let Some(join) = worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                match join.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => failures.push(format!("{name}: {error:#}")),
+                    Err(_) => failures.push(format!("{name} panicked")),
+                }
+            }
         }
+        ensure!(failures.is_empty(), "{}", failures.join("; "));
         Ok(())
     }
 }

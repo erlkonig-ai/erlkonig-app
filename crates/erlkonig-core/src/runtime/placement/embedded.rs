@@ -309,6 +309,10 @@ fn live(
         Ok(())
     };
     hosted()?;
+    let sessions = bound
+        .get_or_init(|| model.bind(owner_stop).map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut prepared =
         PreparedShell::workspace(native, model.system(&placement.name), memory, model.folds())?;
     if placement.tip.is_none() {
@@ -319,10 +323,6 @@ fn live(
         prepared = prepared.with_brief("declaration", brief)?;
     }
     stop.reads().check()?;
-    let sessions = bound
-        .get_or_init(|| model.bind(owner_stop).map_err(|e| format!("{e:#}")))
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let (prepared, mind) = sessions.attach(prepared, stop.clone())?;
     ensure!(
         mind.archive_model().and_then(|f| f.root()) == placement.model_spec,
