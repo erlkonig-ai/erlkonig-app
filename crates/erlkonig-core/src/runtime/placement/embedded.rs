@@ -227,8 +227,13 @@ fn join_worker(worker: &mut Worker) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("resident {:x} panicked", worker.zooid))?
     {
         Err(error)
-            if error.is::<triblespace::core::repo::async_store::AcquiringReadInterrupted>()
-                && worker.stop.flag().load(Ordering::Acquire) =>
+            if worker.stop.flag().load(Ordering::Acquire)
+                && error
+                    .root_cause()
+                    .downcast_ref::<triblespace::core::repo::async_store::AcquiringReadInterrupted>(
+                ) == Some(
+                    &triblespace::core::repo::async_store::AcquiringReadInterrupted::Cancelled,
+                ) =>
         {
             Ok(())
         }
