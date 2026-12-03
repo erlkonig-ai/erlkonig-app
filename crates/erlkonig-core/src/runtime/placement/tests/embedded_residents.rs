@@ -251,6 +251,44 @@ fn declare_named(publisher: &Spawn, model: &Model, name: &str) -> Result<()> {
 }
 
 #[test]
+#[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+fn local_mind_provisioning_checks_workspace_without_opening_the_model() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (fixture, publisher) = declared(&temp, &Model::default(), &[])?;
+    let path = temp.path().join("shared-model.json");
+    let model_file = temp.path().join("model-not-opened.pile");
+    let spec = genid().id;
+    let root = genid().id;
+    let collection =
+        publisher.storage().selected_workspace().unwrap().routes[&schema::DEFAULT_SCOPE_ID];
+    let mut provision = serde_json::json!({
+        "workspace": format!("{:x}", fixture.provision.workspace), "model_spec": format!("{spec:x}"),
+        "model_root": format!("{root:x}"), "model_pile": model_file, "model_collection": hex::encode(collection.raw),
+        "system_prompt": "scratch", "context_window_tokens": 1024, "memory_chars": 256,
+        "initial_token_price_limit": 1024, "required_available_bytes": 1,
+        "resource_policy": { "evidence": "synthetic parser fixture", "bind_host_bytes": 1, "bind_charged_bytes": 1,
+            "reserve_host_bytes": 1, "reserve_charged_bytes": 1, "reclaim_credit_cap_bytes": 0,
+            "full_stall_avg10_limit_percent": 10, "host_full_stall_avg10_limit_percent": 10 },
+        "max_sessions": 2, "total_context_tokens": 2048, "resident_kv_tokens": 256, "tensor_pool_bytes": 1024
+    });
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    let bound = fixture
+        .provision
+        .clone()
+        .with_local_mind(&path)?
+        .model
+        .unwrap();
+    assert_eq!(bound.spec(), spec);
+    assert_eq!(bound.slots(), 2);
+    provision["workspace"] = format!("{:x}", genid().id).into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    let refused = fixture.provision.with_local_mind(&path).err().unwrap();
+    assert!(format!("{refused:#}").contains("another workspace"));
+    assert!(!model_file.exists());
+    publisher.storage().close()
+}
+
+#[test]
 fn workspace_wake_uses_its_life_control_and_a_fresh_life_can_retry() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (_fixture, publisher) = declared(&temp, &Model::default(), &[])?;
