@@ -5,12 +5,20 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 
 import soma_input
 
 
-def validate_sources(inputs):
+SIBLING_NAMES = frozenset({
+    'faculties', 'triblespace-rs', 'anybytes', 'jerky', 'mary',
+    'GORBIE', 'cubecl-fork', 'burn-fork', 'cubek-fork', 'soma', 'songbird',
+})
+
+
+def validate_sources(inputs, *, embedded_mini=False):
     names = set()
     for item in inputs['siblings']:
         if not re.fullmatch('[A-Za-z0-9_-]+', item['path']) or item['path'] in names:
@@ -22,18 +30,23 @@ def validate_sources(inputs):
                     or not re.fullmatch('[0-9a-f]{64}', overlay['sha256'])
                     or not re.fullmatch('[0-9a-f]{40}', overlay['tree'])):
                 raise ValueError('invalid source overlay: ' + item['path'])
-        if item['path'] == 'soma':
+        if item['path'] == 'soma' and 'crate' in item:
             soma_input.validate_pin(item)
             continue
-        if (item['public_ref_verified'] is not True
+        access = item.get('access', 'public')
+        verified = item['public_ref_verified']
+        if (access not in ('public', 'restricted') or type(verified) is not bool
+                or (access == 'restricted' and verified)
                 or not re.fullmatch(r'https://github.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?', item['url'] or '')
                 or not re.fullmatch('[0-9a-f]{40}', item['commit'])
                 or not re.fullmatch('[0-9a-f]{40}', item['tree'])):
+            raise ValueError('invalid Git source pin: ' + item['path'])
+        if not embedded_mini and (access != 'public' or not verified):
             raise ValueError('unresolved public sibling: ' + item['path'])
     for item in inputs['git_patches']:
         if item['public_ref_verified'] is not True:
             raise ValueError('unresolved Git dependency: ' + item['package'])
-    if names != {'faculties','triblespace-rs','anybytes','jerky','mary','GORBIE','cubecl-fork','burn-fork','cubek-fork','soma','songbird'}:
+    if names != (SIBLING_NAMES | {'drive'} if embedded_mini else SIBLING_NAMES):
         raise ValueError('unexpected source closure')
 
 
@@ -76,37 +89,100 @@ def main():
     mode.add_argument('--fetch-siblings',action='store_true')
     mode.add_argument('--fetch-development-sources', action='store_true',
                       help='fetch the pinned build inputs for a source checkout')
+    parser.add_argument('--embedded-mini', action='store_true',
+                        help='select the qualified embedded Mini source trees for a development fetch')
     args=parser.parse_args()
     try:
+        if args.embedded_mini and not args.fetch_development_sources:
+            raise ValueError('--embedded-mini requires --fetch-development-sources')
         if args.fetch_development_sources:
             if args.tag:
                 raise ValueError('development source fetch does not accept a tag')
-            inputs = json.loads((args.app / 'ci/source-inputs.json').read_text())
-            validate_sources(inputs)
+            directory = args.app / ('ci/embedded-mini' if args.embedded_mini else 'ci')
+            inputs = json.loads((directory / 'source-inputs.json').read_text())
+            validate_sources(inputs, embedded_mini=args.embedded_mini)
         else:
             inputs = validate(args.app, args.site, args.tag)
         if args.fetch_siblings or args.fetch_development_sources:
-            for item in inputs['siblings']:
-                path=args.app.parent/item['path']
-                if path.exists(): raise ValueError('sibling output already exists: '+str(path))
-                if item['path'] == 'soma':
-                    soma_input.fetch(path, item)
-                    continue
-                subprocess.run(['git','init','--quiet',str(path)],check=True)
-                def git(*v):
-                    return subprocess.check_output(['git','-C',str(path),*v],text=True).strip()
-                git('fetch','--depth=1',item['url'],item['commit'])
-                git('checkout','--detach','FETCH_HEAD')
-                if git('rev-parse','HEAD')!=item['commit'] or git('rev-parse','HEAD^{tree}')!=item['tree']:
-                    raise ValueError('fetched source identity mismatch')
-                if 'overlay' in item:
-                    overlay = item['overlay']
-                    patch = (args.app / overlay['path']).resolve(strict=True)
-                    if hashlib.sha256(patch.read_bytes()).hexdigest() != overlay['sha256']:
-                        raise ValueError('source overlay checksum mismatch')
-                    git('apply', '--index', '--binary', str(patch))
-                    if git('write-tree') != overlay['tree']:
-                        raise ValueError('prepared source tree mismatch: ' + item['path'])
+            if args.embedded_mini:
+                prepare_embedded_workspace(args.app.resolve(), inputs)
+            else:
+                fetch_sources(args.app.resolve(), inputs, args.app.resolve().parent)
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as e:
         parser.exit(1,str(e)+'\n')
+
+
+def fetch_sources(app, inputs, parent):
+    siblings = inputs['siblings']
+    for item in siblings:
+        path = parent / item['path']
+        if path.exists() or path.is_symlink():
+            raise ValueError('sibling output already exists: ' + str(path))
+    # A missing ref or credential can fail any fetch. Only publish checkouts
+    # after the entire set has passed identity verification.
+    with tempfile.TemporaryDirectory(prefix='.erlkonig-source-', dir=parent) as temp:
+        stage = Path(temp)
+        for item in siblings:
+            path = stage / item['path']
+            if item['path'] == 'soma' and 'crate' in item:
+                soma_input.fetch(path, item)
+                continue
+            subprocess.run(['git', 'init', '--quiet', str(path)], check=True)
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
+            git('fetch', '--depth=1', item['url'], item['commit'])
+            git('checkout', '--quiet', '--detach', 'FETCH_HEAD')
+            if git('rev-parse', 'HEAD') != item['commit'] or git('rev-parse', 'HEAD^{tree}') != item['tree']:
+                raise ValueError('fetched source identity mismatch: ' + item['path'])
+            overlay = item.get('overlay')
+            if overlay:
+                patch = (app / overlay['path']).resolve(strict=True)
+                if hashlib.sha256(patch.read_bytes()).hexdigest() != overlay['sha256']:
+                    raise ValueError('source overlay checksum mismatch')
+                git('apply', '--index', '--binary', str(patch))
+                if git('write-tree') != overlay['tree']:
+                    raise ValueError('prepared source tree mismatch: ' + item['path'])
+        for item in siblings:
+            (stage / item['path']).rename(parent / item['path'])
+
+
+def prepare_embedded_workspace(app, inputs):
+    dest = app.parent / 'erlkonig-embedded-mini'
+    if dest.exists() or dest.is_symlink():
+        raise ValueError('embedded workspace output already exists: ' + str(dest))
+    config = app / 'ci/embedded-mini'
+    for name, key in [('Cargo.lock', 'retained_lock_sha256'), ('workspace.patch', 'workspace_patch_sha256')]:
+        if hashlib.sha256((config / name).read_bytes()).hexdigest() != inputs['app'][key]:
+            raise ValueError('embedded workspace input mismatch: ' + name)
+
+    with tempfile.TemporaryDirectory(prefix='.erlkonig-embedded-', dir=app.parent) as temp:
+        stage = Path(temp) / 'profile'
+        stage.mkdir()
+        workspace = stage / 'erlkonig-app'
+        workspace.mkdir()
+        # Cargo discovers workspace ownership through the manifest location.
+        # Only the manifests and lock belong to this alternate workspace.
+        # Link ordinary crate sources, assets, examples and build scripts
+        # back to the same checkout so edits are visible in both builds.
+        tracked = subprocess.check_output(['git', '-C', str(app), 'ls-files', '-z']).decode().split('\0')
+        links = set()
+        for name in filter(None, tracked):
+            parts = Path(name).parts
+            if parts[0] == 'crates' and len(parts) >= 3:
+                links.add(Path(*parts[:3]))
+            else:
+                links.add(Path(parts[0]))
+        for relative in sorted(links):
+            target = workspace / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if relative == Path('Cargo.lock'):
+                shutil.copyfile(config / 'Cargo.lock', target)
+            elif relative.name == 'Cargo.toml':
+                shutil.copyfile(app / relative, target)
+            else:
+                target.symlink_to(app / relative)
+        subprocess.run(['git', 'apply', '--no-index', str(config / 'workspace.patch')], cwd=workspace, check=True)
+        fetch_sources(app, inputs, stage)
+        stage.rename(dest)
+    print(dest / 'erlkonig-app/Cargo.toml')
 if __name__=='__main__': main()

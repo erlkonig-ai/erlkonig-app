@@ -1,0 +1,47 @@
+diff --git a/crates/erlkonig-core/Cargo.toml b/crates/erlkonig-core/Cargo.toml
+--- a/crates/erlkonig-core/Cargo.toml
++++ b/crates/erlkonig-core/Cargo.toml
+@@ -7,11 +7,16 @@
+ license.workspace = true
+ publish.workspace = true
+
++[features]
++embedded-drive = ["dep:drive"]
++embedded-mini = ["embedded-drive", "drive/mini-native"]
++
+ [[example]]
+ name = "accept-fixture"
+ path = "../../scripts/accept/fixture.rs"
+
+ [dependencies]
++drive = { path = "../../../drive", default-features = false, optional = true }
+ serde.workspace = true
+ serde_json = { workspace = true, features = ["raw_value"] }
+ toml.workspace = true
+@@ -40,6 +45,3 @@
+ zip = { version = "2", default-features = false, features = ["deflate"] }
+ tempfile = "3"
+ reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+-
+-[lints.rust]
+-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("embedded-drive", "embedded-mini"))'] }
+diff --git a/crates/erlkonig-cli/Cargo.toml b/crates/erlkonig-cli/Cargo.toml
+--- a/crates/erlkonig-cli/Cargo.toml
++++ b/crates/erlkonig-cli/Cargo.toml
+@@ -6,6 +6,9 @@
+ rust-version.workspace = true
+ license.workspace = true
+ publish.workspace = true
++
++[features]
++embedded-mini = ["erlkonig-core/embedded-mini"]
+
+ [[bin]]
+ name = "erlkonig"
+@@ -19,6 +22,3 @@
+ serde_json.workspace = true
+ signal-hook.workspace = true
+ tokio.workspace = true
+-
+-[lints.rust]
+-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("embedded-mini"))'] }

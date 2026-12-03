@@ -1,0 +1,108 @@
+{
+  "app": {
+    "retained_lock_sha256": "47b7c7a5e4461204af724eb551d832ce7d1e36e9eee7a4d74e7e91f74bb3da5d",
+    "workspace_patch_sha256": "edc37f1967146bf246de07c569c6c37eadc98222c259628836e21f6bc52fcdf5"
+  },
+  "siblings": [
+    {
+      "path": "faculties",
+      "url": "https://github.com/triblespace/faculties.git",
+      "commit": "b3a90d09bce94575aab9d2dd44df0bf224884105",
+      "tree": "fe56b51ab2ab5300be14d1d9bfb1db249d88f18c",
+      "public_ref_verified": true
+    },
+    {
+      "path": "drive",
+      "url": "https://github.com/erlkonig-ai/drive.git",
+      "commit": "45c102885feb7dc381186cce0236c0186a64e9e0",
+      "tree": "fe5f55231ab445ecf767e575a19433164758b808",
+      "access": "restricted",
+      "public_ref_verified": false
+    },
+    {
+      "path": "triblespace-rs",
+      "url": "https://github.com/erlkonig-ai/triblespace.git",
+      "commit": "9f94fab670ae8d90a7174747d23cb6eca63af548",
+      "tree": "29e77cf10bdfced50f56831bae101486314f71d4",
+      "public_ref_verified": true
+    },
+    {
+      "path": "anybytes",
+      "url": "https://github.com/erlkonig-ai/anybytes.git",
+      "commit": "55f1a2a1e63797b35b7a59f74b720017beb984c3",
+      "tree": "9e343563b7163663331d9e4137b718070f10868e",
+      "public_ref_verified": true
+    },
+    {
+      "path": "jerky",
+      "url": "https://github.com/erlkonig-ai/jerky.git",
+      "commit": "94453322b83ff67fa4384ab49cd0685c43a9bb4b",
+      "tree": "27b7f3bf071d9953973ea6b3aba5173fb6890554",
+      "public_ref_verified": true
+    },
+    {
+      "path": "mary",
+      "url": "https://github.com/erlkonig-ai/maryml.git",
+      "commit": "594f10b0e7a23eca573657146d57ce4cbb0a0646",
+      "tree": "11abbd8faedc523ed2374d278ca6f77e3c9b5e0f",
+      "public_ref_verified": false
+    },
+    {
+      "path": "GORBIE",
+      "url": "https://github.com/erlkonig-ai/lissajous.git",
+      "commit": "5a06b5c10155936750f226b811d8d19d2ea2e470",
+      "tree": "191ccea95e3d713ecc4ac2e85f5a68b1a2ecdecd",
+      "public_ref_verified": true
+    },
+    {
+      "path": "cubecl-fork",
+      "url": "https://github.com/erlkonig-ai/cubecl.git",
+      "commit": "11f89fb5d692cc40a48079ee4669c8d15c53a5f5",
+      "tree": "41a030fe5953b546c1211b54062e7a30de75a97a",
+      "public_ref_verified": false
+    },
+    {
+      "path": "burn-fork",
+      "url": "https://github.com/erlkonig-ai/burn.git",
+      "commit": "6f7f89a8d5c96529ebffca6b12d093c27d9a6faa",
+      "tree": "9b58e279ae7ae090150ba2b158351d3ad1bfecf5",
+      "public_ref_verified": true
+    },
+    {
+      "path": "cubek-fork",
+      "url": "https://github.com/erlkonig-ai/maryml-cubek.git",
+      "commit": "aae5791dcadf8012211964ce9414a202f3276312",
+      "tree": "f0b92b6619e3bcf8273ebfc4380b6c05df1800bf",
+      "public_ref_verified": true
+    },
+    {
+      "path": "soma",
+      "url": "https://github.com/erlkonig-ai/soma.git",
+      "access": "restricted",
+      "public_ref_verified": false,
+      "commit": "074fb99ea7c8ef5cd03b1f379a6570568ee343bf",
+      "tree": "2dc140d9f094587433ed977ed82252fe8bfc3304"
+    },
+    {
+      "path": "songbird",
+      "url": "https://github.com/erlkonig-ai/songbird.git",
+      "commit": "2de756cb9dd9302fa818f8428fa4e5607dfaf1c2",
+      "tree": "b6beeb7ff22a1e04ce2c777a26aefddc1fc17418",
+      "public_ref_verified": true
+    }
+  ],
+  "git_patches": [
+    {
+      "package": "netwatch",
+      "url": "https://github.com/erlkonig-ai/net-tools.git",
+      "commit": "10ab7b328809103be74f6ca24258249715fae52b",
+      "public_ref_verified": true
+    },
+    {
+      "package": "riblt",
+      "url": "https://github.com/ngerakines/riblt-rs",
+      "commit": "d0737aeeac0f705ea0f26ebf7421a8b9f307b7d0",
+      "public_ref_verified": true
+    }
+  ]
+}

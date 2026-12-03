@@ -12,6 +12,17 @@ Build with `cargo build --locked -p erlkonig-mac` on macOS or
 `cargo test --locked -p faculties-erp -p erlkonig-core -p erlkonig-app -p erlkonig-cli`.
 Toolchain and platform requirements are recorded in `ci/source-inputs.json`.
 
+The embedded Mini CLI uses the same application source in a separate Linux
+CUDA workspace. Its exact source pins include the restricted Drive and Soma
+repositories and require Git read access to both. Prepare it from the app
+checkout and build with the separately retained lock:
+
+```sh
+python3 scripts/ci/release_inputs.py --app "$PWD" --fetch-development-sources --embedded-mini
+cargo build --locked --manifest-path ../erlkonig-embedded-mini/erlkonig-app/Cargo.toml \
+  -p erlkonig-cli --features embedded-mini
+```
+
 [Run the headless owner in a rootless Podman pod](container/README.md) to give
 a sandboxed AI client access to a dedicated node.
 

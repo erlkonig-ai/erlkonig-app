@@ -7,16 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-embedded-drive = ["dep:drive"]
-embedded-mini = ["embedded-drive", "drive/mini-native"]
-
 [[example]]
 name = "accept-fixture"
 path = "../../scripts/accept/fixture.rs"
 
 [dependencies]
-drive = { path = "../../../drive", default-features = false, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 toml.workspace = true
@@ -45,3 +40,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("embedded-drive", "embedded-mini"))'] }
