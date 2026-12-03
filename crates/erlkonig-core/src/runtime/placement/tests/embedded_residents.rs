@@ -1,0 +1,259 @@
+use super::*;
+use triblespace::core::metadata;
+use crate::runtime::{ResidentModel, ResidentSessions, ResidentStop};
+use drive::invocation::ToolInvocation;
+use drive::mind::{
+    ArchiveRenderer, ContextImage, ContextItem, ContextPart, ContextReplacementFailure,
+    ContextSystemSegment, Decision, Mind, Turn,
+};
+use drive::shell::PreparedShell;
+use drive::world::MergedView;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const NAMES: [&str; 2] = ["resident-one", "resident-two"];
+fn model_identity() -> Fragment {
+    entity! { metadata::name: "controlled embedded model" }
+}
+#[derive(Default)]
+struct Measurements {
+    binds: AtomicUsize,
+    permits: [AtomicUsize; 2],
+    queries: [AtomicUsize; 2],
+    resumed: Mutex<Vec<(usize, Id, Vec<String>)>>,
+}
+#[derive(Clone, Default)]
+struct Model(Arc<Measurements>);
+impl ResidentModel for Model {
+    fn spec(&self) -> Id {
+        model_identity().root().unwrap()
+    }
+    fn slots(&self) -> usize {
+        2
+    }
+    fn system(&self, name: &str) -> String {
+        format!("Test window for {name}")
+    }
+    fn memory_budget(&self) -> Option<drive::context::ModelBudget> {
+        None
+    }
+    fn folds(&self) -> bool {
+        false
+    }
+    fn bind(&self, _: ResidentStop) -> Result<Arc<dyn ResidentSessions>> {
+        self.0.binds.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(self.clone()))
+    }
+}
+impl ResidentSessions for Model {
+    fn attach(
+        &self,
+        prepared: PreparedShell,
+        stop: ResidentStop,
+    ) -> Result<(PreparedShell, Box<dyn Mind>)> {
+        let native = prepared.native().unwrap();
+        let index = NAMES
+            .iter()
+            .position(|name| *name == native.persona())
+            .unwrap();
+        let tail = native.resumes();
+        Ok((
+            prepared,
+            Box::new(Script {
+                model: self.clone(),
+                index,
+                stop,
+                tail,
+                epoch: 0,
+            }),
+        ))
+    }
+}
+struct Script {
+    model: Model,
+    index: usize,
+    stop: ResidentStop,
+    tail: Option<Id>,
+    epoch: u64,
+}
+impl Mind for Script {
+    fn label(&self) -> &str {
+        "controlled embedded model"
+    }
+    fn archive_model(&self) -> Option<Fragment> {
+        Some(model_identity())
+    }
+    fn archive_renderer(&self) -> Result<Option<ArchiveRenderer>> {
+        Ok(Some(ArchiveRenderer {
+            template: "literal".into(),
+            tokenizer: "none".into(),
+            codec: "test".into(),
+        }))
+    }
+    fn archive_system_segments(&self, text: &str) -> Result<Option<Vec<ContextSystemSegment>>> {
+        Ok(Some(vec![ContextSystemSegment::Content(text.into())]))
+    }
+    fn archive_tool_body(&self, call: &ToolInvocation) -> Result<Option<String>> {
+        Ok(Some(serde_json::to_string(&(
+            call.name(),
+            call.arguments(),
+        ))?))
+    }
+    fn replay_tool_body(&self, text: &str) -> Result<ToolInvocation> {
+        let (name, args): (String, _) = serde_json::from_str(text)?;
+        ToolInvocation::host(name, args)
+    }
+    fn context_epoch(&self) -> u64 {
+        self.epoch
+    }
+    fn replace_context(
+        &mut self,
+        next: u64,
+        image: &ContextImage,
+    ) -> std::result::Result<(), ContextReplacementFailure> {
+        if let Some(tail) = self.tail.take() {
+            let words = image
+                .history
+                .iter()
+                .filter_map(|item| match item {
+                    ContextItem::Response(response) => Some(&response.parts),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|part| match part {
+                    ContextPart::Text(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.model
+                .0
+                .resumed
+                .lock()
+                .unwrap()
+                .push((self.index, tail, words));
+        }
+        self.epoch = next;
+        Ok(())
+    }
+    fn observe(&mut self, _: MergedView<'_>) -> Turn {
+        let n = self.model.0.queries[self.index].fetch_add(1, Ordering::SeqCst) + 1;
+        while self.model.0.permits[self.index].load(Ordering::Acquire) < n
+            && !self.stop.flag().load(Ordering::Acquire)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Turn::new(
+            format!("{} turn {n}", NAMES[self.index]),
+            Decision::no_action(0, 0, 0, "test"),
+        )
+    }
+}
+fn wait(runtime: &Runtime, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !condition() {
+        let status = runtime.status();
+        assert!(
+            status.zooid_placement_problem.is_none(),
+            "{:?}",
+            status.zooid_placement_problem
+        );
+        assert!(Instant::now() < deadline, "resident deadline: {status:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+#[test]
+fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -> Result<()> {
+    use faculties::spawn::DeclareRequest;
+    let temp = tempfile::tempdir()?;
+    let (layout, signer) = scratch_identity(&temp.path().join("node"))?;
+    let host = signer.verifying_key().to_inline();
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let mut fixture = Scratch::configure(
+        layout,
+        signer,
+        policy.clone(),
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let view = node.config()?;
+    let mut workspace = view.workspace(fixture.provision.workspace)?.unwrap();
+    let cognition = node.pile.collection("cognition", policy)?;
+    workspace.routes.insert(
+        faculties::schemas::cognition::DEFAULT_SCOPE_ID,
+        cognition.handle(),
+    );
+    fixture.provision.workspace = node.put_workspace(&view, &workspace)?;
+    node.close()?;
+    let model = Model::default();
+    fixture.provision = fixture
+        .provision
+        .clone()
+        .with_model(Arc::new(model.clone()))?;
+    let publisher = fixture.fixture_spawn()?;
+    for (i, name) in NAMES.iter().enumerate() {
+        publisher.spawn(&SpawnRequest {
+            name: Some((*name).into()),
+            brief: Some(format!("Brief for {name}")),
+            spawner: PUBLISHER.into(),
+            place: PlaceWish::Here,
+            declare: DeclareWish {
+                model_spec: Some(model.spec()),
+                ..Default::default()
+            },
+            occurrence: None,
+        })?;
+        model.0.permits[i].store(1, Ordering::Release);
+    }
+    let mut runtime = fixture.start()?;
+    wait(&runtime, || {
+        model
+            .0
+            .queries
+            .iter()
+            .all(|n| n.load(Ordering::Acquire) >= 2)
+    });
+    assert_eq!(model.0.binds.load(Ordering::Acquire), 1);
+    publisher.despawn(&DespawnRequest {
+        name: NAMES[0].into(),
+        persona: PUBLISHER.into(),
+        report: None,
+        reason: None,
+    })?;
+    wait(&runtime, || {
+        publisher
+            .show(NAMES[0])
+            .is_ok_and(|s| s.runs.iter().any(|r| !r.finished.is_empty()))
+    });
+    model.0.permits[1].store(2, Ordering::Release);
+    wait(&runtime, || model.0.queries[1].load(Ordering::Acquire) >= 3);
+    runtime.finish()?;
+    publisher.declare(&DeclareRequest {
+        name: NAMES[0].into(),
+        place: PlaceWish::Here,
+        model_spec: Some(model.spec()),
+        model_label: None,
+        reason: None,
+        persona: PUBLISHER.into(),
+    })?;
+    let placed = publisher.placed(host)?;
+    let tails = NAMES.map(|name| placed.here().find(|p| p.name == name).unwrap().tip.unwrap());
+    assert_ne!(tails[0], tails[1]);
+    let mut restarted = fixture.start()?;
+    wait(&restarted, || model.0.resumed.lock().unwrap().len() == 2);
+    assert_eq!(model.0.binds.load(Ordering::Acquire), 2);
+    for (index, tail, words) in model.0.resumed.lock().unwrap().iter() {
+        assert_eq!(*tail, tails[*index]);
+        assert!(
+            words.contains(&format!("{} turn 1", NAMES[*index])),
+            "{words:?}"
+        );
+        assert!(
+            !words.iter().any(|word| word.starts_with(NAMES[1 - *index])),
+            "{words:?}"
+        );
+    }
+    restarted.finish()?;
+    assert!(fixture.launcher.starts.lock().unwrap().is_empty());
+    publisher.storage().close()
+}
