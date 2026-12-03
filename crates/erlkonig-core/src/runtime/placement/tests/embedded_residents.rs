@@ -1,5 +1,4 @@
 use super::*;
-use triblespace::core::metadata;
 use crate::runtime::{ResidentModel, ResidentSessions, ResidentStop};
 use drive::invocation::ToolInvocation;
 use drive::mind::{
@@ -9,6 +8,7 @@ use drive::mind::{
 use drive::shell::PreparedShell;
 use drive::world::MergedView;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use triblespace::core::metadata;
 
 const NAMES: [&str; 2] = ["resident-one", "resident-two"];
 fn model_identity() -> Fragment {
@@ -146,13 +146,30 @@ impl Mind for Script {
         }
         let text = format!("{} turn {n}", NAMES[self.index]);
         if self.stop.flag().load(Ordering::Acquire) {
-            return Turn::new(text, Decision::no_action(0, self.position, view.watermark, "stop"));
+            return Turn::new(
+                text,
+                Decision::no_action(0, self.position, view.watermark, "stop"),
+            );
         }
-        let call = ToolInvocation::host("tool_schema", serde_json::from_value(serde_json::json!({"name":"knowledge_show"})).unwrap()).unwrap();
-        let span = format!("{}\n", call.label());
+        let call = ToolInvocation::host(
+            "tool_schema",
+            serde_json::from_value(serde_json::json!({"name":"knowledge_show"})).unwrap(),
+        )
+        .unwrap();
+        let span = format!("\n{}\n", call.label());
         let start = self.position + text.len() as u64;
         self.position = start + span.len() as u64;
-        Turn::new(format!("{text}{span}"), Decision::fire_projected(call, span, start, self.position, view.watermark, "read the named tool"))
+        Turn::new(
+            format!("{text}{span}"),
+            Decision::fire_projected(
+                call,
+                span,
+                start,
+                self.position,
+                view.watermark,
+                "read the named tool",
+            ),
+        )
     }
 }
 fn wait(runtime: &Runtime, condition: impl Fn() -> bool) {
