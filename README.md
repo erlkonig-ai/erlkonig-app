@@ -683,6 +683,25 @@ interpretable value, and subsequent calls use the new value. Normal Config edits
 publish a successor and reject the previous ID instead of redirecting it.
 Unavailable revisions can be removed with `config_remove_workspace` without deleting data.
 
+For HTTP `habit_add` with `script_path`, the node reads the named regular
+file before it admits the Habit write. Other calls can continue, including
+calls on the same HTTP session. The node rechecks the workspace and signer
+before publishing. Literal scripts and Files IDs use their ordinary paths.
+
+An exact `notifications/cancelled` received on the originating HTTP
+session during that read drops the pending write. Closing the MCP session
+with DELETE or stopping the endpoint does likewise. Session expiry follows
+the existing idle policy (30 minutes by default, checked when the worker
+handles another event). These actions cannot undo a write already admitted.
+Abandoning a client wait or losing an individual HTTP response leaves the
+outcome unknown. The stdio bridges serialize tool POSTs, so a cancellation
+queued behind a blocked POST may arrive after admission.
+
+If the operating system still holds the file open request, a further
+path-form Habit request gets HTTP 503 until the read returns. One such
+reader can exist per process, including across endpoint restarts. On
+cancellation it retains the file operation alone. It cannot publish a Habit.
+
 Each call uses the node's one signer and only the selected collection routes,
 including auxiliary faculty collections. Omitted roles are unavailable; they
 never fall back to private or default roots. Requests cannot supply replacement
