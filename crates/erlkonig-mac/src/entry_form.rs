@@ -373,16 +373,19 @@ impl FormController {
         let gutter = 12.0;
         // Hold the remove-button space for every row so adding a field never shifts the columns.
         let action_width = if state.add.isHidden() { 0.0 } else { 36.0 };
-        let column_width = ((width - 2.0 * row_inset - gutter - action_width) * 0.5).max(0.0);
-        let input_x = row_inset + column_width + gutter;
+        let usable_width = (width - 2.0 * row_inset - gutter - action_width).max(0.0);
+        let golden_ratio = (1.0 + 5.0_f64.sqrt()) / 2.0;
+        let label_width = (usable_width / (1.0 + golden_ratio)).round();
+        let value_width = usable_width - label_width;
+        let input_x = row_inset + label_width + gutter;
         for (i, row) in rows.iter().enumerate() {
             let y = i as f64 * ROW_HEIGHT;
-            row.name.setFrame(rect(row_inset, y + 6.0, column_width, 23.0));
-            row.kind.setFrame(rect(row_inset, y + 29.0, column_width, 17.0));
-            row.input.setFrame(rect(input_x, y + 15.0, column_width, 24.0));
+            row.name.setFrame(rect(row_inset, y + 6.0, label_width, 23.0));
+            row.kind.setFrame(rect(row_inset, y + 29.0, label_width, 17.0));
+            row.input.setFrame(rect(input_x, y + 15.0, value_width, 24.0));
             if let Some(choice) = &row.choice {
                 choice.setControlSize(objc2_app_kit::NSControlSize::Small);
-                choice.setFrame(rect(row_inset, y + 29.0, column_width.min(108.0), 19.0));
+                choice.setFrame(rect(row_inset, y + 29.0, label_width.min(108.0), 19.0));
                 choice.setTag(i as isize);
                 keys.push(&row.name);
                 keys.push(choice);
