@@ -6,7 +6,7 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSPanel, NSBackingStoreType, NSWindowStyleMask, NSWindowTitleVisibility, NSModalResponseOK, NSApplication, NSBezierPath, NSButton, NSColor, NSFont, NSImage,
+    NSPanel, NSBackingStoreType, NSWindowStyleMask, NSWindowTitleVisibility, NSModalResponseOK, NSEvent, NSEventType, NSEventModifierFlags, NSTextView, NSTextInputClient, NSApplication, NSBezierPath, NSButton, NSColor, NSFont, NSImage,
     NSModalPanelRunLoopMode, NSPopUpButton, NSScrollView, NSSecureTextField, NSTextField, NSView,
 };
 use objc2_foundation::{
@@ -49,8 +49,9 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
-const WIDTH: f64 = 420.0;
-const ROW_HEIGHT: f64 = 64.0;
+const WIDTH: f64 = 496.0;
+const PAD: f64 = 28.0;
+const ROW_HEIGHT: f64 = 76.0;
 
 struct Row {
     name: Retained<NSTextField>,
@@ -72,11 +73,85 @@ impl Drop for Row {
 struct FormState {
     rows: RefCell<Vec<Row>>,
     document: Retained<NSView>,
+    page: Retained<NSView>,
+    destination: Retained<NSTextField>,
+    visible_height: f64,
+    field_width: f64,
     error: Retained<NSTextField>,
     add: Retained<NSButton>,
     save: Retained<NSButton>,
     cancel: Retained<NSButton>,
 }
+
+define_class!(
+    #[unsafe(super = NSPanel)]
+    #[thread_kind = MainThreadOnly]
+    struct EntryPanel;
+    unsafe impl NSObjectProtocol for EntryPanel {}
+    impl EntryPanel {
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            if event.r#type() == NSEventType::KeyDown && matches!(event.keyCode(), 36 | 48 | 53 | 76) {
+                let flags = event.modifierFlags();
+                if !flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option) {
+                    let responder = self.firstResponder();
+                    let editor = responder.as_deref().and_then(|r| r.downcast_ref::<NSTextView>());
+                    if !editor.is_some_and(|e| e.hasMarkedText()) {
+                        match event.keyCode() {
+                            36 | 76 => {
+                                // Return activates a focused button only. In text
+                                // fields the editor keeps its normal commit behavior.
+                                if let Some(button) = responder.as_deref().and_then(|r| r.downcast_ref::<NSButton>()) {
+                                    unsafe { button.performClick(None); }
+                                    return;
+                                }
+                            }
+                            53 => { NSApplication::sharedApplication(self.mtm()).abortModal(); return; }
+                            48 => {
+                                // A field editor is shared. Its delegate identifies the
+                                // actual text field in this form's explicit key loop.
+                                let origin = editor.filter(|e| e.isFieldEditor())
+                                    .and_then(|e| e.delegate())
+                                    .and_then(|d| d.downcast::<NSView>().ok())
+                                    .or_else(|| responder.and_then(|r| r.downcast::<NSView>().ok()));
+                                if let Some(view) = origin {
+                                    let next = unsafe { if flags.contains(NSEventModifierFlags::Shift) {
+                                        view.previousKeyView()
+                                    } else { view.nextKeyView() } };
+                                    if let Some(next) = next {
+                                        if self.makeFirstResponder(Some(&next)) {
+                                            if let Some(scroll) = next.enclosingScrollView() {
+                                                if let Some(page) = scroll.documentView() {
+                                                    let bounds = next.convertRect_toView(next.bounds(), Some(&page));
+                                                    page.scrollRectToVisible(rect(bounds.origin.x, bounds.origin.y - 10.0,
+                                                        bounds.size.width, bounds.size.height + 24.0));
+                                                }
+                                            }
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            unsafe { msg_send![super(self), sendEvent: event] }
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    struct FormPage;
+    unsafe impl NSObjectProtocol for FormPage {}
+    impl FormPage {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool { true }
+    }
+);
 
 define_class!(
     #[unsafe(super = NSView)]
@@ -273,31 +348,47 @@ impl FormController {
     }
 
     fn relayout(&self) {
+        let width = self.ivars().field_width;
         let rows = self.ivars().rows.borrow();
         self.ivars()
             .document
-            .setFrameSize(NSSize::new(WIDTH, rows.len() as f64 * ROW_HEIGHT));
+            .setFrameSize(NSSize::new(width, rows.len() as f64 * ROW_HEIGHT));
+        let state = self.ivars();
+        let bottom = state.document.frame().origin.y + rows.len() as f64 * ROW_HEIGHT;
+        let has_add = !state.add.isHidden();
+        let add_y = bottom + 12.0;
+        state.add.setFrame(rect(PAD, add_y, 90.0, 24.0));
+        let error_x = if has_add { 98.0 } else { 0.0 };
+        state.error.setFrame(rect(PAD + error_x, add_y + 3.0, width - error_x, 18.0));
+        let footer_height = state.destination.frame().size.height.max(28.0);
+        let footer_y = (add_y + if has_add { 56.0 } else { 43.0 })
+            .max(state.visible_height - footer_height - PAD);
+        state.destination.setFrameOrigin(NSPoint::new(PAD - 2.0, footer_y + (footer_height - state.destination.frame().size.height) * 0.5));
+        let button_y = footer_y + (footer_height - 28.0) * 0.5;
+        state.cancel.setFrame(rect(PAD + width - 164.0, button_y, 78.0, 28.0));
+        state.save.setFrame(rect(PAD + width - 78.0, button_y, 78.0, 28.0));
+        state.page.setFrameSize(NSSize::new(width + 2.0 * PAD, (footer_y + footer_height + PAD).max(state.visible_height)));
         let mut keys: Vec<&NSView> = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            let y = i as f64 * ROW_HEIGHT + 7.0;
+            let y = i as f64 * ROW_HEIGHT + 10.0;
             row.name.setFrame(rect(
                 12.0,
                 y,
-                if row.choice.is_some() { 250.0 } else { 270.0 },
+                if row.choice.is_some() { width - 178.0 } else { width - 168.0 },
                 24.0,
             ));
             row.kind.setAlignment(objc2_app_kit::NSTextAlignment::Right);
-            row.kind.setFrame(rect(267.0, y + 1.0, WIDTH - 279.0, 18.0));
-            row.input.setFrame(rect(12.0, y + 22.0, WIDTH - 24.0, 24.0));
+            row.kind.setFrame(rect(width - 154.0, y + 1.0, 142.0, 18.0));
+            row.input.setFrame(rect(12.0, y + 30.0, width - 24.0, 24.0));
             if let Some(choice) = &row.choice {
-                choice.setFrame(rect(260.0, y, 108.0, 26.0));
+                choice.setFrame(rect(width - 163.0, y, 108.0, 26.0));
                 choice.setTag(i as isize);
                 keys.push(&row.name);
                 keys.push(choice);
             }
             keys.push(&row.input);
             if let Some(remove) = &row.remove {
-                remove.setFrame(rect(378.0, y, 32.0, 24.0));
+                remove.setFrame(rect(width - 44.0, y, 32.0, 24.0));
                 remove.setTag(i as isize);
                 keys.push(remove);
             }
@@ -305,8 +396,8 @@ impl FormController {
         if !self.ivars().add.isHidden() {
             keys.push(&self.ivars().add);
         }
-        keys.push(&self.ivars().save);
         keys.push(&self.ivars().cancel);
+        keys.push(&self.ivars().save);
         for i in 0..keys.len() {
             unsafe {
                 keys[i].setNextKeyView(Some(keys[(i + 1) % keys.len()]));
@@ -336,66 +427,67 @@ pub(crate) fn show(
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     let _editing = crate::protected_access::EditingMenu::install(mtm);
-    const PAD: f64 = 24.0;
-    let height = (form.fields.len() as f64 * ROW_HEIGHT).clamp(ROW_HEIGHT, 320.0);
-    let field_y = if form.allow_add { 91.0 } else { 73.0 };
+    let screen = objc2_app_kit::NSScreen::mainScreen(mtm)
+        .map_or(NSSize::new(800.0, 600.0), |screen| screen.visibleFrame().size);
+    let width = WIDTH.min((screen.width - 2.0 * PAD - 24.0).max(1.0));
     let title = header_label(form.title, 21.0, true, mtm);
     let purpose = header_label(form.purpose, 13.0, false, mtm);
-    let measure = |label: &NSTextField| label.cell().unwrap().cellSizeForBounds(rect(0.0, 0.0, WIDTH, 4096.0)).height.ceil();
-    let title_h = measure(&title);
-    let purpose_h = measure(&purpose);
-    let purpose_y = field_y + height + 18.0;
-    let title_y = purpose_y + purpose_h + 5.0;
-    let frame = rect(0.0, 0.0, WIDTH + 2.0 * PAD, title_y + title_h + PAD);
-    let window = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm), frame, NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView,
-        NSBackingStoreType::Buffered, false,
-    );
+    let destination = header_label(form.destination, NSFont::smallSystemFontSize(), false, mtm);
+    let measure = |label: &NSTextField, width| {
+        label.cell().unwrap().cellSizeForBounds(rect(0.0, 0.0, width, 4096.0)).height.ceil()
+    };
+    let title_h = measure(&title, width);
+    let purpose_h = measure(&purpose, width);
+    let footer_width = width - 174.0;
+    let footer_height = measure(&destination, footer_width);
+    let purpose_y = PAD + title_h + 6.0;
+    let fields_y = purpose_y + purpose_h + 24.0;
+    let content_height = fields_y + form.fields.len() as f64 * ROW_HEIGHT + 12.0
+        + if form.allow_add { 56.0 } else { 43.0 } + footer_height.max(28.0) + PAD;
+    let visible_height = content_height.max(418.0).min(680.0).min((screen.height - 48.0).max(1.0));
+    let frame = rect(0.0, 0.0, width + 2.0 * PAD, visible_height);
+    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView;
+    let window: Retained<EntryPanel> = unsafe {
+        msg_send![EntryPanel::alloc(mtm), initWithContentRect: frame, styleMask: style,
+            backing: NSBackingStoreType::Buffered, defer: false]
+    };
+    window.setAutorecalculatesKeyViewLoop(false);
     window.setTitle(&NSString::from_str(form.title));
     window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     window.setTitlebarAppearsTransparent(true);
     window.setMovableByWindowBackground(true);
-    let accessory = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    window.setContentView(Some(&accessory));
-    title.setFrame(rect(PAD - 2.0, title_y, WIDTH, title_h));
-    purpose.setFrame(rect(PAD - 2.0, purpose_y, WIDTH, purpose_h));
-    accessory.addSubview(&title);
-    accessory.addSubview(&purpose);
+    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
+    scroll.setAutomaticallyAdjustsContentInsets(false);
+    scroll.setContentInsets(objc2_foundation::NSEdgeInsets { top: 0.0, left: 0.0, bottom: 0.0, right: 0.0 });
+    scroll.setHasVerticalScroller(true);
+    scroll.setAutohidesScrollers(true);
+    scroll.setDrawsBackground(false);
+    window.setContentView(Some(&scroll));
+    let page: Retained<FormPage> = unsafe { msg_send![FormPage::alloc(mtm), initWithFrame: frame] };
+    scroll.setDocumentView(Some(&page));
+    title.setFrame(rect(PAD - 2.0, PAD, width, title_h));
+    purpose.setFrame(rect(PAD - 2.0, purpose_y, width, purpose_h));
+    page.addSubview(&title);
+    page.addSubview(&purpose);
     let button = |label: &str| unsafe {
         NSButton::buttonWithTitle_target_action(&NSString::from_str(label), None, None, mtm)
     };
     let save = button("Save");
     let cancel = button("Cancel");
-    save.setKeyEquivalent(&NSString::from_str("\r"));
     cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-    save.setFrame(rect(PAD + WIDTH - 78.0, 17.0, 78.0, 28.0));
-    cancel.setFrame(rect(PAD + WIDTH - 164.0, 17.0, 78.0, 28.0));
     save.setBezelColor(Some(&NSColor::controlAccentColor()));
-    accessory.addSubview(&save);
-    accessory.addSubview(&cancel);
-    let scroll = NSScrollView::initWithFrame(
-        NSScrollView::alloc(mtm), rect(PAD, field_y, WIDTH, height),
-    );
-    scroll.setHasVerticalScroller(true);
-    scroll.setAutohidesScrollers(true);
-    scroll.setDrawsBackground(false);
+    page.addSubview(&save);
+    page.addSubview(&cancel);
     let document: Retained<FormDocument> = unsafe {
-        msg_send![FormDocument::alloc(mtm), initWithFrame: rect(0.0, 0.0, WIDTH, height)]
+        msg_send![FormDocument::alloc(mtm), initWithFrame: rect(PAD, fields_y, width, 0.0)]
     };
-    scroll.setDocumentView(Some(&document));
-    accessory.addSubview(&scroll);
-    let destination = header_label(form.destination, NSFont::smallSystemFontSize(), false, mtm);
-    let footer_width = WIDTH - 174.0;
-    let footer_height = destination.cell().unwrap()
-        .cellSizeForBounds(rect(0.0, 0.0, footer_width, 4096.0)).height.ceil();
-    destination.setFrame(rect(PAD - 2.0, 31.0 - footer_height * 0.5, footer_width, footer_height));
+    page.addSubview(&document);
+    destination.setFrameSize(NSSize::new(footer_width, footer_height));
     destination.setToolTip(Some(&NSString::from_str(form.destination_detail)));
-    accessory.addSubview(&destination);
+    page.addSubview(&destination);
     let error = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-    let error_x = if form.allow_add { 98.0 } else { 0.0 };
-    error.setFrame(rect(PAD + error_x, if form.allow_add { 62.0 } else { 49.0 }, WIDTH - error_x, 18.0));
     error.setTextColor(Some(&NSColor::systemRedColor()));
-    accessory.addSubview(&error);
+    page.addSubview(&error);
     let add = unsafe {
         NSButton::buttonWithTitle_target_action(&NSString::from_str("Add field"), None, None, mtm)
     };
@@ -408,12 +500,15 @@ pub(crate) fn show(
         add.setImage(Some(&plus));
         add.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
     }
-    add.setFrame(rect(PAD, 60.0, 90.0, 24.0));
     add.setHidden(!form.allow_add);
-    accessory.addSubview(&add);
+    page.addSubview(&add);
     let this = FormController::alloc(mtm).set_ivars(FormState {
         rows: RefCell::new(Vec::new()),
         document: document.into_super(),
+        page: page.into_super(),
+        destination,
+        visible_height,
+        field_width: width,
         error,
         add,
         save,

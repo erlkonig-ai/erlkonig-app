@@ -83,7 +83,7 @@ For the Save trial:
 
 For the Cancel trial, enter invented values, add a row, and click Cancel. The
 trial verifies that the pile bytes have not changed, no item exists, and the same
-request is still pending. Repeat with the visible Cancel button if desired.
+request is still pending. Escape from a field also dismisses the form.
 
 A native test runner must record separately whether it actually exercised Cmd-V,
 initial focus, row addition/removal and the Save and Cancel actions. A passing persistence check
