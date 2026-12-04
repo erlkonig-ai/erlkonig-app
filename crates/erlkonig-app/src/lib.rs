@@ -24,24 +24,10 @@ pub fn transport_command(args: &[std::ffi::OsString]) -> Result<(), String> {
     if erlkonig_core::node_cli::run(args).map_err(|error| format!("{error:#}"))? {
         return Ok(());
     }
-    let usage = "usage: erlkonig mcp-stdio --data-dir ABSOLUTE_PATH --url http://127.0.0.1:PORT/ [--delivery-credential-file PRIVATE_ABSOLUTE_PATH]";
-    if !matches!(args.len(), 5 | 7) || args[0] != "mcp-stdio" || args[1] != "--data-dir" || args[3] != "--url"
-        || (args.len() == 7 && args[5] != "--delivery-credential-file") {
-        return Err(usage.into());
+    if args.first().is_some_and(|arg| arg == "delivery-bind") {
+        return erlkonig_core::runtime::bind_delivery_command(&args[1..]).map_err(|error| format!("{error:#}"));
     }
-    let dir = std::path::PathBuf::from(&args[2]);
-    if !dir.is_absolute() {
-        return Err(usage.into());
-    }
-    let url = args[4].to_str().ok_or(usage)?;
-    if args.len() == 7 {
-        let credential = std::path::PathBuf::from(&args[6]);
-        if !credential.is_absolute() { return Err(usage.into()); }
-        return erlkonig_core::transport::channel::stdio(&erlkonig_core::paths::Layout::new(dir), url, &credential)
-            .map_err(|error| error.to_string());
-    }
-    erlkonig_core::transport::stdio(&erlkonig_core::paths::Layout::new(dir), url)
-        .map_err(|error| error.to_string())
+    erlkonig_core::transport::stdio_command(args)
 }
 
 mod update_notice;

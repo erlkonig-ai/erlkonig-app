@@ -32,14 +32,19 @@ impl From<DeliveryIdentity> for Binding {
 /// Resolves current node configuration at every open. It does not retain a
 /// workspace route table or substitute the currently selected workspace.
 pub(super) struct NodeDeliveryAuthority {
-    launch: std::sync::Arc<LaunchDeliveryAuthority>,
+    launch: Source,
     binding: crate::config::NodeBinding,
     node: super::SharedNode,
 }
 
+pub(super) enum Source {
+    Injected(std::sync::Arc<LaunchDeliveryAuthority>),
+    Provisioned(super::delivery_policy::Provisioned),
+}
+
 impl NodeDeliveryAuthority {
     pub(super) fn new(
-        launch: std::sync::Arc<LaunchDeliveryAuthority>,
+        launch: Source,
         binding: crate::config::NodeBinding,
         node: super::SharedNode,
     ) -> Self {
@@ -53,33 +58,53 @@ impl NodeDeliveryAuthority {
 
 impl DeliveryAuthority for NodeDeliveryAuthority {
     fn resolve(&self, credential: &str) -> std::result::Result<Binding, DeliveryRefused> {
-        self.launch
-            .resolve(credential)
-            .map_err(|_| DeliveryRefused::Revoked)?
-            .map(Into::into)
-            .ok_or(DeliveryRefused::Unknown)
+        match &self.launch {
+            Source::Injected(launch) => launch.resolve(credential),
+            Source::Provisioned(policy) => policy.resolve(credential),
+        }
+        .map_err(|_| DeliveryRefused::Revoked)?
+        .map(Into::into)
+        .ok_or(DeliveryRefused::Unknown)
     }
 
     fn open(&self, binding: &Binding) -> Result<faculties::orient::Orient> {
-        {
-            let state = self
-                .launch
-                .state
-                .lock()
-                .map_err(|_| anyhow::anyhow!("delivery authority unavailable"))?;
-            ensure!(
-                state
-                    .current
-                    .as_ref()
-                    .is_some_and(|current| current.credential.is_some()
-                        && Binding::from(current.identity.clone()) == *binding),
-                "delivery binding is no longer authorized"
-            );
+        match &self.launch {
+            Source::Injected(launch) => {
+                let state = launch
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("delivery authority unavailable"))?;
+                ensure!(
+                    state
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| current.credential.is_some()
+                            && Binding::from(current.identity.clone()) == *binding),
+                    "delivery binding is no longer authorized"
+                );
+            }
+            Source::Provisioned(policy) => {
+                ensure!(
+                    policy
+                        .current()?
+                        .is_some_and(|identity| Binding::from(identity) == *binding),
+                    "delivery binding is no longer authorized"
+                );
+            }
         }
         let workspace = super::with_node(&self.node, |node| {
             node.config()?.workspace(binding.workspace)
         })?
         .ok_or(faculties::orient::ReceiptRouteWithdrawn)?;
+        if let Source::Provisioned(policy) = &self.launch {
+            ensure!(
+                workspace
+                    .routes
+                    .get(&faculties::schemas::orient::RECEIPTS_SCOPE_ID)
+                    .is_some_and(|root| root.raw == policy.receipt_root),
+                "provisioned receipt collection is unavailable"
+            );
+        }
         let signer = ed25519_dalek::VerifyingKey::from_bytes(&self.binding.signer)?;
         let storage = faculties::storage::Storage::shared_with_daemon(
             self.binding.pile.clone(),
@@ -106,7 +131,7 @@ pub struct DeliveryIdentity {
     pub binding: Id,
     pub workspace: Id,
     pub persona: Id,
-    pub run: Id,
+    pub run: Option<Id>,
     pub conversation: String,
 }
 
@@ -121,7 +146,7 @@ impl fmt::Debug for DeliveryCredential {
 }
 
 impl DeliveryCredential {
-    fn fresh() -> Result<Self> {
+    pub(super) fn fresh() -> Result<Self> {
         let mut bytes = Zeroizing::new([0; 32]);
         getrandom::fill(bytes.as_mut()).context("generate delivery credential")?;
         Ok(Self(Zeroizing::new(hex::encode(&bytes[..]))))
@@ -143,7 +168,6 @@ struct State {
     current: Option<Current>,
     // Explicit local admission history, not a projection of collection members.
     // Preserves the retained hosted-news expected-predecessor/replay rule.
-    superseded_runs: Vec<Id>,
     superseded_bindings: Vec<Id>,
 }
 
@@ -192,20 +216,21 @@ impl LaunchDeliveryAuthority {
                     .context("delivery credential was revoked");
             }
             ensure!(
-                current.identity.run != identity.run
-                    && current.identity.binding != identity.binding,
+                current.identity.binding != identity.binding,
                 "delivery identity changed without a successor"
             );
         }
         ensure!(
-            !state.superseded_runs.contains(&identity.run)
-                && !state.superseded_bindings.contains(&identity.binding)
-                && state.current.as_ref().map(|current| current.identity.run) == replaces,
+            !state.superseded_bindings.contains(&identity.binding)
+                && state
+                    .current
+                    .as_ref()
+                    .map(|current| current.identity.binding)
+                    == replaces,
             "stale delivery admission"
         );
         let credential = DeliveryCredential::fresh()?;
         if let Some(old) = state.current.take() {
-            state.superseded_runs.push(old.identity.run);
             state.superseded_bindings.push(old.identity.binding);
         }
         state.current = Some(Current {
@@ -276,7 +301,7 @@ mod tests {
             binding: *genid(),
             workspace: *genid(),
             persona,
-            run: *genid(),
+            run: Some(*genid()),
             conversation: "session/scratch-only".into(),
         }
     }
@@ -301,10 +326,10 @@ mod tests {
         assert!(!format!("{credential:?}").contains(credential.secret()));
         let mut forged = scope.clone();
         forged.workspace = *genid();
-        assert!(authority.admit(forged, Some(scope.run)).is_err());
+        assert!(authority.admit(forged, Some(scope.binding)).is_err());
         assert!(
             authority
-                .admit(identity(*genid()), Some(scope.run))
+                .admit(identity(*genid()), Some(scope.binding))
                 .is_err()
         );
     }
@@ -317,13 +342,15 @@ mod tests {
         let old = authority.admit(first.clone(), None).unwrap();
         let second = identity(persona);
         assert!(authority.admit(second.clone(), None).is_err());
-        let new = authority.admit(second.clone(), Some(first.run)).unwrap();
+        let new = authority
+            .admit(second.clone(), Some(first.binding))
+            .unwrap();
         assert!(authority.resolve(old.secret()).unwrap().is_none());
         assert_eq!(
             authority.resolve(new.secret()).unwrap(),
             Some(second.clone())
         );
-        assert!(authority.admit(first, Some(second.run)).is_err());
+        assert!(authority.admit(first, Some(second.binding)).is_err());
         assert!(authority.rotate(*genid()).is_err());
     }
 

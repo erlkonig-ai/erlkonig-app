@@ -11,6 +11,13 @@ use zeroize::Zeroizing;
 pub(crate) struct LocalFile { file: File, selected: Metadata }
 
 impl LocalFile {
+    pub(crate) fn require_private(self) -> Result<Self> {
+        if self.selected.uid() != unsafe { libc::geteuid() } || self.selected.mode() & 0o777 != 0o600 || self.selected.nlink() != 1 {
+            bail!("The local file must be owned by this user, private (0600) and singly linked");
+        }
+        Ok(self)
+    }
+
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let file = OpenOptions::new().read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path)

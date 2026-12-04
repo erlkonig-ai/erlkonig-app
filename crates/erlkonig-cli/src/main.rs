@@ -27,6 +27,14 @@ fn run() -> Result<bool> {
         faculties_erp::cli::run_from(argv)?;
         return Ok(true);
     }
+    if argv.peek().is_some_and(|arg| arg == "mcp-stdio") {
+        erlkonig_core::transport::stdio_command(&argv.collect::<Vec<_>>()).map_err(anyhow::Error::msg)?;
+        return Ok(true);
+    }
+    if argv.peek().is_some_and(|arg| arg == "delivery-bind") {
+        erlkonig_core::runtime::bind_delivery_command(&argv.skip(1).collect::<Vec<_>>())?;
+        return Ok(true);
+    }
     let args = command::parse(argv)?;
     if args.command == command::Command::Help {
         println!("{}", command::HELP);

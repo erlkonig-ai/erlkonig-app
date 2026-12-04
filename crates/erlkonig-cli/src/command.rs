@@ -8,6 +8,8 @@ pub const INPUT_LIMIT: usize = 1024 * 1024;
 pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
 
   erlkonig erp --help
+  erlkonig mcp-stdio --data-dir DIR --url LOOPBACK [--delivery-credential-file PRIVATE_PATH]
+  erlkonig delivery-bind --data-dir DIR --conversation ID --credential-file NEW_PATH [--run ID] [--replaces BINDING]
   erlkonig --version
   erlkonig serve [--data-dir ABSOLUTE_PATH]
       [--zooid-workspace ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH

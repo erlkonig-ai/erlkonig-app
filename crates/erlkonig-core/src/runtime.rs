@@ -38,6 +38,8 @@ use triblespace_net::reconcile::{CLIMB_STEP_BYTES, Hydration, ReplicationMode, c
 
 mod placement;
 mod delivery_authority;
+mod delivery_policy;
+pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
 pub(crate) use workspace_upkeep::register_workspace_targets;
@@ -185,10 +187,18 @@ impl Runtime {
             http::BearerToken::new(&token)?,
         );
         let node = Arc::new(Mutex::new(Some(node)));
-        if let Some(authority) = control.delivery_authority() {
+        let delivery = if let Some(authority) = control.delivery_authority() {
+            Some((delivery_authority::Source::Injected(authority), layout.dir.join("delivery-ledger")))
+        } else {
+            delivery_policy::Provisioned::load(&layout.dir, Some(binding.signer))?.map(|policy| {
+                let owner_dir = policy.owner_dir.clone();
+                (delivery_authority::Source::Provisioned(policy), owner_dir)
+            })
+        };
+        if let Some((authority, owner_dir)) = delivery {
             config = config.with_delivery(faculties::mcp::delivery::Delivery::new(
                 Arc::new(delivery_authority::NodeDeliveryAuthority::new(authority, binding.clone(), node.clone())),
-                layout.dir.join("delivery-ledger"),
+                owner_dir,
             ));
         }
         config.body_timeout = Duration::from_secs(5);

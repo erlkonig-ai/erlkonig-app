@@ -1,6 +1,6 @@
 {
   "app": {
-    "retained_lock_sha256": "47b7c7a5e4461204af724eb551d832ce7d1e36e9eee7a4d74e7e91f74bb3da5d",
+    "retained_lock_sha256": "5aaf522aef134fc9a03c6013923bab0053edcdd38767d7e9884a460ca2ca556b",
     "workspace_patch_sha256": "edc37f1967146bf246de07c569c6c37eadc98222c259628836e21f6bc52fcdf5"
   },
   "siblings": [
@@ -9,7 +9,12 @@
       "url": "https://github.com/triblespace/faculties.git",
       "commit": "b3a90d09bce94575aab9d2dd44df0bf224884105",
       "tree": "fe56b51ab2ab5300be14d1d9bfb1db249d88f18c",
-      "public_ref_verified": true
+      "public_ref_verified": true,
+      "overlay": {
+        "path": "ci/overlays/faculties-delivery.patch",
+        "sha256": "906bcdf9b8ff2515ba68e2b15fda86497920577eb3e01ffd101d28d5b67750a1",
+        "tree": "6750fbf2bd8e2ffc2c56c96470fed7deb820d5cf"
+      }
     },
     {
       "path": "drive",

@@ -117,7 +117,7 @@ impl Fixture {
             binding: *genid(),
             workspace: workspaces[0].id,
             persona,
-            run: *genid(),
+            run: Some(*genid()),
             conversation: "scratch/original".into(),
         };
         let credential = launch.admit(a.clone(), None).unwrap();
@@ -365,10 +365,10 @@ fn runtime_delivery_two_workspaces_withdrawal_and_explicit_recovery_never_redire
         binding: *genid(),
         workspace: f.workspaces[1].id,
         persona: f.a.persona,
-        run: *genid(),
+        run: Some(*genid()),
         conversation: "scratch/successor".into(),
     };
-    let credential = f.launch.admit(b.clone(), Some(f.a.run)).unwrap();
+    let credential = f.launch.admit(b.clone(), Some(f.a.binding)).unwrap();
     let b_session = f.initialize(credential.secret(), true);
     let mut held = f.stream(credential.secret(), &b_session);
     let notice = next(&mut held);

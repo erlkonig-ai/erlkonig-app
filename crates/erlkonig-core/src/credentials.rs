@@ -24,7 +24,7 @@ pub fn load_or_create(path: &Path) -> Result<String, String> {
 pub fn load(path: &Path) -> Result<String, String> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| format!("cannot open the machine-local MCP credential: {e}"))?;
     let meta = file.metadata().map_err(|e| e.to_string())?;

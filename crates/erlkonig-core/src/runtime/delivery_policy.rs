@@ -1,0 +1,364 @@
+//! The trusted provider launcher provisions one child in a private node directory.
+//! Neither HTTP nor ordinary MCP credentials can create or replace a binding.
+use super::delivery_authority::{DeliveryCredential, DeliveryIdentity};
+use crate::{local_files::LocalFile, status::write_atomic};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsString,
+    fs,
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+use triblespace::core::id::{Id, genid};
+
+const POLICY: &str = "delivery-policy.json";
+const GRANT: &str = "delivery-grant.json";
+const MAX_FILE: usize = 32768;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    provider: String,
+    expected_signer: String,
+    workspace: String,
+    persona: String,
+    receipt_root: String,
+    owner_dir: PathBuf,
+    pause_files: Vec<PathBuf>,
+    #[serde(default)]
+    adapter: Option<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    policy_sha256: String,
+    binding: String,
+    workspace: String,
+    persona: String,
+    #[serde(deserialize_with = "Option::<String>::deserialize")]
+    run: Option<String>,
+    conversation: String,
+    credential_digest: Option<String>,
+}
+
+fn id(s: &str) -> Result<Id> {
+    Id::from_hex(s).context("invalid delivery identity")
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute(),
+        "an absolute private directory is required"
+    );
+    let m = fs::symlink_metadata(path)?;
+    ensure!(
+        m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
+        "delivery directory must be private and user-owned"
+    );
+    Ok(())
+}
+
+fn present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) struct Provisioned {
+    pub(super) dir: PathBuf,
+    digest: [u8; 32],
+    workspace: Id,
+    persona: Id,
+    pub(super) receipt_root: [u8; 32],
+    pub(super) owner_dir: PathBuf,
+    pub(super) adapter: Option<PathBuf>,
+    pause_files: Vec<PathBuf>,
+}
+
+impl Provisioned {
+    pub(super) fn load(dir: &Path, signer: Option<[u8; 32]>) -> Result<Option<Self>> {
+        if !present(&dir.join(POLICY))? {
+            return Ok(None);
+        }
+        private_dir(dir)?;
+        let bytes = LocalFile::open(&dir.join(POLICY))?
+            .require_private()?
+            .read(MAX_FILE)?;
+        let p: Policy = serde_json::from_slice(&bytes).context("invalid local delivery policy")?;
+        ensure!(
+            matches!(
+                (p.provider.as_str(), &p.adapter),
+                ("claude-channel", None) | ("codex-app-server", Some(_))
+            ) && p.adapter.as_ref().is_none_or(|p| p.is_absolute()),
+            "delivery provider and its local adapter must agree"
+        );
+        let mut expected = [0u8; 32];
+        hex::decode_to_slice(&p.expected_signer, &mut expected)?;
+        ensure!(
+            signer.is_none_or(|s| s == expected),
+            "delivery policy signer mismatch"
+        );
+        private_dir(&p.owner_dir)?;
+        ensure!(
+            p.pause_files.iter().all(|p| p.is_absolute()),
+            "pause paths must be absolute"
+        );
+        let mut receipt_root = [0; 32];
+        hex::decode_to_slice(&p.receipt_root, &mut receipt_root)?;
+        Ok(Some(Self {
+            dir: dir.to_owned(),
+            digest: Sha256::digest(&*bytes).into(),
+            workspace: id(&p.workspace)?,
+            persona: id(&p.persona)?,
+            receipt_root,
+            owner_dir: p.owner_dir,
+            adapter: p.adapter,
+            pause_files: p.pause_files,
+        }))
+    }
+
+    fn active(&self) -> Result<bool> {
+        private_dir(&self.dir)?;
+        let bytes = LocalFile::open(&self.dir.join(POLICY))?
+            .require_private()?
+            .read(MAX_FILE)?;
+        ensure!(
+            Sha256::digest(&*bytes)[..] == self.digest,
+            "delivery policy changed"
+        );
+        for path in &self.pause_files {
+            if present(path)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn grant(&self) -> Result<Option<Grant>> {
+        if !self.active()? {
+            return Ok(None);
+        }
+        let path = self.dir.join(GRANT);
+        if !present(&path)? {
+            return Ok(None);
+        }
+        let bytes = LocalFile::open(&path)?.require_private()?.read(MAX_FILE)?;
+        let grant: Grant =
+            serde_json::from_slice(&bytes).context("invalid local delivery grant")?;
+        ensure!(
+            grant.policy_sha256 == hex::encode(self.digest)
+                && id(&grant.workspace)? == self.workspace
+                && id(&grant.persona)? == self.persona,
+            "grant belongs to another delivery policy"
+        );
+        Ok(Some(grant))
+    }
+
+    fn identity(&self, grant: Grant) -> Result<DeliveryIdentity> {
+        Ok(DeliveryIdentity {
+            binding: id(&grant.binding)?,
+            workspace: self.workspace,
+            persona: self.persona,
+            run: grant.run.as_deref().map(id).transpose()?,
+            conversation: grant.conversation,
+        })
+    }
+
+    pub(super) fn current(&self) -> Result<Option<DeliveryIdentity>> {
+        self.grant()?.map(|g| self.identity(g)).transpose()
+    }
+
+    pub(super) fn resolve(&self, secret: &str) -> Result<Option<DeliveryIdentity>> {
+        let Some(g) = self.grant()? else {
+            return Ok(None);
+        };
+        let Some(digest) = g.credential_digest.as_ref() else {
+            return Ok(None);
+        };
+        let digest = blake3::Hash::from_hex(digest)?;
+        if digest != blake3::hash(secret.as_bytes()) {
+            return Ok(None);
+        }
+        Ok(Some(self.identity(g)?))
+    }
+
+    fn bind(
+        &self,
+        conversation: &str,
+        run: Option<Id>,
+        replaces: Option<Id>,
+        output: Option<&Path>,
+    ) -> Result<Id> {
+        ensure!(
+            !conversation.is_empty()
+                && conversation.len() <= 4096
+                && !conversation.chars().any(char::is_control),
+            "invalid conversation locator"
+        );
+        ensure!(
+            output.is_some() == self.adapter.is_none(),
+            "Claude needs a new credential file; Codex uses node-owned dispatch"
+        );
+        if let Some(output) = output {
+            let parent = output.parent().context("missing credential parent")?;
+            private_dir(parent)?;
+            ensure!(
+                fs::canonicalize(parent)? != fs::canonicalize(&self.dir)?,
+                "use a separate private child directory for its credential"
+            );
+        }
+        let _lock = super::lease(&self.dir.join("delivery-grant.lock"))?;
+        ensure!(self.active()?, "delivery is paused");
+        let old = self.current()?;
+        ensure!(
+            old.as_ref().map(|g| g.binding) == replaces,
+            "delivery binding predecessor mismatch"
+        );
+        let binding = old
+            .filter(|g| g.run == run && g.conversation == conversation)
+            .map(|g| g.binding)
+            .unwrap_or_else(|| *genid());
+        let token = output.map(|_| DeliveryCredential::fresh()).transpose()?;
+        let grant = Grant {
+            policy_sha256: hex::encode(self.digest),
+            binding: format!("{binding:x}"),
+            workspace: format!("{:x}", self.workspace),
+            persona: format!("{:x}", self.persona),
+            run: run.map(|r| format!("{r:x}")),
+            conversation: conversation.to_owned(),
+            credential_digest: token
+                .as_ref()
+                .map(|t| blake3::hash(t.secret().as_bytes()).to_hex().to_string()),
+        };
+        let bytes = serde_json::to_vec(&grant)?;
+        // Never overwrite another child's credential, a ledger file or the policy.
+        if let Some((output, token)) = output.zip(token) {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(output)?;
+            f.write_all(token.secret().as_bytes())?;
+            f.sync_all()?;
+            fs::File::open(output.parent().context("missing credential parent")?)?.sync_all()?;
+        }
+        ensure!(self.active()?, "delivery is paused");
+        write_atomic(&self.dir.join(GRANT), &bytes)?;
+        fs::File::open(&self.dir)?.sync_all()?;
+        Ok(binding)
+    }
+}
+
+/// Trusted local launch hook. Prints only the stable binding id for fencing.
+pub fn bind_command(args: &[OsString]) -> Result<()> {
+    let usage = "delivery-bind --data-dir DIR --conversation ID --credential-file NEW_PATH [--run ID] [--replaces BINDING]";
+    let mut args = args.iter();
+    let mut dir = None;
+    let mut conversation = None;
+    let mut file = None;
+    let mut run = None;
+    let mut replaces = None;
+    while let Some(key) = args.next() {
+        let value = args.next().context(usage)?;
+        match key.to_str() {
+            Some("--data-dir") if dir.is_none() => dir = Some(Path::new(value)),
+            Some("--conversation") if conversation.is_none() => {
+                conversation = Some(value.to_str().context(usage)?)
+            }
+            Some("--credential-file") if file.is_none() => file = Some(Path::new(value)),
+            Some("--run") if run.is_none() => run = Some(id(value.to_str().context(usage)?)?),
+            Some("--replaces") if replaces.is_none() => {
+                replaces = Some(id(value.to_str().context(usage)?)?)
+            }
+            _ => bail!(usage),
+        }
+    }
+    let policy =
+        Provisioned::load(dir.context(usage)?, None)?.context("no local delivery policy")?;
+    let binding = policy.bind(conversation.context(usage)?, run, replaces, file)?;
+    println!("{binding:x}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn host_grant_survives_restart_and_rotation_but_respects_scope_and_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("node");
+        let owner = tmp.path().join("orient");
+        let child = tmp.path().join("child");
+        for path in [&dir, &owner, &child] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let pause = tmp.path().join("pause");
+        let policy = serde_json::json!({"provider":"claude-channel","expected_signer":hex::encode([1;32]),
+            "workspace":format!("{:x}",*genid()),"persona":format!("{:x}",*genid()),
+            "receipt_root":hex::encode([2;32]),"owner_dir":owner,"pause_files":[pause]});
+        let path = dir.join(POLICY);
+        assert!(Provisioned::load(&dir, Some([1; 32])).unwrap().is_none());
+        write_atomic(&path, &serde_json::to_vec(&policy).unwrap()).unwrap();
+        assert!(Provisioned::load(&dir, Some([9; 32])).is_err());
+        let open = || Provisioned::load(&dir, Some([1; 32])).unwrap().unwrap();
+        let p = open();
+        let output = child.join("first");
+        let first = p.bind("conversation-a", None, None, Some(&output)).unwrap();
+        let token = crate::credentials::load(&output).unwrap();
+        let ident = open().resolve(&token).unwrap().unwrap();
+        assert_eq!(ident.binding, first);
+        assert_eq!(ident.run, None);
+        assert_eq!(ident.conversation, "conversation-a");
+        assert!(
+            p.bind("conversation-b", None, None, Some(&child.join("bad")))
+                .is_err()
+        );
+        symlink(tmp.path().join("absent"), &pause).unwrap();
+        assert!(p.resolve(&token).unwrap().is_none());
+        assert!(
+            p.bind(
+                "conversation-a",
+                None,
+                Some(first),
+                Some(&child.join("paused"))
+            )
+            .is_err()
+        );
+        fs::remove_file(pause).unwrap();
+        let path2 = child.join("rotated");
+        assert_eq!(
+            p.bind("conversation-a", None, Some(first), Some(&path2))
+                .unwrap(),
+            first
+        );
+        assert!(p.resolve(&token).unwrap().is_none());
+        let rotated = crate::credentials::load(&path2).unwrap();
+        assert_eq!(p.resolve(&rotated).unwrap(), Some(ident));
+        let third = p
+            .bind(
+                "conversation-a",
+                Some(*genid()),
+                Some(first),
+                Some(&child.join("spawn")),
+            )
+            .unwrap();
+        assert_ne!(third, first);
+        assert!(p.resolve(&rotated).unwrap().is_none());
+        assert!(
+            p.bind("stale", None, Some(first), Some(&child.join("stale")))
+                .is_err()
+        );
+        assert!(p.bind("alias", None, Some(third), Some(&path)).is_err());
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(p.current().is_err());
+    }
+}

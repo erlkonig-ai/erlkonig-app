@@ -151,6 +151,8 @@ impl Launcher for FixtureLauncher {
         Ok("inactive".into())
     }
 
+    // The independently pinned embedded Faculties provides the stop operation.
+    #[cfg(feature = "embedded-drive")]
     fn stop(&self, unit: &str) -> Result<()> {
         if let Some((owned, child)) = self.child.lock().unwrap().as_mut() {
             if owned == unit && child.try_wait()?.is_none() {

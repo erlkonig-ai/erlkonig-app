@@ -43,6 +43,28 @@ const VERSION_HEADER: &str = "mcp-protocol-version";
 const EOF_DRAIN: Duration = Duration::from_millis(250);
 const CLOSE_DRAIN: Duration = Duration::from_millis(25);
 
+/// Shared by the desktop and headless executable.
+pub fn stdio_command(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let usage = "usage: erlkonig mcp-stdio --data-dir ABSOLUTE_PATH --url http://127.0.0.1:PORT/ [--delivery-credential-file PRIVATE_ABSOLUTE_PATH]";
+    if !matches!(args.len(), 5 | 7) || args[0] != "mcp-stdio" || args[1] != "--data-dir" || args[3] != "--url"
+        || (args.len() == 7 && args[5] != "--delivery-credential-file") {
+        return Err(usage.into());
+    }
+    let dir = std::path::PathBuf::from(&args[2]);
+    if !dir.is_absolute() {
+        return Err(usage.into());
+    }
+    let url = args[4].to_str().ok_or(usage)?;
+    if args.len() == 7 {
+        let credential = std::path::PathBuf::from(&args[6]);
+        if !credential.is_absolute() { return Err(usage.into()); }
+        return channel::stdio(&Layout::new(dir), url, &credential)
+            .map_err(|error| error.to_string());
+    }
+    stdio(&Layout::new(dir), url)
+        .map_err(|error| error.to_string())
+}
+
 /// The command-line entrypoint. Only inherited stdio and the existing private
 /// credential are opened; in particular, this never calls `Runtime::start`.
 pub fn stdio(layout: &Layout, url: &str) -> Result<()> {

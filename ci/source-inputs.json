@@ -7,7 +7,7 @@
     "licenses_and_notices_packaged": false
   },
   "app": {
-    "retained_lock_sha256": "7a8397507886507ec9ce35921b539639bf5d7f8157b96ad39021a8ec5a485eb5",
+    "retained_lock_sha256": "f4403a96f3dcc6b82c9726722930d305aa6bb79cbac0c89fcb1542773821d665",
     "icon_lock_sha256": "c170177d6d038cbce66728c0693a05b22ca3ce7d65aaca04837867d040ddd75c",
     "candidate_change": "Adds workspace-scoped bookkeeping tools and the Revolver operator command."
   },
@@ -48,8 +48,8 @@
       "public_ref_status": "Public main c351fdb6066c5ad59a085f554d8f5f898deb320c verified on 2026-12-02 UTC. Paired source compatibility candidate; native release qualification and activation remain separate.",
       "overlay": {
         "path": "ci/overlays/faculties-wiki-images.patch",
-        "sha256": "2e5fa95b7748b9edd1cb6aa40c1a6d54415b4259861ce7c8a35e1d2d004b7ae4",
-        "tree": "3263d46d72bbeb8663ddd45ca89d5a496e1c77e2"
+        "sha256": "fcfc6606a2eb34fd06cb076be433e097472528cf01d2f27656c71c5c1e424ced",
+        "tree": "8436dc2a7ec46e4cb46d9356b7347eedcb6b86a4"
       }
     },
     {
