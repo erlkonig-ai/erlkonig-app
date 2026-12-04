@@ -49,7 +49,7 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
-const WIDTH: f64 = 496.0;
+const WIDTH: f64 = 584.0;
 const PAD: f64 = 28.0;
 const ROW_HEIGHT: f64 = 54.0;
 
