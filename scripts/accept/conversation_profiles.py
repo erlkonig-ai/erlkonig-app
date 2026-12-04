@@ -62,7 +62,8 @@ def verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send
     assert len(set(bindings)) == 2
     node_env = dict(env)
     if habit_routes:
-        node_env.update(TRIBLESPACE_COLLECTION_RELATIONS="11"*32, TRIBLESPACE_COLLECTION_COMPASS="22"*32)
+        node_env.update(TRIBLESPACE_COLLECTION_RELATIONS="11"*32, TRIBLESPACE_COLLECTION_COMPASS="22"*32,
+                        TRIBLESPACE_COLLECTION_UNROUTED_FIXTURE="33"*32)
     with child([exe, "serve", *data], node_env) as node:
         url = read_until(lines(node.stderr), lambda s: s.split("Local endpoint: ", 1)[1].strip()
                          if "Local endpoint: " in s else None)
@@ -102,8 +103,11 @@ def verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send
                     assert relations != node_env["TRIBLESPACE_COLLECTION_RELATIONS"]
                     assert compass != node_env["TRIBLESPACE_COLLECTION_COMPASS"]
                     roots.append((relations, compass))
+                    assert re.fullmatch(r"[A-F0-9]{32}", workspace["workspace"])
                     predicate = (f'when test "$TRIBLESPACE_COLLECTION_RELATIONS" = "{relations}" && '
-                                 f'test "$TRIBLESPACE_COLLECTION_COMPASS" = "{compass}"')
+                                 f'test "$TRIBLESPACE_COLLECTION_COMPASS" = "{compass}" && '
+                                 f'test "$FACULTIES_WORKSPACE" = "{workspace["workspace"]}" && '
+                                 'test -z "${TRIBLESPACE_COLLECTION_UNROUTED_FIXTURE+x}"')
                     nudge = f"SYNTHETIC SCOPED HABIT {i}"
                     invoke(exe, "call", "habit_add", *data, "--url", url, "--workspace", workspace["workspace"],
                            "--json", json.dumps({"label": f"scoped-habit-{i}", "when":predicate,
