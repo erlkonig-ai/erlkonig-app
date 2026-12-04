@@ -95,28 +95,43 @@ LaunchAgent or KeepAlive restarter is bundled. A client may start the same
 executable in `mcp-stdio` mode: this connection-scoped transport only forwards
 to the running app, and never owns a pile or starts a backend.
 
-An experimental conversation-delivery bridge is opt-in. The ordinary
-`mcp-stdio` path remains tools-only. A trusted local launcher may inject a
-`LaunchDeliveryAuthority` through `StartupControl::with_delivery_authority`
-after authorizing an exact workspace revision, persona, run and conversation.
-It supplies the issued credential in a private file to
-`mcp-stdio --delivery-credential-file /absolute/private/file` alongside the
-normal connection arguments. Neither a node bearer nor client-supplied IDs
-authorize delivery. There is no live launcher configuration or automatic
-watcher takeover in this source slice.
+### Conversation delivery
 
-The scratch Runtime uses its private `delivery-ledger` directory for both
-claims and owner locks. An eventual handover must deliberately coordinate
-that directory with any legacy owner; this does not fence another host or
-an independently configured owner directory.
+The ordinary node and desktop app enable delivery when the private application
+directory contains a user-owned, singly linked, mode-0600
+`delivery-policy.json`. Its `expected_signer` is the node public key,
+`workspace` the authorized workspace revision, and `persona` the recipient
+anchor. `receipt_root` is the exact hexadecimal Orient receipt collection
+handle already used for this persona. The workspace must route Orient receipts
+to that handle. `owner_dir` names the existing private Orient state directory
+where the standalone and embedded owners coordinate their locks and claims.
+`pause_files` lists absolute operator pause paths. The presence of any listed
+entry, including a dangling symlink, suspends delivery. A change to the policy
+requires the owner to reopen it and the launcher to renew its authorization.
 
-The opted-in bridge uses the same MCP endpoint and emits channel notifications
-while stdin is idle. One stdout writer flushes each complete report before
-confirming its delivery; that means offered to the bound conversation
-transport, not read by a person or handled. Uncertain offers remain held.
-Workspace withdrawal never redirects a confirmation into another workspace.
-Explicit operator reconciliation can release an unpresented offer; a successor
-then receives a new delivery and cannot settle its predecessor's offer.
+For `provider: "claude-channel"`, the provider launcher selects the conversation
+before issuing its credential. Once its private child directory exists, it runs:
+
+```text
+erlkonig delivery-bind --data-dir DIR --conversation SESSION_ID --credential-file NEW_PATH
+erlkonig mcp-stdio --data-dir DIR --url LOOPBACK_URL --delivery-credential-file NEW_PATH
+```
+
+Pass the second command as that child's MCP server. The first command prints
+the stable binding ID. A later launch names the current ID with `--replaces`.
+A fresh credential for the same scope preserves the binding for outstanding
+claims. A different conversation or Spawn run gets a new binding. A hosted
+window omits `--run`, and a spawned child supplies its actual run ID.
+Credentials never travel in arguments, URLs, ordinary tool calls, or status.
+
+The Claude bridge sends a complete `notifications/claude/channel` frame while
+the hosted input is idle. After stdout flushes, confirmation settles the
+original claim through its authorized receipt collection. This records an
+offer to the bound transport. An uncertain offer remains held across restarts
+until explicitly reconciled. The same bridge forwards the node's normal tool
+catalog and calls. Without a delivery credential, ordinary stdio provides its
+usual tools. Stop and settle an older owner that predates the shared owner lock
+before transferring its persona.
 
 ## Local secret entry
 

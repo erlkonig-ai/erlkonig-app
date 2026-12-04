@@ -4,6 +4,7 @@ mod old_framing;
 mod legacy32_input;
 mod inspect_pile;
 mod wiki_browser_fixture;
+mod delivery_fixture;
 
 use erlkonig_core::{
     config::{Bootstrap, NodeLocator},
@@ -25,10 +26,11 @@ fn main() {
         return;
     }
     let faculties_browser_mode = args.len() == 2 && args[1] == "--faculties-browser";
+    let delivery_mode = args.len() == 2 && args[1] == "--conversation-delivery";
     let wiki_browser_mode = faculties_browser_mode || (args.len() == 2 && args[1] == "--wiki-browser");
     let old_framing = args.len() == 2 && args[1] == "--old-framing";
     let legacy32 = args.len() == 2 && args[1] == "--legacy32-input";
-    assert!(args.len() == 1 || old_framing || legacy32 || wiki_browser_mode,
+    assert!(args.len() == 1 || old_framing || legacy32 || wiki_browser_mode || delivery_mode,
         "usage: accept-fixture ABSOLUTE_NEW_FIXTURE_ROOT [--old-framing | --legacy32-input | --wiki-browser | --faculties-browser] OR accept-fixture --inspect-pile ABSOLUTE_PILE");
     let root = PathBuf::from(&args[0]);
     assert!(root.is_absolute() && root.is_dir());
@@ -70,6 +72,7 @@ fn main() {
         .create_workspace(&view, if faculties_browser_mode { "AMBER fixture" } else if wiki_browser_mode { "Design" } else { "Synthetic acceptance fixture" })
         .unwrap();
     node.close().unwrap();
+    let delivery = if delivery_mode { Some(delivery_fixture::seed(&bootstrap, workspace).unwrap()) } else { None };
     let wiki_browser = if wiki_browser_mode {
         Some(wiki_browser_fixture::seed(&bootstrap, workspace, faculties_browser_mode).unwrap())
     } else {
@@ -99,6 +102,7 @@ fn main() {
             "app_data":app, "pile":selected_pile, "key":bootstrap.key,
             "node_id":public, "workspace":format!("{workspace:X}"),
             "wiki_browser":wiki_browser,
+            "delivery":delivery,
             "old_framing":old_framing,
             "legacy32_input":legacy32,
         })
