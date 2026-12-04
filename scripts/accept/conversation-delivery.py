@@ -211,8 +211,10 @@ def run(exe, fixture, mode):
                 if habits:
                     first = settled[0]
                     assert first["habits"][0]["habit"] == info["habit"]
-                    invoke(exe, "call", "habit_done", *data, "--url", url,
-                           "--json", json.dumps({"workspace":info["workspace"],"habit":info["habit"]}))
+                    listed = json.loads(invoke(exe, "workspaces", "list", *data, "--url", url, "--output", "json"))
+                    selector = next(w["workspace"] for w in listed["workspaces"] if w["workspace"].lower()==info["workspace"])
+                    invoke(exe, "call", "habit_done", *data, "--url", url, "--workspace",selector,
+                           "--json", json.dumps({"habit":info["habit"]}))
                     following = json.loads(incoming.get(timeout=70))
                     assert label in following["params"]["content"]
                     next_id = following["params"]["meta"]["delivery"]

@@ -125,7 +125,7 @@ pub fn receipts(path: &std::path::Path, root: &str, persona: &str) -> Result<Val
     let habits: Vec<_> = find!((habit:Id, due:Inline<inlineencodings::NsTAIInterval>),
         pattern!(&facts, [{presentation::persona: &person, presentation::habit: ?habit,presentation::due_at: ?due}]))
         .map(|(habit,due)| json!({"habit":format!("{habit:x}"),"due_interval":hex::encode(due.raw)})).collect();
-    Ok(
-        json!({"receipt_root":root,"persona":persona,"prefix_bytes":bytes,"events":events,"habits":habits}),
-    )
+    drop(snapshot);
+    pile.close()?;
+    Ok(json!({"receipt_root":root,"persona":persona,"prefix_bytes":bytes,"events":events,"habits":habits}))
 }
