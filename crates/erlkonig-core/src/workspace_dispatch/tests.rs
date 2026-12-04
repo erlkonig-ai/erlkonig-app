@@ -2287,3 +2287,114 @@ fn foreground_message_budget_leaves_explicit_lag_then_reuses_durable_cover() {
     }).unwrap();
     owner.catalog.close().unwrap();
 }
+
+fn declare_form(f: &Fixture, workspace: &Workspace) -> (faculties::secrets::Secrets, Id) {
+    use faculties::secrets::request::{FieldKind, RequestedField};
+    let storage = f.dispatch.workspace_owner(workspace).unwrap().storage.clone();
+    let secrets = faculties::secrets::Secrets::with_storage(storage);
+    let request = secrets.request_declare("Fictional cloud access", "Connect the example account.",
+        genid().id, genid().id, &[
+            RequestedField { name: "API token", kind: FieldKind::CustomSecret, required: true },
+            RequestedField { name: "Project URL", kind: FieldKind::Url, required: false },
+        ]).unwrap();
+    (secrets, request)
+}
+
+fn fill_args(workspace: &Workspace, request: Id) -> Value {
+    json!({"workspace": format!("{:X}", workspace.id), "request": format!("{request:X}")})
+}
+
+#[test]
+fn typed_request_entry_saves_requested_and_added_fields_once_without_values_in_response() {
+    use crate::secret_entry::{AddedValue, FieldKind, FormValue, RequestedValue};
+    use faculties::secrets::{item::PrivateText, schema::*};
+    use zeroize::Zeroizing;
+    let mut f = Fixture::new();
+    let workspace = f.workspace("Fictional form workspace");
+    let (secrets, request) = declare_form(&f, &workspace);
+    let bridge = SecretEntry::default();
+    f.dispatch.secret_entry = Some(bridge.clone());
+    let ui = bridge.clone();
+    let worker = std::thread::spawn(move || {
+        let prompt = take_local_prompt(&ui);
+        let form = prompt.request.form.as_ref().unwrap();
+        assert_eq!(form.id, request);
+        assert_eq!(form.fields.len(), 2);
+        assert!(form.fields[0].concealed);
+        assert_eq!(form.fields[0].kind, Some(FieldKind::CustomSecret));
+        let value = FormValue {
+            requested: vec![RequestedValue { field: form.fields[0].id,
+                value: Zeroizing::new("PUBLIC-DUMMY-token-for-entry".into()) }],
+            added: vec![AddedValue { name: Zeroizing::new("PUBLIC-DUMMY-extra-name".into()),
+                kind: FieldKind::CustomText, value: Zeroizing::new("PUBLIC-DUMMY-project-value".into()) }],
+        };
+        prompt.answer(EntryAnswer::SubmitForm(value));
+    });
+    let response = f.call(FILL_REQUEST_LOCAL.name, fill_args(&workspace, request)).unwrap();
+    worker.join().unwrap();
+    assert!(!response.contains("PUBLIC-DUMMY"), "local data escaped in tool response");
+    let result: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(result["status"], "saved");
+    assert_eq!(result["reused"], false);
+    let items = secrets.list_items().unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    let facts = secrets.open_item_body(item.id, item.body).unwrap();
+    let mut fields: Vec<_> = find!((ordinal: u64, concealed: bool, role: Id, name: PrivateText, value: PrivateText),
+        pattern!(&facts, [{ field_ordinal: ?ordinal, field_concealed: ?concealed, field_role: ?role,
+            private_name: ?name, field_text: ?value }])).collect();
+    fields.sort_by_key(|field| field.0);
+    assert_eq!(fields.len(), 2);
+    for (field, (expected_name, expected_value, concealed)) in fields.iter().zip([
+        ("API token", "PUBLIC-DUMMY-token-for-entry", true),
+        ("PUBLIC-DUMMY-extra-name", "PUBLIC-DUMMY-project-value", false),
+    ]) {
+        assert_eq!(field.1, concealed);
+        assert_eq!(field.2, ROLE_CUSTOM);
+        let name = secrets.open_item_child(item.id, item.body, field.3).unwrap();
+        let value = secrets.open_item_child(item.id, item.body, field.4).unwrap();
+        assert!(&*name.bytes == expected_name.as_bytes(), "saved field name differs");
+        assert!(&*value.bytes == expected_value.as_bytes(), "saved value differs");
+    }
+    let form = secrets.request_form(request).unwrap();
+    assert_eq!(form.fields.len(), 2, "added field must not mutate the request schema");
+    assert_eq!(form.fulfilled_by, vec![item.id]);
+    let before = fs::read(&f.dispatch.node.pile).unwrap();
+    let retry: Value = serde_json::from_str(&f.call(FILL_REQUEST_LOCAL.name, fill_args(&workspace, request)).unwrap()).unwrap();
+    assert_eq!(retry["reused"], true);
+    assert_eq!(retry["items"], result["items"]);
+    assert!(bridge.take_prompt().is_none(), "fulfilled request must not prompt again");
+    assert!(fs::read(&f.dispatch.node.pile).unwrap() == before, "retry appended to pile");
+    for private in ["PUBLIC-DUMMY-token-for-entry", "PUBLIC-DUMMY-extra-name", "PUBLIC-DUMMY-project-value"] {
+        assert!(!before.windows(private.len()).any(|bytes| bytes == private.as_bytes()), "plaintext found in pile");
+    }
+}
+
+#[test]
+fn typed_request_cancel_stays_pending_and_wrong_workspace_never_prompts() {
+    let mut f = Fixture::new();
+    let workspace = f.workspace("Fictional cancel workspace");
+    let other = f.workspace("Unrelated workspace");
+    let (secrets, request) = declare_form(&f, &workspace);
+    let bridge = SecretEntry::default();
+    f.dispatch.secret_entry = Some(bridge.clone());
+    assert!(f.call(FILL_REQUEST_LOCAL.name, fill_args(&other, request)).is_err());
+    assert!(bridge.take_prompt().is_none());
+    let before = fs::read(&f.dispatch.node.pile).unwrap();
+    let ui = bridge.clone();
+    let worker = std::thread::spawn(move || take_local_prompt(&ui).answer(EntryAnswer::Cancelled));
+    let response: Value = serde_json::from_str(&f.call(FILL_REQUEST_LOCAL.name, fill_args(&workspace, request)).unwrap()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(response["status"], "cancelled");
+    assert!(fs::read(&f.dispatch.node.pile).unwrap() == before, "Cancel appended to pile");
+    let form = secrets.request_form(request).unwrap();
+    assert!(!form.declined && form.fulfilled_by.is_empty());
+    assert!(secrets.list_items().unwrap().is_empty());
+    for forbidden in ["value", "fields", "passphrase", "PUBLIC-DUMMY-key"] {
+        let mut args = fill_args(&workspace, request);
+        args[forbidden] = json!("PUBLIC-DUMMY-should-never-be-echoed");
+        let error = f.call(FILL_REQUEST_LOCAL.name, args).unwrap_err().to_string();
+        assert!(!error.contains("PUBLIC-DUMMY"));
+        assert!(bridge.take_prompt().is_none());
+    }
+}

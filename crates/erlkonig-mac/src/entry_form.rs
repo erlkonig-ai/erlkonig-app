@@ -98,7 +98,7 @@ define_class!(
     impl FormController {
         #[unsafe(method(addField:))]
         fn add_field(&self, _: &NSButton) {
-            let row = self.make_row(Field { name: String::new(), kind: "Secret".into(), concealed: true, required: false }, true);
+            let row = self.make_row(Field { name: String::new(), kind: "Secret".into(), concealed: true, required: true }, true);
             let focus = row.name.clone();
             self.ivars().rows.borrow_mut().push(row);
             self.relayout();
@@ -421,6 +421,86 @@ pub(crate) fn enter(
 ) -> erlkonig_core::secret_entry::EntryAnswer {
     use erlkonig_core::secret_entry::{EntryAnswer, EntryKind, EntryValue};
     let request = &prompt.request;
+    if let Some(form) = &request.form {
+        use erlkonig_core::secret_entry::FieldKind;
+        use erlkonig_core::secret_entry::{AddedValue, FormValue, RequestedValue};
+        if request.protected
+            || form.declined
+            || !form.fulfilled_by.is_empty()
+            || form.fields.is_empty()
+            || form.fields.iter().any(|field| field.kind.is_none())
+        {
+            return EntryAnswer::Cancelled;
+        }
+        let fields = form
+            .fields
+            .iter()
+            .map(|field| Field {
+                name: crate::protected_access::bounded_label(&field.name),
+                kind: match field.kind.expect("known requested kind") {
+                    FieldKind::Username => "Username",
+                    FieldKind::Password => "Password",
+                    FieldKind::Url => "URL",
+                    FieldKind::Notes => "Notes",
+                    FieldKind::CustomText => "Text",
+                    FieldKind::CustomSecret => "Secret",
+                }
+                .into(),
+                concealed: field.concealed,
+                required: field.required,
+            })
+            .collect();
+        let title = crate::protected_access::bounded_label(&form.label);
+        let purpose = crate::protected_access::bounded_label(&form.reason);
+        let destination = format!(
+            "{} · Encrypted vault",
+            crate::protected_access::bounded_label(&request.workspace_label)
+        );
+        let detail = format!(
+            "Workspace: {}\nSecrets: {:?}\nRequest: {:X}\nRequested by: {:X}\nFor: {:X}\nNo sharing grants are created.",
+            request.workspace, form.destination, form.id, form.requester, form.recipient
+        );
+        return match show(
+            mtm,
+            Form {
+                title: &title,
+                purpose: &purpose,
+                destination: &destination,
+                destination_detail: &detail,
+                fields,
+                allow_add: true,
+            },
+            prompt.cancellation_check(),
+            terminate,
+        ) {
+            None => EntryAnswer::Cancelled,
+            Some(mut values) => {
+                let extras = values.split_off(form.fields.len());
+                let requested = form
+                    .fields
+                    .iter()
+                    .zip(values)
+                    .map(|(field, value)| RequestedValue {
+                        field: field.id,
+                        value: value.value,
+                    })
+                    .collect();
+                let added = extras
+                    .into_iter()
+                    .map(|value| AddedValue {
+                        name: value.name,
+                        kind: if value.concealed {
+                            FieldKind::CustomSecret
+                        } else {
+                            FieldKind::CustomText
+                        },
+                        value: value.value,
+                    })
+                    .collect();
+                EntryAnswer::SubmitForm(FormValue { requested, added })
+            }
+        };
+    }
     let login = request.kind == EntryKind::Login;
     let mut fields = Vec::new();
     if login {
