@@ -384,13 +384,12 @@ pub(crate) fn show(
     };
     scroll.setDocumentView(Some(&document));
     accessory.addSubview(&scroll);
-    let destination = NSTextField::labelWithString(&NSString::from_str(form.destination), mtm);
-    destination.setFrame(rect(PAD - 2.0, 21.0, WIDTH - 174.0, 16.0));
+    let destination = header_label(form.destination, NSFont::smallSystemFontSize(), false, mtm);
+    let footer_width = WIDTH - 174.0;
+    let footer_height = destination.cell().unwrap()
+        .cellSizeForBounds(rect(0.0, 0.0, footer_width, 4096.0)).height.ceil();
+    destination.setFrame(rect(PAD - 2.0, 31.0 - footer_height * 0.5, footer_width, footer_height));
     destination.setToolTip(Some(&NSString::from_str(form.destination_detail)));
-    destination.setFont(Some(&NSFont::systemFontOfSize(
-        NSFont::smallSystemFontSize(),
-    )));
-    destination.setTextColor(Some(&NSColor::secondaryLabelColor()));
     accessory.addSubview(&destination);
     let error = NSTextField::labelWithString(&NSString::from_str(""), mtm);
     let error_x = if form.allow_add { 98.0 } else { 0.0 };
