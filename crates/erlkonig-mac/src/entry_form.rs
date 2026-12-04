@@ -49,8 +49,8 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
-const WIDTH: f64 = 584.0;
-const PAD: f64 = 28.0;
+const WIDTH: f64 = 680.0;
+const PAD: f64 = 40.0;
 const ROW_HEIGHT: f64 = 54.0;
 
 struct Row {
@@ -74,6 +74,8 @@ struct FormState {
     rows: RefCell<Vec<Row>>,
     document: Retained<NSView>,
     page: Retained<NSView>,
+    title: Retained<NSTextField>,
+    purpose: Retained<NSTextField>,
     destination: Retained<NSTextField>,
     visible_height: f64,
     field_width: f64,
@@ -322,7 +324,9 @@ impl FormController {
         if let Some(remove) = &remove {
             remove.setToolTip(Some(&NSString::from_str("Remove this field")));
         }
+        name.setFont(Some(&NSFont::systemFontOfSize(14.0)));
         let input = value_field(mtm, field.concealed);
+        input.setFont(Some(&NSFont::systemFontOfSize(14.0)));
         input.setToolTip(Some(&NSString::from_str(&field.name)));
         let row = Row {
             name,
@@ -354,15 +358,22 @@ impl FormController {
             .document
             .setFrameSize(NSSize::new(width, rows.len() as f64 * ROW_HEIGHT));
         let state = self.ivars();
-        let bottom = state.document.frame().origin.y + rows.len() as f64 * ROW_HEIGHT;
         let has_add = !state.add.isHidden();
+        let footer_height = state.destination.frame().size.height.max(28.0);
+        let footer_gap = if has_add { 52.0 } else { 40.0 };
+        let header_height = state.title.frame().size.height + 6.0 + state.purpose.frame().size.height;
+        let group_height = header_height + 24.0 + state.document.frame().size.height
+            + 12.0 + footer_gap + footer_height;
+        let top = ((state.visible_height - group_height) * 0.5).max(PAD);
+        state.title.setFrameOrigin(NSPoint::new(PAD - 2.0, top));
+        state.purpose.setFrameOrigin(NSPoint::new(PAD - 2.0, top + state.title.frame().size.height + 6.0));
+        state.document.setFrameOrigin(NSPoint::new(PAD, top + header_height + 24.0));
+        let bottom = state.document.frame().origin.y + state.document.frame().size.height;
         let add_y = bottom + 12.0;
         state.add.setFrame(rect(PAD, add_y, 90.0, 24.0));
         let error_x = if has_add { 98.0 } else { 0.0 };
         state.error.setFrame(rect(PAD + error_x, add_y + 3.0, width - error_x, 18.0));
-        let footer_height = state.destination.frame().size.height.max(28.0);
-        let footer_y = (add_y + if has_add { 56.0 } else { 43.0 })
-            .max(state.visible_height - footer_height - PAD);
+        let footer_y = add_y + footer_gap;
         state.destination.setFrameOrigin(NSPoint::new(PAD - 2.0, footer_y + (footer_height - state.destination.frame().size.height) * 0.5));
         let button_y = footer_y + (footer_height - 28.0) * 0.5;
         state.cancel.setFrame(rect(PAD + width - 164.0, button_y, 78.0, 28.0));
@@ -371,12 +382,12 @@ impl FormController {
         let mut keys: Vec<&NSView> = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             let y = i as f64 * ROW_HEIGHT;
-            let name_width = (width * 0.34).min(168.0);
+            let name_width = (width - 36.0) * 0.36;
             let input_x = name_width + 24.0;
             let action_width = if row.remove.is_some() { 36.0 } else { 0.0 };
             row.name.setFrame(rect(12.0, y + 6.0, name_width, 23.0));
             row.kind.setFrame(rect(12.0, y + 29.0, name_width, 17.0));
-            row.input.setFrame(rect(input_x, y + 15.0, width - input_x - 12.0 - action_width, 24.0));
+            row.input.setFrame(rect(input_x, y + 13.0, width - input_x - 12.0 - action_width, 28.0));
             if let Some(choice) = &row.choice {
                 choice.setControlSize(objc2_app_kit::NSControlSize::Small);
                 choice.setFrame(rect(12.0, y + 29.0, name_width.min(108.0), 19.0));
@@ -428,8 +439,8 @@ pub(crate) fn show(
     let screen = objc2_app_kit::NSScreen::mainScreen(mtm)
         .map_or(NSSize::new(800.0, 600.0), |screen| screen.visibleFrame().size);
     let width = WIDTH.min((screen.width - 2.0 * PAD - 24.0).max(1.0));
-    let title = header_label(form.title, 21.0, true, mtm);
-    let purpose = header_label(form.purpose, 13.0, false, mtm);
+    let title = header_label(form.title, 23.0, true, mtm);
+    let purpose = header_label(form.purpose, 14.0, false, mtm);
     let destination = header_label(form.destination, NSFont::smallSystemFontSize(), false, mtm);
     let measure = |label: &NSTextField, width| {
         label.cell().unwrap().cellSizeForBounds(rect(0.0, 0.0, width, 4096.0)).height.ceil()
@@ -442,7 +453,7 @@ pub(crate) fn show(
     let fields_y = purpose_y + purpose_h + 24.0;
     let content_height = fields_y + form.fields.len() as f64 * ROW_HEIGHT + 12.0
         + if form.allow_add { 56.0 } else { 43.0 } + footer_height.max(28.0) + PAD;
-    let visible_height = content_height.max(418.0).min(680.0).min((screen.height - 48.0).max(1.0));
+    let visible_height = content_height.max(480.0).min(680.0).min((screen.height - 48.0).max(1.0));
     let frame = rect(0.0, 0.0, width + 2.0 * PAD, visible_height);
     let style = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView;
     let window: Retained<EntryPanel> = unsafe {
@@ -504,6 +515,8 @@ pub(crate) fn show(
         rows: RefCell::new(Vec::new()),
         document: document.into_super(),
         page: page.into_super(),
+        title,
+        purpose,
         destination,
         visible_height,
         field_width: width,
