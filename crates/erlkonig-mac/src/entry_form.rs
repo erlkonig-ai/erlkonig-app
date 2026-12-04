@@ -6,9 +6,8 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSButton, NSColor, NSFont, NSMenu,
-    NSMenuItem, NSModalPanelRunLoopMode, NSPopUpButton, NSScrollView, NSSecureTextField,
-    NSTextField, NSView,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSButton, NSColor, NSFont,
+    NSModalPanelRunLoopMode, NSPopUpButton, NSScrollView, NSSecureTextField, NSTextField, NSView,
 };
 use objc2_foundation::{
     NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSTimer,
@@ -44,60 +43,6 @@ pub(crate) struct Form<'a> {
     pub destination_detail: &'a str,
     pub fields: Vec<Field>,
     pub allow_add: bool,
-}
-
-/// The tray app has no Edit menu. AppKit's responder chain already knows how
-/// to paste into a secure field; give it native key equivalents, for this modal
-/// only. No manual pasteboard access, synthesized text or custom paste handler.
-struct EditingMenu {
-    app: Retained<NSApplication>,
-    previous: Option<Retained<NSMenu>>,
-    menu: Retained<NSMenu>,
-    item: Retained<NSMenuItem>,
-}
-
-impl EditingMenu {
-    fn install(mtm: MainThreadMarker) -> Self {
-        let app = NSApplication::sharedApplication(mtm);
-        let previous = app.mainMenu();
-        let menu = previous.clone().unwrap_or_else(|| NSMenu::new(mtm));
-        let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Edit"));
-        for (title, action, key) in [
-            ("Undo", sel!(undo:), "z"),
-            ("Cut", sel!(cut:), "x"),
-            ("Copy", sel!(copy:), "c"),
-            ("Paste", sel!(paste:), "v"),
-            ("Select All", sel!(selectAll:), "a"),
-        ] {
-            let item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    &NSString::from_str(title),
-                    Some(action),
-                    &NSString::from_str(key),
-                )
-            };
-            edit.addItem(&item); // nil target: the native first responder.
-        }
-        let item = NSMenuItem::new(mtm);
-        item.setTitle(&NSString::from_str("Edit"));
-        item.setSubmenu(Some(&edit));
-        menu.addItem(&item);
-        app.setMainMenu(Some(&menu));
-        Self {
-            app,
-            previous,
-            menu,
-            item,
-        }
-    }
-}
-
-impl Drop for EditingMenu {
-    fn drop(&mut self) {
-        self.menu.removeItem(&self.item);
-        self.app.setMainMenu(self.previous.as_deref());
-    }
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
@@ -199,12 +144,14 @@ define_class!(
         }
 
         #[unsafe(method(saveEntry:))]
-        fn save_entry(&self, _: &NSButton) {
+        fn save_entry(&self, sender: &NSButton) {
+            if let Some(window) = sender.window() { window.makeFirstResponder(Some(sender)); }
             let rows = self.ivars().rows.borrow();
             for row in rows.iter() {
                 // Error text is static: values and user-supplied names are never
                 // copied into validation messages or diagnostic output.
-                let missing_name = row.name.stringValue().to_string().trim().is_empty();
+                let name = Zeroizing::new(row.name.stringValue().to_string());
+                let missing_name = name.trim().is_empty();
                 let missing_value = row.required && row.input.stringValue().length() == 0;
                 if missing_name || missing_value {
                     self.ivars().error.setStringValue(&NSString::from_str(if missing_name {
@@ -358,7 +305,7 @@ pub(crate) fn show(
     let app = NSApplication::sharedApplication(mtm);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
-    let _editing = EditingMenu::install(mtm);
+    let _editing = crate::protected_access::EditingMenu::install(mtm);
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(form.title));
     alert.setInformativeText(&NSString::from_str(form.purpose));

@@ -19,6 +19,10 @@ path = "../../scripts/alert-layout.rs"
 name = "protected-secrets-trial"
 path = "../../scripts/protected-secrets-trial.rs"
 
+[[example]]
+name = "secure-entry-trial"
+path = "../../scripts/secure-entry-trial.rs"
+
 [dev-dependencies]
 serde_json.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }
