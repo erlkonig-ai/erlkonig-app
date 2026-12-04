@@ -6,7 +6,7 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSButton, NSColor, NSFont,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSBezierPath, NSButton, NSColor, NSFont, NSImage, NSImageView,
     NSModalPanelRunLoopMode, NSPopUpButton, NSScrollView, NSSecureTextField, NSTextField, NSView,
 };
 use objc2_foundation::{
@@ -293,6 +293,50 @@ impl FormController {
     }
 }
 
+/// Use the same resting contour as the status item, directly on the surface.
+/// AppKit applies its icon tile treatment when NSAlert uses the bundle icon.
+fn flat_crown() -> Retained<NSImage> {
+    use erlkonig_app::crown;
+    let points = crown::frame(std::time::Duration::ZERO, None, true, false).points;
+    let draw = RcBlock::new(move |_: NSRect| {
+        let path = NSBezierPath::bezierPath();
+        let point = |p: &crown::Point| NSPoint::new(p.x * 2.0, p.y * 2.0);
+        path.moveToPoint(point(&points[0]));
+        for p in &points[1..] {
+            path.lineToPoint(point(p));
+        }
+        path.closePath();
+        NSColor::labelColor().setFill();
+        path.fill();
+        objc2::runtime::Bool::YES
+    });
+    NSImage::imageWithSize_flipped_drawingHandler(
+        NSSize::new(crown::WIDTH * 2.0, crown::HEIGHT * 2.0), true, &draw,
+    )
+}
+
+/// One band of Lissajous's page-margin réseau. Its half-module arms are 6pt
+/// and its horizontal pitch is two (51pt column + 12pt gutter) units.
+fn reseau_band(mtm: MainThreadMarker) -> Retained<NSImageView> {
+    let draw = RcBlock::new(|_: NSRect| {
+        let path = NSBezierPath::bezierPath();
+        let mut x = 63.0;
+        while x < WIDTH {
+            path.moveToPoint(NSPoint::new(x - 6.0, 8.0));
+            path.lineToPoint(NSPoint::new(x + 6.0, 8.0));
+            path.moveToPoint(NSPoint::new(x, 2.0));
+            path.lineToPoint(NSPoint::new(x, 14.0));
+            x += 126.0;
+        }
+        NSColor::labelColor().colorWithAlphaComponent(0.28).setStroke();
+        path.setLineWidth(1.0);
+        path.stroke();
+        objc2::runtime::Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(WIDTH, 16.0), false, &draw);
+    NSImageView::imageViewWithImage(&image, mtm)
+}
+
 pub(crate) fn show(
     mtm: MainThreadMarker,
     form: Form<'_>,
@@ -307,6 +351,7 @@ pub(crate) fn show(
     app.activateIgnoringOtherApps(true);
     let _editing = crate::protected_access::EditingMenu::install(mtm);
     let alert = NSAlert::new(mtm);
+    unsafe { alert.setIcon(Some(&flat_crown())); }
     alert.setMessageText(&NSString::from_str(form.title));
     alert.setInformativeText(&NSString::from_str(form.purpose));
     let save = alert.addButtonWithTitle(&NSString::from_str("Save"));
@@ -315,8 +360,11 @@ pub(crate) fn show(
     let height = (form.fields.len() as f64 * ROW_HEIGHT).clamp(ROW_HEIGHT, 340.0);
     let accessory = NSView::initWithFrame(
         NSView::alloc(mtm),
-        rect(0.0, 0.0, WIDTH + 20.0, height + 80.0),
+        rect(0.0, 0.0, WIDTH + 20.0, height + 104.0),
     );
+    let band = reseau_band(mtm);
+    band.setFrame(rect(0.0, height + 84.0, WIDTH, 16.0));
+    accessory.addSubview(&band);
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
         rect(0.0, 80.0, WIDTH + 20.0, height),
@@ -344,7 +392,16 @@ pub(crate) fn show(
     let add = unsafe {
         NSButton::buttonWithTitle_target_action(&NSString::from_str("Add field"), None, None, mtm)
     };
-    add.setFrame(rect(0.0, 40.0, 112.0, 28.0));
+    add.setBordered(false);
+    add.setAlignment(objc2_app_kit::NSTextAlignment::Left);
+    add.setContentTintColor(Some(&NSColor::controlAccentColor()));
+    if let Some(plus) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("plus"), None,
+    ) {
+        add.setImage(Some(&plus));
+        add.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+    }
+    add.setFrame(rect(0.0, 38.0, 112.0, 28.0));
     add.setHidden(!form.allow_add);
     accessory.addSubview(&add);
     let this = FormController::alloc(mtm).set_ivars(FormState {
