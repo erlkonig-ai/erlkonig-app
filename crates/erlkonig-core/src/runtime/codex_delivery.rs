@@ -137,7 +137,7 @@ impl Drop for AdapterChild {
     }
 }
 
-fn nonblocking(fd: impl AsRawFd) -> Result<()> {
+fn nonblocking(fd: &impl AsRawFd) -> Result<()> {
     let fd = fd.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     ensure!(
