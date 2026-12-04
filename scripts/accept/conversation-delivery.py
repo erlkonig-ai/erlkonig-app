@@ -149,11 +149,13 @@ def run(exe, fixture, mode):
         def invoke(*args):
             return subprocess.check_output(args, env=env, text=True, timeout=30)
         habits = mode == "claude-habits"
-        flag = {"claude-profiles": "--conversation-profiles", "claude-habits": "--conversation-habits"}.get(mode, "--conversation-delivery")
+        flag = {"claude-profiles": "--conversation-profiles", "claude-habit-routes": "--conversation-profiles",
+                "claude-habits": "--conversation-habits"}.get(mode, "--conversation-delivery")
         seed = json.loads(invoke(fixture, str(root), flag))
-        if mode == "claude-profiles":
+        if mode in ("claude-profiles", "claude-habit-routes"):
             from conversation_profiles import verify
-            return verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send)
+            return verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send,
+                          habit_routes=mode == "claude-habit-routes")
         app = Path(seed["app_data"])
         app.mkdir(mode=0o700, parents=True, exist_ok=True)
         data = ["--data-dir", str(app)]
@@ -250,6 +252,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("erlkonig", type=Path)
     parser.add_argument("fixture", type=Path)
-    parser.add_argument("--case", choices=["claude-channel","claude-habits","claude-profiles","codex-fresh","codex-held"],default="claude-channel")
+    parser.add_argument("--case", choices=["claude-channel","claude-habits","claude-profiles","claude-habit-routes","codex-fresh","codex-held"],default="claude-channel")
     args = parser.parse_args()
     run(str(args.erlkonig.resolve(strict=True)), str(args.fixture.resolve(strict=True)), args.case)

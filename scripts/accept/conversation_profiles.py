@@ -2,12 +2,13 @@
 import contextlib
 import fcntl
 import json
+import re
 import time
 import urllib.error
 import urllib.request
 
 
-def verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send):
+def verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send, habit_routes=False):
     from pathlib import Path
 
     def settled(owner, count):
@@ -48,6 +49,8 @@ def verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send
                   "workspace": info["workspace"], "persona": info["persona"],
                   "receipt_root": info["receipt_root"], "owner_dir": str(owner),
                   "pause_files": [str(root / f"pause-{i}")]}
+        if habit_routes:
+            policy["trusted_habit_root"] = info["habit_root"]
         path = directory / "delivery-policy.json"
         path.write_text(json.dumps(policy))
         path.chmod(0o600)
@@ -57,7 +60,10 @@ def verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send
                                "--credential-file", str(credentials[i])).strip())
     assert infos[0]["receipt_root"] != infos[1]["receipt_root"]
     assert len(set(bindings)) == 2
-    with child([exe, "serve", *data], env) as node:
+    node_env = dict(env)
+    if habit_routes:
+        node_env.update(TRIBLESPACE_COLLECTION_RELATIONS="11"*32, TRIBLESPACE_COLLECTION_COMPASS="22"*32)
+    with child([exe, "serve", *data], node_env) as node:
         url = read_until(lines(node.stderr), lambda s: s.split("Local endpoint: ", 1)[1].strip()
                          if "Local endpoint: " in s else None)
         with contextlib.ExitStack() as stack:
@@ -82,6 +88,32 @@ def verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send
                 bridges.append(proc)
                 incoming.append(frames)
             assert all(lock_held(owner) for owner in owners)
+            listed = json.loads(invoke(exe, "workspaces", "list", *data, "--url", url, "--output", "json"))
+            workspaces = [next(w for w in listed["workspaces"] if w["workspace"].lower() == info["workspace"])
+                          for info in infos]
+            if habit_routes:
+                # A new habit is due only if the child sees its two actual
+                # workspace roots. Both ambient roots deliberately disagree.
+                roots = []
+                for i, workspace in enumerate(workspaces):
+                    routes = {r["role"]:r["root"].removeprefix("blake3:") for r in workspace["roles"]}
+                    relations, compass = routes["relations"], routes["compass"]
+                    assert all(re.fullmatch(r"[a-f0-9]{64}", s) for s in [relations, compass])
+                    assert relations != node_env["TRIBLESPACE_COLLECTION_RELATIONS"]
+                    assert compass != node_env["TRIBLESPACE_COLLECTION_COMPASS"]
+                    roots.append((relations, compass))
+                    predicate = (f'when test "$TRIBLESPACE_COLLECTION_RELATIONS" = "{relations}" && '
+                                 f'test "$TRIBLESPACE_COLLECTION_COMPASS" = "{compass}"')
+                    nudge = f"SYNTHETIC SCOPED HABIT {i}"
+                    invoke(exe, "call", "habit_add", *data, "--url", url, "--workspace", workspace["workspace"],
+                           "--json", json.dumps({"label": f"scoped-habit-{i}", "when":predicate,
+                                                 "nudge": nudge, "personas":[infos[i]["persona"]]}))
+                    report = json.loads(incoming[i].get(timeout=25))["params"]
+                    assert nudge in report["content"] and f"SYNTHETIC SCOPED HABIT {1-i}" not in report["content"]
+                    claim = next(r for r in settled(owners[i], 2) if r["delivery"] == report["meta"]["delivery"])
+                    assert claim["events"] == [] and len(claim["habits"]) == 1
+                    assert claim["binding"]["id"] == bindings[i] and claim["collection"] == infos[i]["receipt_root"]
+                assert roots[0][0] != roots[1][0] and roots[0][1] != roots[1][1]
             # A separately negotiated peer credential cannot confirm the first
             # recipient's delivery, even with its real opaque delivery id.
             hdr = {"Authorization": "Bearer " + (app / "mcp.token").read_text().strip(),
@@ -113,14 +145,13 @@ def verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send
             while lock_held(owners[0]) and time.monotonic() < deadline:
                 time.sleep(.05)
             assert not lock_held(owners[0]) and lock_held(owners[1])
-            listed = json.loads(invoke(exe, "workspaces", "list", *data, "--url", url, "--output", "json"))
-            selector = next(w["workspace"] for w in listed["workspaces"] if w["workspace"].lower() == infos[1]["workspace"])
+            selector = workspaces[1]["workspace"]
             late = "SYNTHETIC PEER AFTER OTHER GRANT ROTATED"
             invoke(exe, "call", "message_send", *data, "--url", url, "--workspace", selector,
                    "--json", json.dumps({"from": "scratch sender", "to": "scratch recipient", "text": late}))
             report = json.loads(incoming[1].get(timeout=30))["params"]
             assert late in report["content"]
-            claims = settled(owners[1], 2)
+            claims = settled(owners[1], 2 + int(habit_routes))
             assert any(r["delivery"] == report["meta"]["delivery"] for r in claims)
             # An independently created pause file quiets the remaining owner.
             (root / "pause-1").touch()
@@ -131,6 +162,8 @@ def verify(exe, fixture, env, root, seed, invoke, child, lines, read_until, send
         raw = json.loads(invoke(fixture, "--read-delivery-receipts", seed["pile"], info["receipt_root"], info["persona"]))
         assert len(raw["events"]) == 2+i and info["event"] in raw["events"]
         assert infos[1-i]["event"] not in raw["events"]
-    print(json.dumps({"profiles": 2, "nodes": 1, "settled_claims": [1, 2],
+        assert len(raw["habits"]) == int(habit_routes)
+    print(json.dumps({"profiles": 2, "nodes": 1, "settled_claims": [1 + int(habit_routes), 2 + int(habit_routes)],
+                      "workspace_bound_habit_receipts": 2 * int(habit_routes),
                       "external_rotation_freed_idle_owner": True, "peer_continued": True,
                       "external_pause_ended_peer": True, "cross_confirmation_refused": True}))
