@@ -51,7 +51,7 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 
 const WIDTH: f64 = 496.0;
 const PAD: f64 = 28.0;
-const ROW_HEIGHT: f64 = 76.0;
+const ROW_HEIGHT: f64 = 54.0;
 
 struct Row {
     name: Retained<NSTextField>,
@@ -370,25 +370,23 @@ impl FormController {
         state.page.setFrameSize(NSSize::new(width + 2.0 * PAD, (footer_y + footer_height + PAD).max(state.visible_height)));
         let mut keys: Vec<&NSView> = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            let y = i as f64 * ROW_HEIGHT + 10.0;
-            row.name.setFrame(rect(
-                12.0,
-                y,
-                if row.choice.is_some() { width - 178.0 } else { width - 168.0 },
-                24.0,
-            ));
-            row.kind.setAlignment(objc2_app_kit::NSTextAlignment::Right);
-            row.kind.setFrame(rect(width - 154.0, y + 1.0, 142.0, 18.0));
-            row.input.setFrame(rect(12.0, y + 30.0, width - 24.0, 24.0));
+            let y = i as f64 * ROW_HEIGHT;
+            let name_width = (width * 0.34).min(168.0);
+            let input_x = name_width + 24.0;
+            let action_width = if row.remove.is_some() { 36.0 } else { 0.0 };
+            row.name.setFrame(rect(12.0, y + 6.0, name_width, 23.0));
+            row.kind.setFrame(rect(12.0, y + 29.0, name_width, 17.0));
+            row.input.setFrame(rect(input_x, y + 15.0, width - input_x - 12.0 - action_width, 24.0));
             if let Some(choice) = &row.choice {
-                choice.setFrame(rect(width - 163.0, y, 108.0, 26.0));
+                choice.setControlSize(objc2_app_kit::NSControlSize::Small);
+                choice.setFrame(rect(12.0, y + 29.0, name_width.min(108.0), 19.0));
                 choice.setTag(i as isize);
                 keys.push(&row.name);
                 keys.push(choice);
             }
             keys.push(&row.input);
             if let Some(remove) = &row.remove {
-                remove.setFrame(rect(width - 44.0, y, 32.0, 24.0));
+                remove.setFrame(rect(width - 41.0, y + 15.0, 29.0, 24.0));
                 remove.setTag(i as isize);
                 keys.push(remove);
             }

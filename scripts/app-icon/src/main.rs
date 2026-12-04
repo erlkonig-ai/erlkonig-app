@@ -16,21 +16,6 @@ use std::{path::Path, time::Duration};
 // Shared with the iOS crown in ios/app/render-icon.py and the Lissajous RAL 9010 palette.
 const CROWN_RGB: [u8; 3] = [247, 249, 239];
 
-// Short registration crosses frame the crown; both asset formats use these segments.
-fn register_segments(size: f64) -> Vec<[(f64, f64); 2]> {
-    let mut segments = Vec::new();
-    for x in [0.23 * size, 0.77 * size] {
-        for y in [0.29 * size, 0.71 * size] {
-            let arm = 0.024 * size;
-            segments.push([(x - arm, y), (x + arm, y)]);
-            segments.push([(x, y - arm), (x, y + arm)]);
-        }
-    }
-    segments
-}
-const REGISTER_WIDTH: f64 = 0.0065;
-const REGISTER_OPACITY: f64 = 0.48;
-
 fn scaled_points(points: &[crown::Point], size: f64) -> Vec<NSPoint> {
     let min_x = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
     let max_x = points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
@@ -86,14 +71,6 @@ fn render(size: usize, points: &[crown::Point]) -> Retained<NSBitmapImageRep> {
     let [r, g, b] = CROWN_RGB.map(|c| f64::from(c) / 255.0);
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0).setFill();
     crown.fill();
-    let marks = NSBezierPath::bezierPath();
-    for [(x1, y1), (x2, y2)] in register_segments(size) {
-        marks.moveToPoint(NSPoint::new(x1, size - y1));
-        marks.lineToPoint(NSPoint::new(x2, size - y2));
-    }
-    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, REGISTER_OPACITY).setStroke();
-    marks.setLineWidth(size * REGISTER_WIDTH);
-    marks.stroke();
     NSGraphicsContext::restoreGraphicsState_class();
     bitmap
 }
@@ -113,12 +90,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect::<Vec<_>>().join(" ");
         let [r, g, b] = CROWN_RGB;
         let fill = format!("#{r:02x}{g:02x}{b:02x}");
-        let marks = register_segments(1024.0).into_iter()
-            .map(|[(x1, y1), (x2, y2)]| format!("M{x1:.3} {y1:.3}L{x2:.3} {y2:.3}"))
-            .collect::<Vec<_>>().join(" ");
-        let line = 1024.0 * REGISTER_WIDTH;
         std::fs::write(svg_path, format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><polygon fill="{fill}" points="{coords}"/><path d="{marks}" fill="none" stroke="{fill}" opacity="{REGISTER_OPACITY}" stroke-width="{line}"/></svg>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><polygon fill="{fill}" points="{coords}"/></svg>"#
         ))?;
     }
     // Render each required backing size directly from the vector; never scale
