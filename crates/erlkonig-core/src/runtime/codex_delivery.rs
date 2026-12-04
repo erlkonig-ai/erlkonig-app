@@ -1,0 +1,481 @@
+//! Native claimed delivery to the separately trusted Codex adapter.
+//!
+//! The Fac ledger owns reports and Presented receipts. The adapter owns its
+//! per-delivery provider evidence. A held claim is looked up, never submitted
+//! again here, including when a previous process died after turn/start.
+use std::{
+    fs::OpenOptions,
+    io::{Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
+    },
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use faculties::{
+    mcp::delivery::{Binding, DeliveryAuthority},
+    orient::{
+        delivery::{self, ClaimedReport, ClaimedTransport, OwnerCancel, OwnerLock},
+        ledger::DeliveryLedger,
+    },
+};
+use serde::{Deserialize, Serialize};
+use triblespace::core::id::Id;
+use zeroize::Zeroizing;
+
+use super::delivery_policy::Provisioned;
+
+const MAX_REPORT: usize = 2 * 1024 * 1024;
+const MAX_RESPONSE: usize = 16 * 1024;
+const ADAPTER_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(25);
+const AUTHORITY_POLL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    Deliver,
+    Lookup,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Acknowledgement {
+    Accepted,
+    NotSubmitted,
+    Held,
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    delivery: String,
+    binding: String,
+    workspace: String,
+    persona: String,
+    run: Option<String>,
+    conversation: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report: Option<&'a str>,
+}
+
+fn request(binding: &Binding, delivery: Id, report: Option<&str>) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(
+        !binding.conversation.is_empty()
+            && binding.conversation.len() <= 4096
+            && !binding.conversation.chars().any(char::is_control),
+        "invalid Codex conversation binding"
+    );
+    if let Some(report) = report {
+        ensure!(
+            !report.is_empty() && report.len() <= MAX_REPORT,
+            "Codex report exceeds the adapter contract"
+        );
+    }
+    Ok(Zeroizing::new(serde_json::to_vec(&Request {
+        delivery: format!("{delivery:x}"),
+        binding: format!("{:x}", binding.id),
+        workspace: format!("{:x}", binding.workspace),
+        persona: format!("{:x}", binding.persona),
+        run: binding.run.map(|id| format!("{id:x}")),
+        conversation: &binding.conversation,
+        report,
+    })?))
+}
+
+fn acknowledgement(bytes: &[u8], binding: &Binding, delivery: Id) -> Result<Acknowledgement> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Response {
+        delivery: String,
+        binding: String,
+        status: String,
+        turn: Option<String>,
+    }
+    ensure!(
+        bytes.len() <= MAX_RESPONSE,
+        "Codex acknowledgement exceeds its bound"
+    );
+    // Struct decoding rejects duplicate keys, trailing objects and wrong types.
+    let response: Response = serde_json::from_slice(bytes)
+        .map_err(|_| anyhow::anyhow!("malformed Codex acknowledgement; delivery remains held"))?;
+    ensure!(
+        response.delivery == format!("{delivery:x}")
+            && response.binding == format!("{:x}", binding.id),
+        "foreign Codex acknowledgement; delivery remains held"
+    );
+    match (response.status.as_str(), response.turn) {
+        ("accepted", Some(turn))
+            if !turn.trim().is_empty() && !turn.chars().any(char::is_control) =>
+        {
+            Ok(Acknowledgement::Accepted)
+        }
+        ("not_submitted", None) => Ok(Acknowledgement::NotSubmitted),
+        ("held" | "refused", None) => Ok(Acknowledgement::Held),
+        _ => bail!("unrecognized Codex acknowledgement; delivery remains held"),
+    }
+}
+
+/// Own the adapter's entire process group. Every exit path kills remaining
+/// descendants and waits for the direct child; cancellation cannot detach it.
+struct AdapterChild(Child);
+impl Drop for AdapterChild {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+        }
+        let _ = self.0.wait();
+    }
+}
+
+fn nonblocking(fd: impl AsRawFd) -> Result<()> {
+    let fd = fd.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    ensure!(
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
+        "cannot bound Codex adapter pipes"
+    );
+    Ok(())
+}
+
+struct Adapter {
+    path: PathBuf,
+    data_dir: PathBuf,
+    cancel: OwnerCancel,
+}
+impl Adapter {
+    fn call(
+        &self,
+        action: Action,
+        binding: &Binding,
+        delivery: Id,
+        report: Option<&str>,
+    ) -> Result<Acknowledgement> {
+        let input = request(binding, delivery, report)?;
+        ensure!(!self.cancel.is_cancelled(), "Codex delivery cancelled");
+        ensure!(
+            self.path.is_absolute() && self.path.is_file() && self.data_dir.is_absolute(),
+            "Codex adapter requires trusted absolute paths"
+        );
+        let mut command = Command::new("python3");
+        command
+            .arg("-IB")
+            .arg(&self.path)
+            .arg(match action {
+                Action::Deliver => "deliver",
+                Action::Lookup => "lookup",
+            })
+            .arg("--data-dir")
+            .arg(&self.data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = AdapterChild(command.spawn().context("start trusted Codex adapter")?);
+        let mut stdin = child.0.stdin.take();
+        let mut stdout = child
+            .0
+            .stdout
+            .take()
+            .context("Codex adapter stdout unavailable")?;
+        nonblocking(stdin.as_ref().context("Codex adapter stdin unavailable")?)?;
+        nonblocking(&stdout)?;
+        let deadline = Instant::now() + ADAPTER_TIMEOUT;
+        let mut written = 0;
+        let mut output = Zeroizing::new(Vec::new());
+        let mut eof = false;
+        loop {
+            ensure!(
+                !self.cancel.is_cancelled(),
+                "Codex delivery cancelled; claim remains held"
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "Codex adapter timed out; claim remains held"
+            );
+            if let Some(pipe) = &mut stdin {
+                match pipe.write(&input[written..]) {
+                    Ok(0) if written < input.len() => bail!("Codex adapter closed its input"),
+                    Ok(count) => written += count,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => bail!("Codex adapter input failed; claim remains held"),
+                }
+                if written == input.len() {
+                    stdin.take();
+                }
+            }
+            let mut chunk = [0; 4096];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(count) => {
+                        ensure!(
+                            output.len() + count <= MAX_RESPONSE,
+                            "Codex acknowledgement exceeds its bound"
+                        );
+                        output.extend_from_slice(&chunk[..count]);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => bail!("Codex acknowledgement read failed; claim remains held"),
+                }
+            }
+            if let Some(status) = child.0.try_wait()? {
+                ensure!(
+                    status.success() && written == input.len(),
+                    "Codex adapter failed; claim remains held"
+                );
+                // A descendant retaining stdout is not an acknowledgement.
+                if eof {
+                    return acknowledgement(&output, binding, delivery);
+                }
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
+fn dispatch_and_confirm(
+    action: Action,
+    binding: &Binding,
+    delivery: Id,
+    report: Option<&str>,
+    invoke: &mut impl FnMut(Action, &Binding, Id, Option<&str>) -> Result<Acknowledgement>,
+    confirm: &mut impl FnMut(Id) -> Result<()>,
+) -> Result<()> {
+    match invoke(action, binding, delivery, report)? {
+        Acknowledgement::Accepted => confirm(delivery),
+        Acknowledgement::NotSubmitted => Err(delivery::KnownNotSubmitted.into()),
+        Acknowledgement::Held => {
+            bail!("Codex did not accept this delivery; original claim remains held")
+        }
+    }
+}
+
+fn recover(
+    ledger: &DeliveryLedger,
+    binding: &Binding,
+    invoke: &mut impl FnMut(Action, &Binding, Id, Option<&str>) -> Result<Acknowledgement>,
+    confirm: &mut impl FnMut(Id) -> Result<()>,
+) -> Result<()> {
+    let unresolved = ledger.unresolved()?;
+    ensure!(
+        unresolved.iter().all(|entry| entry.binding == *binding),
+        "another binding has held deliveries; operator reconciliation required"
+    );
+    for entry in unresolved {
+        dispatch_and_confirm(
+            Action::Lookup,
+            binding,
+            entry.delivery,
+            None,
+            invoke,
+            confirm,
+        )?;
+    }
+    Ok(())
+}
+
+struct Transport<'a> {
+    authority: &'a dyn DeliveryAuthority,
+    policy: &'a Provisioned,
+    binding: &'a Binding,
+    ledger: &'a DeliveryLedger,
+    adapter: &'a Adapter,
+}
+impl Transport<'_> {
+    fn authorized(&self) -> Result<()> {
+        ensure!(
+            !self.adapter.cancel.is_cancelled(),
+            "Codex delivery cancelled"
+        );
+        ensure!(
+            self.policy.current()?.map(Binding::from).as_ref() == Some(self.binding),
+            "Codex delivery binding is no longer authorized"
+        );
+        self.authority.open(self.binding)?;
+        Ok(())
+    }
+
+    fn confirm(&self, id: Id) -> Result<()> {
+        // Never hold this lock while calling Python: Python owns its final
+        // grant recheck/dispatch lock. Here it serializes rebind with receipt.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.policy.dir.join("delivery-grant.lock"))?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o777 == 0o600
+                && metadata.nlink() == 1,
+            "Codex grant lock is not a private regular file"
+        );
+        let deadline = Instant::now() + ADAPTER_TIMEOUT;
+        loop {
+            ensure!(
+                !self.adapter.cancel.is_cancelled() && Instant::now() < deadline,
+                "Codex confirmation cancelled or timed out; claim remains held"
+            );
+            match file.try_lock_shared() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => thread::sleep(POLL),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+        self.authorized()?;
+        let orient = self.authority.open(self.binding)?;
+        self.ledger
+            .settle(self.binding, id, |claim| orient.present(claim))?;
+        Ok(())
+    }
+}
+impl ClaimedTransport for Transport<'_> {
+    fn admit(&mut self, report: &ClaimedReport) -> Result<()> {
+        self.authorized()?;
+        request(self.binding, report.delivery, Some(&report.report))?;
+        Ok(())
+    }
+    fn send(&mut self, report: ClaimedReport) -> Result<tokio::sync::oneshot::Receiver<()>> {
+        self.authorized()?;
+        dispatch_and_confirm(
+            Action::Deliver,
+            self.binding,
+            report.delivery,
+            Some(&report.report),
+            &mut |a, b, d, r| self.adapter.call(a, b, d, r),
+            &mut |d| self.confirm(d),
+        )?;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let _ = sender.send(());
+        Ok(receiver)
+    }
+}
+
+fn run_binding(
+    authority: &dyn DeliveryAuthority,
+    policy: &Provisioned,
+    binding: &Binding,
+    cancel: OwnerCancel,
+) -> Result<()> {
+    let orient = authority.open(binding)?;
+    let ledger = DeliveryLedger::open(&policy.owner_dir, orient.pile_path(), binding.persona)?;
+    let adapter = Adapter {
+        path: policy
+            .adapter
+            .clone()
+            .context("Codex policy has no trusted adapter")?,
+        data_dir: policy.dir.clone(),
+        cancel: cancel.clone(),
+    };
+    let mut transport = Transport {
+        authority,
+        policy,
+        binding,
+        ledger: &ledger,
+        adapter: &adapter,
+    };
+    {
+        let _owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
+        transport.authorized()?;
+        recover(
+            &ledger,
+            binding,
+            &mut |a, b, d, r| adapter.call(a, b, d, r),
+            &mut |d| transport.confirm(d),
+        )?;
+    }
+    // The native API acquires the same owner lock itself. A competing owner
+    // winning this handoff only causes OwnerBusy, never parallel dispatch.
+    delivery::run_claimed_owner(
+        &orient,
+        binding,
+        &ledger,
+        &mut transport,
+        &delivery::OwnerOptions {
+            poll_interval: Duration::from_millis(250),
+            run_for: None,
+            evaluate_habits: false,
+        },
+        &policy.owner_dir,
+        delivery::OwnerStop::Cancel(cancel),
+    )?;
+    Ok(())
+}
+
+/// Runtime starts this once and must cancel/join it before closing storage.
+/// An absent grant is idle, so its first binding needs no node restart.
+pub(super) fn run(
+    authority: Arc<dyn DeliveryAuthority>,
+    policy: Arc<Provisioned>,
+    cancel: OwnerCancel,
+) -> Result<()> {
+    while !cancel.is_cancelled() {
+        let Some(identity) = policy.current()? else {
+            thread::sleep(AUTHORITY_POLL);
+            continue;
+        };
+        let binding = Binding::from(identity.clone());
+        let inner = OwnerCancel::new();
+        let finished = AtomicBool::new(false);
+        let changed = AtomicBool::new(false);
+        let (outcome, watched) = thread::scope(|scope| {
+            let watcher = scope.spawn(|| -> Result<()> {
+                while !finished.load(Ordering::Acquire) {
+                    let current = match policy.current() {
+                        Ok(current) => current,
+                        Err(error) => {
+                            inner.cancel();
+                            return Err(error);
+                        }
+                    };
+                    if cancel.is_cancelled() || current.as_ref() != Some(&identity) {
+                        changed.store(true, Ordering::Release);
+                        inner.cancel();
+                        break;
+                    }
+                    thread::sleep(AUTHORITY_POLL);
+                }
+                Ok(())
+            });
+            struct Finish<'a>(&'a AtomicBool);
+            impl Drop for Finish<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let finish = Finish(&finished);
+            let outcome = run_binding(authority.as_ref(), &policy, &binding, inner.clone());
+            drop(finish);
+            let watched = watcher
+                .join()
+                .map_err(|_| anyhow::anyhow!("Codex authority monitor panicked"))?;
+            Ok::<_, anyhow::Error>((outcome, watched))
+        })?;
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        watched?;
+        if changed.load(Ordering::Acquire) {
+            continue;
+        }
+        outcome?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

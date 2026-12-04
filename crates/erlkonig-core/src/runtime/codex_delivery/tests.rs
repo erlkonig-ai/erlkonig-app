@@ -1,0 +1,360 @@
+use super::*;
+use faculties::orient::{
+    PresentationClaim,
+    ledger::{DeliveryEntry, DeliveryState},
+};
+use serde_json::json;
+use std::{
+    fs::{self, File},
+    path::Path,
+    sync::atomic::AtomicUsize,
+};
+use triblespace::{core::collection::records::CollectionHandle, prelude::genid};
+
+fn binding() -> Binding {
+    Binding {
+        id: *genid(),
+        workspace: *genid(),
+        persona: *genid(),
+        run: None,
+        conversation: "synthetic-conversation".into(),
+    }
+}
+fn entry(binding: &Binding) -> DeliveryEntry {
+    DeliveryEntry {
+        delivery: *genid(),
+        binding: binding.clone(),
+        claim: PresentationClaim {
+            observer: binding.persona,
+            collection: CollectionHandle::new(*blake3::hash(b"synthetic receipt route").as_bytes()),
+            events: vec![*genid()],
+        },
+        report: "News: complete synthetic report π\nsecond line".into(),
+        claimed_at: 42,
+        state: DeliveryState::Offered,
+    }
+}
+fn setup() -> (tempfile::TempDir, Binding, DeliveryLedger, DeliveryEntry) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("fixture.pile"), b"").unwrap();
+    let binding = binding();
+    let ledger = DeliveryLedger::open(
+        dir.path(),
+        &dir.path().join("fixture.pile"),
+        binding.persona,
+    )
+    .unwrap();
+    let entry = entry(&binding);
+    ledger.offer(&entry).unwrap();
+    (dir, binding, ledger, entry)
+}
+fn adapter(dir: &Path, script: &str, cancel: OwnerCancel) -> Adapter {
+    let path = dir.join("adapter.py");
+    fs::write(&path, script).unwrap();
+    Adapter {
+        path,
+        data_dir: dir.to_owned(),
+        cancel,
+    }
+}
+fn response(binding: &Binding, id: Id, status: &str) -> serde_json::Value {
+    json!({"delivery":format!("{id:x}"),"binding":format!("{:x}",binding.id),"status":status})
+}
+
+#[test]
+fn codex_ack_requires_matching_ids_exact_status_and_native_turn() {
+    let b = binding();
+    let id = *genid();
+    let mut accepted = response(&b, id, "accepted");
+    accepted["turn"] = json!("native-turn");
+    assert_eq!(
+        acknowledgement(&serde_json::to_vec(&accepted).unwrap(), &b, id).unwrap(),
+        Acknowledgement::Accepted
+    );
+    for bad in [response(&b, id, "accepted"), response(&b, id, "unknown")] {
+        assert!(acknowledgement(&serde_json::to_vec(&bad).unwrap(), &b, id).is_err());
+    }
+    for turn in [
+        json!(null),
+        json!(""),
+        json!(" "),
+        json!("turn\n"),
+        json!(12),
+    ] {
+        let mut bad = accepted.clone();
+        bad["turn"] = turn;
+        assert!(acknowledgement(&serde_json::to_vec(&bad).unwrap(), &b, id).is_err());
+    }
+    for field in ["binding", "delivery"] {
+        let mut bad = accepted.clone();
+        bad[field] = json!(format!("{:X}", *genid()));
+        assert!(acknowledgement(&serde_json::to_vec(&bad).unwrap(), &b, id).is_err());
+    }
+    let mut bad = accepted.clone();
+    bad["credential"] = json!("not allowed");
+    assert!(acknowledgement(&serde_json::to_vec(&bad).unwrap(), &b, id).is_err());
+    let duplicate = format!(
+        "{{\"delivery\":\"{id:x}\",\"delivery\":\"{id:x}\",\"binding\":\"{:x}\",\"status\":\"accepted\",\"turn\":\"t\"}}",
+        b.id
+    );
+    assert!(acknowledgement(duplicate.as_bytes(), &b, id).is_err());
+    let trailing = format!("{accepted}\n{accepted}");
+    assert!(acknowledgement(trailing.as_bytes(), &b, id).is_err());
+}
+
+#[test]
+fn codex_lookup_has_no_report_and_wire_ids_are_lowercase_with_nullable_run() {
+    let mut b = binding();
+    let id = *genid();
+    let lookup: serde_json::Value =
+        serde_json::from_slice(&request(&b, id, None).unwrap()).unwrap();
+    assert!(lookup.get("report").is_none());
+    assert!(lookup["run"].is_null());
+    assert_eq!(lookup.as_object().unwrap().len(), 6);
+    b.run = Some(*genid());
+    let fresh: serde_json::Value =
+        serde_json::from_slice(&request(&b, id, Some("whole\nreport π")).unwrap()).unwrap();
+    assert_eq!(fresh["report"], "whole\nreport π");
+    for field in ["delivery", "binding", "workspace", "persona", "run"] {
+        let value = fresh[field].as_str().unwrap();
+        assert_eq!(value.len(), 32);
+        assert!(
+            value
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        );
+    }
+}
+
+#[test]
+fn codex_crash_after_native_accept_recovers_original_claim_by_lookup_only() {
+    let (dir, b, ledger, e) = setup();
+    let script = r#"import json,pathlib,sys
+d=pathlib.Path(sys.argv[3]);q=json.load(sys.stdin);action=sys.argv[1]
+with (d/'calls').open('a') as f:f.write(action+'\n')
+receipt=d/'receipt.json'
+if action=='deliver':
+ assert q['report']=='News: complete synthetic report π\nsecond line'
+ assert not receipt.exists()
+ receipt.write_text(json.dumps({'delivery':q['delivery'],'binding':q['binding'],'status':'accepted','turn':'synthetic-native-turn'}))
+else:
+ assert action=='lookup' and 'report' not in q
+print(receipt.read_text())
+"#;
+    let a = adapter(dir.path(), script, OwnerCancel::new());
+    let failed = dispatch_and_confirm(
+        Action::Deliver,
+        &b,
+        e.delivery,
+        Some(&e.report),
+        &mut |ac, b, id, r| a.call(ac, b, id, r),
+        &mut |_| bail!("simulated crash before native confirmation"),
+    );
+    assert!(failed.is_err());
+    assert_eq!(ledger.unresolved().unwrap().len(), 1);
+    drop(ledger);
+    let reopened =
+        DeliveryLedger::open(dir.path(), &dir.path().join("fixture.pile"), b.persona).unwrap();
+    let recorded = AtomicUsize::new(0);
+    let mut confirm = |id| {
+        reopened.settle(&b, id, |claim| {
+            assert_eq!(claim.events, e.claim.events);
+            recorded.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })?;
+        Ok(())
+    };
+    recover(
+        &reopened,
+        &b,
+        &mut |ac, b, id, r| a.call(ac, b, id, r),
+        &mut confirm,
+    )
+    .unwrap();
+    recover(
+        &reopened,
+        &b,
+        &mut |_, _, _, _| panic!("settled claim must not dispatch"),
+        &mut confirm,
+    )
+    .unwrap();
+    assert_eq!(recorded.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "deliver\nlookup\n"
+    );
+    assert!(reopened.unresolved().unwrap().is_empty());
+}
+
+#[test]
+fn codex_unknown_and_definite_not_submitted_remain_distinct_held_claims() {
+    for status in [Acknowledgement::Held, Acknowledgement::NotSubmitted] {
+        let (_dir, b, ledger, e) = setup();
+        let is_definite = status == Acknowledgement::NotSubmitted;
+        let mut once = Some(status);
+        let error = recover(
+            &ledger,
+            &b,
+            &mut |action, _, id, report| {
+                assert_eq!(action, Action::Lookup);
+                assert_eq!(id, e.delivery);
+                assert!(report.is_none());
+                Ok(once.take().unwrap())
+            },
+            &mut |_| panic!("unaccepted claim must not confirm"),
+        )
+        .unwrap_err();
+        assert_eq!(error.is::<delivery::KnownNotSubmitted>(), is_definite);
+        assert_eq!(ledger.unresolved().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn codex_foreign_held_binding_never_reaches_adapter_or_confirm() {
+    let (_dir, mut b, ledger, _) = setup();
+    b.id = *genid();
+    assert!(
+        recover(
+            &ledger,
+            &b,
+            &mut |_, _, _, _| panic!("foreign claim must not be looked up"),
+            &mut |_| panic!("foreign claim must not confirm")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn codex_exit_zero_without_ack_and_nonzero_with_ack_never_confirm() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = binding();
+    let id = *genid();
+    for script in [
+        "",
+        "import json,sys\nq=json.load(sys.stdin)\nprint(json.dumps(dict(delivery=q['delivery'],binding=q['binding'],status='accepted',turn='t')))\nsys.exit(1)\n",
+    ] {
+        let a = adapter(dir.path(), script, OwnerCancel::new());
+        assert!(
+            dispatch_and_confirm(
+                Action::Deliver,
+                &b,
+                id,
+                Some("report"),
+                &mut |ac, b, id, r| a.call(ac, b, id, r),
+                &mut |_| panic!("process exit is not acceptance")
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn codex_cancel_settles_adapter_and_its_child_without_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = binding();
+    let id = *genid();
+    let cancel = OwnerCancel::new();
+    let a = adapter(
+        dir.path(),
+        r#"import pathlib,subprocess,sys,time,os
+d=pathlib.Path(sys.argv[3]);p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])
+(d/'pids').write_text(str(os.getpid())+' '+str(p.pid))
+time.sleep(60)
+"#,
+        cancel.clone(),
+    );
+    let worker = thread::spawn(move || {
+        // The adapter does not read stdin: cancellation must also interrupt a
+        // report larger than pipe capacity, not only a pending stdout read.
+        let report = "x".repeat(MAX_REPORT);
+        a.call(Action::Deliver, &b, id, Some(&report))
+    });
+    let end = Instant::now() + Duration::from_secs(5);
+    while !dir.path().join("pids").exists() {
+        assert!(Instant::now() < end);
+        thread::sleep(POLL);
+    }
+    let pids: Vec<i32> = fs::read_to_string(dir.path().join("pids"))
+        .unwrap()
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    cancel.cancel();
+    assert!(worker.join().unwrap().is_err());
+    assert_eq!(
+        unsafe { libc::kill(pids[0], 0) },
+        -1,
+        "direct adapter must be waited, not detached"
+    );
+    let end = Instant::now() + Duration::from_secs(5);
+    while unsafe { libc::kill(pids[1], 0) } == 0 {
+        assert!(Instant::now() < end, "adapter descendant must also settle");
+        thread::sleep(POLL);
+    }
+}
+
+#[test]
+fn codex_adapter_final_grant_lock_observes_revoke_after_parent_precheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = binding();
+    let id = *genid();
+    let lock = File::create(dir.path().join("delivery-grant.lock")).unwrap();
+    lock.lock().unwrap();
+    fs::write(dir.path().join("grant"), b"allowed").unwrap();
+    let a = adapter(
+        dir.path(),
+        r#"import fcntl,json,pathlib,sys
+d=pathlib.Path(sys.argv[3]);q=json.load(sys.stdin)
+(d/'ready').write_text('1')
+with (d/'delivery-grant.lock').open() as f:
+ fcntl.flock(f,fcntl.LOCK_SH)
+ allowed=(d/'grant').read_text()=='allowed'
+ r=dict(delivery=q['delivery'],binding=q['binding'],status='accepted' if allowed else 'refused')
+ if allowed:r['turn']='t'
+ print(json.dumps(r))
+"#,
+        OwnerCancel::new(),
+    );
+    let child = thread::spawn(move || a.call(Action::Deliver, &b, id, Some("report")));
+    let end = Instant::now() + Duration::from_secs(5);
+    while !dir.path().join("ready").exists() {
+        assert!(Instant::now() < end);
+        thread::sleep(POLL);
+    }
+    fs::write(dir.path().join("grant"), b"revoked").unwrap();
+    drop(lock);
+    assert_eq!(child.join().unwrap().unwrap(), Acknowledgement::Held);
+}
+
+#[test]
+fn codex_oversized_ack_is_held_without_confirming() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = binding();
+    let id = *genid();
+    let a = adapter(
+        dir.path(),
+        "import sys\nsys.stdin.read()\nprint('x'*20000)\n",
+        OwnerCancel::new(),
+    );
+    assert!(
+        dispatch_and_confirm(
+            Action::Deliver,
+            &b,
+            id,
+            Some("report"),
+            &mut |ac, b, id, r| a.call(ac, b, id, r),
+            &mut |_| panic!("oversized response cannot confirm")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn codex_recovery_uses_the_same_native_owner_lock_domain() {
+    let (dir, b, _, _) = setup();
+    let pile = dir.path().join("fixture.pile");
+    let first = OwnerLock::acquire(dir.path(), &pile, b.persona).unwrap();
+    assert!(OwnerLock::acquire(dir.path(), &pile, b.persona).is_err());
+    drop(first);
+    OwnerLock::acquire(dir.path(), &pile, b.persona).unwrap();
+}
