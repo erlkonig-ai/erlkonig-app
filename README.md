@@ -110,6 +110,21 @@ where the standalone and embedded owners coordinate their locks and claims.
 entry, including a dangling symlink, suspends delivery. A change to the policy
 requires the owner to reopen it and the launcher to renew its authorization.
 
+To authorize a second recipient on the same node, place its policy in
+`DIR/delivery-profiles/NAME/delivery-policy.json`. Both profile directories
+must be private and user-owned. Use letters, digits, underscores or hyphens
+in the name. The local launcher passes `--profile NAME` to `delivery-bind`.
+The original policy continues to use the node directory. Configure each
+recipient once, with its authorized workspace, receipt route and existing Orient
+owner directory. The credential issued to a provider resolves its recipient.
+The node checks active grants while providers are idle and releases the
+corresponding owner when the grant rotates or a pause file appears.
+
+Keep the original `owner_dir` for a recipient when moving its policy. It
+contains outstanding offers as well as the owner lock. Reconcile held offers
+under their original binding and receipt root before changing the directory
+or redirecting receipts.
+
 For `provider: "claude-channel"`, the provider launcher selects the conversation
 before issuing its credential. Once its private child directory exists, it runs:
 
