@@ -6,7 +6,7 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSBezierPath, NSButton, NSColor, NSFont, NSImage, NSImageView,
+    NSPanel, NSBackingStoreType, NSWindowStyleMask, NSWindowTitleVisibility, NSModalResponseOK, NSApplication, NSBezierPath, NSButton, NSColor, NSFont, NSImage,
     NSModalPanelRunLoopMode, NSPopUpButton, NSScrollView, NSSecureTextField, NSTextField, NSView,
 };
 use objc2_foundation::{
@@ -50,7 +50,7 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 }
 
 const WIDTH: f64 = 420.0;
-const ROW_HEIGHT: f64 = 68.0;
+const ROW_HEIGHT: f64 = 64.0;
 
 struct Row {
     name: Retained<NSTextField>,
@@ -86,6 +86,22 @@ define_class!(
     impl FormDocument {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool { true }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            let frame = self.bounds();
+            let plate = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(frame, 8.0, 8.0);
+            NSColor::controlBackgroundColor().setFill();
+            plate.fill();
+            NSColor::separatorColor().setFill();
+            let mut y = ROW_HEIGHT;
+            while y < frame.size.height {
+                if y >= dirty.origin.y && y <= dirty.origin.y + dirty.size.height {
+                    NSBezierPath::fillRect(rect(12.0, y, frame.size.width - 24.0, 0.5));
+                }
+                y += ROW_HEIGHT;
+            }
+        }
     }
 );
 
@@ -143,6 +159,11 @@ define_class!(
             self.relayout();
         }
 
+        #[unsafe(method(cancelEntry:))]
+        fn cancel_entry(&self, _: &NSButton) {
+            NSApplication::sharedApplication(self.mtm()).abortModal();
+        }
+
         #[unsafe(method(saveEntry:))]
         fn save_entry(&self, sender: &NSButton) {
             if let Some(window) = sender.window() { window.makeFirstResponder(Some(sender)); }
@@ -163,7 +184,7 @@ define_class!(
                     return;
                 }
             }
-            NSApplication::sharedApplication(self.mtm()).stopModalWithCode(NSAlertFirstButtonReturn);
+            NSApplication::sharedApplication(self.mtm()).stopModalWithCode(NSModalResponseOK);
         }
     }
 );
@@ -258,15 +279,16 @@ impl FormController {
             .setFrameSize(NSSize::new(WIDTH, rows.len() as f64 * ROW_HEIGHT));
         let mut keys: Vec<&NSView> = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            let y = i as f64 * ROW_HEIGHT + 2.0;
+            let y = i as f64 * ROW_HEIGHT + 7.0;
             row.name.setFrame(rect(
-                0.0,
+                12.0,
                 y,
                 if row.choice.is_some() { 250.0 } else { 270.0 },
                 24.0,
             ));
-            row.kind.setFrame(rect(275.0, y + 2.0, 145.0, 20.0));
-            row.input.setFrame(rect(0.0, y + 28.0, WIDTH, 24.0));
+            row.kind.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+            row.kind.setFrame(rect(267.0, y + 1.0, WIDTH - 279.0, 18.0));
+            row.input.setFrame(rect(12.0, y + 22.0, WIDTH - 24.0, 24.0));
             if let Some(choice) = &row.choice {
                 choice.setFrame(rect(260.0, y, 108.0, 26.0));
                 choice.setTag(i as isize);
@@ -275,7 +297,7 @@ impl FormController {
             }
             keys.push(&row.input);
             if let Some(remove) = &row.remove {
-                remove.setFrame(rect(380.0, y, 40.0, 24.0));
+                remove.setFrame(rect(378.0, y, 32.0, 24.0));
                 remove.setTag(i as isize);
                 keys.push(remove);
             }
@@ -293,48 +315,12 @@ impl FormController {
     }
 }
 
-/// Use the same resting contour as the status item, directly on the surface.
-/// AppKit applies its icon tile treatment when NSAlert uses the bundle icon.
-fn flat_crown() -> Retained<NSImage> {
-    use erlkonig_app::crown;
-    let points = crown::frame(std::time::Duration::ZERO, None, true, false).points;
-    let draw = RcBlock::new(move |_: NSRect| {
-        let path = NSBezierPath::bezierPath();
-        let point = |p: &crown::Point| NSPoint::new(p.x * 2.0, p.y * 2.0);
-        path.moveToPoint(point(&points[0]));
-        for p in &points[1..] {
-            path.lineToPoint(point(p));
-        }
-        path.closePath();
-        NSColor::labelColor().setFill();
-        path.fill();
-        objc2::runtime::Bool::YES
-    });
-    NSImage::imageWithSize_flipped_drawingHandler(
-        NSSize::new(crown::WIDTH * 2.0, crown::HEIGHT * 2.0), true, &draw,
-    )
-}
-
-/// One band of Lissajous's page-margin réseau. Its half-module arms are 6pt
-/// and its horizontal pitch is two (51pt column + 12pt gutter) units.
-fn reseau_band(mtm: MainThreadMarker) -> Retained<NSImageView> {
-    let draw = RcBlock::new(|_: NSRect| {
-        let path = NSBezierPath::bezierPath();
-        let mut x = 63.0;
-        while x < WIDTH {
-            path.moveToPoint(NSPoint::new(x - 6.0, 8.0));
-            path.lineToPoint(NSPoint::new(x + 6.0, 8.0));
-            path.moveToPoint(NSPoint::new(x, 2.0));
-            path.lineToPoint(NSPoint::new(x, 14.0));
-            x += 126.0;
-        }
-        NSColor::labelColor().colorWithAlphaComponent(0.28).setStroke();
-        path.setLineWidth(1.0);
-        path.stroke();
-        objc2::runtime::Bool::YES
-    });
-    let image = NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(WIDTH, 16.0), false, &draw);
-    NSImageView::imageViewWithImage(&image, mtm)
+fn header_label(text: &str, size: f64, title: bool, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    let font = if title { NSFont::boldSystemFontOfSize(size) } else { NSFont::systemFontOfSize(size) };
+    label.setFont(Some(&font));
+    if !title { label.setTextColor(Some(&NSColor::secondaryLabelColor())); }
+    label
 }
 
 pub(crate) fn show(
@@ -350,24 +336,45 @@ pub(crate) fn show(
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     let _editing = crate::protected_access::EditingMenu::install(mtm);
-    let alert = NSAlert::new(mtm);
-    unsafe { alert.setIcon(Some(&flat_crown())); }
-    alert.setMessageText(&NSString::from_str(form.title));
-    alert.setInformativeText(&NSString::from_str(form.purpose));
-    let save = alert.addButtonWithTitle(&NSString::from_str("Save"));
-    let cancel = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-    cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-    let height = (form.fields.len() as f64 * ROW_HEIGHT).clamp(ROW_HEIGHT, 340.0);
-    let accessory = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        rect(0.0, 0.0, WIDTH + 20.0, height + 104.0),
+    const PAD: f64 = 24.0;
+    let height = (form.fields.len() as f64 * ROW_HEIGHT).clamp(ROW_HEIGHT, 320.0);
+    let field_y = if form.allow_add { 91.0 } else { 73.0 };
+    let title = header_label(form.title, 21.0, true, mtm);
+    let purpose = header_label(form.purpose, 13.0, false, mtm);
+    let measure = |label: &NSTextField| label.cell().unwrap().cellSizeForBounds(rect(0.0, 0.0, WIDTH, 4096.0)).height.ceil();
+    let title_h = measure(&title);
+    let purpose_h = measure(&purpose);
+    let purpose_y = field_y + height + 18.0;
+    let title_y = purpose_y + purpose_h + 5.0;
+    let frame = rect(0.0, 0.0, WIDTH + 2.0 * PAD, title_y + title_h + PAD);
+    let window = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(mtm), frame, NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView,
+        NSBackingStoreType::Buffered, false,
     );
-    let band = reseau_band(mtm);
-    band.setFrame(rect(0.0, height + 84.0, WIDTH, 16.0));
-    accessory.addSubview(&band);
+    window.setTitle(&NSString::from_str(form.title));
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitlebarAppearsTransparent(true);
+    window.setMovableByWindowBackground(true);
+    let accessory = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    window.setContentView(Some(&accessory));
+    title.setFrame(rect(PAD - 2.0, title_y, WIDTH, title_h));
+    purpose.setFrame(rect(PAD - 2.0, purpose_y, WIDTH, purpose_h));
+    accessory.addSubview(&title);
+    accessory.addSubview(&purpose);
+    let button = |label: &str| unsafe {
+        NSButton::buttonWithTitle_target_action(&NSString::from_str(label), None, None, mtm)
+    };
+    let save = button("Save");
+    let cancel = button("Cancel");
+    save.setKeyEquivalent(&NSString::from_str("\r"));
+    cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+    save.setFrame(rect(PAD + WIDTH - 78.0, 17.0, 78.0, 28.0));
+    cancel.setFrame(rect(PAD + WIDTH - 164.0, 17.0, 78.0, 28.0));
+    save.setBezelColor(Some(&NSColor::controlAccentColor()));
+    accessory.addSubview(&save);
+    accessory.addSubview(&cancel);
     let scroll = NSScrollView::initWithFrame(
-        NSScrollView::alloc(mtm),
-        rect(0.0, 80.0, WIDTH + 20.0, height),
+        NSScrollView::alloc(mtm), rect(PAD, field_y, WIDTH, height),
     );
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
@@ -378,7 +385,7 @@ pub(crate) fn show(
     scroll.setDocumentView(Some(&document));
     accessory.addSubview(&scroll);
     let destination = NSTextField::labelWithString(&NSString::from_str(form.destination), mtm);
-    destination.setFrame(rect(0.0, 8.0, WIDTH, 20.0));
+    destination.setFrame(rect(PAD - 2.0, 21.0, WIDTH - 174.0, 16.0));
     destination.setToolTip(Some(&NSString::from_str(form.destination_detail)));
     destination.setFont(Some(&NSFont::systemFontOfSize(
         NSFont::smallSystemFontSize(),
@@ -386,7 +393,8 @@ pub(crate) fn show(
     destination.setTextColor(Some(&NSColor::secondaryLabelColor()));
     accessory.addSubview(&destination);
     let error = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-    error.setFrame(rect(125.0, 42.0, WIDTH - 125.0, 22.0));
+    let error_x = if form.allow_add { 98.0 } else { 0.0 };
+    error.setFrame(rect(PAD + error_x, if form.allow_add { 62.0 } else { 49.0 }, WIDTH - error_x, 18.0));
     error.setTextColor(Some(&NSColor::systemRedColor()));
     accessory.addSubview(&error);
     let add = unsafe {
@@ -401,7 +409,7 @@ pub(crate) fn show(
         add.setImage(Some(&plus));
         add.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
     }
-    add.setFrame(rect(0.0, 38.0, 112.0, 28.0));
+    add.setFrame(rect(PAD, 60.0, 90.0, 24.0));
     add.setHidden(!form.allow_add);
     accessory.addSubview(&add);
     let this = FormController::alloc(mtm).set_ivars(FormState {
@@ -414,6 +422,8 @@ pub(crate) fn show(
     });
     let controller: Retained<FormController> = unsafe { msg_send![super(this), init] };
     unsafe {
+        controller.ivars().cancel.setTarget(Some(&controller));
+        controller.ivars().cancel.setAction(Some(sel!(cancelEntry:)));
         controller.ivars().add.setTarget(Some(&controller));
         controller.ivars().add.setAction(Some(sel!(addField:)));
         controller.ivars().save.setTarget(Some(&controller));
@@ -424,10 +434,11 @@ pub(crate) fn show(
         controller.ivars().rows.borrow_mut().push(row);
     }
     controller.relayout();
-    alert.setAccessoryView(Some(&accessory));
-    let window = alert.window();
+    window.center();
+    window.makeKeyAndOrderFront(None);
     if let Some(row) = controller.ivars().rows.borrow().first() {
         window.setInitialFirstResponder(Some(&row.input));
+        window.makeFirstResponder(Some(&row.input));
     }
     let cancelled = Arc::new(cancelled);
     let check = cancelled.clone();
@@ -443,11 +454,11 @@ pub(crate) fn show(
     unsafe {
         NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSModalPanelRunLoopMode);
     }
-    let response = alert.runModal();
+    let response = app.runModalForWindow(&window);
     timer.invalidate();
     // Commit the active field editor before taking values, then end its lifetime.
     window.makeFirstResponder(None);
-    let values = (response == NSAlertFirstButtonReturn
+    let values = (response == NSModalResponseOK
         && !cancelled()
         && !terminate.load(Ordering::Relaxed))
     .then(|| {

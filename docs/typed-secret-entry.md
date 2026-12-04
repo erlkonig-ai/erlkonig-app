@@ -9,7 +9,7 @@ All rows go into one encrypted structured item.
 The native UI owns only presentation metadata and temporary input controls. The
 worker owns the selected workspace and calls the faculty's atomic
 `Secrets::request_fulfil` with the field IDs the form showed. It returns item IDs
-and status only. Cancel, Escape, shutdown and entry expiry leave the request
+and status only. Cancel, shutdown and entry expiry leave the request
 pending. No grant is created. The app does not infer a named person's identity
 from local typing; fulfillment's optional `by` is omitted.
 
@@ -81,12 +81,12 @@ For the Save trial:
    It also verifies that another fulfillment call returns the same item without
    appending. It prints only `native_broker_save_readback_or_cancel` and `pass`.
 
-For the Cancel trial, enter invented values, add a row, and press Escape. The
+For the Cancel trial, enter invented values, add a row, and click Cancel. The
 trial verifies that the pile bytes have not changed, no item exists, and the same
 request is still pending. Repeat with the visible Cancel button if desired.
 
 A native test runner must record separately whether it actually exercised Cmd-V,
-initial focus, row addition/removal and Return/Escape. A passing persistence check
+initial focus, row addition/removal and the Save and Cancel actions. A passing persistence check
 alone does not establish those UI actions. Right-click Paste would not qualify
 Cmd-V. The fictional preview alone does not qualify save or cancellation.
 

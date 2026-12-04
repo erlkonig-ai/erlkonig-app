@@ -64,6 +64,7 @@ else
     "$repo/scripts/make-app-icon.sh" "$out/icon.noindex"
 fi
 cp "$out/icon.noindex/Erlkonig.icns" "$tmp/Contents/Resources/Erlkonig.icns"
+cp "$out/icon.noindex/catalog/Assets.car" "$tmp/Contents/Resources/Assets.car"
 if [ -n "$reuse" ]; then
     binary_provenance=$reuse/Contents/Resources/provenance.txt
     if [ -f "$reuse/Contents/Resources/binary-provenance.txt" ]; then
@@ -84,6 +85,7 @@ fi
     fi
     printf 'cargo-lock-sha256 %s\n' "$(shasum -a 256 "$repo/Cargo.lock" | cut -d' ' -f1)"
     printf 'app-icon-sha256 %s\n' "$(shasum -a 256 "$tmp/Contents/Resources/Erlkonig.icns" | cut -d' ' -f1)"
+    printf 'app-icon-catalog-sha256 %s\n' "$(shasum -a 256 "$tmp/Contents/Resources/Assets.car" | cut -d' ' -f1)"
     printf 'app-icon-crown-source-sha256 %s\n' "$(shasum -a 256 "$repo/ios/native/crates/erlkonig-crown/src/lib.rs" | cut -d' ' -f1)"
     printf 'app-icon-geometry exact production crown::frame(Duration::ZERO, None, false, false)\n'
     printf 'sha256-before-signing %s erlkonig\n' "$(shasum -a 256 "$tmp/Contents/MacOS/erlkonig" | cut -d' ' -f1)"
