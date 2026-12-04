@@ -258,7 +258,8 @@ fn codex_cancel_settles_adapter_and_its_child_without_confirmation() {
         dir.path(),
         r#"import pathlib,subprocess,sys,time,os
 d=pathlib.Path(sys.argv[3]);p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])
-(d/'pids').write_text(str(os.getpid())+' '+str(p.pid))
+(d/'pids.tmp').write_text(str(os.getpid())+' '+str(p.pid))
+(d/'pids.tmp').replace(d/'pids')
 time.sleep(60)
 "#,
         cancel.clone(),
