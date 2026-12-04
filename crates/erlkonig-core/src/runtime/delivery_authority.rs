@@ -39,7 +39,7 @@ pub(super) struct NodeDeliveryAuthority {
 
 pub(super) enum Source {
     Injected(std::sync::Arc<LaunchDeliveryAuthority>),
-    Provisioned(super::delivery_policy::Provisioned),
+    Provisioned(std::sync::Arc<super::delivery_policy::Provisioned>),
 }
 
 impl NodeDeliveryAuthority {

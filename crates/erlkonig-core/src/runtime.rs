@@ -38,6 +38,7 @@ use triblespace_net::reconcile::{CLIMB_STEP_BYTES, Hydration, ReplicationMode, c
 
 mod placement;
 mod delivery_authority;
+mod codex_delivery;
 mod delivery_policy;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
@@ -56,6 +57,7 @@ pub struct Runtime {
     activity: ActiveWork,
     node: SharedNode,
     stop: watch::Sender<bool>,
+    codex_stop: Option<faculties::orient::delivery::OwnerCancel>,
     #[cfg(feature = "embedded-drive")]
     resident_stops: placement::embedded::Stops,
     services: ServiceControl,
@@ -192,14 +194,21 @@ impl Runtime {
         } else {
             delivery_policy::Provisioned::load(&layout.dir, Some(binding.signer))?.map(|policy| {
                 let owner_dir = policy.owner_dir.clone();
-                (delivery_authority::Source::Provisioned(policy), owner_dir)
+                (delivery_authority::Source::Provisioned(Arc::new(policy)), owner_dir)
             })
         };
-        if let Some((authority, owner_dir)) = delivery {
-            config = config.with_delivery(faculties::mcp::delivery::Delivery::new(
-                Arc::new(delivery_authority::NodeDeliveryAuthority::new(authority, binding.clone(), node.clone())),
-                owner_dir,
-            ));
+        let mut codex = None;
+        if let Some((source, owner_dir)) = delivery {
+            let provider = match &source {
+                delivery_authority::Source::Provisioned(policy) if policy.adapter.is_some() => Some(policy.clone()),
+                _ => None,
+            };
+            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(source, binding.clone(), node.clone()));
+            if let Some(policy) = provider {
+                codex = Some((authority, policy));
+            } else {
+                config = config.with_delivery(faculties::mcp::delivery::Delivery::new(authority, owner_dir));
+            }
         }
         config.body_timeout = Duration::from_secs(5);
         let endpoint = http::Endpoint::bind(config)
@@ -225,6 +234,7 @@ impl Runtime {
             activity: ActiveWork::default(),
             node,
             stop,
+            codex_stop: None,
             #[cfg(feature = "embedded-drive")]
             resident_stops: Default::default(),
             services,
@@ -237,6 +247,18 @@ impl Runtime {
             lock: Some(lock),
             startup_notice: control.notice(),
         };
+        if let Some((authority, policy)) = codex {
+            let cancel = faculties::orient::delivery::OwnerCancel::new();
+            app.codex_stop = Some(cancel.clone());
+            let state = app.status.clone();
+            app.workers.push(thread::Builder::new().name("erlkonig-codex-delivery".into()).spawn(move || {
+                let result = codex_delivery::run(authority, policy, cancel);
+                if let Err(error) = &result {
+                    update(&state, |s| s.warnings.push(format!("Codex delivery stopped: {error:#}")));
+                }
+                result
+            })?);
+        }
         let http_stop = app.stop.subscribe();
         let state = app.status.clone();
         let activity = app.activity.clone();
@@ -442,6 +464,7 @@ impl Runtime {
         self.services.retry()
     }
     pub fn begin_shutdown(&self) {
+        if let Some(cancel) = &self.codex_stop { cancel.cancel(); }
         #[cfg(feature = "embedded-drive")]
         self.resident_stops.close();
         // Release a queued/visible local-entry waiter before the HTTP drain.

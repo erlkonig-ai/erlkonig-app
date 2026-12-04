@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use triblespace::{
     core::{
         collection::{CollectionSnapshotExt, CollectionStoreExt},
-        repo::SnapshotSource,
+        repo::{SnapshotSource, pile::Pile},
     },
     prelude::*,
 };
@@ -16,17 +16,18 @@ pub fn seed(bootstrap: &Bootstrap, first: Id) -> Result<Value> {
     let mut node = NodeStore::open(&bootstrap.pile, signer.clone())?;
     let view = node.config()?;
     let mut workspace = view.workspace(first)?.unwrap();
-    let receipts = node.pile.collection(
+    node.close()?;
+    let mut pile = Pile::open_as(&bootstrap.pile, signer.verifying_key())?;
+    let receipts = pile.collection(
         schemas::orient::RECEIPT_COLLECTION_NAME,
         faculties::collection_names::private_policy(signer.verifying_key()),
     )?;
     workspace
         .routes
         .insert(schemas::orient::RECEIPTS_SCOPE_ID, receipts.handle());
-    let revision = node.put_workspace(&view, &workspace)?;
     let person = *genid();
     let sender = *genid();
-    let snapshot = node.pile.snapshot()?;
+    let snapshot = pile.snapshot()?;
     let people = Collection::<blobencodings::SimpleArchive>::open(
         &snapshot,
         workspace.routes[&schemas::relations::DEFAULT_SCOPE_ID],
@@ -43,7 +44,7 @@ pub fn seed(bootstrap: &Bootstrap, first: Id) -> Result<Value> {
                 ..Default::default()
             },
         )?;
-        node.pile.commit(people, &signer, facts)?;
+        pile.commit(people, &signer, facts)?;
     }
     let mut new_event = None;
     for (text, old) in [
@@ -56,9 +57,9 @@ pub fn seed(bootstrap: &Bootstrap, first: Id) -> Result<Value> {
             text,
             faculties::clock::point_now()?,
         );
-        node.pile.commit(messages, &signer, facts)?;
+        pile.commit(messages, &signer, facts)?;
         if old {
-            node.pile.commit(
+            pile.commit(
                 receipts,
                 &signer,
                 faculties::orient::receipt_fragment(
@@ -71,6 +72,10 @@ pub fn seed(bootstrap: &Bootstrap, first: Id) -> Result<Value> {
             new_event = Some(event);
         }
     }
+    pile.close()?;
+    let mut node = NodeStore::open(&bootstrap.pile, signer)?;
+    let view = node.config()?;
+    let revision = node.put_workspace(&view, &workspace)?;
     node.close()?;
     Ok(
         json!({"workspace":format!("{revision:x}"),"persona":format!("{person:x}"),
