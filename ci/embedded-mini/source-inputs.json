@@ -12,8 +12,8 @@
       "public_ref_verified": true,
       "overlay": {
         "path": "ci/overlays/faculties-delivery.patch",
-        "sha256": "8f3d427b9c4cb3ebad3a1cb8a3972681033fd9d8461842e80a507117d9ad9924",
-        "tree": "1045e0c00630c3e69c7fb40f6a9795afb53d17da"
+        "sha256": "e4aa55bf04b4180d35d98dd44d138c0037d4d60e3733e0d36833a66a01bc78e2",
+        "tree": "8d7a370327f45ddc43206f9335dce9e647beee58"
       }
     },
     {
