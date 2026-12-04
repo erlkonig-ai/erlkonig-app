@@ -39,7 +39,7 @@ pub(super) struct NodeDeliveryAuthority {
 
 pub(super) enum Source {
     Injected(std::sync::Arc<LaunchDeliveryAuthority>),
-    Provisioned(std::sync::Arc<super::delivery_policy::Provisioned>),
+    Provisioned(Vec<std::sync::Arc<super::delivery_policy::Provisioned>>),
 }
 
 impl NodeDeliveryAuthority {
@@ -58,17 +58,56 @@ impl NodeDeliveryAuthority {
 
 impl DeliveryAuthority for NodeDeliveryAuthority {
     fn resolve(&self, credential: &str) -> std::result::Result<Binding, DeliveryRefused> {
-        match &self.launch {
-            Source::Injected(launch) => launch.resolve(credential),
-            Source::Provisioned(policy) => policy.resolve(credential),
-        }
-        .map_err(|_| DeliveryRefused::Revoked)?
-        .map(Into::into)
-        .ok_or(DeliveryRefused::Unknown)
+        let current = match &self.launch {
+            Source::Injected(launch) => launch
+                .resolve(credential)
+                .map_err(|_| DeliveryRefused::Revoked)?,
+            Source::Provisioned(policies) => {
+                // A missing or unreadable local grant revokes that recipient.
+                // A corrupt peer policy must not revoke a healthy credential.
+                let mut matching = policies
+                    .iter()
+                    .filter(|p| p.adapter.is_none())
+                    .filter_map(|p| p.resolve(credential).ok().flatten());
+                let first = matching.next();
+                if matching.next().is_some() {
+                    return Err(DeliveryRefused::Revoked);
+                }
+                first
+            }
+        };
+        current.map(Into::into).ok_or(DeliveryRefused::Unknown)
+    }
+
+    fn scope(&self, binding: &Binding) -> Option<faculties::mcp::delivery::DeliveryScope> {
+        let Source::Provisioned(policies) = &self.launch else {
+            return None;
+        };
+        let p = policies
+            .iter()
+            .find(|p| p.persona == binding.persona && p.workspace == binding.workspace)?;
+        Some(faculties::mcp::delivery::DeliveryScope {
+            owner_dir: p.owner_dir.clone(),
+            habit_root: p
+                .trusted_habit_root
+                .map(triblespace::core::collection::records::CollectionHandle::new),
+        })
     }
 
     fn open(&self, binding: &Binding) -> Result<faculties::orient::Orient> {
-        match &self.launch {
+        let policy = match &self.launch {
+            Source::Provisioned(policies) => {
+                let p = policies
+                    .iter()
+                    .find(|p| p.persona == binding.persona && p.workspace == binding.workspace)
+                    .context("unknown delivery profile")?;
+                ensure!(
+                    p.current()?
+                        .is_some_and(|identity| Binding::from(identity) == *binding),
+                    "delivery binding is no longer authorized"
+                );
+                Some(p)
+            }
             Source::Injected(launch) => {
                 let state = launch
                     .state
@@ -82,21 +121,14 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
                             && Binding::from(current.identity.clone()) == *binding),
                     "delivery binding is no longer authorized"
                 );
+                None
             }
-            Source::Provisioned(policy) => {
-                ensure!(
-                    policy
-                        .current()?
-                        .is_some_and(|identity| Binding::from(identity) == *binding),
-                    "delivery binding is no longer authorized"
-                );
-            }
-        }
+        };
         let workspace = super::with_node(&self.node, |node| {
             node.config()?.workspace(binding.workspace)
         })?
         .ok_or(faculties::orient::ReceiptRouteWithdrawn)?;
-        if let Source::Provisioned(policy) = &self.launch {
+        if let Some(policy) = policy {
             ensure!(
                 workspace
                     .routes
@@ -105,9 +137,13 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
                 "provisioned receipt collection is unavailable"
             );
             if let Some(expected) = policy.trusted_habit_root {
-                ensure!(workspace.routes.get(&faculties::schemas::habit::DEFAULT_SCOPE_ID)
-                    .is_some_and(|root| root.raw == expected),
-                    "locally authorized Habit collection is unavailable");
+                ensure!(
+                    workspace
+                        .routes
+                        .get(&faculties::schemas::habit::DEFAULT_SCOPE_ID)
+                        .is_some_and(|root| root.raw == expected),
+                    "locally authorized Habit collection is unavailable"
+                );
             }
         }
         let signer = ed25519_dalek::VerifyingKey::from_bytes(&self.binding.signer)?;

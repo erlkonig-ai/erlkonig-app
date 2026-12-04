@@ -32,7 +32,8 @@ fn main() {
     }
     let faculties_browser_mode = args.len() == 2 && args[1] == "--faculties-browser";
     let habit_mode = args.len() == 2 && args[1] == "--conversation-habits";
-    let delivery_mode = habit_mode || (args.len() == 2 && args[1] == "--conversation-delivery");
+    let profile_mode = args.len() == 2 && args[1] == "--conversation-profiles";
+    let delivery_mode = habit_mode || profile_mode || (args.len() == 2 && args[1] == "--conversation-delivery");
     let wiki_browser_mode = faculties_browser_mode || (args.len() == 2 && args[1] == "--wiki-browser");
     let old_framing = args.len() == 2 && args[1] == "--old-framing";
     let legacy32 = args.len() == 2 && args[1] == "--legacy32-input";
@@ -77,8 +78,13 @@ fn main() {
     let workspace = node
         .create_workspace(&view, if faculties_browser_mode { "AMBER fixture" } else if wiki_browser_mode { "Design" } else { "Synthetic acceptance fixture" })
         .unwrap();
+    let peer = if profile_mode {
+        let view = node.config().unwrap();
+        Some(node.create_workspace(&view, "Second delivery recipient").unwrap())
+    } else { None };
     node.close().unwrap();
-    let delivery = if delivery_mode { Some(delivery_fixture::seed(&bootstrap, workspace, habit_mode).unwrap()) } else { None };
+    let delivery = if delivery_mode { Some(delivery_fixture::seed(&bootstrap, workspace, habit_mode, false).unwrap()) } else { None };
+    let peer = peer.map(|w| delivery_fixture::seed(&bootstrap, w, false, true).unwrap());
     let wiki_browser = if wiki_browser_mode {
         Some(wiki_browser_fixture::seed(&bootstrap, workspace, faculties_browser_mode).unwrap())
     } else {
@@ -109,6 +115,7 @@ fn main() {
             "node_id":public, "workspace":format!("{workspace:X}"),
             "wiki_browser":wiki_browser,
             "delivery":delivery,
+            "peer":peer,
             "old_framing":old_framing,
             "legacy32_input":legacy32,
         })

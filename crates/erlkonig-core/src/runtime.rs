@@ -189,36 +189,21 @@ impl Runtime {
             http::BearerToken::new(&token)?,
         );
         let node = Arc::new(Mutex::new(Some(node)));
-        let delivery = if let Some(authority) = control.delivery_authority() {
-            Some((delivery_authority::Source::Injected(authority), layout.dir.join("delivery-ledger")))
+        let source = if let Some(authority) = control.delivery_authority() {
+            delivery_authority::Source::Injected(authority)
         } else {
-            delivery_policy::Provisioned::load(&layout.dir, Some(binding.signer))?.map(|policy| {
-                let owner_dir = policy.owner_dir.clone();
-                (delivery_authority::Source::Provisioned(Arc::new(policy)), owner_dir)
-            })
+            delivery_authority::Source::Provisioned(delivery_policy::Provisioned::load_all(&layout.dir, binding.signer)?
+                .into_iter().map(Arc::new).collect())
         };
-        let mut codex = None;
-        let mut channel = None;
-        if let Some((source, owner_dir)) = delivery {
-            let habit_root = match &source {
-                delivery_authority::Source::Provisioned(policy) => policy.trusted_habit_root.map(
-                    triblespace::core::collection::records::CollectionHandle::new),
-                _ => None,
-            };
-            let provider = match &source {
-                delivery_authority::Source::Provisioned(policy) if policy.adapter.is_some() => Some(policy.clone()),
-                _ => None,
-            };
-            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(source, binding.clone(), node.clone()));
-            if let Some(policy) = provider {
-                codex = Some((authority, policy));
-            } else {
-                let delivery = faculties::mcp::delivery::Delivery::with_options(authority, owner_dir,
-                    faculties::mcp::delivery::DeliveryOptions { habit_root });
-                config = config.with_delivery(delivery.clone());
-                channel = Some(delivery);
-            }
-        }
+        let (has_channel, codex): (_, Vec<_>) = match &source {
+            delivery_authority::Source::Injected(_) => (true, Vec::new()),
+            delivery_authority::Source::Provisioned(policies) => (
+                policies.iter().any(|p| p.adapter.is_none()),
+                policies.iter().filter(|p| p.adapter.is_some()).cloned().collect()),
+        };
+        let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(source, binding.clone(), node.clone()));
+        let channel = has_channel.then(|| faculties::mcp::delivery::Delivery::new(authority.clone(), layout.dir.join("delivery-ledger")));
+        if let Some(delivery) = &channel { config = config.with_delivery(delivery.clone()); }
         config.body_timeout = Duration::from_secs(5);
         let endpoint = http::Endpoint::bind(config)
             .context("cannot open the local authenticated MCP service")?;
@@ -256,9 +241,9 @@ impl Runtime {
             lock: Some(lock),
             startup_notice: control.notice(),
         };
-        if let Some((authority, policy)) = codex {
-            let cancel = faculties::orient::delivery::OwnerCancel::new();
-            app.codex_stop = Some(cancel.clone());
+        for policy in codex {
+            let cancel = app.codex_stop.get_or_insert_with(faculties::orient::delivery::OwnerCancel::new).clone();
+            let authority = authority.clone();
             let state = app.status.clone();
             app.workers.push(thread::Builder::new().name("erlkonig-codex-delivery".into()).spawn(move || {
                 let result = codex_delivery::run(authority, policy, cancel);

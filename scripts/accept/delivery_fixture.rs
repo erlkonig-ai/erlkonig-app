@@ -11,7 +11,7 @@ use triblespace::{
     prelude::*,
 };
 
-pub fn seed(bootstrap: &Bootstrap, first: Id, habit_only: bool) -> Result<Value> {
+pub fn seed(bootstrap: &Bootstrap, first: Id, habit_only: bool, peer: bool) -> Result<Value> {
     let signer = triblespace::core::signing_key_file::load_existing(&bootstrap.key)?;
     let mut node = NodeStore::open(&bootstrap.pile, signer.clone())?;
     let view = node.config()?;
@@ -19,7 +19,11 @@ pub fn seed(bootstrap: &Bootstrap, first: Id, habit_only: bool) -> Result<Value>
     node.close()?;
     let mut pile = Pile::open_as(&bootstrap.pile, signer.verifying_key())?;
     let receipts = pile.collection(
-        schemas::orient::RECEIPT_COLLECTION_NAME,
+        if peer {
+            "scratch-peer-orient-receipts"
+        } else {
+            schemas::orient::RECEIPT_COLLECTION_NAME
+        },
         faculties::collection_names::private_policy(signer.verifying_key()),
     )?;
     workspace
@@ -49,7 +53,14 @@ pub fn seed(bootstrap: &Bootstrap, first: Id, habit_only: bool) -> Result<Value>
     let mut new_event = None;
     for (text, old) in [
         ("ALREADY PRESENTED SYNTHETIC", true),
-        ("NEW SYNTHETIC IDLE DELIVERY", false),
+        (
+            if peer {
+                "NEW SYNTHETIC PEER DELIVERY"
+            } else {
+                "NEW SYNTHETIC IDLE DELIVERY"
+            },
+            false,
+        ),
     ] {
         let (facts, event) = faculties::message::message_fragment(
             sender,
@@ -127,5 +138,7 @@ pub fn receipts(path: &std::path::Path, root: &str, persona: &str) -> Result<Val
         .map(|(habit,due)| json!({"habit":format!("{habit:x}"),"due_interval":hex::encode(due.raw)})).collect();
     drop(snapshot);
     pile.close()?;
-    Ok(json!({"receipt_root":root,"persona":persona,"prefix_bytes":bytes,"events":events,"habits":habits}))
+    Ok(
+        json!({"receipt_root":root,"persona":persona,"prefix_bytes":bytes,"events":events,"habits":habits}),
+    )
 }

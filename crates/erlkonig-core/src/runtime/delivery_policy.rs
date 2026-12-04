@@ -16,6 +16,7 @@ use triblespace::core::id::{Id, genid};
 
 const POLICY: &str = "delivery-policy.json";
 const GRANT: &str = "delivery-grant.json";
+const PROFILES: &str = "delivery-profiles";
 const MAX_FILE: usize = 32768;
 
 #[derive(Deserialize)]
@@ -76,11 +77,28 @@ fn present(path: &Path) -> Result<bool> {
     }
 }
 
+fn profile_dir(dir: &Path, name: &str) -> Result<PathBuf> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+        "invalid local delivery profile name"
+    );
+    private_dir(dir)?;
+    let profiles = dir.join(PROFILES);
+    private_dir(&profiles)?;
+    let profile = profiles.join(name);
+    private_dir(&profile)?;
+    Ok(profile)
+}
+
 pub(super) struct Provisioned {
     pub(super) dir: PathBuf,
     digest: [u8; 32],
-    workspace: Id,
-    persona: Id,
+    pub(super) workspace: Id,
+    pub(super) persona: Id,
     pub(super) receipt_root: [u8; 32],
     pub(super) trusted_habit_root: Option<[u8; 32]>,
     pub(super) owner_dir: PathBuf,
@@ -89,6 +107,29 @@ pub(super) struct Provisioned {
 }
 
 impl Provisioned {
+    pub(super) fn load_all(dir: &Path, signer: [u8; 32]) -> Result<Vec<Self>> {
+        let mut policies: Vec<_> = Self::load(dir, Some(signer))?.into_iter().collect();
+        let profiles = dir.join(PROFILES);
+        if present(&profiles)? {
+            private_dir(&profiles)?;
+            for entry in fs::read_dir(profiles)? {
+                let name = entry?.file_name();
+                let path =
+                    profile_dir(dir, name.to_str().context("invalid delivery profile name")?)?;
+                let policy =
+                    Self::load(&path, Some(signer))?.context("missing local profile policy")?;
+                ensure!(
+                    !policies
+                        .iter()
+                        .any(|existing| existing.persona == policy.persona),
+                    "multiple local delivery profiles for the same recipient"
+                );
+                policies.push(policy);
+            }
+        }
+        Ok(policies)
+    }
+
     pub(super) fn load(dir: &Path, signer: Option<[u8; 32]>) -> Result<Option<Self>> {
         if !present(&dir.join(POLICY))? {
             return Ok(None);
@@ -296,9 +337,10 @@ impl Provisioned {
 
 /// Trusted local launch hook. Prints only the stable binding id for fencing.
 pub fn bind_command(args: &[OsString]) -> Result<()> {
-    let usage = "delivery-bind --data-dir DIR --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING] (claude-channel requires --credential-file; codex-app-server omits it)";
+    let usage = "delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING] (claude-channel requires --credential-file; codex-app-server omits it)";
     let mut args = args.iter();
     let mut dir = None;
+    let mut profile = None;
     let mut conversation = None;
     let mut file = None;
     let mut run = None;
@@ -307,6 +349,9 @@ pub fn bind_command(args: &[OsString]) -> Result<()> {
         let value = args.next().context(usage)?;
         match key.to_str() {
             Some("--data-dir") if dir.is_none() => dir = Some(Path::new(value)),
+            Some("--profile") if profile.is_none() => {
+                profile = Some(value.to_str().context(usage)?)
+            }
             Some("--conversation") if conversation.is_none() => {
                 conversation = Some(value.to_str().context(usage)?)
             }
@@ -318,8 +363,10 @@ pub fn bind_command(args: &[OsString]) -> Result<()> {
             _ => bail!(usage),
         }
     }
-    let policy =
-        Provisioned::load(dir.context(usage)?, None)?.context("no local delivery policy")?;
+    let dir = dir.context(usage)?;
+    let named = profile.map(|name| profile_dir(dir, name)).transpose()?;
+    let policy = Provisioned::load(named.as_deref().unwrap_or(dir), None)?
+        .context("no local delivery policy")?;
     let binding = policy.bind(conversation.context(usage)?, run, replaces, file)?;
     println!("{binding:x}");
     Ok(())
