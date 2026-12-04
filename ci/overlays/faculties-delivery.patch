@@ -1,5 +1,65 @@
+diff --git a/src/mcp/delivery.rs b/src/mcp/delivery.rs
+index 54b27931356815dbba2cbd08793f1f0046a08913..000cebae5937abd9ad5d686e5710cce8a324251c 100644
+--- a/src/mcp/delivery.rs
++++ b/src/mcp/delivery.rs
+@@ -78,9 +78,24 @@ struct Inner {
+     authority: Arc<dyn DeliveryAuthority>,
+     ledger_dir: PathBuf,
+     poll_interval: std::time::Duration,
++    habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
+     state: Mutex<Hub>,
+ }
+ 
++/// A host's choices for its delivery endpoint. The default is the passive
++/// owner.
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++pub struct DeliveryOptions {
++    /// Offer due habits through each bound stream's claim, evaluating only
++    /// the Habit collection with exactly this handle (the host policy's
++    /// trusted habit root, verified by the host for the binding's workspace
++    /// and recipient). `None`, the default, keeps every owner passive. A host
++    /// decision, never a client's: evaluating a habit runs its condition
++    /// (`sh -c`, even for `every` and `daily at`) in the host process. When
++    /// the binding's workspace routes Habit elsewhere, no habit is evaluated.
++    pub habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
++}
++
+ #[derive(Default)]
+ struct Hub {
+     /// The endpoint is stopping: no new stream opens.
+@@ -131,11 +146,20 @@ pub struct HeldDelivery {
+ 
+ impl Delivery {
+     pub fn new(authority: Arc<dyn DeliveryAuthority>, ledger_dir: PathBuf) -> Self {
++        Self::with_options(authority, ledger_dir, DeliveryOptions::default())
++    }
++
++    pub fn with_options(
++        authority: Arc<dyn DeliveryAuthority>,
++        ledger_dir: PathBuf,
++        options: DeliveryOptions,
++    ) -> Self {
+         Self {
+             inner: Arc::new(Inner {
+                 authority,
+                 ledger_dir,
+                 poll_interval: std::time::Duration::from_millis(250),
++                habit_root: options.habit_root,
+                 state: Mutex::new(Hub::default()),
+             }),
+         }
+@@ -523,7 +547,8 @@ impl Delivery {
+             &crate::orient::delivery::OwnerOptions {
+                 poll_interval: self.inner.poll_interval,
+                 run_for: None,
+-                evaluate_habits: false,
++                evaluate_habits: self.inner.habit_root.is_some(),
++                habit_root: self.inner.habit_root,
+             },
+             &self.inner.ledger_dir,
+             crate::orient::delivery::OwnerStop::Cancel(cancel),
 diff --git a/src/mcp/delivery_tests.rs b/src/mcp/delivery_tests.rs
-index 6a38a548c6915065d3f07725adc3451843e9a7d6..063da646d283a5cba9dfc268f4c9fff986bc6c22 100644
+index 6a38a548c6915065d3f07725adc3451843e9a7d6..6c98e06965619f63064c008ddd8dcbfe891ced8b 100644
 --- a/src/mcp/delivery_tests.rs
 +++ b/src/mcp/delivery_tests.rs
 @@ -102,9 +102,10 @@ fn node_with(limit: Option<usize>) -> Node {
@@ -25,7 +85,15 @@ index 6a38a548c6915065d3f07725adc3451843e9a7d6..063da646d283a5cba9dfc268f4c9fff9
          conversation: spec["conversation"].as_str().unwrap().to_owned(),
      };
      struct Crash;
-@@ -617,7 +618,7 @@ fn a_process_lost_after_its_durable_claim_is_held_and_never_presented() {
+@@ -603,6 +604,7 @@ fn claim_crash_child() {
+             poll_interval: Duration::from_millis(10),
+             run_for: Some(Duration::from_secs(30)),
+             evaluate_habits: false,
++            habit_root: None,
+         },
+         &path("owners"),
+         crate::orient::delivery::OwnerStop::Signals,
+@@ -617,7 +619,7 @@ fn a_process_lost_after_its_durable_claim_is_held_and_never_presented() {
          "binding": format!("{:x}", n.a.id),
          "workspace": format!("{:x}", n.a.workspace),
          "persona": format!("{:x}", n.a.persona),
@@ -35,7 +103,7 @@ index 6a38a548c6915065d3f07725adc3451843e9a7d6..063da646d283a5cba9dfc268f4c9fff9
          "pile": n.f.pile,
          "key": n.f.key,
 diff --git a/src/orient/claimed_tests.rs b/src/orient/claimed_tests.rs
-index e0566ebd4f5c1b4e496bf094f9ff943c149895ee..e4ccf2686a3c77040e55a9cfec36fe0545773bbf 100644
+index e0566ebd4f5c1b4e496bf094f9ff943c149895ee..d0ee0154c3760dad360e666288038b6056ba874f 100644
 --- a/src/orient/claimed_tests.rs
 +++ b/src/orient/claimed_tests.rs
 @@ -49,7 +49,7 @@ fn binding(persona: Id) -> Binding {
@@ -47,7 +115,57 @@ index e0566ebd4f5c1b4e496bf094f9ff943c149895ee..e4ccf2686a3c77040e55a9cfec36fe05
          conversation: "scratch-conversation".to_owned(),
      }
  }
-@@ -167,11 +167,11 @@ fn an_abandoned_offer_is_held_against_every_owner_until_its_binding_settles() {
+@@ -62,6 +62,39 @@ struct Owner {
+ }
+ 
+ fn start(f: &Fixture, binding: &Binding, refuse: bool) -> Owner {
++    start_with(f, binding, refuse, false)
++}
++
++/// With `evaluate_habits`, the owner trusts the fixture's own Habit
++/// collection as its habit root.
++fn start_with(f: &Fixture, binding: &Binding, refuse: bool, evaluate_habits: bool) -> Owner {
++    let root = evaluate_habits.then(|| habit_root(f));
++    start_rooted(f, binding, refuse, evaluate_habits, root)
++}
++
++/// The handle of the scratch pile's Habit collection: the root a host
++/// would trust for it.
++fn habit_root(f: &Fixture) -> triblespace::core::collection::records::CollectionHandle {
++    use crate::{collection_names, schemas, storage};
++    let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
++    let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
++    let habits = collection_names::open_configured(
++        &mut store,
++        schemas::habit::DEFAULT_SCOPE_ID,
++        signer.verifying_key(),
++    )
++    .unwrap();
++    store.close().unwrap();
++    habits.handle()
++}
++
++fn start_rooted(
++    f: &Fixture,
++    binding: &Binding,
++    refuse: bool,
++    evaluate_habits: bool,
++    habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
++) -> Owner {
+     let (offers, received) = mpsc::channel();
+     let cancel = OwnerCancel::new();
+     let admitted = Arc::new(Mutex::new(0));
+@@ -90,7 +123,8 @@ fn start(f: &Fixture, binding: &Binding, refuse: bool) -> Owner {
+             &OwnerOptions {
+                 poll_interval: Duration::from_millis(10),
+                 run_for: Some(Duration::from_secs(30)),
+-                evaluate_habits: false,
++                evaluate_habits,
++                habit_root,
+             },
+             &owners,
+             OwnerStop::Cancel(stop),
+@@ -167,11 +201,11 @@ fn an_abandoned_offer_is_held_against_every_owner_until_its_binding_settles() {
      assert!(f.receipts().is_empty());
      assert_eq!(ledger(&f, f.ada).unresolved().unwrap().len(), 1);
  
@@ -62,10 +180,163 @@ index e0566ebd4f5c1b4e496bf094f9ff943c149895ee..e4ccf2686a3c77040e55a9cfec36fe05
          ..a.clone()
      };
      let held = start(&f, &successor, false)
-@@ -459,3 +459,34 @@ fn the_consuming_cli_paths_refuse_loudly_while_a_delivery_is_held() {
+@@ -262,7 +296,7 @@ fn an_operator_release_returns_the_events_and_ends_the_old_delivery() {
+ }
+ 
+ #[test]
+-fn a_refused_admission_claims_nothing_and_a_passive_owner_is_required() {
++fn a_refused_admission_claims_nothing() {
+     let f = Fixture::new();
+     let a = binding(f.ada);
+     let owner = start(&f, &a, true);
+@@ -273,30 +307,6 @@ fn a_refused_admission_claims_nothing_and_a_passive_owner_is_required() {
+         "nothing offered"
+     );
+     assert!(f.poll(f.ada, true).contains(BODY), "still pending");
+-
+-    let orient = f.orient();
+-    let ledger = ledger(&f, f.ada);
+-    let (offers, _) = mpsc::channel();
+-    let error = run_claimed_owner(
+-        &orient,
+-        &a,
+-        &ledger,
+-        &mut Recording {
+-            ledger: ledger.dir().to_owned(),
+-            offers,
+-            admitted: Arc::default(),
+-            refuse: false,
+-        },
+-        &OwnerOptions {
+-            poll_interval: Duration::from_millis(10),
+-            run_for: None,
+-            evaluate_habits: true,
+-        },
+-        &f.path("owners"),
+-        OwnerStop::Signals,
+-    )
+-    .unwrap_err();
+-    assert!(format!("{error:#}").contains("passive"), "{error:#}");
+ }
+ 
+ #[test]
+@@ -459,3 +469,686 @@ fn the_consuming_cli_paths_refuse_loudly_while_a_delivery_is_held() {
      assert!(seen.contains(BODY), "{seen}");
      assert_eq!(f.receipts(), vec![Some(f.bea)], "ada still unpresented");
  }
++
++fn cli_argv(f: &Fixture, persona: Id, args: &[&str]) -> Vec<String> {
++    let mut argv: Vec<String> = vec![
++        "orient".into(),
++        "--pile".into(),
++        f.pile.display().to_string(),
++        "--key".into(),
++        f.key.display().to_string(),
++        "--persona".into(),
++        format!("{persona:x}"),
++    ];
++    argv.extend(args.iter().map(|arg| arg.to_string()));
++    argv
++}
++
++/// The legacy watcher runs `orient wait --stream`: a continuous consumer is
++/// an owner. Running first, it holds the persona's owner lock for the whole
++/// stream, so a claimed owner started beside it is refused with OwnerBusy
++/// before it offers anything.
++#[test]
++fn a_stream_watcher_first_refuses_a_claimed_owner() {
++    use std::io::BufRead;
++    let f = Fixture::new();
++    let argv = cli_argv(&f, f.ada, &["wait", "--stream", "for", "6s"]);
++    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
++    command
++        .args([
++            "--exact",
++            "orient::claimed_tests::cli_child",
++            "--nocapture",
++            "--test-threads=1",
++        ])
++        .env(
++            "FACULTIES_TEST_CLI_ARGV",
++            serde_json::to_string(&argv).unwrap(),
++        )
++        .env("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))
++        .env_remove("PILE")
++        .env_remove("PERSONA")
++        .stdout(std::process::Stdio::piped())
++        .stderr(std::process::Stdio::piped());
++    let mut watcher = command.spawn().unwrap();
++    let (lines, streamed) = mpsc::channel();
++    let stdout = watcher.stdout.take().unwrap();
++    std::thread::spawn(move || {
++        for line in std::io::BufReader::new(stdout).lines() {
++            if lines.send(line.unwrap()).is_err() {
++                break;
++            }
++        }
++    });
++    // Its first streamed line proves it observes, so it holds the lock.
++    let deadline = std::time::Instant::now() + Duration::from_secs(30);
++    loop {
++        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
++        let line = streamed
++            .recv_timeout(remaining)
++            .expect("the watcher streamed ada's message");
++        if line.contains(BODY) {
++            break;
++        }
++    }
++    let owner = start(&f, &binding(f.ada), false);
++    let error = owner.thread.join().unwrap().unwrap_err();
++    assert!(
++        error.is::<super::delivery::OwnerBusy>(),
++        "the stream holds the owner lock: {error:#}"
++    );
++    assert_eq!(*owner.admitted.lock().unwrap(), 0, "nothing was admitted");
++    assert!(owner.offers.try_recv().is_err(), "nothing was offered");
++    let output = watcher.wait_with_output().unwrap();
++    assert_eq!(
++        output.status.code(),
++        Some(0),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++}
++
++/// The other way round: while a claimed owner runs, `orient wait --stream`
++/// for the same persona and pile is refused with OwnerBusy before it streams
++/// anything; once that owner has ended and its offer settled, the stream
++/// runs.
++#[test]
++fn a_claimed_owner_first_refuses_a_stream_watcher() {
++    let f = Fixture::new();
++    let a = binding(f.ada);
++    let owner = start(&f, &a, false);
++    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
++    let owners = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))];
++    let stream = cli_argv(&f, f.ada, &["wait", "--stream", "for", "5s"]);
++    let output = run_cli(&stream, &owners);
++    let stderr = String::from_utf8_lossy(&output.stderr);
++    assert_eq!(output.status.code(), Some(1), "{stderr}");
++    assert!(
++        stderr.contains("another Orient owner already delivers"),
++        "OwnerBusy, not a later refusal: {stderr}"
++    );
++    assert!(!String::from_utf8_lossy(&output.stdout).contains(BODY));
++
++    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
++    accept.send(()).unwrap();
++    owner.cancel.cancel();
++    owner.thread.join().unwrap().unwrap();
++    let after = cli_argv(&f, f.ada, &["wait", "--stream", "for", "1s"]);
++    let output = run_cli(&after, &owners);
++    assert_eq!(
++        output.status.code(),
++        Some(0),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++}
 +
 +/// A window's binding has no run. Its offer is its own: the same
 +/// conversation with a run can neither confirm nor release it, and its own
@@ -97,8 +368,763 @@ index e0566ebd4f5c1b4e496bf094f9ff943c149895ee..e4ccf2686a3c77040e55a9cfec36fe05
 +    assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
 +    assert_eq!(f.receipts(), vec![Some(f.ada)]);
 +}
++
++/// An `every 2s` intention addressed to ada, completed just now, so it falls
++/// due on the owner's clock about two seconds after arm. Returns its id.
++fn commit_cooling_habit(f: &Fixture, persona: Id) -> Id {
++    use crate::{collection_names, schemas, storage};
++    let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
++    let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
++    let habits = collection_names::open_configured(
++        &mut store,
++        schemas::habit::DEFAULT_SCOPE_ID,
++        signer.verifying_key(),
++    )
++    .unwrap();
++    let (mut fragment, habit) = crate::habits::habit_fragment(
++        "scratch-stretch",
++        "every 2s",
++        "stand up and stretch",
++        None,
++        &[],
++        &[persona],
++    )
++    .unwrap();
++    let (done, _) =
++        crate::habits::completion_fragment(habit, crate::clock::point_now().unwrap()).unwrap();
++    fragment += done;
++    store.commit(habits, &signer, fragment).unwrap();
++    store.close().unwrap();
++    habit
++}
++
++/// Every habit receipt in the private collection naming this intention.
++fn habit_receipts(f: &Fixture, habit: Id) -> usize {
++    use crate::{collection_names, schemas, storage};
++    let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
++    let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
++    let collection = store
++        .collection(
++            schemas::orient::RECEIPT_COLLECTION_NAME,
++            collection_names::private_policy(signer.verifying_key()),
++        )
++        .unwrap();
++    let snapshot = store.snapshot().unwrap();
++    let (facts, _) = storage::read_fact_collection(collection, &snapshot).unwrap();
++    let count = triblespace::macros::find!(
++        receipt: Id,
++        triblespace::macros::pattern!(&facts, [{ ?receipt @ crate::schemas::orient::presentation::habit: &habit }])
++    )
++    .count();
++    drop(facts);
++    drop(snapshot);
++    store.close().unwrap();
++    count
++}
++
++/// A bound conversation with a due intention and no other news gets exactly
++/// one delivery carrying it, on the owner's own clock, presented only by its
++/// confirmation, and not a second time while the same occurrence stays due.
++#[test]
++fn a_due_habit_reaches_a_claimed_owner_once_through_its_confirmation() {
++    let f = Fixture::new();
++    // The group message is already presented: the habit is the only news.
++    f.commit_receipts(super::owner_tests::main_receipt(f.event));
++    let habit = commit_cooling_habit(&f, f.ada);
++    let a = binding(f.ada);
++    let owner = start_with(&f, &a, false, true);
++    let (offer, accept) = owner
++        .offers
++        .recv_timeout(Duration::from_secs(20))
++        .expect("the due habit is delivered within its cadence");
++    assert!(
++        offer.report.contains("stand up and stretch"),
++        "{}",
++        offer.report
++    );
++    assert!(
++        offer.events.is_empty(),
++        "a habit occurrence has no event id"
++    );
++    let entry = ledger(&f, f.ada).get(offer.delivery).unwrap().unwrap();
++    assert_eq!(entry.state, DeliveryState::Offered);
++    // The durable offer names the occurrence it will receipt.
++    let file = ledger(&f, f.ada)
++        .dir()
++        .join(format!("{:x}.json", offer.delivery));
++    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
++    let named = stored["habits"]
++        .as_array()
++        .expect("the offer names its habits");
++    assert_eq!(named.len(), 1, "{stored}");
++    assert_eq!(
++        named[0]["habit"].as_str(),
++        Some(format!("{habit:x}").as_str())
++    );
++    assert_eq!(
++        habit_receipts(&f, habit),
++        0,
++        "nothing Presented before confirmation"
++    );
++
++    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
++    accept.send(()).unwrap();
++    assert_eq!(
++        habit_receipts(&f, habit),
++        1,
++        "presented by the confirmation"
++    );
++    // The same occurrence stays due (nobody marked it done) but is not news
++    // again: past a full cadence and the 60 s sweep's share, nothing more.
++    assert!(owner.offers.recv_timeout(Duration::from_secs(5)).is_err());
++    owner.cancel.cancel();
++    assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
++    assert!(f.receipts().len() == 1, "the message receipt is untouched");
++}
++
++/// The (habit, due_at) occurrences a stored offer will receipt.
++fn offered_habits(f: &Fixture, delivery: Id) -> Vec<(Id, i64)> {
++    ledger(f, f.ada)
++        .get(delivery)
++        .unwrap()
++        .unwrap()
++        .claim
++        .habits
++}
++
++/// Two occurrences of one intention are two deliveries and two receipts: the
++/// second falls due after the first was confirmed and the habit done again,
++/// and it is offered and settled as its own (habit, due_at) pair.
++#[test]
++fn two_occurrences_of_one_habit_settle_as_two() {
++    let f = Fixture::new();
++    f.commit_receipts(super::owner_tests::main_receipt(f.event));
++    let habit = commit_cooling_habit(&f, f.ada);
++    let a = binding(f.ada);
++    let owner = start_with(&f, &a, false, true);
++    let (first, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
++    let first_due = offered_habits(&f, first.delivery);
++    assert_eq!(first_due.len(), 1);
++    assert_eq!(first_due[0].0, habit);
++    assert_eq!(settle(&f, &a, first.delivery).unwrap(), Settlement::Settled);
++    accept.send(()).unwrap();
++    assert_eq!(habit_receipts(&f, habit), 1);
++
++    // Done again: the next occurrence is due two seconds later.
++    {
++        use crate::{collection_names, schemas, storage};
++        let signer = storage::load_signer(&f.pile, Some(&f.key)).unwrap();
++        let mut store = storage::open_pile_strict_as(&f.pile, signer.verifying_key()).unwrap();
++        let habits = collection_names::open_configured(
++            &mut store,
++            schemas::habit::DEFAULT_SCOPE_ID,
++            signer.verifying_key(),
++        )
++        .unwrap();
++        let (done, _) =
++            crate::habits::completion_fragment(habit, crate::clock::point_now().unwrap()).unwrap();
++        store.commit(habits, &signer, done).unwrap();
++        store.close().unwrap();
++    }
++    let (second, accept) = owner
++        .offers
++        .recv_timeout(Duration::from_secs(70))
++        .expect("the next occurrence is delivered");
++    let second_due = offered_habits(&f, second.delivery);
++    assert_eq!(second_due.len(), 1);
++    assert_eq!(second_due[0].0, habit);
++    assert!(
++        second_due[0].1 > first_due[0].1,
++        "a later occurrence: {first_due:?} then {second_due:?}"
++    );
++    assert_eq!(habit_receipts(&f, habit), 1, "not before its confirmation");
++    assert_eq!(
++        settle(&f, &a, second.delivery).unwrap(),
++        Settlement::Settled
++    );
++    accept.send(()).unwrap();
++    assert_eq!(
++        habit_receipts(&f, habit),
++        2,
++        "two occurrences, two receipts"
++    );
++    owner.cancel.cancel();
++    assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
++}
++
++/// The owner ends with a habit offer unconfirmed. Restarted, it is held by
++/// that offer and records nothing; the confirmation then settles the
++/// occurrence exactly once, a retried confirmation finds it settled, and the
++/// next owner does not offer that occurrence again.
++#[test]
++fn a_habit_confirmation_and_its_retry_after_a_restart_settle_once() {
++    let f = Fixture::new();
++    f.commit_receipts(super::owner_tests::main_receipt(f.event));
++    let habit = commit_cooling_habit(&f, f.ada);
++    let a = binding(f.ada);
++    let owner = start_with(&f, &a, false, true);
++    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
++    drop(accept);
++    assert!(owner.thread.join().unwrap().is_err(), "the stream ended");
++
++    let restarted = start_with(&f, &a, false, true);
++    let held = restarted.thread.join().unwrap().unwrap_err();
++    assert!(held.is::<HeldDeliveries>(), "{held:#}");
++    assert_eq!(habit_receipts(&f, habit), 0, "nothing before confirmation");
++
++    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
++    assert_eq!(habit_receipts(&f, habit), 1);
++    assert_eq!(
++        settle(&f, &a, offer.delivery).unwrap(),
++        Settlement::AlreadySettled
++    );
++    assert_eq!(habit_receipts(&f, habit), 1, "the retry records nothing");
++
++    let next = start_with(&f, &a, false, true);
++    assert!(
++        next.offers.recv_timeout(Duration::from_secs(5)).is_err(),
++        "the settled occurrence is not offered again"
++    );
++    next.cancel.cancel();
++    assert_eq!(next.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
++    assert_eq!(habit_receipts(&f, habit), 1);
++}
++
++/// Nothing is recorded before the confirmation: an offer released instead
++/// leaves the occurrence unpresented, and the next owner offers the same
++/// (habit, due_at) pair again.
++#[test]
++fn a_released_habit_offer_records_nothing_and_is_offered_again() {
++    let f = Fixture::new();
++    f.commit_receipts(super::owner_tests::main_receipt(f.event));
++    let habit = commit_cooling_habit(&f, f.ada);
++    let a = binding(f.ada);
++    let owner = start_with(&f, &a, false, true);
++    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
++    let due = offered_habits(&f, offer.delivery);
++    drop(accept);
++    assert!(owner.thread.join().unwrap().is_err());
++    ledger(&f, f.ada).release(&a, offer.delivery).unwrap();
++    assert_eq!(habit_receipts(&f, habit), 0, "a release records nothing");
++
++    let again = start_with(&f, &a, false, true);
++    let (retry, accept) = again.offers.recv_timeout(Duration::from_secs(20)).unwrap();
++    assert_ne!(retry.delivery, offer.delivery, "a new delivery");
++    assert_eq!(
++        offered_habits(&f, retry.delivery),
++        due,
++        "the same occurrence"
++    );
++    assert_eq!(settle(&f, &a, retry.delivery).unwrap(), Settlement::Settled);
++    accept.send(()).unwrap();
++    assert_eq!(habit_receipts(&f, habit), 1);
++    again.cancel.cancel();
++    assert_eq!(again.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
++}
++
++/// `orient wait --stream` exactly as main d378cfc4 runs it (cli.rs there):
++/// the held-ledger check, then the continuous observation, and no owner
++/// lock. Each streamed report is sent to the returned receiver.
++fn old_lockless_stream(
++    f: &Fixture,
++    run_for: Duration,
++) -> (
++    std::thread::JoinHandle<anyhow::Result<()>>,
++    mpsc::Receiver<String>,
++) {
++    let (lines, streamed) = mpsc::channel();
++    let (pile, key, owners, persona) = (
++        f.pile.clone(),
++        f.key.clone(),
++        f.path("owners"),
++        format!("{:x}", f.ada),
++    );
++    let thread = std::thread::spawn(move || {
++        let orient = super::Orient::new(pile, Some(key));
++        super::delivery::refuse_if_held_in(&orient, &persona, &owners)?;
++        let mut emit = |part| {
++            if let crate::out::Part::Text { text } = part {
++                let _ = lines.send(text);
++            }
++            Ok(())
++        };
++        orient.daemon(
++            &persona,
++            &super::WaitOptions {
++                timeout: Some(run_for),
++                poll_interval: Duration::from_millis(10),
++                form: super::NewsForm::Stream,
++                evaluate_habits: true,
++                habit_root: None,
++            },
++            &mut crate::out::Out::new(&mut emit),
++        )
++    });
++    (thread, streamed)
++}
++
++/// Handoff from the old watcher to the updated one. The old `wait --stream`
++/// takes no lock, so nothing can see it: an updated stream (and so any
++/// lock-taking owner) started while it runs is admitted beside it. The only safe order is
++/// procedural: stop the old one, then start the new. Started that way, the
++/// updated stream holds the lock and a claimed owner gets OwnerBusy.
++#[test]
++fn an_old_lockless_stream_is_invisible_so_the_handoff_stops_it_first() {
++    let f = Fixture::new();
++    let owners = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))];
++    let (old, streamed) = old_lockless_stream(&f, Duration::from_secs(6));
++    let line = streamed
++        .recv_timeout(Duration::from_secs(30))
++        .expect("the old stream delivers");
++    assert!(line.contains(BODY), "{line}");
++
++    // Beside the old one: admitted, because there is no lock to see.
++    let updated = run_cli(
++        &cli_argv(&f, f.ada, &["wait", "--stream", "for", "1s"]),
++        &owners,
++    );
++    assert_eq!(
++        updated.status.code(),
++        Some(0),
++        "the updated stream cannot exclude the old one: {}",
++        String::from_utf8_lossy(&updated.stderr)
++    );
++    old.join().unwrap().unwrap();
++
++    // The safe order: the old one has stopped; the updated one starts.
++    let argv = cli_argv(&f, f.ada, &["wait", "--stream", "for", "6s"]);
++    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
++    command
++        .args([
++            "--exact",
++            "orient::claimed_tests::cli_child",
++            "--nocapture",
++            "--test-threads=1",
++        ])
++        .env(
++            "FACULTIES_TEST_CLI_ARGV",
++            serde_json::to_string(&argv).unwrap(),
++        )
++        .env("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))
++        .env_remove("PILE")
++        .env_remove("PERSONA")
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::piped());
++    let watcher = command.spawn().unwrap();
++    // It holds the lock once its pid is written into the lock file.
++    let lock = super::delivery::OwnerLock::path(&f.path("owners"), &f.pile, f.ada).unwrap();
++    let pid = watcher.id().to_string();
++    let deadline = std::time::Instant::now() + Duration::from_secs(30);
++    while std::fs::read_to_string(&lock).unwrap_or_default().trim() != pid {
++        assert!(
++            std::time::Instant::now() < deadline,
++            "the updated stream took the lock"
++        );
++        std::thread::sleep(Duration::from_millis(20));
++    }
++    let owner = start(&f, &binding(f.ada), false);
++    let error = owner.thread.join().unwrap().unwrap_err();
++    assert!(error.is::<super::delivery::OwnerBusy>(), "{error:#}");
++    let output = watcher.wait_with_output().unwrap();
++    assert_eq!(
++        output.status.code(),
++        Some(0),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++}
++
++/// A delivery offered and left unresolved by the old binaries stays held
++/// for the updated ones. The file is written exactly as main d378cfc4 writes
++/// it (run as hex, no later keys). The updated claimed owner and stream
++/// refuse on it, its binding settles it exactly once through its recorded
++/// route, and delivery then resumes.
++#[test]
++fn an_offer_left_by_the_old_binaries_is_held_and_settles_once() {
++    let f = Fixture::new();
++    let a = binding(f.ada);
++    let owner = start(&f, &a, false);
++    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
++    drop(accept);
++    assert!(owner.thread.join().unwrap().is_err());
++    let entry = ledger(&f, f.ada).get(offer.delivery).unwrap().unwrap();
++    let old = serde_json::json!({
++        "delivery": format!("{:x}", entry.delivery),
++        "state": "offered",
++        "binding": {
++            "id": format!("{:x}", a.id),
++            "workspace": format!("{:x}", a.workspace),
++            "persona": format!("{:x}", a.persona),
++            "run": format!("{:x}", a.run.unwrap()),
++            "conversation": a.conversation,
++        },
++        "observer": format!("{:x}", entry.claim.observer),
++        "collection": ::hex::encode(entry.claim.collection.raw),
++        "events": entry.claim.events.iter().map(|e| format!("{e:x}")).collect::<Vec<_>>(),
++        "report": entry.report,
++        "claimed_at": entry.claimed_at,
++    });
++    std::fs::write(
++        ledger(&f, f.ada)
++            .dir()
++            .join(format!("{:x}.json", offer.delivery)),
++        serde_json::to_vec(&old).unwrap(),
++    )
++    .unwrap();
++
++    let restarted = start(&f, &a, false);
++    let held = restarted.thread.join().unwrap().unwrap_err();
++    assert!(held.is::<HeldDeliveries>(), "{held:#}");
++    let owners = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", f.path("owners"))];
++    let held_id = format!("{:x}", offer.delivery);
++    for args in [&["wait", "--stream", "for", "5s"][..], &["poll"][..]] {
++        let output = run_cli(&cli_argv(&f, f.ada, args), &owners);
++        let stderr = String::from_utf8_lossy(&output.stderr);
++        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
++        assert!(stderr.contains(&held_id), "{args:?}: {stderr}");
++    }
++    assert!(f.receipts().is_empty(), "nothing presented while held");
++
++    assert_eq!(settle(&f, &a, offer.delivery).unwrap(), Settlement::Settled);
++    assert_eq!(f.receipts(), vec![Some(f.ada)]);
++    assert_eq!(
++        settle(&f, &a, offer.delivery).unwrap(),
++        Settlement::AlreadySettled
++    );
++    assert_eq!(f.receipts(), vec![Some(f.ada)], "settled once");
++    let output = run_cli(
++        &cli_argv(&f, f.ada, &["wait", "--stream", "for", "1s"]),
++        &owners,
++    );
++    assert_eq!(
++        output.status.code(),
++        Some(0),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++}
++
++/// One pile under two spellings is one owner domain: the watcher's symlink
++/// and the app's real path name the same lock file and the same ledger,
++/// because both hash the canonical path (`std::fs::canonicalize`, the
++/// realpath; not device and inode). An owner on the real path refuses a
++/// stream on the link, its held offer refuses the link too, and the link's
++/// ledger settles it.
++#[test]
++fn a_symlinked_pile_and_its_real_path_share_one_lock_and_one_ledger() {
++    let f = Fixture::new();
++    let owners = f.path("owners");
++    let link = f.path("linked.pile");
++    std::os::unix::fs::symlink(&f.pile, &link).unwrap();
++    assert_eq!(
++        super::delivery::OwnerLock::path(&owners, &link, f.ada).unwrap(),
++        super::delivery::OwnerLock::path(&owners, &f.pile, f.ada).unwrap()
++    );
++    assert_eq!(
++        DeliveryLedger::path(&owners, &link, f.ada).unwrap(),
++        DeliveryLedger::path(&owners, &f.pile, f.ada).unwrap()
++    );
++    let mut on_link = cli_argv(&f, f.ada, &["wait", "--stream", "for", "5s"]);
++    on_link[2] = link.display().to_string();
++    let env = vec![("TRIBLESPACE_ORIENT_OWNER_DIR", owners.clone())];
++
++    let a = binding(f.ada);
++    let owner = start(&f, &a, false);
++    let (offer, accept) = owner.offers.recv_timeout(Duration::from_secs(20)).unwrap();
++    let output = run_cli(&on_link, &env);
++    let stderr = String::from_utf8_lossy(&output.stderr);
++    assert_eq!(output.status.code(), Some(1), "{stderr}");
++    assert!(
++        stderr.contains("another Orient owner already delivers"),
++        "{stderr}"
++    );
++
++    drop(accept);
++    assert!(owner.thread.join().unwrap().is_err());
++    let output = run_cli(&on_link, &env);
++    let stderr = String::from_utf8_lossy(&output.stderr);
++    assert_eq!(output.status.code(), Some(1), "{stderr}");
++    assert!(
++        stderr.contains(&format!("{:x}", offer.delivery)),
++        "held through the link: {stderr}"
++    );
++
++    let orient = f.orient();
++    let through_link = DeliveryLedger::open(&owners, &link, f.ada).unwrap();
++    assert_eq!(
++        through_link
++            .settle(&a, offer.delivery, |claim| orient.present(claim))
++            .unwrap(),
++        Settlement::Settled
++    );
++    assert_eq!(f.receipts(), vec![Some(f.ada)]);
++}
++
++/// A host's habit opt-in names the one Habit collection it trusts. With
++/// that root a due habit is delivered (the tests above); a due habit in any
++/// other collection never becomes news through the owner, and without a
++/// root the owner is passive and delivers no habit at all. Evaluating
++/// without a root is refused before anything is observed.
++#[test]
++fn a_claimed_owner_evaluates_habits_only_from_its_trusted_root() {
++    let f = Fixture::new();
++    f.commit_receipts(super::owner_tests::main_receipt(f.event));
++    let _habit = commit_cooling_habit(&f, f.ada);
++    let a = binding(f.ada);
++    let elsewhere = triblespace::core::collection::records::CollectionHandle::new([0x76; 32]);
++    assert_ne!(elsewhere, habit_root(&f));
++    for (evaluate, root, case) in [
++        (true, Some(elsewhere), "another root"),
++        (false, None, "passive"),
++    ] {
++        let owner = start_rooted(&f, &a, false, evaluate, root);
++        assert!(
++            owner.offers.recv_timeout(Duration::from_secs(5)).is_err(),
++            "{case}: the due habit is never news"
++        );
++        owner.cancel.cancel();
++        assert_eq!(owner.thread.join().unwrap().unwrap(), OwnerExit::Stopped);
++    }
++    let unrooted = start_rooted(&f, &a, false, true, None);
++    let error = unrooted.thread.join().unwrap().unwrap_err();
++    assert!(
++        format!("{error:#}").contains("trusted habit root"),
++        "{error:#}"
++    );
++    assert!(f.receipts().len() == 1, "nothing presented");
++
++    // The same pile, its own root trusted: the habit is delivered.
++    let owner = start_with(&f, &a, false, true);
++    let (offer, accept) = owner
++        .offers
++        .recv_timeout(Duration::from_secs(20))
++        .expect("delivered from the trusted root");
++    assert!(
++        offer.report.contains("stand up and stretch"),
++        "{}",
++        offer.report
++    );
++    drop(accept);
++    let _ = owner.thread.join();
++}
+diff --git a/src/orient/cli.rs b/src/orient/cli.rs
+index e7d30a50dc7c9b1ee805e163e01a3498d522937a..e86c9663f8a12ce6423fadff7f613ef898f30384 100644
+--- a/src/orient/cli.rs
++++ b/src/orient/cli.rs
+@@ -217,6 +217,12 @@ enum Command {
+         /// stdout closes (that batch is then not recorded as presented).
+         #[arg(long)]
+         stream: bool,
++        /// Directory of the per-persona owner lock and delivery ledger
++        /// (default $XDG_STATE_HOME/orient, else ~/.local/state/orient). A
++        /// `--stream` is an owner: it takes the same lock as `daemon` and a
++        /// bound delivery, and is refused while another owner holds it.
++        #[arg(long, env = "TRIBLESPACE_ORIENT_OWNER_DIR", value_name = "DIR")]
++        owner_dir: Option<PathBuf>,
+     },
+     /// Keep the pile open and deliver each news report to one executable's stdin.
+     /// Callback success records presentation, not completion of the reported work.
+@@ -598,11 +604,16 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
+             target,
+             poll_ms,
+             stream: false,
++            owner_dir,
+         } => {
+             let persona = cli.persona.as_deref().ok_or_else(|| {
+                 anyhow!("wait requires a persona (pass --persona <label-or-hex> or set $PERSONA)")
+             })?;
+-            super::delivery::refuse_if_held_here(&orient, persona)?;
++            let owner_dir = match owner_dir {
++                Some(dir) => dir,
++                None => super::delivery::default_owner_dir()?,
++            };
++            super::delivery::refuse_if_held_in(&orient, persona, &owner_dir)?;
+             orient.wait(
+                 persona,
+                 &WaitOptions {
+@@ -610,6 +621,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
+                     poll_interval: Duration::from_millis(poll_ms.max(1)),
+                     form: NewsForm::Report,
+                     evaluate_habits: true,
++                    habit_root: None,
+                 },
+                 out,
+             )
+@@ -618,6 +630,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
+             target,
+             poll_ms,
+             stream: true,
++            owner_dir,
+         } => {
+             let persona = cli.persona.as_deref().ok_or_else(|| {
+                 anyhow!("wait requires a persona (pass --persona <label-or-hex> or set $PERSONA)")
+@@ -626,16 +639,23 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
+             // to stdout instead of a callback: the same state machine that
+             // repeated one-shot waits run, without re-opening the pile.
+             // A maintenance note is not news: the frontend delivers it as a
+-            // note, never as a line of the stream.
+-            super::delivery::refuse_if_held_here(&orient, persona)?;
+-            orient.daemon(
++            // note, never as a line of the stream. A stream is an owner: it
++            // holds the persona's owner lock for as long as it runs.
++            let owner_dir = match owner_dir {
++                Some(dir) => dir,
++                None => super::delivery::default_owner_dir()?,
++            };
++            super::delivery::run_stream_owner(
++                &orient,
+                 persona,
+                 &WaitOptions {
+                     timeout: parse_wait_target(target.as_ref())?,
+                     poll_interval: Duration::from_millis(poll_ms.max(1)),
+                     form: NewsForm::Stream,
+                     evaluate_habits: true,
++                    habit_root: None,
+                 },
++                &owner_dir,
+                 out,
+             )
+         }
+@@ -668,6 +688,7 @@ pub fn execute(cli: Cli, out: &mut crate::out::Out<'_>) -> Result<()> {
+                     poll_interval: Duration::from_millis(poll_ms.max(1)),
+                     run_for,
+                     evaluate_habits: true,
++                    habit_root: None,
+                 },
+                 &owner_dir,
+                 super::delivery::OwnerStop::Signals,
+diff --git a/src/orient/delivery.rs b/src/orient/delivery.rs
+index 80762c8c89f9a56af5f6ec712d565e5d9e05c7da..0b25147ad5c4c5f32af6d399fdecfe583dd6be8d 100644
+--- a/src/orient/delivery.rs
++++ b/src/orient/delivery.rs
+@@ -281,6 +281,10 @@ pub struct OwnerOptions {
+     /// does. A passive owner passes `false`: no command selected by pile data
+     /// runs, and no habit news is presented.
+     pub evaluate_habits: bool,
++    /// With `evaluate_habits`, evaluate only the Habit collection with
++    /// exactly this handle ([`super::WaitOptions::habit_root`]). A claimed
++    /// owner evaluates habits only with a root its host trusts.
++    pub habit_root: Option<triblespace::core::collection::records::CollectionHandle>,
+ }
+ 
+ /// How an owner run is stopped. Either way a stop never falls between a
+@@ -538,6 +542,7 @@ pub fn run_callback_owner(
+             poll_interval: options.poll_interval.max(Duration::from_millis(1)),
+             form: super::NewsForm::Report,
+             evaluate_habits: options.evaluate_habits,
++            habit_root: options.habit_root,
+         },
+         deadline,
+         &stop,
+@@ -559,6 +564,15 @@ pub fn refuse_if_held_here(orient: &super::Orient, persona: &str) -> Result<()>
+             Some(dir) => std::path::PathBuf::from(dir),
+             None => default_owner_dir()?,
+         };
++    refuse_if_held_in(orient, persona, &owner_dir)
++}
++
++/// [`refuse_if_held_here`] against an explicit owner directory.
++pub fn refuse_if_held_in(
++    orient: &super::Orient,
++    persona: &str,
++    owner_dir: &std::path::Path,
++) -> Result<()> {
+     let any_ledger = match std::fs::read_dir(&owner_dir) {
+         Ok(items) => items
+             .filter_map(|item| item.ok())
+@@ -570,11 +584,35 @@ pub fn refuse_if_held_here(orient: &super::Orient, persona: &str) -> Result<()>
+         return Ok(());
+     }
+     let persona = orient.resolve_persona(persona)?;
+-    super::ledger::DeliveryLedger::refuse_if_held(&owner_dir, orient.pile_path(), persona)
++    super::ledger::DeliveryLedger::refuse_if_held(owner_dir, orient.pile_path(), persona)
++}
++
++/// `orient wait --stream`: a continuous consumer of one persona's news is an
++/// owner like any other. It takes the same [`OwnerLock`] the callback and
++/// claimed owners take, before it observes anything, and holds it for the
++/// whole stream; it is refused with [`OwnerBusy`] while another owner of
++/// (pile, persona) runs on this host, and while a claimed delivery for them
++/// is unresolved in this host's ledger ([`HeldDeliveries`]). One-shot `wait`
++/// and consuming `poll` stay lockless; a bound launcher must not run them for
++/// its persona.
++///
++/// [`HeldDeliveries`]: super::ledger::HeldDeliveries
++pub fn run_stream_owner(
++    orient: &super::Orient,
++    persona: &str,
++    options: &super::WaitOptions,
++    owner_dir: &std::path::Path,
++    out: &mut crate::out::Out<'_>,
++) -> Result<()> {
++    let persona_id = orient.resolve_persona(persona)?;
++    let _lock = OwnerLock::acquire(owner_dir, orient.pile_path(), persona_id)?;
++    super::ledger::DeliveryLedger::refuse_if_held(owner_dir, orient.pile_path(), persona_id)?;
++    orient.daemon(persona, options, out)
+ }
+ 
+ /// One complete report offered to a bound conversation: its minted delivery
+-/// id, the exact text and the exact selected events.
++/// id, the exact text and the exact selected events (none for a habit-only
++/// report: a due habit has no event id, and none is minted for it).
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub struct ClaimedReport {
+     pub delivery: triblespace::prelude::Id,
+@@ -598,9 +636,13 @@ pub trait ClaimedTransport {
+ /// owner lock, observation and selection. Each complete report is offered in
+ /// `ledger` before any byte reaches `transport`, and the owner waits until a
+ /// confirmation settles it ([`super::ledger::DeliveryLedger::settle`], which
+-/// records the receipts) before it selects again. Passive only: a habit
+-/// report carries no events a claim could name, so `evaluate_habits` must be
+-/// false. Refuses with [`super::ledger::HeldDeliveries`] while anything is
++/// records the receipts) before it selects again. With `evaluate_habits`
++/// and a `habit_root` (a host opt-in: evaluation runs each habit's shell
++/// condition in this process, so only from the one Habit collection the host
++/// trusts) due habits are offered through the same claim: their exact
++/// (habit, due_at) occurrences ride in the ledger entry, never on the wire,
++/// and only the settlement records them. A habit-only report names no
++/// events. Refuses with [`super::ledger::HeldDeliveries`] while anything is
+ /// offered and unresolved for this persona here.
+ pub fn run_claimed_owner(
+     orient: &super::Orient,
+@@ -613,8 +655,10 @@ pub fn run_claimed_owner(
+ ) -> Result<OwnerExit> {
+     use super::ledger::{DeliveryEntry, DeliveryLedger, DeliveryState};
+     use std::cell::RefCell;
+-    if options.evaluate_habits {
+-        anyhow::bail!("a claimed Orient owner is passive: evaluate_habits must be false");
++    if options.evaluate_habits && options.habit_root.is_none() {
++        anyhow::bail!(
++            "a claimed Orient owner evaluates habits only from a trusted habit root (habit_root)"
++        );
+     }
+     let deadline = options
+         .run_for
+@@ -686,7 +730,8 @@ pub fn run_claimed_owner(
+             timeout: options.run_for,
+             poll_interval: options.poll_interval.max(Duration::from_millis(1)),
+             form: super::NewsForm::Report,
+-            evaluate_habits: false,
++            evaluate_habits: options.evaluate_habits,
++            habit_root: options.habit_root,
+         },
+         deadline,
+         &stop,
+diff --git a/src/orient/health.rs b/src/orient/health.rs
+index eb5780e23057c8813b2a4464535498a01e539c2b..ccbffc2d94b207f3c5e06aa380d1687eac150581 100644
+--- a/src/orient/health.rs
++++ b/src/orient/health.rs
+@@ -323,7 +323,7 @@ impl HealthSources {
+             self.presentations.source,
+             peek,
+             &news,
+-            "",
++            HabitPrefix::NONE,
+             form,
+             output,
+             &mut path_observer(self.news_path_target()),
 diff --git a/src/orient/ledger.rs b/src/orient/ledger.rs
-index 6b36d18cbda6c9e5813f096276cdee9d3e52db98..6b35a37d16ff3791e7fe95eb3b84785e1d448e87 100644
+index 6b36d18cbda6c9e5813f096276cdee9d3e52db98..64aeef292c47dd8f8385047146504be26ba74769 100644
 --- a/src/orient/ledger.rs
 +++ b/src/orient/ledger.rs
 @@ -37,7 +37,11 @@ pub struct Binding {
@@ -114,7 +1140,7 @@ index 6b36d18cbda6c9e5813f096276cdee9d3e52db98..6b35a37d16ff3791e7fe95eb3b84785e
      pub conversation: String,
  }
  
-@@ -332,7 +336,8 @@ fn encode(entry: &DeliveryEntry) -> serde_json::Value {
+@@ -332,12 +336,21 @@ fn encode(entry: &DeliveryEntry) -> serde_json::Value {
              "id": hex(entry.binding.id),
              "workspace": hex(entry.binding.workspace),
              "persona": hex(entry.binding.persona),
@@ -124,7 +1150,45 @@ index 6b36d18cbda6c9e5813f096276cdee9d3e52db98..6b35a37d16ff3791e7fe95eb3b84785e
              "conversation": entry.binding.conversation,
          },
          "observer": hex(entry.claim.observer),
-@@ -376,7 +381,14 @@ fn decode(value: &serde_json::Value) -> Result<DeliveryEntry> {
+         "collection": ::hex::encode(entry.claim.collection.raw),
+         "events": entry.claim.events.iter().copied().map(hex).collect::<Vec<_>>(),
++        // Each due occurrence the report presents: the exact pair its
++        // receipt joins on. Never on the wire, only in this private record.
++        "habits": entry
++            .claim
++            .habits
++            .iter()
++            .map(|(habit, due_at)| serde_json::json!({ "habit": hex(*habit), "due_at": due_at }))
++            .collect::<Vec<_>>(),
+         "report": entry.report,
+         "claimed_at": entry.claimed_at,
+     })
+@@ -370,19 +383,46 @@ fn decode(value: &serde_json::Value) -> Result<DeliveryEntry> {
+                 .context("event is not an id")
+         })
+         .collect::<Result<Vec<_>>>()?;
++    // A file written before habits reached the claim has no key: it
++    // presents no habit.
++    let habits = match value.get("habits") {
++        None => Vec::new(),
++        Some(habits) => habits
++            .as_array()
++            .context("habits is not a list")?
++            .iter()
++            .map(|occurrence| {
++                Ok((
++                    id(occurrence, "habit")?,
++                    occurrence
++                        .get("due_at")
++                        .and_then(|at| at.as_i64())
++                        .context("missing due_at")?,
++                ))
++            })
++            .collect::<Result<Vec<_>>>()?,
++    };
+     Ok(DeliveryEntry {
+         delivery: id(value, "delivery")?,
+         binding: Binding {
              id: id(binding, "id")?,
              workspace: id(binding, "workspace")?,
              persona: id(binding, "persona")?,
@@ -140,7 +1204,14 @@ index 6b36d18cbda6c9e5813f096276cdee9d3e52db98..6b35a37d16ff3791e7fe95eb3b84785e
              conversation: text(binding, "conversation")?,
          },
          claim: PresentationClaim {
-@@ -402,7 +414,7 @@ mod tests {
+             observer: id(value, "observer")?,
+             collection: triblespace::core::collection::records::CollectionHandle::new(collection),
+             events,
++            habits,
+         },
+         report: text(value, "report")?,
+         claimed_at: value
+@@ -402,7 +442,7 @@ mod tests {
              id,
              workspace: *ufoid(),
              persona,
@@ -149,7 +1220,15 @@ index 6b36d18cbda6c9e5813f096276cdee9d3e52db98..6b35a37d16ff3791e7fe95eb3b84785e
              conversation: "conversation-a".to_owned(),
          }
      }
-@@ -455,7 +467,7 @@ mod tests {
+@@ -415,6 +455,7 @@ mod tests {
+                 observer: binding.persona,
+                 collection: triblespace::core::collection::records::CollectionHandle::new([3; 32]),
+                 events: vec![*ufoid(), *ufoid()],
++                habits: Vec::new(),
+             },
+             report: "News: two\nlines π\n".to_owned(),
+             claimed_at: 42,
+@@ -455,7 +496,7 @@ mod tests {
          let a = binding(*ufoid(), persona);
          let successor = Binding {
              id: *ufoid(),
@@ -158,7 +1237,7 @@ index 6b36d18cbda6c9e5813f096276cdee9d3e52db98..6b35a37d16ff3791e7fe95eb3b84785e
              ..a.clone()
          };
          let offered = entry(&a);
-@@ -524,4 +536,99 @@ mod tests {
+@@ -524,4 +565,126 @@ mod tests {
              .unwrap_err();
          assert!(error.is::<ReleasedDelivery>(), "{error:#}");
      }
@@ -214,6 +1293,33 @@ index 6b36d18cbda6c9e5813f096276cdee9d3e52db98..6b35a37d16ff3791e7fe95eb3b84785e
 +        }
 +    }
 +
++    /// A habit-only offer keeps each due occurrence's exact (habit, due_at)
++    /// pair, two occurrences of one habit as two, and reads them back; the
++    /// old files with no "habits" key (the next test) present none.
++    #[test]
++    fn a_habit_only_offer_keeps_each_occurrence_exactly() {
++        let dir = tempfile::tempdir().unwrap();
++        let persona = *ufoid();
++        let ledger = ledger(dir.path(), persona);
++        let a = binding(*ufoid(), persona);
++        let habit = *ufoid();
++        let mut offered = entry(&a);
++        offered.claim.events.clear();
++        offered.claim.habits = vec![(habit, 1_000), (habit, 1_002)];
++        ledger.offer(&offered).unwrap();
++        let stored: serde_json::Value =
++            serde_json::from_slice(&std::fs::read(ledger.file(offered.delivery)).unwrap()).unwrap();
++        assert_eq!(stored["events"], serde_json::json!([]));
++        assert_eq!(
++            stored["habits"],
++            serde_json::json!([
++                { "habit": hex(habit), "due_at": 1_000 },
++                { "habit": hex(habit), "due_at": 1_002 },
++            ])
++        );
++        assert_eq!(ledger.get(offered.delivery).unwrap(), Some(offered));
++    }
++
 +    /// A ledger file written before runs could be absent, with the run as
 +    /// hex, still reads; one with no "run" key at all is refused.
 +    #[test]
@@ -258,3 +1364,533 @@ index 6b36d18cbda6c9e5813f096276cdee9d3e52db98..6b35a37d16ff3791e7fe95eb3b84785e
 +        assert!(format!("{error:#}").contains("missing run"), "{error:#}");
 +    }
  }
+diff --git a/src/orient/operations.rs b/src/orient/operations.rs
+index 37389d411b66e6497334e2605d5d59be2217a989..acbd745cdc4146e3671c2c8083c477bf43271abb 100644
+--- a/src/orient/operations.rs
++++ b/src/orient/operations.rs
+@@ -137,6 +137,11 @@ pub struct WaitOptions {
+     /// do; a passive notification owner (`false`) runs no command selected by
+     /// pile data, and presents no habit news.
+     pub evaluate_habits: bool,
++    /// With `evaluate_habits`, evaluate only the Habit collection with
++    /// exactly this handle (its root). When the Habit source this wait opens
++    /// is any other collection, no habit is evaluated or presented. `None`
++    /// evaluates whichever Habit source is routed, as the CLI always has.
++    pub habit_root: Option<CollectionHandle>,
+ }
+ impl Default for WaitOptions {
+     fn default() -> Self {
+@@ -145,6 +150,37 @@ impl Default for WaitOptions {
+             poll_interval: Duration::from_secs(1),
+             form: NewsForm::Report,
+             evaluate_habits: true,
++            habit_root: None,
++        }
++    }
++}
++
++/// Which Habit source an observation opens.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(super) enum HabitSelection {
++    None,
++    /// Whichever is routed.
++    Routed,
++    /// Only the collection with exactly this handle.
++    Root(CollectionHandle),
++}
++
++impl From<bool> for HabitSelection {
++    fn from(evaluate: bool) -> Self {
++        if evaluate {
++            Self::Routed
++        } else {
++            Self::None
++        }
++    }
++}
++
++impl WaitOptions {
++    fn habit_selection(&self) -> HabitSelection {
++        match (self.evaluate_habits, self.habit_root) {
++            (false, _) => HabitSelection::None,
++            (true, None) => HabitSelection::Routed,
++            (true, Some(root)) => HabitSelection::Root(root),
+         }
+     }
+ }
+@@ -423,7 +459,8 @@ impl Orient {
+                     receipts.source,
+                     claim.observer,
+                     claim.events.iter().copied(),
+-                )
++                )?;
++                commit_habit_receipts(pile, signer, receipts.source, claim.observer, &claim.habits)
+             })
+         })
+     }
+@@ -1311,7 +1348,7 @@ impl OrientSources {
+         routing: &Storage,
+         pile: &mut impl FacultyAccess,
+         signer: &SigningKey,
+-        include_habits: bool,
++        habits: impl Into<HabitSelection>,
+     ) -> Result<Self> {
+         let messages =
+             OrientSource::open(routing, pile, signer, MESSAGE_SCOPE_ID, "Message").await?;
+@@ -1322,10 +1359,27 @@ impl OrientSources {
+         let goals = OrientSource::open(routing, pile, signer, GOALS_SCOPE_ID, "Goals").await?;
+         let relations =
+             OrientSource::open(routing, pile, signer, RELATIONS_SCOPE_ID, "Relations").await?;
+-        let habits = if include_habits {
+-            Some(OrientSource::open(routing, pile, signer, HABIT_SCOPE_ID, "Habit").await?)
+-        } else {
+-            None
++        let habits = match habits.into() {
++            HabitSelection::None => None,
++            HabitSelection::Routed => {
++                Some(OrientSource::open(routing, pile, signer, HABIT_SCOPE_ID, "Habit").await?)
++            }
++            HabitSelection::Root(root) => {
++                let habits =
++                    OrientSource::open(routing, pile, signer, HABIT_SCOPE_ID, "Habit").await?;
++                if habits.source.handle() == root {
++                    Some(habits)
++                } else {
++                    // Opening reads; nothing has run. A root the host did
++                    // not trust is never evaluated.
++                    eprintln!(
++                        "ALERT orient: the routed Habit source {} is not the trusted habit root {}; no habit is evaluated",
++                        hex::encode(habits.source.handle().raw),
++                        hex::encode(root.raw)
++                    );
++                    None
++                }
++            }
+         };
+         let presentations = ReceiptSource::open(routing, pile, signer).await?;
+         #[cfg(test)]
+@@ -4957,6 +5011,10 @@ pub struct PresentationClaim {
+     pub observer: Id,
+     pub collection: CollectionHandle,
+     pub events: Vec<Id>,
++    /// Due occurrences of intentions this report presents: each habit with
++    /// the TAI second its due began. They have no event id; their receipts
++    /// join on the pair ([`orient_model::habit_receipt_fragment`]).
++    pub habits: Vec<(Id, i64)>,
+ }
+ 
+ enum News {
+@@ -5166,6 +5224,33 @@ fn commit_habit_receipts(
+     Ok(())
+ }
+ 
++/// A habit report delivered with directed news, or alone: its text in the
++/// frame's form, the persona it was prepared for and the due occurrences it
++/// presents. Its receipts are recorded exactly where the news receipts are:
++/// after the sink accepts the report, or by the host on its confirmation.
++#[derive(Clone, Copy, Debug)]
++pub(super) struct HabitPrefix<'a> {
++    text: &'a str,
++    recipient: Option<Id>,
++    due: &'a [(Id, i64)],
++}
++
++impl<'a> HabitPrefix<'a> {
++    pub(super) const NONE: HabitPrefix<'static> = HabitPrefix {
++        text: "",
++        recipient: None,
++        due: &[],
++    };
++
++    fn of(report: &'a Rendered, form: NewsForm, recipient: Id, due: &'a [(Id, i64)]) -> Self {
++        Self {
++            text: report.form(form),
++            recipient: Some(recipient),
++            due,
++        }
++    }
++}
++
+ async fn apply_prepared_news<S: FacultyAccess>(
+     pile: &mut S,
+     signer: &SigningKey,
+@@ -5183,7 +5268,11 @@ async fn apply_prepared_news<S: FacultyAccess>(
+         collection,
+         peek,
+         prepared,
+-        prefix,
++        HabitPrefix {
++            text: prefix,
++            recipient: None,
++            due: &[],
++        },
+         form,
+         output,
+         on_delivery,
+@@ -5194,10 +5283,13 @@ async fn apply_prepared_news<S: FacultyAccess>(
+ }
+ 
+ /// [`apply_prepared_news`], handing `on_claim` the exact receipts it will
+-/// record after acceptance, before any byte of the report reaches `output`.
+-/// With `host_records`, the caller records them itself ([`Orient::present`])
+-/// once it has established acceptance, so none are committed here: a host
+-/// whose acceptance is a later confirmation, not the sink's return.
++/// record after acceptance, before any byte of the report reaches `output`:
++/// the news events and the due occurrences of `habits`, which comes first in
++/// the report or is the whole of it. With `host_records`, the caller records
++/// them itself ([`Orient::present`]) once it has established acceptance, so
++/// none are committed here: a host whose acceptance is a later confirmation,
++/// not the sink's return. Every report a host records is claimed, a
++/// habit-only one too.
+ #[allow(clippy::too_many_arguments)]
+ async fn apply_prepared_news_claimed<S: FacultyAccess>(
+     pile: &mut S,
+@@ -5205,73 +5297,87 @@ async fn apply_prepared_news_claimed<S: FacultyAccess>(
+     collection: Collection<SimpleArchive>,
+     peek: bool,
+     prepared: &News,
+-    prefix: &str,
++    habits: HabitPrefix<'_>,
+     form: NewsForm,
+     output: &mut Out<'_>,
+     on_delivery: &mut dyn FnMut(&mut S, &SigningKey, super::delivery::DeliveryNotice),
+     mut on_claim: Option<&mut dyn FnMut(&PresentationClaim) -> Result<()>>,
+     host_records: bool,
+ ) -> Result<()> {
+-    if host_records && !prefix.is_empty() {
+-        // A habit report has no event ids a claim could carry; a claimed
+-        // owner is passive, so this is a caller error, not news to drop.
+-        bail!("a host-recorded Orient delivery carries no habit report");
+-    }
+-    match prepared {
++    let (recipient, events, text, description) = match prepared {
+         News::Report {
+             recipient,
+             text,
+             stream,
+             events,
+         } => {
++            if habits.recipient.is_some_and(|habits| habits != *recipient) {
++                bail!("a habit report prepared for another persona than its news");
++            }
+             let text = match form {
+                 NewsForm::Report => text,
+                 NewsForm::Stream => stream,
+             };
+-            // Do not deliver consuming news that this principal cannot record.
+-            // Target production authority is independent and may be remote.
+-            let receipt_collection = if !peek && !events.is_empty() {
+-                Some(presentation_collection_for_write(pile, signer, collection)?)
+-            } else {
+-                None
+-            };
+-            if host_records && receipt_collection.is_none() {
+-                bail!("a host-recorded Orient delivery must consume (no peek)");
+-            }
+-            if let (Some(collection), Some(on_claim)) = (receipt_collection, on_claim.as_mut()) {
+-                on_claim(&PresentationClaim {
+-                    observer: *recipient,
+-                    collection: collection.handle(),
+-                    events: events.clone(),
+-                })?;
+-            }
+-            let mut complete = String::with_capacity(prefix.len() + text.len());
+-            complete.push_str(prefix);
+-            complete.push_str(text);
+-            write_complete_report(output, &complete, "Orient news report", &mut |notice| {
+-                on_delivery(pile, signer, notice)
+-            })
+-            .await?;
+-            if let Some(collection) = receipt_collection.filter(|_| !host_records) {
+-                // Observation bytes stay frozen; Presented time is after the
+-                // accepted output. A failed receipt commit never replays here.
+-                let fragment = orient_model::receipt_fragment(
+-                    *recipient,
+-                    events.iter().copied(),
+-                    clock::point_now()?,
+-                );
+-                pile.commit(collection, signer, fragment)
+-                    .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
+-            }
++            (
++                Some(*recipient),
++                events.as_slice(),
++                text.as_str(),
++                "Orient news report",
++            )
+         }
+-        News::Quiet => {
+-            if !prefix.is_empty() {
+-                write_complete_report(output, prefix, "Orient habit report", &mut |notice| {
+-                    on_delivery(pile, signer, notice)
+-                })
+-                .await?;
+-            }
++        News::Quiet if habits.text.is_empty() => return Ok(()),
++        News::Quiet => (habits.recipient, &[][..], "", "Orient habit report"),
++    };
++    // Do not deliver consuming news that this principal cannot record.
++    // Target production authority is independent and may be remote.
++    let receipt_collection =
++        if !peek && (host_records || !events.is_empty() || !habits.due.is_empty()) {
++            Some(presentation_collection_for_write(pile, signer, collection)?)
++        } else {
++            None
++        };
++    let recipient = match (recipient, receipt_collection) {
++        (Some(recipient), _) => Some(recipient),
++        (None, None) => None,
++        (None, Some(_)) => bail!("an Orient habit report to record names no recipient"),
++    };
++    if host_records && receipt_collection.is_none() {
++        bail!("a host-recorded Orient delivery must consume (no peek)");
++    }
++    if let (Some(collection), Some(recipient), Some(on_claim)) =
++        (receipt_collection, recipient, on_claim.as_mut())
++    {
++        on_claim(&PresentationClaim {
++            observer: recipient,
++            collection: collection.handle(),
++            events: events.to_vec(),
++            habits: habits.due.to_vec(),
++        })?;
++    }
++    let mut complete = String::with_capacity(habits.text.len() + text.len());
++    complete.push_str(habits.text);
++    complete.push_str(text);
++    write_complete_report(output, &complete, description, &mut |notice| {
++        on_delivery(pile, signer, notice)
++    })
++    .await?;
++    if let (Some(collection), Some(recipient)) =
++        (receipt_collection.filter(|_| !host_records), recipient)
++    {
++        // Observation bytes stay frozen; Presented time is after the
++        // accepted output. A failed receipt commit never replays here.
++        if !events.is_empty() {
++            let fragment = orient_model::receipt_fragment(
++                recipient,
++                events.iter().copied(),
++                clock::point_now()?,
++            );
++            pile.commit(collection, signer, fragment)
++                .map_err(|error| anyhow!("commit Orient presentation facts: {error}"))?;
+         }
++        // A habit report is not news and never acknowledges a message body
++        // the reader did not see: its own receipts are a separate fragment.
++        commit_habit_receipts(pile, signer, collection, recipient, habits.due)?;
+     }
+     Ok(())
+ }
+@@ -5377,7 +5483,7 @@ async fn cmd_poll_claimed(
+             sources.presentations.source,
+             peek,
+             &news,
+-            "",
++            HabitPrefix::NONE,
+             NewsForm::Report,
+             output,
+             &mut |_, _, _| {},
+@@ -6113,7 +6219,7 @@ async fn observe_wait(
+                     had_ready_frame: false,
+                 }),
+                 boundary = health::deadline(next_health_change) => { boundary?; }
+-                sources = OrientSources::open(routing, pile, signer, options.evaluate_habits) => break sources?,
++                sources = OrientSources::open(routing, pile, signer, options.habit_selection()) => break sources?,
+             }
+         };
+         // Keep the prefix which selected these target views as the polling
+@@ -6254,21 +6360,20 @@ async fn observe_wait(
+                             pending_habits_seen = Some(habits.clone());
+                             last_pending_sweep = Instant::now();
+                             if !due_report.is_empty() {
+-                                let mut observe = health::path_observer(health.news_path_target());
+-                                write_complete_report(
+-                                    output,
+-                                    due_report.form(form),
+-                                    "Orient habit report",
+-                                    &mut |notice| observe(&mut *pile, signer, notice),
+-                                )
+-                                .await?;
+-                                commit_habit_receipts(
++                                apply_prepared_news_claimed(
+                                     pile,
+                                     signer,
+                                     sources.presentations.source,
+-                                    persona,
+-                                    &due_events,
+-                                )?;
++                                    false,
++                                    &News::Quiet,
++                                    HabitPrefix::of(&due_report, form, persona, &due_events),
++                                    form,
++                                    output,
++                                    &mut health::path_observer(health.news_path_target()),
++                                    reborrow_claim(&mut claim),
++                                    host_records,
++                                )
++                                .await?;
+                                 if !continuous {
+                                     return Ok(WaitOutcome {
+                                         news_printed: true,
+@@ -6330,21 +6435,20 @@ async fn observe_wait(
+                 last_pending_sweep = Instant::now();
+                 if !habit_report.is_empty() {
+                     // A habit-only report acknowledges no news.
+-                    let mut observe = health::path_observer(health.news_path_target());
+-                    write_complete_report(
+-                        output,
+-                        habit_report.form(form),
+-                        "Orient habit report",
+-                        &mut |notice| observe(&mut *pile, signer, notice),
+-                    )
+-                    .await?;
+-                    commit_habit_receipts(
++                    apply_prepared_news_claimed(
+                         pile,
+                         signer,
+                         sources.presentations.source,
+-                        recipient,
+-                        &swept_events,
+-                    )?;
++                        false,
++                        &News::Quiet,
++                        HabitPrefix::of(&habit_report, form, recipient, &swept_events),
++                        form,
++                        output,
++                        &mut health::path_observer(health.news_path_target()),
++                        reborrow_claim(&mut claim),
++                        host_records,
++                    )
++                    .await?;
+                     if !continuous {
+                         return Ok(WaitOutcome {
+                             news_printed: true,
+@@ -6422,7 +6526,7 @@ async fn observe_wait(
+             sources.presentations.source,
+             false,
+             &news,
+-            arm_report.form(form),
++            HabitPrefix::of(&arm_report, form, persona_id, &arm_due_events),
+             form,
+             output,
+             &mut health::path_observer(health.news_path_target()),
+@@ -6430,13 +6534,6 @@ async fn observe_wait(
+             host_records,
+         )
+         .await?;
+-        commit_habit_receipts(
+-            pile,
+-            signer,
+-            sources.presentations.source,
+-            persona_id,
+-            &arm_due_events,
+-        )?;
+         if (initial_report || arm_fired) && !continuous {
+             return Ok(WaitOutcome {
+                 news_printed: true,
+@@ -6594,7 +6691,12 @@ async fn observe_wait(
+                             sources.presentations.source,
+                             false,
+                             &candidate.news,
+-                            habit_report.form(form),
++                            HabitPrefix::of(
++                                &habit_report,
++                                form,
++                                candidate.persona,
++                                &due_events,
++                            ),
+                             form,
+                             output,
+                             &mut health::path_observer(health.news_path_target()),
+@@ -6602,13 +6704,6 @@ async fn observe_wait(
+                             host_records,
+                         )
+                         .await?;
+-                        commit_habit_receipts(
+-                            pile,
+-                            signer,
+-                            sources.presentations.source,
+-                            candidate.persona,
+-                            &due_events,
+-                        )?;
+                         if (habit_fired || ordinary_fired) && !continuous {
+                             return Ok(WaitOutcome {
+                                 news_printed: true,
+@@ -6686,21 +6781,20 @@ async fn observe_wait(
+             .unwrap_or_default();
+             let habit_fired = !habit_report.is_empty();
+             if habit_fired {
+-                let mut observe = health::path_observer(health.news_path_target());
+-                write_complete_report(
+-                    output,
+-                    habit_report.form(form),
+-                    "Orient habit report",
+-                    &mut |notice| observe(&mut *pile, signer, notice),
+-                )
+-                .await?;
+-                commit_habit_receipts(
++                apply_prepared_news_claimed(
+                     pile,
+                     signer,
+                     sources.presentations.source,
+-                    persona_id,
+-                    &due_events,
+-                )?;
++                    false,
++                    &News::Quiet,
++                    HabitPrefix::of(&habit_report, form, persona_id, &due_events),
++                    form,
++                    output,
++                    &mut health::path_observer(health.news_path_target()),
++                    reborrow_claim(&mut claim),
++                    host_records,
++                )
++                .await?;
+             }
+             habit_seen = current_habits;
+             last_habit_sweep = Instant::now();
+@@ -9728,6 +9822,7 @@ mod tests {
+             poll_interval: Duration::from_secs(1),
+             form: NewsForm::Report,
+             evaluate_habits: true,
++            habit_root: None,
+         };
+         let mut text = String::new();
+         let mut emit = |part| {
+@@ -10975,6 +11070,7 @@ mod tests {
+             poll_interval: poll,
+             form: NewsForm::Report,
+             evaluate_habits: true,
++            habit_root: None,
+         };
+         let mut text = String::new();
+         let mut emit = |part| {
+@@ -11200,6 +11296,7 @@ mod tests {
+                 poll_interval: Duration::from_millis(20),
+                 form: NewsForm::Report,
+                 evaluate_habits: true,
++                habit_root: None,
+             };
+             let result = runtime().unwrap().block_on(async {
+                 tokio::time::timeout(
+@@ -11363,6 +11460,7 @@ mod tests {
+             poll_interval: Duration::from_millis(20),
+             form: NewsForm::Stream,
+             evaluate_habits: true,
++            habit_root: None,
+         };
+         runtime().unwrap().block_on(async {
+             tokio::time::timeout(
+diff --git a/src/orient/owner_tests.rs b/src/orient/owner_tests.rs
+index ec10ca6bee7c61ccfb032b74f02434b78601555a..aec036d1fd3b56e93f7a0de04c0859a9cf2829d2 100644
+--- a/src/orient/owner_tests.rs
++++ b/src/orient/owner_tests.rs
+@@ -285,6 +285,7 @@ pub(crate) fn library_owner(
+             poll_interval: Duration::from_millis(10),
+             run_for,
+             evaluate_habits,
++            habit_root: None,
+         },
+         &fixture.path("owners"),
+         stop,

@@ -17,6 +17,11 @@ use std::{env, path::PathBuf};
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.len() == 4 && args[0] == "--read-delivery-receipts" {
+        println!("{}", delivery_fixture::receipts(std::path::Path::new(&args[1]),
+            args[2].to_str().unwrap(),args[3].to_str().unwrap()).unwrap());
+        return;
+    }
     if args.len() == 2 && args[0] == "--inspect-pile" {
         // Return before all environment/default-path and synthetic write code.
         if let Err(error) = inspect_pile::run(std::path::Path::new(&args[1])) {
@@ -26,7 +31,8 @@ fn main() {
         return;
     }
     let faculties_browser_mode = args.len() == 2 && args[1] == "--faculties-browser";
-    let delivery_mode = args.len() == 2 && args[1] == "--conversation-delivery";
+    let habit_mode = args.len() == 2 && args[1] == "--conversation-habits";
+    let delivery_mode = habit_mode || (args.len() == 2 && args[1] == "--conversation-delivery");
     let wiki_browser_mode = faculties_browser_mode || (args.len() == 2 && args[1] == "--wiki-browser");
     let old_framing = args.len() == 2 && args[1] == "--old-framing";
     let legacy32 = args.len() == 2 && args[1] == "--legacy32-input";
@@ -72,7 +78,7 @@ fn main() {
         .create_workspace(&view, if faculties_browser_mode { "AMBER fixture" } else if wiki_browser_mode { "Design" } else { "Synthetic acceptance fixture" })
         .unwrap();
     node.close().unwrap();
-    let delivery = if delivery_mode { Some(delivery_fixture::seed(&bootstrap, workspace).unwrap()) } else { None };
+    let delivery = if delivery_mode { Some(delivery_fixture::seed(&bootstrap, workspace, habit_mode).unwrap()) } else { None };
     let wiki_browser = if wiki_browser_mode {
         Some(wiki_browser_fixture::seed(&bootstrap, workspace, faculties_browser_mode).unwrap())
     } else {

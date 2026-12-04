@@ -199,6 +199,11 @@ impl Runtime {
         };
         let mut codex = None;
         if let Some((source, owner_dir)) = delivery {
+            let habit_root = match &source {
+                delivery_authority::Source::Provisioned(policy) => policy.trusted_habit_root.map(
+                    triblespace::core::collection::records::CollectionHandle::new),
+                _ => None,
+            };
             let provider = match &source {
                 delivery_authority::Source::Provisioned(policy) if policy.adapter.is_some() => Some(policy.clone()),
                 _ => None,
@@ -207,7 +212,8 @@ impl Runtime {
             if let Some(policy) = provider {
                 codex = Some((authority, policy));
             } else {
-                config = config.with_delivery(faculties::mcp::delivery::Delivery::new(authority, owner_dir));
+                config = config.with_delivery(faculties::mcp::delivery::Delivery::with_options(authority, owner_dir,
+                    faculties::mcp::delivery::DeliveryOptions { habit_root }));
             }
         }
         config.body_timeout = Duration::from_secs(5);

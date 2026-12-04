@@ -144,6 +144,15 @@ original claim held. Changing the signing identity, workspace, receipt
 collection, provider, or other local policy requires an explicit new grant
 against the predecessor ID after the owner reopens its policy.
 
+The optional `trusted_habit_root` authorizes evaluation of the existing
+Habit collection by its exact 64-character lowercase hex handle. Only set it
+when the operator grants this node process authority to execute conditions
+from that collection for this recipient. At open, the node checks that the
+workspace maps the Habit role to this exact root. Omitting the field keeps
+delivery passive. Habit-only reports can carry an empty event list. The local
+claim records each habit and due instant so settlement receipts the original
+occurrence once.
+
 ## Local secret entry
 
 `secrets_enter_local` takes the exact `workspace` ID from `list_workspaces`,

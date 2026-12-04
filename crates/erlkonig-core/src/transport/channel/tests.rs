@@ -38,6 +38,7 @@ fn channel_sse_counts_json_bytes_not_framing_or_utf8_characters() {
         assert_eq!(confirm.as_deref(), Some(id.as_str()));
         let frame: Value = serde_json::from_slice(&frame).unwrap();
         assert_eq!(frame["params"]["content"], report);
+        assert_eq!(frame["params"]["meta"], json!({"source":"erlkonig","delivery":id}));
         assert_eq!(frame["method"], "notifications/claude/channel");
     }
     let mut too_small = Decoder::new(data.len() - 1);
@@ -77,6 +78,7 @@ fn channel_foreign_hold_is_generic_and_never_acknowledged() {
     let (frame, confirm) = event.channel().unwrap();
     assert!(confirm.is_none());
     let frame: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(frame["params"]["meta"], json!({"source":"erlkonig"}));
     assert!(
         frame["params"]["content"]
             .as_str()

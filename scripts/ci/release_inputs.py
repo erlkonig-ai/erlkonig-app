@@ -24,8 +24,7 @@ def validate_sources(inputs, *, embedded_mini=False):
         if not re.fullmatch('[A-Za-z0-9_-]+', item['path']) or item['path'] in names:
             raise ValueError('invalid or duplicate sibling path')
         names.add(item['path'])
-        if 'overlay' in item:
-            overlay = item['overlay']
+        for overlay in overlays(item):
             if (not re.fullmatch(r'ci/overlays/[a-z0-9-]+\.patch', overlay['path'])
                     or not re.fullmatch('[0-9a-f]{64}', overlay['sha256'])
                     or not re.fullmatch('[0-9a-f]{40}', overlay['tree'])):
@@ -48,6 +47,15 @@ def validate_sources(inputs, *, embedded_mini=False):
             raise ValueError('unresolved Git dependency: ' + item['package'])
     if names != (SIBLING_NAMES | {'drive'} if embedded_mini else SIBLING_NAMES):
         raise ValueError('unexpected source closure')
+
+
+def overlays(item):
+    value = item.get('overlay', [])
+    if isinstance(value, dict):
+        return [value]
+    if not isinstance(value, list) or not all(isinstance(step, dict) for step in value):
+        raise ValueError('invalid overlay sequence: ' + item['path'])
+    return value
 
 
 def validate(root, site, tag=None):
@@ -134,8 +142,7 @@ def fetch_sources(app, inputs, parent):
             git('checkout', '--quiet', '--detach', 'FETCH_HEAD')
             if git('rev-parse', 'HEAD') != item['commit'] or git('rev-parse', 'HEAD^{tree}') != item['tree']:
                 raise ValueError('fetched source identity mismatch: ' + item['path'])
-            overlay = item.get('overlay')
-            if overlay:
+            for overlay in overlays(item):
                 patch = (app / overlay['path']).resolve(strict=True)
                 if hashlib.sha256(patch.read_bytes()).hexdigest() != overlay['sha256']:
                     raise ValueError('source overlay checksum mismatch')

@@ -104,6 +104,11 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
                     .is_some_and(|root| root.raw == policy.receipt_root),
                 "provisioned receipt collection is unavailable"
             );
+            if let Some(expected) = policy.trusted_habit_root {
+                ensure!(workspace.routes.get(&faculties::schemas::habit::DEFAULT_SCOPE_ID)
+                    .is_some_and(|root| root.raw == expected),
+                    "locally authorized Habit collection is unavailable");
+            }
         }
         let signer = ed25519_dalek::VerifyingKey::from_bytes(&self.binding.signer)?;
         let storage = faculties::storage::Storage::shared_with_daemon(

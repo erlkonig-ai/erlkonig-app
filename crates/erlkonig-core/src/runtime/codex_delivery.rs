@@ -462,7 +462,10 @@ fn run_binding(
             &delivery::OwnerOptions {
                 poll_interval: Duration::from_millis(250),
                 run_for: None,
-                evaluate_habits: false,
+                evaluate_habits: policy.trusted_habit_root.is_some(),
+                habit_root: policy
+                    .trusted_habit_root
+                    .map(triblespace::core::collection::records::CollectionHandle::new),
             },
             &policy.owner_dir,
             delivery::OwnerStop::Cancel(native_cancel),

@@ -26,10 +26,16 @@ struct Policy {
     workspace: String,
     persona: String,
     receipt_root: String,
+    #[serde(default, deserialize_with = "present_string")]
+    trusted_habit_root: Option<String>,
     owner_dir: PathBuf,
     pause_files: Vec<PathBuf>,
     #[serde(default)]
     adapter: Option<PathBuf>,
+}
+
+fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,6 +82,7 @@ pub(super) struct Provisioned {
     workspace: Id,
     persona: Id,
     pub(super) receipt_root: [u8; 32],
+    pub(super) trusted_habit_root: Option<[u8; 32]>,
     pub(super) owner_dir: PathBuf,
     pub(super) adapter: Option<PathBuf>,
     pause_files: Vec<PathBuf>,
@@ -111,6 +118,18 @@ impl Provisioned {
         );
         let mut receipt_root = [0; 32];
         hex::decode_to_slice(&p.receipt_root, &mut receipt_root)?;
+        let trusted_habit_root = p
+            .trusted_habit_root
+            .map(|text| -> Result<_> {
+                let mut raw = [0; 32];
+                hex::decode_to_slice(&text, &mut raw)?;
+                ensure!(
+                    hex::encode(raw) == text,
+                    "trusted_habit_root must be 64 lowercase hexadecimal digits"
+                );
+                Ok(raw)
+            })
+            .transpose()?;
         let workspace = id(&p.workspace)?;
         let persona = id(&p.persona)?;
         ensure!(
@@ -123,6 +142,7 @@ impl Provisioned {
             workspace,
             persona,
             receipt_root,
+            trusted_habit_root,
             owner_dir: p.owner_dir,
             adapter: p.adapter,
             pause_files: p.pause_files,

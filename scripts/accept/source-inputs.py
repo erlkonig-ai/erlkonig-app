@@ -67,13 +67,20 @@ class SourceInputs(unittest.TestCase):
             patch = subprocess.check_output(["git", "-C", str(source), "diff", "--cached", "--binary"])
             overlay = {"path": "ci/overlays/test.patch", "sha256": hashlib.sha256(patch).hexdigest(),
                        "tree": desktop_tree}
-            manifest["siblings"][0]["overlay"] = overlay
+            (source / "asset.txt").write_text("desktop fixture\nshared delivery fixture\n")
+            second_patch = subprocess.check_output(["git", "-C", str(source), "diff", "--binary"])
+            git("add", "asset.txt")
+            final_tree = git("write-tree")
+            second = {"path": "ci/overlays/test-delivery.patch", "sha256": hashlib.sha256(second_patch).hexdigest(),
+                      "tree": final_tree}
+            manifest["siblings"][0]["overlay"] = [overlay, second]
             env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.{source.as_uri()}.insteadOf",
                    "GIT_CONFIG_VALUE_0": "https://github.com/fixture/input.git"}
             def fetch(*options):
                 (app / "ci/overlays").mkdir(exist_ok=True)
                 (app / overlay["path"]).write_bytes(patch)
+                (app / second["path"]).write_bytes(second_patch)
                 (app / "ci/source-inputs.json").write_text(json.dumps(manifest))
                 return subprocess.run([sys.executable, release_inputs.__file__, "--app", str(app),
                                        "--fetch-development-sources", *options], env=env, capture_output=True, text=True)
@@ -88,7 +95,7 @@ class SourceInputs(unittest.TestCase):
             for entry in manifest["siblings"]:
                 checked_out = subprocess.check_output(
                     ["git", "-C", str(app.parent / entry["path"]), "write-tree"], text=True).strip()
-                self.assertEqual(checked_out, desktop_tree if "overlay" in entry else tree)
+                self.assertEqual(checked_out, final_tree if "overlay" in entry else tree)
             self.assertIn("sibling output already exists", fetch().stderr)
             result = fetch("--embedded-mini")
             self.assertEqual(result.returncode, 0, result.stderr)

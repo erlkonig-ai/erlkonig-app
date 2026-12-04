@@ -560,9 +560,11 @@ impl Event {
             }
             _ => bail!("unsupported delivery notification"),
         };
+        let mut meta = json!({"source":"erlkonig"});
+        if let Some(id) = &delivery { meta["delivery"] = json!(id); }
         Ok((
             serde_json::to_vec(
-                &json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":content}}),
+                &json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":content,"meta":meta}}),
             )?,
             delivery,
         ))

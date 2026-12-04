@@ -28,6 +28,7 @@ fn entry(binding: &Binding) -> DeliveryEntry {
             observer: binding.persona,
             collection: CollectionHandle::new(*blake3::hash(b"synthetic receipt route").as_bytes()),
             events: vec![*genid()],
+            habits: Vec::new(),
         },
         report: "News: complete synthetic report π\nsecond line".into(),
         claimed_at: 42,

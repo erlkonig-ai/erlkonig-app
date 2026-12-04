@@ -148,7 +148,8 @@ def run(exe, fixture, mode):
             env[key] = str(path)
         def invoke(*args):
             return subprocess.check_output(args, env=env, text=True, timeout=30)
-        seed = json.loads(invoke(fixture, str(root), "--conversation-delivery"))
+        habits = mode == "claude-habits"
+        seed = json.loads(invoke(fixture, str(root), "--conversation-habits" if habits else "--conversation-delivery"))
         app = Path(seed["app_data"])
         app.mkdir(mode=0o700, parents=True, exist_ok=True)
         data = ["--data-dir", str(app)]
@@ -162,8 +163,10 @@ def run(exe, fixture, mode):
                   "workspace":info["workspace"],"persona":info["persona"],
                   "receipt_root":info["receipt_root"],"owner_dir":str(orient),
                   "pause_files":[str(root/"pause")]}
-        if mode != "claude-channel":
+        if mode.startswith("codex-"):
             return codex_case(exe, env, app, orient, policy, info, mode)
+        if habits:
+            policy["trusted_habit_root"] = info["habit_root"]
         policy_path = app / "delivery-policy.json"
         policy_path.write_text(json.dumps(policy))
         policy_path.chmod(0o600)
@@ -185,7 +188,8 @@ def run(exe, fixture, mode):
                 # The provider sends no request while waiting for the report.
                 report = json.loads(incoming.get(timeout=30))
                 assert report["method"] == "notifications/claude/channel", report
-                assert "NEW SYNTHETIC IDLE DELIVERY" in report["params"]["content"]
+                label = "SYNTHETIC TWO-OCCURRENCE STRETCH" if habits else "NEW SYNTHETIC IDLE DELIVERY"
+                assert label in report["params"]["content"]
                 assert "ALREADY PRESENTED SYNTHETIC" not in report["params"]["content"]
                 send(bridge, {"id":2,"method":"tools/list","params":{}})
                 catalog = json.loads(incoming.get(timeout=15))["result"]["tools"]
@@ -199,16 +203,40 @@ def run(exe, fixture, mode):
                     if time.monotonic() > deadline:
                         raise AssertionError("flushed delivery failed to settle")
                     time.sleep(.05)
-                assert len(settled)==1 and settled[0]["events"] == [info["event"]]
+                assert len(settled)==1 and settled[0]["events"] == ([] if habits else [info["event"]])
+                assert report["params"]["meta"] == {"source":"erlkonig","delivery":settled[0]["delivery"]}
                 assert settled[0]["binding"] == {"id":binding,"persona":info["persona"],
                     "workspace":info["workspace"],"run":None,"conversation":"scratch-hosted-conversation"}
                 assert settled[0]["collection"] == info["receipt_root"]
+                if habits:
+                    first = settled[0]
+                    assert first["habits"][0]["habit"] == info["habit"]
+                    invoke(exe, "call", "habit_done", *data, "--url", url,
+                           "--json", json.dumps({"workspace":info["workspace"],"habit":info["habit"]}))
+                    following = json.loads(incoming.get(timeout=70))
+                    assert label in following["params"]["content"]
+                    next_id = following["params"]["meta"]["delivery"]
+                    assert next_id != first["delivery"]
+                    until = time.monotonic() + 15
+                    while time.monotonic() < until:
+                        settled = [e for p in orient.rglob("*.json")
+                                   if (e := json.loads(p.read_bytes())).get("state")=="settled"]
+                        if len(settled)==2: break
+                        time.sleep(.05)
+                    second = next(e for e in settled if e["delivery"]==next_id)
+                    assert second["events"] == [] and second["habits"][0]["habit"] == info["habit"]
+                    assert second["habits"][0]["due_at"] > first["habits"][0]["due_at"]
                 bridge.stdin.close()
                 assert bridge.wait(timeout=10) == 0, bridge.stderr.read()
             node.terminate()
             assert node.wait(timeout=25)==0
+        raw = json.loads(invoke(fixture,"--read-delivery-receipts",seed["pile"],info["receipt_root"],info["persona"]))
+        if habits:
+            assert len(raw["habits"]) == len(set(r["due_interval"] for r in raw["habits"])) == 2
+        else:
+            assert raw["events"].count(info["event"]) == 1
         print(json.dumps({"idle_delivery":True,"normal_tools":len(catalog),
-              "settled_claims":1,"legacy_suppressed":True,"hosted_run":None,
+              "settled_claims":len(settled),"raw_habit_receipts":len(raw["habits"]),"legacy_suppressed":True,"hosted_run":None,
               "receipt_root":info["receipt_root"],"bridge_stop":0,"owner_stop":0}))
 
 
@@ -216,6 +244,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("erlkonig", type=Path)
     parser.add_argument("fixture", type=Path)
-    parser.add_argument("--case", choices=["claude-channel","codex-fresh","codex-held"],default="claude-channel")
+    parser.add_argument("--case", choices=["claude-channel","claude-habits","codex-fresh","codex-held"],default="claude-channel")
     args = parser.parse_args()
     run(str(args.erlkonig.resolve(strict=True)), str(args.fixture.resolve(strict=True)), args.case)
