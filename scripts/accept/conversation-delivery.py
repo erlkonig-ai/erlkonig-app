@@ -55,7 +55,90 @@ def send(proc, body):
     proc.stdin.flush()
 
 
-def run(exe, fixture):
+def codex_case(exe, env, app, orient, policy, info, mode):
+    adapter = app / "fixture-provider.py"
+    adapter.write_text("""
+import json, pathlib, sys, time
+action, flag, directory = sys.argv[1:]
+assert flag == "--data-dir" and action in ("deliver", "lookup")
+directory = pathlib.Path(directory)
+req = json.load(sys.stdin)
+grant = json.loads((directory / "delivery-grant.json").read_bytes())
+assert all(req[k] == grant[k] for k in ("binding","workspace","persona","run","conversation"))
+assert req["run"] is None
+record = directory / "fixture-accepted.json"
+if action == "deliver":
+    assert "NEW SYNTHETIC IDLE DELIVERY" in req["report"]
+    assert "ALREADY PRESENTED SYNTHETIC" not in req["report"]
+    with record.open("x") as f: json.dump(req["delivery"], f)
+else:
+    assert "report" not in req
+    assert json.loads(record.read_text()) == req["delivery"]
+with (directory/"fixture-calls.jsonl").open("a") as f:
+    print(json.dumps([action, req["delivery"]]), file=f)
+if action=="deliver" and (directory/"interrupt-before-ack").exists():
+    time.sleep(120)
+print(json.dumps({"delivery":req["delivery"],"binding":req["binding"],"status":"accepted","turn":"scratch-native-turn"}))
+""")
+    adapter.chmod(0o600)
+    policy.update(provider="codex-app-server", adapter=str(adapter))
+    policy_path = app / "delivery-policy.json"
+    policy_path.write_text(json.dumps(policy))
+    policy_path.chmod(0o600)
+    interrupted = mode == "codex-held"
+    if interrupted:
+        (app/"interrupt-before-ack").touch()
+    def wait_for(operation):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            result = operation()
+            if result:
+                return result
+            time.sleep(.05)
+        raise AssertionError("scratch provider timed out")
+    def ledger(state):
+        return [v for p in orient.rglob("*.json") if (v := json.loads(p.read_bytes())).get("state") == state]
+    def calls():
+        path = app / "fixture-calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    def owner():
+        return child([exe, "serve", "--data-dir", str(app)], env)
+    def endpoint(node):
+        return read_until(lines(node.stderr), lambda s: s.split("Local endpoint: ",1)[1].strip()
+                          if "Local endpoint: " in s else None)
+    def stop(node):
+        node.terminate()
+        assert node.wait(timeout=25) == 0
+    with owner() as node:
+        url = endpoint(node)
+        binding = subprocess.check_output([exe,"delivery-bind","--data-dir",str(app),"--conversation",
+                "41deb4a6-437a-44a7-a889-82e56ac9936b"],env=env,text=True,timeout=10).strip()
+        tool_catalog = json.loads(subprocess.check_output([exe,"tools","list","--data-dir",str(app),
+                "--url",url,"--output","json"],env=env,text=True,timeout=15))
+        assert len(tool_catalog)>1
+        action, delivery = wait_for(calls)[0]
+        assert action == "deliver"
+        if interrupted:
+            assert len(ledger("offered")) == 1 and not ledger("settled")
+        else:
+            wait_for(lambda: ledger("settled"))
+        stop(node)
+    if interrupted:
+        assert len(ledger("offered")) == 1 and not ledger("settled")
+        with owner() as node:
+            endpoint(node)
+            wait_for(lambda: ledger("settled"))
+            stop(node)
+    settled = ledger("settled")
+    assert len(settled)==1 and settled[0]["events"]==[info["event"]]
+    assert settled[0]["collection"]==info["receipt_root"] and settled[0]["binding"]["id"]==binding
+    expected = [["deliver",delivery]] + ([["lookup",delivery]] if interrupted else [])
+    assert calls()==expected
+    print(json.dumps({"provider":mode,"dispatches":1,"lookups":int(interrupted),"settlements":1,
+                      "normal_tools":len(tool_catalog),"receipt_root":info["receipt_root"],"owner_stop":0}))
+
+
+def run(exe, fixture, mode):
     with tempfile.TemporaryDirectory(prefix="erlkonig-delivery-") as directory:
         root = Path(directory)
         env = {"PATH": os.defpath, "LANG": "C.UTF-8"}
@@ -79,6 +162,8 @@ def run(exe, fixture):
                   "workspace":info["workspace"],"persona":info["persona"],
                   "receipt_root":info["receipt_root"],"owner_dir":str(orient),
                   "pause_files":[str(root/"pause")]}
+        if mode != "claude-channel":
+            return codex_case(exe, env, app, orient, policy, info, mode)
         policy_path = app / "delivery-policy.json"
         policy_path.write_text(json.dumps(policy))
         policy_path.chmod(0o600)
@@ -131,5 +216,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("erlkonig", type=Path)
     parser.add_argument("fixture", type=Path)
+    parser.add_argument("--case", choices=["claude-channel","codex-fresh","codex-held"],default="claude-channel")
     args = parser.parse_args()
-    run(str(args.erlkonig.resolve(strict=True)), str(args.fixture.resolve(strict=True)))
+    run(str(args.erlkonig.resolve(strict=True)), str(args.fixture.resolve(strict=True)), args.case)

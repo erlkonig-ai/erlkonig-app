@@ -111,11 +111,17 @@ impl Provisioned {
         );
         let mut receipt_root = [0; 32];
         hex::decode_to_slice(&p.receipt_root, &mut receipt_root)?;
+        let workspace = id(&p.workspace)?;
+        let persona = id(&p.persona)?;
+        ensure!(
+            p.workspace == format!("{workspace:x}") && p.persona == format!("{persona:x}"),
+            "delivery policy workspace and persona must be 32 lowercase hexadecimal digits"
+        );
         Ok(Some(Self {
             dir: dir.to_owned(),
             digest: Sha256::digest(&*bytes).into(),
-            workspace: id(&p.workspace)?,
-            persona: id(&p.persona)?,
+            workspace,
+            persona,
             receipt_root,
             owner_dir: p.owner_dir,
             adapter: p.adapter,
@@ -140,10 +146,7 @@ impl Provisioned {
         Ok(true)
     }
 
-    fn grant(&self) -> Result<Option<Grant>> {
-        if !self.active()? {
-            return Ok(None);
-        }
+    fn saved_grant(&self) -> Result<Option<Grant>> {
         let path = self.dir.join(GRANT);
         if !present(&path)? {
             return Ok(None);
@@ -151,13 +154,23 @@ impl Provisioned {
         let bytes = LocalFile::open(&path)?.require_private()?.read(MAX_FILE)?;
         let grant: Grant =
             serde_json::from_slice(&bytes).context("invalid local delivery grant")?;
-        ensure!(
-            grant.policy_sha256 == hex::encode(self.digest)
-                && id(&grant.workspace)? == self.workspace
-                && id(&grant.persona)? == self.persona,
-            "grant belongs to another delivery policy"
-        );
         Ok(Some(grant))
+    }
+
+    fn authorized(&self, grant: &Grant) -> Result<bool> {
+        Ok(grant.policy_sha256 == hex::encode(self.digest)
+            && id(&grant.workspace)? == self.workspace
+            && id(&grant.persona)? == self.persona)
+    }
+
+    fn grant(&self) -> Result<Option<Grant>> {
+        if self.active()?
+            && let Some(grant) = self.saved_grant()?
+            && self.authorized(&grant)?
+        {
+            return Ok(Some(grant));
+        }
+        Ok(None)
     }
 
     fn identity(&self, grant: Grant) -> Result<DeliveryIdentity> {
@@ -215,15 +228,21 @@ impl Provisioned {
         }
         let _lock = super::lease(&self.dir.join("delivery-grant.lock"))?;
         ensure!(self.active()?, "delivery is paused");
-        let old = self.current()?;
+        let old = self.saved_grant()?;
         ensure!(
-            old.as_ref().map(|g| g.binding) == replaces,
+            old.as_ref().map(|g| id(&g.binding)).transpose()? == replaces,
             "delivery binding predecessor mismatch"
         );
-        let binding = old
-            .filter(|g| g.run == run && g.conversation == conversation)
-            .map(|g| g.binding)
-            .unwrap_or_else(|| *genid());
+        let binding = match old {
+            Some(grant)
+                if self.authorized(&grant)?
+                    && grant.run.as_deref().map(id).transpose()? == run
+                    && grant.conversation == conversation =>
+            {
+                id(&grant.binding)?
+            }
+            _ => *genid(),
+        };
         let token = output.map(|_| DeliveryCredential::fresh()).transpose()?;
         let grant = Grant {
             policy_sha256: hex::encode(self.digest),
@@ -257,7 +276,7 @@ impl Provisioned {
 
 /// Trusted local launch hook. Prints only the stable binding id for fencing.
 pub fn bind_command(args: &[OsString]) -> Result<()> {
-    let usage = "delivery-bind --data-dir DIR --conversation ID --credential-file NEW_PATH [--run ID] [--replaces BINDING]";
+    let usage = "delivery-bind --data-dir DIR --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING] (claude-channel requires --credential-file; codex-app-server omits it)";
     let mut args = args.iter();
     let mut dir = None;
     let mut conversation = None;
@@ -358,6 +377,30 @@ mod tests {
                 .is_err()
         );
         assert!(p.bind("alias", None, Some(third), Some(&path)).is_err());
+        // A reconfigured owner leaves the old grant inactive. Only an explicit
+        // replacement naming its actual predecessor can issue the new scope.
+        let mut next_policy = policy;
+        next_policy["persona"] = serde_json::json!(format!("{:x}", *genid()));
+        write_atomic(&path, &serde_json::to_vec(&next_policy).unwrap()).unwrap();
+        assert!(p.current().is_err());
+        let reopened = open();
+        assert!(reopened.current().unwrap().is_none());
+        assert!(
+            reopened
+                .bind("conversation-b", None, None, Some(&child.join("replayed")))
+                .is_err()
+        );
+        assert_ne!(
+            reopened
+                .bind(
+                    "conversation-b",
+                    None,
+                    Some(third),
+                    Some(&child.join("next"))
+                )
+                .unwrap(),
+            third
+        );
         fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(p.current().is_err());
     }

@@ -101,7 +101,8 @@ The ordinary node and desktop app enable delivery when the private application
 directory contains a user-owned, singly linked, mode-0600
 `delivery-policy.json`. Its `expected_signer` is the node public key,
 `workspace` the authorized workspace revision, and `persona` the recipient
-anchor. `receipt_root` is the exact hexadecimal Orient receipt collection
+anchor. Encode the workspace and persona as 32 lowercase hexadecimal digits.
+`receipt_root` is the exact hexadecimal Orient receipt collection
 handle already used for this persona. The workspace must route Orient receipts
 to that handle. `owner_dir` names the existing private Orient state directory
 where the standalone and embedded owners coordinate their locks and claims.
@@ -132,6 +133,16 @@ until explicitly reconciled. The same bridge forwards the node's normal tool
 catalog and calls. Without a delivery credential, ordinary stdio provides its
 usual tools. Stop and settle an older owner that predates the shared owner lock
 before transferring its persona.
+
+For `provider: "codex-app-server"`, set `adapter` to an absolute path to the
+trusted provider script and omit `--credential-file` from `delivery-bind`.
+The node sends a fresh durable claim to the adapter's `deliver` operation.
+It confirms receipt only after an acknowledgement names the same delivery
+and binding and includes an accepted native turn ID. Recovery uses `lookup`
+for a previously offered ID. Missing or uncertain acceptance keeps the
+original claim held. Changing the signing identity, workspace, receipt
+collection, provider, or other local policy requires an explicit new grant
+against the predecessor ID after the owner reopens its policy.
 
 ## Local secret entry
 
