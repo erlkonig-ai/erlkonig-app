@@ -122,7 +122,7 @@ pub fn receipts(path: &std::path::Path, root: &str, persona: &str) -> Result<Val
     let facts: TribleSet = snapshot.collection(selected)?.view()?;
     let events: Vec<_> = find!(event:Id, pattern!(&facts, [{ presentation::persona: &person, presentation::event: ?event }]))
         .map(|event|format!("{event:x}")).collect();
-    let habits: Vec<_> = find!(habit:Id, due:Inline<inlineencodings::NsTAIInterval>,
+    let habits: Vec<_> = find!((habit:Id, due:Inline<inlineencodings::NsTAIInterval>),
         pattern!(&facts, [{presentation::persona: &person, presentation::habit: ?habit,presentation::due_at: ?due}]))
         .map(|(habit,due)| json!({"habit":format!("{habit:x}"),"due_interval":hex::encode(due.raw)})).collect();
     Ok(
