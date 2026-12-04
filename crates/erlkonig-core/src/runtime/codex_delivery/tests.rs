@@ -62,6 +62,49 @@ fn response(binding: &Binding, id: Id, status: &str) -> serde_json::Value {
 }
 
 #[test]
+fn codex_native_callback_hands_off_without_waiting_or_early_acceptance() {
+    let (_dir, binding, ledger, offered) = setup();
+    let (pending, dispatch) = mpsc::sync_channel(1);
+    let checks = AtomicUsize::new(0);
+    let authorized = || {
+        checks.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let mut transport = Transport {
+        binding: &binding,
+        authorized: &authorized,
+        pending,
+    };
+    let report = || ClaimedReport {
+        delivery: offered.delivery,
+        report: offered.report.clone(),
+        events: offered.claim.events.clone(),
+    };
+    transport.admit(&report()).unwrap();
+    // No dispatch thread exists yet: send must return rather than waiting on
+    // the subprocess or trying to confirm under the native storage callback.
+    let mut accepted = transport.send(report()).unwrap();
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        accepted.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(ledger.unresolved().unwrap().len(), 1);
+    assert!(transport.send(report()).is_err(), "handoff is bounded");
+    let (queued, confirm) = dispatch.try_recv().unwrap();
+    assert_eq!(queued.delivery, offered.delivery);
+    assert_eq!(queued.report, offered.report);
+    assert_eq!(queued.events, offered.claim.events);
+    // An uncertain/cancelled dispatch drops acceptance and retains the claim.
+    drop(confirm);
+    assert!(matches!(
+        accepted.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+    assert_eq!(ledger.unresolved().unwrap().len(), 1);
+}
+
+#[test]
 fn codex_ack_requires_matching_ids_exact_status_and_native_turn() {
     let b = binding();
     let id = *genid();

@@ -18,6 +18,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -287,14 +288,14 @@ fn recover(
     Ok(())
 }
 
-struct Transport<'a> {
+struct Session<'a> {
     authority: &'a dyn DeliveryAuthority,
     policy: &'a Provisioned,
     binding: &'a Binding,
     ledger: &'a DeliveryLedger,
     adapter: &'a Adapter,
 }
-impl Transport<'_> {
+impl Session<'_> {
     fn authorized(&self) -> Result<()> {
         ensure!(
             !self.adapter.cancel.is_cancelled(),
@@ -304,7 +305,6 @@ impl Transport<'_> {
             self.policy.current()?.map(Binding::from).as_ref() == Some(self.binding),
             "Codex delivery binding is no longer authorized"
         );
-        self.authority.open(self.binding)?;
         Ok(())
     }
 
@@ -343,26 +343,53 @@ impl Transport<'_> {
         Ok(())
     }
 }
+
+type Pending = (ClaimedReport, tokio::sync::oneshot::Sender<()>);
+
+/// A single transient handoff, not another report store. The native callback
+/// runs under its storage guard: it may neither wait for Python nor reopen the
+/// Faculty to confirm. The durable ledger remains the only recovery state.
+struct Transport<'a> {
+    binding: &'a Binding,
+    authorized: &'a dyn Fn() -> Result<()>,
+    pending: SyncSender<Pending>,
+}
 impl ClaimedTransport for Transport<'_> {
     fn admit(&mut self, report: &ClaimedReport) -> Result<()> {
-        self.authorized()?;
+        (self.authorized)()?;
         request(self.binding, report.delivery, Some(&report.report))?;
         Ok(())
     }
     fn send(&mut self, report: ClaimedReport) -> Result<tokio::sync::oneshot::Receiver<()>> {
-        self.authorized()?;
-        dispatch_and_confirm(
-            Action::Deliver,
-            self.binding,
-            report.delivery,
-            Some(&report.report),
-            &mut |a, b, d, r| self.adapter.call(a, b, d, r),
-            &mut |d| self.confirm(d),
-        )?;
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let _ = sender.send(());
+        self.pending.try_send((report, sender)).map_err(|_| {
+            anyhow::anyhow!("Codex dispatch unavailable; original claim remains held")
+        })?;
         Ok(receiver)
     }
+}
+
+fn dispatch_pending(pending: Receiver<Pending>, session: &Session<'_>) -> Result<()> {
+    while !session.adapter.cancel.is_cancelled() {
+        let (report, accepted) = match pending.recv_timeout(POLL) {
+            Ok(report) => report,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        session.authorized()?;
+        dispatch_and_confirm(
+            Action::Deliver,
+            session.binding,
+            report.delivery,
+            Some(&report.report),
+            &mut |a, b, d, r| session.adapter.call(a, b, d, r),
+            &mut |d| session.confirm(d),
+        )?;
+        // Only a checked adapter acknowledgement AND the original native
+        // receipt settlement can release the owner to select another report.
+        let _ = accepted.send(());
+    }
+    Ok(())
 }
 
 fn run_binding(
@@ -381,7 +408,7 @@ fn run_binding(
         data_dir: policy.dir.clone(),
         cancel: cancel.clone(),
     };
-    let mut transport = Transport {
+    let session = Session {
         authority,
         policy,
         binding,
@@ -390,30 +417,65 @@ fn run_binding(
     };
     {
         let _owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
-        transport.authorized()?;
+        session.authorized()?;
         recover(
             &ledger,
             binding,
             &mut |a, b, d, r| adapter.call(a, b, d, r),
-            &mut |d| transport.confirm(d),
+            &mut |d| session.confirm(d),
         )?;
     }
     // The native API acquires the same owner lock itself. A competing owner
     // winning this handoff only causes OwnerBusy, never parallel dispatch.
-    delivery::run_claimed_owner(
-        &orient,
-        binding,
-        &ledger,
-        &mut transport,
-        &delivery::OwnerOptions {
-            poll_interval: Duration::from_millis(250),
-            run_for: None,
-            evaluate_habits: false,
-        },
-        &policy.owner_dir,
-        delivery::OwnerStop::Cancel(cancel),
-    )?;
-    Ok(())
+    thread::scope(|scope| {
+        let (pending, receiver) = mpsc::sync_channel(1);
+        let authorized = || session.authorized();
+        let mut transport = Transport {
+            binding,
+            authorized: &authorized,
+            pending,
+        };
+        struct StopDispatch(OwnerCancel);
+        impl Drop for StopDispatch {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        // Keep the native owner lock until the adapter has settled, even on
+        // cancellation. A new receiver must not race a still-running child.
+        let native_cancel = OwnerCancel::new();
+        let dispatcher = scope.spawn({
+            let native_cancel = native_cancel.clone();
+            let session = &session;
+            move || {
+                let _stop_native = StopDispatch(native_cancel);
+                dispatch_pending(receiver, session)
+            }
+        });
+        // Also cancel on unwinding, before the scoped thread is joined.
+        let stop = StopDispatch(cancel.clone());
+        let outcome = delivery::run_claimed_owner(
+            &orient,
+            binding,
+            &ledger,
+            &mut transport,
+            &delivery::OwnerOptions {
+                poll_interval: Duration::from_millis(250),
+                run_for: None,
+                evaluate_habits: false,
+            },
+            &policy.owner_dir,
+            delivery::OwnerStop::Cancel(native_cancel),
+        );
+        drop(transport);
+        drop(stop);
+        // Keep the specific adapter failure (including KnownNotSubmitted)
+        // rather than replacing it with the owner's dropped-acceptance error.
+        dispatcher
+            .join()
+            .map_err(|_| anyhow::anyhow!("Codex dispatch worker panicked"))??;
+        outcome.map(|_| ())
+    })
 }
 
 /// Runtime starts this once and must cancel/join it before closing storage.
