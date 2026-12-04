@@ -19,6 +19,7 @@
 
 mod unix_io;
 pub mod client;
+pub mod channel;
 
 use crate::{credentials, paths::Layout};
 use anyhow::{Result, anyhow, bail};
@@ -160,6 +161,7 @@ async fn read_input(input: impl AsyncRead + Unpin, frames: mpsc::Sender<Vec<u8>>
     }
 }
 
+#[derive(Clone)]
 struct Session {
     id: HeaderValue,
     version: HeaderValue,

@@ -95,6 +95,29 @@ LaunchAgent or KeepAlive restarter is bundled. A client may start the same
 executable in `mcp-stdio` mode: this connection-scoped transport only forwards
 to the running app, and never owns a pile or starts a backend.
 
+An experimental conversation-delivery bridge is opt-in. The ordinary
+`mcp-stdio` path remains tools-only. A trusted local launcher may inject a
+`LaunchDeliveryAuthority` through `StartupControl::with_delivery_authority`
+after authorizing an exact workspace revision, persona, run and conversation.
+It supplies the issued credential in a private file to
+`mcp-stdio --delivery-credential-file /absolute/private/file` alongside the
+normal connection arguments. Neither a node bearer nor client-supplied IDs
+authorize delivery. There is no live launcher configuration or automatic
+watcher takeover in this source slice.
+
+The scratch Runtime uses its private `delivery-ledger` directory for both
+claims and owner locks. An eventual handover must deliberately coordinate
+that directory with any legacy owner; this does not fence another host or
+an independently configured owner directory.
+
+The opted-in bridge uses the same MCP endpoint and emits channel notifications
+while stdin is idle. One stdout writer flushes each complete report before
+confirming its delivery; that means offered to the bound conversation
+transport, not read by a person or handled. Uncertain offers remain held.
+Workspace withdrawal never redirects a confirmation into another workspace.
+Explicit operator reconciliation can release an unpresented offer; a successor
+then receives a new delivery and cannot settle its predecessor's offer.
+
 ## Local secret entry
 
 `secrets_enter_local` takes the exact `workspace` ID from `list_workspaces`,

@@ -1,0 +1,348 @@
+//! Host-local authority supplied by a trusted launch/resume path, never MCP input.
+//!
+//! This is the injected scratch boundary. It neither discovers a conversation
+//! nor treats a node bearer or a readable workspace as permission to deliver.
+//! The caller must attest the launch before calling `admit`. Credentials are
+//! ephemeral; a Runtime restart requires that trusted path to reauthorize the
+//! original stable binding. Delivery/receipt recovery is a separate durable
+//! owner and is not reset by credential rotation or replacement here.
+
+use anyhow::{Context, Result, ensure};
+use faculties::mcp::delivery::{Binding, DeliveryAuthority, DeliveryRefused};
+use std::fmt;
+use std::sync::Mutex;
+use triblespace::core::id::Id;
+use zeroize::Zeroizing;
+
+#[cfg(test)]
+mod integration_tests;
+
+impl From<DeliveryIdentity> for Binding {
+    fn from(identity: DeliveryIdentity) -> Self {
+        Self {
+            id: identity.binding,
+            workspace: identity.workspace,
+            persona: identity.persona,
+            run: identity.run,
+            conversation: identity.conversation,
+        }
+    }
+}
+
+/// Resolves current node configuration at every open. It does not retain a
+/// workspace route table or substitute the currently selected workspace.
+pub(super) struct NodeDeliveryAuthority {
+    launch: std::sync::Arc<LaunchDeliveryAuthority>,
+    binding: crate::config::NodeBinding,
+    node: super::SharedNode,
+}
+
+impl NodeDeliveryAuthority {
+    pub(super) fn new(
+        launch: std::sync::Arc<LaunchDeliveryAuthority>,
+        binding: crate::config::NodeBinding,
+        node: super::SharedNode,
+    ) -> Self {
+        Self {
+            launch,
+            binding,
+            node,
+        }
+    }
+}
+
+impl DeliveryAuthority for NodeDeliveryAuthority {
+    fn resolve(&self, credential: &str) -> std::result::Result<Binding, DeliveryRefused> {
+        self.launch
+            .resolve(credential)
+            .map_err(|_| DeliveryRefused::Revoked)?
+            .map(Into::into)
+            .ok_or(DeliveryRefused::Unknown)
+    }
+
+    fn open(&self, binding: &Binding) -> Result<faculties::orient::Orient> {
+        {
+            let state = self
+                .launch
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("delivery authority unavailable"))?;
+            ensure!(
+                state
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.credential.is_some()
+                        && Binding::from(current.identity.clone()) == *binding),
+                "delivery binding is no longer authorized"
+            );
+        }
+        let workspace = super::with_node(&self.node, |node| {
+            node.config()?.workspace(binding.workspace)
+        })?
+        .ok_or(faculties::orient::ReceiptRouteWithdrawn)?;
+        let signer = ed25519_dalek::VerifyingKey::from_bytes(&self.binding.signer)?;
+        let storage = faculties::storage::Storage::shared_with_daemon(
+            self.binding.pile.clone(),
+            Some(self.binding.key.clone()),
+            Some(signer),
+        )
+        .with_workspace(
+            faculties::workspace::Workspace {
+                id: workspace.id,
+                anchor: workspace.anchor,
+                label: workspace.label,
+                routes: workspace.routes,
+            },
+            signer,
+        );
+        Ok(faculties::orient::Orient::with_storage(storage))
+    }
+}
+
+/// A stable identity from trusted launch configuration, not a credential and
+/// not an HTTP session. The exact workspace is part of the authority.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeliveryIdentity {
+    pub binding: Id,
+    pub workspace: Id,
+    pub persona: Id,
+    pub run: Id,
+    pub conversation: String,
+}
+
+/// Never put this value on argv, in a URL, or in diagnostics.
+#[derive(Clone)]
+pub struct DeliveryCredential(Zeroizing<String>);
+
+impl fmt::Debug for DeliveryCredential {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("DeliveryCredential([REDACTED])")
+    }
+}
+
+impl DeliveryCredential {
+    fn fresh() -> Result<Self> {
+        let mut bytes = Zeroizing::new([0; 32]);
+        getrandom::fill(bytes.as_mut()).context("generate delivery credential")?;
+        Ok(Self(Zeroizing::new(hex::encode(&bytes[..]))))
+    }
+
+    pub fn secret(&self) -> &str {
+        &self.0
+    }
+}
+
+struct Current {
+    identity: DeliveryIdentity,
+    replaces: Option<Id>,
+    credential: Option<DeliveryCredential>,
+}
+
+#[derive(Default)]
+struct State {
+    current: Option<Current>,
+    // Explicit local admission history, not a projection of collection members.
+    // Preserves the retained hosted-news expected-predecessor/replay rule.
+    superseded_runs: Vec<Id>,
+    superseded_bindings: Vec<Id>,
+}
+
+pub struct LaunchDeliveryAuthority {
+    persona: Id,
+    state: Mutex<State>,
+}
+
+impl LaunchDeliveryAuthority {
+    pub fn new(persona: Id) -> Self {
+        Self {
+            persona,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// Only a separately authorized host launch/resume path calls this method.
+    /// Like the retained HostedNews admission, replacement names the exact
+    /// predecessor; an old handoff cannot take a current conversation back.
+    pub fn admit(
+        &self,
+        identity: DeliveryIdentity,
+        replaces: Option<Id>,
+    ) -> Result<DeliveryCredential> {
+        ensure!(
+            identity.persona == self.persona,
+            "delivery persona is outside this grant"
+        );
+        ensure!(
+            !identity.conversation.is_empty()
+                && identity.conversation.len() <= 4096
+                && !identity.conversation.chars().any(char::is_control),
+            "invalid delivery conversation locator"
+        );
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delivery authority unavailable"))?;
+        if let Some(current) = &state.current {
+            if current.identity == identity {
+                ensure!(current.replaces == replaces, "stale delivery admission");
+                // Repeat admission is idempotent and never revives a revoked grant.
+                return current
+                    .credential
+                    .clone()
+                    .context("delivery credential was revoked");
+            }
+            ensure!(
+                current.identity.run != identity.run
+                    && current.identity.binding != identity.binding,
+                "delivery identity changed without a successor"
+            );
+        }
+        ensure!(
+            !state.superseded_runs.contains(&identity.run)
+                && !state.superseded_bindings.contains(&identity.binding)
+                && state.current.as_ref().map(|current| current.identity.run) == replaces,
+            "stale delivery admission"
+        );
+        let credential = DeliveryCredential::fresh()?;
+        if let Some(old) = state.current.take() {
+            state.superseded_runs.push(old.identity.run);
+            state.superseded_bindings.push(old.identity.binding);
+        }
+        state.current = Some(Current {
+            identity,
+            replaces,
+            credential: Some(credential.clone()),
+        });
+        Ok(credential)
+    }
+
+    /// Invoked again at every externally visible transport boundary, not just
+    /// initialize. No client-supplied recipient fields participate in resolution.
+    pub fn resolve(&self, secret: &str) -> Result<Option<DeliveryIdentity>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delivery authority unavailable"))?;
+        Ok(state
+            .current
+            .as_ref()
+            .filter(|current| {
+                current.credential.as_ref().is_some_and(|credential| {
+                    blake3::hash(secret.as_bytes()) == blake3::hash(credential.secret().as_bytes())
+                })
+            })
+            .map(|current| current.identity.clone()))
+    }
+
+    /// Rotation is an explicit trusted action. Exact repeated admission does
+    /// not implicitly rotate, and a stale launcher cannot rotate a successor.
+    pub fn rotate(&self, binding: Id) -> Result<DeliveryCredential> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delivery authority unavailable"))?;
+        let current = state
+            .current
+            .as_mut()
+            .filter(|current| current.identity.binding == binding)
+            .context("delivery binding is not current")?;
+        let credential = DeliveryCredential::fresh()?;
+        current.credential = Some(credential.clone());
+        Ok(credential)
+    }
+
+    pub fn revoke(&self, binding: Id) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delivery authority unavailable"))?;
+        let current = state
+            .current
+            .as_mut()
+            .filter(|current| current.identity.binding == binding)
+            .context("delivery binding is not current")?;
+        current.credential = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use triblespace::core::id::genid;
+
+    fn identity(persona: Id) -> DeliveryIdentity {
+        DeliveryIdentity {
+            binding: *genid(),
+            workspace: *genid(),
+            persona,
+            run: *genid(),
+            conversation: "session/scratch-only".into(),
+        }
+    }
+
+    #[test]
+    fn delivery_credential_resolves_only_the_exact_trusted_scope() {
+        let persona = *genid();
+        let authority = LaunchDeliveryAuthority::new(persona);
+        let scope = identity(persona);
+        assert!(authority.resolve("general-node-bearer").unwrap().is_none());
+        let credential = authority.admit(scope.clone(), None).unwrap();
+        assert_eq!(
+            authority.resolve(credential.secret()).unwrap(),
+            Some(scope.clone())
+        );
+        assert!(
+            authority
+                .resolve(&format!("{}x", credential.secret()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!format!("{credential:?}").contains(credential.secret()));
+        let mut forged = scope.clone();
+        forged.workspace = *genid();
+        assert!(authority.admit(forged, Some(scope.run)).is_err());
+        assert!(
+            authority
+                .admit(identity(*genid()), Some(scope.run))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn delivery_successor_fences_old_credentials_and_replayed_admission() {
+        let persona = *genid();
+        let authority = LaunchDeliveryAuthority::new(persona);
+        let first = identity(persona);
+        let old = authority.admit(first.clone(), None).unwrap();
+        let second = identity(persona);
+        assert!(authority.admit(second.clone(), None).is_err());
+        let new = authority.admit(second.clone(), Some(first.run)).unwrap();
+        assert!(authority.resolve(old.secret()).unwrap().is_none());
+        assert_eq!(
+            authority.resolve(new.secret()).unwrap(),
+            Some(second.clone())
+        );
+        assert!(authority.admit(first, Some(second.run)).is_err());
+        assert!(authority.rotate(*genid()).is_err());
+    }
+
+    #[test]
+    fn delivery_rotation_and_revocation_do_not_redefine_the_binding() {
+        let persona = *genid();
+        let authority = LaunchDeliveryAuthority::new(persona);
+        let scope = identity(persona);
+        let first = authority.admit(scope.clone(), None).unwrap();
+        let repeated = authority.admit(scope.clone(), None).unwrap();
+        assert_eq!(first.secret(), repeated.secret());
+        let rotated = authority.rotate(scope.binding).unwrap();
+        assert!(authority.resolve(first.secret()).unwrap().is_none());
+        assert_eq!(
+            authority.resolve(rotated.secret()).unwrap(),
+            Some(scope.clone())
+        );
+        authority.revoke(scope.binding).unwrap();
+        assert!(authority.resolve(rotated.secret()).unwrap().is_none());
+        assert!(authority.admit(scope, None).is_err());
+    }
+}

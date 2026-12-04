@@ -37,6 +37,8 @@ use triblespace_net::peer::{Peer, PeerConfig};
 use triblespace_net::reconcile::{CLIMB_STEP_BYTES, Hydration, ReplicationMode, climb};
 
 mod placement;
+mod delivery_authority;
+pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
 pub(crate) use workspace_upkeep::register_workspace_targets;
 pub use placement::PlacementExecutor;
@@ -182,6 +184,13 @@ impl Runtime {
             SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             http::BearerToken::new(&token)?,
         );
+        let node = Arc::new(Mutex::new(Some(node)));
+        if let Some(authority) = control.delivery_authority() {
+            config = config.with_delivery(faculties::mcp::delivery::Delivery::new(
+                Arc::new(delivery_authority::NodeDeliveryAuthority::new(authority, binding.clone(), node.clone())),
+                layout.dir.join("delivery-ledger"),
+            ));
+        }
         config.body_timeout = Duration::from_secs(5);
         let endpoint = http::Endpoint::bind(config)
             .context("cannot open the local authenticated MCP service")?;
@@ -198,7 +207,6 @@ impl Runtime {
             },
             ..Status::default()
         }));
-        let node = Arc::new(Mutex::new(Some(node)));
         let (stop, _) = watch::channel(false);
         let (services, retries) = ServiceControl::new(status.clone(), stop.clone());
         let mut app = Self {

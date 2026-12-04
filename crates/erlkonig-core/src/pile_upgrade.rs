@@ -59,6 +59,7 @@ pub struct StartupControl {
     state: Arc<Mutex<StartupState>>,
     interactive: bool,
     placement_executor: Option<crate::runtime::PlacementExecutor>,
+    delivery_authority: Option<Arc<crate::runtime::LaunchDeliveryAuthority>>,
 }
 
 impl StartupControl {
@@ -73,6 +74,7 @@ impl StartupControl {
             })),
             interactive,
             placement_executor: None,
+            delivery_authority: None,
         }
     }
 
@@ -83,6 +85,17 @@ impl StartupControl {
 
     pub(crate) fn placement_executor(&self) -> Option<crate::runtime::PlacementExecutor> {
         self.placement_executor.clone()
+    }
+
+    /// Opt in after a trusted local launcher has authorized an exact run and
+    /// conversation. A node bearer or an MCP request cannot create this grant.
+    pub fn with_delivery_authority(mut self, authority: Arc<crate::runtime::LaunchDeliveryAuthority>) -> Self {
+        self.delivery_authority = Some(authority);
+        self
+    }
+
+    pub(crate) fn delivery_authority(&self) -> Option<Arc<crate::runtime::LaunchDeliveryAuthority>> {
+        self.delivery_authority.clone()
     }
 
     pub fn cancel(&self) {
