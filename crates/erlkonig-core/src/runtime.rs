@@ -1836,6 +1836,7 @@ mod tests {
         // No endpoint/controller, credentials or device: one synthetic owner.
         let mut runtime = Runtime {
             binding, status, activity: ActiveWork::default(), node: node.clone(), stop, services,
+            codex_stop: None,
             #[cfg(feature = "embedded-drive")]
             resident_stops: Default::default(),
             secret_entry: crate::secret_entry::SecretEntry::default(),
