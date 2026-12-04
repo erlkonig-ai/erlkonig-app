@@ -312,9 +312,7 @@ pub(crate) fn show(
     let save = alert.addButtonWithTitle(&NSString::from_str("Save"));
     let cancel = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
     cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-    let height = (form.fields.len() as f64 * ROW_HEIGHT
-        + if form.allow_add { ROW_HEIGHT } else { 0.0 })
-    .clamp(68.0, 340.0);
+    let height = (form.fields.len() as f64 * ROW_HEIGHT).clamp(ROW_HEIGHT, 340.0);
     let accessory = NSView::initWithFrame(
         NSView::alloc(mtm),
         rect(0.0, 0.0, WIDTH + 20.0, height + 80.0),
