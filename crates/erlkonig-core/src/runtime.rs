@@ -198,6 +198,7 @@ impl Runtime {
             })
         };
         let mut codex = None;
+        let mut channel = None;
         if let Some((source, owner_dir)) = delivery {
             let habit_root = match &source {
                 delivery_authority::Source::Provisioned(policy) => policy.trusted_habit_root.map(
@@ -212,8 +213,10 @@ impl Runtime {
             if let Some(policy) = provider {
                 codex = Some((authority, policy));
             } else {
-                config = config.with_delivery(faculties::mcp::delivery::Delivery::with_options(authority, owner_dir,
-                    faculties::mcp::delivery::DeliveryOptions { habit_root }));
+                let delivery = faculties::mcp::delivery::Delivery::with_options(authority, owner_dir,
+                    faculties::mcp::delivery::DeliveryOptions { habit_root });
+                config = config.with_delivery(delivery.clone());
+                channel = Some(delivery);
             }
         }
         config.body_timeout = Duration::from_secs(5);
@@ -263,6 +266,21 @@ impl Runtime {
                     update(&state, |s| s.warnings.push(format!("Codex delivery stopped: {error:#}")));
                 }
                 result
+            })?);
+        }
+        if let Some(channel) = channel {
+            // Grants and pause files belong to other processes. Recheck even
+            // when an idle channel has no reports or client requests.
+            let stop = app.stop.subscribe();
+            let status = app.status.clone();
+            app.workers.push(thread::Builder::new().name("erlkonig-delivery-grants".into()).spawn(move || {
+                while !*stop.borrow() {
+                    if let Err(error) = channel.revalidate(Duration::from_secs(2)) {
+                        update(&status, |s| s.warnings.push(format!("Delivery grant refresh: {error:#}")));
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+                Ok(())
             })?);
         }
         let http_stop = app.stop.subscribe();

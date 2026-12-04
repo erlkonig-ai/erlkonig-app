@@ -54,8 +54,8 @@
         },
         {
           "path": "ci/overlays/faculties-delivery.patch",
-          "sha256": "d2e255770678a2ff75008cdb75087a2340bdc441ca61608b447623d6dfd79cf6",
-          "tree": "f64cc3b1513ff167ca0ffbfdd811085f8effb558"
+          "sha256": "8f3d427b9c4cb3ebad3a1cb8a3972681033fd9d8461842e80a507117d9ad9924",
+          "tree": "bc8a696364850f2d74a012bcbdba5b270856ffc8"
         }
       ]
     },
