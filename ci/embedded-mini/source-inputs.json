@@ -10,11 +10,18 @@
       "commit": "b3a90d09bce94575aab9d2dd44df0bf224884105",
       "tree": "fe56b51ab2ab5300be14d1d9bfb1db249d88f18c",
       "public_ref_verified": true,
-      "overlay": {
-        "path": "ci/overlays/faculties-delivery.patch",
-        "sha256": "e4aa55bf04b4180d35d98dd44d138c0037d4d60e3733e0d36833a66a01bc78e2",
-        "tree": "8d7a370327f45ddc43206f9335dce9e647beee58"
-      }
+      "overlay": [
+        {
+          "path": "ci/overlays/faculties-delivery.patch",
+          "sha256": "e4aa55bf04b4180d35d98dd44d138c0037d4d60e3733e0d36833a66a01bc78e2",
+          "tree": "8d7a370327f45ddc43206f9335dce9e647beee58"
+        },
+        {
+          "path": "ci/overlays/faculties-host-input.patch",
+          "sha256": "f81088336ce79f65b762e9a47aeda9a113ca1502caef8007aefdc9e707df9c19",
+          "tree": "6b6ee8e0cc1b2bdb2d08d5813140e4a9945fd048"
+        }
+      ]
     },
     {
       "path": "drive",

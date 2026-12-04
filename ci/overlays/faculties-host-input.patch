@@ -1,0 +1,450 @@
+diff --git a/src/habits/mcp.rs b/src/habits/mcp.rs
+index 1c00cd1..33bafdc 100644
+--- a/src/habits/mcp.rs
++++ b/src/habits/mcp.rs
+@@ -35,6 +35,33 @@ struct Add {
+     #[serde(default)]
+     personas: Vec<String>,
+ }
++impl Add {
++    fn publish(&self, operations: &Operations, script: Option<&[u8]>, out: &mut Out<'_>) -> Result<()> {
++        render::added(&operations.add(&self.label, &self.when, &self.nudge, script,
++            &self.supersedes, &self.personas)?, out)
++    }
++}
++
++/// A decoded path-form add. The only capability needed to obtain its bytes
++/// is the host path. Publication still needs the caller's routed operations.
++pub struct ScriptPath(Add);
++
++impl ScriptPath {
++    pub fn from_arguments(arguments: Bytes) -> Result<Option<Self>> {
++        let args: Add = decode_arguments(arguments)?;
++        let Some(path) = args.script_path.as_deref() else { return Ok(None) };
++        crate::mcp::input::exactly_one([("script", args.script.as_deref()),
++            ("script_file_id", args.script_file_id.as_deref()), ("script_path", Some(path))])?;
++        crate::mcp::input::absolute(path)?;
++        Ok(Some(Self(args)))
++    }
++
++    pub fn path(&self) -> &str { self.0.script_path.as_deref().expect("decoded path form") }
++
++    pub fn publish(self, operations: &Operations, bytes: Bytes, out: &mut Out<'_>) -> Result<()> {
++        self.0.publish(operations, Some(&bytes), out)
++    }
++}
+ #[derive(Deserialize)]
+ #[serde(deny_unknown_fields)]
+ struct List {
+@@ -90,17 +117,7 @@ impl Faculty for Habits {
+                         },
+                     ),
+                 };
+-                render::added(
+-                    &self.operations.add(
+-                        &args.label,
+-                        &args.when,
+-                        &args.nudge,
+-                        script.as_deref(),
+-                        &args.supersedes,
+-                        &args.personas,
+-                    )?,
+-                    out,
+-                )
++                args.publish(&self.operations, script.as_deref(), out)
+             }
+             "habit_list" | "habit_due" => {
+                 let due = name == "habit_due";
+diff --git a/src/mcp.rs b/src/mcp.rs
+index 69dd8d8..389297f 100644
+--- a/src/mcp.rs
++++ b/src/mcp.rs
+@@ -64,6 +64,17 @@ pub trait Faculty {
+         tool.input_schema
+     }
+     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()>;
++    /// Optional pre-admission input for a serialized HTTP owner. Only the
++    /// bounded regular-file read runs off-owner. Its continuation stays on
++    /// the owner and can be dropped before admission without a write.
++    fn prepare_host_input(&self, _name: &str, _arguments: Bytes) -> Result<Option<HostInput<'_>>> {
++        Ok(None)
++    }
++}
++
++pub struct HostInput<'a> {
++    pub path: String,
++    pub finish: Box<dyn FnOnce(Bytes, &mut Out<'_>) -> Result<()> + 'a>,
+ }
+ 
+ impl<T: Faculty + ?Sized> Faculty for Arc<T> {
+@@ -76,6 +87,9 @@ impl<T: Faculty + ?Sized> Faculty for Arc<T> {
+     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
+         (**self).call(name, arguments, out)
+     }
++    fn prepare_host_input(&self, name: &str, arguments: Bytes) -> Result<Option<HostInput<'_>>> {
++        (**self).prepare_host_input(name, arguments)
++    }
+ }
+ 
+ /// Typed argument-decoding failure, reported as JSON-RPC invalid params rather
+@@ -143,9 +157,14 @@ struct Call {
+ 
+ impl Call {
+     fn run(self, faculty: &dyn Faculty, cancelled: &AtomicBool) -> Result<String> {
+-        match invoke(faculty, &self.name, self.arguments, self.budget, cancelled) {
+-            Ok(result) => result_response(self.limits, &self.id, &result),
+-            Err(error) => error_response(self.limits, &self.id, error.code, &error.message),
++        let result = invoke_native(faculty, &self.name, self.arguments, self.budget, cancelled);
++        Self::reply(self.limits, &self.id, self.budget, result)
++    }
++
++    fn reply(limits: Limits, id: &str, budget: usize, result: Result<NativeResult>) -> Result<String> {
++        match encode_native(result, budget) {
++            Ok(result) => result_response(limits, id, &result),
++            Err(error) => error_response(limits, id, error.code, &error.message),
+         }
+     }
+ }
+@@ -535,6 +554,14 @@ pub fn invoke_native(
+     arguments: Bytes,
+     budget: usize,
+     cancelled: &AtomicBool,
++) -> Result<NativeResult> {
++    collect_native(budget, cancelled, |out| faculty.call(name, arguments, out))
++}
++
++fn collect_native(
++    budget: usize,
++    cancelled: &AtomicBool,
++    handler: impl FnOnce(&mut Out<'_>) -> Result<()>,
+ ) -> Result<NativeResult> {
+     if budget < ERROR_RESERVE + 64 {
+         bail!("native faculty output budget cannot hold its error reserve");
+@@ -575,7 +602,7 @@ pub fn invoke_native(
+             if cancelled.load(Ordering::Relaxed) {
+                 bail!("MCP request was cancelled before invocation");
+             }
+-            faculty.call(name, arguments, &mut Out::new(&mut emit))
++            handler(&mut Out::new(&mut emit))
+         }))
+         .unwrap_or_else(|_| Err(anyhow!(
+             "faculty handler panicked; output or side effects may already exist; the operation was not retried"
+@@ -602,14 +629,11 @@ pub fn invoke_native(
+ }
+ 
+ /// Run one validated tool call, bounding its encoded content to `budget`.
+-fn invoke(
+-    faculty: &dyn Faculty,
+-    name: &str,
+-    arguments: Bytes,
++fn encode_native(
++    result: Result<NativeResult>,
+     budget: usize,
+-    cancelled: &AtomicBool,
+ ) -> std::result::Result<String, RpcError> {
+-    let result = invoke_native(faculty, name, arguments, budget, cancelled)
++    let result = result
+         .map_err(|error| RpcError::params(&brief(&error)))?;
+     let content = result
+         .parts
+diff --git a/src/mcp/http.rs b/src/mcp/http.rs
+index 016acfe..8e9c5cb 100644
+--- a/src/mcp/http.rs
++++ b/src/mcp/http.rs
+@@ -49,6 +49,8 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+ use zeroize::Zeroizing;
+ 
+ use super::{decoded, envelope, Faculty, Limits, Server, PROTOCOL_VERSION};
++mod host_input;
++use host_input::{Dispatch, Inbox, Inputs};
+ 
+ const SESSION_HEADER: &str = "mcp-session-id";
+ const VERSION_HEADER: &str = "mcp-protocol-version";
+@@ -357,13 +359,18 @@ impl Endpoint {
+         // begins, so the graceful drain is not held open by an idle client.
+         let stopping = self.config.delivery.clone();
+         let joining = self.config.delivery.clone();
++        let (tx, mut rx) = mpsc::channel(self.config.max_requests);
++        let inbox = tx.downgrade();
++        let shutdown_inbox = inbox.clone();
+         let shutdown = async move {
+             shutdown.await;
+             if let Some(delivery) = stopping {
+                 delivery.shutdown();
+             }
++            if let Some(tx) = shutdown_inbox.upgrade() {
++                let _ = tx.send(Inbox::Stopping).await;
++            }
+         };
+-        let (tx, mut rx) = mpsc::channel(self.config.max_requests);
+         let access = match self.config.access {
+             Access::Bearer(token) => RequestAccess::Bearer(token),
+             Access::AppLoopback => {
+@@ -412,11 +419,9 @@ impl Endpoint {
+                         .context("serve MCP HTTP")
+                 })
+             });
+-            while let Some(work) = rx.blocking_recv() {
+-                // A closed reply receiver is not cancellation. Never skip or
+-                // repeat an admitted write because the HTTP client went away.
+-                let response = worker.dispatch(work.command, work.session, work.negotiated);
+-                let _ = work.reply.send((response, work.admission));
++            let mut inputs = Inputs::new(inbox);
++            while let Some(event) = rx.blocking_recv() {
++                inputs.handle(&mut worker, event);
+             }
+             let served = io
+                 .join()
+@@ -478,7 +483,7 @@ struct HttpState {
+     body_timeout: Duration,
+     response_bytes: usize,
+     admission: Arc<Semaphore>,
+-    tx: mpsc::Sender<Work>,
++    tx: mpsc::Sender<Inbox>,
+     delivery: Option<super::delivery::Delivery>,
+ }
+ 
+@@ -661,13 +666,13 @@ async fn handle_request(state: Arc<HttpState>, request: Request) -> Response {
+     let (reply, response) = oneshot::channel();
+     if state
+         .tx
+-        .try_send(Work {
++        .try_send(Inbox::Request(Work {
+             command,
+             session,
+             reply,
+             admission,
+             negotiated,
+-        })
++        }))
+         .is_err()
+     {
+         return error(
+@@ -778,13 +783,8 @@ struct Worker<'a> {
+     delivery: Option<super::delivery::Delivery>,
+ }
+ 
+-impl Worker<'_> {
+-    fn dispatch(
+-        &mut self,
+-        command: Command,
+-        session_id: Option<String>,
+-        negotiated: Option<super::delivery::Binding>,
+-    ) -> Response {
++impl<'a> Worker<'a> {
++    fn expire(&mut self) {
+         let now = Instant::now();
+         let delivery = self.delivery.clone();
+         self.sessions.retain(|id, session| {
+@@ -797,15 +797,24 @@ impl Worker<'_> {
+             }
+             keep
+         });
++    }
++
++    fn dispatch(
++        &mut self,
++        command: Command,
++        session_id: Option<String>,
++        negotiated: Option<super::delivery::Binding>,
++        pending: Option<(&str, &str)>,
++    ) -> Dispatch<'a> {
+         if let Some(id) = &session_id {
+             if !self.sessions.contains_key(id) {
+-                return error(
++                return Dispatch::Reply(error(
+                     StatusCode::NOT_FOUND,
+                     "MCP session is unknown or expired; initialize a new session",
+-                );
++                ));
+             }
+         }
+-        match command {
++        let response = match command {
+             Command::Get => method_not_allowed(),
+             Command::Delete => match session_id {
+                 Some(id) => {
+@@ -820,10 +829,18 @@ impl Worker<'_> {
+             Command::Post(bytes) => {
+                 if let Some(id) = session_id {
+                     let session = self.sessions.get_mut(&id).expect("validated above");
+-                    let response = session.rpc.dispatch(bytes);
++                    let response = session.rpc.route(bytes);
+                     session.touched = Instant::now();
+                     match response {
+-                        Ok(response) => rpc_response(response),
++                        Ok(super::Routed::Reply(response)) => rpc_response(response),
++                        Ok(super::Routed::Cancel(request)) => return Dispatch::Cancel(id, request),
++                        Ok(super::Routed::Call(call)) => {
++                            if pending == Some((id.as_str(), call.id.as_str())) {
++                                return Dispatch::Reply(error(StatusCode::CONFLICT, "request ID already waiting for input"));
++                            }
++                            let faculty = session.rpc.tools[call.tool].faculty;
++                            return host_input::route(id, call, faculty);
++                        }
+                         Err(_) => {
+                             self.sessions.remove(&id);
+                             error(
+@@ -836,7 +853,8 @@ impl Worker<'_> {
+                     self.initialize(bytes, negotiated)
+                 }
+             }
+-        }
++        };
++        Dispatch::Reply(response)
+     }
+ 
+     fn initialize(
+diff --git a/src/mcp/http/host_input.rs b/src/mcp/http/host_input.rs
+new file mode 100644
+index 0000000..a7a482c
+--- /dev/null
++++ b/src/mcp/http/host_input.rs
+@@ -0,0 +1,147 @@
++//! Pre-admission for blocking regular-file inputs. A read owns only the path,
++//! a slot, and a weak return address. The owner alone can run the continuation.
++use super::{error, rpc_response, Work, Worker};
++use crate::mcp::{collect_native, error_response, input::InputBudget, Bytes, Call, Faculty, HostInput};
++use anyhow::Result;
++use axum::{http::StatusCode, response::Response};
++use std::sync::atomic::{AtomicBool, Ordering};
++use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
++
++pub(super) enum Inbox {
++    Request(Work),
++    Ready(u64, Result<Bytes>, ReadSlot),
++    Stopping,
++}
++
++pub(super) enum Dispatch<'a> {
++    Reply(Response),
++    Input(String, Call, HostInput<'a>),
++    Cancel(String, String),
++}
++
++pub(super) fn route<'a>(session: String, call: Call, faculty: &'a dyn Faculty) -> Dispatch<'a> {
++    // Keep adapter validation and ordinary unwinds inside the RPC boundary.
++    let plan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
++        faculty.prepare_host_input(&call.name, call.arguments.clone())
++    )).unwrap_or_else(|_| Err(anyhow::anyhow!("faculty input preparation panicked")));
++    match plan {
++        Ok(Some(input)) => Dispatch::Input(session, call, input),
++        Ok(None) => Dispatch::Reply(reply(call.run(faculty, &AtomicBool::new(false)))),
++        Err(e) => Dispatch::Reply(reply(Call::reply(call.limits, &call.id, call.budget,
++            collect_native(call.budget, &AtomicBool::new(false), |_| Err(e))))),
++    }
++}
++
++fn reply(result: Result<String>) -> Response {
++    match result {
++        Ok(frame) => rpc_response(Some(frame)),
++        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "could not encode bounded tool response"),
++    }
++}
++
++// An OS consent dialog may outlive an HTTP endpoint. Installing another
++// endpoint in the same process must not allocate another blocked OS thread.
++static READING: AtomicBool = AtomicBool::new(false);
++pub(super) struct ReadSlot;
++impl ReadSlot {
++    fn take() -> Option<Self> {
++        READING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Self)
++    }
++}
++impl Drop for ReadSlot {
++    fn drop(&mut self) { READING.store(false, Ordering::Release); }
++}
++
++type Reply = oneshot::Sender<(Response, OwnedSemaphorePermit)>;
++struct Waiting<'a> {
++    serial: u64,
++    session: String,
++    call: Call,
++    finish: Box<dyn FnOnce(Bytes, &mut crate::out::Out<'_>) -> Result<()> + 'a>,
++    reply: Reply,
++    admission: OwnedSemaphorePermit,
++}
++
++pub(super) struct Inputs<'a> {
++    inbox: mpsc::WeakSender<Inbox>,
++    waiting: Option<Waiting<'a>>,
++    serial: u64,
++    stopping: bool,
++}
++
++impl<'a> Inputs<'a> {
++    pub(super) fn new(inbox: mpsc::WeakSender<Inbox>) -> Self {
++        Self { inbox, waiting: None, serial: 0, stopping: false }
++    }
++
++    fn cancel(&mut self) {
++        if let Some(wait) = self.waiting.take() {
++            let frame = error_response(wait.call.limits, &wait.call.id, -32800,
++                "host input cancelled before native operation admission");
++            let _ = wait.reply.send((reply(frame), wait.admission));
++        }
++    }
++
++    pub(super) fn handle(&mut self, worker: &mut Worker<'a>, event: Inbox) {
++        worker.expire();
++        if self.waiting.as_ref().is_some_and(|w| !worker.sessions.contains_key(&w.session)) {
++            self.cancel();
++        }
++        match event {
++            Inbox::Stopping => { self.stopping = true; self.cancel(); }
++            Inbox::Ready(serial, bytes, _slot) => {
++                if self.waiting.as_ref().is_some_and(|w| w.serial == serial) {
++                    let wait = self.waiting.take().unwrap();
++                    let result = collect_native(wait.call.budget, &AtomicBool::new(false), |out|
++                        (wait.finish)(bytes?, out));
++                    let response = reply(Call::reply(wait.call.limits, &wait.call.id, wait.call.budget, result));
++                    let _ = wait.reply.send((response, wait.admission));
++                }
++            }
++            Inbox::Request(work) => {
++                let pending = self.waiting.as_ref().map(|w| (w.session.as_str(), w.call.id.as_str()));
++                let outcome = worker.dispatch(work.command, work.session, work.negotiated, pending);
++                let response = match outcome {
++                    Dispatch::Reply(response) => response,
++                    Dispatch::Cancel(session, request) => {
++                        if self.waiting.as_ref().is_some_and(|w| w.session == session && w.call.id == request) {
++                            self.cancel();
++                        }
++                        rpc_response(None)
++                    }
++                    Dispatch::Input(session, call, input) => {
++                        if self.stopping {
++                            error(StatusCode::SERVICE_UNAVAILABLE, "endpoint stopping before host input")
++                        } else if let Some(slot) = ReadSlot::take() {
++                            self.serial = self.serial.checked_add(1).expect("host input sequence exhausted");
++                            let serial = self.serial;
++                            let inbox = self.inbox.clone();
++                            let HostInput { path, finish } = input;
++                            let started = std::thread::Builder::new().name("mcp-host-input".into()).spawn(move || {
++                                let result = std::panic::catch_unwind(|| InputBudget::per_call().host_file(&path))
++                                    .unwrap_or_else(|_| Err(anyhow::anyhow!("host input reader panicked")));
++                                if let Some(tx) = inbox.upgrade() {
++                                    let _ = tx.blocking_send(Inbox::Ready(serial, result, slot));
++                                }
++                            });
++                            if started.is_ok() {
++                                self.waiting = Some(Waiting { serial, session, call, finish,
++                                    reply: work.reply, admission: work.admission });
++                                return;
++                            }
++                            error(StatusCode::SERVICE_UNAVAILABLE, "host input reader could not start")
++                        } else {
++                            error(StatusCode::SERVICE_UNAVAILABLE, "host input reader busy; operation was not admitted")
++                        }
++                    }
++                };
++                // Session deletion, including an explicit close after an
++                // external client has abandoned the HTTP call, revokes its wait.
++                if self.waiting.as_ref().is_some_and(|w| !worker.sessions.contains_key(&w.session)) {
++                    self.cancel();
++                }
++                let _ = work.reply.send((response, work.admission));
++            }
++        }
++    }
++}

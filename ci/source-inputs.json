@@ -56,6 +56,11 @@
           "path": "ci/overlays/faculties-delivery.patch",
           "sha256": "e4aa55bf04b4180d35d98dd44d138c0037d4d60e3733e0d36833a66a01bc78e2",
           "tree": "a286b01a7f6260f47909d8bf36beb9864ee06c15"
+        },
+        {
+          "path": "ci/overlays/faculties-host-input.patch",
+          "sha256": "f81088336ce79f65b762e9a47aeda9a113ca1502caef8007aefdc9e707df9c19",
+          "tree": "31deb3798fdfb14610a2bac980b3e9f983792aee"
         }
       ]
     },

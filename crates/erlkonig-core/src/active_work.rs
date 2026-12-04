@@ -65,6 +65,16 @@ impl Faculty for WorkingFaculty<'_> {
         let _work = self.activity.enter();
         self.inner.call(name, arguments, out)
     }
+    fn prepare_host_input(&self, name: &str, arguments: Bytes) -> Result<Option<faculties::mcp::HostInput<'_>>> {
+        let Some(mut prepared) = self.inner.prepare_host_input(name, arguments)? else { return Ok(None) };
+        let work = self.activity.enter();
+        let finish = prepared.finish;
+        prepared.finish = Box::new(move |bytes, out| {
+            let _work = work;
+            finish(bytes, out)
+        });
+        Ok(Some(prepared))
+    }
 }
 
 #[cfg(test)]

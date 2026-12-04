@@ -127,6 +127,54 @@ impl WorkspaceDispatch {
         })
     }
 
+    fn resolve_workspace(&self, id: Id) -> Result<Workspace> {
+        let view = (self.config)().map_err(|_| {
+            anyhow::anyhow!("node configuration is unavailable; native data recovery is required")
+        })?;
+        // Config text handles are bearer capabilities, not diagnostic detail.
+        let resolved = view
+            .workspace(id)
+            .map_err(|error| anyhow::anyhow!(error.to_string()));
+        // IDs are opaque: native annotation can change the value under an
+        // existing ID. Reuse only an owner for this exact observed value.
+        let unchanged = matches!(&resolved, Ok(Some(binding))
+            if self.owners.borrow().get(&id).is_some_and(|owner| owner.binding == *binding));
+        if !unchanged {
+            if let Some(owner) = self.owners.borrow_mut().remove(&id) {
+                owner
+                    .catalog
+                    .close()
+                    .context("close replaced workspace owner")?;
+            }
+        }
+        self.retire(&view, Some(id))?;
+        resolved?.ok_or_else(|| {
+            mcp::invalid_arguments("unknown, removed, or superseded workspace binding; call list_workspaces and explicitly choose a current ID")
+        })
+    }
+
+    fn verify_signer(&self) -> Result<()> {
+        // Even a tool without a storage entrypoint must not run under a
+        // silently replaced binding. Storage repeats this at its own opening
+        // boundary, so a replacement between these checks cannot retarget it.
+        let signer = triblespace::core::signing_key_file::load_existing(&self.node.key)
+            .context("load explicitly selected workspace signing identity")?;
+        if signer.verifying_key().to_bytes() != self.node.signer {
+            bail!("workspace signing identity changed; configure and select a new binding");
+        }
+        Ok(())
+    }
+
+    fn workspace_owner(&self, workspace: &Workspace) -> Result<std::cell::Ref<'_, Owner>> {
+        self.verify_signer()?;
+        let mut owners = self.owners.borrow_mut();
+        if let std::collections::btree_map::Entry::Vacant(entry) = owners.entry(workspace.id) {
+            entry.insert(self.open(workspace.clone())?);
+        }
+        drop(owners);
+        Ok(std::cell::Ref::map(self.owners.borrow(), |owners| &owners[&workspace.id]))
+    }
+
     pub fn with_secret_entry(mut self, secret_entry: SecretEntry) -> Self {
         self.secret_entry = Some(secret_entry);
         self
@@ -253,6 +301,30 @@ impl Faculty for WorkspaceDispatch {
             .unwrap_or(tool.input_schema)
     }
 
+    fn prepare_host_input(&self, name: &str, arguments: Bytes) -> Result<Option<mcp::HostInput<'_>>> {
+        if name != "habit_add" { return Ok(None); }
+        let selected: SelectedArguments = mcp::decode_arguments(arguments)?;
+        let Some(add) = faculties::habits::mcp::ScriptPath::from_arguments(selected.arguments)? else {
+            return Ok(None);
+        };
+        let workspace = self.resolve_workspace(selected.workspace)?;
+        self.verify_signer()?;
+        if !workspace.routes.contains_key(&faculties::schemas::habit::DEFAULT_SCOPE_ID) {
+            return Err(mcp::invalid_arguments("workspace collection role habit is unconfigured"));
+        }
+        Ok(Some(mcp::HostInput {
+            path: add.path().to_owned(),
+            finish: Box::new(move |bytes, out| {
+                if self.resolve_workspace(workspace.id)? != workspace {
+                    bail!("workspace changed while awaiting host input; Habit was not added");
+                }
+                let owner = self.workspace_owner(&workspace)?;
+                let habits = faculties::habits::Habits::with_storage(owner.storage.clone());
+                add.publish(&habits, bytes, out)
+            }),
+        }))
+    }
+
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         if name == LIST.name {
             #[derive(Deserialize)]
@@ -309,29 +381,7 @@ impl Faculty for WorkspaceDispatch {
                 mcp::invalid_arguments("local import requires one exact workspace ID and optional previous_import receipt ID; invalid arguments")
             } else { error }
         })?;
-        let view = (self.config)().map_err(|_| {
-            anyhow::anyhow!("node configuration is unavailable; native data recovery is required")
-        })?;
-        // Config text handles are bearer capabilities, not diagnostic detail.
-        let resolved = view
-            .workspace(selected.workspace)
-            .map_err(|error| anyhow::anyhow!(error.to_string()));
-        // IDs are opaque: native annotation can change the value under an
-        // existing ID. Reuse only an owner for this exact observed value.
-        let unchanged = matches!(&resolved, Ok(Some(binding))
-            if self.owners.borrow().get(&selected.workspace).is_some_and(|owner| owner.binding == *binding));
-        if !unchanged {
-            if let Some(owner) = self.owners.borrow_mut().remove(&selected.workspace) {
-                owner
-                    .catalog
-                    .close()
-                    .context("close replaced workspace owner")?;
-            }
-        }
-        self.retire(&view, Some(selected.workspace))?;
-        let workspace = resolved?.ok_or_else(|| {
-            mcp::invalid_arguments("unknown, removed, or superseded workspace binding; call list_workspaces and explicitly choose a current ID")
-        })?;
+        let workspace = self.resolve_workspace(selected.workspace)?;
         if (name == ENTER_LOCAL.name || name == IMPORT_LOCAL.name)
             && !workspace
                 .routes
@@ -341,19 +391,7 @@ impl Faculty for WorkspaceDispatch {
                 "workspace collection role secrets is unconfigured; no local entry was requested",
             ));
         }
-        // Even a tool without a storage entrypoint must not run under a
-        // silently replaced binding. Storage repeats this at its own opening
-        // boundary, so a replacement between these checks cannot retarget it.
-        let signer = triblespace::core::signing_key_file::load_existing(&self.node.key)
-            .context("load explicitly selected workspace signing identity")?;
-        if signer.verifying_key().to_bytes() != self.node.signer {
-            bail!("workspace signing identity changed; configure and select a new binding");
-        }
-        let mut owners = self.owners.borrow_mut();
-        if let std::collections::btree_map::Entry::Vacant(entry) = owners.entry(workspace.id) {
-            entry.insert(self.open(workspace.clone())?);
-        }
-        let owner = &owners[&workspace.id];
+        let owner = self.workspace_owner(&workspace)?;
         if name == IMPORT_LOCAL.name {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
