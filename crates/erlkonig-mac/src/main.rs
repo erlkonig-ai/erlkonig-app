@@ -15,6 +15,9 @@ mod login_menu;
 mod alert;
 
 #[cfg(target_os = "macos")]
+mod entry_form;
+
+#[cfg(target_os = "macos")]
 mod protected_access;
 #[cfg(target_os = "macos")]
 mod local_import;

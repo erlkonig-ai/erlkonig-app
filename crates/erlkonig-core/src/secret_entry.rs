@@ -160,7 +160,9 @@ pub struct SecretEntry {
 }
 
 impl SecretEntry {
-    pub(crate) fn request(&self, request: EntryRequest) -> Result<EntryAnswer> {
+    /// Submit presentation metadata to the native UI. Values return only to this
+    /// in-process caller; this method is never a model-facing tool.
+    pub fn request(&self, request: EntryRequest) -> Result<EntryAnswer> {
         let (reply, receiver) = mpsc::sync_channel(1);
         let deadline = Instant::now() + Duration::from_secs(120);
         {

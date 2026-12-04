@@ -1,0 +1,563 @@
+//! Native local entry. Only the returned zeroizing buffers leave this modal;
+//! no clipboard reads, logging, storage handles or grants belong to this view.
+
+use block2::RcBlock;
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
+};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSButton, NSColor, NSFont, NSMenu,
+    NSMenuItem, NSModalPanelRunLoopMode, NSPopUpButton, NSScrollView, NSSecureTextField,
+    NSTextField, NSView,
+};
+use objc2_foundation::{
+    NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSTimer,
+};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use zeroize::Zeroizing;
+
+// Presentation only. Durable field identity and roles stay in Secrets; this
+// view preserves requested row order and appends the person's extra rows.
+pub(crate) struct Field {
+    pub name: String,
+    pub kind: String,
+    pub concealed: bool,
+    pub required: bool,
+}
+
+pub(crate) struct Value {
+    pub name: Zeroizing<String>,
+    pub concealed: bool,
+    pub value: Zeroizing<String>,
+}
+
+pub(crate) struct Form<'a> {
+    pub title: &'a str,
+    pub purpose: &'a str,
+    pub destination: &'a str,
+    pub destination_detail: &'a str,
+    pub fields: Vec<Field>,
+    pub allow_add: bool,
+}
+
+/// The tray app has no Edit menu. AppKit's responder chain already knows how
+/// to paste into a secure field; give it native key equivalents, for this modal
+/// only. No manual pasteboard access, synthesized text or custom paste handler.
+struct EditingMenu {
+    app: Retained<NSApplication>,
+    previous: Option<Retained<NSMenu>>,
+    menu: Retained<NSMenu>,
+    item: Retained<NSMenuItem>,
+}
+
+impl EditingMenu {
+    fn install(mtm: MainThreadMarker) -> Self {
+        let app = NSApplication::sharedApplication(mtm);
+        let previous = app.mainMenu();
+        let menu = previous.clone().unwrap_or_else(|| NSMenu::new(mtm));
+        let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Edit"));
+        for (title, action, key) in [
+            ("Undo", sel!(undo:), "z"),
+            ("Cut", sel!(cut:), "x"),
+            ("Copy", sel!(copy:), "c"),
+            ("Paste", sel!(paste:), "v"),
+            ("Select All", sel!(selectAll:), "a"),
+        ] {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(action),
+                    &NSString::from_str(key),
+                )
+            };
+            edit.addItem(&item); // nil target: the native first responder.
+        }
+        let item = NSMenuItem::new(mtm);
+        item.setTitle(&NSString::from_str("Edit"));
+        item.setSubmenu(Some(&edit));
+        menu.addItem(&item);
+        app.setMainMenu(Some(&menu));
+        Self {
+            app,
+            previous,
+            menu,
+            item,
+        }
+    }
+}
+
+impl Drop for EditingMenu {
+    fn drop(&mut self) {
+        self.menu.removeItem(&self.item);
+        self.app.setMainMenu(self.previous.as_deref());
+    }
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+}
+
+const WIDTH: f64 = 420.0;
+const ROW_HEIGHT: f64 = 68.0;
+
+struct Row {
+    name: Retained<NSTextField>,
+    kind: Retained<NSTextField>,
+    choice: Option<Retained<NSPopUpButton>>,
+    remove: Option<Retained<NSButton>>,
+    input: Retained<NSTextField>,
+    concealed: bool,
+    required: bool,
+}
+
+impl Drop for Row {
+    fn drop(&mut self) {
+        self.input.setStringValue(&NSString::from_str(""));
+        self.name.setStringValue(&NSString::from_str(""));
+    }
+}
+
+struct FormState {
+    rows: RefCell<Vec<Row>>,
+    document: Retained<NSView>,
+    error: Retained<NSTextField>,
+    add: Retained<NSButton>,
+    save: Retained<NSButton>,
+    cancel: Retained<NSButton>,
+}
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    struct FormDocument;
+    unsafe impl NSObjectProtocol for FormDocument {}
+    impl FormDocument {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool { true }
+    }
+);
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = FormState]
+    struct FormController;
+    unsafe impl NSObjectProtocol for FormController {}
+    impl FormController {
+        #[unsafe(method(addField:))]
+        fn add_field(&self, _: &NSButton) {
+            let row = self.make_row(Field { name: String::new(), kind: "Secret".into(), concealed: true, required: false }, true);
+            let focus = row.name.clone();
+            self.ivars().rows.borrow_mut().push(row);
+            self.relayout();
+            focus.scrollRectToVisible(focus.bounds());
+            if let Some(window) = focus.window() { window.makeFirstResponder(Some(&focus)); }
+            self.ivars().error.setStringValue(&NSString::from_str(""));
+        }
+
+        #[unsafe(method(removeField:))]
+        fn remove_field(&self, sender: &NSButton) {
+            let mut rows = self.ivars().rows.borrow_mut();
+            let index = sender.tag() as usize;
+            if index >= rows.len() || rows[index].remove.is_none() { return; }
+            // End field editing before removing its view from the responder chain.
+            if let Some(window) = sender.window() { window.makeFirstResponder(Some(&self.ivars().add)); }
+            let row = rows.remove(index);
+            row.name.removeFromSuperview();
+            row.kind.removeFromSuperview();
+            row.input.removeFromSuperview();
+            if let Some(choice) = &row.choice { choice.removeFromSuperview(); }
+            if let Some(remove) = &row.remove { remove.removeFromSuperview(); }
+            drop(row);
+            drop(rows);
+            self.relayout();
+        }
+
+        #[unsafe(method(changeKind:))]
+        fn change_kind(&self, sender: &NSPopUpButton) {
+            let mut rows = self.ivars().rows.borrow_mut();
+            let Some(row) = rows.get_mut(sender.tag() as usize) else { return; };
+            let concealed = sender.indexOfSelectedItem() == 0;
+            if row.concealed == concealed { return; }
+            if let Some(window) = sender.window() { window.makeFirstResponder(Some(sender)); }
+            let input = value_field(self.mtm(), concealed);
+            input.setStringValue(&row.input.stringValue());
+            row.input.setStringValue(&NSString::from_str(""));
+            row.input.removeFromSuperview();
+            row.input = input;
+            row.concealed = concealed;
+            self.ivars().document.addSubview(&row.input);
+            drop(rows);
+            self.relayout();
+        }
+
+        #[unsafe(method(saveEntry:))]
+        fn save_entry(&self, _: &NSButton) {
+            let rows = self.ivars().rows.borrow();
+            for row in rows.iter() {
+                // Error text is static: values and user-supplied names are never
+                // copied into validation messages or diagnostic output.
+                let missing_name = row.name.stringValue().to_string().trim().is_empty();
+                let missing_value = row.required && row.input.stringValue().length() == 0;
+                if missing_name || missing_value {
+                    self.ivars().error.setStringValue(&NSString::from_str(if missing_name {
+                        "Give each added field a name."
+                    } else { "Fill in the required fields." }));
+                    let focus = if missing_name { &row.name } else { &row.input };
+                    focus.scrollRectToVisible(focus.bounds());
+                    if let Some(window) = focus.window() { window.makeFirstResponder(Some(focus)); }
+                    return;
+                }
+            }
+            NSApplication::sharedApplication(self.mtm()).stopModalWithCode(NSAlertFirstButtonReturn);
+        }
+    }
+);
+
+fn value_field(mtm: MainThreadMarker, concealed: bool) -> Retained<NSTextField> {
+    if concealed {
+        NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), rect(0.0, 0.0, WIDTH, 24.0))
+            .into_super()
+    } else {
+        NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(0.0, 0.0, WIDTH, 24.0))
+    }
+}
+
+impl FormController {
+    fn make_row(&self, field: Field, extra: bool) -> Row {
+        let mtm = self.mtm();
+        let name = if extra {
+            let name =
+                NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(0.0, 0.0, 250.0, 24.0));
+            name.setPlaceholderString(Some(&NSString::from_str("Field name")));
+            name
+        } else {
+            NSTextField::labelWithString(&NSString::from_str(&field.name), mtm)
+        };
+        name.setToolTip(Some(&NSString::from_str(&field.name)));
+        let kind = NSTextField::labelWithString(
+            &NSString::from_str(&format!(
+                "{}{}",
+                field.kind,
+                if field.required { " · Required" } else { "" }
+            )),
+            mtm,
+        );
+        kind.setFont(Some(&NSFont::systemFontOfSize(
+            NSFont::smallSystemFontSize(),
+        )));
+        kind.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let choice = extra.then(|| {
+            let choice = NSPopUpButton::initWithFrame_pullsDown(
+                NSPopUpButton::alloc(mtm),
+                rect(0.0, 0.0, 100.0, 26.0),
+                false,
+            );
+            choice.addItemWithTitle(&NSString::from_str("Secret"));
+            choice.addItemWithTitle(&NSString::from_str("Text"));
+            unsafe {
+                choice.setTarget(Some(self));
+                choice.setAction(Some(sel!(changeKind:)));
+            }
+            choice
+        });
+        let remove = extra.then(|| unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("−"),
+                Some(self),
+                Some(sel!(removeField:)),
+                mtm,
+            )
+        });
+        if let Some(remove) = &remove {
+            remove.setToolTip(Some(&NSString::from_str("Remove this field")));
+        }
+        let input = value_field(mtm, field.concealed);
+        input.setToolTip(Some(&NSString::from_str(&field.name)));
+        let row = Row {
+            name,
+            kind,
+            choice,
+            remove,
+            input,
+            concealed: field.concealed,
+            required: field.required,
+        };
+        let document = &self.ivars().document;
+        document.addSubview(&row.name);
+        document.addSubview(&row.input);
+        if let Some(choice) = &row.choice {
+            document.addSubview(choice);
+        } else {
+            document.addSubview(&row.kind);
+        }
+        if let Some(remove) = &row.remove {
+            document.addSubview(remove);
+        }
+        row
+    }
+
+    fn relayout(&self) {
+        let rows = self.ivars().rows.borrow();
+        self.ivars()
+            .document
+            .setFrameSize(NSSize::new(WIDTH, rows.len() as f64 * ROW_HEIGHT));
+        let mut keys: Vec<&NSView> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let y = i as f64 * ROW_HEIGHT + 2.0;
+            row.name.setFrame(rect(
+                0.0,
+                y,
+                if row.choice.is_some() { 250.0 } else { 270.0 },
+                24.0,
+            ));
+            row.kind.setFrame(rect(275.0, y + 2.0, 145.0, 20.0));
+            row.input.setFrame(rect(0.0, y + 28.0, WIDTH, 24.0));
+            if let Some(choice) = &row.choice {
+                choice.setFrame(rect(260.0, y, 108.0, 26.0));
+                choice.setTag(i as isize);
+                keys.push(&row.name);
+                keys.push(choice);
+            }
+            keys.push(&row.input);
+            if let Some(remove) = &row.remove {
+                remove.setFrame(rect(380.0, y, 40.0, 24.0));
+                remove.setTag(i as isize);
+                keys.push(remove);
+            }
+        }
+        if !self.ivars().add.isHidden() {
+            keys.push(&self.ivars().add);
+        }
+        keys.push(&self.ivars().save);
+        keys.push(&self.ivars().cancel);
+        for i in 0..keys.len() {
+            unsafe {
+                keys[i].setNextKeyView(Some(keys[(i + 1) % keys.len()]));
+            }
+        }
+    }
+}
+
+pub(crate) fn show(
+    mtm: MainThreadMarker,
+    form: Form<'_>,
+    cancelled: impl Fn() -> bool + 'static,
+    terminate: &Arc<AtomicBool>,
+) -> Option<Vec<Value>> {
+    if cancelled() || terminate.load(Ordering::Relaxed) {
+        return None;
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    let _editing = EditingMenu::install(mtm);
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(form.title));
+    alert.setInformativeText(&NSString::from_str(form.purpose));
+    let save = alert.addButtonWithTitle(&NSString::from_str("Save"));
+    let cancel = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+    let height = (form.fields.len() as f64 * ROW_HEIGHT
+        + if form.allow_add { ROW_HEIGHT } else { 0.0 })
+    .clamp(68.0, 340.0);
+    let accessory = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        rect(0.0, 0.0, WIDTH + 20.0, height + 80.0),
+    );
+    let scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        rect(0.0, 80.0, WIDTH + 20.0, height),
+    );
+    scroll.setHasVerticalScroller(true);
+    scroll.setAutohidesScrollers(true);
+    scroll.setDrawsBackground(false);
+    let document: Retained<FormDocument> = unsafe {
+        msg_send![FormDocument::alloc(mtm), initWithFrame: rect(0.0, 0.0, WIDTH, height)]
+    };
+    scroll.setDocumentView(Some(&document));
+    accessory.addSubview(&scroll);
+    let destination = NSTextField::labelWithString(&NSString::from_str(form.destination), mtm);
+    destination.setFrame(rect(0.0, 8.0, WIDTH, 20.0));
+    destination.setToolTip(Some(&NSString::from_str(form.destination_detail)));
+    destination.setFont(Some(&NSFont::systemFontOfSize(
+        NSFont::smallSystemFontSize(),
+    )));
+    destination.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    accessory.addSubview(&destination);
+    let error = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+    error.setFrame(rect(125.0, 42.0, WIDTH - 125.0, 22.0));
+    error.setTextColor(Some(&NSColor::systemRedColor()));
+    accessory.addSubview(&error);
+    let add = unsafe {
+        NSButton::buttonWithTitle_target_action(&NSString::from_str("Add field"), None, None, mtm)
+    };
+    add.setFrame(rect(0.0, 40.0, 112.0, 28.0));
+    add.setHidden(!form.allow_add);
+    accessory.addSubview(&add);
+    let this = FormController::alloc(mtm).set_ivars(FormState {
+        rows: RefCell::new(Vec::new()),
+        document: document.into_super(),
+        error,
+        add,
+        save,
+        cancel,
+    });
+    let controller: Retained<FormController> = unsafe { msg_send![super(this), init] };
+    unsafe {
+        controller.ivars().add.setTarget(Some(&controller));
+        controller.ivars().add.setAction(Some(sel!(addField:)));
+        controller.ivars().save.setTarget(Some(&controller));
+        controller.ivars().save.setAction(Some(sel!(saveEntry:)));
+    }
+    for field in form.fields {
+        let row = controller.make_row(field, false);
+        controller.ivars().rows.borrow_mut().push(row);
+    }
+    controller.relayout();
+    alert.setAccessoryView(Some(&accessory));
+    let window = alert.window();
+    if let Some(row) = controller.ivars().rows.borrow().first() {
+        window.setInitialFirstResponder(Some(&row.input));
+    }
+    let cancelled = Arc::new(cancelled);
+    let check = cancelled.clone();
+    let stopping = terminate.clone();
+    let callback = RcBlock::new(move |_: std::ptr::NonNull<NSTimer>| {
+        if check() || stopping.load(Ordering::Relaxed) {
+            if let Some(mtm) = MainThreadMarker::new() {
+                NSApplication::sharedApplication(mtm).abortModal();
+            }
+        }
+    });
+    let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(0.1, true, &callback) };
+    unsafe {
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSModalPanelRunLoopMode);
+    }
+    let response = alert.runModal();
+    timer.invalidate();
+    // Commit the active field editor before taking values, then end its lifetime.
+    window.makeFirstResponder(None);
+    let values = (response == NSAlertFirstButtonReturn
+        && !cancelled()
+        && !terminate.load(Ordering::Relaxed))
+    .then(|| {
+        controller
+            .ivars()
+            .rows
+            .borrow()
+            .iter()
+            .map(|row| Value {
+                name: Zeroizing::new(row.name.stringValue().to_string()),
+                concealed: row.concealed,
+                value: Zeroizing::new(row.input.stringValue().to_string()),
+            })
+            .collect()
+    });
+    controller.ivars().rows.borrow_mut().clear();
+    window.orderOut(None);
+    // AppKit/field-editor copies are not guaranteed erased by clearing controls.
+    values
+}
+
+pub(crate) fn enter(
+    mtm: MainThreadMarker,
+    prompt: &erlkonig_core::secret_entry::SecretPrompt,
+    terminate: &Arc<AtomicBool>,
+) -> erlkonig_core::secret_entry::EntryAnswer {
+    use erlkonig_core::secret_entry::{EntryAnswer, EntryKind, EntryValue};
+    let request = &prompt.request;
+    let login = request.kind == EntryKind::Login;
+    let mut fields = Vec::new();
+    if login {
+        fields.push(Field {
+            name: "Username or email".into(),
+            kind: "Text".into(),
+            concealed: false,
+            required: true,
+        });
+    }
+    fields.push(Field {
+        name: if login { "Password" } else { "Secret value" }.into(),
+        kind: "Secret".into(),
+        concealed: true,
+        required: true,
+    });
+    let destination = format!(
+        "{} · {}",
+        crate::protected_access::bounded_label(&request.workspace_label),
+        if request.protected {
+            "Passphrase protected"
+        } else {
+            "Encrypted vault"
+        }
+    );
+    let detail = format!(
+        "Workspace: {}\nService: {}\nNo sharing grants are created.",
+        request.workspace, request.service
+    );
+    let title = crate::protected_access::bounded_label(&request.name);
+    let purpose = format!(
+        "Save {} for {}.",
+        if login { "a login" } else { "a secret" },
+        crate::protected_access::bounded_label(&request.service)
+    );
+    let answer = match crate::entry_form::show(
+        mtm,
+        Form {
+            title: &title,
+            purpose: &purpose,
+            destination: &destination,
+            destination_detail: &detail,
+            fields,
+            allow_add: false,
+        },
+        prompt.cancellation_check(),
+        terminate,
+    ) {
+        Some(values) => {
+            let mut values = values.into_iter();
+            if login {
+                let username = values.next().expect("login username control");
+                let password = values.next().expect("login password control");
+                EntryAnswer::Submit(EntryValue::login(username.value, password.value))
+            } else {
+                EntryAnswer::Submit(EntryValue::secret(
+                    values.next().expect("secret control").value,
+                ))
+            }
+        }
+        None => EntryAnswer::Cancelled,
+    };
+    if request.protected {
+        if let EntryAnswer::Submit(value) = answer {
+            let detail = format!(
+                "Workspace: {}\nSecret: {}\n\nChoose a strong independent app passphrase, not your Mac login password. Enter it locally for each requested read.\n\nKeep it safely: losing it means losing access. Touch ID recovery is not configured. Cancel saves nothing.",
+                crate::protected_access::bounded_label(&request.workspace_label),
+                crate::protected_access::bounded_label(&request.name),
+            );
+            match crate::protected_access::passphrase(
+                mtm,
+                "Protect a local secret",
+                &detail,
+                true,
+                prompt.cancellation_check(),
+                terminate,
+            ) {
+                Ok(password) => EntryAnswer::Submit(value.with_protection(password)),
+                Err(_) => EntryAnswer::Cancelled,
+            }
+        } else {
+            answer
+        }
+    } else {
+        answer
+    }
+}
