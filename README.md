@@ -117,8 +117,11 @@ in the name. The local launcher passes `--profile NAME` to `delivery-bind`.
 The original policy continues to use the node directory. Configure each
 recipient once, with its authorized workspace, receipt route and existing Orient
 owner directory. The credential issued to a provider resolves its recipient.
-The node checks active grants while providers are idle and releases the
-corresponding owner when the grant rotates or a pause file appears.
+The running node discovers complete profiles through its grant refresh. A
+profile without a policy does not grant delivery. Removing, pausing or rotating
+a profile stops its delivery, including idle owners. If more than one profile
+names a recipient, the node suspends delivery to that recipient until the
+duplicate is removed.
 
 Keep the original `owner_dir` for a recipient when moving its policy. It
 contains outstanding offers as well as the owner lock. Reconcile held offers
@@ -153,11 +156,22 @@ For `provider: "codex-app-server"`, set `adapter` to an absolute path to the
 trusted provider script and omit `--credential-file` from `delivery-bind`.
 The node sends a fresh durable claim to the adapter's `deliver` operation.
 It confirms receipt only after an acknowledgement names the same delivery
-and binding and includes an accepted native turn ID. Recovery uses `lookup`
-for a previously offered ID. Missing or uncertain acceptance keeps the
-original claim held. Changing the signing identity, workspace, receipt
-collection, provider, or other local policy requires an explicit new grant
-against the predecessor ID after the owner reopens its policy.
+and binding and includes an accepted native turn ID. A matching `pending`
+acknowledgement leaves the offer in its original ledger and starts a bounded
+series of `lookup` calls. Reopening the owner also uses `lookup` for held
+offers. Lookup requests omit the report. Missing or uncertain acceptance keeps
+the original claim held.
+
+A grant explicitly replacing a binding may reconcile that binding's exact
+offer if both grants bind the same provisioned profile and adapter bytes.
+These lookups carry the original address and `predecessor: true`. An accepted
+acknowledgement settles the original receipt. A capable adapter may return
+`not_submitted` on this path only when it has durably fenced the original
+attempt before handoff. That withdraws the offer and lets the successor select
+the still-unpresented events. An adapter that only recognizes current-binding
+lookups leaves predecessor offers held. Changing the signing identity, workspace,
+receipt collection, provider, or other local policy requires an explicit new
+grant against the predecessor ID.
 
 A terminal Codex delivery failure raises the ordinary attention indicator and
 keeps its original error in status details for the lifetime of that owner.

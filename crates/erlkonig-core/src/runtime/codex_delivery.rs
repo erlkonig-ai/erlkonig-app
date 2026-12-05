@@ -15,11 +15,7 @@ use std::{
     },
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender},
-    },
+    sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::{Duration, Instant},
 };
@@ -29,20 +25,23 @@ use faculties::{
     mcp::delivery::{Binding, DeliveryAuthority},
     orient::{
         delivery::{self, ClaimedReport, ClaimedTransport, OwnerCancel, OwnerLock},
-        ledger::DeliveryLedger,
+        ledger::{DeliveryEntry, DeliveryLedger},
     },
 };
 use serde::{Deserialize, Serialize};
 use triblespace::core::id::Id;
 use zeroize::Zeroizing;
 
-use super::delivery_policy::Provisioned;
+use super::{
+    delivery_authority::NodeDeliveryAuthority,
+    delivery_policy::{Provisioned, adapter_digest},
+};
 
 const MAX_REPORT: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024;
 const ADAPTER_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(25);
-const AUTHORITY_POLL: Duration = Duration::from_millis(250);
+const LOOKUP_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
@@ -54,6 +53,7 @@ enum Action {
 enum Acknowledgement {
     Accepted,
     NotSubmitted,
+    Pending,
     Held,
 }
 
@@ -66,10 +66,17 @@ struct Request<'a> {
     run: Option<String>,
     conversation: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    predecessor: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     report: Option<&'a str>,
 }
 
-fn request(binding: &Binding, delivery: Id, report: Option<&str>) -> Result<Zeroizing<Vec<u8>>> {
+fn request(
+    binding: &Binding,
+    delivery: Id,
+    report: Option<&str>,
+    predecessor: bool,
+) -> Result<Zeroizing<Vec<u8>>> {
     ensure!(
         !binding.conversation.is_empty()
             && binding.conversation.len() <= 4096
@@ -89,6 +96,7 @@ fn request(binding: &Binding, delivery: Id, report: Option<&str>) -> Result<Zero
         persona: format!("{:x}", binding.persona),
         run: binding.run.map(|id| format!("{id:x}")),
         conversation: &binding.conversation,
+        predecessor: predecessor.then_some(true),
         report,
     })?))
 }
@@ -121,6 +129,7 @@ fn acknowledgement(bytes: &[u8], binding: &Binding, delivery: Id) -> Result<Ackn
             Ok(Acknowledgement::Accepted)
         }
         ("not_submitted", None) => Ok(Acknowledgement::NotSubmitted),
+        ("pending", None) => Ok(Acknowledgement::Pending),
         ("held" | "refused", None) => Ok(Acknowledgement::Held),
         _ => bail!("unrecognized Codex acknowledgement; delivery remains held"),
     }
@@ -154,14 +163,20 @@ struct Adapter {
     cancel: OwnerCancel,
 }
 impl Adapter {
-    fn call(
+    fn call_before(
         &self,
         action: Action,
         binding: &Binding,
         delivery: Id,
         report: Option<&str>,
+        deadline: Instant,
+        predecessor: bool,
     ) -> Result<Acknowledgement> {
-        let input = request(binding, delivery, report)?;
+        ensure!(
+            Instant::now() < deadline,
+            "Codex adapter deadline expired; claim remains held"
+        );
+        let input = request(binding, delivery, report, predecessor)?;
         ensure!(!self.cancel.is_cancelled(), "Codex delivery cancelled");
         ensure!(
             self.path.is_absolute() && self.path.is_file() && self.data_dir.is_absolute(),
@@ -190,7 +205,6 @@ impl Adapter {
             .context("Codex adapter stdout unavailable")?;
         nonblocking(stdin.as_ref().context("Codex adapter stdin unavailable")?)?;
         nonblocking(&stdout)?;
-        let deadline = Instant::now() + ADAPTER_TIMEOUT;
         let mut written = 0;
         let mut output = Zeroizing::new(Vec::new());
         let mut eof = false;
@@ -247,19 +261,48 @@ impl Adapter {
     }
 }
 
-fn dispatch_and_confirm(
-    action: Action,
-    binding: &Binding,
-    delivery: Id,
-    report: Option<&str>,
-    invoke: &mut impl FnMut(Action, &Binding, Id, Option<&str>) -> Result<Acknowledgement>,
-    confirm: &mut impl FnMut(Id) -> Result<()>,
-) -> Result<()> {
-    match invoke(action, binding, delivery, report)? {
-        Acknowledgement::Accepted => confirm(delivery),
+fn resolve_pending(
+    initial: Acknowledgement,
+    cancel: &OwnerCancel,
+    deadline: Instant,
+    mut lookup: impl FnMut(Instant) -> Result<Acknowledgement>,
+) -> Result<Acknowledgement> {
+    let mut status = initial;
+    while status == Acknowledgement::Pending {
+        let next = Instant::now() + LOOKUP_INTERVAL;
+        while Instant::now() < next {
+            ensure!(
+                !cancel.is_cancelled(),
+                "Codex delivery cancelled; claim remains held"
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "Codex delivery still pending; original claim remains held"
+            );
+            thread::sleep(POLL);
+        }
+        ensure!(
+            !cancel.is_cancelled(),
+            "Codex delivery cancelled; claim remains held"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "Codex delivery still pending; original claim remains held"
+        );
+        status = lookup(deadline)?;
+    }
+    Ok(status)
+}
+
+fn require_accepted(result: Acknowledgement) -> Result<()> {
+    match result {
+        Acknowledgement::Accepted => Ok(()),
         Acknowledgement::NotSubmitted => Err(delivery::KnownNotSubmitted.into()),
         Acknowledgement::Held => {
             bail!("Codex did not accept this delivery; original claim remains held")
+        }
+        Acknowledgement::Pending => {
+            bail!("Codex delivery still pending; original claim remains held")
         }
     }
 }
@@ -267,33 +310,31 @@ fn dispatch_and_confirm(
 fn recover(
     ledger: &DeliveryLedger,
     binding: &Binding,
-    invoke: &mut impl FnMut(Action, &Binding, Id, Option<&str>) -> Result<Acknowledgement>,
-    confirm: &mut impl FnMut(Id) -> Result<()>,
+    predecessor: Option<&Binding>,
+    mut reconcile: impl FnMut(&DeliveryEntry) -> Result<()>,
 ) -> Result<()> {
     let unresolved = ledger.unresolved()?;
     ensure!(
-        unresolved.iter().all(|entry| entry.binding == *binding),
+        unresolved.iter().all(|entry| {
+            (entry.binding == *binding || predecessor == Some(&entry.binding))
+                && entry.claim.observer == binding.persona
+        }),
         "another binding has held deliveries; operator reconciliation required"
     );
     for entry in unresolved {
-        dispatch_and_confirm(
-            Action::Lookup,
-            binding,
-            entry.delivery,
-            None,
-            invoke,
-            confirm,
-        )?;
+        reconcile(&entry)?;
     }
     Ok(())
 }
 
 struct Session<'a> {
-    authority: &'a dyn DeliveryAuthority,
+    authority: &'a NodeDeliveryAuthority,
     policy: &'a Provisioned,
     binding: &'a Binding,
     ledger: &'a DeliveryLedger,
     adapter: &'a Adapter,
+    adapter_sha256: Option<String>,
+    predecessor: Option<Binding>,
 }
 impl Session<'_> {
     fn authorized(&self) -> Result<()> {
@@ -302,13 +343,82 @@ impl Session<'_> {
             "Codex delivery cancelled"
         );
         ensure!(
-            self.policy.current()?.map(Binding::from).as_ref() == Some(self.binding),
+            self.authority.authorizes(self.policy, self.binding)?,
             "Codex delivery binding is no longer authorized"
         );
         Ok(())
     }
 
-    fn confirm(&self, id: Id) -> Result<()> {
+    fn check_adapter(&self) -> Result<()> {
+        if let Some(expected) = &self.adapter_sha256 {
+            ensure!(
+                adapter_digest(&self.adapter.path)? == *expected,
+                "Codex adapter identity changed; original claim remains held"
+            );
+        }
+        Ok(())
+    }
+
+    fn call(
+        &self,
+        action: Action,
+        binding: &Binding,
+        id: Id,
+        report: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Acknowledgement> {
+        self.authorized()?;
+        self.check_adapter()?;
+        let predecessor = binding != self.binding;
+        ensure!(
+            !predecessor
+                || (action == Action::Lookup
+                    && report.is_none()
+                    && self.predecessor.as_ref() == Some(binding)),
+            "Codex adapter request does not match the authorized predecessor"
+        );
+        let result =
+            self.adapter
+                .call_before(action, binding, id, report, deadline, predecessor)?;
+        ensure!(
+            !predecessor || result != Acknowledgement::Pending,
+            "Codex predecessor returned pending; original claim remains held"
+        );
+        self.authorized()?;
+        self.check_adapter()?;
+        Ok(result)
+    }
+
+    fn reconcile(
+        &self,
+        action: Action,
+        binding: &Binding,
+        id: Id,
+        report: Option<&str>,
+    ) -> Result<()> {
+        let initial = self.call(
+            action,
+            binding,
+            id,
+            report,
+            Instant::now() + ADAPTER_TIMEOUT,
+        )?;
+        let result = resolve_pending(
+            initial,
+            &self.adapter.cancel,
+            Instant::now() + ADAPTER_TIMEOUT,
+            |deadline| self.call(Action::Lookup, binding, id, None, deadline),
+        )?;
+        let withdrawn = result == Acknowledgement::NotSubmitted
+            && action == Action::Lookup
+            && self.predecessor.as_ref() == Some(binding);
+        if !withdrawn {
+            require_accepted(result)?;
+        }
+        self.confirm(binding, id, withdrawn)
+    }
+
+    fn confirm(&self, offered: &Binding, id: Id, withdrawn: bool) -> Result<()> {
         // Never hold this lock while calling Python: Python owns its final
         // grant recheck/dispatch lock. Here it serializes rebind with receipt.
         let file = OpenOptions::new()
@@ -337,9 +447,23 @@ impl Session<'_> {
             }
         }
         self.authorized()?;
+        self.check_adapter()?;
+        let (adapter, predecessor) = self.policy.adapter_authority(self.binding)?;
+        ensure!(
+            adapter == self.adapter_sha256
+                && ((offered == self.binding && !withdrawn)
+                    || predecessor.as_ref() == Some(offered)),
+            "Codex reconciliation no longer authorized; original claim remains held"
+        );
         let orient = self.authority.open(self.binding)?;
-        self.ledger
-            .settle(self.binding, id, |claim| orient.present(claim))?;
+        if withdrawn {
+            self.ledger.withdraw(offered, id)?;
+        } else {
+            // The ledger uses the predecessor tuple and the original claim.
+            // Orient independently verifies the selected receipt collection.
+            self.ledger
+                .settle(offered, id, |claim| orient.present(claim))?;
+        }
         Ok(())
     }
 }
@@ -357,7 +481,7 @@ struct Transport<'a> {
 impl ClaimedTransport for Transport<'_> {
     fn admit(&mut self, report: &ClaimedReport) -> Result<()> {
         (self.authorized)()?;
-        request(self.binding, report.delivery, Some(&report.report))?;
+        request(self.binding, report.delivery, Some(&report.report), false)?;
         Ok(())
     }
     fn send(&mut self, report: ClaimedReport) -> Result<tokio::sync::oneshot::Receiver<()>> {
@@ -377,13 +501,11 @@ fn dispatch_pending(pending: Receiver<Pending>, session: &Session<'_>) -> Result
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         };
         session.authorized()?;
-        dispatch_and_confirm(
+        session.reconcile(
             Action::Deliver,
             session.binding,
             report.delivery,
             Some(&report.report),
-            &mut |a, b, d, r| session.adapter.call(a, b, d, r),
-            &mut |d| session.confirm(d),
         )?;
         // Only a checked adapter acknowledgement AND the original native
         // receipt settlement can release the owner to select another report.
@@ -392,8 +514,8 @@ fn dispatch_pending(pending: Receiver<Pending>, session: &Session<'_>) -> Result
     Ok(())
 }
 
-fn run_binding(
-    authority: &dyn DeliveryAuthority,
+pub(super) fn run_binding(
+    authority: &NodeDeliveryAuthority,
     policy: &Provisioned,
     binding: &Binding,
     cancel: OwnerCancel,
@@ -408,22 +530,26 @@ fn run_binding(
         data_dir: policy.dir.clone(),
         cancel: cancel.clone(),
     };
+    let (adapter_sha256, predecessor) = policy.adapter_authority(binding)?;
     let session = Session {
         authority,
         policy,
         binding,
         ledger: &ledger,
         adapter: &adapter,
+        adapter_sha256,
+        predecessor,
     };
     {
         let _owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
         session.authorized()?;
-        recover(
-            &ledger,
-            binding,
-            &mut |a, b, d, r| adapter.call(a, b, d, r),
-            &mut |d| session.confirm(d),
-        )?;
+        recover(&ledger, binding, session.predecessor.as_ref(), |entry| {
+            ensure!(
+                entry.claim.collection.raw == policy.receipt_root,
+                "held Codex delivery belongs to another receipt collection"
+            );
+            session.reconcile(Action::Lookup, &entry.binding, entry.delivery, None)
+        })?;
     }
     // The native API acquires the same owner lock itself. A competing owner
     // winning this handoff only causes OwnerBusy, never parallel dispatch.
@@ -479,67 +605,6 @@ fn run_binding(
             .map_err(|_| anyhow::anyhow!("Codex dispatch worker panicked"))??;
         outcome.map(|_| ())
     })
-}
-
-/// Runtime starts this once and must cancel/join it before closing storage.
-/// An absent grant is idle, so its first binding needs no node restart.
-pub(super) fn run(
-    authority: Arc<dyn DeliveryAuthority>,
-    policy: Arc<Provisioned>,
-    cancel: OwnerCancel,
-) -> Result<()> {
-    while !cancel.is_cancelled() {
-        let Some(identity) = policy.current()? else {
-            thread::sleep(AUTHORITY_POLL);
-            continue;
-        };
-        let binding = Binding::from(identity.clone());
-        let inner = OwnerCancel::new();
-        let finished = AtomicBool::new(false);
-        let changed = AtomicBool::new(false);
-        let (outcome, watched) = thread::scope(|scope| {
-            let watcher = scope.spawn(|| -> Result<()> {
-                while !finished.load(Ordering::Acquire) {
-                    let current = match policy.current() {
-                        Ok(current) => current,
-                        Err(error) => {
-                            inner.cancel();
-                            return Err(error);
-                        }
-                    };
-                    if cancel.is_cancelled() || current.as_ref() != Some(&identity) {
-                        changed.store(true, Ordering::Release);
-                        inner.cancel();
-                        break;
-                    }
-                    thread::sleep(AUTHORITY_POLL);
-                }
-                Ok(())
-            });
-            struct Finish<'a>(&'a AtomicBool);
-            impl Drop for Finish<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
-                }
-            }
-            let finish = Finish(&finished);
-            let outcome = run_binding(authority.as_ref(), &policy, &binding, inner.clone());
-            drop(finish);
-            let watched = watcher
-                .join()
-                .map_err(|_| anyhow::anyhow!("Codex authority monitor panicked"))?;
-            Ok::<_, anyhow::Error>((outcome, watched))
-        })?;
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        watched?;
-        if changed.load(Ordering::Acquire) {
-            continue;
-        }
-        outcome?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

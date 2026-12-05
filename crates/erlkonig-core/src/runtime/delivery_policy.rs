@@ -3,9 +3,11 @@
 use super::delivery_authority::{DeliveryCredential, DeliveryIdentity};
 use crate::{local_files::LocalFile, status::write_atomic};
 use anyhow::{Context, Result, bail, ensure};
+use faculties::mcp::delivery::Binding;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     io::Write,
@@ -39,7 +41,7 @@ fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Strin
     String::deserialize(d).map(Some)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
     policy_sha256: String,
@@ -50,6 +52,25 @@ struct Grant {
     run: Option<String>,
     conversation: String,
     credential_digest: Option<String>,
+}
+
+/// Optional attestation for a Codex binding. Keyed by the newly granted ID so
+/// a failed grant publication cannot authorize recovery. The legacy grant and
+/// adapter requests retain their existing formats.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdapterGrant {
+    binding: String,
+    policy_sha256: String,
+    profile_dir: PathBuf,
+    adapter_sha256: String,
+    predecessor: Option<Grant>,
+}
+
+pub(super) fn adapter_digest(path: &Path) -> Result<String> {
+    let path = fs::canonicalize(path)?;
+    let bytes = LocalFile::open(&path)?.read(2 * 1024 * 1024)?;
+    Ok(hex::encode(Sha256::digest(&*bytes)))
 }
 
 fn id(s: &str) -> Result<Id> {
@@ -94,6 +115,7 @@ fn profile_dir(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(profile)
 }
 
+#[derive(Debug, Eq, PartialEq)]
 pub(super) struct Provisioned {
     pub(super) dir: PathBuf,
     digest: [u8; 32],
@@ -107,27 +129,52 @@ pub(super) struct Provisioned {
 }
 
 impl Provisioned {
-    pub(super) fn load_all(dir: &Path, signer: [u8; 32]) -> Result<Vec<Self>> {
-        let mut policies: Vec<_> = Self::load(dir, Some(signer))?.into_iter().collect();
-        let profiles = dir.join(PROFILES);
-        if present(&profiles)? {
-            private_dir(&profiles)?;
-            for entry in fs::read_dir(profiles)? {
-                let name = entry?.file_name();
-                let path =
-                    profile_dir(dir, name.to_str().context("invalid delivery profile name")?)?;
-                let policy =
-                    Self::load(&path, Some(signer))?.context("missing local profile policy")?;
-                ensure!(
-                    !policies
-                        .iter()
-                        .any(|existing| existing.persona == policy.persona),
-                    "multiple local delivery profiles for the same recipient"
-                );
-                policies.push(policy);
+    pub(super) fn discover(dir: &Path, signer: [u8; 32]) -> (Vec<Self>, Vec<String>) {
+        let mut policies = BTreeMap::new();
+        let mut duplicates = BTreeSet::new();
+        let mut problems = Vec::new();
+        let mut add = |policy: Result<Option<Self>>| match policy {
+            Ok(Some(policy)) => {
+                let persona = policy.persona;
+                if policies.insert(persona, policy).is_some() {
+                    duplicates.insert(persona);
+                }
             }
+            Ok(None) => {}
+            Err(error) => problems.push(format!("Delivery profile refresh: {error:#}")),
+        };
+        add(Self::load(dir, Some(signer)));
+        let profiles = dir.join(PROFILES);
+        let entries = (|| {
+            if !present(&profiles)? {
+                return Ok(None);
+            }
+            private_dir(&profiles)?;
+            Ok(Some(fs::read_dir(&profiles)?))
+        })();
+        match entries {
+            Ok(Some(entries)) => {
+                for entry in entries {
+                    add((|| {
+                        let name = entry?.file_name();
+                        let name = name.to_str().context("invalid delivery profile name")?;
+                        let path = profile_dir(dir, name)?;
+                        Self::load(&path, Some(signer))
+                    })());
+                }
+            }
+            Ok(None) => {}
+            Err(error) => add(Err(error)),
         }
-        Ok(policies)
+        for persona in duplicates {
+            policies.remove(&persona);
+            problems.push(format!(
+                "Multiple local delivery profiles for recipient {persona:x}"
+            ));
+        }
+        problems.sort();
+        problems.dedup();
+        (policies.into_values().collect(), problems)
     }
 
     pub(super) fn load(dir: &Path, signer: Option<[u8; 32]>) -> Result<Option<Self>> {
@@ -262,6 +309,52 @@ impl Provisioned {
         Ok(Some(self.identity(g)?))
     }
 
+    fn adapter_grant_path(&self, binding: Id) -> PathBuf {
+        self.dir.join(format!("delivery-adapter-{binding:x}.json"))
+    }
+
+    fn adapter_grant(&self, binding: Id) -> Result<Option<AdapterGrant>> {
+        let path = self.adapter_grant_path(binding);
+        if !present(&path)? {
+            return Ok(None);
+        }
+        let bytes = LocalFile::open(&path)?.require_private()?.read(MAX_FILE)?;
+        let grant: AdapterGrant = serde_json::from_slice(&bytes)?;
+        ensure!(
+            grant.binding == format!("{binding:x}")
+                && grant.policy_sha256 == hex::encode(self.digest)
+                && grant.profile_dir == self.dir,
+            "Codex adapter attestation does not match the binding and policy"
+        );
+        Ok(Some(grant))
+    }
+
+    pub(super) fn adapter_authority(
+        &self,
+        binding: &Binding,
+    ) -> Result<(Option<String>, Option<Binding>)> {
+        let Some(grant) = self.adapter_grant(binding.id)? else {
+            // Previously provisioned same-binding recovery remains supported.
+            return Ok((None, None));
+        };
+        let predecessor = grant
+            .predecessor
+            .map(|previous| -> Result<_> {
+                ensure!(
+                    self.authorized(&previous)? && previous.credential_digest.is_none(),
+                    "Codex predecessor belongs to another delivery policy"
+                );
+                let previous = Binding::from(self.identity(previous)?);
+                ensure!(
+                    previous.id != binding.id,
+                    "Codex predecessor repeats the active binding"
+                );
+                Ok(previous)
+            })
+            .transpose()?;
+        Ok((Some(grant.adapter_sha256), predecessor))
+    }
+
     fn bind(
         &self,
         conversation: &str,
@@ -294,7 +387,7 @@ impl Provisioned {
             old.as_ref().map(|g| id(&g.binding)).transpose()? == replaces,
             "delivery binding predecessor mismatch"
         );
-        let binding = match old {
+        let binding = match &old {
             Some(grant)
                 if self.authorized(&grant)?
                     && grant.run.as_deref().map(id).transpose()? == run
@@ -327,6 +420,31 @@ impl Provisioned {
             f.write_all(token.secret().as_bytes())?;
             f.sync_all()?;
             fs::File::open(output.parent().context("missing credential parent")?)?.sync_all()?;
+        }
+        ensure!(self.active()?, "delivery is paused");
+        if let Some(adapter) = &self.adapter
+            && replaces != Some(binding)
+        {
+            let adapter_sha256 = adapter_digest(adapter)?;
+            let previous = match (old, replaces) {
+                (Some(old), Some(previous)) if self.authorized(&old)? => self
+                    .adapter_grant(previous)?
+                    .filter(|proof| proof.adapter_sha256 == adapter_sha256)
+                    .map(|_| old),
+                _ => None,
+            };
+            let attestation = AdapterGrant {
+                binding: format!("{binding:x}"),
+                policy_sha256: hex::encode(self.digest),
+                profile_dir: self.dir.clone(),
+                adapter_sha256,
+                predecessor: previous,
+            };
+            write_atomic(
+                &self.adapter_grant_path(binding),
+                &serde_json::to_vec(&attestation)?,
+            )?;
+            fs::File::open(&self.dir)?.sync_all()?;
         }
         ensure!(self.active()?, "delivery is paused");
         write_atomic(&self.dir.join(GRANT), &bytes)?;
@@ -470,5 +588,72 @@ mod tests {
         );
         fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(p.current().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn predecessor_authority_requires_same_profile_and_adapter_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("adapter.py");
+        fs::write(&path, "original adapter").unwrap();
+        let workspace = *genid();
+        let persona = *genid();
+        let signer = [5; 32];
+        let policy = serde_json::to_vec(&json!({
+            "provider": "codex-app-server",
+            "expected_signer": hex::encode(signer),
+            "workspace": format!("{workspace:x}"),
+            "persona": format!("{persona:x}"),
+            "receipt_root": hex::encode([1; 32]),
+            "owner_dir": dir,
+            "pause_files": [],
+            "adapter": path,
+        }))
+        .unwrap();
+        write_atomic(&dir.join(POLICY), &policy).unwrap();
+        let provisioned = Provisioned::load(dir, Some(signer)).unwrap().unwrap();
+        let old = provisioned
+            .bind("original", Some(*genid()), None, None)
+            .unwrap();
+        let original = Binding::from(provisioned.current().unwrap().unwrap());
+        let next = provisioned
+            .bind("successor", Some(*genid()), Some(old), None)
+            .unwrap();
+        let current = Binding::from(provisioned.current().unwrap().unwrap());
+        let (adapter, predecessor) = provisioned.adapter_authority(&current).unwrap();
+        assert_eq!(adapter, Some(adapter_digest(&path).unwrap()));
+        assert_eq!(predecessor, Some(original));
+
+        let moved = tempfile::tempdir().unwrap();
+        for name in [
+            dir.join(POLICY),
+            dir.join(GRANT),
+            provisioned.adapter_grant_path(next),
+        ] {
+            write_atomic(
+                &moved.path().join(name.file_name().unwrap()),
+                &fs::read(name).unwrap(),
+            )
+            .unwrap();
+        }
+        let alternate = Provisioned::load(moved.path(), Some(signer))
+            .unwrap()
+            .unwrap();
+        assert!(alternate.adapter_authority(&current).is_err());
+
+        fs::write(&path, "different adapter at the original path").unwrap();
+        provisioned
+            .bind("third", Some(*genid()), Some(next), None)
+            .unwrap();
+        let third = Binding::from(provisioned.current().unwrap().unwrap());
+        let (adapter, predecessor) = provisioned.adapter_authority(&third).unwrap();
+        assert_eq!(adapter, Some(adapter_digest(&path).unwrap()));
+        assert!(predecessor.is_none());
     }
 }

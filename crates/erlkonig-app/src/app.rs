@@ -1425,6 +1425,7 @@ mod tests {
     use std::rc::Rc;
 
     include!("delivery_attention_test.rs");
+    include!("delivery_rollover_test.rs");
 
     /// Records what the app asked the platform to do.
     #[derive(Default)]

@@ -7,7 +7,7 @@ use serde_json::json;
 use std::{
     fs::{self, File},
     path::Path,
-    sync::atomic::AtomicUsize,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use triblespace::{core::collection::records::CollectionHandle, prelude::genid};
 
@@ -58,6 +58,37 @@ fn adapter(dir: &Path, script: &str, cancel: OwnerCancel) -> Adapter {
         cancel,
     }
 }
+impl Adapter {
+    fn call(
+        &self,
+        action: Action,
+        binding: &Binding,
+        id: Id,
+        report: Option<&str>,
+    ) -> Result<Acknowledgement> {
+        self.call_before(
+            action,
+            binding,
+            id,
+            report,
+            Instant::now() + ADAPTER_TIMEOUT,
+            false,
+        )
+    }
+}
+
+fn dispatch_and_confirm(
+    action: Action,
+    binding: &Binding,
+    id: Id,
+    report: Option<&str>,
+    adapter: &Adapter,
+    confirm: impl FnOnce(Id) -> Result<()>,
+) -> Result<()> {
+    require_accepted(adapter.call(action, binding, id, report)?)?;
+    confirm(id)
+}
+
 fn response(binding: &Binding, id: Id, status: &str) -> serde_json::Value {
     json!({"delivery":format!("{id:x}"),"binding":format!("{:x}",binding.id),"status":status})
 }
@@ -134,6 +165,15 @@ fn codex_ack_requires_matching_ids_exact_status_and_native_turn() {
         bad[field] = json!(format!("{:X}", *genid()));
         assert!(acknowledgement(&serde_json::to_vec(&bad).unwrap(), &b, id).is_err());
     }
+    {
+        let mut reply = response(&b, id, "pending");
+        assert_eq!(
+            acknowledgement(&serde_json::to_vec(&reply).unwrap(), &b, id).unwrap(),
+            Acknowledgement::Pending
+        );
+        reply["turn"] = json!("foreign-turn");
+        assert!(acknowledgement(&serde_json::to_vec(&reply).unwrap(), &b, id).is_err());
+    }
     let mut bad = accepted.clone();
     bad["credential"] = json!("not allowed");
     assert!(acknowledgement(&serde_json::to_vec(&bad).unwrap(), &b, id).is_err());
@@ -151,13 +191,18 @@ fn codex_lookup_has_no_report_and_wire_ids_are_lowercase_with_nullable_run() {
     let mut b = binding();
     let id = *genid();
     let lookup: serde_json::Value =
-        serde_json::from_slice(&request(&b, id, None).unwrap()).unwrap();
+        serde_json::from_slice(&request(&b, id, None, false).unwrap()).unwrap();
     assert!(lookup.get("report").is_none());
     assert!(lookup["run"].is_null());
     assert_eq!(lookup.as_object().unwrap().len(), 6);
+    let predecessor: serde_json::Value =
+        serde_json::from_slice(&request(&b, id, None, true).unwrap()).unwrap();
+    assert_eq!(predecessor["predecessor"], true);
+    assert_eq!(predecessor.as_object().unwrap().len(), 7);
+    assert!(predecessor.get("report").is_none());
     b.run = Some(*genid());
     let fresh: serde_json::Value =
-        serde_json::from_slice(&request(&b, id, Some("whole\nreport π")).unwrap()).unwrap();
+        serde_json::from_slice(&request(&b, id, Some("whole\nreport π"), false).unwrap()).unwrap();
     assert_eq!(fresh["report"], "whole\nreport π");
     for field in ["delivery", "binding", "workspace", "persona", "run"] {
         let value = fresh[field].as_str().unwrap();
@@ -186,41 +231,28 @@ else:
 print(receipt.read_text())
 "#;
     let a = adapter(dir.path(), script, OwnerCancel::new());
-    let failed = dispatch_and_confirm(
-        Action::Deliver,
-        &b,
-        e.delivery,
-        Some(&e.report),
-        &mut |ac, b, id, r| a.call(ac, b, id, r),
-        &mut |_| bail!("simulated crash before native confirmation"),
-    );
+    let failed = dispatch_and_confirm(Action::Deliver, &b, e.delivery, Some(&e.report), &a, |_| {
+        bail!("simulated crash before native confirmation")
+    });
     assert!(failed.is_err());
     assert_eq!(ledger.unresolved().unwrap().len(), 1);
     drop(ledger);
     let reopened =
         DeliveryLedger::open(dir.path(), &dir.path().join("fixture.pile"), b.persona).unwrap();
     let recorded = AtomicUsize::new(0);
-    let mut confirm = |id| {
-        reopened.settle(&b, id, |claim| {
+    recover(&reopened, &b, None, |entry| {
+        require_accepted(a.call(Action::Lookup, &entry.binding, entry.delivery, None)?)?;
+        reopened.settle(&b, entry.delivery, |claim| {
             assert_eq!(claim.events, e.claim.events);
             recorded.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })?;
         Ok(())
-    };
-    recover(
-        &reopened,
-        &b,
-        &mut |ac, b, id, r| a.call(ac, b, id, r),
-        &mut confirm,
-    )
+    })
     .unwrap();
-    recover(
-        &reopened,
-        &b,
-        &mut |_, _, _, _| panic!("settled claim must not dispatch"),
-        &mut confirm,
-    )
+    recover(&reopened, &b, None, |_| {
+        panic!("settled claim must not dispatch")
+    })
     .unwrap();
     assert_eq!(recorded.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -235,18 +267,10 @@ fn codex_unknown_and_definite_not_submitted_remain_distinct_held_claims() {
     for status in [Acknowledgement::Held, Acknowledgement::NotSubmitted] {
         let (_dir, b, ledger, e) = setup();
         let is_definite = status == Acknowledgement::NotSubmitted;
-        let mut once = Some(status);
-        let error = recover(
-            &ledger,
-            &b,
-            &mut |action, _, id, report| {
-                assert_eq!(action, Action::Lookup);
-                assert_eq!(id, e.delivery);
-                assert!(report.is_none());
-                Ok(once.take().unwrap())
-            },
-            &mut |_| panic!("unaccepted claim must not confirm"),
-        )
+        let error = recover(&ledger, &b, None, |entry| {
+            assert_eq!(entry.delivery, e.delivery);
+            require_accepted(status)
+        })
         .unwrap_err();
         assert_eq!(error.is::<delivery::KnownNotSubmitted>(), is_definite);
         assert_eq!(ledger.unresolved().unwrap().len(), 1);
@@ -258,12 +282,9 @@ fn codex_foreign_held_binding_never_reaches_adapter_or_confirm() {
     let (_dir, mut b, ledger, _) = setup();
     b.id = *genid();
     assert!(
-        recover(
-            &ledger,
-            &b,
-            &mut |_, _, _, _| panic!("foreign claim must not be looked up"),
-            &mut |_| panic!("foreign claim must not confirm")
-        )
+        recover(&ledger, &b, None, |_| panic!(
+            "foreign claim must not be looked up"
+        ))
         .is_err()
     );
 }
@@ -279,14 +300,9 @@ fn codex_exit_zero_without_ack_and_nonzero_with_ack_never_confirm() {
     ] {
         let a = adapter(dir.path(), script, OwnerCancel::new());
         assert!(
-            dispatch_and_confirm(
-                Action::Deliver,
-                &b,
-                id,
-                Some("report"),
-                &mut |ac, b, id, r| a.call(ac, b, id, r),
-                &mut |_| panic!("process exit is not acceptance")
-            )
+            dispatch_and_confirm(Action::Deliver, &b, id, Some("report"), &a, |_| panic!(
+                "process exit is not acceptance"
+            ))
             .is_err()
         );
     }
@@ -382,14 +398,9 @@ fn codex_oversized_ack_is_held_without_confirming() {
         OwnerCancel::new(),
     );
     assert!(
-        dispatch_and_confirm(
-            Action::Deliver,
-            &b,
-            id,
-            Some("report"),
-            &mut |ac, b, id, r| a.call(ac, b, id, r),
-            &mut |_| panic!("oversized response cannot confirm")
-        )
+        dispatch_and_confirm(Action::Deliver, &b, id, Some("report"), &a, |_| panic!(
+            "oversized response cannot confirm"
+        ))
         .is_err()
     );
 }
@@ -402,4 +413,73 @@ fn codex_recovery_uses_the_same_native_owner_lock_domain() {
     assert!(OwnerLock::acquire(dir.path(), &pile, b.persona).is_err());
     drop(first);
     OwnerLock::acquire(dir.path(), &pile, b.persona).unwrap();
+}
+
+#[test]
+fn pending_lookup_is_bounded_and_stops_before_touching_another_offer() {
+    let cancel = OwnerCancel::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = resolve_pending(Acknowledgement::Pending, &cancel, deadline, |limit| {
+        assert_eq!(limit, deadline);
+        Ok(Acknowledgement::Accepted)
+    })
+    .unwrap();
+    assert_eq!(status, Acknowledgement::Accepted);
+    let deadline = Instant::now() + Duration::from_millis(10);
+    assert!(
+        resolve_pending(Acknowledgement::Pending, &cancel, deadline, |_| {
+            panic!("expired pending offer must not reach the adapter")
+        })
+        .is_err()
+    );
+    cancel.cancel();
+    assert!(
+        resolve_pending(
+            Acknowledgement::Pending,
+            &cancel,
+            Instant::now() + ADAPTER_TIMEOUT,
+            |_| { panic!("cancelled pending offer must not reach the adapter") }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn predecessor_recovery_requires_full_binding_and_original_observer() {
+    let (_dir, previous, ledger, offered) = setup();
+    let mut successor = previous.clone();
+    successor.id = *genid();
+    successor.conversation = "successor".into();
+    for predecessor in [
+        None,
+        Some(Binding {
+            run: Some(*genid()),
+            ..previous.clone()
+        }),
+        Some(Binding {
+            persona: *genid(),
+            ..previous.clone()
+        }),
+    ] {
+        assert!(
+            recover(&ledger, &successor, predecessor.as_ref(), |_| {
+                panic!("foreign offer must not be looked up")
+            })
+            .is_err()
+        );
+    }
+    recover(&ledger, &successor, Some(&previous), |entry| {
+        assert_eq!(entry, &offered);
+        Ok(())
+    })
+    .unwrap();
+    let mut foreign = entry(&previous);
+    foreign.claim.observer = *genid();
+    ledger.offer(&foreign).unwrap();
+    assert!(
+        recover(&ledger, &successor, Some(&previous), |_| {
+            panic!("mixed custody must refuse all offers before an adapter call")
+        })
+        .is_err()
+    );
 }
