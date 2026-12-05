@@ -3,9 +3,10 @@
 mod process;
 
 use anyhow::{Context, Result, ensure};
+use super::super::spawn_delivery::{self, SpawnDelivery};
 use faculties::spawn::{
     ChildExit, ChildSpec, Commit, FeedEnd, HostKey, LaunchConfig, LaunchRequest, Placement,
-    RealiseRequest, Realised, Refusal, Spawn, given_name, next_context_due, unit_for,
+    Provider, RealiseRequest, Realised, Refusal, Spawn, given_name, next_context_due, unit_for,
 };
 use std::{
     fs::{File, OpenOptions},
@@ -49,6 +50,8 @@ fn vacant(spawn: &Spawn, name: &str) -> Result<bool> {
 pub(super) struct Children {
     live: Vec<Active>,
     recovered: bool,
+    /// The node's own delivery for the agy children it parents.
+    delivery: Option<Arc<SpawnDelivery>>,
 }
 
 impl Drop for Children {
@@ -118,6 +121,24 @@ impl Active {
 }
 
 impl Children {
+    pub(super) fn with_delivery(delivery: Option<Arc<SpawnDelivery>>) -> Self {
+        let mut children = Self::default();
+        children.delivery = delivery;
+        children
+    }
+
+    /// Run `run` of `name` ends, before its fence: its delivery profile
+    /// dispatches nothing more until a successor binds. Until this holds,
+    /// the run's end is not recorded.
+    fn end(&self, name: &str, run: Id) -> Result<()> {
+        match &self.delivery {
+            Some(delivery) => delivery
+                .end(name, run)
+                .with_context(|| format!("retiring {name}'s delivery profile")),
+            None => Ok(()),
+        }
+    }
+
     fn busy(&self, name: &str) -> bool {
         self.live.iter().any(|child| child.name == name)
     }
@@ -156,6 +177,7 @@ impl Children {
                 waiting = true;
                 continue;
             }
+            self.end(&ended.name, ended.run)?;
             let finished = spawn.finish(&ended.name, ended.run, ChildExit::Lost)?;
             ensure!(
                 finished.next.is_none(),
@@ -181,6 +203,7 @@ impl Children {
 
     fn finish_ready(&mut self, spawn: &Spawn, wait: bool) -> Vec<String> {
         let mut problems = Vec::new();
+        let delivery = self.delivery.clone();
         self.live.retain_mut(|child| {
             if !child.ready(wait) {
                 return true;
@@ -202,6 +225,14 @@ impl Children {
                 };
                 // The next placement iteration reads the now-recorded end
                 // and revalidates the exact predecessor before opening it.
+                // Before the fence: the run's grant is retired once a bind in
+                // progress has published, and a successor's own bind resumes
+                // it, with this binding as its predecessor.
+                if let Some(delivery) = &delivery {
+                    delivery
+                        .end(&child.name, child.run)
+                        .with_context(|| format!("retiring {}'s delivery profile", child.name))?;
+                }
                 spawn.finish(&child.name, child.run, exit)?;
                 Ok::<_, anyhow::Error>(())
             })();
@@ -270,11 +301,36 @@ impl Children {
             }
         };
         let run = launched.run;
+        // A fed agy child the node delivers to: its profile is provisioned
+        // before any process exists. One that cannot be provisioned still
+        // runs, undelivered, and says why.
+        let delivery = match (&self.delivery, launched.provider, &launched.child) {
+            (Some(delivery), Provider::Agy, Some(spec)) if spec.fed => {
+                let home = launch.agy_home(&launched.name);
+                match delivery.provision(&spawn_delivery::Child {
+                    name: &launched.name,
+                    run,
+                    persona: launched.persona,
+                    agy_home: &home,
+                }) {
+                    Ok(_) => Some(delivery.clone()),
+                    Err(error) => {
+                        eprintln!(
+                            "Zooid {} run {run:x}: its delivery profile was not provisioned, \
+                             so nothing is delivered to it: {error:#}",
+                            launched.name
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         let started = launched
             .child
             .take()
             .context("committed hosted run has no child")
-            .and_then(|spec| start_provider(spawn, launch, spec, &unit));
+            .and_then(|spec| start_provider(spawn, launch, spec, &unit, delivery));
         match started {
             Ok((stop, worker)) => {
                 self.live.push(Active {
@@ -315,6 +371,7 @@ fn start_provider(
     launch: &LaunchConfig,
     spec: ChildSpec,
     unit: &str,
+    delivery: Option<Arc<SpawnDelivery>>,
 ) -> Result<(Arc<AtomicBool>, JoinHandle<Result<Reaped>>)> {
     ensure!(
         spec.unit == unit,
@@ -368,11 +425,26 @@ fn start_provider(
                 &stop_worker,
                 spec.grace,
                 |pipe, fence| {
-                    let end = spawn.feed_until(
-                        &spec.feed_request(Duration::from_secs(1)),
-                        pipe,
-                        fence,
-                    )?;
+                    let request = spec.feed_request(Duration::from_secs(1));
+                    let end = match &delivery {
+                        // The run's own agy names its conversation; the
+                        // node binds it while the run holds custody.
+                        Some(delivery) => spawn.feed_until_observed(
+                            &request,
+                            pipe,
+                            fence,
+                            &mut |run, conversation| {
+                                let binding = delivery.bind(&spec.name, run, conversation)?;
+                                eprintln!(
+                                    "Zooid {} run {run:x} is delivered to as conversation \
+                                     {conversation} (binding {binding:x}).",
+                                    spec.name
+                                );
+                                Ok(())
+                            },
+                        )?,
+                        None => spawn.feed_until(&request, pipe, fence)?,
+                    };
                     context_over.store(matches!(end, FeedEnd::ContextOver), Ordering::Release);
                     Ok(())
                 },

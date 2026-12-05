@@ -301,10 +301,13 @@ impl Runtime {
             let (refresh, observe) = watch::channel(());
             #[cfg(feature = "embedded-drive")]
             let resident_stops = app.resident_stops.clone();
+            // The node provisions and binds its agy children's delivery only
+            // where its delivery profiles are its own.
+            let delivery = provisioned.then(|| layout.dir.clone());
             app.workers.push(
                 thread::Builder::new()
                     .name("erlkonig-zooids".into())
-                    .spawn(move || placement::run(executor, binding, node, state, stop, observe,
+                    .spawn(move || placement::run(executor, binding, node, state, stop, observe, delivery,
                         #[cfg(feature = "embedded-drive")] resident_stops))?,
             );
             Some(refresh)
