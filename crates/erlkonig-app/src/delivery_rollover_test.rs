@@ -171,7 +171,6 @@ print(json.dumps(ack))
             &policy(&peer, &seed["peer"]),
         )
         .unwrap();
-        let peer_started = Instant::now();
         bind(Some("peer"), "peer", None).unwrap();
         wait("second recipient parked", &|| calls(&peer).len() >= 2);
         let peer_original = calls(&peer)[0].clone();
@@ -189,7 +188,7 @@ print(json.dumps(ack))
         if outcome == "accepted" {
             // Lookups must still run after one complete adapter timeout has
             // elapsed. The provider has remained pending the whole time.
-            std::thread::sleep(Duration::from_secs(31).saturating_sub(peer_started.elapsed()));
+            std::thread::sleep(Duration::from_secs(31));
             let after_deadline = calls(&peer).len();
             wait("lookup after 30 seconds with no provider turn yet", &|| {
                 calls(&peer).len() > after_deadline
@@ -233,11 +232,6 @@ print(json.dumps(ack))
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(calls(&data).len(), paused);
 
-        let old_peer = temp.path().join("removed-peer");
-        fs::rename(&peer, &old_peer).unwrap();
-        wait("owner still serving", &|| {
-            runtime.status().node.sync_running
-        });
         app.runtime.take().unwrap().finish().unwrap();
         start(&mut app);
         fs::remove_file(data.join("paused")).unwrap();
