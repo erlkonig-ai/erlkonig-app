@@ -980,7 +980,7 @@ fn maintenance_observer<'a>(
                 publications
                     .merges
                     .saturating_add(publications.derives)
-                    .saturating_add(publications.maps),
+                    .saturating_add(publications.attaches),
                 error,
             ),
             Event::Failure { reference, error } => {
@@ -2078,7 +2078,7 @@ mod tests {
             &status, &work, &metrics, None);
         let mut driver = maintenance_driver([]).unwrap();
         let mut ordinary_samples = 0;
-        let mut metrics_maps = 0;
+        let mut metrics_attaches = 0;
         let mut metrics_merges = 0;
         let metrics_root = node.metrics.handle();
         let mut settled = false;
@@ -2096,7 +2096,7 @@ mod tests {
                 driver.retarget(selection.maintenance.iter().copied().map(Target::Handle));
                 let pass = driver.tick(&mut node.pile, &signer, &mut |event| {
                     if let Event::HopFinished { collection, publications, .. } = &event {
-                        if *collection == attached.handle() { metrics_maps += publications.maps; }
+                        if *collection == attached.handle() { metrics_attaches += publications.attaches; }
                         if *collection == metrics_root { metrics_merges += publications.merges; }
                     }
                     observer(event, &family);
@@ -2122,7 +2122,7 @@ mod tests {
             assert_eq!(std::fs::metadata(&bootstrap.pile).unwrap().len(), size);
         });
         assert!(ordinary_samples > 0, "ordinary maintenance still produces persisted observations");
-        assert!(metrics_maps > 0, "fixture exercised real metrics MAP publication");
+        assert!(metrics_attaches > 0, "fixture exercised real metrics ATTACH publication");
         assert!(metrics_merges > 0, "fixture exercised real metrics MERGE publication");
         assert!(!node.metrics(crate::node_metrics::now_tai_ns().unwrap(), Duration::from_secs(60)).unwrap().is_empty());
         drop(driver);
