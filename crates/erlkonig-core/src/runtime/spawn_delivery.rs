@@ -46,8 +46,32 @@ pub(super) struct SpawnDelivery {
 /// which starts with the node's own build. Its target, so a later
 /// activation of another generation changes nothing already provisioned.
 pub(super) fn resolve_tool(tool: &str, path: &str) -> Result<PathBuf> {
-    let _ = (tool, path);
-    bail!("tools are not resolved yet")
+    use std::os::unix::fs::PermissionsExt;
+    let named = Path::new(tool);
+    let candidates: Vec<PathBuf> = if named.is_absolute() {
+        vec![named.to_owned()]
+    } else {
+        ensure!(
+            named.components().count() == 1,
+            "{tool} is neither absolute nor a plain name"
+        );
+        path.split(':')
+            .filter(|dir| Path::new(dir).is_absolute())
+            .map(|dir| Path::new(dir).join(tool))
+            .collect()
+    };
+    for candidate in candidates {
+        let Ok(target) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        let Ok(metadata) = fs::metadata(&target) else {
+            continue;
+        };
+        if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+            return Ok(target);
+        }
+    }
+    bail!("no executable {tool} on the launch path {path}")
 }
 
 /// A committed child the node provisions for.
@@ -66,27 +90,128 @@ impl SpawnDelivery {
         state_dir: &Path,
         receipt_root: ReceiptRoot,
     ) -> Result<Self> {
-        let _ = (data, signer, workspace, zooid, state_dir, receipt_root);
-        bail!("node-owned delivery is not provisioned yet")
+        ensure!(
+            data.is_absolute() && zooid.is_absolute() && state_dir.is_absolute(),
+            "node-owned delivery needs absolute paths"
+        );
+        Ok(Self {
+            data: data.to_owned(),
+            signer,
+            workspace,
+            zooid: fs::canonicalize(zooid)
+                .with_context(|| format!("resolve {}", zooid.display()))?,
+            state_dir: state_dir.to_owned(),
+            receipt_root,
+        })
+    }
+
+    fn profile(&self, name: &str) -> PathBuf {
+        self.data.join(PROFILES).join(name)
+    }
+
+    /// The adapter shim: it execs this node's own `zooid delivery-adapter`,
+    /// passing arguments, input and output unchanged. Kept by content and
+    /// written once, so its SHA-256, recorded on each grant, names it.
+    fn adapter(&self) -> Result<PathBuf> {
+        let zooid = self.zooid.to_str().context("the zooid path is not UTF-8")?;
+        let text = format!(
+            "# Trusted adapter for the node's spawn-agy delivery profiles: the\n\
+             # node's own zooid's delivery-adapter, arguments and streams unchanged.\n\
+             import os\n\
+             import sys\n\
+             ZOOID = {}\n\
+             os.execv(ZOOID, [ZOOID, \"delivery-adapter\", *sys.argv[1:]])\n",
+            serde_json::to_string(zooid)?
+        );
+        let digest = hex::encode(Sha256::digest(text.as_bytes()));
+        let dir = self.data.join(ADAPTERS);
+        ensure_private_dir(&dir)?;
+        let path = dir.join(format!("{}.py", &digest[..32]));
+        match fs::read(&path) {
+            Ok(bytes) if bytes == text.as_bytes() => {}
+            Ok(_) => bail!("the adapter shim {} was changed", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                write_atomic(&path, text.as_bytes())?
+            }
+            Err(error) => return Err(error).context(format!("read {}", path.display())),
+        }
+        Ok(path)
     }
 
     /// Provision `child`'s profile; its path.
     pub(super) fn provision(&self, child: &Child) -> Result<PathBuf> {
-        let _ = child;
-        bail!("node-owned delivery is not provisioned yet")
+        faculties::spawn::given_name(child.name)?;
+        ensure!(child.agy_home.is_absolute(), "the agy home must be absolute");
+        let receipt_root = (self.receipt_root)()?;
+        ensure_private_dir(&self.data.join(PROFILES))?;
+        let dir = self.profile(child.name);
+        ensure_private_dir(&dir)?;
+        let owner = self.data.join("orient");
+        ensure_private_dir(&owner)?;
+        let policy = serde_json::to_vec(&serde_json::json!({
+            "provider": "spawn-agy",
+            "expected_signer": hex::encode(self.signer),
+            "workspace": format!("{:x}", self.workspace),
+            "persona": format!("{:x}", child.persona),
+            "receipt_root": hex::encode(receipt_root),
+            "owner_dir": owner,
+            "pause_files": [self.data.join(PAUSED), dir.join(RETIRED)],
+            "adapter": self.adapter()?,
+        }))?;
+        let recipient = serde_json::to_vec(&serde_json::json!({
+            "zooid": child.name,
+            "state_dir": self.state_dir,
+            "agy_home": child.agy_home,
+        }))?;
+        for (file, bytes) in [(POLICY, policy), (RECIPIENT_FILE, recipient)] {
+            let path = dir.join(file);
+            // The same policy keeps its digest, so its grant stays authorized.
+            match fs::read(&path) {
+                Ok(old) if old == bytes => continue,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context(format!("read {}", path.display())),
+            }
+            write_atomic(&path, &bytes)?;
+        }
+        match fs::remove_file(dir.join(RETIRED)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).context("resume the retired profile");
+            }
+            _ => {}
+        }
+        Provisioned::load(&dir, Some(self.signer))?
+            .context("the provisioned delivery profile does not load")?;
+        Ok(dir)
     }
 
     /// Bind run `run` of `name` to `conversation`, as its claimed feeder
     /// told it.
+    /// Its custody is rechecked under the grant's lock: a fenced run, or
+    /// one whose successor took custody, binds nothing.
     pub(super) fn bind(&self, name: &str, run: Id, conversation: &str) -> Result<Id> {
-        let _ = (name, run, conversation);
-        bail!("node-owned delivery is not provisioned yet")
+        let policy = Provisioned::load(&self.profile(name), Some(self.signer))?
+            .with_context(|| format!("{name} has no delivery profile"))?;
+        let handoff = Handoff::new(&self.state_dir, name);
+        policy.bind_run(conversation, run, || {
+            ensure!(
+                handoff.custody()? == Some(run),
+                "run {run:x} of {name} does not hold custody of its offers; nothing is bound"
+            );
+            Ok(())
+        })
     }
 
     /// `name` ended with no successor.
+    /// Its grant, its ledger and its predecessor's evidence stay; nothing
+    /// new is dispatched until its next context is provisioned.
     pub(super) fn retire(&self, name: &str) -> Result<()> {
-        let _ = name;
-        bail!("node-owned delivery is not provisioned yet")
+        let dir = self.profile(name);
+        if !dir.join(POLICY).exists() {
+            return Ok(());
+        }
+        write_atomic(&dir.join(RETIRED), b"")?;
+        Ok(())
     }
 }
 

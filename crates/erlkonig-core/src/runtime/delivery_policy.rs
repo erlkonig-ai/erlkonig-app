@@ -379,6 +379,33 @@ impl Provisioned {
         replaces: Option<Id>,
         output: Option<&Path>,
     ) -> Result<Id> {
+        self.bind_with(conversation, run, Some(replaces), output, || Ok(()))
+    }
+
+    /// The node's own bind of the Spawn Agy child `run` it parents, told
+    /// the conversation by the run's claimed feeder. `check` runs under the
+    /// grant's lock, before anything is written; the binding replaces
+    /// whichever is current, as the trusted launch hook's `--replaces` names
+    /// it.
+    pub(super) fn bind_run(
+        &self,
+        conversation: &str,
+        run: Id,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Id> {
+        self.bind_with(conversation, Some(run), None, None, check)
+    }
+
+    /// `replaces`: the binding the caller names as current; `None` takes
+    /// the current one, whichever it is.
+    fn bind_with(
+        &self,
+        conversation: &str,
+        run: Option<Id>,
+        replaces: Option<Option<Id>>,
+        output: Option<&Path>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Id> {
         ensure!(
             !conversation.is_empty()
                 && conversation.len() <= 4096
@@ -403,11 +430,13 @@ impl Provisioned {
         }
         let _lock = super::lease(&self.dir.join("delivery-grant.lock"))?;
         ensure!(self.active()?, "delivery is paused");
+        check()?;
         let old = self.saved_grant()?;
-        ensure!(
-            old.as_ref().map(|g| id(&g.binding)).transpose()? == replaces,
-            "delivery binding predecessor mismatch"
-        );
+        let current = old.as_ref().map(|g| id(&g.binding)).transpose()?;
+        if let Some(replaces) = replaces {
+            ensure!(current == replaces, "delivery binding predecessor mismatch");
+        }
+        let replaces = current;
         let binding = match &old {
             Some(grant)
                 if self.authorized(&grant)?
