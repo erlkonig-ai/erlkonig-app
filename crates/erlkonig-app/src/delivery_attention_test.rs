@@ -9,7 +9,8 @@ fn terminal_codex_failure_survives_refresh_and_clears_on_owner_reopen() {
     use std::{fs, process::Command};
 
     let fixture = std::env::var_os("ERLKONIG_ACCEPT_FIXTURE").expect("fixture executable");
-    let temp = tempfile::tempdir().unwrap();
+    // Retain the synthetic pile and held ledger for inspection after this run.
+    let temp = std::mem::ManuallyDrop::new(tempfile::tempdir().unwrap());
     for leaf in ["home", "codex", "claude", "tmp"] {
         ensure_private_dir(&temp.path().join(leaf)).unwrap();
     }
@@ -27,7 +28,8 @@ fn terminal_codex_failure_survives_refresh_and_clears_on_owner_reopen() {
     let signer = init::prepare(&layout.bootstrap()).unwrap();
     let mut node = NodeStore::open(&layout.bootstrap().pile, signer).unwrap();
     let settings = NodeSettings { mcp_port: 0, sync_enabled: true, maintenance_enabled: false };
-    node.put_settings(&node.config().unwrap(), &settings).unwrap();
+    let view = node.config().unwrap();
+    node.put_settings(&view, &settings).unwrap();
     node.close().unwrap();
 
     let adapter = temp.path().join("adapter.py");
