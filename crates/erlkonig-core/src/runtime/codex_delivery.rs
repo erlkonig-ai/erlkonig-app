@@ -389,13 +389,13 @@ impl Session<'_> {
         Ok(result)
     }
 
-    fn reconcile(
+    fn resolve(
         &self,
         action: Action,
         binding: &Binding,
         id: Id,
         report: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Acknowledgement> {
         let initial = self.call(
             action,
             binding,
@@ -403,22 +403,15 @@ impl Session<'_> {
             report,
             Instant::now() + ADAPTER_TIMEOUT,
         )?;
-        let result = resolve_pending(
+        resolve_pending(
             initial,
             &self.adapter.cancel,
             Instant::now() + ADAPTER_TIMEOUT,
             |deadline| self.call(Action::Lookup, binding, id, None, deadline),
-        )?;
-        let withdrawn = result == Acknowledgement::NotSubmitted
-            && action == Action::Lookup
-            && self.predecessor.as_ref() == Some(binding);
-        if !withdrawn {
-            require_accepted(result)?;
-        }
-        self.confirm(binding, id, withdrawn)
+        )
     }
 
-    fn confirm(&self, offered: &Binding, id: Id, withdrawn: bool) -> Result<()> {
+    fn confirm(&self, offered: &Binding, id: Id, withdrawal: Option<&OwnerLock>) -> Result<()> {
         // Never hold this lock while calling Python: Python owns its final
         // grant recheck/dispatch lock. Here it serializes rebind with receipt.
         let file = OpenOptions::new()
@@ -451,13 +444,17 @@ impl Session<'_> {
         let (adapter, predecessor) = self.policy.adapter_authority(self.binding)?;
         ensure!(
             adapter == self.adapter_sha256
-                && ((offered == self.binding && !withdrawn)
+                && ((offered == self.binding && withdrawal.is_none())
                     || predecessor.as_ref() == Some(offered)),
             "Codex reconciliation no longer authorized; original claim remains held"
         );
         let orient = self.authority.open(self.binding)?;
-        if withdrawn {
-            self.ledger.withdraw(offered, id)?;
+        if let Some(owner) = withdrawal {
+            let hash = adapter.context("withdrawal requires an attested Codex adapter")?;
+            self.ledger.withdraw(owner, offered, id, &format!(
+                "predecessor lookup acknowledged not_submitted for binding {:x}, delivery {id:x}, adapter sha256 {hash}",
+                offered.id
+            ))?;
         } else {
             // The ledger uses the predecessor tuple and the original claim.
             // Orient independently verifies the selected receipt collection.
@@ -501,12 +498,13 @@ fn dispatch_pending(pending: Receiver<Pending>, session: &Session<'_>) -> Result
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         };
         session.authorized()?;
-        session.reconcile(
+        require_accepted(session.resolve(
             Action::Deliver,
             session.binding,
             report.delivery,
             Some(&report.report),
-        )?;
+        )?)?;
+        session.confirm(session.binding, report.delivery, None)?;
         // Only a checked adapter acknowledgement AND the original native
         // receipt settlement can release the owner to select another report.
         let _ = accepted.send(());
@@ -541,14 +539,23 @@ pub(super) fn run_binding(
         predecessor,
     };
     {
-        let _owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
+        let owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
         session.authorized()?;
         recover(&ledger, binding, session.predecessor.as_ref(), |entry| {
             ensure!(
                 entry.claim.collection.raw == policy.receipt_root,
                 "held Codex delivery belongs to another receipt collection"
             );
-            session.reconcile(Action::Lookup, &entry.binding, entry.delivery, None)
+            let ack = session.resolve(Action::Lookup, &entry.binding, entry.delivery, None)?;
+            let withdrawal = if session.predecessor.as_ref() == Some(&entry.binding)
+                && ack == Acknowledgement::NotSubmitted
+            {
+                Some(&owner)
+            } else {
+                require_accepted(ack)?;
+                None
+            };
+            session.confirm(&entry.binding, entry.delivery, withdrawal)
         })?;
     }
     // The native API acquires the same owner lock itself. A competing owner
