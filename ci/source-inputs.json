@@ -7,9 +7,9 @@
     "licenses_and_notices_packaged": false
   },
   "app": {
-    "retained_lock_sha256": "f4403a96f3dcc6b82c9726722930d305aa6bb79cbac0c89fcb1542773821d665",
+    "retained_lock_sha256": "5fa581cfe24b3d9577a64801c408ac97ee423019c61f3c6e41fe799ca230dfa3",
     "icon_lock_sha256": "c170177d6d038cbce66728c0693a05b22ca3ce7d65aaca04837867d040ddd75c",
-    "candidate_change": "Adds workspace-scoped bookkeeping tools and the Revolver operator command."
+    "candidate_change": "Joins hosted-provider custody, delivery attention and typed Secrets entry. The regular lock adds aws-lc-rs 1.19.0, aws-lc-sys 0.47.0, cmake 0.1.58, dunce 1.0.5 and fs_extra 1.3.0 for the selected Core transport provider."
   },
   "toolchain": "1.98.0",
   "targets": {
@@ -42,38 +42,28 @@
     {
       "path": "faculties",
       "url": "https://github.com/triblespace/faculties.git",
-      "commit": "c351fdb6066c5ad59a085f554d8f5f898deb320c",
-      "tree": "745476d9a99d96e9e7b5300b10fe30241459cbf3",
+      "commit": "204d2f45c0be9960a3c1dc9f94b56b86dc3b81ef",
+      "tree": "ea4f562efa2dcc5aa57c6342da7e6c35b12fb148",
       "public_ref_verified": true,
-      "public_ref_status": "Public main c351fdb6066c5ad59a085f554d8f5f898deb320c verified on 2026-12-02 UTC. Paired source compatibility candidate; native release qualification and activation remain separate.",
+      "public_ref_status": "Verified public main at the pinned revision on Stars on 2026-12-05.",
       "overlay": [
         {
           "path": "ci/overlays/faculties-wiki-images.patch",
           "sha256": "2e5fa95b7748b9edd1cb6aa40c1a6d54415b4259861ce7c8a35e1d2d004b7ae4",
-          "tree": "3263d46d72bbeb8663ddd45ca89d5a496e1c77e2"
+          "tree": "dccf0185a0485a828d7c74bcc799014a8613b98b"
         },
         {
-          "path": "ci/overlays/faculties-delivery.patch",
-          "sha256": "e4aa55bf04b4180d35d98dd44d138c0037d4d60e3733e0d36833a66a01bc78e2",
-          "tree": "a286b01a7f6260f47909d8bf36beb9864ee06c15"
-        },
-        {
-          "path": "ci/overlays/faculties-host-input.patch",
-          "sha256": "f81088336ce79f65b762e9a47aeda9a113ca1502caef8007aefdc9e707df9c19",
-          "tree": "31deb3798fdfb14610a2bac980b3e9f983792aee"
-        },
-        {
-          "path": "ci/overlays/faculties-delivery-withdrawal.patch",
-          "sha256": "0c5badddca9ed1d595627397df43cf1c1535de291a0653970c5f4fc0815eb29e",
-          "tree": "1c3a151d2d3ef2b4c0a4f91c3ddb6f71b49f7944"
+          "path": "ci/overlays/faculties-colony-widget.patch",
+          "sha256": "cac857850a45f3642215d4611fe9e98a4e3483f872d8dc152b2017db65d8bc22",
+          "tree": "32c7f13fdecbdf0eebeda26c88c76ab67d7f3b7a"
         }
       ]
     },
     {
       "path": "triblespace-rs",
       "url": "https://github.com/erlkonig-ai/triblespace.git",
-      "commit": "7a72fd01d1eb34c08e99fe31f95af1ee0db6c46a",
-      "tree": "ebef5b3c8802738939a4f18bffdd1eb8df5877f0",
+      "commit": "3629a4e8d463b6699f5dd1b7dac277029263e9f5",
+      "tree": "e1cb8f7c6879ddd7cc45e6fb86d7995e6b4624d3",
       "public_ref_verified": true
     },
     {

@@ -1,0 +1,2025 @@
+diff --git a/src/spawn/colony.rs b/src/spawn/colony.rs
+index e2d773f..1181923 100644
+--- a/src/spawn/colony.rs
++++ b/src/spawn/colony.rs
+@@ -20,6 +20,7 @@ use std::fmt::Write as _;
+ use triblespace::core::collection::succinctarchive_union::raw_to_rank9;
+ use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
+ 
++use anybytes::View;
+ use anyhow::{Context, Result};
+ use hifitime::Epoch;
+ use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
+@@ -28,11 +29,13 @@ use triblespace::core::collection::{Collection, CollectionStoreExt};
+ use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+ use triblespace::prelude::*;
+ 
++use super::declaration::Declared;
+ use super::operations::{describe_end, is_running, spawns_in, RunView, Spawn, SpawnView};
+ use super::IntervalValue;
+ use crate::goals::operations::{goal_reading_in, goal_states_in, GoalState};
+ use crate::message::operations::{envelope_id, inbox, outbox, read_by, settled_identity};
+ use crate::relations::{self, IdentityComponents, SelectorOutcome};
++use crate::schemas::compass::board;
+ use crate::storage::{AcquiringReader, FactArchive};
+ 
+ /// The Goals tag that marks a question waiting on JP.
+@@ -120,6 +123,30 @@ pub struct WorkerLine {
+     pub goal: Vec<Id>,
+ }
+ 
++/// A recorded life, with the environment named at launch and any causal
++/// predecessor. A missing end says only that no end is visible here.
++#[derive(Clone, Debug)]
++pub struct LifeLine {
++    pub run: Id,
++    pub started: Option<IntervalValue>,
++    pub finished: Option<IntervalValue>,
++    pub end: String,
++    pub provider: Vec<String>,
++    pub model: Vec<String>,
++    pub previous: Vec<Id>,
++}
++
++/// One Spawn identity, independent of who started its lives.
++#[derive(Clone, Debug)]
++pub struct ZooidLine {
++    pub id: Id,
++    pub name: String,
++    pub brief: Option<String>,
++    pub declared: Declared,
++    pub goals: Vec<GoalLine>,
++    pub lives: Vec<LifeLine>,
++}
++
+ /// What the evidence supports saying about a persona, each with its source.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub enum Evidence {
+@@ -166,6 +193,8 @@ pub struct ParentView {
+     pub unread: Option<usize>,
+     /// The persona is a task zooid's (named by its spawn).
+     pub zooid: bool,
++    /// Spawn identities that recorded this persona in a life.
++    pub spawn_identities: Vec<Id>,
+     pub evidence: Vec<Evidence>,
+     /// What could not be read for this persona, in words.
+     pub unreadable: Vec<String>,
+@@ -177,6 +206,7 @@ pub struct ColonyView {
+     /// Whether the caller could observe unit states (this host's systemd).
+     pub units_observed: bool,
+     pub parents: Vec<ParentView>,
++    pub zooids: Vec<ZooidLine>,
+     /// Runs with no recorded spawner.
+     pub unparented: Vec<WorkerLine>,
+     /// Roles that could not be read at all, each with its reason.
+@@ -332,14 +362,15 @@ pub fn colony_view<R: BlobStoreGet>(
+     }
+     // A persona that is itself a zooid's is named by its spawn; its persona
+     // is retired once its run settles.
+-    let zooid_names: BTreeMap<Id, String> = spawns
+-        .iter()
+-        .flat_map(|view| {
+-            view.runs
+-                .iter()
+-                .flat_map(move |run| run.persona.iter().map(move |id| (*id, view.name.clone())))
+-        })
+-        .collect();
++    let mut zooid_names: BTreeMap<Id, Vec<&SpawnView>> = BTreeMap::new();
++    for view in &spawns {
++        for persona in view.runs.iter().flat_map(|run| &run.persona) {
++            let identities = zooid_names.entry(*persona).or_default();
++            if !identities.iter().any(|other| other.id == view.id) {
++                identities.push(view);
++            }
++        }
++    }
+ 
+     if let Ok(facts) = roles.relations {
+         match relations::live_zooids(reader, facts) {
+@@ -408,6 +439,7 @@ pub fn colony_view<R: BlobStoreGet>(
+             last_spawn: None,
+             unread: None,
+             zooid: false,
++            spawn_identities: Vec::new(),
+             evidence: Vec::new(),
+             unreadable: Vec::new(),
+         };
+@@ -419,9 +451,18 @@ pub fn colony_view<R: BlobStoreGet>(
+         mine.sort();
+         mine.dedup();
+ 
+-        if let Some(name) = mine.iter().find_map(|id| zooid_names.get(id)) {
+-            parent.label = name.clone();
++        let mut my_spawns = mine
++            .iter()
++            .flat_map(|id| zooid_names.get(id).into_iter().flatten());
++        if let Some(first) = my_spawns.next() {
++            parent.label = first.name.clone();
+             parent.zooid = true;
++            parent.spawn_identities = std::iter::once(first)
++                .chain(my_spawns)
++                .map(|view| view.id)
++                .collect();
++            parent.spawn_identities.sort_unstable();
++            parent.spawn_identities.dedup();
+         } else if let Ok(facts) = roles.relations {
+             let hex = |id: &Id| format!("{id:x}");
+             if let Some(label) = gathered
+@@ -538,16 +579,86 @@ pub fn colony_view<R: BlobStoreGet>(
+             last_spawn: None,
+             unread: None,
+             zooid: false,
++            spawn_identities: Vec::new(),
+             evidence: Vec::new(),
+             unreadable: vec![format!("persona {selector}: {reason}")],
+         });
+     }
+     parents.sort_by(|a, b| a.label.cmp(&b.label));
+ 
++    // Read linked goal titles without acquiring their notes or ancestors.
++    let mut linked_goals = BTreeMap::new();
++    if let (Some(states), Ok(goals)) = (&goal_states, roles.goals) {
++        let linked: BTreeSet<_> = spawns
++            .iter()
++            .flat_map(|view| view.goal.iter().copied())
++            .collect();
++        for state in states.iter().filter(|state| linked.contains(&state.goal)) {
++            let goal = state.goal;
++            let titles: BTreeSet<_> = find!(
++                title: super::TextHandle,
++                pattern!(goals, [{ goal @ board::title: ?title }])
++            )
++            .filter_map(|title| reader.get::<View<str>, _>(title).ok())
++            .map(|title| title.to_string())
++            .collect();
++            if !titles.is_empty() {
++                linked_goals.insert(
++                    goal,
++                    GoalLine {
++                        goal,
++                        title: titles.into_iter().collect::<Vec<_>>().join(" / "),
++                        status: state.status.clone().unwrap_or_else(|| "todo".to_owned()),
++                        last_note: None,
++                    },
++                );
++            }
++        }
++    }
++    let mut zooids: Vec<_> = spawns
++        .into_iter()
++        .map(|view| {
++            let mut lives: Vec<_> = view
++                .runs
++                .into_iter()
++                .map(|run| LifeLine {
++                    end: describe_end(&run),
++                    run: run.id,
++                    started: run.started,
++                    finished: newest(run.finished),
++                    provider: run.provider,
++                    model: run.model,
++                    previous: run.previous_context,
++                })
++                .collect();
++            lives.sort_by_key(|life| std::cmp::Reverse((start_key(life.started), life.run)));
++            ZooidLine {
++                id: view.id,
++                name: view.name,
++                brief: view.brief_text,
++                declared: view.declared,
++                goals: view
++                    .goal
++                    .iter()
++                    .filter_map(|id| linked_goals.get(id).cloned())
++                    .collect(),
++                lives,
++            }
++        })
++        .collect();
++    zooids.sort_by(|a, b| {
++        let latest = |line: &ZooidLine| start_key(line.lives.first().and_then(|life| life.started));
++        latest(b)
++            .cmp(&latest(a))
++            .then_with(|| a.name.cmp(&b.name))
++            .then_with(|| a.id.cmp(&b.id))
++    });
++
+     ColonyView {
+         observed_at,
+         units_observed: unit_state.is_some(),
+         parents,
++        zooids,
+         unparented,
+         unavailable,
+         unreadable,
+diff --git a/src/widgets/colony.rs b/src/widgets/colony.rs
+index 7eced0b..64c16c1 100644
+--- a/src/widgets/colony.rs
++++ b/src/widgets/colony.rs
+@@ -1,16 +1,17 @@
+ //! Colony activity from the selected workspace's frozen evidence.
+ use crate::care::format_time;
+ use crate::spawn::colony::{
+-    colony_view, ColonyOptions, ColonyRole, ColonyRoles, ColonyView, GoalLine, ParentSource,
+-    ParentView, WorkerLine,
++    colony_view, ColonyOptions, ColonyRole, ColonyRoles, ColonyView, GoalLine, LifeLine,
++    ParentView, ZooidLine,
+ };
++use crate::spawn::declaration::{Declaration, Place};
+ use crate::spawn::lived::{self, Body, Direction, History, Lived, Turn};
+ use crate::spawn::TextHandle;
+ use crate::widgets::storage::LoadedDataset;
+ use crate::widgets::{DatasetRevision, DatasetView, SourceKey, WidgetContext};
+ use anybytes::View;
+ use egui::{RichText, Ui};
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::sync::Arc;
+ use std::time::Duration;
+ use triblespace::core::repo::BlobStoreGet;
+@@ -37,12 +38,15 @@ pub(crate) const SOURCES: [SourceKey; 5] = [
+ ];
+ 
+ /// What a lived history reads: the run's Spawn facts and the Archive.
+-const CONTEXT_INPUTS: [SourceKey; 2] = [SourceKey::Spawn, SourceKey::Archive];
++const LIFE_INPUTS: [SourceKey; 2] = [SourceKey::Spawn, SourceKey::Archive];
+ /// Turns shown per page.
+ const TURNS_PER_PAGE: usize = 40;
+ /// Bytes of one text shown per page, and of the prepared opening input.
+ const TEXT_PAGE: usize = 16 * 1024;
+ const OPENING_PAGE: usize = 32 * 1024;
++const ZOOIDS_PER_PAGE: usize = 20;
++const TIMELINE_ROW_HEIGHT: f32 = 96.0;
++const TIMELINE_PREFETCH: usize = 2;
+ 
+ #[derive(Default)]
+ pub struct ColonyViewer {
+@@ -53,30 +57,145 @@ pub struct ColonyViewer {
+         )>,
+     >,
+     /// The lived history of each run someone opened, by run.
+-    contexts: HashMap<Id, ContextPanel>,
++    lives: HashMap<Id, LifePanel>,
++    navigation: Navigation,
+ }
+ 
+-type ContextRevisions = [(Option<DatasetRevision>, bool); 2];
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++enum Selection {
++    Zooid(Id),
++    Persona(Id),
++}
++
++enum RosterRow<'a> {
++    Zooid(&'a ZooidLine),
++    Persona(&'a ParentView),
++}
++
++impl RosterRow<'_> {
++    fn order(&self) -> u8 {
++        match self {
++            Self::Persona(person) if !person.doing.is_empty() || !person.asks_jp.is_empty() => 0,
++            Self::Zooid(zooid) if !zooid.lives.is_empty() => 1,
++            Self::Persona(_) => 2,
++            Self::Zooid(_) => 3,
++        }
++    }
++
++    fn name(&self) -> &str {
++        match self {
++            Self::Zooid(zooid) => &zooid.name,
++            Self::Persona(person) => person_name(person),
++        }
++    }
++
++    fn summary(&self, ui: &mut Ui) {
++        match self {
++            Self::Zooid(zooid) => {
++                if let Some(goal) = zooid
++                    .goals
++                    .iter()
++                    .find(|goal| goal.status == "doing")
++                    .or_else(|| zooid.goals.first())
++                {
++                    ui.label(format!("Linked goal · {}", goal.title));
++                } else if let Some(line) = zooid
++                    .brief
++                    .as_deref()
++                    .and_then(|brief| brief.lines().find(|line| !line.trim().is_empty()))
++                {
++                    ui.label(line);
++                }
++                ui.weak(latest_summary(zooid));
++            }
++            Self::Persona(person) => {
++                if let Some(goal) = person.doing.first() {
++                    ui.label(format!("Goal marked doing · {}", goal.title));
++                } else if let Some(goal) = person.asks_jp.first() {
++                    ui.label(format!("Open request · {}", goal.title));
++                } else {
++                    ui.weak("No current work recorded");
++                }
++            }
++        }
++    }
++}
++
++#[derive(Default)]
++struct Navigation {
++    filter: String,
++    page: usize,
++    selected: Option<Selection>,
++    life: Option<Id>,
++    turn: Option<Id>,
++    roster_focus: Option<egui::Id>,
++    life_focus: Option<egui::Id>,
++    timelines: HashMap<Id, LifeTimeline>,
++}
++
++type LifeRevisions = [(Option<DatasetRevision>, bool); 2];
++
++enum TimelineRow {
++    Life {
++        index: usize,
++        history: Option<&'static str>,
++    },
++    Turn {
++        node: Id,
++        qualifier: Option<&'static str>,
++    },
++    Rollover {
++        previous: usize,
++    },
++}
++
++#[derive(Default)]
++struct TimelineLife {
++    notice: Option<&'static str>,
++    qualifier: Option<&'static str>,
++    nodes: Vec<Id>,
++    shared: Option<String>,
++}
++
++/// Like Activity, take the visible window from cheap row identities before
++/// reading text. Older evidence appends below the newest-first viewport.
++#[derive(Default)]
++struct LifeTimeline {
++    revisions: Option<LifeRevisions>,
++    next_life: usize,
++    rows: Vec<TimelineRow>,
++    reading_life: ComputedState<Option<TimelineLife>>,
++    reading_turns: ComputedState<Option<Vec<Turn>>>,
++    shared: HashSet<String>,
++    turns: HashMap<Id, Turn>,
++    text_pages: HashMap<(Id, usize), usize>,
++    return_offset: Option<f32>,
++}
++
++enum TimelineAction {
++    Life(Id, egui::Id),
++    Turn(Id, egui::Id),
++}
+ 
+ /// One opened run: its history, read once per observation, and where its
+ /// reader is in it. Ephemeral UI state, replaced when the inputs change.
+ #[derive(Default)]
+-struct ContextPanel {
+-    context: ComputedState<Option<(ContextRevisions, Result<Arc<ContextShown>, String>)>>,
++struct LifePanel {
++    life: ComputedState<Option<(LifeRevisions, Result<Arc<LifeShown>, String>)>>,
+     /// The whole shared conversation, when the reader asked for it.
+     whole: bool,
+-    conversation: ComputedState<Option<(ContextRevisions, Result<Option<Arc<Vec<Id>>>, String>)>>,
+-    opening: ComputedState<Option<(ContextRevisions, Vec<Result<Arc<str>, String>>)>>,
++    conversation: ComputedState<Option<(LifeRevisions, Result<Option<Arc<Vec<Id>>>, String>)>>,
++    opening: ComputedState<Option<(LifeRevisions, Vec<Result<Arc<str>, String>>)>>,
+     /// The page of each prepared input, by its position on the run.
+     opening_pages: HashMap<usize, usize>,
+     page: usize,
+-    turns: ComputedState<Option<((ContextRevisions, bool, usize), Arc<Vec<Turn>>)>>,
++    turns: ComputedState<Option<((LifeRevisions, bool, usize), Arc<Vec<Turn>>)>>,
+     text_pages: HashMap<(Id, usize), usize>,
+ }
+ 
+ /// A run's history as read and its handle-only observed payload comparison.
+-struct ContextShown {
+-    lived: Lived,
++struct LifeShown {
++    life: Lived,
+     /// The nodes shown for its own or candidate history.
+     own: Arc<Vec<Id>>,
+     agrees: Option<bool>,
+@@ -84,13 +203,13 @@ struct ContextShown {
+ 
+ /// The two datasets a history reads, kept for its background reads.
+ #[derive(Clone)]
+-struct ContextSources {
+-    revisions: ContextRevisions,
++struct LifeSources {
++    revisions: LifeRevisions,
+     spawn: Result<LoadedDataset, &'static str>,
+     archive: Result<LoadedDataset, &'static str>,
+ }
+ 
+-impl ContextSources {
++impl LifeSources {
+     fn of(sources: &WidgetContext<'_>) -> Self {
+         let owned = |key| {
+             sources
+@@ -102,8 +221,7 @@ impl ContextSources {
+                 })
+         };
+         Self {
+-            revisions: CONTEXT_INPUTS
+-                .map(|key| (sources.revision(key), sources.missing_route(key))),
++            revisions: LIFE_INPUTS.map(|key| (sources.revision(key), sources.missing_route(key))),
+             spawn: owned(SourceKey::Spawn),
+             archive: owned(SourceKey::Archive),
+         }
+@@ -142,34 +260,40 @@ impl ColonyViewer {
+             }
+             ctx.with_padding(12, |ctx| {
+                 let ui = ctx.ui_mut();
+-                for (key, label) in
+-                    INPUTS
+-                        .into_iter()
+-                        .zip(["Spawn", "Goals", "Messages", "Relations"])
+-                {
+-                    if sources.missing_route(key) {
+-                        ui.weak(format!("{label} route missing from this workspace"));
+-                    } else if !sources.contains(key) {
+-                        ui.weak(format!("{label} unavailable in this workspace"));
+-                    }
+-                }
+-                let context_sources = ContextSources::of(&sources);
+-                let mut contexts = Contexts {
+-                    panels: &mut self.contexts,
+-                    sources: &context_sources,
+-                };
+-                match self.result.value() {
+-                    Some((cached, Ok(view))) if *cached == revisions => {
+-                        draw(ui, view, &mut contexts)
+-                    }
+-                    Some((cached, Err(error))) if *cached == revisions => {
+-                        ui.label(error);
++                let screen = ui.ctx().content_rect();
++                let mut body = ui.available_rect_before_wrap();
++                body.max.x = body
++                    .max
++                    .x
++                    .min((screen.right() - 8.0).max(body.min.x + 32.0));
++                ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
++                    ui.set_clip_rect(ui.clip_rect().intersect(screen));
++                    for (key, label) in
++                        INPUTS
++                            .into_iter()
++                            .zip(["Spawn", "Goals", "Messages", "Relations"])
++                    {
++                        if sources.missing_route(key) {
++                            ui.weak(format!("{label} route missing from this workspace"));
++                        } else if !sources.contains(key) {
++                            ui.weak(format!("{label} unavailable in this workspace"));
++                        }
+                     }
+-                    _ => {
+-                        ui.label("Reading colony evidence…");
+-                        ui.ctx().request_repaint_after(Duration::from_millis(250));
++                    let life_sources = LifeSources::of(&sources);
++                    match self.result.value() {
++                        Some((cached, Ok(view))) if *cached == revisions => {
++                            self.navigation
++                                .draw(ui, view, &mut self.lives, &life_sources);
++                        }
++                        Some((cached, Err(error))) if *cached == revisions => {
++                            ui.label(error);
++                        }
++                        _ => {
++                            ui.label("Reading colony evidence…");
++                            ui.ctx().request_repaint_after(Duration::from_millis(250));
++                        }
+                     }
+-                }
++                });
+             });
+         });
+     }
+@@ -203,17 +327,7 @@ fn read_colony(views: [Result<DatasetView<'_>, &str>; 4]) -> Result<ColonyView,
+     ))
+ }
+ 
+-/// The opened runs and what their histories read.
+-struct Contexts<'a> {
+-    panels: &'a mut HashMap<Id, ContextPanel>,
+-    sources: &'a ContextSources,
+-}
+-
+-fn draw(ui: &mut Ui, view: &ColonyView, contexts: &mut Contexts<'_>) {
+-    ui.small(format!(
+-        "Local evidence observed {}",
+-        format_time(view.observed_at)
+-    ));
++fn source_notes(ui: &mut Ui, view: &ColonyView) {
+     for (role, reason) in &view.unavailable {
+         if (*role == ColonyRole::GoalsStatus && view.available(ColonyRole::Goals))
+             || !matches!(
+@@ -229,75 +343,602 @@ fn draw(ui: &mut Ui, view: &ColonyView, contexts: &mut Contexts<'_>) {
+     for reason in &view.unreadable {
+         ui.weak(reason);
+     }
+-    if view.parents.is_empty() && view.unparented.is_empty() {
+-        ui.label("Current activity unknown. No parent or worker evidence is visible.");
++}
++
++impl Navigation {
++    fn draw(
++        &mut self,
++        ui: &mut Ui,
++        view: &ColonyView,
++        panels: &mut HashMap<Id, LifePanel>,
++        sources: &LifeSources,
++    ) {
++        match self.selected {
++            None => self.roster(ui, view),
++            Some(Selection::Persona(id)) => {
++                self.back(ui);
++                if let Some(person) = view
++                    .parents
++                    .iter()
++                    .find(|person| person.persona == Some(id))
++                {
++                    ui.heading(person_name(person));
++                    colony_scroll(ui, (Selection::Persona(id), "work")).show(ui, |ui| {
++                        draw_work(ui, person);
++                    });
++                } else {
++                    ui.label("This zooid is unavailable in the current observation.");
++                }
++            }
++            Some(Selection::Zooid(id)) => {
++                if let Some(zooid) = view.zooids.iter().find(|zooid| zooid.id == id) {
++                    self.zooid(ui, view, zooid, panels, sources);
++                } else {
++                    self.back(ui);
++                    ui.label("This zooid is unavailable in the current observation.");
++                }
++            }
++        }
+     }
+-    for parent in &view.parents {
+-        ui.separator();
+-        ui.push_id((&parent.label, parent.persona), |ui| {
+-            draw_parent(ui, parent, contexts)
++
++    fn roster(&mut self, ui: &mut Ui, view: &ColonyView) {
++        let search_width = ui.available_width().min(240.0);
++        let search = ui.add(
++            egui::TextEdit::singleline(&mut self.filter)
++                .hint_text("Find a zooid")
++                .desired_width(search_width),
++        );
++        if search.changed() {
++            self.page = 0;
++        }
++        let query = self.filter.trim().to_lowercase();
++        // A roster entry with its own Spawn identity joins that identity's
++        // detail. A Relations-only entry can still have work worth showing.
++        let mut rows: Vec<_> = view
++            .parents
++            .iter()
++            .filter(|person| person.spawn_identities.is_empty())
++            .filter_map(|person| {
++                person
++                    .persona
++                    .map(|id| (Selection::Persona(id), RosterRow::Persona(person)))
++            })
++            .chain(
++                view.zooids
++                    .iter()
++                    .map(|zooid| (Selection::Zooid(zooid.id), RosterRow::Zooid(zooid))),
++            )
++            .filter(|(_, row)| query.is_empty() || row.name().to_lowercase().contains(&query))
++            .collect();
++        rows.sort_by_key(|(_, row)| row.order());
++        if rows.is_empty() {
++            ui.label(if query.is_empty() {
++                "No zooids recorded here."
++            } else {
++                "No matching zooids."
++            });
++        } else {
++            let pages = rows.len().div_ceil(ZOOIDS_PER_PAGE);
++            self.page = self.page.min(pages - 1);
++            if pages > 1 {
++                ui.horizontal_wrapped(|ui| {
++                    if ui
++                        .add_enabled(self.page > 0, egui::Button::new("Previous"))
++                        .clicked()
++                    {
++                        self.page -= 1;
++                    }
++                    ui.small(format!("Page {} of {pages}", self.page + 1));
++                    if ui
++                        .add_enabled(self.page + 1 < pages, egui::Button::new("Next"))
++                        .clicked()
++                    {
++                        self.page += 1;
++                    }
++                });
++            }
++            let first = self.page * ZOOIDS_PER_PAGE;
++            let single = rows.len() == 1
++                && (search.has_focus() || search.lost_focus())
++                && ui.input(|input| input.key_pressed(egui::Key::Enter));
++            let mut draw_rows = |ui: &mut Ui| {
++                for (selection, row) in rows.iter().skip(first).take(ZOOIDS_PER_PAGE) {
++                    ui.push_id(selection, |ui| {
++                        let button = ui.button(RichText::new(row.name()).strong());
++                        if button.gained_focus() && !ui.clip_rect().contains_rect(button.rect) {
++                            button.scroll_to_me(None);
++                        }
++                        if button.clicked() || single {
++                            self.selected = Some(*selection);
++                            self.roster_focus = Some(button.id);
++                            ui.ctx().request_repaint();
++                        }
++                        row.summary(ui);
++                        ui.separator();
++                    });
++                }
++            };
++            if GORBIE::is_headless(ui.ctx()) {
++                // Captures print the bounded page at its natural height.
++                draw_rows(ui);
++            } else {
++                let mut scroll = colony_scroll(ui, ("roster", first));
++                if search.changed() {
++                    scroll = scroll.vertical_scroll_offset(0.0);
++                }
++                scroll.show(ui, draw_rows);
++            }
++        }
++        ui.small("Shows recorded work and lives. Host liveness is unknown.");
++        source_notes(ui, view);
++    }
++
++    fn back(&mut self, ui: &mut Ui) {
++        if ui.button("‹ Zooids").clicked() {
++            self.selected = None;
++            self.life = None;
++            self.turn = None;
++            if let Some(id) = self.roster_focus.take() {
++                ui.memory_mut(|memory| memory.request_focus(id));
++            }
++            ui.ctx().request_repaint();
++        }
++    }
++
++    fn zooid(
++        &mut self,
++        ui: &mut Ui,
++        view: &ColonyView,
++        zooid: &ZooidLine,
++        panels: &mut HashMap<Id, LifePanel>,
++        sources: &LifeSources,
++    ) {
++        if let Some(node) = self.turn {
++            self.back_to_timeline(ui);
++            ui.heading(&zooid.name);
++            let timeline = self.timelines.entry(zooid.id).or_default();
++            colony_scroll(ui, (zooid.id, "turn", node)).show(ui, |ui| {
++                if timeline.revisions == Some(sources.revisions) {
++                    if let Some(turn) = timeline.turns.get(&node) {
++                        draw_exact_turn(ui, turn, &mut timeline.text_pages);
++                        return;
++                    }
++                }
++                ui.label("This turn is unavailable in the current observation.");
++            });
++            return;
++        }
++        if let Some(run) = self.life {
++            self.back_to_timeline(ui);
++            ui.heading(&zooid.name);
++            colony_scroll(ui, (zooid.id, run)).show(ui, |ui| {
++                if let Some((index, life)) = zooid
++                    .lives
++                    .iter()
++                    .enumerate()
++                    .find(|(_, life)| life.run == run)
++                {
++                    ui.strong(life_title(zooid.lives.len(), index, life));
++                    draw_life_summary(ui, view, zooid, life);
++                    ui.separator();
++                    draw_life(ui, run, panels.entry(run).or_default(), sources);
++                } else {
++                    ui.label("This life is unavailable in the current observation.");
++                }
++            });
++            return;
++        }
++
++        self.back(ui);
++        ui.heading(&zooid.name);
++        if let Some(goal) = zooid.goals.first() {
++            ui.label(format!("Linked goal · {}", goal.title));
++        }
++        if let [placement] = zooid.declared.heads.as_slice() {
++            ui.weak(placement_label(placement));
++        }
++        egui::CollapsingHeader::new("Zooid details")
++            .id_salt(zooid.id)
++            .show(ui, |ui| {
++                for goal in &zooid.goals {
++                    draw_goal(ui, goal, "Linked goal");
++                }
++                for person in view
++                    .parents
++                    .iter()
++                    .filter(|person| person.spawn_identities.contains(&zooid.id))
++                {
++                    draw_work(ui, person);
++                }
++                if let Some(brief) = &zooid.brief {
++                    ui.label(brief);
++                }
++                draw_placement(ui, zooid);
++            });
++        ui.small("Newest first");
++        let timeline = self.timelines.entry(zooid.id).or_default();
++        if let Some(action) = timeline.show(ui, zooid, sources) {
++            match action {
++                TimelineAction::Life(run, button) => {
++                    self.life = Some(run);
++                    self.life_focus = Some(button);
++                }
++                TimelineAction::Turn(node, button) => {
++                    self.turn = Some(node);
++                    self.life_focus = Some(button);
++                }
++            }
++            ui.ctx().request_repaint();
++        }
++    }
++
++    fn back_to_timeline(&mut self, ui: &mut Ui) {
++        if ui.button("‹ Timeline").clicked() {
++            self.turn = None;
++            self.life = None;
++            if let Some(id) = self.life_focus.take() {
++                ui.memory_mut(|memory| memory.request_focus(id));
++            }
++            ui.ctx().request_repaint();
++        }
++    }
++}
++
++impl LifeTimeline {
++    fn show(
++        &mut self,
++        ui: &mut Ui,
++        zooid: &ZooidLine,
++        sources: &LifeSources,
++    ) -> Option<TimelineAction> {
++        if self.revisions != Some(sources.revisions) {
++            *self = Self {
++                revisions: Some(sources.revisions),
++                ..Default::default()
++            };
++        }
++        self.reading_life.poll();
++        if let Some(life) = self.reading_life.value_mut().take() {
++            let index = self.next_life;
++            self.rows.push(TimelineRow::Life {
++                index,
++                history: life.notice,
++            });
++            let qualifier = life.qualifier;
++            self.rows.extend(
++                life.nodes
++                    .into_iter()
++                    .rev()
++                    .map(|node| TimelineRow::Turn { node, qualifier }),
++            );
++            if let Some(locator) = life.shared {
++                self.shared.insert(locator);
++            }
++            for previous in &zooid.lives[index].previous {
++                if let Some(previous) = zooid.lives.iter().position(|life| life.run == *previous) {
++                    self.rows.push(TimelineRow::Rollover { previous });
++                }
++            }
++            self.next_life += 1;
++        }
++        self.reading_turns.poll();
++        if let Some(turns) = self.reading_turns.value_mut().take() {
++            self.turns
++                .extend(turns.into_iter().map(|turn| (turn.node, turn)));
++        }
++        if zooid.lives.is_empty() {
++            ui.weak("No recorded lives");
++            return None;
++        }
++        let mut visible = Vec::new();
++        let mut near_end = self.rows.is_empty();
++        let mut selected = None;
++        let mut content_top = 0.0;
++        let row_stride = TIMELINE_ROW_HEIGHT + ui.spacing().item_spacing.y;
++        let mut scroll = colony_scroll(ui, (zooid.id, "timeline"));
++        if let Some(offset) = self.return_offset.take() {
++            scroll = scroll.vertical_scroll_offset(offset);
++        }
++        let drawn = scroll.show_rows(ui, TIMELINE_ROW_HEIGHT, self.rows.len(), |ui, range| {
++            content_top = ui.max_rect().top() - range.start as f32 * row_stride;
++            near_end |= range.end + TIMELINE_PREFETCH >= self.rows.len();
++            for row in &self.rows[range] {
++                ui.allocate_ui_with_layout(
++                    egui::vec2(ui.available_width(), TIMELINE_ROW_HEIGHT),
++                    egui::Layout::top_down(egui::Align::Min),
++                    |ui| match row {
++                        TimelineRow::Life { index, history } => {
++                            let life = &zooid.lives[*index];
++                            ui.push_id(life.run, |ui| {
++                                let response =
++                                    ui.button(life_title(zooid.lives.len(), *index, life));
++                                if response.clicked() {
++                                    selected = Some(TimelineAction::Life(life.run, response.id));
++                                }
++                                let status = match life.finished {
++                                    Some(_) => format!("Ended · {}", life.end),
++                                    None if life.started.is_some() => "No end recorded".to_owned(),
++                                    None => "Start and end unavailable".to_owned(),
++                                };
++                                let status = std::iter::once(status.as_str())
++                                    .chain(
++                                        life.provider.iter().chain(&life.model).map(String::as_str),
++                                    )
++                                    .collect::<Vec<_>>()
++                                    .join(" · ");
++                                ui.add(egui::Label::new(status).truncate());
++                                if let Some(history) = history {
++                                    ui.add(
++                                        egui::Label::new(RichText::new(*history).small().weak())
++                                            .truncate(),
++                                    );
++                                }
++                            });
++                        }
++                        TimelineRow::Turn { node, qualifier } => {
++                            visible.push(*node);
++                            if let Some(turn) = self.turns.get(node) {
++                                ui.push_id(node, |ui| {
++                                    let title = turn_author(turn);
++                                    let response = ui.button(match qualifier {
++                                        Some(qualifier) => format!("{qualifier} · {title}"),
++                                        None => title,
++                                    });
++                                    if response.clicked() {
++                                        selected = Some(TimelineAction::Turn(*node, response.id));
++                                    }
++                                    ui.add(egui::Label::new(turn_preview(turn)).truncate());
++                                });
++                            } else {
++                                ui.weak("Reading archived turn…");
++                            }
++                        }
++                        TimelineRow::Rollover { previous } => {
++                            ui.separator();
++                            ui.strong(format!(
++                                "Context rollover · from life {}",
++                                zooid.lives.len() - previous
++                            ));
++                        }
++                    },
++                );
++            }
+         });
++        if selected.is_some() {
++            // Save the offset that painted the clicked row. The scroll
++            // output's state may already include more wheel inertia.
++            self.return_offset = Some((drawn.inner_rect.top() - content_top).max(0.0));
++        }
++        if near_end && !self.reading_life.is_running() {
++            if let Some(life) = zooid.lives.get(self.next_life) {
++                let run = life.run;
++                let sources = sources.clone();
++                let runs = zooid
++                    .lives
++                    .iter()
++                    .map(|life| life.run)
++                    .collect::<HashSet<_>>();
++                let shared = self.shared.clone();
++                self.reading_life.spawn(ui.ctx(), move || {
++                    Some(read_timeline_life(&sources, run, &runs, &shared))
++                });
++            }
++        }
++        if self.rows.is_empty() {
++            ui.weak("Reading recorded lives…");
++        }
++        if self.turns.len() > 48 {
++            self.turns.retain(|node, _| visible.contains(node));
++        }
++        if !self.reading_turns.is_running() {
++            visible.retain(|node| !self.turns.contains_key(node));
++            if !visible.is_empty() {
++                if let Ok(archive) = &sources.archive {
++                    let archive = archive.clone();
++                    self.reading_turns.spawn(ui.ctx(), move || {
++                        archive
++                            .view()
++                            .ok()
++                            .map(|view| lived::turns(view.facts, view.reader, &visible))
++                    });
++                }
++            }
++        }
++        if self.reading_life.is_running() || self.reading_turns.is_running() {
++            ui.ctx().request_repaint_after(Duration::from_millis(250));
++        }
++        selected
++    }
++}
++
++fn turn_author(turn: &Turn) -> String {
++    let direction = match turn.direction {
++        Direction::Received => "Received",
++        Direction::Produced => "Produced",
++        Direction::Unknown => "Archived turn",
++    };
++    if turn.roles.is_empty() {
++        direction.to_owned()
++    } else {
++        format!("{direction} · {}", turn.roles.join(", "))
++    }
++}
++
++fn turn_preview(turn: &Turn) -> &str {
++    if turn.withheld {
++        return "Content withheld";
+     }
+-    if !view.unparented.is_empty() {
+-        ui.separator();
+-        ui.strong("Workers without a recorded parent");
+-        for worker in &view.unparented {
+-            draw_worker(ui, worker, None, contexts);
++    turn.parts
++        .iter()
++        .find_map(|part| match &part.body {
++            Body::Text(text) => text.lines().find(|line| !line.trim().is_empty()),
++            Body::Missing(_) | Body::Other(_) => None,
++        })
++        .unwrap_or("Open archived turn")
++}
++
++fn draw_exact_turn(ui: &mut Ui, turn: &Turn, pages: &mut HashMap<(Id, usize), usize>) {
++    ui.strong(turn_author(turn));
++    if turn.withheld {
++        ui.weak("Content withheld because a classifier stop followed this turn.");
++    }
++    for (index, part) in turn.parts.iter().enumerate() {
++        ui.small(&part.kind);
++        match &part.body {
++            Body::Text(text) => text_pager(
++                ui,
++                index,
++                text,
++                TEXT_PAGE,
++                pages.entry((turn.node, index)).or_default(),
++            ),
++            Body::Missing(why) | Body::Other(why) => {
++                ui.weak(why);
++            }
+         }
+     }
+ }
+ 
+-fn draw_parent(ui: &mut Ui, parent: &ParentView, contexts: &mut Contexts<'_>) {
+-    ui.horizontal_wrapped(|ui| {
+-        ui.heading(&parent.label);
+-        if parent.shown_because.contains(&ParentSource::Roster) {
+-            ui.weak("Relations roster");
+-        } else if parent.shown_because.contains(&ParentSource::Spawner) {
+-            ui.weak("Recorded spawner");
++fn colony_scroll(ui: &Ui, salt: impl std::hash::Hash) -> egui::ScrollArea {
++    // Capture sizes the card from its measured height. In that mode a
++    // viewport proportional to the screen would feed the measurement back.
++    let height = if GORBIE::is_headless(ui.ctx()) {
++        540.0
++    } else {
++        (ui.ctx().content_rect().height() * 0.62).max(160.0)
++    };
++    egui::ScrollArea::vertical()
++        .id_salt(salt)
++        .max_height(height)
++        .scroll_source(egui::scroll_area::ScrollSource {
++            scroll_bar: true,
++            drag: false,
++            mouse_wheel: true,
++        })
++}
++
++fn person_name(person: &ParentView) -> &str {
++    if person.label.len() == 32 && person.label.bytes().all(|byte| byte.is_ascii_hexdigit()) {
++        "Unnamed zooid"
++    } else {
++        &person.label
++    }
++}
++
++fn latest_summary(zooid: &ZooidLine) -> String {
++    let mut summary = match zooid.lives.first() {
++        Some(life) if life.finished.is_some() => "Latest life ended".to_owned(),
++        Some(life) if life.started.is_some() => "Latest life has no recorded end".to_owned(),
++        Some(_) => "Latest life has no recorded start or end".to_owned(),
++        None => "No recorded lives".to_owned(),
++    };
++    match zooid.declared.heads.as_slice() {
++        [] => {}
++        [head] => {
++            summary.push_str(" · ");
++            summary.push_str(&placement_label(head));
+         }
+-    });
+-    if let Some(at) = parent.last_message {
+-        ui.weak(format!("Last outgoing message · {}", format_time(at)));
++        _ => summary.push_str(" · Multiple declarations"),
+     }
+-    if let Some(at) = parent.last_spawn {
+-        ui.weak(format!("Last spawned worker · {}", format_time(at)));
++    summary
++}
++
++fn placement_label(head: &Declaration) -> String {
++    match head.single_place() {
++        Ok(Place::Host(_)) if !head.host_label.is_empty() => {
++            format!("Declared host · {}", head.host_label.join(" / "))
++        }
++        Ok(Place::Host(_)) => "Declared host has no label".to_owned(),
++        Ok(Place::AnyHost) => "Declared any host".to_owned(),
++        Ok(Place::Rest) if head.despawn => "Despawn recorded".to_owned(),
++        Ok(Place::Rest) => "Declared at rest".to_owned(),
++        Err(_) => "Declared place unclear".to_owned(),
+     }
+-    if parent.doing.is_empty() && parent.asks_jp.is_empty() {
+-        ui.label("Current activity unknown");
++}
++
++fn draw_placement(ui: &mut Ui, zooid: &ZooidLine) {
++    if zooid.declared.heads.len() > 1 {
++        ui.weak("Multiple current declarations");
++    }
++    for head in &zooid.declared.heads {
++        ui.label(placement_label(head));
++        if !head.model_label.is_empty() {
++            ui.small(format!("Declared model · {}", head.model_label.join(" / ")));
++        }
++        for report in &head.report {
++            egui::CollapsingHeader::new("Despawn report")
++                .id_salt((head.id, report))
++                .show(ui, |ui| {
++                    ui.label(report);
++                });
++        }
++    }
++}
++
++fn life_title(count: usize, index: usize, life: &LifeLine) -> String {
++    let number = count - index;
++    match life.started {
++        Some(started) => format!("Life {number} · {}", format_time(started)),
++        None => format!("Life {number}"),
++    }
++}
++
++fn draw_life_summary(ui: &mut Ui, view: &ColonyView, zooid: &ZooidLine, life: &LifeLine) {
++    if let Some(at) = life.finished {
++        ui.label(format!("Ended · {}", life.end));
++        ui.small(format!("End recorded {}", format_time(at)));
++    } else {
++        ui.label(if life.started.is_some() {
++            "No end recorded"
++        } else {
++            "Start and end unavailable"
++        });
++    }
++    if !life.provider.is_empty() || !life.model.is_empty() {
++        ui.small(
++            life.provider
++                .iter()
++                .chain(&life.model)
++                .cloned()
++                .collect::<Vec<_>>()
++                .join(" · "),
++        );
++    }
++    for previous in &life.previous {
++        if let Some(index) = zooid.lives.iter().position(|other| other.run == *previous) {
++            ui.small(format!("Continues life {}", zooid.lives.len() - index));
++        } else {
++            ui.small("Continues an earlier life unavailable here");
++        }
++    }
++    if view.parents.iter().any(|person| {
++        person
++            .unreviewed
++            .iter()
++            .any(|worker| worker.run == life.run)
++    }) {
++        ui.small("Report unread by its recipient");
+     }
++}
++
++fn draw_work(ui: &mut Ui, parent: &ParentView) {
+     for goal in &parent.doing {
+-        draw_goal(ui, goal, "Goals · doing");
++        draw_goal(ui, goal, "Goal");
+     }
+     for goal in &parent.asks_jp {
+-        draw_goal(ui, goal, "Requested from JP");
++        draw_goal(ui, goal, "Open request");
+     }
+-    for worker in &parent.open {
+-        draw_worker(ui, worker, Some(parent), contexts);
+-    }
+-    for worker in &parent.unreviewed {
+-        draw_worker(ui, worker, Some(parent), contexts);
+-        ui.small("Message · report unread by parent");
++    if parent.doing.is_empty() && parent.asks_jp.is_empty() {
++        ui.weak("No current work recorded");
+     }
+-    if parent.settled > 0 {
+-        ui.small(format!(
+-            "{} ended runs without a visible unread report",
+-            parent.settled
+-        ));
++    if let Some(at) = parent.last_message {
++        ui.weak(format!("Last outgoing message · {}", format_time(at)));
+     }
+-    if parent.review_unknown > 0 {
+-        ui.small(format!(
+-            "{} ended runs · report acknowledgment unknown",
+-            parent.review_unknown
+-        ));
++    if let Some(at) = parent.last_spawn {
++        ui.weak(format!("Last spawned worker · {}", format_time(at)));
+     }
+-    if !parent.ended.is_empty() {
+-        egui::CollapsingHeader::new(format!("Ended runs ({})", parent.ended.len()))
+-            .id_salt(("ended", &parent.label))
+-            .show(ui, |ui| {
+-                for worker in &parent.ended {
+-                    draw_worker(ui, worker, Some(parent), contexts);
+-                }
+-            });
++    if !parent.unreviewed.is_empty() {
++        ui.small(format!("Unread life reports · {}", parent.unreviewed.len()));
+     }
+     for reason in &parent.unreadable {
+         ui.weak(reason);
+@@ -305,55 +946,13 @@ fn draw_parent(ui: &mut Ui, parent: &ParentView, contexts: &mut Contexts<'_>) {
+ }
+ 
+ fn draw_goal(ui: &mut Ui, goal: &GoalLine, label: &str) {
+-    ui.label(RichText::new(label).strong());
++    ui.label(RichText::new(format!("{label} · {}", goal.status)).strong());
+     ui.label(&goal.title);
+     if let Some(at) = &goal.last_note {
+         ui.small(format!("Latest note · {at}"));
+     }
+ }
+ 
+-fn draw_worker(
+-    ui: &mut Ui,
+-    worker: &WorkerLine,
+-    parent: Option<&ParentView>,
+-    contexts: &mut Contexts<'_>,
+-) {
+-    ui.indent(worker.run, |ui| {
+-        ui.strong(&worker.name);
+-        for goal in &worker.goal {
+-            let title = parent.and_then(|p| {
+-                p.doing
+-                    .iter()
+-                    .chain(&p.asks_jp)
+-                    .find(|line| line.goal == *goal)
+-            });
+-            match title {
+-                Some(line) => {
+-                    ui.small(format!("Assigned goal · {}", line.title));
+-                }
+-                None => {
+-                    ui.small(format!("Assigned goal · {goal:x}"));
+-                }
+-            }
+-        }
+-        if let Some(at) = worker.finished {
+-            ui.label(format!("Run ended · {}", worker.end));
+-            ui.small(format!("Spawn · {}", format_time(at)));
+-        } else if let Some(at) = worker.started {
+-            ui.label("Started · current run state unknown");
+-            ui.small(format!("Spawn · {}", format_time(at)));
+-        } else {
+-            ui.label("Run state unknown");
+-        }
+-        egui::CollapsingHeader::new("What it lived")
+-            .id_salt(("lived", worker.run))
+-            .show(ui, |ui| {
+-                let panel = contexts.panels.entry(worker.run).or_default();
+-                draw_context(ui, worker.run, panel, contexts.sources);
+-            });
+-    });
+-}
+-
+ fn read_blob(reader: &impl BlobStoreGet, handle: TextHandle) -> Result<Arc<str>, String> {
+     reader
+         .get::<View<str>, _>(handle)
+@@ -361,8 +960,7 @@ fn read_blob(reader: &impl BlobStoreGet, handle: TextHandle) -> Result<Arc<str>,
+         .map_err(|_| "its text is not resident in this snapshot".to_owned())
+ }
+ 
+-/// Read what `run` lived from the two datasets, on a background worker.
+-fn read_context(sources: &ContextSources, run: Id) -> Result<ContextShown, String> {
++fn life_record(sources: &LifeSources, run: Id) -> Result<(Lived, Option<DatasetView<'_>>), String> {
+     let spawn = sources
+         .spawn
+         .as_ref()
+@@ -374,7 +972,7 @@ fn read_context(sources: &ContextSources, run: Id) -> Result<ContextShown, Strin
+         Ok(dataset) => dataset.view().map_err(str::to_owned),
+         Err(why) => Err((*why).to_owned()),
+     };
+-    let lived = lived::of_run(
++    let life = lived::of_run(
+         spawn.facts,
+         spawn.reader,
+         archive
+@@ -384,52 +982,115 @@ fn read_context(sources: &ContextSources, run: Id) -> Result<ContextShown, Strin
+         run,
+     )
+     .map_err(|error| format!("{error:#}"))?;
+-    let archive = archive.ok();
+-    let agrees = match (&archive, &lived.history) {
++    Ok((life, archive.ok()))
++}
++
++fn read_timeline_life(
++    sources: &LifeSources,
++    run: Id,
++    selected_runs: &HashSet<Id>,
++    shown: &HashSet<String>,
++) -> TimelineLife {
++    let Ok((life, archive)) = life_record(sources, run) else {
++        return TimelineLife {
++            notice: Some("Could not read the life record"),
++            ..Default::default()
++        };
++    };
++    let notice = match life.history {
++        History::Own { nodes, .. } => {
++            return TimelineLife {
++                nodes,
++                ..Default::default()
++            }
++        }
++        History::Candidate { nodes, .. } => {
++            return TimelineLife {
++                notice: Some("Turns from a matching Drive context"),
++                qualifier: Some("Candidate context"),
++                nodes,
++                ..Default::default()
++            }
++        }
++        History::Shared { locator, runs, .. } => {
++            if runs.iter().all(|run| selected_runs.contains(run)) {
++                if shown.contains(&locator) {
++                    Some("Conversation shown above · exact life boundary unavailable")
++                } else if let Some(nodes) = archive
++                    .and_then(|view| lived::conversation(view.facts, &locator).ok().flatten())
++                {
++                    return TimelineLife {
++                        notice: Some("Shared conversation · exact life boundaries unavailable"),
++                        qualifier: Some("Shared conversation"),
++                        nodes,
++                        shared: Some(locator),
++                    };
++                } else {
++                    Some("Shared conversation unavailable here")
++                }
++            } else {
++                Some("Shared conversation available in the life record")
++            }
++        }
++        History::Empty(_) => Some("No turns recorded"),
++        History::NotArchived(_) => Some("Turns are not archived here"),
++        History::Unlinked(_) => Some("No recorded link to archived turns"),
++        History::Unavailable(_) => Some("Archive history unavailable"),
++    };
++    TimelineLife {
++        notice,
++        ..Default::default()
++    }
++}
++
++/// Read what `run` lived from the two datasets, on a background worker.
++fn read_life(sources: &LifeSources, run: Id) -> Result<LifeShown, String> {
++    let (life, archive) = life_record(sources, run)?;
++    let agrees = match (&archive, &life.history) {
+         (Some(view), History::Own { nodes, .. } | History::Candidate { nodes, .. }) => {
+             // Only handles are compared here: no body, and no prepared
+             // input, is read before someone opens it.
+             lived::opening_agrees(
+-                &lived.opening,
++                &life.opening,
+                 lived::first_observed_input_payload(view.facts, nodes),
+             )
+         }
+         _ => None,
+     };
+-    let own = Arc::new(match &lived.history {
++    let own = Arc::new(match &life.history {
+         History::Own { nodes, .. } | History::Candidate { nodes, .. } => nodes.clone(),
+         _ => Vec::new(),
+     });
+-    Ok(ContextShown { lived, own, agrees })
++    Ok(LifeShown { life, own, agrees })
+ }
+ 
+-fn draw_context(ui: &mut Ui, run: Id, panel: &mut ContextPanel, sources: &ContextSources) {
++fn draw_life(ui: &mut Ui, run: Id, panel: &mut LifePanel, sources: &LifeSources) {
+     let revisions = sources.revisions;
+     let waiting = |ui: &mut Ui, what: &str| {
+         ui.weak(format!("Reading {what}…"));
+         ui.ctx().request_repaint_after(Duration::from_millis(250));
+     };
+-    panel.context.poll();
++    panel.life.poll();
+     let current = panel
+-        .context
++        .life
+         .value()
+         .as_ref()
+         .is_some_and(|(cached, _)| *cached == revisions);
+     if !current {
+-        if !panel.context.is_running() {
++        if !panel.life.is_running() {
+             // The observation changed: everything read from the old one goes.
+-            if panel.context.value().is_some() {
+-                *panel = ContextPanel::default();
++            if panel.life.value().is_some() {
++                *panel = LifePanel::default();
+             }
+             let sources = sources.clone();
+-            panel.context.spawn(ui.ctx(), move || {
+-                Some((revisions, read_context(&sources, run).map(Arc::new)))
++            panel.life.spawn(ui.ctx(), move || {
++                Some((revisions, read_life(&sources, run).map(Arc::new)))
+             });
+         }
+         waiting(ui, "what this run lived");
+         return;
+     }
+-    let shown = match panel.context.value() {
++    let shown = match panel.life.value() {
+         Some((_, Ok(shown))) => shown.clone(),
+         Some((_, Err(error))) => {
+             ui.label(error.as_str());
+@@ -440,7 +1101,7 @@ fn draw_context(ui: &mut Ui, run: Id, panel: &mut ContextPanel, sources: &Contex
+     draw_opening(ui, run, panel, sources, &shown);
+     ui.add_space(4.0);
+     ui.label(RichText::new("Turns").strong());
+-    let nodes: Arc<Vec<Id>> = match &shown.lived.history {
++    let nodes: Arc<Vec<Id>> = match &shown.life.history {
+         History::Own { basis, .. } => {
+             ui.small(basis.as_str());
+             shown.own.clone()
+@@ -453,7 +1114,7 @@ fn draw_context(ui: &mut Ui, run: Id, panel: &mut ContextPanel, sources: &Contex
+         History::Shared { locator, runs, why } => {
+             ui.label("This run's own turns are not separable here.");
+             ui.small(why.as_str());
+-            let contexts: Vec<String> = runs
++            let lives: Vec<String> = runs
+                 .iter()
+                 .map(|id| {
+                     let short = format!("{id:x}");
+@@ -466,13 +1127,11 @@ fn draw_context(ui: &mut Ui, run: Id, panel: &mut ContextPanel, sources: &Contex
+                 .collect();
+             ui.small(format!(
+                 "Runs naming {locator}, oldest first: {}",
+-                contexts.join(", ")
++                lives.join(", ")
+             ));
+             if !panel.whole {
+                 if ui
+-                    .button(format!(
+-                        "Read the whole conversation {locator}, every context"
+-                    ))
++                    .button(format!("Read the whole conversation {locator}, every life"))
+                     .clicked()
+                 {
+                     panel.whole = true;
+@@ -481,7 +1140,7 @@ fn draw_context(ui: &mut Ui, run: Id, panel: &mut ContextPanel, sources: &Contex
+             }
+             ui.label(
+                 RichText::new(format!(
+-                    "The whole conversation {locator}: every context's turns, not this run's alone"
++                    "The whole conversation {locator}: every life's turns, not this run's alone"
+                 ))
+                 .strong(),
+             );
+@@ -554,12 +1213,12 @@ fn draw_context(ui: &mut Ui, run: Id, panel: &mut ContextPanel, sources: &Contex
+ fn draw_opening(
+     ui: &mut Ui,
+     run: Id,
+-    panel: &mut ContextPanel,
+-    sources: &ContextSources,
+-    shown: &ContextShown,
++    panel: &mut LifePanel,
++    sources: &LifeSources,
++    shown: &LifeShown,
+ ) {
+     let revisions = sources.revisions;
+-    let opening = &shown.lived.opening;
++    let opening = &shown.life.opening;
+     if opening.is_empty() {
+         ui.weak("This run records no prepared opening input.");
+         return;
+@@ -682,12 +1341,7 @@ fn text_pager(ui: &mut Ui, salt: impl std::hash::Hash, text: &str, size: usize,
+     });
+ }
+ 
+-fn draw_turns(
+-    ui: &mut Ui,
+-    panel: &mut ContextPanel,
+-    sources: &ContextSources,
+-    nodes: &Arc<Vec<Id>>,
+-) {
++fn draw_turns(ui: &mut Ui, panel: &mut LifePanel, sources: &LifeSources, nodes: &Arc<Vec<Id>>) {
+     let revisions = sources.revisions;
+     if nodes.is_empty() {
+         ui.label("No turns.");
+diff --git a/tests/colony_viewer.rs b/tests/colony_viewer.rs
+index 8236ce6..5882e80 100644
+--- a/tests/colony_viewer.rs
++++ b/tests/colony_viewer.rs
+@@ -84,6 +84,8 @@ struct Fixture {
+     signer: SigningKey,
+     routes: CollectionRoutes,
+     child: String,
++    child_zooid: Id,
++    child_run: Id,
+     ended_child: String,
+     title_hash: [u8; 32],
+     spawner: Id,
+@@ -166,6 +168,7 @@ impl Fixture {
+         let mut mail = Fragment::empty();
+         let mut archived = Fragment::empty();
+         let mut names = vec![];
++        let mut lives = vec![];
+         for (index, (brief, persona)) in [
+             ("Inspect the first synthetic track", child_id),
+             ("Check the second synthetic track", ended_id),
+@@ -201,6 +204,7 @@ impl Fixture {
+                 resident: false,
+             });
+             workers += start;
++            lives.push((spawn_id, run));
+             // Each run names its own provider conversation, archived here.
+             let session = format!("fixture-{index}");
+             let locator = workers.put::<blobencodings::UTF8String, _>(format!("session/{session}"));
+@@ -301,6 +305,8 @@ impl Fixture {
+             signer,
+             routes,
+             child: names[0].clone(),
++            child_zooid: lives[0].0,
++            child_run: lives[0].1,
+             ended_child: names[1].clone(),
+             title_hash,
+             spawner: rowan,
+@@ -319,6 +325,110 @@ impl Fixture {
+         .with_presentation_revision(serial);
+         (view, tracker)
+     }
++
++    fn add_history(&mut self) {
++        let runs = faculties::collection_names::open_workspace_in(
++            &self.pile.snapshot().unwrap(),
++            self.routes[&schemas::spawn::DEFAULT_SCOPE_ID],
++        )
++        .unwrap();
++        let archive = faculties::collection_names::open_workspace_in(
++            &self.pile.snapshot().unwrap(),
++            self.routes[&schemas::blockdag::DEFAULT_SCOPE_ID],
++        )
++        .unwrap();
++        let mut facts = Fragment::empty();
++        let mut archived = Fragment::empty();
++        let other_spawner = genid().id;
++        let persona = genid().id;
++        let time = |day, minute| {
++            clock::point(Epoch::from_gregorian_utc(2026, 11, day, 8, minute, 0, 0)).unwrap()
++        };
++        let mut previous = self.child_run;
++        for minute in 1..=14 {
++            let (started, run) = spawn::run_fragment(&spawn::RunFacts {
++                spawn: self.child_zooid,
++                previous_context: Some(previous),
++                started_at: time(19, minute * 2),
++                persona,
++                spawner: if minute % 2 == 0 {
++                    other_spawner
++                } else {
++                    self.spawner
++                },
++                unit: format!("returning-fixture-{minute}.service"),
++                workdir: "/fixture".into(),
++                effort: "medium".into(),
++                prompt: "Listen for the start of this rehearsal.".into(),
++                wake: None,
++                provider: "codex".into(),
++                provider_reason: "synthetic history".into(),
++                model: Some("fixture-model".into()),
++                model_unset: None,
++                untinted: None,
++                resumes: None,
++                cover: None,
++                resident: false,
++            });
++            facts += started;
++            let session = format!("returning-{minute}");
++            let locator = facts.put::<blobencodings::UTF8String, _>(format!("session/{session}"));
++            facts += entity! { ExclusiveId::force_ref(&run) @
++                schemas::blockdag::source_projection::source_locator: locator,
++            };
++            faculties::archive_claude_code::project_bytes(
++                "/fixture/returning.jsonl",
++                anybytes::Bytes::from_source(
++                    claude_session(&session, &format!("Rehearsal {minute}")).into_bytes(),
++                ),
++                |projected| {
++                    archived += projected.fragment;
++                    Ok(())
++                },
++            )
++            .unwrap();
++            if minute < 14 {
++                facts += spawn::settlement_fragment(
++                    run,
++                    time(19, minute * 2 + 1),
++                    &spawn::Exit {
++                        code: Some(0),
++                        ..Default::default()
++                    },
++                    None,
++                    None,
++                    &Default::default(),
++                )
++                .0;
++            }
++            previous = run;
++        }
++        facts += spawn::declaration::declaration_fragment(&spawn::declaration::DeclarationFacts {
++            zooid: self.child_zooid,
++            launch: Default::default(),
++            place: spawn::Place::Host(Inline::new(self.signer.verifying_key().to_bytes())),
++            model_spec: None,
++            follows: vec![],
++            author: Some(persona),
++            declared_at: Some(time(19, 0)),
++            host_label: Some("Studio computer".to_owned()),
++            model_label: None,
++            reason: None,
++            despawn: false,
++            report: None,
++        })
++        .0;
++        for number in 1..=26 {
++            let (birth, _, _, _) =
++                spawn::spawn_fragment(&format!("Check microphone {number} for the rehearsal."))
++                    .unwrap();
++            facts += birth;
++        }
++        self.pile.commit(runs, &self.signer, facts).unwrap();
++        self.pile.commit(archive, &self.signer, archived).unwrap();
++        upkeep(&mut self.pile, runs, &self.signer);
++        upkeep(&mut self.pile, archive, &self.signer);
++    }
+ }
+ 
+ #[derive(Clone)]
+@@ -423,17 +533,13 @@ fn routed_colony_reads_on_open_and_replaces_stale_results() {
+         "Confirm the studio date",
+         &fixture.ended_child,
+         "unknown",
+-        "2025-01-10",
+-        "Latest note",
+-        "unread",
+-        "Started · current run state unknown",
+-        "Run ended · exit 0",
+-        "Assigned goal",
++        "No current work recorded",
++        "Latest life has no recorded end",
++        "Latest life ended",
+     ] {
+         assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+     }
+     assert!(!text.to_lowercase().contains("idle"));
+-    assert_eq!(text.matches("Relations roster").count(), 3);
+     assert!(read(&tracker));
+     tracker.lock().unwrap().blobs = Default::default();
+     frame();
+@@ -472,7 +578,7 @@ fn routed_colony_reads_on_open_and_replaces_stale_results() {
+     .0;
+     // A request of the removed host queue that nothing ever answered, as it
+     // was written then: history, which this view does not list.
+-    let (asked, zooid, _, unanswered) =
++    let (asked, zooid, _, _) =
+         spawn::spawn_fragment("A fixture brief once asked of a host").unwrap();
+     appended += asked;
+     let provider = appended.put::<blobencodings::UTF8String, _>("fixture".to_owned());
+@@ -511,7 +617,7 @@ fn routed_colony_reads_on_open_and_replaces_stale_results() {
+     frame();
+     host.open.set(true);
+     let updated = wait(&mut frame, &name);
+-    for past in [unanswered.as_str(), "studio fixture", "Requests without"] {
++    for past in ["studio fixture", "Requests without"] {
+         assert!(
+             !updated.contains(past),
+             "a past request is not work waiting: {past} in {updated:?}"
+@@ -530,7 +636,11 @@ fn routed_colony_reads_on_open_and_replaces_stale_results() {
+     // Relations still names these people. Only Spawn supplied their runs.
+     assert!(remaining.contains(&fixture.child));
+     for frame in [&first, &remaining] {
+-        for stale in ["Run ended", "Started ·", "Assigned goal", &name] {
++        for stale in [
++            "Latest life ended",
++            "Latest life has no recorded end",
++            &name,
++        ] {
+             assert!(!frame.contains(stale), "stale Spawn evidence: {stale}");
+         }
+     }
+@@ -580,6 +690,7 @@ fn export_colony_fixture() {
+         std::env::var_os("COLONY_FIXTURE_OUTPUT").expect("fixture output directory"),
+     );
+     let mut fixture = Fixture::new();
++    fixture.add_history();
+     let (observation, _) = fixture.observe(1);
+     let host = FixtureHost {
+         observation: Rc::new(RefCell::new(observation)),
+@@ -605,6 +716,19 @@ fn export_colony_fixture() {
+     fixture.pile.close().unwrap();
+ }
+ 
++fn pointer_click(pos: egui::Pos2) -> Vec<egui::Event> {
++    let mut events = vec![egui::Event::PointerMoved(pos)];
++    for pressed in [true, false] {
++        events.push(egui::Event::PointerButton {
++            pos,
++            button: egui::PointerButton::Primary,
++            pressed,
++            modifiers: Default::default(),
++        });
++    }
++    events
++}
++
+ /// Only the latest synthetic frame, printed on failure, never a history cache.
+ #[derive(Default)]
+ struct FrameDiagnostics(RefCell<Vec<String>>);
+@@ -665,7 +789,7 @@ fn the_opening_renders_the_exact_prompt_without_reading_a_separate_wake() {
+             CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open),
+         )
+         .unwrap();
+-    let (mut facts, spawn_id, _, _) = spawn::spawn_fragment("Separate prompt and wake").unwrap();
++    let (mut facts, spawn_id, _, name) = spawn::spawn_fragment("Separate prompt and wake").unwrap();
+     let (recorded, run) = spawn::run_fragment(&spawn::RunFacts {
+         spawn: spawn_id,
+         previous_context: None,
+@@ -750,14 +874,15 @@ fn the_opening_renders_the_exact_prompt_without_reading_a_separate_wake() {
+     // These are actual UI clicks and bounded asynchronous reads, not calls
+     // to a second renderer or a manually selected opening handle.
+     for label in [
+-        "What it lived",
++        name.as_str(),
++        "Life 1 ·",
+         "Prepared opening input",
+         "End of the prepared opening input.",
+     ] {
+         let deadline = Instant::now() + Duration::from_secs(20);
+         let texts = loop {
+             let texts = frame(std::mem::take(&mut events));
+-            if texts.iter().any(|(text, _)| text == label) {
++            if texts.iter().any(|(text, _)| text.starts_with(label)) {
+                 break texts;
+             }
+             assert!(Instant::now() < deadline, "missing {label}: {texts:?}");
+@@ -781,7 +906,7 @@ fn the_opening_renders_the_exact_prompt_without_reading_a_separate_wake() {
+             );
+         } else {
+             assert!(!fetched(PROMPT), "a closed opening remains lazy");
+-            let matches: Vec<_> = texts.iter().filter(|(text, _)| text == label).collect();
++            let matches: Vec<_> = texts.iter().filter(|(text, _)| text.starts_with(label)).collect();
+             assert_eq!(matches.len(), 1, "the selected Spawn route has one run");
+             let pos = matches[0].1.center();
+             events = vec![
+@@ -814,12 +939,11 @@ fn an_opened_run_shows_its_prepared_input_and_its_own_turns_on_demand() {
+     };
+     let ctx = egui::Context::default();
+     let nb_host = host.clone();
+-    // Exercise the normal Data composition, alongside the Rules card.
+-    // Other tests below retain the dedicated Colony target coverage.
++    // The normal Data composition is exercised with the longer chronology fixture below.
+     let mut notebook = GORBIE::NotebookConfig::new("Data")
+         .without_editor()
+         .embedded(&ctx, move |nb| {
+-            compose_hosted(nb, Target::Dashboard, nb_host.clone())
++            compose_hosted(nb, Target::Colony, nb_host.clone())
+         });
+     // embedded installs its themes: set this afterwards so it remains effective.
+     // This checks content and real clicks, not decorative expansion timing.
+@@ -853,9 +977,9 @@ fn an_opened_run_shows_its_prepared_input_and_its_own_turns_on_demand() {
+             .join("\n")
+     };
+     // Wait until `wanted` is drawn; returns the frame's texts.
+-    let mut wait = |frame: &mut dyn FnMut(Vec<egui::Event>) -> Vec<(String, egui::Rect)>,
+-                    events: &mut Vec<egui::Event>,
+-                    wanted: &str| {
++    let wait = |frame: &mut dyn FnMut(Vec<egui::Event>) -> Vec<(String, egui::Rect)>,
++                events: &mut Vec<egui::Event>,
++                wanted: &str| {
+         let deadline = Instant::now() + Duration::from_secs(20);
+         loop {
+             let texts = frame(std::mem::take(events));
+@@ -874,7 +998,7 @@ fn an_opened_run_shows_its_prepared_input_and_its_own_turns_on_demand() {
+     let click = |texts: &[(String, egui::Rect)], label: &str, nth: usize| {
+         let (_, rect) = texts
+             .iter()
+-            .filter(|(text, _)| text == label)
++            .filter(|(text, _)| text.starts_with(label))
+             .nth(nth)
+             .unwrap_or_else(|| panic!("no {label:?} #{nth} in {}", joined(texts)));
+         let pos = rect.center();
+@@ -897,7 +1021,12 @@ fn an_opened_run_shows_its_prepared_input_and_its_own_turns_on_demand() {
+ 
+     // Other Dashboard cards can show the child before Colony's async result.
+     // Wait for the actual Colony control that the next interaction needs.
+-    let texts = wait(&mut frame, &mut events, "What it lived");
++    let texts = wait(&mut frame, &mut events, "Find a zooid");
++    let texts = if texts.iter().any(|(text, _)| text == &fixture.child) {
++        texts
++    } else {
++        wait(&mut frame, &mut events, &fixture.child)
++    };
+     let overview = joined(&texts);
+     assert!(overview.contains(&fixture.child));
+     for absent in [
+@@ -925,8 +1054,9 @@ fn an_opened_run_shows_its_prepared_input_and_its_own_turns_on_demand() {
+         "the overview never loads a prepared input"
+     );
+ 
+-    // The open run (fixture-0) lists first under its spawner.
+-    events = click(&texts, "What it lived", 0);
++    events = click(&texts, &fixture.child, 0);
++    let texts = wait(&mut frame, &mut events, "Life 1 ·");
++    events = click(&texts, "Life 1 ·", 0);
+     // The page count appears before the asynchronous turn bodies arrive.
+     let texts = wait(&mut frame, &mut events, "End of the archived history.");
+     let lived = joined(&texts);
+@@ -955,8 +1085,13 @@ fn an_opened_run_shows_its_prepared_input_and_its_own_turns_on_demand() {
+ 
+     // The ended run with the huge prompt: its input loads only when opened.
+     let texts = frame(Vec::new());
+-    events = click(&texts, "What it lived", 1);
+-    // The first run already has a prepared-input header; await this run.
++    events = click(&texts, "‹ Timeline", 0);
++    let texts = wait(&mut frame, &mut events, "‹ Zooids");
++    events = click(&texts, "‹ Zooids", 0);
++    let texts = wait(&mut frame, &mut events, &fixture.ended_child);
++    events = click(&texts, &fixture.ended_child, 0);
++    let texts = wait(&mut frame, &mut events, "Life 1 ·");
++    events = click(&texts, "Life 1 ·", 0);
+     let texts = wait(
+         &mut frame,
+         &mut events,
+@@ -966,7 +1101,7 @@ fn an_opened_run_shows_its_prepared_input_and_its_own_turns_on_demand() {
+         !fetched(&tracker),
+         "a collapsed prepared input is not loaded"
+     );
+-    events = click(&texts, "Prepared opening input", 1);
++    events = click(&texts, "Prepared opening input", 0);
+     let texts = wait(&mut frame, &mut events, "of 933");
+     let opened = joined(&texts);
+     for expected in [
+@@ -1023,7 +1158,7 @@ fn an_opened_run_shows_its_prepared_input_and_its_own_turns_on_demand() {
+     // The received payload is separately paged. Close the prepared input so
+     // the remaining text pager belongs to the received payload, and wait for
+     // its turn bodies rather than the already-visible page count.
+-    events = click(&texts, "Prepared opening input", 1);
++    events = click(&texts, "Prepared opening input", 0);
+     let deadline = Instant::now() + Duration::from_secs(20);
+     let mut texts = loop {
+         let texts = frame(std::mem::take(&mut events));
+@@ -1091,35 +1226,18 @@ fn a_workspace_without_the_archive_route_says_so_and_still_shows_the_prepared_in
+         }
+         texts
+     };
+-    let deadline = Instant::now() + Duration::from_secs(20);
+-    let texts = loop {
+-        let texts = frame(Vec::new());
+-        if texts.iter().any(|(text, _)| text == "What it lived") {
+-            break texts;
+-        }
+-        assert!(Instant::now() < deadline);
+-        std::thread::sleep(Duration::from_millis(5));
+-    };
+-    let (_, rect) = texts
+-        .iter()
+-        .find(|(text, _)| text == "What it lived")
+-        .unwrap();
+-    let pos = rect.center();
+-    let mut events = vec![
+-        egui::Event::PointerMoved(pos),
+-        egui::Event::PointerButton {
+-            pos,
+-            button: egui::PointerButton::Primary,
+-            pressed: true,
+-            modifiers: Default::default(),
+-        },
+-        egui::Event::PointerButton {
+-            pos,
+-            button: egui::PointerButton::Primary,
+-            pressed: false,
+-            modifiers: Default::default(),
+-        },
+-    ];
++    let mut events = Vec::new();
++    for wanted in [fixture.child.as_str(), "Life 1 ·"] {
++        let deadline = Instant::now() + Duration::from_secs(20);
++        events = loop {
++            let texts = frame(std::mem::take(&mut events));
++            if let Some((_, rect)) = texts.iter().find(|(text, _)| text.starts_with(wanted)) {
++                break pointer_click(rect.center());
++            }
++            assert!(Instant::now() < deadline, "missing {wanted:?}");
++            std::thread::sleep(Duration::from_millis(5));
++        };
++    }
+     let deadline = Instant::now() + Duration::from_secs(20);
+     let shown = loop {
+         let texts = frame(std::mem::take(&mut events));
+@@ -1144,3 +1262,156 @@ fn a_workspace_without_the_archive_route_says_so_and_still_shows_the_prepared_in
+     assert!(!shown.contains("Listening to fixture"), "{shown}");
+     fixture.pile.close().unwrap();
+ }
++
++#[test]
++fn data_colony_scrolls_one_zooids_linked_lives_and_keeps_its_place() {
++    let mut fixture = Fixture::new();
++    fixture.add_history();
++    let (observation, tracker) = fixture.observe(1);
++    let host = FixtureHost {
++        observation: Rc::new(RefCell::new(observation)),
++        open: Rc::new(Cell::new(true)),
++    };
++    let ctx = egui::Context::default();
++    let mut notebook = GORBIE::NotebookConfig::new("Data")
++        .without_editor()
++        .embedded(&ctx, move |nb| {
++            compose_hosted(nb, Target::Dashboard, host.clone())
++        });
++    ctx.global_style_mut(|style| style.animation_time = 0.0);
++    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(390.0, 780.0));
++    let diagnostics = FrameDiagnostics::default();
++    let mut frame = |events| {
++        let output = ctx.run_ui(
++            egui::RawInput {
++                screen_rect: Some(screen),
++                events,
++                ..Default::default()
++            },
++            |ui| notebook.show(ui, None),
++        );
++        let mut texts = Vec::new();
++        let mut geometry = diagnostics.0.borrow_mut();
++        geometry.clear();
++        for shape in output.shapes {
++            shape_texts(&shape.shape, shape.clip_rect, &mut texts, &mut geometry);
++        }
++        texts
++    };
++    let wait_for = |frame: &mut dyn FnMut(Vec<egui::Event>) -> Vec<(String, egui::Rect)>,
++                    wanted: &str,
++                    events: Vec<egui::Event>| {
++        let mut events = events;
++        let deadline = Instant::now() + Duration::from_secs(10);
++        loop {
++            let texts = frame(std::mem::take(&mut events));
++            if texts.iter().any(|(text, _)| text.contains(wanted)) {
++                return texts;
++            }
++            assert!(
++                Instant::now() < deadline,
++                "missing {wanted:?} from {texts:?}"
++            );
++            std::thread::sleep(Duration::from_millis(5));
++        }
++    };
++    let find = |texts: &[(String, egui::Rect)], label: &str| {
++        texts
++            .iter()
++            .find(|(value, _)| value.contains(label))
++            .unwrap_or_else(|| panic!("missing {label:?} in {texts:?}"))
++            .1
++            .center()
++    };
++    wait_for(&mut frame, "Page 1 of 2", vec![]);
++    let rows = frame(vec![]);
++    frame(pointer_click(find(&rows, "Find a zooid")));
++    let filtered = wait_for(
++        &mut frame,
++        &fixture.child.to_uppercase(),
++        vec![egui::Event::Text(fixture.child.to_uppercase())],
++    );
++    assert!(!filtered
++        .iter()
++        .any(|(text, _)| text.starts_with("Page 1 of")));
++    assert!(!filtered
++        .iter()
++        .any(|(text, _)| text == &fixture.ended_child));
++    let enter = egui::Event::Key {
++        key: egui::Key::Enter,
++        physical_key: None,
++        pressed: true,
++        repeat: false,
++        modifiers: Default::default(),
++    };
++    let life_list = wait_for(&mut frame, "Track two of returning-14", vec![enter]);
++    for label in [
++        "Declared host · Studio computer",
++        "No end recorded",
++        "codex · fixture-model",
++    ] {
++        find(&life_list, label);
++    }
++    let old_text = "Track two of returning-13 is there.";
++    let old_blob: Blob<blobencodings::UTF8String> = old_text.to_blob();
++    let old_hash = old_blob.get_handle().raw;
++    let loaded = || {
++        tracker
++            .lock()
++            .unwrap()
++            .blobs
++            .iter()
++            .any(|hash| hash.raw == old_hash)
++    };
++    assert!(
++        !loaded(),
++        "an older body outside the viewport must remain unread"
++    );
++    let pointer = find(&life_list, "Track two of returning-14");
++    let mut history = life_list;
++    for _ in 0..10 {
++        if history.iter().any(|(text, _)| text.contains(old_text)) {
++            break;
++        }
++        history = frame(vec![
++            egui::Event::PointerMoved(pointer),
++            egui::Event::MouseWheel {
++                unit: egui::MouseWheelUnit::Point,
++                delta: egui::vec2(0.0, -52.0),
++                phase: egui::TouchPhase::Move,
++                modifiers: Default::default(),
++            },
++        ]);
++        std::thread::sleep(Duration::from_millis(20));
++    }
++    let history = wait_for(&mut frame, old_text, vec![]);
++    find(&history, "Context rollover · from life 14");
++    assert!(
++        loaded(),
++        "scrolling near an older life loads its visible turns"
++    );
++    assert!(!history
++        .iter()
++        .any(|(text, _)| text.contains("fixture-1 first")));
++    let anchor = find(&history, "Life 14 ·");
++    let clicked = frame(pointer_click(anchor));
++    let before = find(&clicked, "Life 14 ·").y - find(&clicked, "Newest first").y;
++    let life = wait_for(&mut frame, "‹ Timeline", vec![]);
++    let timeline = wait_for(
++        &mut frame,
++        "Newest first",
++        pointer_click(find(&life, "‹ Timeline")),
++    );
++    let after = find(&timeline, "Life 14 ·").y - find(&timeline, "Newest first").y;
++    assert!((after - before).abs() < 4.0, "{before} → {after}");
++    let filtered = wait_for(
++        &mut frame,
++        &fixture.child.to_uppercase(),
++        pointer_click(find(&timeline, "‹ Zooids")),
++    );
++    find(&filtered, &fixture.child);
++    assert!(!filtered
++        .iter()
++        .any(|(text, _)| text == &fixture.ended_child));
++    fixture.pile.close().unwrap();
++}
