@@ -218,6 +218,12 @@ impl SpawnDelivery {
         })
     }
 
+    /// Run `run` of `name` ends.
+    pub(super) fn end(&self, name: &str, run: Id) -> Result<()> {
+        let _ = run;
+        self.retire(name)
+    }
+
     /// `name` ended with no successor.
     /// Its grant, its ledger and its predecessor's evidence stay; nothing
     /// new is dispatched until its next context is provisioned.
@@ -489,11 +495,12 @@ mod tests {
     }
 
     /// The old run's callback is paused between its custody check and its
-    /// grant; its parent then finishes it, with no successor. The fence
-    /// waits for the grant, so the grant is published while the run holds
-    /// custody. Retired, the profile selects nothing; an offer that reached
-    /// the old run anyway is never presented to it; a later callback of the
-    /// old run binds nothing.
+    /// grant; its parent then ends it, with no successor: the profile's
+    /// retirement, then the run's fence. Both wait for the grant, so the
+    /// grant is published while the run holds custody and is retired before
+    /// the fence: no moment has a dead run's grant active. Retired, the
+    /// profile selects nothing; an offer that reached the old run anyway is
+    /// never presented to it; a later callback of the old run binds nothing.
     #[test]
     fn a_paused_bind_holds_off_its_runs_fence_and_a_retired_run_gets_nothing() {
         const NAME: &str = "fed-paused-end";
@@ -504,17 +511,26 @@ mod tests {
         let handoff = Handoff::new(&node.state, NAME);
         handoff.open(run, 0).unwrap();
         let paused = paused_bind(&delivery, NAME, run, "c-old");
-        let state = node.state.clone();
-        let (fence, fenced) = racing(move || Handoff::new(&state, NAME).close(run).unwrap());
+        let (state, ending) = (node.state.clone(), delivery.clone());
+        let (fence, fenced) = racing(move || {
+            ending.end(NAME, run).unwrap();
+            Handoff::new(&state, NAME).close(run).unwrap();
+        });
         some_time();
-        assert!(!fenced.load(Ordering::SeqCst), "the fence waits for the grant's publication");
+        assert!(!fenced.load(Ordering::SeqCst), "the end waits for the grant's publication");
+        assert_eq!(profile(&node, NAME).current().unwrap(), None, "nothing published yet");
         paused.release.send(()).unwrap();
         let binding = paused.thread.join().unwrap().unwrap();
         fence.join().unwrap();
-        let current = profile(&node, NAME).current().unwrap().unwrap();
-        assert_eq!((current.binding, current.run), (binding, Some(run)));
-        delivery.retire(NAME).unwrap();
-        assert_eq!(profile(&node, NAME).current().unwrap(), None, "retired: nothing is selected");
+        let policy = profile(&node, NAME);
+        assert_eq!(policy.current().unwrap(), None, "retired: nothing is selected");
+        let saved: serde_json::Value = serde_json::from_slice(
+            &fs::read(node.data.join(PROFILES).join(NAME).join(super::super::delivery_policy::GRANT))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["binding"], format!("{binding:x}"), "the grant stays as evidence");
+        assert_eq!(saved["run"], format!("{run:x}"));
         assert_eq!(handoff.deliver(late_offer(binding, run)).unwrap(), Answer::Pending);
         handoff.stopped(run, true).unwrap();
         for path in [OfferPath::Stdin, OfferPath::Hook] {
@@ -539,8 +555,9 @@ mod tests {
         let handoff = Handoff::new(&node.state, NAME);
         handoff.open(run, 0).unwrap();
         let paused = paused_bind(&delivery, NAME, run, "c-old");
-        let state = node.state.clone();
+        let (state, ending) = (node.state.clone(), delivery.clone());
         let (replacing, replaced) = racing(move || {
+            ending.end(NAME, run).unwrap();
             let handoff = Handoff::new(&state, NAME);
             handoff.close(run).unwrap();
             handoff.open(successor, 0).unwrap();
@@ -551,6 +568,7 @@ mod tests {
         let old = paused.thread.join().unwrap().unwrap();
         replacing.join().unwrap();
         delivery.provision(&child(&node, NAME, successor)).unwrap();
+        assert_eq!(profile(&node, NAME).current().unwrap(), None, "the dead run's grant stays paused");
         let new = delivery.bind(NAME, successor, "c-new").unwrap();
         let policy = profile(&node, NAME);
         let current = policy.current().unwrap().unwrap();
@@ -610,6 +628,72 @@ mod tests {
         assert!(delivery.bind(NAME, *genid(), "c-stray").is_err());
     }
 
+    /// A run that ended binds nothing, though its fence has not come yet:
+    /// its end retired the profile and forgot the run.
+    #[test]
+    fn an_ended_run_binds_nothing_before_its_fence() {
+        const NAME: &str = "fed-ended";
+        let node = node();
+        let delivery = delivery(&node);
+        let run = *genid();
+        let dir = delivery.provision(&child(&node, NAME, run)).unwrap();
+        Handoff::new(&node.state, NAME).open(run, 0).unwrap();
+        delivery.end(NAME, run).unwrap();
+        assert!(delivery.bind(NAME, run, "c-late").is_err());
+        assert_eq!(profile(&node, NAME).current().unwrap(), None);
+        assert!(!dir.join(super::super::delivery_policy::GRANT).exists());
+        assert!(dir.join(RETIRED).is_file());
+    }
+
+    /// Provisioning a successor does not reactivate its dead predecessor's
+    /// grant: nothing is selected until the successor itself binds.
+    #[test]
+    fn a_successor_dispatches_nothing_until_it_binds() {
+        const NAME: &str = "fed-gap";
+        let node = node();
+        let delivery = delivery(&node);
+        let (first, second) = (*genid(), *genid());
+        delivery.provision(&child(&node, NAME, first)).unwrap();
+        let handoff = Handoff::new(&node.state, NAME);
+        handoff.open(first, 0).unwrap();
+        let old = delivery.bind(NAME, first, "c-first").unwrap();
+        delivery.end(NAME, first).unwrap();
+        handoff.close(first).unwrap();
+        delivery.provision(&child(&node, NAME, second)).unwrap();
+        assert_eq!(profile(&node, NAME).current().unwrap(), None, "the dead run's grant stays paused");
+        handoff.open(second, 0).unwrap();
+        assert_eq!(profile(&node, NAME).current().unwrap(), None, "custody alone selects nothing");
+        let new = delivery.bind(NAME, second, "c-second").unwrap();
+        let policy = profile(&node, NAME);
+        let current = policy.current().unwrap().unwrap();
+        assert_eq!((current.binding, current.run), (new, Some(second)));
+        let (_, predecessor) = policy.adapter_authority(&current.into()).unwrap();
+        assert_eq!(predecessor.map(|p| p.id), Some(old));
+    }
+
+    /// An end told late, for a run whose successor is already committed,
+    /// retires nothing: the successor binds and stays selected.
+    #[test]
+    fn a_late_end_never_retires_a_successor() {
+        const NAME: &str = "fed-late-end";
+        let node = node();
+        let delivery = delivery(&node);
+        let (first, second) = (*genid(), *genid());
+        delivery.provision(&child(&node, NAME, first)).unwrap();
+        let handoff = Handoff::new(&node.state, NAME);
+        handoff.open(first, 0).unwrap();
+        delivery.bind(NAME, first, "c-first").unwrap();
+        delivery.end(NAME, first).unwrap();
+        handoff.close(first).unwrap();
+        delivery.provision(&child(&node, NAME, second)).unwrap();
+        handoff.open(second, 0).unwrap();
+        delivery.end(NAME, first).unwrap();
+        let new = delivery.bind(NAME, second, "c-second").unwrap();
+        delivery.end(NAME, first).unwrap();
+        let current = profile(&node, NAME).current().unwrap().unwrap();
+        assert_eq!((current.binding, current.run), (new, Some(second)));
+    }
+
     /// A zooid that ended with no successor dispatches nothing more, but
     /// its grant stays as evidence; its next context, provisioned again,
     /// binds as its successor.
@@ -622,11 +706,11 @@ mod tests {
         let handoff = Handoff::new(&node.state, "fed-rest");
         handoff.open(first, 0).unwrap();
         let old = delivery.bind("fed-rest", first, "c-first").unwrap();
+        delivery.end("fed-rest", first).unwrap();
         handoff.close(first).unwrap();
-        delivery.retire("fed-rest").unwrap();
         assert_eq!(profile(&node, "fed-rest").current().unwrap(), None);
         assert!(dir.join(super::super::delivery_policy::GRANT).is_file());
-        delivery.retire("fed-rest").unwrap();
+        delivery.end("fed-rest", first).unwrap();
         delivery.provision(&child(&node, "fed-rest", later)).unwrap();
         handoff.open(later, 0).unwrap();
         let new = delivery.bind("fed-rest", later, "c-later").unwrap();
@@ -635,6 +719,6 @@ mod tests {
         let (_, predecessor) = policy.adapter_authority(&current.into()).unwrap();
         assert_eq!(predecessor.map(|p| p.id), Some(old));
         assert_ne!(new, old);
-        delivery.retire("never-provisioned").unwrap();
+        delivery.end("never-provisioned", *genid()).unwrap();
     }
 }
