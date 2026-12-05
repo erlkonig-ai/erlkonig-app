@@ -248,7 +248,7 @@ impl Runtime {
             app.workers.push(thread::Builder::new().name("erlkonig-codex-delivery".into()).spawn(move || {
                 let result = codex_delivery::run(authority, policy, cancel);
                 if let Err(error) = &result {
-                    update(&state, |s| s.warnings.push(format!("Codex delivery stopped: {error:#}")));
+                    update(&state, |s| s.codex_delivery_problems.push(format!("{error:#}")));
                 }
                 result
             })?);
