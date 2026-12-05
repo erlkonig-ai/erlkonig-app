@@ -41,6 +41,15 @@ pub(super) struct SpawnDelivery {
     receipt_root: ReceiptRoot,
 }
 
+/// The executable a zooid's launch runs as `tool`: an absolute path as it
+/// is, otherwise the first executable file named so on the launch's PATH,
+/// which starts with the node's own build. Its target, so a later
+/// activation of another generation changes nothing already provisioned.
+pub(super) fn resolve_tool(tool: &str, path: &str) -> Result<PathBuf> {
+    let _ = (tool, path);
+    bail!("tools are not resolved yet")
+}
+
 /// A committed child the node provisions for.
 pub(super) struct Child<'a> {
     pub(super) name: &'a str,
@@ -256,6 +265,32 @@ mod tests {
         fs::remove_file(node.data.join(PAUSED)).unwrap();
         let binding = delivery.bind("fed-paused", run, "c-paused").unwrap();
         assert_eq!(delivery.bind("fed-paused", run, "c-paused").unwrap(), binding);
+    }
+
+    /// The adapter runs the zooid the node's launches run: the first on
+    /// the launch PATH, resolved; an absolute one as it is; none found
+    /// refuses.
+    #[test]
+    fn the_adapter_runs_the_zooid_the_launch_path_finds_first() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (own, installed, empty) = (root.join("own"), root.join("installed"), root.join("empty"));
+        for dir in [&own, &installed, &empty] {
+            fs::create_dir(dir).unwrap();
+        }
+        let generation = root.join("generation-7-zooid");
+        for file in [&generation, &installed.join("zooid")] {
+            fs::write(file, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink(&generation, own.join("zooid")).unwrap();
+        fs::write(empty.join("zooid"), "not executable").unwrap();
+        let path = format!("{}:{}:{}", empty.display(), own.display(), installed.display());
+        assert_eq!(resolve_tool("zooid", &path).unwrap(), generation);
+        let absolute = installed.join("zooid");
+        assert_eq!(resolve_tool(absolute.to_str().unwrap(), "").unwrap(), absolute);
+        assert!(resolve_tool("zooid", &empty.display().to_string()).is_err());
     }
 
     /// A zooid that ended with no successor dispatches nothing more, but
