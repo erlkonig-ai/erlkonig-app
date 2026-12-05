@@ -1,0 +1,11 @@
+{
+  "fill": { "solid": "srgb:0.12549,0.13725,0.14902,1.00000" },
+  "groups": [{
+    "name": "Crown",
+    "layers": [{ "name": "Resting crown", "image-name": "crown.svg", "glass": false }],
+    "specular": false,
+    "shadow": { "kind": "neutral", "opacity": 0 },
+    "translucency": { "enabled": false, "value": 0 }
+  }],
+  "supported-platforms": { "squares": "shared" }
+}

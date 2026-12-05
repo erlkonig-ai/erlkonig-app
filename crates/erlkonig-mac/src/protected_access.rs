@@ -4,8 +4,8 @@
 use anyhow::{Context, Result, bail};
 use block2::RcBlock;
 use erlkonig_core::protected_access::{AccessResult, ProtectedPrompt, Purpose};
-use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
-use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSModalPanelRunLoopMode, NSSecureTextField, NSTextField, NSView};
+use objc2::{sel, MainThreadMarker, MainThreadOnly, rc::Retained};
+use objc2_app_kit::{NSMenu, NSMenuItem, NSAlert, NSAlertFirstButtonReturn, NSApplication, NSModalPanelRunLoopMode, NSSecureTextField, NSTextField, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSTimer};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}};
 use zeroize::Zeroizing;
@@ -19,6 +19,7 @@ pub fn passphrase(
     terminate: &Arc<AtomicBool>,
 ) -> Result<Zeroizing<String>> {
     if cancelled() || terminate.load(Ordering::Relaxed) { bail!("protected access cancelled"); }
+    let _editing = EditingMenu::install(mtm);
     let cancelled = Arc::new(cancelled);
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(title));
@@ -266,5 +267,59 @@ mod tests {
         assert!(validate_passphrase(" a ", Some("a")).is_err());
         assert!(validate_passphrase(&"é".repeat(512), None).is_ok());
         assert!(validate_passphrase(&"é".repeat(513), None).is_err());
+    }
+}
+
+/// The tray app has no Edit menu. AppKit's responder chain already knows how
+/// to paste into a secure field; give it native key equivalents, for this modal
+/// only. No manual pasteboard access, synthesized text or custom paste handler.
+pub(crate) struct EditingMenu {
+    app: Retained<NSApplication>,
+    previous: Option<Retained<NSMenu>>,
+    menu: Retained<NSMenu>,
+    item: Retained<NSMenuItem>,
+}
+
+impl EditingMenu {
+    pub(crate) fn install(mtm: MainThreadMarker) -> Self {
+        let app = NSApplication::sharedApplication(mtm);
+        let previous = app.mainMenu();
+        let menu = previous.clone().unwrap_or_else(|| NSMenu::new(mtm));
+        let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Edit"));
+        for (title, action, key) in [
+            ("Undo", sel!(undo:), "z"),
+            ("Cut", sel!(cut:), "x"),
+            ("Copy", sel!(copy:), "c"),
+            ("Paste", sel!(paste:), "v"),
+            ("Select All", sel!(selectAll:), "a"),
+        ] {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    Some(action),
+                    &NSString::from_str(key),
+                )
+            };
+            edit.addItem(&item); // nil target: the native first responder.
+        }
+        let item = NSMenuItem::new(mtm);
+        item.setTitle(&NSString::from_str("Edit"));
+        item.setSubmenu(Some(&edit));
+        menu.addItem(&item);
+        app.setMainMenu(Some(&menu));
+        Self {
+            app,
+            previous,
+            menu,
+            item,
+        }
+    }
+}
+
+impl Drop for EditingMenu {
+    fn drop(&mut self) {
+        self.menu.removeItem(&self.item);
+        self.app.setMainMenu(self.previous.as_deref());
     }
 }

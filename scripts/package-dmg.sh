@@ -58,7 +58,7 @@ notices = pathlib.Path(sys.argv[2])
 files = {
     "Contents/Info.plist", "Contents/PkgInfo", "Contents/MacOS/erlkonig",
     "Contents/_CodeSignature/CodeResources", "Contents/Resources/Erlkonig.icns",
-    "Contents/Resources/provenance.txt",
+    "Contents/Resources/Assets.car", "Contents/Resources/provenance.txt",
 }
 plugin_files = {"README.md", ".codex-plugin/plugin.json", ".claude-plugin/plugin.json",
                 "skills/faculties/SKILL.md"}

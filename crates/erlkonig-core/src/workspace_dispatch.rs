@@ -40,6 +40,12 @@ const ENTER_LOCAL: Tool = Tool {
     input_schema: r#"{"type":"object","properties":{"service":{"type":"string","minLength":1,"maxLength":160},"name":{"type":"string","minLength":1,"maxLength":160},"kind":{"type":"string","enum":["login","secret"],"default":"login"},"protected":{"type":"boolean","default":false}},"required":["service","name"],"additionalProperties":false}"#,
 };
 
+const FILL_REQUEST_LOCAL: Tool = Tool {
+    name: "secrets_fill_request_local",
+    description: "Show the native form for an existing secret request in this exact workspace. Supply only the request ID, never values. The app reads the requested named/typed fields from Secrets. The person may add named Text or Secret fields to the same encrypted item. Save atomically creates the item and its fulfillment; a completed request returns its existing item IDs. Cancel saves nothing and leaves the request pending. No sharing grant or protected unlock is created. This call waits for local input; keep the connection open. An unknown outcome is not retried automatically: inspect secrets_request_show first.",
+    input_schema: r#"{"type":"object","properties":{"request":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$"}},"required":["request"],"additionalProperties":false}"#,
+};
+
 const IMPORT_LOCAL: Tool = Tool {
     name: "secrets_import_1password_local",
     description: "Ask the running app to import a 1Password .1pux export into the exact workspace with user-only passphrase protection. The person chooses the file and enters and confirms an independent app passphrase locally. Never provide a file path, export bytes, credentials or passphrase to this tool. The original archive, imported items, attachments and receipt are protected; ordinary node keys cannot unlock them. Older readable copies are not revoked. No Touch ID or sharing grants are configured. Returns an opaque receipt ID and counts, never export data. Omit previous_import for a NEW import (no automatic deduplication). Supply a returned receipt ID to verify that exact previous import using its passphrase; failure never creates a replacement import. Cancel or expiry before admission saves nothing; an admitted operation runs once. Keep the connection open; disconnect does not undo admitted work. If outcome is unknown, do not retry automatically: inspect metadata first.",
@@ -115,6 +121,7 @@ impl WorkspaceDispatch {
             ENTER_LOCAL.input_schema,
         )?;
         register_tool(&mut tools, &mut schemas, &IMPORT_LOCAL, IMPORT_LOCAL.input_schema)?;
+        register_tool(&mut tools, &mut schemas, &FILL_REQUEST_LOCAL, FILL_REQUEST_LOCAL.input_schema)?;
         Ok(Self {
             node,
             config: Box::new(config),
@@ -226,8 +233,10 @@ impl WorkspaceDispatch {
         let mut storage = Storage::shared_with_daemon(
             self.node.pile.clone(), Some(self.node.key.clone()), Some(signer),
         )
-            .with_collections(workspace.routes.clone())
-            .with_expected_signer(signer);
+            .with_workspace(faculties::workspace::Workspace {
+                id: workspace.id, anchor: workspace.anchor, label: workspace.label.clone(),
+                routes: workspace.routes.clone(),
+            }, signer);
         if let Some(bridge) = &self.protected_access {
             let bridge = bridge.clone();
             let workspace_id = format!("{:X}", workspace.id);
@@ -377,12 +386,14 @@ impl Faculty for WorkspaceDispatch {
             bail!("unknown workspace MCP tool {name:?}");
         }
         let selected: SelectedArguments = mcp::decode_arguments(arguments).map_err(|error| {
-            if name == IMPORT_LOCAL.name {
+            if name == FILL_REQUEST_LOCAL.name {
+                mcp::invalid_arguments("local request entry accepts only workspace and request IDs; enter values in the app")
+            } else if name == IMPORT_LOCAL.name {
                 mcp::invalid_arguments("local import requires one exact workspace ID and optional previous_import receipt ID; invalid arguments")
             } else { error }
         })?;
         let workspace = self.resolve_workspace(selected.workspace)?;
-        if (name == ENTER_LOCAL.name || name == IMPORT_LOCAL.name)
+        if (name == ENTER_LOCAL.name || name == IMPORT_LOCAL.name || name == FILL_REQUEST_LOCAL.name)
             && !workspace
                 .routes
                 .contains_key(&faculties::secrets::DEFAULT_SCOPE_ID)
@@ -392,6 +403,56 @@ impl Faculty for WorkspaceDispatch {
             ));
         }
         let owner = self.workspace_owner(&workspace)?;
+        if name == FILL_REQUEST_LOCAL.name {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Fill { request: String }
+            let args: Fill = mcp::decode_arguments(selected.arguments).map_err(|_| {
+                mcp::invalid_arguments("local request entry accepts only workspace and request IDs; enter values in the app")
+            })?;
+            let id = Id::from_hex(&args.request).ok_or_else(|| mcp::invalid_arguments("request must be an exact ID"))?;
+            let secrets = faculties::secrets::Secrets::with_storage(owner.storage.clone());
+            let form = secrets.request_form(id)?;
+            if form.workspace.is_some_and(|id| id != owner.binding.id) {
+                bail!("request names another workspace; no local entry was requested");
+            }
+            if !form.fulfilled_by.is_empty() {
+                return out.text(serde_json::to_string(&json!({"status":"saved", "reused":true,
+                    "items": form.fulfilled_by.iter().map(|id| format!("{id:X}")).collect::<Vec<_>>() }))?);
+            }
+            if form.declined {
+                return out.text(r#"{"status":"declined"}"#);
+            }
+            if form.fields.is_empty() || form.fields.iter().any(|field| field.kind.is_none()) {
+                bail!("this app cannot display all requested field types; no local entry was requested");
+            }
+            let Some(bridge) = &self.secret_entry else {
+                return out.text(r#"{"status":"unavailable"}"#);
+            };
+            owner.storage.with_store(|store, signer, runtime| {
+                owner.storage.open_collection_write(store, faculties::secrets::DEFAULT_SCOPE_ID,
+                    signer.verifying_key(), runtime).map(|_| ())
+            })?;
+            let answer = bridge.request(EntryRequest {
+                workspace: format!("{:X}", owner.binding.id),
+                workspace_label: owner.binding.label.clone(),
+                service: String::new(), name: form.label.clone(), kind: EntryKind::Secret,
+                protected: false, form: Some(form.clone()),
+            })?;
+            let response = match answer {
+                EntryAnswer::Cancelled => json!({"status":"cancelled"}),
+                EntryAnswer::Unavailable => json!({"status":"unavailable"}),
+                EntryAnswer::Submit(_) => bail!("local entry kind mismatch; no secret was saved"),
+                EntryAnswer::SubmitForm(value) => match value.save(&secrets, &form) {
+                    Ok(saved) => json!({"status":"saved", "reused":saved.reused,
+                        "items":saved.items.iter().map(|id| format!("{id:X}")).collect::<Vec<_>>()}),
+                    // A publication can succeed before upkeep fails. Never echo
+                    // any error chain or imply rollback; never auto-retry.
+                    Err(_) => json!({"status":"outcome_unknown", "message":"Saving did not report success; it may have committed. Inspect request metadata before reopening. Nothing was retried."}),
+                },
+            };
+            return out.text(serde_json::to_string(&response)?);
+        }
         if name == IMPORT_LOCAL.name {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -509,10 +570,12 @@ impl Faculty for WorkspaceDispatch {
                 name: args.name.clone(),
                 kind: args.kind,
                 protected: args.protected,
+                form: None,
             })?;
             let response = match answer {
                 EntryAnswer::Cancelled => json!({"status": "cancelled"}),
                 EntryAnswer::Unavailable => json!({"status": "unavailable"}),
+                EntryAnswer::SubmitForm(_) => bail!("local entry kind mismatch; no secret was saved"),
                 EntryAnswer::Submit(value) => {
                     use faculties::secrets::item::{FieldInput, FieldValue, ItemInput};
                     use faculties::secrets::schema::{ROLE_PASSWORD, ROLE_USERNAME};

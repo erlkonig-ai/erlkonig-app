@@ -13,6 +13,23 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize};
 use std::{path::Path, time::Duration};
 
+// Shared with the iOS crown in ios/app/render-icon.py and the Lissajous RAL 9010 palette.
+const CROWN_RGB: [u8; 3] = [247, 249, 239];
+
+fn scaled_points(points: &[crown::Point], size: f64) -> Vec<NSPoint> {
+    let min_x = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let max_x = points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let max_y = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    let scale = size * 0.64 / (max_x - min_x);
+    let centre_x = (min_x + max_x) * 0.5;
+    let centre_y = (min_y + max_y) * 0.5;
+    points.iter().map(|p| NSPoint::new(
+        size * 0.5 + (p.x - centre_x) * scale,
+        size * 0.5 + (p.y - centre_y) * scale,
+    )).collect()
+}
+
 fn render(size: usize, points: &[crown::Point]) -> Retained<NSBitmapImageRep> {
     // AppKit owns explicit RGBA8 storage, freshly cleared to transparent.
     let bitmap = unsafe {
@@ -43,27 +60,16 @@ fn render(size: usize, points: &[crown::Point]) -> Retained<NSBitmapImageRep> {
         .setFill();
     tile.fill();
 
-    let min_x = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-    let max_x = points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
-    let min_y = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-    let max_y = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
-    let scale = size * 0.64 / (max_x - min_x);
-    let centre_x = (min_x + max_x) * 0.5;
-    let centre_y = (min_y + max_y) * 0.5;
-    let position = |point: &crown::Point| {
-        // Production coordinates are top-down; AppKit's bitmap context is not.
-        NSPoint::new(
-            size * 0.5 + (point.x - centre_x) * scale,
-            size * 0.5 - (point.y - centre_y) * scale,
-        )
-    };
+    let crown_points = scaled_points(points, size);
+    let position = |point: &NSPoint| NSPoint::new(point.x, size - point.y);
     let crown = NSBezierPath::bezierPath();
-    crown.moveToPoint(position(&points[0]));
-    for point in &points[1..] {
+    crown.moveToPoint(position(&crown_points[0]));
+    for point in &crown_points[1..] {
         crown.lineToPoint(position(point));
     }
     crown.closePath();
-    NSColor::whiteColor().setFill();
+    let [r, g, b] = CROWN_RGB.map(|c| f64::from(c) / 255.0);
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0).setFill();
     crown.fill();
     NSGraphicsContext::restoreGraphicsState_class();
     bitmap
@@ -78,6 +84,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let idle = crown::frame(Duration::ZERO, None, false, false);
     assert!(!idle.animating);
     assert_eq!(idle, crown::frame(Duration::MAX, None, false, false));
+    if let Some(svg_path) = std::env::args_os().nth(2) {
+        let coords = scaled_points(&idle.points, 1024.0).into_iter()
+            .map(|p| format!("{:.3},{:.3}", p.x, p.y))
+            .collect::<Vec<_>>().join(" ");
+        let [r, g, b] = CROWN_RGB;
+        let fill = format!("#{r:02x}{g:02x}{b:02x}");
+        std::fs::write(svg_path, format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><polygon fill="{fill}" points="{coords}"/></svg>"#
+        ))?;
+    }
     // Render each required backing size directly from the vector; never scale
     // a raster or substitute a small-size shape for the production geometry.
     for (points, scale) in [
@@ -100,7 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         assert_eq!(bitmap.bytesPerRow(), (size * 4) as isize);
         let pixels = unsafe { std::slice::from_raw_parts(bitmap.bitmapData(), size * size * 4) };
-        assert!(pixels.chunks_exact(4).any(|p| p == [255, 255, 255, 255]));
+        assert!(pixels.chunks_exact(4).any(|p| p[3] == 255 && p[0] > 230 && p[1] > p[0] && p[0] > p[2]));
         assert!(pixels.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
         assert!(
             (0..size)
@@ -122,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let name = format!("icon_{points}x{points}{retina}.png");
         std::fs::write(destination.join(&name), png.to_vec())?;
         println!(
-            "{name}: {size}x{size}, exact production idle vector, white on charcoal, transparent border"
+            "{name}: {size}x{size}, exact production idle vector, off-white on charcoal, transparent border"
         );
     }
     Ok(())

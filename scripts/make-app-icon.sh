@@ -18,6 +18,15 @@ if [ -z "$renderer" ]; then
 fi
 iconset=$out/Erlkonig.iconset
 rm -rf "$iconset"
-"$renderer" "$iconset"
+document=$out/Erlkonig.icon
+mkdir -p "$document/Assets" "$out/catalog"
+cp "$repo/macos/Erlkonig.icon/icon.json" "$document/icon.json"
+rm -f "$document/Assets/crown.svg"
+"$renderer" "$iconset" "$document/Assets/crown.svg"
+test -s "$document/Assets/crown.svg"
+xcrun actool "$document" --compile "$out/catalog" --app-icon Erlkonig \
+    --platform macosx --target-device mac --minimum-deployment-target 14.0 \
+    --output-partial-info-plist "$out/catalog-info.plist"
+test -s "$out/catalog/Assets.car"
 iconutil --convert icns --output "$out/Erlkonig.icns" "$iconset"
 printf 'app icon: wrote %s\n' "$out/Erlkonig.icns"

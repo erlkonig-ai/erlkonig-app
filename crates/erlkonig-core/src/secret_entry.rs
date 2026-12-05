@@ -2,14 +2,15 @@
 //! the UI receives presentation metadata, never a store/key or write handle.
 
 use anyhow::{Result, bail};
+pub use faculties::secrets::request::FieldKind;
 use serde::Deserialize;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use zeroize::Zeroizing;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +28,9 @@ pub struct EntryRequest {
     pub name: String,
     pub kind: EntryKind,
     pub protected: bool,
+    /// Metadata from the selected Secrets collection, never a schema supplied
+    /// by the tool caller. Legacy raw/login requests leave this absent.
+    pub form: Option<faculties::secrets::RequestForm>,
 }
 
 /// Deliberately neither Debug nor Clone. AppKit may retain its own copies;
@@ -70,9 +74,12 @@ impl EntryValue {
     }
 
     pub(crate) fn protection(&self) -> Option<faculties::secrets::protected::Protection<'_>> {
-        self.protection.as_ref().map(|password| faculties::secrets::protected::Protection {
-            password: password.as_bytes(), device: None,
-        })
+        self.protection
+            .as_ref()
+            .map(|password| faculties::secrets::protected::Protection {
+                password: password.as_bytes(),
+                device: None,
+            })
     }
 
     pub(crate) fn input(&self, kind: EntryKind) -> Result<EntryInput<'_>> {
@@ -103,8 +110,68 @@ impl EntryValue {
     }
 }
 
+/// Owned local buffers only; no Debug, Clone or serialization.
+pub struct RequestedValue {
+    pub field: triblespace::core::id::Id,
+    pub value: Zeroizing<String>,
+}
+
+pub struct AddedValue {
+    pub name: Zeroizing<String>,
+    pub kind: faculties::secrets::request::FieldKind,
+    pub value: Zeroizing<String>,
+}
+
+pub struct FormValue {
+    pub requested: Vec<RequestedValue>,
+    pub added: Vec<AddedValue>,
+}
+
+impl FormValue {
+    /// Save through the authoritative faculty operation. The UI never obtains
+    /// storage authority, and none of these borrowed values becomes a tool result.
+    pub fn save(
+        self,
+        secrets: &faculties::secrets::Secrets,
+        displayed: &faculties::secrets::RequestForm,
+    ) -> Result<faculties::secrets::storage::Fulfilment> {
+        let current = secrets.request_form(displayed.id)?;
+        if !current.fulfilled_by.is_empty() {
+            // Ask the authoritative operation for its idempotent result. This
+            // never substitutes a new item for the already fulfilled request.
+            return secrets.request_fulfil(displayed.id, &[], &[], &[], None);
+        }
+        if &current != displayed {
+            bail!("The request changed while its form was open. Reopen it before saving.");
+        }
+        let requested: Vec<_> = self
+            .requested
+            .iter()
+            .map(|value| faculties::secrets::request::ProvidedValue {
+                field: value.field,
+                value: &value.value,
+            })
+            .collect();
+        let added: Vec<_> = self
+            .added
+            .iter()
+            .map(|value| faculties::secrets::request::AddedField {
+                name: &value.name,
+                kind: value.kind,
+                value: &value.value,
+            })
+            .collect();
+        let expected_fields: Vec<_> = displayed.fields.iter().map(|field| field.id).collect();
+        // The field IDs are checked against the current request in the same
+        // faculty observation/write boundary, not just this UI-side read.
+        // The local interaction is not proof of a named recipient's identity.
+        secrets.request_fulfil(displayed.id, &expected_fields, &requested, &added, None)
+    }
+}
+
 pub enum EntryAnswer {
     Submit(EntryValue),
+    SubmitForm(FormValue),
     Cancelled,
     Unavailable,
 }
@@ -160,7 +227,9 @@ pub struct SecretEntry {
 }
 
 impl SecretEntry {
-    pub(crate) fn request(&self, request: EntryRequest) -> Result<EntryAnswer> {
+    /// Submit presentation metadata to the native UI. Values return only to this
+    /// in-process caller; this method is never a model-facing tool.
+    pub fn request(&self, request: EntryRequest) -> Result<EntryAnswer> {
         let (reply, receiver) = mpsc::sync_channel(1);
         let deadline = Instant::now() + Duration::from_secs(120);
         {
@@ -179,7 +248,9 @@ impl SecretEntry {
                 deadline,
             });
         }
-        let answer = receiver.recv_timeout(Duration::from_secs(120)).unwrap_or(EntryAnswer::Cancelled);
+        let answer = receiver
+            .recv_timeout(Duration::from_secs(120))
+            .unwrap_or(EntryAnswer::Cancelled);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active = None;
         state.pending.take();
@@ -228,6 +299,7 @@ mod tests {
             name: "fixture".into(),
             kind: EntryKind::Login,
             protected: false,
+            form: None,
         }
     }
 
