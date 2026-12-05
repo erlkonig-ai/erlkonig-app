@@ -512,10 +512,13 @@ impl NodeStore {
     pub fn initialize_workspace_sync(&mut self) -> Result<usize> {
         use triblespace::core::collection::selection::{self, Selection};
         let roots = self.enrolled_roots()?;
+        // Most roots are already selected. Read the register once for the
+        // scan so unrelated config changes do not monopolize the node owner.
+        let facts = selection::config_facts(&self.pile.snapshot()?, self.signer.verifying_key())?;
         let mut written = 0;
-        for root in roots {
-            let facts = selection::config_facts(&self.pile.snapshot()?, self.signer.verifying_key())?;
-            if selection::sync_selection(&facts, root) == Selection::Unset {
+        for root in roots.into_iter().filter(|root| selection::sync_selection(&facts, *root) == Selection::Unset) {
+            let current = selection::config_facts(&self.pile.snapshot()?, self.signer.verifying_key())?;
+            if selection::sync_selection(&current, root) == Selection::Unset {
                 selection::write_sync_selection(&mut self.pile, self.config, &self.signer, root, true)?;
                 written += 1;
             }
