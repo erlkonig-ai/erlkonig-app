@@ -8,31 +8,51 @@
 //! as, an adapter that runs the `zooid` of the tool generation the node
 //! launches from, and the node's pause. Nothing a declaration or a child
 //! writes grants any of it. The run's claimed feeder tells the node the
-//! conversation the run's own agy named, and the node binds it only while
-//! the run still holds custody of its offers, replacing whichever binding
-//! is current. A child that ends with no successor retires its profile.
-use super::delivery_policy::{POLICY, PROFILES, Provisioned};
+//! conversation the run's own agy named, and the node binds it: only the
+//! run it committed, replacing only the binding saved at that commit, and
+//! publishing the grant under the run's custody, so before its fence or not
+//! at all. At the run's end, before its fence, the node retires the
+//! profile; only a successor's own bind resumes it, so a dead run's grant
+//! is never active.
+use super::delivery_policy::{GRANT_LOCK, POLICY, PROFILES, Provisioned};
 use crate::{paths::ensure_private_dir, status::write_atomic};
 use anyhow::{Context, Result, bail, ensure};
 use faculties::spawn::handoff::{Handoff, RECIPIENT_FILE};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 use triblespace::core::id::Id;
 
 /// Where the node keeps the adapter shims it wrote, by content.
 const ADAPTERS: &str = "spawn-agy-adapters";
-/// A profile's own pause: its zooid ended with no successor.
+/// A profile's own pause: its bound run ended. Only a successor's bind
+/// lifts it.
 const RETIRED: &str = "retired";
+/// How long the node waits for a bind or a dispatch to release a grant's
+/// lock before it retires or provisions the profile.
+const GRANT_WAIT: Duration = Duration::from_secs(10);
 /// The operator's pause for every profile this node provisions.
 pub(super) const PAUSED: &str = "spawn-agy-delivery.paused";
 
 /// Where the receipt route of the node's zooid workspace is read from.
 pub(super) type ReceiptRoot = Box<dyn Fn() -> Result<[u8; 32]> + Send + Sync>;
 
+/// A run the node committed, and the binding saved at its commit.
+#[derive(Clone, Copy)]
+struct Issued {
+    run: Id,
+    predecessor: Option<Id>,
+}
+
 pub(super) struct SpawnDelivery {
+    /// Each child's committed run, until it ends.
+    issued: Mutex<HashMap<String, Issued>>,
     data: PathBuf,
     signer: [u8; 32],
     workspace: Id,
@@ -74,6 +94,34 @@ pub(super) fn resolve_tool(tool: &str, path: &str) -> Result<PathBuf> {
     bail!("no executable {tool} on the launch path {path}")
 }
 
+/// The profile's grant lock, held exclusively: a bind or a dispatch holds
+/// it briefly, so it is waited for, up to [`GRANT_WAIT`].
+fn grant_lock(dir: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(GRANT_LOCK))?;
+    let deadline = Instant::now() + GRANT_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(fs::TryLockError::WouldBlock) => bail!(
+                "the delivery grant of {} stayed locked for {}s",
+                dir.display(),
+                GRANT_WAIT.as_secs()
+            ),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
 /// A committed child the node provisions for.
 pub(super) struct Child<'a> {
     pub(super) name: &'a str,
@@ -98,6 +146,7 @@ impl SpawnDelivery {
             "node-owned delivery needs absolute paths"
         );
         Ok(Self {
+            issued: Mutex::default(),
             data: data.to_owned(),
             signer,
             workspace,
@@ -110,6 +159,12 @@ impl SpawnDelivery {
 
     fn profile(&self, name: &str) -> PathBuf {
         self.data.join(PROFILES).join(name)
+    }
+
+    fn issued(&self) -> Result<MutexGuard<'_, HashMap<String, Issued>>> {
+        self.issued
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the node's delivery state is poisoned"))
     }
 
     /// The adapter shim: it execs this node's own `zooid delivery-adapter`,
@@ -141,7 +196,9 @@ impl SpawnDelivery {
         Ok(path)
     }
 
-    /// Provision `child`'s profile; its path.
+    /// Provision `child`'s profile; its path. The binding saved now is the
+    /// one its run replaces. A profile its predecessor's end retired stays
+    /// retired until the run binds.
     pub(super) fn provision(&self, child: &Child) -> Result<PathBuf> {
         faculties::spawn::given_name(child.name)?;
         ensure!(child.agy_home.is_absolute(), "the agy home must be absolute");
@@ -177,21 +234,26 @@ impl SpawnDelivery {
             }
             write_atomic(&path, &bytes)?;
         }
-        match fs::remove_file(dir.join(RETIRED)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error).context("resume the retired profile");
-            }
-            _ => {}
-        }
-        Provisioned::load(&dir, Some(self.signer))?
+        let policy = Provisioned::load(&dir, Some(self.signer))?
             .context("the provisioned delivery profile does not load")?;
+        let _lock = grant_lock(&dir)?;
+        let predecessor = policy.saved_binding()?;
+        self.issued()?.insert(
+            child.name.to_owned(),
+            Issued {
+                run: child.run,
+                predecessor,
+            },
+        );
         Ok(dir)
     }
 
     /// Bind run `run` of `name` to `conversation`, as its claimed feeder
-    /// told it.
-    /// Its custody is rechecked under the grant's lock: a fenced run, or
-    /// one whose successor took custody, binds nothing.
+    /// told it. Only the run this node committed binds, against the binding
+    /// saved at its commit, and only until its end. Its grant is published
+    /// under the grant's lock and then the run's custody lock, the order
+    /// dispatch takes them in: a fenced run, or one whose successor took
+    /// custody, binds nothing.
     pub(super) fn bind(&self, name: &str, run: Id, conversation: &str) -> Result<Id> {
         self.bind_inner(name, run, conversation, || {})
     }
@@ -205,34 +267,60 @@ impl SpawnDelivery {
         conversation: &str,
         pause: impl FnOnce(),
     ) -> Result<Id> {
-        let policy = Provisioned::load(&self.profile(name), Some(self.signer))?
+        let Issued {
+            run: committed,
+            predecessor,
+        } = self
+            .issued()?
+            .get(name)
+            .copied()
+            .with_context(|| format!("no run of {name} is committed here; nothing is bound"))?;
+        ensure!(
+            committed == run,
+            "run {run:x} of {name} is not its committed run {committed:x}; nothing is bound"
+        );
+        let dir = self.profile(name);
+        let policy = Provisioned::load(&dir, Some(self.signer))?
             .with_context(|| format!("{name} has no delivery profile"))?;
         let handoff = Handoff::new(&self.state_dir, name);
-        policy.bind_run(conversation, run, || {
-            ensure!(
-                handoff.custody()? == Some(run),
-                "run {run:x} of {name} does not hold custody of its offers; nothing is bound"
-            );
-            pause();
-            Ok(())
+        policy.bind_run(conversation, run, predecessor, &dir.join(RETIRED), |publish| {
+            let published = handoff.while_in_custody(run, || {
+                pause();
+                ensure!(
+                    self.issued()?.get(name).is_some_and(|issued| issued.run == run),
+                    "run {run:x} of {name} has ended; nothing is bound"
+                );
+                publish()
+            })?;
+            published.with_context(|| {
+                format!("run {run:x} of {name} does not hold custody of its offers; nothing is bound")
+            })?
         })
     }
 
-    /// Run `run` of `name` ends.
+    /// Run `run` of `name` ends; the node calls this before the run's
+    /// fence. Under the grant's lock, so a bind in progress publishes first,
+    /// the profile is retired and the run forgotten: it binds nothing more,
+    /// and its grant is not active once it is dead. The grant, the ledger
+    /// and the predecessor's evidence stay; the successor's own bind
+    /// resumes the profile. An end of a run whose successor is already
+    /// committed retires nothing.
     pub(super) fn end(&self, name: &str, run: Id) -> Result<()> {
-        let _ = run;
-        self.retire(name)
-    }
-
-    /// `name` ended with no successor.
-    /// Its grant, its ledger and its predecessor's evidence stay; nothing
-    /// new is dispatched until its next context is provisioned.
-    pub(super) fn retire(&self, name: &str) -> Result<()> {
         let dir = self.profile(name);
-        if !dir.join(POLICY).exists() {
+        let lock = if dir.join(POLICY).exists() {
+            Some(grant_lock(&dir)?)
+        } else {
+            None
+        };
+        let mut issued = self.issued()?;
+        if issued.get(name).is_some_and(|issued| issued.run != run) {
             return Ok(());
         }
-        write_atomic(&dir.join(RETIRED), b"")?;
+        if lock.is_some() {
+            write_atomic(&dir.join(RETIRED), b"")?;
+            fs::File::open(&dir)?.sync_all()?;
+        }
+        issued.remove(name);
         Ok(())
     }
 }
@@ -446,8 +534,8 @@ mod tests {
         assert!(resolve_tool("zooid", &empty.display().to_string()).is_err());
     }
 
-    /// A bind on its own thread, paused between its custody check and its
-    /// grant's publication until released.
+    /// A bind on its own thread, paused under the run's custody and the
+    /// grant's lock, before its grant's publication, until released.
     struct Paused {
         release: std::sync::mpsc::Sender<()>,
         thread: std::thread::JoinHandle<Result<Id>>,

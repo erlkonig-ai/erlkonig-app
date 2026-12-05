@@ -18,6 +18,8 @@ use triblespace::core::id::{Id, genid};
 
 pub(super) const POLICY: &str = "delivery-policy.json";
 pub(super) const GRANT: &str = "delivery-grant.json";
+/// The grant's lock: its writers hold it exclusively, dispatch shared.
+pub(super) const GRANT_LOCK: &str = "delivery-grant.lock";
 pub(super) const PROFILES: &str = "delivery-profiles";
 const MAX_FILE: usize = 32768;
 
@@ -128,6 +130,15 @@ fn profile_dir(dir: &Path, name: &str) -> Result<PathBuf> {
     let profile = profiles.join(name);
     private_dir(&profile)?;
     Ok(profile)
+}
+
+/// What a bind replaces.
+enum Replaces {
+    /// The trusted launch hook's `--replaces`: exactly this one is saved.
+    Exactly(Option<Id>),
+    /// A node-owned run: the binding saved when it was committed, or the
+    /// run's own.
+    Issued(Option<Id>),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -256,6 +267,12 @@ impl Provisioned {
     }
 
     fn active(&self) -> Result<bool> {
+        self.active_but(None)
+    }
+
+    /// Whether nothing pauses the profile but `lifted`, which the caller
+    /// lifts itself.
+    fn active_but(&self, lifted: Option<&Path>) -> Result<bool> {
         private_dir(&self.dir)?;
         let bytes = LocalFile::open(&self.dir.join(POLICY))?
             .require_private()?
@@ -265,7 +282,7 @@ impl Provisioned {
             "delivery policy changed"
         );
         for path in &self.pause_files {
-            if present(path)? {
+            if Some(path.as_path()) != lifted && present(path)? {
                 return Ok(false);
             }
         }
@@ -379,32 +396,62 @@ impl Provisioned {
         replaces: Option<Id>,
         output: Option<&Path>,
     ) -> Result<Id> {
-        self.bind_with(conversation, run, Some(replaces), output, || Ok(()))
+        self.bind_with(
+            conversation,
+            run,
+            Replaces::Exactly(replaces),
+            output,
+            None,
+            |publish| publish(),
+        )
     }
 
     /// The node's own bind of the Spawn Agy child `run` it parents, told
-    /// the conversation by the run's claimed feeder. `check` runs under the
-    /// grant's lock, before anything is written; the binding replaces
-    /// whichever is current, as the trusted launch hook's `--replaces` names
-    /// it.
+    /// the conversation by the run's claimed feeder. `predecessor` is the
+    /// binding saved when the run was committed: only that is replaced, or
+    /// the run's own binding renewed; a grant issued meanwhile is never
+    /// adopted. `resumes`, one of the profile's pause files, is lifted with
+    /// the grant's publication: the node pauses a profile at its run's end
+    /// and only the successor's bind resumes it. `publish` is handed the
+    /// publication, under the grant's lock, to run it under the run's
+    /// custody.
     pub(super) fn bind_run(
         &self,
         conversation: &str,
         run: Id,
-        check: impl FnOnce() -> Result<()>,
+        predecessor: Option<Id>,
+        resumes: &Path,
+        publish: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<Id> {
-        self.bind_with(conversation, Some(run), None, None, check)
+        ensure!(
+            self.pause_files.iter().any(|path| path == resumes),
+            "{} is not a pause file of this profile",
+            resumes.display()
+        );
+        self.bind_with(
+            conversation,
+            Some(run),
+            Replaces::Issued(predecessor),
+            None,
+            Some(resumes),
+            publish,
+        )
     }
 
-    /// `replaces`: the binding the caller names as current; `None` takes
-    /// the current one, whichever it is.
+    /// The binding of the grant saved, paused or not: what a run committed
+    /// now replaces. The caller holds [`GRANT_LOCK`].
+    pub(super) fn saved_binding(&self) -> Result<Option<Id>> {
+        self.saved_grant()?.map(|grant| id(&grant.binding)).transpose()
+    }
+
     fn bind_with(
         &self,
         conversation: &str,
         run: Option<Id>,
-        replaces: Option<Option<Id>>,
+        replaces: Replaces,
         output: Option<&Path>,
-        check: impl FnOnce() -> Result<()>,
+        resumes: Option<&Path>,
+        publish: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<Id> {
         ensure!(
             !conversation.is_empty()
@@ -428,13 +475,29 @@ impl Provisioned {
                 "use a separate private child directory for its credential"
             );
         }
-        let _lock = super::lease(&self.dir.join("delivery-grant.lock"))?;
-        ensure!(self.active()?, "delivery is paused");
-        check()?;
+        let _lock = super::lease(&self.dir.join(GRANT_LOCK))?;
+        ensure!(self.active_but(resumes)?, "delivery is paused");
         let old = self.saved_grant()?;
         let current = old.as_ref().map(|g| id(&g.binding)).transpose()?;
-        if let Some(replaces) = replaces {
-            ensure!(current == replaces, "delivery binding predecessor mismatch");
+        match replaces {
+            Replaces::Exactly(replaces) => {
+                ensure!(current == replaces, "delivery binding predecessor mismatch")
+            }
+            Replaces::Issued(predecessor) => {
+                let own = match &old {
+                    Some(grant) => {
+                        self.authorized(grant)?
+                            && grant.run.as_deref().map(id).transpose()? == run
+                            && grant.conversation == conversation
+                    }
+                    None => false,
+                };
+                ensure!(
+                    current == predecessor || own,
+                    "the saved delivery binding was issued after this run was committed; \
+                     nothing is bound"
+                );
+            }
         }
         let replaces = current;
         let binding = match &old {
@@ -505,9 +568,20 @@ impl Provisioned {
             f.sync_all()?;
             fs::File::open(output.parent().context("missing credential parent")?)?.sync_all()?;
         }
-        ensure!(self.active()?, "delivery is paused");
-        write_atomic(&self.dir.join(GRANT), &bytes)?;
-        fs::File::open(&self.dir)?.sync_all()?;
+        publish(&mut || {
+            ensure!(self.active_but(resumes)?, "delivery is paused");
+            write_atomic(&self.dir.join(GRANT), &bytes)?;
+            if let Some(resumes) = resumes {
+                match fs::remove_file(resumes) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error).context("resume the profile");
+                    }
+                    _ => {}
+                }
+            }
+            fs::File::open(&self.dir)?.sync_all()?;
+            Ok(())
+        })?;
         Ok(binding)
     }
 }
