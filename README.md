@@ -159,6 +159,14 @@ original claim held. Changing the signing identity, workspace, receipt
 collection, provider, or other local policy requires an explicit new grant
 against the predecessor ID after the owner reopens its policy.
 
+A terminal Codex delivery failure raises the ordinary attention indicator and
+keeps its original error in status details for the lifetime of that owner.
+Unrelated configuration refreshes and successful delivery to another recipient
+do not clear it. Sync and MCP keep their independent health indicators. The
+worker is not automatically retried; reopening the owner starts delivery again
+and reconciles held offers through the same lookup path described above. The
+new owner starts without the old diagnostic and reports any new failure.
+
 The optional `trusted_habit_root` authorizes evaluation of the existing
 Habit collection by its exact 64-character lowercase hex handle. Only set it
 when the operator grants this node process authority to execute conditions

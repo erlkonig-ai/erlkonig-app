@@ -1424,6 +1424,8 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    include!("delivery_attention_test.rs");
+
     /// Records what the app asked the platform to do.
     #[derive(Default)]
     struct Fake {
