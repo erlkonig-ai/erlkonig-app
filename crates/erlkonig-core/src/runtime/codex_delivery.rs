@@ -41,7 +41,8 @@ const MAX_REPORT: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024;
 const ADAPTER_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(25);
-const LOOKUP_INTERVAL: Duration = Duration::from_millis(250);
+const FIRST_LOOKUP_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_LOOKUP_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
@@ -264,32 +265,27 @@ impl Adapter {
 fn resolve_pending(
     initial: Acknowledgement,
     cancel: &OwnerCancel,
-    deadline: Instant,
     mut lookup: impl FnMut(Instant) -> Result<Acknowledgement>,
 ) -> Result<Acknowledgement> {
     let mut status = initial;
+    let mut interval = FIRST_LOOKUP_INTERVAL;
     while status == Acknowledgement::Pending {
-        let next = Instant::now() + LOOKUP_INTERVAL;
-        while Instant::now() < next {
+        let next = Instant::now() + interval;
+        loop {
             ensure!(
                 !cancel.is_cancelled(),
                 "Codex delivery cancelled; claim remains held"
             );
-            ensure!(
-                Instant::now() < deadline,
-                "Codex delivery still pending; original claim remains held"
-            );
-            thread::sleep(POLL);
+            let remaining = next.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(POLL));
         }
-        ensure!(
-            !cancel.is_cancelled(),
-            "Codex delivery cancelled; claim remains held"
-        );
-        ensure!(
-            Instant::now() < deadline,
-            "Codex delivery still pending; original claim remains held"
-        );
-        status = lookup(deadline)?;
+        // The adapter gets a deadline per call. A timely pending reply
+        // does not predict when the provider's turn will finish.
+        status = lookup(Instant::now() + ADAPTER_TIMEOUT)?;
+        interval = (interval * 2).min(MAX_LOOKUP_INTERVAL);
     }
     Ok(status)
 }
@@ -403,12 +399,9 @@ impl Session<'_> {
             report,
             Instant::now() + ADAPTER_TIMEOUT,
         )?;
-        resolve_pending(
-            initial,
-            &self.adapter.cancel,
-            Instant::now() + ADAPTER_TIMEOUT,
-            |deadline| self.call(Action::Lookup, binding, id, None, deadline),
-        )
+        resolve_pending(initial, &self.adapter.cancel, |deadline| {
+            self.call(Action::Lookup, binding, id, None, deadline)
+        })
     }
 
     fn confirm(&self, offered: &Binding, id: Id, withdrawal: Option<&OwnerLock>) -> Result<()> {

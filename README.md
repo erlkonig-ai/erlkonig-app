@@ -157,10 +157,11 @@ trusted provider script and omit `--credential-file` from `delivery-bind`.
 The node sends a fresh durable claim to the adapter's `deliver` operation.
 It confirms receipt only after an acknowledgement names the same delivery
 and binding and includes an accepted native turn ID. A matching `pending`
-acknowledgement leaves the offer in its original ledger and starts a bounded
-series of `lookup` calls. Reopening the owner also uses `lookup` for held
-offers. Lookup requests omit the report. Missing or uncertain acceptance keeps
-the original claim held.
+acknowledgement leaves the offer in its original ledger and starts a
+sequence of `lookup` calls with a timeout per call and capped backoff. Timely
+pending replies can continue across a long provider turn. Reopening the owner
+also uses `lookup` for held offers. Lookup requests omit the report. A
+timed-out or ambiguous lookup leaves the original claim held for reconciliation.
 
 A grant explicitly replacing a binding may reconcile that binding's exact
 offer if both grants bind the same provisioned profile and adapter bytes.

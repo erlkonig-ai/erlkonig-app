@@ -416,30 +416,26 @@ fn codex_recovery_uses_the_same_native_owner_lock_domain() {
 }
 
 #[test]
-fn pending_lookup_is_bounded_and_stops_before_touching_another_offer() {
+fn pending_lookup_gets_a_fresh_bounded_call_and_stops_on_cancel() {
     let cancel = OwnerCancel::new();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let status = resolve_pending(Acknowledgement::Pending, &cancel, deadline, |limit| {
-        assert_eq!(limit, deadline);
-        Ok(Acknowledgement::Accepted)
+    let mut previous = None;
+    let status = resolve_pending(Acknowledgement::Pending, &cancel, |limit| {
+        assert!(limit <= Instant::now() + ADAPTER_TIMEOUT);
+        if let Some(previous) = previous {
+            assert!(limit > previous, "each lookup gets its own deadline");
+            Ok(Acknowledgement::Accepted)
+        } else {
+            previous = Some(limit);
+            Ok(Acknowledgement::Pending)
+        }
     })
     .unwrap();
     assert_eq!(status, Acknowledgement::Accepted);
-    let deadline = Instant::now() + Duration::from_millis(10);
-    assert!(
-        resolve_pending(Acknowledgement::Pending, &cancel, deadline, |_| {
-            panic!("expired pending offer must not reach the adapter")
-        })
-        .is_err()
-    );
     cancel.cancel();
     assert!(
-        resolve_pending(
-            Acknowledgement::Pending,
-            &cancel,
-            Instant::now() + ADAPTER_TIMEOUT,
-            |_| { panic!("cancelled pending offer must not reach the adapter") }
-        )
+        resolve_pending(Acknowledgement::Pending, &cancel, |_| {
+            panic!("cancelled pending offer must not reach the adapter")
+        })
         .is_err()
     );
 }

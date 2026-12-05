@@ -171,6 +171,7 @@ print(json.dumps(ack))
             &policy(&peer, &seed["peer"]),
         )
         .unwrap();
+        let peer_started = Instant::now();
         bind(Some("peer"), "peer", None).unwrap();
         wait("second recipient parked", &|| calls(&peer).len() >= 2);
         let peer_original = calls(&peer)[0].clone();
@@ -184,8 +185,18 @@ print(json.dumps(ack))
         });
         assert_eq!(calls(&old_peer).len(), peer_removed);
         assert!(!received(&seed["peer"]));
-        write_atomic(&old_peer.join("mode"), b"accepted").unwrap();
         fs::rename(&old_peer, &peer).unwrap();
+        if outcome == "accepted" {
+            // Lookups must still run after one complete adapter timeout has
+            // elapsed. The provider has remained pending the whole time.
+            std::thread::sleep(Duration::from_secs(31).saturating_sub(peer_started.elapsed()));
+            let after_deadline = calls(&peer).len();
+            wait("lookup after 30 seconds with no provider turn yet", &|| {
+                calls(&peer).len() > after_deadline
+            });
+            assert!(!received(&seed["peer"]));
+        }
+        write_atomic(&peer.join("mode"), b"accepted").unwrap();
         wait("second recipient", &|| received(&seed["peer"]));
         let runtime = app.runtime.as_ref().unwrap();
         runtime
