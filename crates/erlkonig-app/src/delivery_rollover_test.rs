@@ -57,8 +57,7 @@ address = ['binding', 'workspace', 'persona', 'run', 'conversation']
 current = request['binding'] == grant['binding']
 if not current:
     assert action == 'lookup' and request.get('predecessor') is True
-    attestation = json.loads((directory/('delivery-adapter-' + grant['binding'] + '.json')).read_text())
-    grant = attestation['predecessor']
+    grant.update(grant['spawn']['predecessor'])
 else:
     assert 'predecessor' not in request
 assert all(request[k] == grant[k] for k in address)

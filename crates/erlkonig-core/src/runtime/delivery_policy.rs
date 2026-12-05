@@ -60,19 +60,26 @@ struct Grant {
     run: Option<String>,
     conversation: String,
     credential_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spawn: Option<SpawnGrant>,
 }
 
-/// Optional attestation for a Codex binding. Keyed by the newly granted ID so
-/// a failed grant publication cannot authorize recovery. The legacy grant and
-/// adapter requests retain their existing formats.
-#[derive(Serialize, Deserialize)]
+/// Spawn-only proof issued atomically with the current grant. Legacy grant
+/// JSON retains its exact fields.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AdapterGrant {
-    binding: String,
-    policy_sha256: String,
+struct SpawnGrant {
     profile_dir: PathBuf,
     adapter_sha256: String,
-    predecessor: Option<Grant>,
+    predecessor: Option<Predecessor>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Predecessor {
+    binding: String,
+    run: String,
+    conversation: String,
 }
 
 pub(super) fn adapter_digest(path: &Path) -> Result<String> {
@@ -280,7 +287,10 @@ impl Provisioned {
         Ok(grant.policy_sha256 == hex::encode(self.digest)
             && id(&grant.workspace)? == self.workspace
             && id(&grant.persona)? == self.persona
-            && (self.provider != Provider::SpawnAgy || grant.run.is_some()))
+            && match self.provider {
+                Provider::SpawnAgy => grant.run.is_some() && grant.spawn.is_some(),
+                _ => grant.spawn.is_none(),
+            })
     }
 
     fn grant(&self) -> Result<Option<Grant>> {
@@ -321,26 +331,6 @@ impl Provisioned {
         Ok(Some(self.identity(g)?))
     }
 
-    fn adapter_grant_path(&self, binding: Id) -> PathBuf {
-        self.dir.join(format!("delivery-adapter-{binding:x}.json"))
-    }
-
-    fn adapter_grant(&self, binding: Id) -> Result<Option<AdapterGrant>> {
-        let path = self.adapter_grant_path(binding);
-        if !present(&path)? {
-            return Ok(None);
-        }
-        let bytes = LocalFile::open(&path)?.require_private()?.read(MAX_FILE)?;
-        let grant: AdapterGrant = serde_json::from_slice(&bytes)?;
-        ensure!(
-            grant.binding == format!("{binding:x}")
-                && grant.policy_sha256 == hex::encode(self.digest)
-                && grant.profile_dir == self.dir,
-            "Codex adapter attestation does not match the binding and policy"
-        );
-        Ok(Some(grant))
-    }
-
     pub(super) fn adapter_authority(
         &self,
         binding: &Binding,
@@ -349,24 +339,37 @@ impl Provisioned {
             return Ok((None, None));
         }
         let grant = self
-            .adapter_grant(binding.id)?
+            .grant()?
+            .context("Spawn Agy grant is no longer authorized")?;
+        ensure!(
+            Binding::from(self.identity(grant.clone())?) == *binding,
+            "Spawn Agy grant no longer names this binding"
+        );
+        let spawn = grant
+            .spawn
             .context("Spawn Agy binding has no adapter attestation")?;
-        let predecessor = grant
+        ensure!(
+            spawn.profile_dir == self.dir,
+            "Spawn Agy grant belongs to another profile"
+        );
+        let predecessor = spawn
             .predecessor
             .map(|previous| -> Result<_> {
-                ensure!(
-                    self.authorized(&previous)? && previous.credential_digest.is_none(),
-                    "Codex predecessor belongs to another delivery policy"
-                );
-                let previous = Binding::from(self.identity(previous)?);
+                let previous = Binding {
+                    id: id(&previous.binding)?,
+                    workspace: self.workspace,
+                    persona: self.persona,
+                    run: Some(id(&previous.run)?),
+                    conversation: previous.conversation,
+                };
                 ensure!(
                     previous.id != binding.id,
-                    "Codex predecessor repeats the active binding"
+                    "Spawn Agy predecessor repeats the active binding"
                 );
                 Ok(previous)
             })
             .transpose()?;
-        Ok((Some(grant.adapter_sha256), predecessor))
+        Ok((Some(spawn.adapter_sha256), predecessor))
     }
 
     fn bind(
@@ -415,6 +418,39 @@ impl Provisioned {
             }
             _ => *genid(),
         };
+        let spawn = if self.provider != Provider::SpawnAgy {
+            None
+        } else if replaces == Some(binding) {
+            // A reauthorization of the same tuple cannot change what was
+            // attested when its outstanding offer was first sent.
+            old.as_ref().and_then(|grant| grant.spawn.clone())
+        } else {
+            let adapter = self
+                .adapter
+                .as_deref()
+                .context("missing Spawn Agy adapter")?;
+            let adapter_sha256 = adapter_digest(adapter)?;
+            let predecessor = match old {
+                Some(old)
+                    if self.authorized(&old)?
+                        && old.spawn.as_ref().is_some_and(|proof| {
+                            proof.profile_dir == self.dir && proof.adapter_sha256 == adapter_sha256
+                        }) =>
+                {
+                    Some(Predecessor {
+                        binding: old.binding,
+                        run: old.run.context("missing Spawn Agy predecessor run")?,
+                        conversation: old.conversation,
+                    })
+                }
+                _ => None,
+            };
+            Some(SpawnGrant {
+                profile_dir: self.dir.clone(),
+                adapter_sha256,
+                predecessor,
+            })
+        };
         let token = output.map(|_| DeliveryCredential::fresh()).transpose()?;
         let grant = Grant {
             policy_sha256: hex::encode(self.digest),
@@ -426,6 +462,7 @@ impl Provisioned {
             credential_digest: token
                 .as_ref()
                 .map(|t| blake3::hash(t.secret().as_bytes()).to_hex().to_string()),
+            spawn,
         };
         let bytes = serde_json::to_vec(&grant)?;
         // Never overwrite another child's credential, a ledger file or the policy.
@@ -438,32 +475,6 @@ impl Provisioned {
             f.write_all(token.secret().as_bytes())?;
             f.sync_all()?;
             fs::File::open(output.parent().context("missing credential parent")?)?.sync_all()?;
-        }
-        ensure!(self.active()?, "delivery is paused");
-        if self.provider == Provider::SpawnAgy
-            && let Some(adapter) = &self.adapter
-            && replaces != Some(binding)
-        {
-            let adapter_sha256 = adapter_digest(adapter)?;
-            let previous = match (old, replaces) {
-                (Some(old), Some(previous)) if self.authorized(&old)? => self
-                    .adapter_grant(previous)?
-                    .filter(|proof| proof.adapter_sha256 == adapter_sha256)
-                    .map(|_| old),
-                _ => None,
-            };
-            let attestation = AdapterGrant {
-                binding: format!("{binding:x}"),
-                policy_sha256: hex::encode(self.digest),
-                profile_dir: self.dir.clone(),
-                adapter_sha256,
-                predecessor: previous,
-            };
-            write_atomic(
-                &self.adapter_grant_path(binding),
-                &serde_json::to_vec(&attestation)?,
-            )?;
-            fs::File::open(&self.dir)?.sync_all()?;
         }
         ensure!(self.active()?, "delivery is paused");
         write_atomic(&self.dir.join(GRANT), &bytes)?;
@@ -650,11 +661,7 @@ mod tests {
         assert_eq!(predecessor, Some(original));
 
         let moved = tempfile::tempdir().unwrap();
-        for name in [
-            dir.join(POLICY),
-            dir.join(GRANT),
-            provisioned.adapter_grant_path(next),
-        ] {
+        for name in [dir.join(POLICY), dir.join(GRANT)] {
             write_atomic(
                 &moved.path().join(name.file_name().unwrap()),
                 &fs::read(name).unwrap(),
