@@ -28,6 +28,7 @@ struct Worker {
     policy: Arc<Provisioned>,
     binding: Binding,
     cancel: OwnerCancel,
+    retiring: bool,
     thread: Option<JoinHandle<Result<()>>>,
     failure: Option<String>,
 }
@@ -55,16 +56,22 @@ impl Worker {
             policy,
             binding,
             cancel,
+            retiring: false,
             thread,
             failure,
         }
+    }
+
+    fn retire(&mut self) {
+        self.retiring = true;
+        self.cancel.cancel();
     }
 
     fn join(&mut self) {
         if let Some(thread) = self.thread.take() {
             self.failure = match thread.join() {
                 Ok(Ok(())) => None,
-                Ok(Err(_)) if self.cancel.is_cancelled() => None,
+                Ok(Err(_)) if self.retiring => None,
                 Ok(Err(error)) => Some(format!("{error:#}")),
                 Err(_) => Some("Codex delivery worker panicked".into()),
             };
@@ -74,7 +81,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.retire();
         self.join();
     }
 }
@@ -106,7 +113,9 @@ pub(super) fn run(
             }
             authority.refresh_profiles(profiles);
             workers.retain(|persona, worker| {
-                let still_granted = !worker.cancel.is_cancelled()
+                // Dispatch can cancel its own token while ending. Only a
+                // supervisor retirement can release this binding's slot.
+                let still_granted = !worker.retiring
                     && desired.get(persona).is_some_and(|(policy, binding)| {
                         **policy == *worker.policy && *binding == worker.binding
                     });
@@ -115,7 +124,7 @@ pub(super) fn run(
                     worker.join();
                 }
                 if !still_granted {
-                    worker.cancel.cancel();
+                    worker.retire();
                 }
                 // A successor waits for the old worker and its child to leave.
                 still_granted || worker.thread.is_some()
@@ -147,7 +156,7 @@ pub(super) fn run(
         if worker.thread.as_ref().is_some_and(JoinHandle::is_finished) {
             worker.join();
         }
-        worker.cancel.cancel();
+        worker.retire();
     }
     for worker in workers.values_mut() {
         worker.join();
