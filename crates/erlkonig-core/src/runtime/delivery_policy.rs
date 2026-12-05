@@ -225,7 +225,7 @@ impl Provisioned {
             "delivery policy workspace and persona must be 32 lowercase hexadecimal digits"
         );
         Ok(Some(Self {
-            dir: dir.to_owned(),
+            dir: fs::canonicalize(dir)?,
             digest: Sha256::digest(&*bytes).into(),
             workspace,
             persona,

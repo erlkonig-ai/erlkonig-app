@@ -107,8 +107,8 @@ handle already used for this persona. The workspace must route Orient receipts
 to that handle. `owner_dir` names the existing private Orient state directory
 where the standalone and embedded owners coordinate their locks and claims.
 `pause_files` lists absolute operator pause paths. The presence of any listed
-entry, including a dangling symlink, suspends delivery. A change to the policy
-requires the owner to reopen it and the launcher to renew its authorization.
+entry, including a dangling symlink, suspends delivery. When the policy changes,
+the launcher renews the grant against the updated policy.
 
 To authorize a second recipient on the same node, place its policy in
 `DIR/delivery-profiles/NAME/delivery-policy.json`. Both profile directories
@@ -174,12 +174,11 @@ receipt collection, provider, or other local policy requires an explicit new
 grant against the predecessor ID.
 
 A terminal Codex delivery failure raises the ordinary attention indicator and
-keeps its original error in status details for the lifetime of that owner.
+keeps its original error in status details while that binding is provisioned.
 Unrelated configuration refreshes and successful delivery to another recipient
-do not clear it. Sync and MCP keep their independent health indicators. The
-worker is not automatically retried; reopening the owner starts delivery again
-and reconciles held offers through the same lookup path described above. The
-new owner starts without the old diagnostic and reports any new failure.
+do not clear it. Sync and MCP keep their independent health indicators.
+Reopening the owner or installing an authorized replacement starts delivery
+again through the same lookup path.
 
 The optional `trusted_habit_root` authorizes evaluation of the existing
 Habit collection by its exact 64-character lowercase hex handle. Only set it

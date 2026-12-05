@@ -93,12 +93,12 @@ pub(super) fn run(
             problems = discovered_problems;
             let profiles: Vec<_> = profiles.into_iter().map(Arc::new).collect();
             let mut desired = BTreeMap::new();
-            for policy in profiles.iter().filter(|policy| policy.adapter.is_some()) {
+            for policy in &profiles {
                 match policy.current() {
-                    Ok(Some(identity)) => {
+                    Ok(Some(identity)) if policy.adapter.is_some() => {
                         desired.insert(policy.persona, (policy.clone(), Binding::from(identity)));
                     }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(error) => problems.push(format!("Delivery grant refresh: {error:#}")),
                 }
             }
