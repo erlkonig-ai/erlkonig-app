@@ -190,6 +190,18 @@ impl SpawnDelivery {
     /// Its custody is rechecked under the grant's lock: a fenced run, or
     /// one whose successor took custody, binds nothing.
     pub(super) fn bind(&self, name: &str, run: Id, conversation: &str) -> Result<Id> {
+        self.bind_inner(name, run, conversation, || {})
+    }
+
+    /// [`Self::bind`], `pause` run between its custody check and its grant's
+    /// publication (tests interleave a fence there).
+    fn bind_inner(
+        &self,
+        name: &str,
+        run: Id,
+        conversation: &str,
+        pause: impl FnOnce(),
+    ) -> Result<Id> {
         let policy = Provisioned::load(&self.profile(name), Some(self.signer))?
             .with_context(|| format!("{name} has no delivery profile"))?;
         let handoff = Handoff::new(&self.state_dir, name);
@@ -198,6 +210,7 @@ impl SpawnDelivery {
                 handoff.custody()? == Some(run),
                 "run {run:x} of {name} does not hold custody of its offers; nothing is bound"
             );
+            pause();
             Ok(())
         })
     }
@@ -218,6 +231,11 @@ impl SpawnDelivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use faculties::spawn::handoff::{Answer, Offer, OfferState, Path as OfferPath};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use triblespace::core::id::genid;
 
     struct Node {
@@ -416,6 +434,136 @@ mod tests {
         let absolute = installed.join("zooid");
         assert_eq!(resolve_tool(absolute.to_str().unwrap(), "").unwrap(), absolute);
         assert!(resolve_tool("zooid", &empty.display().to_string()).is_err());
+    }
+
+    /// A bind on its own thread, paused between its custody check and its
+    /// grant's publication until released.
+    struct Paused {
+        release: std::sync::mpsc::Sender<()>,
+        thread: std::thread::JoinHandle<Result<Id>>,
+    }
+
+    fn paused_bind(delivery: &Arc<SpawnDelivery>, name: &'static str, run: Id, conversation: &'static str) -> Paused {
+        let (inside, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let delivery = delivery.clone();
+        let thread = std::thread::spawn(move || {
+            delivery.bind_inner(name, run, conversation, move || {
+                inside.send(()).unwrap();
+                released.recv().unwrap();
+            })
+        });
+        entered.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        Paused { release, thread }
+    }
+
+    /// `op` on its own thread, and whether it has finished.
+    fn racing(op: impl FnOnce() + Send + 'static) -> (std::thread::JoinHandle<()>, Arc<AtomicBool>) {
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let thread = std::thread::spawn(move || {
+            op();
+            finished.store(true, Ordering::SeqCst);
+        });
+        (thread, done)
+    }
+
+    fn some_time() {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
+    fn late_offer(binding: Id, run: Id) -> Offer {
+        Offer {
+            delivery: *genid(),
+            binding,
+            run,
+            conversation: "c-old".to_owned(),
+            from: 0,
+            report: "News: late.\n".to_owned(),
+            state: OfferState::Prepared,
+        }
+    }
+
+    /// The old run's callback is paused between its custody check and its
+    /// grant; its parent then finishes it, with no successor. The fence
+    /// waits for the grant, so the grant is published while the run holds
+    /// custody. Retired, the profile selects nothing; an offer that reached
+    /// the old run anyway is never presented to it; a later callback of the
+    /// old run binds nothing.
+    #[test]
+    fn a_paused_bind_holds_off_its_runs_fence_and_a_retired_run_gets_nothing() {
+        const NAME: &str = "fed-paused-end";
+        let node = node();
+        let delivery = Arc::new(delivery(&node));
+        delivery.provision(&child(&node, NAME)).unwrap();
+        let handoff = Handoff::new(&node.state, NAME);
+        let run = *genid();
+        handoff.open(run, 0).unwrap();
+        let paused = paused_bind(&delivery, NAME, run, "c-old");
+        let state = node.state.clone();
+        let (fence, fenced) = racing(move || Handoff::new(&state, NAME).close(run).unwrap());
+        some_time();
+        assert!(!fenced.load(Ordering::SeqCst), "the fence waits for the grant's publication");
+        paused.release.send(()).unwrap();
+        let binding = paused.thread.join().unwrap().unwrap();
+        fence.join().unwrap();
+        let current = profile(&node, NAME).current().unwrap().unwrap();
+        assert_eq!((current.binding, current.run), (binding, Some(run)));
+        delivery.retire(NAME).unwrap();
+        assert_eq!(profile(&node, NAME).current().unwrap(), None, "retired: nothing is selected");
+        assert_eq!(handoff.deliver(late_offer(binding, run)).unwrap(), Answer::Pending);
+        handoff.stopped(run, true).unwrap();
+        for path in [OfferPath::Stdin, OfferPath::Hook] {
+            assert!(!handoff.hand_off(run, path, |_| bail!("presented to a fenced run")).unwrap());
+        }
+        assert!(delivery.bind(NAME, run, "c-old").is_err());
+    }
+
+    /// The old run's callback is paused between its custody check and its
+    /// grant; its parent finishes it and the successor takes custody. Both
+    /// wait for the old grant, so the successor's binding replaces it and
+    /// names it; an offer to the old binding is withdrawn by the
+    /// predecessor lookup, never presented; a later callback of the old run
+    /// binds nothing.
+    #[test]
+    fn a_successor_waits_for_a_paused_bind_and_replaces_it() {
+        const NAME: &str = "fed-paused-next";
+        let node = node();
+        let delivery = Arc::new(delivery(&node));
+        delivery.provision(&child(&node, NAME)).unwrap();
+        let handoff = Handoff::new(&node.state, NAME);
+        let (run, successor) = (*genid(), *genid());
+        handoff.open(run, 0).unwrap();
+        let paused = paused_bind(&delivery, NAME, run, "c-old");
+        let state = node.state.clone();
+        let (replacing, replaced) = racing(move || {
+            let handoff = Handoff::new(&state, NAME);
+            handoff.close(run).unwrap();
+            handoff.open(successor, 0).unwrap();
+        });
+        some_time();
+        assert!(!replaced.load(Ordering::SeqCst), "the fence and the successor wait for the grant");
+        paused.release.send(()).unwrap();
+        let old = paused.thread.join().unwrap().unwrap();
+        replacing.join().unwrap();
+        delivery.provision(&child(&node, NAME)).unwrap();
+        let new = delivery.bind(NAME, successor, "c-new").unwrap();
+        let policy = profile(&node, NAME);
+        let current = policy.current().unwrap().unwrap();
+        assert_eq!((current.binding, current.run), (new, Some(successor)));
+        let (_, predecessor) = policy.adapter_authority(&current.into()).unwrap();
+        let predecessor = predecessor.unwrap();
+        assert_eq!((predecessor.id, predecessor.run), (old, Some(run)));
+        let offer = late_offer(old, run);
+        assert_eq!(handoff.deliver(offer.clone()).unwrap(), Answer::Pending);
+        handoff.stopped(run, true).unwrap();
+        assert!(!handoff.hand_off(run, OfferPath::Stdin, |_| bail!("presented to a fenced run")).unwrap());
+        assert_eq!(
+            handoff.lookup(old, offer.delivery, true, |_| bail!("never presented")).unwrap(),
+            Answer::NotSubmitted
+        );
+        assert!(delivery.bind(NAME, run, "c-old").is_err());
+        assert_eq!(profile(&node, NAME).current().unwrap().unwrap().binding, new);
     }
 
     /// A zooid that ended with no successor dispatches nothing more, but
