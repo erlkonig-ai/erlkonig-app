@@ -936,6 +936,15 @@ fn metrics_maintenance_targets<S: triblespace::core::repo::StoreRead>(
     Ok(targets)
 }
 
+// The regular Core calls this ATTACH. The embedded Drive profile retains
+// the earlier Core and its name for the same publication.
+fn attachment_publications(publications: &trible::maintenance::Publications) -> u128 {
+    #[cfg(feature = "embedded-drive")]
+    { publications.maps }
+    #[cfg(not(feature = "embedded-drive"))]
+    { publications.attaches }
+}
+
 fn maintenance_observer<'a>(
     endpoint: ed25519_dalek::VerifyingKey,
     session: Id,
@@ -980,7 +989,7 @@ fn maintenance_observer<'a>(
                 publications
                     .merges
                     .saturating_add(publications.derives)
-                    .saturating_add(publications.attaches),
+                    .saturating_add(attachment_publications(&publications)),
                 error,
             ),
             Event::Failure { reference, error } => {
@@ -2096,7 +2105,7 @@ mod tests {
                 driver.retarget(selection.maintenance.iter().copied().map(Target::Handle));
                 let pass = driver.tick(&mut node.pile, &signer, &mut |event| {
                     if let Event::HopFinished { collection, publications, .. } = &event {
-                        if *collection == attached.handle() { metrics_attaches += publications.attaches; }
+                        if *collection == attached.handle() { metrics_attaches += attachment_publications(publications); }
                         if *collection == metrics_root { metrics_merges += publications.merges; }
                     }
                     observer(event, &family);

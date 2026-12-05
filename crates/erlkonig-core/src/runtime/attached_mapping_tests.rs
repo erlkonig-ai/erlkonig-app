@@ -1,7 +1,7 @@
 //! CPU-only in-memory tests of the driver shared by both service modes.
 //! No Runtime startup, peer, filesystem, environment, credentials or keychain.
 
-use super::{maintenance_driver, AllAccessible, Event, Target, discovery_due};
+use super::{attachment_publications, maintenance_driver, AllAccessible, Event, Target, discovery_due};
 use ed25519_dalek::SigningKey;
 use faculties::archive_bm25::ArchiveTextBm25Mapping;
 use faculties::schemas::blockdag::content_fact;
@@ -101,7 +101,7 @@ fn registered_archive_mapping_retargets_with_ordinary_app_targets() {
         assert_eq!(pass.failures, 0, "{events:?}");
         assert!(events.iter().any(|event| matches!(event,
             Event::HopFinished { collection, publications, .. }
-                if *collection == index.handle() && publications.attaches > 0)));
+                if *collection == index.handle() && attachment_publications(publications) > 0)));
         assert!(store.snapshot().unwrap().attached(index).unwrap().residual().is_empty());
         assert!(store.snapshot().unwrap().attached(ordinary_index).unwrap().residual().is_empty());
 
@@ -264,7 +264,7 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
     assert_eq!(pass.failures, 0, "{events:?}");
     assert!(events.iter().any(|event| matches!(event,
         Event::HopFinished { collection, publications, .. }
-            if *collection == index.handle() && publications.attaches > 0)));
+            if *collection == index.handle() && attachment_publications(publications) > 0)));
     assert!(
         store
             .snapshot()
