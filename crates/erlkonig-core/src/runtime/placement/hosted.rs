@@ -2,8 +2,8 @@
 
 mod process;
 
-use anyhow::{Context, Result, ensure};
 use super::super::spawn_delivery::{self, SpawnDelivery};
+use anyhow::{Context, Result, ensure};
 use faculties::spawn::{
     ChildExit, ChildSpec, Commit, FeedEnd, HostKey, LaunchConfig, LaunchRequest, Placement,
     Provider, RealiseRequest, Realised, Refusal, Spawn, given_name, next_context_due, unit_for,

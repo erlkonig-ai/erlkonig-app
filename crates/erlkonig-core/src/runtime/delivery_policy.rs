@@ -441,7 +441,9 @@ impl Provisioned {
     /// The binding of the grant saved, paused or not: what a run committed
     /// now replaces. The caller holds [`GRANT_LOCK`].
     pub(super) fn saved_binding(&self) -> Result<Option<Id>> {
-        self.saved_grant()?.map(|grant| id(&grant.binding)).transpose()
+        self.saved_grant()?
+            .map(|grant| id(&grant.binding))
+            .transpose()
     }
 
     fn bind_with(

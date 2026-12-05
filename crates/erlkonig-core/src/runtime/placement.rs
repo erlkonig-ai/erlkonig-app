@@ -188,39 +188,44 @@ pub(super) fn run(
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops);
         #[cfg(target_os = "linux")]
-        let mut hosted_children = hosted::Children::with_delivery(
-            delivery.and_then(|data| {
-                let made = (|| -> Result<_> {
-                    let (node, workspace) = (node.clone(), provision.workspace);
-                    let zooid = super::spawn_delivery::resolve_tool(
-                        &provision.launch.spawn,
-                        &provision.launch.path,
-                    )?;
-                    Ok(std::sync::Arc::new(super::spawn_delivery::SpawnDelivery::new(
+        let mut hosted_children = hosted::Children::with_delivery(delivery.and_then(|data| {
+            let made = (|| -> Result<_> {
+                let (node, workspace) = (node.clone(), provision.workspace);
+                let zooid = super::spawn_delivery::resolve_tool(
+                    &provision.launch.spawn,
+                    &provision.launch.path,
+                )?;
+                Ok(std::sync::Arc::new(
+                    super::spawn_delivery::SpawnDelivery::new(
                         &data,
                         binding.signer,
                         workspace,
                         &zooid,
                         &provision.launch.state_dir,
                         Box::new(move || {
-                            let workspace = with_node(&node, |node| node.config()?.workspace(workspace))?
-                                .with_context(|| format!("zooid workspace {workspace:x} is unavailable"))?;
+                            let workspace =
+                                with_node(&node, |node| node.config()?.workspace(workspace))?
+                                    .with_context(|| {
+                                        format!("zooid workspace {workspace:x} is unavailable")
+                                    })?;
                             Ok(workspace
                                 .routes
                                 .get(&faculties::schemas::orient::RECEIPTS_SCOPE_ID)
                                 .context("the zooid workspace has no Orient receipt route")?
                                 .raw)
                         }),
-                    )?))
-                })();
-                // Without it the node still parents its children; nothing
-                // is delivered to them, and the node says why.
-                made.map_err(|error| {
-                    eprintln!("Zooid placement: the node does not deliver to its agy children: {error:#}")
-                })
-                .ok()
-            }),
-        );
+                    )?,
+                ))
+            })();
+            // Without it the node still parents its children; nothing
+            // is delivered to them, and the node says why.
+            made.map_err(|error| {
+                eprintln!(
+                    "Zooid placement: the node does not deliver to its agy children: {error:#}"
+                )
+            })
+            .ok()
+        }));
         while runtime.block_on(async {
             if *stop.borrow() {
                 return false;

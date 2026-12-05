@@ -201,7 +201,10 @@ impl SpawnDelivery {
     /// retired until the run binds.
     pub(super) fn provision(&self, child: &Child) -> Result<PathBuf> {
         faculties::spawn::given_name(child.name)?;
-        ensure!(child.agy_home.is_absolute(), "the agy home must be absolute");
+        ensure!(
+            child.agy_home.is_absolute(),
+            "the agy home must be absolute"
+        );
         let receipt_root = (self.receipt_root)()?;
         ensure_private_dir(&self.data.join(PROFILES))?;
         let dir = self.profile(child.name);
@@ -403,16 +406,24 @@ mod tests {
     fn a_committed_child_is_provisioned_from_what_the_node_holds() {
         let node = node();
         let delivery = delivery(&node);
-        let dir = delivery.provision(&child(&node, "fed-one", *genid())).unwrap();
+        let dir = delivery
+            .provision(&child(&node, "fed-one", *genid()))
+            .unwrap();
         assert_eq!(dir, node.data.join(PROFILES).join("fed-one"));
         let policy = profile(&node, "fed-one");
-        assert_eq!(policy.provider, super::super::delivery_policy::Provider::SpawnAgy);
+        assert_eq!(
+            policy.provider,
+            super::super::delivery_policy::Provider::SpawnAgy
+        );
         assert_eq!(policy.workspace, node.workspace);
         assert_eq!(policy.persona, node.persona);
         assert_eq!(policy.receipt_root, [7; 32]);
         let adapter = policy.adapter.clone().unwrap();
         let shim = fs::read_to_string(&adapter).unwrap();
-        assert!(shim.contains(&format!("{:?}", node.zooid.to_str().unwrap())), "{shim}");
+        assert!(
+            shim.contains(&format!("{:?}", node.zooid.to_str().unwrap())),
+            "{shim}"
+        );
         assert!(shim.contains("\"delivery-adapter\""), "{shim}");
         let recipient = faculties::spawn::handoff::Recipient::load(&dir).unwrap();
         assert_eq!(recipient.zooid, "fed-one");
@@ -422,9 +433,15 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(found, [policy]);
         let before = fs::read(dir.join(POLICY)).unwrap();
-        delivery.provision(&child(&node, "fed-one", *genid())).unwrap();
+        delivery
+            .provision(&child(&node, "fed-one", *genid()))
+            .unwrap();
         assert_eq!(fs::read(dir.join(POLICY)).unwrap(), before);
-        assert_eq!(found[0], profile(&node, "fed-one"), "the same policy digest");
+        assert_eq!(
+            found[0],
+            profile(&node, "fed-one"),
+            "the same policy digest"
+        );
     }
 
     /// A run that holds custody is bound to the conversation its agy
@@ -451,7 +468,9 @@ mod tests {
         let node = node();
         let delivery = delivery(&node);
         let (never, fenced) = (*genid(), *genid());
-        delivery.provision(&child(&node, "fed-out", fenced)).unwrap();
+        delivery
+            .provision(&child(&node, "fed-out", fenced))
+            .unwrap();
         assert!(delivery.bind("fed-out", never, "c-never").is_err());
         let handoff = Handoff::new(&node.state, "fed-out");
         handoff.open(fenced, 0).unwrap();
@@ -468,28 +487,44 @@ mod tests {
         let node = node();
         let delivery = delivery(&node);
         let (first, second) = (*genid(), *genid());
-        delivery.provision(&child(&node, "fed-next", first)).unwrap();
+        delivery
+            .provision(&child(&node, "fed-next", first))
+            .unwrap();
         let handoff = Handoff::new(&node.state, "fed-next");
         handoff.open(first, 0).unwrap();
         let old = delivery.bind("fed-next", first, "c-first").unwrap();
         handoff.close(first).unwrap();
-        delivery.provision(&child(&node, "fed-next", second)).unwrap();
+        delivery
+            .provision(&child(&node, "fed-next", second))
+            .unwrap();
         handoff.open(second, 0).unwrap();
         let new = delivery.bind("fed-next", second, "c-second").unwrap();
         assert_ne!(new, old);
         let policy = profile(&node, "fed-next");
         let current = policy.current().unwrap().unwrap();
-        assert_eq!((current.run, current.conversation.as_str()), (Some(second), "c-second"));
-        let (_, predecessor) = policy
-            .adapter_authority(&current.clone().into())
-            .unwrap();
+        assert_eq!(
+            (current.run, current.conversation.as_str()),
+            (Some(second), "c-second")
+        );
+        let (_, predecessor) = policy.adapter_authority(&current.clone().into()).unwrap();
         let predecessor = predecessor.unwrap();
         assert_eq!(
-            (predecessor.id, predecessor.run, predecessor.conversation.as_str()),
+            (
+                predecessor.id,
+                predecessor.run,
+                predecessor.conversation.as_str()
+            ),
             (old, Some(first), "c-first")
         );
         assert!(delivery.bind("fed-next", first, "c-first").is_err());
-        assert_eq!(profile(&node, "fed-next").current().unwrap().unwrap().binding, new);
+        assert_eq!(
+            profile(&node, "fed-next")
+                .current()
+                .unwrap()
+                .unwrap()
+                .binding,
+            new
+        );
     }
 
     /// While the node's delivery is paused nothing is bound; once it is
@@ -499,13 +534,20 @@ mod tests {
         let node = node();
         let delivery = delivery(&node);
         let run = *genid();
-        delivery.provision(&child(&node, "fed-paused", run)).unwrap();
-        Handoff::new(&node.state, "fed-paused").open(run, 0).unwrap();
+        delivery
+            .provision(&child(&node, "fed-paused", run))
+            .unwrap();
+        Handoff::new(&node.state, "fed-paused")
+            .open(run, 0)
+            .unwrap();
         fs::write(node.data.join(PAUSED), "").unwrap();
         assert!(delivery.bind("fed-paused", run, "c-paused").is_err());
         fs::remove_file(node.data.join(PAUSED)).unwrap();
         let binding = delivery.bind("fed-paused", run, "c-paused").unwrap();
-        assert_eq!(delivery.bind("fed-paused", run, "c-paused").unwrap(), binding);
+        assert_eq!(
+            delivery.bind("fed-paused", run, "c-paused").unwrap(),
+            binding
+        );
     }
 
     /// The adapter runs the zooid the node's launches run: the first on
@@ -516,7 +558,8 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let (own, installed, empty) = (root.join("own"), root.join("installed"), root.join("empty"));
+        let (own, installed, empty) =
+            (root.join("own"), root.join("installed"), root.join("empty"));
         for dir in [&own, &installed, &empty] {
             fs::create_dir(dir).unwrap();
         }
@@ -527,10 +570,18 @@ mod tests {
         }
         symlink(&generation, own.join("zooid")).unwrap();
         fs::write(empty.join("zooid"), "not executable").unwrap();
-        let path = format!("{}:{}:{}", empty.display(), own.display(), installed.display());
+        let path = format!(
+            "{}:{}:{}",
+            empty.display(),
+            own.display(),
+            installed.display()
+        );
         assert_eq!(resolve_tool("zooid", &path).unwrap(), generation);
         let absolute = installed.join("zooid");
-        assert_eq!(resolve_tool(absolute.to_str().unwrap(), "").unwrap(), absolute);
+        assert_eq!(
+            resolve_tool(absolute.to_str().unwrap(), "").unwrap(),
+            absolute
+        );
         assert!(resolve_tool("zooid", &empty.display().to_string()).is_err());
     }
 
@@ -541,7 +592,12 @@ mod tests {
         thread: std::thread::JoinHandle<Result<Id>>,
     }
 
-    fn paused_bind(delivery: &Arc<SpawnDelivery>, name: &'static str, run: Id, conversation: &'static str) -> Paused {
+    fn paused_bind(
+        delivery: &Arc<SpawnDelivery>,
+        name: &'static str,
+        run: Id,
+        conversation: &'static str,
+    ) -> Paused {
         let (inside, entered) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let delivery = delivery.clone();
@@ -551,12 +607,16 @@ mod tests {
                 released.recv().unwrap();
             })
         });
-        entered.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        entered
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
         Paused { release, thread }
     }
 
     /// `op` on its own thread, and whether it has finished.
-    fn racing(op: impl FnOnce() + Send + 'static) -> (std::thread::JoinHandle<()>, Arc<AtomicBool>) {
+    fn racing(
+        op: impl FnOnce() + Send + 'static,
+    ) -> (std::thread::JoinHandle<()>, Arc<AtomicBool>) {
         let done = Arc::new(AtomicBool::new(false));
         let finished = done.clone();
         let thread = std::thread::spawn(move || {
@@ -605,24 +665,51 @@ mod tests {
             Handoff::new(&state, NAME).close(run).unwrap();
         });
         some_time();
-        assert!(!fenced.load(Ordering::SeqCst), "the end waits for the grant's publication");
-        assert_eq!(profile(&node, NAME).current().unwrap(), None, "nothing published yet");
+        assert!(
+            !fenced.load(Ordering::SeqCst),
+            "the end waits for the grant's publication"
+        );
+        assert_eq!(
+            profile(&node, NAME).current().unwrap(),
+            None,
+            "nothing published yet"
+        );
         paused.release.send(()).unwrap();
         let binding = paused.thread.join().unwrap().unwrap();
         fence.join().unwrap();
         let policy = profile(&node, NAME);
-        assert_eq!(policy.current().unwrap(), None, "retired: nothing is selected");
+        assert_eq!(
+            policy.current().unwrap(),
+            None,
+            "retired: nothing is selected"
+        );
         let saved: serde_json::Value = serde_json::from_slice(
-            &fs::read(node.data.join(PROFILES).join(NAME).join(super::super::delivery_policy::GRANT))
-                .unwrap(),
+            &fs::read(
+                node.data
+                    .join(PROFILES)
+                    .join(NAME)
+                    .join(super::super::delivery_policy::GRANT),
+            )
+            .unwrap(),
         )
         .unwrap();
-        assert_eq!(saved["binding"], format!("{binding:x}"), "the grant stays as evidence");
+        assert_eq!(
+            saved["binding"],
+            format!("{binding:x}"),
+            "the grant stays as evidence"
+        );
         assert_eq!(saved["run"], format!("{run:x}"));
-        assert_eq!(handoff.deliver(late_offer(binding, run)).unwrap(), Answer::Pending);
+        assert_eq!(
+            handoff.deliver(late_offer(binding, run)).unwrap(),
+            Answer::Pending
+        );
         handoff.stopped(run, true).unwrap();
         for path in [OfferPath::Stdin, OfferPath::Hook] {
-            assert!(!handoff.hand_off(run, path, |_| bail!("presented to a fenced run")).unwrap());
+            assert!(
+                !handoff
+                    .hand_off(run, path, |_| bail!("presented to a fenced run"))
+                    .unwrap()
+            );
         }
         assert!(delivery.bind(NAME, run, "c-old").is_err());
     }
@@ -651,12 +738,19 @@ mod tests {
             handoff.open(successor, 0).unwrap();
         });
         some_time();
-        assert!(!replaced.load(Ordering::SeqCst), "the fence and the successor wait for the grant");
+        assert!(
+            !replaced.load(Ordering::SeqCst),
+            "the fence and the successor wait for the grant"
+        );
         paused.release.send(()).unwrap();
         let old = paused.thread.join().unwrap().unwrap();
         replacing.join().unwrap();
         delivery.provision(&child(&node, NAME, successor)).unwrap();
-        assert_eq!(profile(&node, NAME).current().unwrap(), None, "the dead run's grant stays paused");
+        assert_eq!(
+            profile(&node, NAME).current().unwrap(),
+            None,
+            "the dead run's grant stays paused"
+        );
         let new = delivery.bind(NAME, successor, "c-new").unwrap();
         let policy = profile(&node, NAME);
         let current = policy.current().unwrap().unwrap();
@@ -667,13 +761,24 @@ mod tests {
         let offer = late_offer(old, run);
         assert_eq!(handoff.deliver(offer.clone()).unwrap(), Answer::Pending);
         handoff.stopped(run, true).unwrap();
-        assert!(!handoff.hand_off(run, OfferPath::Stdin, |_| bail!("presented to a fenced run")).unwrap());
+        assert!(
+            !handoff
+                .hand_off(run, OfferPath::Stdin, |_| bail!(
+                    "presented to a fenced run"
+                ))
+                .unwrap()
+        );
         assert_eq!(
-            handoff.lookup(old, offer.delivery, true, |_| bail!("never presented")).unwrap(),
+            handoff
+                .lookup(old, offer.delivery, true, |_| bail!("never presented"))
+                .unwrap(),
             Answer::NotSubmitted
         );
         assert!(delivery.bind(NAME, run, "c-old").is_err());
-        assert_eq!(profile(&node, NAME).current().unwrap().unwrap().binding, new);
+        assert_eq!(
+            profile(&node, NAME).current().unwrap().unwrap().binding,
+            new
+        );
     }
 
     /// A run's bind compares against the binding current when the run was
@@ -748,9 +853,17 @@ mod tests {
         delivery.end(NAME, first).unwrap();
         handoff.close(first).unwrap();
         delivery.provision(&child(&node, NAME, second)).unwrap();
-        assert_eq!(profile(&node, NAME).current().unwrap(), None, "the dead run's grant stays paused");
+        assert_eq!(
+            profile(&node, NAME).current().unwrap(),
+            None,
+            "the dead run's grant stays paused"
+        );
         handoff.open(second, 0).unwrap();
-        assert_eq!(profile(&node, NAME).current().unwrap(), None, "custody alone selects nothing");
+        assert_eq!(
+            profile(&node, NAME).current().unwrap(),
+            None,
+            "custody alone selects nothing"
+        );
         let new = delivery.bind(NAME, second, "c-second").unwrap();
         let policy = profile(&node, NAME);
         let current = policy.current().unwrap().unwrap();
@@ -790,7 +903,9 @@ mod tests {
         let node = node();
         let delivery = delivery(&node);
         let (first, later) = (*genid(), *genid());
-        let dir = delivery.provision(&child(&node, "fed-rest", first)).unwrap();
+        let dir = delivery
+            .provision(&child(&node, "fed-rest", first))
+            .unwrap();
         let handoff = Handoff::new(&node.state, "fed-rest");
         handoff.open(first, 0).unwrap();
         let old = delivery.bind("fed-rest", first, "c-first").unwrap();
@@ -799,7 +914,9 @@ mod tests {
         assert_eq!(profile(&node, "fed-rest").current().unwrap(), None);
         assert!(dir.join(super::super::delivery_policy::GRANT).is_file());
         delivery.end("fed-rest", first).unwrap();
-        delivery.provision(&child(&node, "fed-rest", later)).unwrap();
+        delivery
+            .provision(&child(&node, "fed-rest", later))
+            .unwrap();
         handoff.open(later, 0).unwrap();
         let new = delivery.bind("fed-rest", later, "c-later").unwrap();
         let policy = profile(&node, "fed-rest");
