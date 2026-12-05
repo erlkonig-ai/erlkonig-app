@@ -50,7 +50,7 @@ enum Action {
     Lookup,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Acknowledgement {
     Accepted,
     NotSubmitted,

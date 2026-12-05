@@ -523,6 +523,7 @@ pub fn bind_command(args: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -619,12 +620,6 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(p.current().is_err());
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
 
     #[test]
     fn predecessor_authority_requires_same_profile_and_adapter_bytes() {

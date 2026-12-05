@@ -90,6 +90,7 @@ print(json.dumps(ack))
             }))
             .unwrap()
         };
+        let next_run = std::cell::Cell::new(0x10_u128);
         let bind = |name: Option<&str>, conversation: &str, previous: Option<&str>| {
             let mut args: Vec<OsString> = vec![
                 "--data-dir".into(),
@@ -97,10 +98,9 @@ print(json.dumps(ack))
                 "--conversation".into(),
                 conversation.into(),
             ];
-            args.extend([
-                "--run".into(),
-                format!("{:x}", *triblespace::prelude::genid()).into(),
-            ]);
+            let run = next_run.get();
+            next_run.set(run + 1);
+            args.extend(["--run".into(), format!("{run:032x}").into()]);
             if let Some(name) = name {
                 args.extend(["--profile".into(), name.into()]);
             }
@@ -280,34 +280,29 @@ print(json.dumps(ack))
             wait("delivery settled", &|| received(&seed["delivery"]));
             assert!(runtime.status().attention_label().is_none());
         }
-        let ledger = faculties::orient::ledger::DeliveryLedger::open(
-            &data.join("orient"),
-            &layout.bootstrap().pile,
-            triblespace::core::id::Id::from_hex(seed["delivery"]["persona"].as_str().unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        let old = ledger
-            .get(triblespace::core::id::Id::from_hex(original[1].as_str().unwrap()).unwrap())
+        let offer_file = format!("{}.json", original[1].as_str().unwrap());
+        let ledger_path = fs::read_dir(data.join("orient"))
             .unwrap()
-            .unwrap();
-        use faculties::orient::ledger::DeliveryState;
+            .map(|entry| entry.unwrap().path().join(&offer_file))
+            .find(|path| path.is_file())
+            .expect("original durable ledger entry");
+        let old: Value = serde_json::from_slice(&fs::read(ledger_path).unwrap()).unwrap();
         assert_eq!(
-            old.state,
+            old["state"],
             match outcome {
-                "accepted" => DeliveryState::Settled,
-                "withdrawn" => DeliveryState::Withdrawn,
-                _ => DeliveryState::Offered,
+                "accepted" => "settled",
+                "withdrawn" => "withdrawn",
+                _ => "offered",
             }
         );
         if outcome == "withdrawn" {
-            let evidence = old.withdrawal.as_ref().unwrap();
+            let evidence = old["withdrawal"].as_str().unwrap();
             assert!(evidence.contains(original[1].as_str().unwrap()));
             assert!(evidence.contains(original[2].as_str().unwrap()));
             assert!(evidence.contains("predecessor lookup acknowledged not_submitted"));
             assert!(!evidence.contains("SYNTHETIC"));
         } else {
-            assert!(old.withdrawal.is_none());
+            assert!(old.get("withdrawal").is_none());
         }
         let traffic = calls(&data);
         assert!(
@@ -328,7 +323,7 @@ print(json.dumps(ack))
         assert!(!app.tick());
         let view = app.view();
         assert_eq!(
-            view.attention.map(|a| a.label),
+            view.attention.as_ref().map(|a| a.label.as_str()),
             (outcome == "held").then_some("Attention needed")
         );
         let finish = app.runtime.take().unwrap().finish();
@@ -336,7 +331,7 @@ print(json.dumps(ack))
         println!(
             "{}",
             json!({"outcome":outcome,"traffic":traffic,
-            "old_state":format!("{:?}", old.state),"peer_traffic":calls(&peer),"details":view.details})
+            "old_state":old["state"],"peer_traffic":calls(&peer),"details":view.details})
         );
     }
 }
