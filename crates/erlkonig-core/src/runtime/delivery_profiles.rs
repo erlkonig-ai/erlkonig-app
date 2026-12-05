@@ -16,7 +16,9 @@ use tokio::sync::watch;
 use triblespace::core::id::Id;
 
 use super::{
-    codex_delivery, delivery_authority::NodeDeliveryAuthority, delivery_policy::Provisioned,
+    codex_delivery,
+    delivery_authority::NodeDeliveryAuthority,
+    delivery_policy::{Provider, Provisioned},
 };
 use crate::status::Status;
 
@@ -124,7 +126,17 @@ pub(super) fn run(
                     .or_insert_with(|| Worker::start(authority.clone(), policy, binding));
             }
         }
-        problems.extend(workers.values().filter_map(|worker| worker.failure.clone()));
+        problems.extend(workers.values().filter_map(|worker| {
+            let failure = worker.failure.as_ref()?;
+            let provider = match worker.policy.provider {
+                Provider::SpawnAgy => "Spawn Agy",
+                _ => "Codex",
+            };
+            Some(format!(
+                "{provider} delivery stopped for {:x}: {failure}",
+                worker.binding.persona
+            ))
+        }));
         if let Err(error) = channel.revalidate(Duration::from_secs(2)) {
             problems.push(format!("Delivery grant refresh: {error:#}"));
         }

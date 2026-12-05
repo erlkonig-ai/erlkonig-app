@@ -59,9 +59,9 @@ pub struct Status {
     pub mcp_url: Option<String>,
     pub problem: Option<String>,
     pub warnings: Vec<String>,
-    /// Terminal delivery workers do not restart within this owner. Keep their
-    /// original errors until the owner reopens, independently of refreshable
-    /// configuration warnings and the health of other recipients or services.
+    /// Profile and delivery worker errors, independently of configuration
+    /// warnings and the health of other recipients or services. The serialized
+    /// field name is retained for existing status readers.
     pub codex_delivery_problems: Vec<String>,
     pub sync_collections: usize,
     pub maintenance_targets: usize,
@@ -172,7 +172,7 @@ impl Status {
             text.push_str(&format!(" · service diagnostics could not be saved: {problem}"));
         }
         for problem in &self.codex_delivery_problems {
-            text.push_str(&format!(" · Codex delivery stopped: {problem}"));
+            text.push_str(&format!(" · {problem}"));
         }
         text
     }

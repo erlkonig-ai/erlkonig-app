@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 
 use super::{
     delivery_authority::NodeDeliveryAuthority,
-    delivery_policy::{Provisioned, adapter_digest},
+    delivery_policy::{Provider, Provisioned, adapter_digest},
 };
 
 const MAX_REPORT: usize = 2 * 1024 * 1024;
@@ -377,8 +377,9 @@ impl Session<'_> {
             self.adapter
                 .call_before(action, binding, id, report, deadline, predecessor)?;
         ensure!(
-            !predecessor || result != Acknowledgement::Pending,
-            "Codex predecessor returned pending; original claim remains held"
+            result != Acknowledgement::Pending
+                || (self.policy.provider == Provider::SpawnAgy && !predecessor),
+            "unrecognized adapter acknowledgement; delivery remains held"
         );
         self.authorized()?;
         self.check_adapter()?;

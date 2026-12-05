@@ -156,7 +156,11 @@ For `provider: "codex-app-server"`, set `adapter` to an absolute path to the
 trusted provider script and omit `--credential-file` from `delivery-bind`.
 The node sends a fresh durable claim to the adapter's `deliver` operation.
 It confirms receipt only after an acknowledgement names the same delivery
-and binding and includes an accepted native turn ID. A matching `pending`
+and binding and includes an accepted native turn ID. Recovery uses same-binding
+`lookup` for held offers.
+
+For `provider: "spawn-agy"`, provision a trusted Spawn delivery adapter and
+bind the exact conversation and Spawn run with `--run`. A matching `pending`
 acknowledgement leaves the offer in its original ledger and starts a
 sequence of `lookup` calls with a timeout per call and capped backoff. Timely
 pending replies can continue across a long provider turn. Reopening the owner
@@ -174,7 +178,7 @@ lookups leaves predecessor offers held. Changing the signing identity, workspace
 receipt collection, provider, or other local policy requires an explicit new
 grant against the predecessor ID.
 
-A terminal Codex delivery failure raises the ordinary attention indicator and
+A terminal adapter delivery failure raises the ordinary attention indicator and
 keeps its original error in status details while that binding is provisioned.
 Unrelated configuration refreshes and successful delivery to another recipient
 do not clear it. Sync and MCP keep their independent health indicators.

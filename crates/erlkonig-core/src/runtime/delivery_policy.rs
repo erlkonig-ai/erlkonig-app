@@ -21,10 +21,18 @@ const GRANT: &str = "delivery-grant.json";
 const PROFILES: &str = "delivery-profiles";
 const MAX_FILE: usize = 32768;
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Provider {
+    ClaudeChannel,
+    CodexAppServer,
+    SpawnAgy,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
-    provider: String,
+    provider: Provider,
     expected_signer: String,
     workspace: String,
     persona: String,
@@ -117,6 +125,7 @@ fn profile_dir(dir: &Path, name: &str) -> Result<PathBuf> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct Provisioned {
+    pub(super) provider: Provider,
     pub(super) dir: PathBuf,
     digest: [u8; 32],
     pub(super) workspace: Id,
@@ -188,8 +197,9 @@ impl Provisioned {
         let p: Policy = serde_json::from_slice(&bytes).context("invalid local delivery policy")?;
         ensure!(
             matches!(
-                (p.provider.as_str(), &p.adapter),
-                ("claude-channel", None) | ("codex-app-server", Some(_))
+                (p.provider, &p.adapter),
+                (Provider::ClaudeChannel, None)
+                    | (Provider::CodexAppServer | Provider::SpawnAgy, Some(_))
             ) && p.adapter.as_ref().is_none_or(|p| p.is_absolute()),
             "delivery provider and its local adapter must agree"
         );
@@ -225,6 +235,7 @@ impl Provisioned {
             "delivery policy workspace and persona must be 32 lowercase hexadecimal digits"
         );
         Ok(Some(Self {
+            provider: p.provider,
             dir: fs::canonicalize(dir)?,
             digest: Sha256::digest(&*bytes).into(),
             workspace,
@@ -268,7 +279,8 @@ impl Provisioned {
     fn authorized(&self, grant: &Grant) -> Result<bool> {
         Ok(grant.policy_sha256 == hex::encode(self.digest)
             && id(&grant.workspace)? == self.workspace
-            && id(&grant.persona)? == self.persona)
+            && id(&grant.persona)? == self.persona
+            && (self.provider != Provider::SpawnAgy || grant.run.is_some()))
     }
 
     fn grant(&self) -> Result<Option<Grant>> {
@@ -333,10 +345,12 @@ impl Provisioned {
         &self,
         binding: &Binding,
     ) -> Result<(Option<String>, Option<Binding>)> {
-        let Some(grant) = self.adapter_grant(binding.id)? else {
-            // Previously provisioned same-binding recovery remains supported.
+        if self.provider != Provider::SpawnAgy {
             return Ok((None, None));
-        };
+        }
+        let grant = self
+            .adapter_grant(binding.id)?
+            .context("Spawn Agy binding has no adapter attestation")?;
         let predecessor = grant
             .predecessor
             .map(|previous| -> Result<_> {
@@ -371,6 +385,10 @@ impl Provisioned {
         ensure!(
             output.is_some() == self.adapter.is_none(),
             "Claude needs a new credential file; Codex uses node-owned dispatch"
+        );
+        ensure!(
+            self.provider != Provider::SpawnAgy || run.is_some(),
+            "Spawn Agy delivery requires an exact run"
         );
         if let Some(output) = output {
             let parent = output.parent().context("missing credential parent")?;
@@ -422,7 +440,8 @@ impl Provisioned {
             fs::File::open(output.parent().context("missing credential parent")?)?.sync_all()?;
         }
         ensure!(self.active()?, "delivery is paused");
-        if let Some(adapter) = &self.adapter
+        if self.provider == Provider::SpawnAgy
+            && let Some(adapter) = &self.adapter
             && replaces != Some(binding)
         {
             let adapter_sha256 = adapter_digest(adapter)?;
@@ -455,7 +474,7 @@ impl Provisioned {
 
 /// Trusted local launch hook. Prints only the stable binding id for fencing.
 pub fn bind_command(args: &[OsString]) -> Result<()> {
-    let usage = "delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING] (claude-channel requires --credential-file; codex-app-server omits it)";
+    let usage = "delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING] (claude-channel requires --credential-file; both adapters omit it; spawn-agy requires --run)";
     let mut args = args.iter();
     let mut dir = None;
     let mut profile = None;
@@ -606,7 +625,7 @@ mod tests {
         let persona = *genid();
         let signer = [5; 32];
         let policy = serde_json::to_vec(&json!({
-            "provider": "codex-app-server",
+            "provider": "spawn-agy",
             "expected_signer": hex::encode(signer),
             "workspace": format!("{workspace:x}"),
             "persona": format!("{persona:x}"),

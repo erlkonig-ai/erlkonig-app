@@ -84,7 +84,7 @@ print(json.dumps(ack))
             let path = dir.join("orient");
             ensure_private_dir(&path).unwrap();
             serde_json::to_vec(&json!({
-                "provider":"codex-app-server", "expected_signer":seed["node_id"],
+                "provider":"spawn-agy", "expected_signer":seed["node_id"],
                 "workspace":info["workspace"], "persona":info["persona"],
                 "receipt_root":info["receipt_root"], "owner_dir":path,
                 "pause_files":[dir.join("paused")], "adapter":adapter
@@ -98,6 +98,10 @@ print(json.dumps(ack))
                 "--conversation".into(),
                 conversation.into(),
             ];
+            args.extend([
+                "--run".into(),
+                format!("{:x}", *triblespace::prelude::genid()).into(),
+            ]);
             if let Some(name) = name {
                 args.extend(["--profile".into(), name.into()]);
             }
