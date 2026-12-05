@@ -300,6 +300,15 @@ print(json.dumps(ack))
                 _ => DeliveryState::Offered,
             }
         );
+        if outcome == "withdrawn" {
+            let evidence = old.withdrawal.as_ref().unwrap();
+            assert!(evidence.contains(original[1].as_str().unwrap()));
+            assert!(evidence.contains(original[2].as_str().unwrap()));
+            assert!(evidence.contains("predecessor lookup acknowledged not_submitted"));
+            assert!(!evidence.contains("SYNTHETIC"));
+        } else {
+            assert!(old.withdrawal.is_none());
+        }
         let traffic = calls(&data);
         assert!(
             traffic

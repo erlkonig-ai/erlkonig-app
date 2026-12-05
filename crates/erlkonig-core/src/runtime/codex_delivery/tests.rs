@@ -33,6 +33,7 @@ fn entry(binding: &Binding) -> DeliveryEntry {
         report: "News: complete synthetic report π\nsecond line".into(),
         claimed_at: 42,
         state: DeliveryState::Offered,
+        withdrawal: None,
     }
 }
 fn setup() -> (tempfile::TempDir, Binding, DeliveryLedger, DeliveryEntry) {
