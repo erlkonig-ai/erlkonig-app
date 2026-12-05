@@ -67,7 +67,7 @@ else:
     let mut app = App::new(Fake { log: log.clone(), ..Fake::default() }, layout.clone(), Arc::new(AtomicBool::new(false)));
     // This is the ordinary startup worker, without client discovery afterwards.
     app.start();
-    app.runtime = Some(app.startup_task.take().unwrap().join().unwrap());
+    app.runtime = Some(app.startup_task.take().unwrap().join().unwrap().unwrap());
     let wait = |check: &dyn Fn() -> bool| {
         let until = Instant::now() + Duration::from_secs(30);
         while !check() {
@@ -127,7 +127,7 @@ else:
     assert_eq!(joined, REASON, "original join error, not a replaced owner error");
     fs::remove_file(data.join("fail")).unwrap();
     app.start();
-    app.runtime = Some(app.startup_task.take().unwrap().join().unwrap());
+    app.runtime = Some(app.startup_task.take().unwrap().join().unwrap().unwrap());
     wait(&|| receipts(&seed["delivery"]).contains(&seed["delivery"]["event"]));
     wait(&|| app.runtime.as_ref().unwrap().status().node.sync_running);
     let reopened = refresh(&mut app);
