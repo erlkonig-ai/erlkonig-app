@@ -260,7 +260,14 @@ print(json.dumps(ack))
             .is_err()
         );
         write_atomic(&data.join("predecessor-mode"), outcome.as_bytes()).unwrap();
-        bind(None, "replacement", Some(previous)).unwrap();
+        wait(
+            "authorized grant rotation",
+            &|| match bind(None, "replacement", Some(previous)) {
+                Ok(()) => true,
+                Err(error) if error.to_string().contains("another application session") => false,
+                Err(error) => panic!("replacement refused: {error:#}"),
+            },
+        );
         let runtime = app.runtime.as_ref().unwrap();
         if outcome == "held" {
             wait("held attention", &|| {

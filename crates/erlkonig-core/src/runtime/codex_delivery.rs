@@ -4,7 +4,7 @@
 //! per-delivery provider evidence. A held claim is looked up, never submitted
 //! again here, including when a previous process died after turn/start.
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{Read, Write},
     os::{
         fd::AsRawFd,
@@ -363,6 +363,11 @@ impl Session<'_> {
         report: Option<&str>,
         deadline: Instant,
     ) -> Result<Acknowledgement> {
+        // The legacy adapter takes this lock itself. The Spawn adapter owns
+        // its per-offer lock, so the node fences grant rotation at dispatch.
+        let _grant = (self.policy.provider == Provider::SpawnAgy)
+            .then(|| self.grant_lock(deadline))
+            .transpose()?;
         self.authorized()?;
         self.check_adapter()?;
         let predecessor = binding != self.binding;
@@ -405,9 +410,7 @@ impl Session<'_> {
         })
     }
 
-    fn confirm(&self, offered: &Binding, id: Id, withdrawal: Option<&OwnerLock>) -> Result<()> {
-        // Never hold this lock while calling Python: Python owns its final
-        // grant recheck/dispatch lock. Here it serializes rebind with receipt.
+    fn grant_lock(&self, deadline: Instant) -> Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -421,18 +424,21 @@ impl Session<'_> {
                 && metadata.nlink() == 1,
             "Codex grant lock is not a private regular file"
         );
-        let deadline = Instant::now() + ADAPTER_TIMEOUT;
         loop {
             ensure!(
                 !self.adapter.cancel.is_cancelled() && Instant::now() < deadline,
-                "Codex confirmation cancelled or timed out; claim remains held"
+                "delivery grant lock cancelled or timed out; claim remains held"
             );
             match file.try_lock_shared() {
-                Ok(()) => break,
+                Ok(()) => return Ok(file),
                 Err(std::fs::TryLockError::WouldBlock) => thread::sleep(POLL),
                 Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
             }
         }
+    }
+
+    fn confirm(&self, offered: &Binding, id: Id, withdrawal: Option<&OwnerLock>) -> Result<()> {
+        let _grant = self.grant_lock(Instant::now() + ADAPTER_TIMEOUT)?;
         self.authorized()?;
         self.check_adapter()?;
         let (adapter, predecessor) = self.policy.adapter_authority(self.binding)?;
