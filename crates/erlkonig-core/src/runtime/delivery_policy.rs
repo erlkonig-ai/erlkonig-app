@@ -625,6 +625,7 @@ mod tests {
     fn predecessor_authority_requires_same_profile_and_adapter_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.join("adapter.py");
         fs::write(&path, "original adapter").unwrap();
         let workspace = *genid();
@@ -656,6 +657,7 @@ mod tests {
         assert_eq!(predecessor, Some(original));
 
         let moved = tempfile::tempdir().unwrap();
+        fs::set_permissions(moved.path(), fs::Permissions::from_mode(0o700)).unwrap();
         for name in [dir.join(POLICY), dir.join(GRANT)] {
             write_atomic(
                 &moved.path().join(name.file_name().unwrap()),

@@ -14,9 +14,18 @@ fn provisioned_delivery_continues_across_profile_changes_and_replacement() {
     for outcome in ["accepted", "withdrawn", "held"] {
         let fixture = std::env::var_os("ERLKONIG_ACCEPT_FIXTURE").expect("fixture executable");
         let temp = tempfile::tempdir().unwrap();
+        for leaf in ["home", "codex", "claude", "tmp"] {
+            ensure_private_dir(&temp.path().join(leaf)).unwrap();
+        }
         let seeded = Command::new(&fixture)
             .arg(temp.path())
             .arg("--conversation-profiles")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path().join("home"))
+            .env("CODEX_HOME", temp.path().join("codex"))
+            .env("CLAUDE_CONFIG_DIR", temp.path().join("claude"))
+            .env("TMPDIR", temp.path().join("tmp"))
             .output()
             .unwrap();
         assert!(
