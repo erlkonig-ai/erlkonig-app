@@ -77,6 +77,9 @@ pub(super) fn resolve_tool(tool: &str, path: &str) -> Result<PathBuf> {
 /// A committed child the node provisions for.
 pub(super) struct Child<'a> {
     pub(super) name: &'a str,
+    /// The committed run: its bind compares against the binding current
+    /// when it was committed.
+    pub(super) run: Id,
     pub(super) persona: Id,
     pub(super) agy_home: &'a Path,
 }
@@ -284,9 +287,10 @@ mod tests {
         .unwrap()
     }
 
-    fn child<'a>(node: &'a Node, name: &'a str) -> Child<'a> {
+    fn child<'a>(node: &'a Node, name: &'a str, run: Id) -> Child<'a> {
         Child {
             name,
+            run,
             persona: node.persona,
             agy_home: &node.home,
         }
@@ -305,7 +309,7 @@ mod tests {
     fn a_committed_child_is_provisioned_from_what_the_node_holds() {
         let node = node();
         let delivery = delivery(&node);
-        let dir = delivery.provision(&child(&node, "fed-one")).unwrap();
+        let dir = delivery.provision(&child(&node, "fed-one", *genid())).unwrap();
         assert_eq!(dir, node.data.join(PROFILES).join("fed-one"));
         let policy = profile(&node, "fed-one");
         assert_eq!(policy.provider, super::super::delivery_policy::Provider::SpawnAgy);
@@ -324,7 +328,7 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(found, [policy]);
         let before = fs::read(dir.join(POLICY)).unwrap();
-        delivery.provision(&child(&node, "fed-one")).unwrap();
+        delivery.provision(&child(&node, "fed-one", *genid())).unwrap();
         assert_eq!(fs::read(dir.join(POLICY)).unwrap(), before);
         assert_eq!(found[0], profile(&node, "fed-one"), "the same policy digest");
     }
@@ -335,8 +339,8 @@ mod tests {
     fn a_run_in_custody_is_bound_once() {
         let node = node();
         let delivery = delivery(&node);
-        delivery.provision(&child(&node, "fed-bound")).unwrap();
         let run = *genid();
+        delivery.provision(&child(&node, "fed-bound", run)).unwrap();
         Handoff::new(&node.state, "fed-bound").open(run, 0).unwrap();
         let binding = delivery.bind("fed-bound", run, "c-first").unwrap();
         let current = profile(&node, "fed-bound").current().unwrap().unwrap();
@@ -352,8 +356,8 @@ mod tests {
     fn a_run_out_of_custody_is_bound_to_nothing() {
         let node = node();
         let delivery = delivery(&node);
-        delivery.provision(&child(&node, "fed-out")).unwrap();
         let (never, fenced) = (*genid(), *genid());
+        delivery.provision(&child(&node, "fed-out", fenced)).unwrap();
         assert!(delivery.bind("fed-out", never, "c-never").is_err());
         let handoff = Handoff::new(&node.state, "fed-out");
         handoff.open(fenced, 0).unwrap();
@@ -369,13 +373,13 @@ mod tests {
     fn a_successor_replaces_its_fenced_predecessor() {
         let node = node();
         let delivery = delivery(&node);
-        delivery.provision(&child(&node, "fed-next")).unwrap();
-        let handoff = Handoff::new(&node.state, "fed-next");
         let (first, second) = (*genid(), *genid());
+        delivery.provision(&child(&node, "fed-next", first)).unwrap();
+        let handoff = Handoff::new(&node.state, "fed-next");
         handoff.open(first, 0).unwrap();
         let old = delivery.bind("fed-next", first, "c-first").unwrap();
         handoff.close(first).unwrap();
-        delivery.provision(&child(&node, "fed-next")).unwrap();
+        delivery.provision(&child(&node, "fed-next", second)).unwrap();
         handoff.open(second, 0).unwrap();
         let new = delivery.bind("fed-next", second, "c-second").unwrap();
         assert_ne!(new, old);
@@ -400,8 +404,8 @@ mod tests {
     fn a_bind_refused_while_paused_binds_once_resumed() {
         let node = node();
         let delivery = delivery(&node);
-        delivery.provision(&child(&node, "fed-paused")).unwrap();
         let run = *genid();
+        delivery.provision(&child(&node, "fed-paused", run)).unwrap();
         Handoff::new(&node.state, "fed-paused").open(run, 0).unwrap();
         fs::write(node.data.join(PAUSED), "").unwrap();
         assert!(delivery.bind("fed-paused", run, "c-paused").is_err());
@@ -495,9 +499,9 @@ mod tests {
         const NAME: &str = "fed-paused-end";
         let node = node();
         let delivery = Arc::new(delivery(&node));
-        delivery.provision(&child(&node, NAME)).unwrap();
-        let handoff = Handoff::new(&node.state, NAME);
         let run = *genid();
+        delivery.provision(&child(&node, NAME, run)).unwrap();
+        let handoff = Handoff::new(&node.state, NAME);
         handoff.open(run, 0).unwrap();
         let paused = paused_bind(&delivery, NAME, run, "c-old");
         let state = node.state.clone();
@@ -530,9 +534,9 @@ mod tests {
         const NAME: &str = "fed-paused-next";
         let node = node();
         let delivery = Arc::new(delivery(&node));
-        delivery.provision(&child(&node, NAME)).unwrap();
-        let handoff = Handoff::new(&node.state, NAME);
         let (run, successor) = (*genid(), *genid());
+        delivery.provision(&child(&node, NAME, run)).unwrap();
+        let handoff = Handoff::new(&node.state, NAME);
         handoff.open(run, 0).unwrap();
         let paused = paused_bind(&delivery, NAME, run, "c-old");
         let state = node.state.clone();
@@ -546,7 +550,7 @@ mod tests {
         paused.release.send(()).unwrap();
         let old = paused.thread.join().unwrap().unwrap();
         replacing.join().unwrap();
-        delivery.provision(&child(&node, NAME)).unwrap();
+        delivery.provision(&child(&node, NAME, successor)).unwrap();
         let new = delivery.bind(NAME, successor, "c-new").unwrap();
         let policy = profile(&node, NAME);
         let current = policy.current().unwrap().unwrap();
@@ -566,6 +570,46 @@ mod tests {
         assert_eq!(profile(&node, NAME).current().unwrap().unwrap().binding, new);
     }
 
+    /// A run's bind compares against the binding current when the run was
+    /// committed: a grant issued meanwhile by anyone else is never adopted,
+    /// however often the callback is retried, and the run stays unbound.
+    #[test]
+    fn a_bind_never_adopts_a_grant_issued_after_its_run_was_committed() {
+        const NAME: &str = "fed-cas";
+        let node = node();
+        let delivery = delivery(&node);
+        let handoff = Handoff::new(&node.state, NAME);
+        let (first, second) = (*genid(), *genid());
+        delivery.provision(&child(&node, NAME, first)).unwrap();
+        handoff.open(first, 0).unwrap();
+        let old = delivery.bind(NAME, first, "c-first").unwrap();
+        handoff.close(first).unwrap();
+        delivery.provision(&child(&node, NAME, second)).unwrap();
+        handoff.open(second, 0).unwrap();
+        // The trusted launch hook issues another grant meanwhile.
+        let args: Vec<std::ffi::OsString> = vec![
+            "--data-dir".into(),
+            node.data.clone().into_os_string(),
+            "--profile".into(),
+            NAME.into(),
+            "--conversation".into(),
+            "c-other".into(),
+            "--run".into(),
+            format!("{:x}", *genid()).into(),
+            "--replaces".into(),
+            format!("{old:x}").into(),
+        ];
+        super::super::delivery_policy::bind_command(&args).unwrap();
+        let other = profile(&node, NAME).current().unwrap().unwrap();
+        assert_eq!(other.conversation, "c-other");
+        for _ in 0..2 {
+            assert!(delivery.bind(NAME, second, "c-second").is_err());
+        }
+        assert_eq!(profile(&node, NAME).current().unwrap().unwrap(), other);
+        // A run the node never committed binds nothing either.
+        assert!(delivery.bind(NAME, *genid(), "c-stray").is_err());
+    }
+
     /// A zooid that ended with no successor dispatches nothing more, but
     /// its grant stays as evidence; its next context, provisioned again,
     /// binds as its successor.
@@ -573,9 +617,9 @@ mod tests {
     fn retirement_stops_dispatch_and_keeps_the_grant_for_the_next_context() {
         let node = node();
         let delivery = delivery(&node);
-        let dir = delivery.provision(&child(&node, "fed-rest")).unwrap();
-        let handoff = Handoff::new(&node.state, "fed-rest");
         let (first, later) = (*genid(), *genid());
+        let dir = delivery.provision(&child(&node, "fed-rest", first)).unwrap();
+        let handoff = Handoff::new(&node.state, "fed-rest");
         handoff.open(first, 0).unwrap();
         let old = delivery.bind("fed-rest", first, "c-first").unwrap();
         handoff.close(first).unwrap();
@@ -583,7 +627,7 @@ mod tests {
         assert_eq!(profile(&node, "fed-rest").current().unwrap(), None);
         assert!(dir.join(super::super::delivery_policy::GRANT).is_file());
         delivery.retire("fed-rest").unwrap();
-        delivery.provision(&child(&node, "fed-rest")).unwrap();
+        delivery.provision(&child(&node, "fed-rest", later)).unwrap();
         handoff.open(later, 0).unwrap();
         let new = delivery.bind("fed-rest", later, "c-later").unwrap();
         let policy = profile(&node, "fed-rest");
