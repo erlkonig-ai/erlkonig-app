@@ -16,9 +16,9 @@ use std::{
 };
 use triblespace::core::id::{Id, genid};
 
-const POLICY: &str = "delivery-policy.json";
-const GRANT: &str = "delivery-grant.json";
-const PROFILES: &str = "delivery-profiles";
+pub(super) const POLICY: &str = "delivery-policy.json";
+pub(super) const GRANT: &str = "delivery-grant.json";
+pub(super) const PROFILES: &str = "delivery-profiles";
 const MAX_FILE: usize = 32768;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
