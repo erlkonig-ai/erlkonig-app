@@ -12,7 +12,7 @@ use std::{
     sync::{Mutex, MutexGuard, OnceLock},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use triblespace::core::id::Id;
 
 use super::{delivery_authority::DeliveryIdentity, delivery_policy::Provisioned};
@@ -56,6 +56,36 @@ impl ParentedRuns {
     /// process committed for it and still holds custody of its offers;
     /// any other profile selects its current grant.
     pub(super) fn selects(&self, policy: &Provisioned) -> Result<Option<DeliveryIdentity>> {
-        policy.current()
+        let Some(identity) = policy.current()? else {
+            return Ok(None);
+        };
+        if !policy.parented {
+            return Ok(Some(identity));
+        }
+        let (Some(run), Some(name)) = (identity.run, policy.dir.file_name()) else {
+            return Ok(None);
+        };
+        let name = name
+            .to_str()
+            .context("a parented profile's directory is not named by its zooid")?;
+        if self.issued()?.get(name).is_none_or(|issued| issued.run != run) {
+            return Ok(None);
+        }
+        let Some(state_dir) = self.state_dir.get() else {
+            return Ok(None);
+        };
+        Ok((custody(state_dir, name)? == Some(run)).then_some(identity))
     }
+}
+
+/// The run holding custody of `name`'s offers.
+#[cfg(target_os = "linux")]
+fn custody(state_dir: &Path, name: &str) -> Result<Option<Id>> {
+    faculties::spawn::handoff::Handoff::new(state_dir, name).custody()
+}
+
+/// No node parents an agy child here, so no run holds custody.
+#[cfg(not(target_os = "linux"))]
+fn custody(_state_dir: &Path, _name: &str) -> Result<Option<Id>> {
+    Ok(None)
 }
