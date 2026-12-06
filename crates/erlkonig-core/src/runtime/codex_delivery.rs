@@ -397,8 +397,23 @@ fn withdraw_refused(
 /// dispatcher dropped. Any other owner failure is independent of the
 /// refusal and is returned beside it, never discarded.
 fn refusal_outcome<T>(id: Id, withdrawn: Result<()>, owner: Result<T>) -> Result<()> {
-    let _ = (id, owner);
-    withdrawn
+    let owner = match owner {
+        Ok(_) => Ok(()),
+        Err(error) if dropped_acceptance(&error) => Ok(()),
+        Err(error) => Err(error),
+    };
+    match (withdrawn, owner) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(owner)) => Err(owner.context(format!(
+            "the refused first dispatch of {id:x} was withdrawn; the native owner failed \
+             independently"
+        ))),
+        (Err(withdrawn), Ok(())) => Err(withdrawn),
+        (Err(withdrawn), Err(owner)) => Err(anyhow::anyhow!(
+            "withdraw the refused first dispatch of {id:x}: {withdrawn:#}; the native owner \
+             also failed: {owner:#}"
+        )),
+    }
 }
 
 /// Exactly the native owner's failed wait for the acceptance the
