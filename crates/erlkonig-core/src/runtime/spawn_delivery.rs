@@ -659,7 +659,8 @@ mod tests {
     /// grant is published while the run holds custody and is retired before
     /// the fence: no moment has a dead run's grant active. Retired, the
     /// profile selects nothing; an offer that reached the old run anyway is
-    /// never presented to it; a later callback of the old run binds nothing.
+    /// refused before anything is prepared and never presented to it; a
+    /// later callback of the old run binds nothing.
     #[test]
     fn a_paused_bind_holds_off_its_runs_fence_and_a_retired_run_gets_nothing() {
         const NAME: &str = "fed-paused-end";
@@ -712,7 +713,7 @@ mod tests {
         assert_eq!(saved["run"], format!("{run:x}"));
         assert_eq!(
             handoff.deliver(late_offer(binding, run)).unwrap(),
-            Answer::Pending
+            Answer::RefusedBeforePrepare
         );
         handoff.stopped(run, true).unwrap();
         for path in [OfferPath::Stdin, OfferPath::Hook] {
@@ -728,9 +729,9 @@ mod tests {
     /// The old run's callback is paused between its custody check and its
     /// grant; its parent finishes it and the successor takes custody. Both
     /// wait for the old grant, so the successor's binding replaces it and
-    /// names it; an offer to the old binding is withdrawn by the
-    /// predecessor lookup, never presented; a later callback of the old run
-    /// binds nothing.
+    /// names it; an offer to the old binding is refused before anything is
+    /// prepared, so the predecessor lookup finds nothing of it and it is
+    /// never presented; a later callback of the old run binds nothing.
     #[test]
     fn a_successor_waits_for_a_paused_bind_and_replaces_it() {
         const NAME: &str = "fed-paused-next";
@@ -770,7 +771,10 @@ mod tests {
         let predecessor = predecessor.unwrap();
         assert_eq!((predecessor.id, predecessor.run), (old, Some(run)));
         let offer = late_offer(old, run);
-        assert_eq!(handoff.deliver(offer.clone()).unwrap(), Answer::Pending);
+        assert_eq!(
+            handoff.deliver(offer.clone()).unwrap(),
+            Answer::RefusedBeforePrepare
+        );
         handoff.stopped(run, true).unwrap();
         assert!(
             !handoff
@@ -781,9 +785,9 @@ mod tests {
         );
         assert_eq!(
             handoff
-                .lookup(old, offer.delivery, true, |_| bail!("never presented"))
+                .lookup(old, offer.delivery, true, |_| bail!("never prepared"))
                 .unwrap(),
-            Answer::NotSubmitted
+            Answer::Held
         );
         assert!(delivery.bind(NAME, run, "c-old").is_err());
         assert_eq!(
@@ -972,13 +976,15 @@ mod tests {
     }
 
     /// The check is made before the adapter takes the sidecar's lock, so
-    /// a fence landing between the two still lets Faculties' deliver
-    /// prepare an offer for the fenced run. That offer is never handed
-    /// off: it is held, like one prepared while the run was live, until
-    /// the successor's predecessor lookup withdraws it. The app prevents
-    /// its handoff here, not its preparation.
+    /// the run can be fenced between them. A Deliver for a run in the
+    /// sidecar's fence history is refused before anything is prepared and
+    /// writes nothing. Once [`FENCED_KEPT`] later fences have pushed the run
+    /// out of that history, a Deliver is prepared again but never handed
+    /// off, and the successor's predecessor lookup withdraws it: there the
+    /// app prevents its handoff, not its preparation.
     #[test]
-    fn a_fence_after_the_check_prevents_handoff_not_preparation() {
+    fn a_fence_after_the_check_is_refused_and_past_its_history_prevents_handoff() {
+        use faculties::spawn::handoff::FENCED_KEPT;
         const NAME: &str = "fed-check-gap";
         let node = node();
         let delivery = delivery(&node);
@@ -992,11 +998,30 @@ mod tests {
             "the check passes"
         );
         handoff.close(run).unwrap();
+        let sidecar = node.state.join(format!("{NAME}.offer.json"));
+        let before = fs::read(&sidecar).unwrap();
+        let refused = late_offer(binding, run);
+        assert_eq!(
+            handoff.deliver(refused.clone()).unwrap(),
+            Answer::RefusedBeforePrepare,
+            "a fenced run's Deliver is refused"
+        );
+        assert_eq!(fs::read(&sidecar).unwrap(), before, "and writes nothing");
+        assert_eq!(
+            selected(&node.runs, &node, NAME),
+            None,
+            "the next check fails"
+        );
+        for _ in 0..FENCED_KEPT {
+            let other = *genid();
+            handoff.open(other, 0).unwrap();
+            handoff.close(other).unwrap();
+        }
         let offer = late_offer(binding, run);
         assert_eq!(
             handoff.deliver(offer.clone()).unwrap(),
             Answer::Pending,
-            "prepared anyway, after the fence"
+            "prepared once the fence history no longer holds the run"
         );
         handoff.stopped(run, true).unwrap();
         for path in [OfferPath::Stdin, OfferPath::Hook] {
@@ -1012,11 +1037,6 @@ mod tests {
             Answer::Pending,
             "held for the successor"
         );
-        assert_eq!(
-            selected(&node.runs, &node, NAME),
-            None,
-            "the next check fails"
-        );
         delivery.end(NAME, run).unwrap();
         delivery.provision(&child(&node, NAME, next)).unwrap();
         handoff.open(next, 0).unwrap();
@@ -1027,6 +1047,13 @@ mod tests {
                 .unwrap(),
             Answer::NotSubmitted,
             "the successor's predecessor lookup withdraws it"
+        );
+        assert_eq!(
+            handoff
+                .lookup(binding, refused.delivery, true, |_| Ok(String::new()))
+                .unwrap(),
+            Answer::Held,
+            "the refused one was never there: only its owner's refusal withdraws it"
         );
     }
 
