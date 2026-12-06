@@ -403,7 +403,9 @@ fn require_accepted(result: Acknowledgement) -> Result<()> {
             bail!("Codex delivery still pending; original claim remains held")
         }
         Acknowledgement::RefusedBeforePrepare => {
-            bail!("a refusal before preparing outside a first dispatch; original claim remains held")
+            bail!(
+                "a refusal before preparing outside a first dispatch; original claim remains held"
+            )
         }
     }
 }
@@ -736,7 +738,13 @@ pub(super) fn run_binding(
             // The native owner has returned and released the owner lock;
             // its error is only the acceptance the dispatcher dropped.
             let owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
-            return withdraw_refused(&ledger, &owner, binding, id, session.adapter_sha256.as_deref());
+            return withdraw_refused(
+                &ledger,
+                &owner,
+                binding,
+                id,
+                session.adapter_sha256.as_deref(),
+            );
         }
         outcome.map(|_| ())
     })

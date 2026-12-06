@@ -68,7 +68,11 @@ impl ParentedRuns {
         let name = name
             .to_str()
             .context("a parented profile's directory is not named by its zooid")?;
-        if self.issued()?.get(name).is_none_or(|issued| issued.run != run) {
+        if self
+            .issued()?
+            .get(name)
+            .is_none_or(|issued| issued.run != run)
+        {
             return Ok(None);
         }
         let Some(state_dir) = self.state_dir.get() else {

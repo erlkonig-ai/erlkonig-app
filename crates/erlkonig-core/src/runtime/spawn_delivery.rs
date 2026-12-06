@@ -14,8 +14,8 @@
 //! at all. At the run's end, before its fence, the node retires the
 //! profile; only a successor's own bind resumes it, so a dead run's grant
 //! is never active.
-use super::parented_runs::{Issued, ParentedRuns};
 use super::delivery_policy::{GRANT_LOCK, POLICY, PROFILES, Provisioned};
+use super::parented_runs::{Issued, ParentedRuns};
 use crate::{paths::ensure_private_dir, status::write_atomic};
 use anyhow::{Context, Result, bail, ensure};
 use faculties::spawn::handoff::{Handoff, RECIPIENT_FILE};
@@ -953,7 +953,10 @@ mod tests {
         let handoff = Handoff::new(&node.state, NAME);
         handoff.open(run, 0).unwrap();
         let binding = delivery.bind(NAME, run, "c-fenced").unwrap();
-        assert_eq!(selected(&node.runs, &node, NAME), Some((binding, Some(run))));
+        assert_eq!(
+            selected(&node.runs, &node, NAME),
+            Some((binding, Some(run)))
+        );
         handoff.close(run).unwrap();
         assert!(
             profile(&node, NAME).current().unwrap().is_some(),
@@ -984,7 +987,10 @@ mod tests {
         let handoff = Handoff::new(&node.state, NAME);
         handoff.open(run, 0).unwrap();
         let binding = delivery.bind(NAME, run, "c-gap").unwrap();
-        assert!(selected(&node.runs, &node, NAME).is_some(), "the check passes");
+        assert!(
+            selected(&node.runs, &node, NAME).is_some(),
+            "the check passes"
+        );
         handoff.close(run).unwrap();
         let offer = late_offer(binding, run);
         assert_eq!(
@@ -1000,17 +1006,25 @@ mod tests {
             );
         }
         assert_eq!(
-            handoff.lookup(binding, offer.delivery, false, |_| Ok(String::new())).unwrap(),
+            handoff
+                .lookup(binding, offer.delivery, false, |_| Ok(String::new()))
+                .unwrap(),
             Answer::Pending,
             "held for the successor"
         );
-        assert_eq!(selected(&node.runs, &node, NAME), None, "the next check fails");
+        assert_eq!(
+            selected(&node.runs, &node, NAME),
+            None,
+            "the next check fails"
+        );
         delivery.end(NAME, run).unwrap();
         delivery.provision(&child(&node, NAME, next)).unwrap();
         handoff.open(next, 0).unwrap();
         delivery.bind(NAME, next, "c-gap-next").unwrap();
         assert_eq!(
-            handoff.lookup(binding, offer.delivery, true, |_| Ok(String::new())).unwrap(),
+            handoff
+                .lookup(binding, offer.delivery, true, |_| Ok(String::new()))
+                .unwrap(),
             Answer::NotSubmitted,
             "the successor's predecessor lookup withdraws it"
         );
@@ -1112,14 +1126,21 @@ mod tests {
             handoff.open(next, 0).unwrap();
             delivery.bind(name, next, "c-next").unwrap();
             let policy = profile(&node, name);
-            let current = runs.selects(&policy).unwrap().expect("the successor is selected");
+            let current = runs
+                .selects(&policy)
+                .unwrap()
+                .expect("the successor is selected");
             let (_, predecessor) = policy.adapter_authority(&current.into()).unwrap();
             assert_eq!(predecessor.map(|p| p.id), Some(offer.binding));
             let accepted = *name == "fed-was-accepted";
             answers.push(
                 handoff
                     .lookup(offer.binding, offer.delivery, true, |offer| {
-                        Ok(if accepted { presented(offer) } else { String::new() })
+                        Ok(if accepted {
+                            presented(offer)
+                        } else {
+                            String::new()
+                        })
                     })
                     .unwrap()
                     .status(),

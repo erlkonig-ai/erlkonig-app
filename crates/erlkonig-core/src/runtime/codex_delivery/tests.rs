@@ -645,5 +645,15 @@ fn a_refusal_before_preparing_stands_after_its_binding_lost_its_grant() {
         );
     }
     // Nor does a lost grant admit a refusal anywhere but a first Deliver.
-    assert!(answered(refusal, Provider::SpawnAgy, Action::Lookup, false, lost, fine).is_err());
+    assert!(
+        answered(
+            refusal,
+            Provider::SpawnAgy,
+            Action::Lookup,
+            false,
+            lost,
+            fine
+        )
+        .is_err()
+    );
 }
