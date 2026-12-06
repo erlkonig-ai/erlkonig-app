@@ -613,3 +613,37 @@ fn owner_loss_after_a_refusal_leaves_the_claim_held_for_lookup() {
         .is_err()
     );
 }
+
+#[test]
+fn a_refusal_before_preparing_stands_after_its_binding_lost_its_grant() {
+    let lost = || -> Result<()> { bail!("Codex delivery binding is no longer authorized") };
+    let fine = || -> Result<()> { Ok(()) };
+    let refusal = Acknowledgement::RefusedBeforePrepare;
+    let deliver = (Provider::SpawnAgy, Action::Deliver, false);
+    assert_eq!(
+        answered(refusal, deliver.0, deliver.1, deliver.2, lost, fine).unwrap(),
+        refusal
+    );
+    // The adapter identity is still checked after the call.
+    assert!(
+        answered(refusal, deliver.0, deliver.1, deliver.2, fine, || {
+            bail!("Codex adapter identity changed")
+        })
+        .is_err()
+    );
+    // Every other answer needs the binding still authorized.
+    for answer in [
+        Acknowledgement::Accepted,
+        Acknowledgement::Pending,
+        Acknowledgement::NotSubmitted,
+        Acknowledgement::Held,
+    ] {
+        assert!(answered(answer, deliver.0, deliver.1, deliver.2, lost, fine).is_err());
+        assert_eq!(
+            answered(answer, deliver.0, deliver.1, deliver.2, fine, fine).unwrap(),
+            answer
+        );
+    }
+    // Nor does a lost grant admit a refusal anywhere but a first Deliver.
+    assert!(answered(refusal, Provider::SpawnAgy, Action::Lookup, false, lost, fine).is_err());
+}

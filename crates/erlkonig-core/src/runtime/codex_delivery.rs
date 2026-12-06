@@ -344,6 +344,27 @@ fn admissible(
     Ok(())
 }
 
+/// What an adapter call answered, once checked again after it: an
+/// admissible answer from an adapter whose identity is unchanged, for a
+/// binding still authorized. A refusal before preparing stands though the
+/// binding lost its grant during the call: a run's fence meets a dispatch
+/// that way.
+fn answered(
+    result: Acknowledgement,
+    provider: Provider,
+    action: Action,
+    predecessor: bool,
+    authorized: impl FnOnce() -> Result<()>,
+    adapter: impl FnOnce() -> Result<()>,
+) -> Result<Acknowledgement> {
+    admissible(result, provider, action, predecessor)?;
+    if result != Acknowledgement::RefusedBeforePrepare {
+        authorized()?;
+    }
+    adapter()?;
+    Ok(result)
+}
+
 /// Withdraws the offer whose first dispatch the adapter refused before
 /// preparing. That Deliver was the only one this offer ever had: the owner
 /// gives a fresh delivery one Deliver, and pending and recovery look up.
@@ -465,14 +486,14 @@ impl Session<'_> {
         let result =
             self.adapter
                 .call_before(action, binding, id, report, deadline, predecessor)?;
-        admissible(result, self.policy.provider, action, predecessor)?;
-        // A refusal before preparing stands though the binding lost its
-        // grant during the call: a run's fence meets a dispatch that way.
-        if result != Acknowledgement::RefusedBeforePrepare {
-            self.authorized()?;
-        }
-        self.check_adapter()?;
-        Ok(result)
+        answered(
+            result,
+            self.policy.provider,
+            action,
+            predecessor,
+            || self.authorized(),
+            || self.check_adapter(),
+        )
     }
 
     fn resolve(
