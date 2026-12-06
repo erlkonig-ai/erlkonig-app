@@ -56,6 +56,19 @@ enum Acknowledgement {
     NotSubmitted,
     Pending,
     Held,
+    /// The adapter refused this Deliver before preparing an offer: the call
+    /// wrote nothing and nothing it did can be handed off. It does not say
+    /// the delivery was never handed off before; only its first dispatch
+    /// can show that.
+    RefusedBeforePrepare,
+}
+
+/// What the first dispatch of a fresh offer came to: its initial Deliver
+/// refused before preparing, or what the Deliver and its lookups resolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Dispatched {
+    RefusedBeforePrepare,
+    Resolved(Acknowledgement),
 }
 
 #[derive(Serialize)]
@@ -290,6 +303,54 @@ fn resolve_pending(
     Ok(status)
 }
 
+/// The first dispatch of a fresh offer: `initial` is its one Deliver's
+/// answer, tagged here before any lookup, so no lookup's answer can stand
+/// for a refusal before preparing.
+fn first_dispatch(
+    initial: Acknowledgement,
+    cancel: &OwnerCancel,
+    lookup: impl FnMut(Instant) -> Result<Acknowledgement>,
+) -> Result<Dispatched> {
+    Ok(Dispatched::Resolved(resolve_pending(initial, cancel, lookup)?))
+}
+
+/// Which answers an adapter call may give: pending only to a Spawn Agy
+/// call for the current binding, and a refusal before preparing only to
+/// its Deliver.
+fn admissible(
+    result: Acknowledgement,
+    provider: Provider,
+    action: Action,
+    predecessor: bool,
+) -> Result<()> {
+    let spawn_agy = provider == Provider::SpawnAgy && !predecessor;
+    ensure!(
+        match result {
+            Acknowledgement::Pending => spawn_agy,
+            Acknowledgement::RefusedBeforePrepare => false,
+            _ => true,
+        },
+        "unrecognized adapter acknowledgement; delivery remains held"
+    );
+    Ok(())
+}
+
+/// Withdraws the offer whose first dispatch the adapter refused before
+/// preparing. That Deliver was the only one this offer ever had: the owner
+/// gives a fresh delivery one Deliver, and pending and recovery look up.
+/// Losing the owner before this leaves the claim held for lookup; a refusal
+/// is never inferred.
+fn withdraw_refused(
+    ledger: &DeliveryLedger,
+    owner: &OwnerLock,
+    binding: &Binding,
+    id: Id,
+    adapter_sha256: Option<&str>,
+) -> Result<()> {
+    let _ = (ledger, owner, binding, id, adapter_sha256);
+    bail!("a refusal before preparing is not recorded; claim remains held")
+}
+
 fn require_accepted(result: Acknowledgement) -> Result<()> {
     match result {
         Acknowledgement::Accepted => Ok(()),
@@ -299,6 +360,9 @@ fn require_accepted(result: Acknowledgement) -> Result<()> {
         }
         Acknowledgement::Pending => {
             bail!("Codex delivery still pending; original claim remains held")
+        }
+        Acknowledgement::RefusedBeforePrepare => {
+            bail!("a refusal before preparing outside a first dispatch; original claim remains held")
         }
     }
 }
@@ -381,11 +445,7 @@ impl Session<'_> {
         let result =
             self.adapter
                 .call_before(action, binding, id, report, deadline, predecessor)?;
-        ensure!(
-            result != Acknowledgement::Pending
-                || (self.policy.provider == Provider::SpawnAgy && !predecessor),
-            "unrecognized adapter acknowledgement; delivery remains held"
-        );
+        admissible(result, self.policy.provider, action, predecessor)?;
         self.authorized()?;
         self.check_adapter()?;
         Ok(result)
@@ -407,6 +467,21 @@ impl Session<'_> {
         )?;
         resolve_pending(initial, &self.adapter.cancel, |deadline| {
             self.call(Action::Lookup, binding, id, None, deadline)
+        })
+    }
+
+    /// The first dispatch of a fresh offer to this binding: one Deliver,
+    /// then lookups while it is pending.
+    fn deliver(&self, id: Id, report: &str) -> Result<Dispatched> {
+        let initial = self.call(
+            Action::Deliver,
+            self.binding,
+            id,
+            Some(report),
+            Instant::now() + ADAPTER_TIMEOUT,
+        )?;
+        first_dispatch(initial, &self.adapter.cancel, |deadline| {
+            self.call(Action::Lookup, self.binding, id, None, deadline)
         })
     }
 
@@ -490,26 +565,28 @@ impl ClaimedTransport for Transport<'_> {
     }
 }
 
-fn dispatch_pending(pending: Receiver<Pending>, session: &Session<'_>) -> Result<()> {
+/// Dispatches each fresh offer once. Stops with the offer whose first
+/// dispatch was refused before preparing, for its owner to withdraw.
+fn dispatch_pending(pending: Receiver<Pending>, session: &Session<'_>) -> Result<Option<Id>> {
     while !session.adapter.cancel.is_cancelled() {
         let (report, accepted) = match pending.recv_timeout(POLL) {
             Ok(report) => report,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
         };
         session.authorized()?;
-        require_accepted(session.resolve(
-            Action::Deliver,
-            session.binding,
-            report.delivery,
-            Some(&report.report),
-        )?)?;
+        match session.deliver(report.delivery, &report.report)? {
+            // Acceptance is dropped: the native owner stops and its claim
+            // waits for the withdrawal.
+            Dispatched::RefusedBeforePrepare => return Ok(Some(report.delivery)),
+            Dispatched::Resolved(ack) => require_accepted(ack)?,
+        }
         session.confirm(session.binding, report.delivery, None)?;
         // Only a checked adapter acknowledgement AND the original native
         // receipt settlement can release the owner to select another report.
         let _ = accepted.send(());
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn run_binding(
@@ -607,9 +684,15 @@ pub(super) fn run_binding(
         drop(stop);
         // Keep the specific adapter failure (including KnownNotSubmitted)
         // rather than replacing it with the owner's dropped-acceptance error.
-        dispatcher
+        let refused = dispatcher
             .join()
             .map_err(|_| anyhow::anyhow!("Codex dispatch worker panicked"))??;
+        if let Some(id) = refused {
+            // The native owner has returned and released the owner lock;
+            // its error is only the acceptance the dispatcher dropped.
+            let owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
+            return withdraw_refused(&ledger, &owner, binding, id, session.adapter_sha256.as_deref());
+        }
         outcome.map(|_| ())
     })
 }

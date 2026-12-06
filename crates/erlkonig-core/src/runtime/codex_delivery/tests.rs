@@ -480,3 +480,136 @@ fn predecessor_recovery_requires_full_binding_and_original_observer() {
         .is_err()
     );
 }
+
+#[test]
+fn a_refusal_before_preparing_is_an_answer_only_to_a_spawn_agy_deliver() {
+    let b = binding();
+    let id = *genid();
+    let refused = response(&b, id, "refused_before_prepare");
+    assert_eq!(
+        acknowledgement(&serde_json::to_vec(&refused).unwrap(), &b, id).unwrap(),
+        Acknowledgement::RefusedBeforePrepare
+    );
+    let mut with_turn = refused.clone();
+    with_turn["turn"] = json!("t");
+    assert!(acknowledgement(&serde_json::to_vec(&with_turn).unwrap(), &b, id).is_err());
+    let mut foreign = refused.clone();
+    foreign["delivery"] = json!(format!("{:x}", *genid()));
+    assert!(acknowledgement(&serde_json::to_vec(&foreign).unwrap(), &b, id).is_err());
+    let refusal = Acknowledgement::RefusedBeforePrepare;
+    admissible(refusal, Provider::SpawnAgy, Action::Deliver, false).unwrap();
+    for (provider, action, predecessor) in [
+        (Provider::SpawnAgy, Action::Lookup, false),
+        (Provider::SpawnAgy, Action::Lookup, true),
+        (Provider::SpawnAgy, Action::Deliver, true),
+        (Provider::CodexAppServer, Action::Deliver, false),
+        (Provider::ClaudeChannel, Action::Deliver, false),
+    ] {
+        assert!(
+            admissible(refusal, provider, action, predecessor).is_err(),
+            "{provider:?} {action:?} predecessor={predecessor}"
+        );
+    }
+    assert!(require_accepted(refusal).is_err());
+}
+
+#[test]
+fn only_the_initial_deliver_of_a_first_dispatch_is_refused_before_preparing() {
+    let cancel = OwnerCancel::new();
+    assert_eq!(
+        first_dispatch(Acknowledgement::RefusedBeforePrepare, &cancel, |_| {
+            panic!("a refused offer is not looked up")
+        })
+        .unwrap(),
+        Dispatched::RefusedBeforePrepare
+    );
+    // A lookup's answer cannot stand for the first call's.
+    assert!(
+        first_dispatch(Acknowledgement::Pending, &cancel, |_| {
+            Ok(Acknowledgement::RefusedBeforePrepare)
+        })
+        .is_err()
+    );
+    assert_eq!(
+        first_dispatch(Acknowledgement::Pending, &cancel, |_| {
+            Ok(Acknowledgement::Accepted)
+        })
+        .unwrap(),
+        Dispatched::Resolved(Acknowledgement::Accepted)
+    );
+    assert_eq!(
+        first_dispatch(Acknowledgement::NotSubmitted, &cancel, |_| {
+            panic!("a settled answer is not looked up")
+        })
+        .unwrap(),
+        Dispatched::Resolved(Acknowledgement::NotSubmitted)
+    );
+}
+
+#[test]
+fn the_owner_withdraws_a_refused_first_dispatch_with_its_evidence() {
+    let (dir, b, ledger, offered) = setup();
+    let pile = dir.path().join("fixture.pile");
+    let owner = OwnerLock::acquire(dir.path(), &pile, b.persona).unwrap();
+    // Without an attested adapter, or for another binding, it stays held.
+    assert!(withdraw_refused(&ledger, &owner, &b, offered.delivery, None).is_err());
+    assert!(withdraw_refused(&ledger, &owner, &binding(), offered.delivery, Some("ab")).is_err());
+    assert_eq!(ledger.unresolved().unwrap(), [offered.clone()]);
+    withdraw_refused(&ledger, &owner, &b, offered.delivery, Some("ab")).unwrap();
+    assert!(ledger.unresolved().unwrap().is_empty());
+    let withdrawn = ledger.get(offered.delivery).unwrap().unwrap();
+    assert_eq!(withdrawn.state, DeliveryState::Withdrawn);
+    let evidence = withdrawn.withdrawal.unwrap();
+    for part in [
+        "refused_before_prepare".to_owned(),
+        format!("{:x}", b.id),
+        format!("{:x}", offered.delivery),
+        "adapter sha256 ab".to_owned(),
+    ] {
+        assert!(evidence.contains(&part), "{evidence}");
+    }
+}
+
+/// Control: the owner was lost after the refusal and before it withdrew.
+/// The sidecar never held the offer, so the successor's predecessor lookup
+/// answers held, and the claim stays held: a refusal is never inferred.
+#[cfg(target_os = "linux")]
+#[test]
+fn owner_loss_after_a_refusal_leaves_the_claim_held_for_lookup() {
+    use faculties::spawn::handoff::{Answer, Handoff};
+    let (dir, previous, ledger, offered) = setup();
+    let run = *genid();
+    let handoff = Handoff::new(dir.path(), "refused");
+    handoff.open(run, 0).unwrap();
+    handoff.close(run).unwrap();
+    let answer = handoff
+        .lookup(previous.id, offered.delivery, true, |_| {
+            panic!("no offer, no transcript")
+        })
+        .unwrap();
+    assert_eq!(answer, Answer::Held);
+    let mut successor = previous.clone();
+    successor.id = *genid();
+    let pile = dir.path().join("fixture.pile");
+    let _owner = OwnerLock::acquire(dir.path(), &pile, previous.persona).unwrap();
+    let result = recover(&ledger, &successor, Some(&previous), |entry| {
+        assert_eq!(entry, &offered);
+        let ack = match &answer {
+            Answer::Held => Acknowledgement::Held,
+            other => panic!("{other:?}"),
+        };
+        require_accepted(ack)
+    });
+    assert!(result.is_err());
+    assert_eq!(ledger.unresolved().unwrap(), [offered]);
+    // Nor does a lookup that answered a refusal count as one.
+    assert!(
+        admissible(
+            Acknowledgement::RefusedBeforePrepare,
+            Provider::SpawnAgy,
+            Action::Lookup,
+            true
+        )
+        .is_err()
+    );
+}
