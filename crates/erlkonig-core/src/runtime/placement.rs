@@ -161,7 +161,7 @@ pub(super) fn run(
     state: Arc<Mutex<Status>>,
     mut stop: watch::Receiver<bool>,
     mut refresh: watch::Receiver<()>,
-    delivery: Option<PathBuf>,
+    delivery: Option<(PathBuf, Arc<super::parented_runs::ParentedRuns>)>,
     #[cfg(feature = "embedded-drive")] resident_stops: embedded::Stops,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
@@ -188,7 +188,7 @@ pub(super) fn run(
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops);
         #[cfg(target_os = "linux")]
-        let mut hosted_children = hosted::Children::with_delivery(delivery.and_then(|data| {
+        let mut hosted_children = hosted::Children::with_delivery(delivery.and_then(|(data, parented)| {
             let made = (|| -> Result<_> {
                 let (node, workspace) = (node.clone(), provision.workspace);
                 let zooid = super::spawn_delivery::resolve_tool(
@@ -214,6 +214,7 @@ pub(super) fn run(
                                 .context("the zooid workspace has no Orient receipt route")?
                                 .raw)
                         }),
+                        parented,
                     )?,
                 ))
             })();

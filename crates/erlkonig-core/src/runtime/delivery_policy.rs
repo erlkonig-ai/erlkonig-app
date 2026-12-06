@@ -45,6 +45,10 @@ struct Policy {
     pause_files: Vec<PathBuf>,
     #[serde(default)]
     adapter: Option<PathBuf>,
+    /// A Spawn Agy profile the node provisioned for a child it parents:
+    /// selected only for a run this node process committed.
+    #[serde(default)]
+    parented: bool,
 }
 
 fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -152,6 +156,8 @@ pub(super) struct Provisioned {
     pub(super) trusted_habit_root: Option<[u8; 32]>,
     pub(super) owner_dir: PathBuf,
     pub(super) adapter: Option<PathBuf>,
+    /// Provisioned by the node for an agy child it parents.
+    pub(super) parented: bool,
     pause_files: Vec<PathBuf>,
 }
 
@@ -232,6 +238,10 @@ impl Provisioned {
             p.pause_files.iter().all(|p| p.is_absolute()),
             "pause paths must be absolute"
         );
+        ensure!(
+            !p.parented || p.provider == Provider::SpawnAgy,
+            "only a Spawn Agy profile is parented by the node"
+        );
         let mut receipt_root = [0; 32];
         hex::decode_to_slice(&p.receipt_root, &mut receipt_root)?;
         let trusted_habit_root = p
@@ -262,6 +272,7 @@ impl Provisioned {
             trusted_habit_root,
             owner_dir: p.owner_dir,
             adapter: p.adapter,
+            parented: p.parented,
             pause_files: p.pause_files,
         }))
     }

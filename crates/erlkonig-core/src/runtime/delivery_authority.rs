@@ -37,6 +37,8 @@ pub(super) struct NodeDeliveryAuthority {
     launch: Source,
     binding: crate::config::NodeBinding,
     node: super::SharedNode,
+    /// What selects a profile the node parents.
+    parented: Arc<super::parented_runs::ParentedRuns>,
 }
 
 pub(super) enum Source {
@@ -49,12 +51,21 @@ impl NodeDeliveryAuthority {
         launch: Source,
         binding: crate::config::NodeBinding,
         node: super::SharedNode,
+        parented: Arc<super::parented_runs::ParentedRuns>,
     ) -> Self {
         Self {
             launch,
             binding,
             node,
+            parented,
         }
+    }
+
+    /// The binding `policy` selects for dispatch, if any: its current
+    /// grant, and for a profile the node parents only while the run it
+    /// names is committed in this process and holds custody.
+    pub(super) fn selected(&self, policy: &Provisioned) -> Result<Option<DeliveryIdentity>> {
+        self.parented.selects(policy)
     }
 
     pub(super) fn refresh_profiles(&self, policies: Vec<Arc<Provisioned>>) {
@@ -77,8 +88,8 @@ impl NodeDeliveryAuthority {
 
     pub(super) fn authorizes(&self, policy: &Provisioned, binding: &Binding) -> Result<bool> {
         Ok(self.profile(binding).as_deref() == Some(policy)
-            && policy
-                .current()?
+            && self
+                .selected(policy)?
                 .is_some_and(|identity| Binding::from(identity) == *binding))
     }
 }

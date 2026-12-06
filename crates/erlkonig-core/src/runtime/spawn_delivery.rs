@@ -14,6 +14,7 @@
 //! at all. At the run's end, before its fence, the node retires the
 //! profile; only a successor's own bind resumes it, so a dead run's grant
 //! is never active.
+use super::parented_runs::{Issued, ParentedRuns};
 use super::delivery_policy::{GRANT_LOCK, POLICY, PROFILES, Provisioned};
 use crate::{paths::ensure_private_dir, status::write_atomic};
 use anyhow::{Context, Result, bail, ensure};
@@ -24,7 +25,7 @@ use std::{
     fs,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, MutexGuard},
     time::{Duration, Instant},
 };
 use triblespace::core::id::Id;
@@ -43,16 +44,9 @@ pub(super) const PAUSED: &str = "spawn-agy-delivery.paused";
 /// Where the receipt route of the node's zooid workspace is read from.
 pub(super) type ReceiptRoot = Box<dyn Fn() -> Result<[u8; 32]> + Send + Sync>;
 
-/// A run the node committed, and the binding saved at its commit.
-#[derive(Clone, Copy)]
-struct Issued {
-    run: Id,
-    predecessor: Option<Id>,
-}
-
 pub(super) struct SpawnDelivery {
-    /// Each child's committed run, until it ends.
-    issued: Mutex<HashMap<String, Issued>>,
+    /// Each child's committed run, until it ends, shared with selection.
+    runs: Arc<ParentedRuns>,
     data: PathBuf,
     signer: [u8; 32],
     workspace: Id,
@@ -140,13 +134,15 @@ impl SpawnDelivery {
         zooid: &Path,
         state_dir: &Path,
         receipt_root: ReceiptRoot,
+        runs: Arc<ParentedRuns>,
     ) -> Result<Self> {
         ensure!(
             data.is_absolute() && zooid.is_absolute() && state_dir.is_absolute(),
             "node-owned delivery needs absolute paths"
         );
+        runs.serve(state_dir)?;
         Ok(Self {
-            issued: Mutex::default(),
+            runs,
             data: data.to_owned(),
             signer,
             workspace,
@@ -162,9 +158,7 @@ impl SpawnDelivery {
     }
 
     fn issued(&self) -> Result<MutexGuard<'_, HashMap<String, Issued>>> {
-        self.issued
-            .lock()
-            .map_err(|_| anyhow::anyhow!("the node's delivery state is poisoned"))
+        self.runs.issued()
     }
 
     /// The adapter shim: it execs this node's own `zooid delivery-adapter`,
@@ -220,6 +214,7 @@ impl SpawnDelivery {
             "owner_dir": owner,
             "pause_files": [self.data.join(PAUSED), dir.join(RETIRED)],
             "adapter": self.adapter()?,
+            "parented": true,
         }))?;
         let recipient = serde_json::to_vec(&serde_json::json!({
             "zooid": child.name,
@@ -347,6 +342,8 @@ mod tests {
         signer: [u8; 32],
         workspace: Id,
         persona: Id,
+        /// This node process's committed runs.
+        runs: Arc<ParentedRuns>,
     }
 
     fn node() -> Node {
@@ -368,11 +365,17 @@ mod tests {
             signer: [3; 32],
             workspace: *genid(),
             persona: *genid(),
+            runs: Arc::default(),
             _temp: temp,
         }
     }
 
     fn delivery(node: &Node) -> SpawnDelivery {
+        delivery_in(node, node.runs.clone())
+    }
+
+    /// The node's delivery in a process whose committed runs are `runs`.
+    fn delivery_in(node: &Node, runs: Arc<ParentedRuns>) -> SpawnDelivery {
         SpawnDelivery::new(
             &node.data,
             node.signer,
@@ -380,8 +383,16 @@ mod tests {
             &node.zooid,
             &node.state,
             Box::new(|| Ok([7; 32])),
+            runs,
         )
         .unwrap()
+    }
+
+    /// What `runs` selects of `name`'s profile: its binding and run.
+    fn selected(runs: &ParentedRuns, node: &Node, name: &str) -> Option<(Id, Option<Id>)> {
+        runs.selects(&profile(node, name))
+            .unwrap()
+            .map(|identity| (identity.binding, identity.run))
     }
 
     fn child<'a>(node: &'a Node, name: &'a str, run: Id) -> Child<'a> {
@@ -925,5 +936,244 @@ mod tests {
         assert_eq!(predecessor.map(|p| p.id), Some(old));
         assert_ne!(new, old);
         delivery.end("never-provisioned", *genid()).unwrap();
+    }
+
+    /// The feeder fences its own run (its context ended, it despawned or
+    /// it was stopped) before the node drains it and tells its end. In
+    /// that interval the grant is still active on disk, but the node
+    /// selects nothing for a run out of custody, so no new offer is
+    /// dispatched to it.
+    #[test]
+    fn a_run_its_feeder_fenced_selects_nothing_before_its_end() {
+        const NAME: &str = "fed-own-fence";
+        let node = node();
+        let delivery = delivery(&node);
+        let run = *genid();
+        delivery.provision(&child(&node, NAME, run)).unwrap();
+        let handoff = Handoff::new(&node.state, NAME);
+        handoff.open(run, 0).unwrap();
+        let binding = delivery.bind(NAME, run, "c-fenced").unwrap();
+        assert_eq!(selected(&node.runs, &node, NAME), Some((binding, Some(run))));
+        handoff.close(run).unwrap();
+        assert!(
+            profile(&node, NAME).current().unwrap().is_some(),
+            "before its end the grant is still active on disk"
+        );
+        assert_eq!(
+            selected(&node.runs, &node, NAME),
+            None,
+            "a run out of custody is selected for nothing"
+        );
+        delivery.end(NAME, run).unwrap();
+        assert_eq!(selected(&node.runs, &node, NAME), None);
+    }
+
+    /// The check is made before the adapter takes the sidecar's lock, so
+    /// a fence landing between the two still lets Faculties' deliver
+    /// prepare an offer for the fenced run. That offer is never handed
+    /// off: it is held, like one prepared while the run was live, until
+    /// the successor's predecessor lookup withdraws it. The app prevents
+    /// its handoff here, not its preparation.
+    #[test]
+    fn a_fence_after_the_check_prevents_handoff_not_preparation() {
+        const NAME: &str = "fed-check-gap";
+        let node = node();
+        let delivery = delivery(&node);
+        let (run, next) = (*genid(), *genid());
+        delivery.provision(&child(&node, NAME, run)).unwrap();
+        let handoff = Handoff::new(&node.state, NAME);
+        handoff.open(run, 0).unwrap();
+        let binding = delivery.bind(NAME, run, "c-gap").unwrap();
+        assert!(selected(&node.runs, &node, NAME).is_some(), "the check passes");
+        handoff.close(run).unwrap();
+        let offer = late_offer(binding, run);
+        assert_eq!(
+            handoff.deliver(offer.clone()).unwrap(),
+            Answer::Pending,
+            "prepared anyway, after the fence"
+        );
+        handoff.stopped(run, true).unwrap();
+        for path in [OfferPath::Stdin, OfferPath::Hook] {
+            assert!(
+                !handoff.hand_off(run, path, |_| Ok(())).unwrap(),
+                "never handed off by {path:?}"
+            );
+        }
+        assert_eq!(
+            handoff.lookup(binding, offer.delivery, false, |_| Ok(String::new())).unwrap(),
+            Answer::Pending,
+            "held for the successor"
+        );
+        assert_eq!(selected(&node.runs, &node, NAME), None, "the next check fails");
+        delivery.end(NAME, run).unwrap();
+        delivery.provision(&child(&node, NAME, next)).unwrap();
+        handoff.open(next, 0).unwrap();
+        delivery.bind(NAME, next, "c-gap-next").unwrap();
+        assert_eq!(
+            handoff.lookup(binding, offer.delivery, true, |_| Ok(String::new())).unwrap(),
+            Answer::NotSubmitted,
+            "the successor's predecessor lookup withdraws it"
+        );
+    }
+
+    /// The node process was lost while its run held custody and its grant
+    /// was active: the sidecar still names the run live. A new process
+    /// selects nothing for that grant before it recovered its runs (with
+    /// no node-owned delivery at all, or with one that has not recovered
+    /// yet), nor after recovery, nor for the next run until that run binds.
+    #[test]
+    fn a_grant_a_previous_process_left_selects_nothing_until_the_next_run_binds() {
+        const NAME: &str = "fed-restart";
+        let node = node();
+        let (first, next) = (*genid(), *genid());
+        let lost = delivery(&node);
+        lost.provision(&child(&node, NAME, first)).unwrap();
+        let handoff = Handoff::new(&node.state, NAME);
+        handoff.open(first, 0).unwrap();
+        let old = lost.bind(NAME, first, "c-before").unwrap();
+        assert_eq!(selected(&node.runs, &node, NAME), Some((old, Some(first))));
+        drop(lost);
+        assert_eq!(handoff.custody().unwrap(), Some(first), "never fenced");
+        let runs = Arc::new(ParentedRuns::default());
+        assert_eq!(selected(&runs, &node, NAME), None, "no node-owned delivery");
+        let delivery = delivery_in(&node, runs.clone());
+        assert_eq!(selected(&runs, &node, NAME), None, "recovery delayed");
+        delivery.end(NAME, first).unwrap();
+        handoff.close(first).unwrap();
+        assert_eq!(selected(&runs, &node, NAME), None, "recovered");
+        delivery.provision(&child(&node, NAME, next)).unwrap();
+        assert_eq!(selected(&runs, &node, NAME), None, "committed, not bound");
+        handoff.open(next, 0).unwrap();
+        let new = delivery.bind(NAME, next, "c-after").unwrap();
+        assert_eq!(selected(&runs, &node, NAME), Some((new, Some(next))));
+        let policy = profile(&node, NAME);
+        let current = runs.selects(&policy).unwrap().unwrap();
+        let (_, predecessor) = policy.adapter_authority(&current.into()).unwrap();
+        assert_eq!(predecessor.map(|p| p.id), Some(old));
+    }
+
+    /// Across that restart, each delivery the lost run was offered is
+    /// resolved by the successor's predecessor lookup as its evidence
+    /// says: accepted where agy recorded its presentation, withdrawn where
+    /// it was only prepared, held where it was handed off with no record.
+    /// Nothing is stranded selectable and nothing is offered again.
+    #[test]
+    fn the_successor_resolves_a_lost_runs_offers_by_their_evidence() {
+        use faculties::spawn::handoff::{INPUT_HEAD, presented_text};
+        let node = node();
+        let lost = delivery(&node);
+        let cases = [
+            ("fed-was-accepted", OfferPath::Stdin, true),
+            ("fed-was-prepared", OfferPath::Stdin, false),
+            ("fed-was-handed", OfferPath::Hook, false),
+        ];
+        let mut offers = Vec::new();
+        for (name, path, idle) in cases {
+            let run = *genid();
+            lost.provision(&child(&node, name, run)).unwrap();
+            let handoff = Handoff::new(&node.state, name);
+            handoff.open(run, 0).unwrap();
+            let binding = lost.bind(name, run, "c-lost").unwrap();
+            let offer = late_offer(binding, run);
+            assert_eq!(handoff.deliver(offer.clone()).unwrap(), Answer::Pending);
+            if idle {
+                handoff.stopped(run, true).unwrap();
+                assert!(handoff.hand_off(run, path, |_| Ok(())).unwrap());
+            } else if path == OfferPath::Hook {
+                assert!(handoff.hand_off(run, path, |_| Ok(())).unwrap());
+            }
+            offers.push((name, run, offer));
+        }
+        drop(lost);
+        let runs = Arc::new(ParentedRuns::default());
+        let delivery = delivery_in(&node, runs.clone());
+        for (name, run, _) in &offers {
+            assert_eq!(selected(&runs, &node, name), None, "{name} before recovery");
+            delivery.end(name, *run).unwrap();
+            Handoff::new(&node.state, name).close(*run).unwrap();
+        }
+        let presented = |offer: &Offer| {
+            let text = presented_text(offer.delivery, &offer.report);
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"step_index": 4, "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT", "status": "DONE",
+                    "content": format!("{INPUT_HEAD}{}\n\n</USER_REQUEST>",
+                        text.trim_end_matches('\n'))}),
+                serde_json::json!({"step_index": 5, "source": "MODEL",
+                    "type": "PLANNER_RESPONSE", "status": "DONE", "input_tokens": 100}),
+            )
+        };
+        let mut answers = Vec::new();
+        for (name, _, offer) in &offers {
+            let next = *genid();
+            delivery.provision(&child(&node, name, next)).unwrap();
+            let handoff = Handoff::new(&node.state, name);
+            handoff.open(next, 0).unwrap();
+            delivery.bind(name, next, "c-next").unwrap();
+            let policy = profile(&node, name);
+            let current = runs.selects(&policy).unwrap().expect("the successor is selected");
+            let (_, predecessor) = policy.adapter_authority(&current.into()).unwrap();
+            assert_eq!(predecessor.map(|p| p.id), Some(offer.binding));
+            let accepted = *name == "fed-was-accepted";
+            answers.push(
+                handoff
+                    .lookup(offer.binding, offer.delivery, true, |offer| {
+                        Ok(if accepted { presented(offer) } else { String::new() })
+                    })
+                    .unwrap()
+                    .status(),
+            );
+        }
+        assert_eq!(answers, ["accepted", "not_submitted", "held"]);
+    }
+
+    /// Profiles the node does not parent select as before, in a process
+    /// that committed nothing: a Codex window's and a spawn-agy profile a
+    /// launch script bound.
+    #[test]
+    fn profiles_the_node_does_not_parent_select_as_before() {
+        use std::ffi::OsString;
+        let node = node();
+        let runs = ParentedRuns::default();
+        let owner = node.data.join("orient");
+        ensure_private_dir(&owner).unwrap();
+        let adapter = node.data.join("adapter.py");
+        fs::write(&adapter, "# adapter\n").unwrap();
+        let mut found = Vec::new();
+        for (name, provider, run) in [
+            ("codex-window", "codex-app-server", None),
+            ("script-agy", "spawn-agy", Some(*genid())),
+        ] {
+            let dir = node.data.join(PROFILES).join(name);
+            ensure_private_dir(&node.data.join(PROFILES)).unwrap();
+            ensure_private_dir(&dir).unwrap();
+            let policy = serde_json::json!({
+                "provider": provider,
+                "expected_signer": hex::encode(node.signer),
+                "workspace": format!("{:x}", node.workspace),
+                "persona": format!("{:x}", *genid()),
+                "receipt_root": hex::encode([7u8; 32]),
+                "owner_dir": owner,
+                "pause_files": [],
+                "adapter": adapter,
+            });
+            write_atomic(&dir.join(POLICY), &serde_json::to_vec(&policy).unwrap()).unwrap();
+            let mut args: Vec<OsString> = vec![
+                "--data-dir".into(),
+                node.data.clone().into(),
+                "--profile".into(),
+                name.into(),
+                "--conversation".into(),
+                "c-own".into(),
+            ];
+            if let Some(run) = run {
+                args.extend(["--run".into(), format!("{run:x}").into()]);
+            }
+            super::super::delivery_policy::bind_command(&args).unwrap();
+            found.push(selected(&runs, &node, name).map(|(_, run)| run));
+        }
+        assert!(found[0].is_some_and(|run| run.is_none()), "{found:?}");
+        assert!(found[1].is_some_and(|run| run.is_some()), "{found:?}");
     }
 }
