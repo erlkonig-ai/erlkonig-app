@@ -657,3 +657,58 @@ fn a_refusal_before_preparing_stands_after_its_binding_lost_its_grant() {
         .is_err()
     );
 }
+
+/// Control: the refusal's withdrawal never hides an independent failure
+/// of the native owner, only the acceptance the dispatcher dropped.
+#[test]
+fn a_refusal_ends_with_any_independent_owner_failure() {
+    let id = *genid();
+    let dropped = || {
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        drop(sender);
+        let closed = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(receiver)
+            .unwrap_err();
+        anyhow::Error::new(closed)
+            .context("Orient complete report was not accepted for publication")
+    };
+    refusal_outcome(id, Ok(()), Ok(())).unwrap();
+    refusal_outcome(id, Ok(()), Err::<(), _>(dropped())).unwrap();
+    let independent = [
+        anyhow::anyhow!(
+            "Orient operation failed: complete Orient report was not accepted; \
+             settling its selection also failed: frozen selection join failed"
+        ),
+        dropped().context("close the owner's pile"),
+        anyhow::anyhow!("settle frozen Orient selection"),
+    ];
+    for owner in independent {
+        let shown = format!("{owner:#}");
+        let error = refusal_outcome(id, Ok(()), Err::<(), _>(owner)).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains(&shown), "{text}");
+        assert!(text.contains(&format!("{id:x} was withdrawn")), "{text}");
+    }
+    let error = refusal_outcome(id, Err(anyhow::anyhow!("ledger busy")), Ok(())).unwrap_err();
+    assert_eq!(format!("{error:#}"), "ledger busy");
+    let error = refusal_outcome(
+        id,
+        Err(anyhow::anyhow!("ledger busy")),
+        Err::<(), _>(anyhow::anyhow!("settle frozen Orient selection")),
+    )
+    .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("ledger busy") && text.contains("settle frozen Orient selection"),
+        "{text}"
+    );
+    let error = refusal_outcome(
+        id,
+        Err(anyhow::anyhow!("ledger busy")),
+        Err::<(), _>(dropped()),
+    )
+    .unwrap_err();
+    assert_eq!(format!("{error:#}"), "ledger busy");
+}

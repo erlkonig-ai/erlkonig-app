@@ -392,6 +392,28 @@ fn withdraw_refused(
     )
 }
 
+/// How a binding whose first dispatch was refused ends: the withdrawal,
+/// and the native owner's own end, which must be only the acceptance the
+/// dispatcher dropped. Any other owner failure is independent of the
+/// refusal and is returned beside it, never discarded.
+fn refusal_outcome<T>(id: Id, withdrawn: Result<()>, owner: Result<T>) -> Result<()> {
+    let _ = (id, owner);
+    withdrawn
+}
+
+/// Exactly the native owner's failed wait for the acceptance the
+/// dispatcher dropped: that context directly over the closed channel and
+/// nothing else, so no context naming another failure passes as it.
+fn dropped_acceptance(error: &anyhow::Error) -> bool {
+    let mut chain = error.chain();
+    matches!(
+        (chain.next(), chain.next(), chain.next()),
+        (Some(context), Some(cause), None)
+            if context.to_string() == "Orient complete report was not accepted for publication"
+                && cause.is::<tokio::sync::oneshot::error::RecvError>()
+    )
+}
+
 fn require_accepted(result: Acknowledgement) -> Result<()> {
     match result {
         Acknowledgement::Accepted => Ok(()),
@@ -735,16 +757,19 @@ pub(super) fn run_binding(
             .join()
             .map_err(|_| anyhow::anyhow!("Codex dispatch worker panicked"))??;
         if let Some(id) = refused {
-            // The native owner has returned and released the owner lock;
-            // its error is only the acceptance the dispatcher dropped.
-            let owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
-            return withdraw_refused(
-                &ledger,
-                &owner,
-                binding,
-                id,
-                session.adapter_sha256.as_deref(),
-            );
+            // The native owner has returned and released the owner lock.
+            let withdrawn =
+                OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)
+                    .and_then(|owner| {
+                        withdraw_refused(
+                            &ledger,
+                            &owner,
+                            binding,
+                            id,
+                            session.adapter_sha256.as_deref(),
+                        )
+                    });
+            return refusal_outcome(id, withdrawn, outcome);
         }
         outcome.map(|_| ())
     })

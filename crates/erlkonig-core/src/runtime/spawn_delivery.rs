@@ -1224,4 +1224,288 @@ mod tests {
         assert!(found[0].is_some_and(|run| run.is_none()), "{found:?}");
         assert!(found[1].is_some_and(|run| run.is_some()), "{found:?}");
     }
+
+    /// The first dispatch of a fresh offer is refused before preparing
+    /// because its run was fenced during the adapter call. The node
+    /// withdraws that offer under its own binding, the run's binding ends
+    /// cleanly (its owner stopped on the acceptance it dropped, nothing
+    /// else), and the successor's binding is offered the same news under a
+    /// new delivery ID, presented once and settled as usual.
+    #[test]
+    fn a_refused_first_dispatch_is_withdrawn_and_its_news_reaches_the_successor_once() {
+        use super::super::{
+            codex_delivery,
+            delivery_authority::{NodeDeliveryAuthority, Source},
+        };
+        use crate::{config::NodeBinding, init, node_store::NodeStore, paths::Layout};
+        use faculties::{
+            mcp::delivery::Binding,
+            orient::{
+                delivery::OwnerCancel,
+                ledger::{DeliveryLedger, DeliveryState},
+            },
+            schemas,
+        };
+        use std::{
+            sync::Mutex,
+            time::{Duration, Instant},
+        };
+        use triblespace::{
+            core::{
+                collection::{CollectionSnapshotExt, CollectionStoreExt},
+                repo::SnapshotSource,
+            },
+            prelude::*,
+        };
+        const NAME: &str = "fed-refused";
+        const BODY: &str = "synthetic news for a refused first dispatch";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let layout = Layout::new(root.join("node"));
+        fs::create_dir(&layout.dir).unwrap();
+        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        let mut store = NodeStore::open(&layout.default_pile(), signer.clone()).unwrap();
+        let policy = faculties::collection_names::private_policy(signer.verifying_key());
+        let mut workspace = crate::workspace::Workspace::new("scratch refused");
+        for (role, label) in faculties::collection_names::table() {
+            let source = store
+                .pile
+                .collection(&format!("scratch {label}"), policy.clone())
+                .unwrap();
+            workspace.routes.insert(role, source.handle());
+        }
+        let (persona, sender) = (*genid(), *genid());
+        let people =
+            triblespace::core::collection::Collection::<blobencodings::SimpleArchive>::open(
+                &store.pile.snapshot().unwrap(),
+                workspace.routes[&schemas::relations::DEFAULT_SCOPE_ID],
+            )
+            .unwrap();
+        for (person, label) in [(persona, "scratch recipient"), (sender, "scratch sender")] {
+            let (facts, _, _) = faculties::relations::person_fragment(
+                person,
+                faculties::relations::ProfileInput {
+                    label: label.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            store.pile.commit(people, &signer, facts).unwrap();
+        }
+        let messages =
+            triblespace::core::collection::Collection::<blobencodings::SimpleArchive>::open(
+                &store.pile.snapshot().unwrap(),
+                workspace.routes[&schemas::message::DEFAULT_SCOPE_ID],
+            )
+            .unwrap();
+        let (facts, event) = faculties::message::message_fragment(
+            sender,
+            &faculties::message::Recipient::Person(persona),
+            BODY,
+            faculties::clock::point_now().unwrap(),
+        );
+        store.pile.commit(messages, &signer, facts).unwrap();
+        let view = store.config().unwrap();
+        workspace.id = store.put_workspace(&view, &workspace).unwrap();
+        let receipts = workspace.routes[&faculties::schemas::orient::RECEIPTS_SCOPE_ID].raw;
+        let shared = Arc::new(Mutex::new(Some(store)));
+        let binding = NodeBinding {
+            pile: layout.default_pile(),
+            key: layout.bootstrap().key,
+            signer: signer.verifying_key().to_bytes(),
+        };
+
+        // The node's zooid, scripted: its first Deliver waits inside the
+        // call until the test has fenced the run, then refuses before
+        // preparing; later Delivers are accepted. Every call is recorded.
+        let (state, tools, control) =
+            (root.join("state"), root.join("tools"), root.join("adapter"));
+        for dir in [&state, &tools, &control] {
+            ensure_private_dir(dir).unwrap();
+        }
+        let zooid = tools.join("zooid");
+        fs::write(
+            &zooid,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+control = pathlib.Path({control:?})
+action, request = sys.argv[2], json.load(sys.stdin)
+calls = control / "calls"
+before = calls.read_text().splitlines() if calls.exists() else []
+with calls.open("a") as log:
+    log.write(json.dumps(dict(action=action, delivery=request["delivery"],
+        binding=request["binding"], report=request.get("report"),
+        predecessor=request.get("predecessor"))) + "\n")
+answer = dict(delivery=request["delivery"], binding=request["binding"])
+delivers = [c for c in map(json.loads, before) if c["action"] == "deliver"]
+if action == "deliver" and not delivers:
+    (control / "in-call").write_text(request["delivery"])
+    end = time.time() + 20
+    while not (control / "fenced").exists():
+        if time.time() > end:
+            sys.exit(3)
+        time.sleep(0.02)
+    answer.update(status="refused_before_prepare", turn=None)
+elif action == "deliver":
+    answer.update(status="accepted", turn="c-next:1")
+else:
+    accepted = [c["delivery"] for c in delivers[1:]]
+    if request["delivery"] in accepted:
+        answer.update(status="accepted", turn="c-next:1")
+    else:
+        answer.update(status="held", turn=None)
+print(json.dumps(answer))
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&zooid, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let runs = Arc::new(ParentedRuns::default());
+        let delivery = SpawnDelivery::new(
+            &layout.dir,
+            binding.signer,
+            workspace.id,
+            &zooid,
+            &state,
+            Box::new(move || Ok(receipts)),
+            runs.clone(),
+        )
+        .unwrap();
+        let authority = NodeDeliveryAuthority::new(
+            Source::Provisioned(Mutex::new(Vec::new())),
+            binding.clone(),
+            shared.clone(),
+            runs.clone(),
+        );
+        let home = root.join("home").join("agy");
+        let child = |run| Child {
+            name: NAME,
+            run,
+            persona,
+            agy_home: &home,
+        };
+        let load = || {
+            Provisioned::load(&layout.dir.join(PROFILES).join(NAME), Some(binding.signer))
+                .unwrap()
+                .unwrap()
+        };
+        let calls = || -> Vec<serde_json::Value> {
+            fs::read_to_string(control.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < end, "waited 30 s for {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // The run binds, and its binding's owner offers the news.
+        let handoff = Handoff::new(&state, NAME);
+        let (run, next) = (*genid(), *genid());
+        delivery.provision(&child(run)).unwrap();
+        handoff.open(run, 0).unwrap();
+        let old = delivery.bind(NAME, run, "c-old").unwrap();
+        let policy = Arc::new(load());
+        authority.refresh_profiles(vec![policy.clone()]);
+        let first = Binding::from(policy.current().unwrap().unwrap());
+        assert_eq!(first.id, old);
+        let ended = std::thread::scope(|scope| {
+            let owner = scope.spawn(|| {
+                codex_delivery::run_binding(&authority, &policy, &first, OwnerCancel::new())
+            });
+            // Its feeder fences the run while the adapter call is under way;
+            // the parent ends it later, as finish_ready does.
+            wait("the first Deliver", &|| control.join("in-call").exists());
+            handoff.close(run).unwrap();
+            fs::write(control.join("fenced"), []).unwrap();
+            owner.join().unwrap()
+        });
+        ended.expect("the owner stopped only on the acceptance it dropped");
+        delivery.end(NAME, run).unwrap();
+        let refused = Id::from_hex(&fs::read_to_string(control.join("in-call")).unwrap()).unwrap();
+        let ledger =
+            DeliveryLedger::open(&policy.owner_dir, &layout.default_pile(), persona).unwrap();
+        let withdrawn = ledger.get(refused).unwrap().unwrap();
+        assert_eq!(withdrawn.state, DeliveryState::Withdrawn);
+        assert_eq!(withdrawn.binding, first, "under its own binding");
+        assert!(
+            withdrawn
+                .withdrawal
+                .as_deref()
+                .is_some_and(|why| why.contains("refused_before_prepare")),
+            "{withdrawn:?}"
+        );
+        assert!(ledger.unresolved().unwrap().is_empty());
+
+        // The successor binds; its owner is offered the same news anew.
+        delivery.provision(&child(next)).unwrap();
+        handoff.open(next, 0).unwrap();
+        let new = delivery.bind(NAME, next, "c-next").unwrap();
+        let policy = Arc::new(load());
+        authority.refresh_profiles(vec![policy.clone()]);
+        let second = Binding::from(policy.current().unwrap().unwrap());
+        assert_eq!(second.id, new);
+        let cancel = OwnerCancel::new();
+        let settled = |ledger: &DeliveryLedger| {
+            ledger
+                .entries()
+                .unwrap()
+                .into_iter()
+                .filter(|entry| entry.state == DeliveryState::Settled)
+                .collect::<Vec<_>>()
+        };
+        let ended = std::thread::scope(|scope| {
+            let owner = scope.spawn(|| {
+                codex_delivery::run_binding(&authority, &policy, &second, cancel.clone())
+            });
+            wait("the successor's settlement", &|| {
+                !settled(&ledger).is_empty()
+            });
+            // Long enough for the owner to offer it again, were it unsettled.
+            std::thread::sleep(Duration::from_secs(2));
+            cancel.cancel();
+            owner.join().unwrap()
+        });
+        ended.expect("the successor's owner stops cleanly");
+
+        let calls = calls();
+        let delivers: Vec<_> = calls.iter().filter(|c| c["action"] == "deliver").collect();
+        assert_eq!(delivers.len(), 2, "one Deliver per offer: {calls:#?}");
+        assert_eq!(delivers[0]["delivery"], format!("{refused:x}"));
+        assert_eq!(delivers[0]["binding"], format!("{old:x}"));
+        assert_eq!(delivers[1]["binding"], format!("{new:x}"));
+        assert_ne!(
+            delivers[1]["delivery"], delivers[0]["delivery"],
+            "a new delivery ID"
+        );
+        for deliver in &delivers {
+            assert!(
+                deliver["report"].as_str().is_some_and(|r| r.contains(BODY)),
+                "{deliver}"
+            );
+        }
+        let settled = settled(&ledger);
+        assert_eq!(settled.len(), 1, "presented exactly once");
+        assert_eq!(
+            format!("{:x}", settled[0].delivery),
+            delivers[1]["delivery"]
+        );
+        assert_eq!(settled[0].binding, second);
+        assert_eq!(
+            settled[0].claim.events, withdrawn.claim.events,
+            "the same news"
+        );
+        assert!(settled[0].claim.events.contains(&event));
+        assert_eq!(ledger.entries().unwrap().len(), 2);
+        assert!(ledger.unresolved().unwrap().is_empty());
+        drop(authority);
+        let store = shared.lock().unwrap().take().unwrap();
+        store.close().unwrap();
+    }
 }
