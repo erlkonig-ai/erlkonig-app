@@ -145,6 +145,7 @@ fn acknowledgement(bytes: &[u8], binding: &Binding, delivery: Id) -> Result<Ackn
         ("not_submitted", None) => Ok(Acknowledgement::NotSubmitted),
         ("pending", None) => Ok(Acknowledgement::Pending),
         ("held" | "refused", None) => Ok(Acknowledgement::Held),
+        ("refused_before_prepare", None) => Ok(Acknowledgement::RefusedBeforePrepare),
         _ => bail!("unrecognized Codex acknowledgement; delivery remains held"),
     }
 }
@@ -311,7 +312,15 @@ fn first_dispatch(
     cancel: &OwnerCancel,
     lookup: impl FnMut(Instant) -> Result<Acknowledgement>,
 ) -> Result<Dispatched> {
-    Ok(Dispatched::Resolved(resolve_pending(initial, cancel, lookup)?))
+    if initial == Acknowledgement::RefusedBeforePrepare {
+        return Ok(Dispatched::RefusedBeforePrepare);
+    }
+    let resolved = resolve_pending(initial, cancel, lookup)?;
+    ensure!(
+        resolved != Acknowledgement::RefusedBeforePrepare,
+        "a lookup cannot refuse before preparing; original claim remains held"
+    );
+    Ok(Dispatched::Resolved(resolved))
 }
 
 /// Which answers an adapter call may give: pending only to a Spawn Agy
@@ -327,7 +336,7 @@ fn admissible(
     ensure!(
         match result {
             Acknowledgement::Pending => spawn_agy,
-            Acknowledgement::RefusedBeforePrepare => false,
+            Acknowledgement::RefusedBeforePrepare => spawn_agy && action == Action::Deliver,
             _ => true,
         },
         "unrecognized adapter acknowledgement; delivery remains held"
@@ -347,8 +356,19 @@ fn withdraw_refused(
     id: Id,
     adapter_sha256: Option<&str>,
 ) -> Result<()> {
-    let _ = (ledger, owner, binding, id, adapter_sha256);
-    bail!("a refusal before preparing is not recorded; claim remains held")
+    let hash = adapter_sha256.context(
+        "a refusal before preparing is recorded only from an attested adapter; claim remains held",
+    )?;
+    ledger.withdraw(
+        owner,
+        binding,
+        id,
+        &format!(
+            "first dispatch refused before preparing (refused_before_prepare) for binding {:x}, \
+             delivery {id:x}, adapter sha256 {hash}",
+            binding.id
+        ),
+    )
 }
 
 fn require_accepted(result: Acknowledgement) -> Result<()> {
@@ -446,7 +466,11 @@ impl Session<'_> {
             self.adapter
                 .call_before(action, binding, id, report, deadline, predecessor)?;
         admissible(result, self.policy.provider, action, predecessor)?;
-        self.authorized()?;
+        // A refusal before preparing stands though the binding lost its
+        // grant during the call: a run's fence meets a dispatch that way.
+        if result != Acknowledgement::RefusedBeforePrepare {
+            self.authorized()?;
+        }
         self.check_adapter()?;
         Ok(result)
     }
