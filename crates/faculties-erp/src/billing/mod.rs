@@ -753,6 +753,44 @@ fn read_time_entry(
     })
 }
 
+fn is_hourly_unit(unit: &str) -> bool {
+    matches!(
+        unit.trim().to_ascii_lowercase().as_str(),
+        "std" | "std." | "stunde" | "stunden" | "h" | "hr" | "hrs" | "hour" | "hours"
+    )
+}
+
+/// Connected component of `start` under `metadata::supersedes` among entities of `kind`.
+fn supersedes_lineage(facts: &TribleSet, start: Id, kind: Id) -> BTreeSet<Id> {
+    let mut visited = BTreeSet::new();
+    let mut queue = vec![start];
+    visited.insert(start);
+    while let Some(cur) = queue.pop() {
+        for prev in find!(
+            p: Id,
+            pattern!(facts, [
+                { cur @ metadata::tag: kind, metadata::supersedes: ?p },
+                { ?p @ metadata::tag: kind },
+            ])
+        ) {
+            if visited.insert(prev) {
+                queue.push(prev);
+            }
+        }
+        for next in find!(
+            n: Id,
+            pattern!(facts, [
+                { ?n @ metadata::tag: kind, metadata::supersedes: cur },
+            ])
+        ) {
+            if visited.insert(next) {
+                queue.push(next);
+            }
+        }
+    }
+    visited
+}
+
 fn active_drafts_referencing_time(
     facts: &TribleSet,
     project_id: Id,
@@ -769,9 +807,11 @@ fn active_drafts_referencing_time(
             continue;
         }
         for tid in find!(t: Id, pattern!(facts, [{ d @ draft_source_time: ?t }])) {
-            let entry = map.entry(tid).or_default();
-            if !entry.contains(&d) {
-                entry.push(d);
+            for member in supersedes_lineage(facts, tid, KIND_TIME_RECORD) {
+                let entry = map.entry(member).or_default();
+                if !entry.contains(&d) {
+                    entry.push(d);
+                }
             }
         }
     }
@@ -779,6 +819,51 @@ fn active_drafts_referencing_time(
         v.sort();
     }
     map
+}
+
+fn active_drafts_referencing_fixed_quotes(
+    facts: &TribleSet,
+    project_id: Id,
+    ignored_drafts: &BTreeSet<Id>,
+) -> (BTreeMap<Id, Vec<Id>>, BTreeMap<Id, Vec<Id>>) {
+    let mut by_line: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    let mut by_quote: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    let drafts: Vec<Id> = find!(
+        d: Id,
+        pattern!(facts, [{ ?d @ metadata::tag: KIND_INVOICE_DRAFT, sales::project: project_id }])
+    )
+    .collect();
+    for d in drafts {
+        if ignored_drafts.contains(&d) || is_superseded(facts, d, KIND_INVOICE_DRAFT) {
+            continue;
+        }
+        for ql in find!(
+            ql: Id,
+            pattern!(facts, [
+                { _?dl @ metadata::tag: KIND_DRAFT_LINE, line::document: d, billing_mode: BILLING_FIXED, quote_line: ?ql }
+            ])
+        ) {
+            let entry = by_line.entry(ql).or_default();
+            if !entry.contains(&d) {
+                entry.push(d);
+            }
+            for qid in find!(q: Id, pattern!(facts, [{ ql @ metadata::tag: KIND_QUOTE_LINE, line::document: ?q }])) {
+                for qmember in supersedes_lineage(facts, qid, KIND_QUOTE) {
+                    let qentry = by_quote.entry(qmember).or_default();
+                    if !qentry.contains(&d) {
+                        qentry.push(d);
+                    }
+                }
+            }
+        }
+    }
+    for v in by_line.values_mut() {
+        v.sort();
+    }
+    for v in by_quote.values_mut() {
+        v.sort();
+    }
+    (by_line, by_quote)
 }
 
 fn read_draft_view(
@@ -919,7 +1004,7 @@ fn read_draft_view(
             }
         }
         for ql in qlines {
-            if ql.mode == BillingMode::TimeAndMaterials {
+            if ql.mode == BillingMode::TimeAndMaterials && is_hourly_unit(&ql.unit) {
                 let (draft_hrs, draft_net) = billed_by_qline
                     .get(&ql.id)
                     .copied()
@@ -1311,6 +1396,8 @@ impl Billing {
             let superseded_set: BTreeSet<Id> = input.supersedes.iter().copied().collect();
             let already_drafted =
                 active_drafts_referencing_time(facts, input.project, &superseded_set);
+            let (already_drafted_fixed_lines, already_drafted_fixed_quotes) =
+                active_drafts_referencing_fixed_quotes(facts, input.project, &superseded_set);
 
             let selected_time_ids: Vec<Id> = match &input.time_entries {
                 Some(explicit) => {
@@ -1333,7 +1420,7 @@ impl Billing {
                         if let Some(existing) = already_drafted.get(&tid) {
                             let existing_hex: Vec<String> = existing.iter().map(|d| hex(*d)).collect();
                             bail!(
-                                "time entry {:X} is already included in active draft(s) {}; supersede those draft(s) to re-draft",
+                                "time entry {:X} (or another version in its supersedes lineage) is already included in active draft(s) {}; supersede those draft(s) to re-draft",
                                 tid,
                                 existing_hex.join(", ")
                             );
@@ -1365,8 +1452,31 @@ impl Billing {
             let mut specs: Vec<DraftLineSpec> = Vec::new();
 
             if input.include_fixed_quote_lines {
+                if let Some(qid) = input.quote {
+                    let has_fixed = ordered_quote_lines
+                        .iter()
+                        .any(|ql| ql.mode == BillingMode::Fixed);
+                    if has_fixed {
+                        if let Some(existing) = already_drafted_fixed_quotes.get(&qid) {
+                            let existing_hex: Vec<String> = existing.iter().map(|d| hex(*d)).collect();
+                            bail!(
+                                "fixed quote line(s) from quote {:X} (or its supersedes lineage) are already included in active draft(s) {}; supersede those draft(s) to re-draft",
+                                qid,
+                                existing_hex.join(", ")
+                            );
+                        }
+                    }
+                }
                 for ql in &ordered_quote_lines {
                     if ql.mode == BillingMode::Fixed {
+                        if let Some(existing) = already_drafted_fixed_lines.get(&ql.id) {
+                            let existing_hex: Vec<String> = existing.iter().map(|d| hex(*d)).collect();
+                            bail!(
+                                "fixed quote line {:X} is already included in active draft(s) {}; supersede those draft(s) to re-draft",
+                                ql.id,
+                                existing_hex.join(", ")
+                            );
+                        }
                         specs.push(DraftLineSpec {
                             description: ql.description.clone(),
                             mode: BillingMode::Fixed,
@@ -1424,14 +1534,26 @@ impl Billing {
                         tid,
                         ql.id
                     );
-                    let rate = rec.hourly_rate.unwrap_or(ql.unit_price);
+                    let (rate, billed_unit) = match rec.hourly_rate {
+                        Some(override_rate) => (override_rate, "Std.".to_owned()),
+                        None => {
+                            ensure!(
+                                is_hourly_unit(&ql.unit),
+                                "time entry {:X} books hours against quote line {:X} whose unit is {:?} (not an hourly unit); refusing to multiply hours by a non-hourly unit rate without an explicit hourly_rate_eur",
+                                tid,
+                                ql.id,
+                                ql.unit
+                            );
+                            (ql.unit_price, ql.unit)
+                        }
+                    };
                     (
                         Some(ql.position),
                         rate,
                         ql.tax_rate,
                         ql.discount,
                         ql.description,
-                        ql.unit,
+                        billed_unit,
                     )
                 } else {
                     let rate = rec.hourly_rate.with_context(|| {

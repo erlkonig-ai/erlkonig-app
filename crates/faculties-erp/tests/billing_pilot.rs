@@ -426,3 +426,295 @@ fn exact_rationals_discounts_mixed_vat_and_refusals_behave_honestly() {
         "expected contradictory unit_price error, got {err_conflict:#}"
     );
 }
+
+#[test]
+fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_guarded() {
+    let h = Harness::new();
+    let actor = genid().id;
+    let worker = genid().id;
+
+    let proj = h
+        .billing
+        .add_project(NewProject {
+            title: "Review Guards Fixture".into(),
+            customer_label: "Guard Beispiel GmbH".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let project_id = id_from_hex(&proj.project);
+
+    let quote = h
+        .billing
+        .add_quote(NewQuote {
+            project: project_id,
+            quote_date: "2026-11-01".into(),
+            label: Some("Quote v1".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "Fixed workshop fee".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Pauschal".into(),
+                    unit_price_eur: "1500.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Senior consulting (day rate)".into(),
+                    billing_mode: BillingMode::TimeAndMaterials,
+                    quantity: "3".into(),
+                    unit: "Tag".into(),
+                    unit_price_eur: "800.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Development (hourly)".into(),
+                    billing_mode: BillingMode::TimeAndMaterials,
+                    quantity: "10".into(),
+                    unit: "Std.".into(),
+                    unit_price_eur: "120.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let quote_id = id_from_hex(&quote.quote);
+    let day_line = id_from_hex(&quote.lines[1].id);
+    let hour_line = id_from_hex(&quote.lines[2].id);
+
+    // (1) Fixed-only draft succeeds once, second fixed-only call refuses without supersedes
+    let d_fixed = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-10".into(),
+            draft_label: Some("Fixed Draft 1".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: true,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(d_fixed.net_eur, "1500.00 EUR");
+
+    let err_fixed_dup = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-11".into(),
+            draft_label: Some("Fixed Draft Duplicate".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: true,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_fixed_dup:#}").contains("already included in active draft"),
+        "expected fixed double-bill refusal, got {err_fixed_dup:#}"
+    );
+
+    // Superseding d_fixed permits re-drafting the fixed line cleanly
+    let d_fixed_v2 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-12".into(),
+            draft_label: Some("Fixed Draft 2".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: true,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![id_from_hex(&d_fixed.draft)],
+        })
+        .unwrap();
+    assert_eq!(d_fixed_v2.net_eur, "1500.00 EUR");
+
+    // (2) 8 hours booked against an 800 EUR/Tag quote line MUST refuse (never 8 * 800 = 6400 EUR!)
+    let t_day_mismatch = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(day_line),
+            service_date: "2026-11-13".into(),
+            hours: "8".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Full workshop day booked in hours against day-rate line".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let err_unit = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-14".into(),
+            draft_label: None,
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![id_from_hex(&t_day_mismatch.time_entry)]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_unit:#}").contains("not an hourly unit"),
+        "expected non-hourly unit refusal, got {err_unit:#}"
+    );
+
+    // Explicit hourly_rate_eur override succeeds and bills in "Std." (8 h * 100 EUR = 800 EUR)
+    let t_day_override = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(day_line),
+            service_date: "2026-11-13".into(),
+            hours: "8".into(),
+            billable: true,
+            hourly_rate_eur: Some("100.00".into()),
+            performer: worker,
+            note: "Corrected with explicit hourly rate".into(),
+            actor,
+            supersedes: vec![id_from_hex(&t_day_mismatch.time_entry)],
+        })
+        .unwrap();
+    let d_override = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-14".into(),
+            draft_label: Some("Explicit hourly override".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![id_from_hex(&t_day_override.time_entry)]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(d_override.lines[0].unit, "Std.");
+    assert_eq!(d_override.net_eur, "800.00 EUR");
+
+    // (3) Correcting an already-billed time entry via supersedes must NOT allow both versions on active drafts
+    let t_orig = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-15".into(),
+            hours: "4".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Initial implementation".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let d_time_v1 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-16".into(),
+            draft_label: Some("Time Draft v1".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![id_from_hex(&t_orig.time_entry)]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(d_time_v1.net_eur, "480.00 EUR");
+
+    // Correct t_orig (4 h -> 5 h) via supersedes
+    let t_corr = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-15".into(),
+            hours: "5".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Corrected hours 4 -> 5".into(),
+            actor,
+            supersedes: vec![id_from_hex(&t_orig.time_entry)],
+        })
+        .unwrap();
+
+    // Attempting to draft t_corr WITHOUT superseding d_time_v1 must refuse!
+    let err_lineage = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-17".into(),
+            draft_label: Some("Unlawful duplicate".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![id_from_hex(&t_corr.time_entry)]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_lineage:#}").contains("supersedes lineage"),
+        "expected supersedes lineage double-bill refusal, got {err_lineage:#}"
+    );
+
+    // Even automatic selection (time_entries: None) must NOT silently draft t_corr while d_time_v1 is active
+    let err_auto = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-17".into(),
+            draft_label: Some("Auto duplicate check".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: None,
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_auto:#}").contains("zero billable lines"),
+        "expected zero unbilled lines while d_time_v1 is active, got {err_auto:#}"
+    );
+
+    // Superseding d_time_v1 cleanly drafts the corrected 5 h (600.00 EUR)
+    let d_time_v2 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-17".into(),
+            draft_label: Some("Time Draft v2".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: None,
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![id_from_hex(&d_time_v1.draft)],
+        })
+        .unwrap();
+    assert_eq!(d_time_v2.net_eur, "600.00 EUR");
+    assert_eq!(d_time_v2.included_time_entries, vec![t_corr.time_entry]);
+}
