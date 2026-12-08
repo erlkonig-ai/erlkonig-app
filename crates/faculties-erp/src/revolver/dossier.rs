@@ -3813,6 +3813,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report_updated.changed(), 1);
+        assert_intact_fork(&f, Some("0.00 EUR"));
+
+        // 4. SQL NULL on f_17 clears outstanding to None while preserving both pairings.
+        f.table("l_261", &v1_row("\\N"));
+        let report_null = ingest(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &Source::Files {
+                directory: f.snapshot_dir.clone(),
+            },
+            &Options {
+                batch: 1,
+                observed: parse_timestamp("2024-05-01 10:00:00").unwrap(),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report_null.changed(), 1);
         assert_intact_fork(&f, None);
     }
 }

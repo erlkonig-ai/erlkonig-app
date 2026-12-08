@@ -6488,7 +6488,16 @@ mod tests {
 
         let facts_after = fixture.facts();
         let sales_head_after = head_of(&facts_after, sales_anchor).unwrap();
-        assert!(!exists!(pattern!(&facts_after, [{ sales_head_after @ sales::outstanding: _?v }])));
+        let out_after: Vec<Euros> = find!(
+            v: Euros,
+            pattern!(&facts_after, [{ sales_head_after @ sales::outstanding: ?v }])
+        )
+        .collect();
+        assert_eq!(
+            out_after,
+            vec![zero_eur],
+            "recorded zero in f_17 must be preserved as exact 0.00 EUR"
+        );
         assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::address: _?v }])));
         assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::vat_id: _?v }])));
         assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::preface: _?v }])));
@@ -6868,6 +6877,272 @@ mod tests {
             .filter(|&&s| !exists!(pattern!(&facts, [{ s @ sales::due_date: _?d }])))
             .count();
         assert_eq!((with_due, without_due), (1, 1));
+    }
+
+    #[test]
+    fn recorded_zero_amounts_distinguished_from_null_on_sales_and_allocations() {
+        let fixture = Fixture::new();
+        let at = |s: i64| {
+            let e = Epoch::from_tai_seconds(1_700_000_000.0 + s as f64);
+            (e, e).try_to_inline().unwrap()
+        };
+        let options_at = |s: i64, tables: &[&str]| Options {
+            tables: tables.iter().map(|t| (*t).to_owned()).collect(),
+            observed: Some(at(s)),
+            ..Options::default()
+        };
+
+        // 1. Sales doc 501 has recorded zeros on f_8/f_9/f_10/f_17 (EUR selectors 64/0);
+        //    sales doc 502 has SQL NULL on all four; payment 600 has allocation 1 with f_1=0
+        //    and allocation 2 with f_1=NULL.
+        fixture
+            .table(
+                "l_261",
+                &format!(
+                    "{}{}",
+                    row_for(
+                        "l_261",
+                        &[
+                            ("docid", "501"),
+                            ("company", "1"),
+                            ("doctype", "285"),
+                            ("f_3", "RE24501"),
+                            ("f_7", "64"),
+                            ("f_8", "0"),
+                            ("f_8_c", "64"),
+                            ("f_9", "0"),
+                            ("f_9_c", "64"),
+                            ("f_10", "0"),
+                            ("f_10_c", "64"),
+                            ("f_17", "0"),
+                            ("f_17_c", "0"),
+                            ("trashed", "f"),
+                            ("deactivated", "f"),
+                        ],
+                    ),
+                    row_for(
+                        "l_261",
+                        &[
+                            ("docid", "502"),
+                            ("company", "1"),
+                            ("doctype", "285"),
+                            ("f_3", "RE24502"),
+                            ("f_7", "64"),
+                            ("f_8", "\\N"),
+                            ("f_8_c", "64"),
+                            ("f_9", "\\N"),
+                            ("f_9_c", "64"),
+                            ("f_10", "\\N"),
+                            ("f_10_c", "64"),
+                            ("f_17", "\\N"),
+                            ("f_17_c", "0"),
+                            ("trashed", "f"),
+                            ("deactivated", "f"),
+                        ],
+                    ),
+                ),
+            )
+            .table(
+                "l_264",
+                &row_for(
+                    "l_264",
+                    &[
+                        ("docid", "600"),
+                        ("company", "1"),
+                        ("f_4", "0"),
+                        ("f_4_c", "64"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            )
+            .table(
+                "l_264_9",
+                &format!(
+                    "{}{}",
+                    row_for(
+                        "l_264_9",
+                        &[
+                            ("parent", "600"),
+                            ("itemid", "1"),
+                            ("f_1", "0"),
+                            ("f_1_c", "0"),
+                            ("f_2", "501"),
+                            ("deactivated", "f"),
+                        ],
+                    ),
+                    row_for(
+                        "l_264_9",
+                        &[
+                            ("parent", "600"),
+                            ("itemid", "2"),
+                            ("f_1", "\\N"),
+                            ("f_1_c", "0"),
+                            ("f_2", "501"),
+                            ("deactivated", "f"),
+                        ],
+                    ),
+                ),
+            );
+        let first = fixture.ingest(&options_at(10, &["l_261", "l_264", "l_264_9"]));
+        assert_eq!(first.changed(), 5);
+
+        let facts = fixture.facts();
+        let zero_eur = Euros::from_units(0, 3).unwrap();
+
+        let (_, doc_zero_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 501);
+        let doc_zero_head = head_of(&facts, doc_zero_anchor).unwrap();
+        let net: Vec<Euros> = find!(v: Euros, pattern!(&facts, [{ doc_zero_head @ sales::net_total: ?v }])).collect();
+        let tax: Vec<Euros> = find!(v: Euros, pattern!(&facts, [{ doc_zero_head @ sales::tax_total: ?v }])).collect();
+        let gross: Vec<Euros> = find!(v: Euros, pattern!(&facts, [{ doc_zero_head @ sales::gross_total: ?v }])).collect();
+        let out: Vec<Euros> = find!(v: Euros, pattern!(&facts, [{ doc_zero_head @ sales::outstanding: ?v }])).collect();
+        assert_eq!(net, vec![zero_eur], "l_261.f_8 = 0 must be stored as 0.00 EUR");
+        assert_eq!(tax, vec![zero_eur], "l_261.f_9 = 0 must be stored as 0.00 EUR");
+        assert_eq!(gross, vec![zero_eur], "l_261.f_10 = 0 must be stored as 0.00 EUR");
+        assert_eq!(out, vec![zero_eur], "l_261.f_17 = 0 must be stored as 0.00 EUR");
+
+        let (_, doc_null_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 502);
+        let doc_null_head = head_of(&facts, doc_null_anchor).unwrap();
+        assert!(!exists!(pattern!(&facts, [{ doc_null_head @ sales::net_total: _?v }])));
+        assert!(!exists!(pattern!(&facts, [{ doc_null_head @ sales::tax_total: _?v }])));
+        assert!(!exists!(pattern!(&facts, [{ doc_null_head @ sales::gross_total: _?v }])));
+        assert!(!exists!(pattern!(&facts, [{ doc_null_head @ sales::outstanding: _?v }])));
+
+        let (_, pay_anchor) = record_anchor(KIND_PAYMENT, 1, 600);
+        let (_, alloc_zero_anchor) = allocation_anchor(pay_anchor, 1);
+        let alloc_zero_head = head_of(&facts, alloc_zero_anchor).unwrap();
+        let alloc_amt: Vec<Euros> =
+            find!(v: Euros, pattern!(&facts, [{ alloc_zero_head @ allocation::amount: ?v }]))
+                .collect();
+        assert_eq!(
+            alloc_amt,
+            vec![zero_eur],
+            "l_264_9.f_1 = 0 must be stored as 0.00 EUR"
+        );
+
+        let (_, alloc_null_anchor) = allocation_anchor(pay_anchor, 2);
+        let alloc_null_head = head_of(&facts, alloc_null_anchor).unwrap();
+        assert!(!exists!(pattern!(&facts, [{ alloc_null_head @ allocation::amount: _?v }])));
+
+        // 2. Narrow V1 replay on doc 501: repeating f_17=0 is idempotent (0 changes);
+        //    switching f_17 to SQL NULL is a distinct observation (1 change) that omits outstanding.
+        fixture.table(
+            "l_261",
+            &row_for_cols(
+                L_261_COLUMNS_V1,
+                &[
+                    ("docid", "501"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24501"),
+                    ("f_7", "64"),
+                    ("f_8", "0"),
+                    ("f_8_c", "64"),
+                    ("f_9", "0"),
+                    ("f_9_c", "64"),
+                    ("f_10", "0"),
+                    ("f_10_c", "64"),
+                    ("f_17", "0"),
+                    ("f_17_c", "0"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        assert_eq!(fixture.ingest(&options_at(20, &["l_261"])).changed(), 0);
+
+        fixture.table(
+            "l_261",
+            &row_for_cols(
+                L_261_COLUMNS_V1,
+                &[
+                    ("docid", "501"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24501"),
+                    ("f_7", "64"),
+                    ("f_8", "0"),
+                    ("f_8_c", "64"),
+                    ("f_9", "0"),
+                    ("f_9_c", "64"),
+                    ("f_10", "0"),
+                    ("f_10_c", "64"),
+                    ("f_17", "\\N"),
+                    ("f_17_c", "0"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        assert_eq!(fixture.ingest(&options_at(30, &["l_261"])).changed(), 1);
+        let facts_null = fixture.facts();
+        let doc_after_null = head_of(&facts_null, doc_zero_anchor).unwrap();
+        assert!(!exists!(pattern!(&facts_null, [{ doc_after_null @ sales::outstanding: _?v }])));
+
+        // 3. Unmapped foreign-currency selector on a recorded zero must fail loudly rather than
+        //    silently dropping or booking as EUR.
+        fixture.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("docid", "503"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24503"),
+                    ("f_7", "64"),
+                    ("f_8", "0"),
+                    ("f_8_c", "71"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        let err = ingest(
+            &fixture.pile,
+            Some(&fixture.key),
+            fixture.collection,
+            &fixture.source(),
+            &options_at(40, &["l_261"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("currency selector 71"), "{err}");
+    }
+
+    #[test]
+    fn parse_timestamp_applies_explicit_utc_offsets_and_rejects_malformed_suffixes() {
+        let utc_0900 = parse_timestamp("2026-12-08 09:00:00").unwrap().unwrap();
+        let utc_1500 = parse_timestamp("2026-12-08 15:00:00").unwrap().unwrap();
+
+        assert_eq!(
+            parse_timestamp("2026-12-08 09:00:00Z").unwrap().unwrap(),
+            utc_0900
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-08 10:00:00+01").unwrap().unwrap(),
+            utc_0900,
+            "+01 must shift 10:00 local back to 09:00 UTC instead of discarding the offset"
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-08 10:00:00+01:00").unwrap().unwrap(),
+            utc_0900
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-08 10:30:00+01:30").unwrap().unwrap(),
+            utc_0900
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-08T10:00:00+01:00").unwrap().unwrap(),
+            utc_0900
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-08 10:00:00-05:00").unwrap().unwrap(),
+            utc_1500
+        );
+        assert!(parse_timestamp("2026-12-08 10:00:00+25:00").is_err());
+        assert!(parse_timestamp("2026-12-08 10:00:00Zextra").is_err());
+        assert!(parse_timestamp("2026-12-08 10:00:00+01foo").is_err());
     }
 
     fn content_digest(facts: &TribleSet, head: Id) -> Id {
