@@ -158,6 +158,10 @@ fn mcp_token_failure_closes_the_node_pile_before_releasing_the_owner_lock() {
     eprintln!("serve {status}, stderr:\n{stderr}");
 
     assert_eq!(status.code(), Some(1));
+    assert!(
+        stderr.contains("MCP credential must be a regular private mode-0600 file"),
+        "expected credential-specific failure:\n{stderr}"
+    );
     assert!(!stderr.contains("Local endpoint:"), "{stderr}");
     assert!(
         !stderr.contains("dropped without calling close()"),
@@ -199,11 +203,19 @@ fn inspect_node_closes_read_only_pile_cleanly() {
         .env("ERLKONIG_TEST_PUBLIC", &public)
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "stdout:\n{}\nstderr:\n{stderr}",
-        String::from_utf8_lossy(&out.stdout)
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("ERLKONIG_INSPECT_NODE_HANDLED_OK"),
+        "inspect_node_child did not confirm handled==true:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("\"handle\""),
+        "inspect-node did not emit JSON node report:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
         !stderr.contains("dropped without calling close()"),
@@ -227,4 +239,5 @@ fn inspect_node_child() {
     ])
     .unwrap();
     assert!(handled);
+    println!("ERLKONIG_INSPECT_NODE_HANDLED_OK");
 }
