@@ -969,11 +969,12 @@ fn converge(
 /// Converge a narrow legacy V1 observation without erasing richer unobserved
 /// facts, without unioning competing forked heads into a chimera, without
 /// carrying newer fields backward onto an out-of-order earlier `--as-of` stamp,
-/// and without duplicating an existing snapshot at `(anchor, observed)` whose
-/// complete V1-observed attribute projection already matches.
+/// and without duplicating an existing materialized snapshot at `(anchor, observed)`
+/// whose projection over `table`'s V1-expressible attributes already matches.
 fn converge_narrow_v1(
     observation: &Observation,
     unobserved_by_head: &HashMap<Id, Vec<(Id, [u8; 32])>>,
+    v1_observed_attrs: &HashSet<Id>,
     v1_projections_at_stamp: &HashMap<Id, HashSet<BTreeSet<(Id, [u8; 32])>>>,
     convergence: &mut Convergence,
     observed: IntervalValue,
@@ -988,6 +989,10 @@ fn converge_narrow_v1(
     if existing_heads.is_empty() || is_earlier_backfill {
         if is_earlier_backfill {
             let observed_v1 = fields_of(&observation.content, None);
+            debug_assert!(
+                observed_v1.iter().all(|(attr, _)| v1_observed_attrs.contains(attr)),
+                "every attribute produced by the V1 reader must belong to observed_in_legacy_v1"
+            );
             if v1_projections_at_stamp
                 .get(&observation.anchor_id)
                 .is_some_and(|existing| existing.contains(&observed_v1))
@@ -1925,12 +1930,104 @@ fn with_extra_facts(content: &Fragment, extras: &[(Id, [u8; 32])]) -> Fragment {
     fragment
 }
 
-fn is_snapshot_envelope_attr(attribute: Id) -> bool {
-    attribute == metadata::tag.id()
-        || attribute == revolver::of.id()
-        || attribute == revolver::content.id()
-        || attribute == metadata::created_at.id()
-        || attribute == metadata::supersedes.id()
+/// Complete set of attributes that `table`'s legacy V1 reader (plus duplicate-row
+/// collapse) can express. Scoping historical V1 replay comparison to this positive
+/// set ignores both V2-only columns and arbitrary open-world annotations on an
+/// existing snapshot, while preserving presence-vs-absence differences (such as
+/// `sales::due_date` / `f_25`) across every V1-expressible attribute.
+fn observed_in_legacy_v1(table: &str) -> Vec<Id> {
+    match table {
+        "l_261" => vec![
+            metadata::name.id(),
+            record::doctype.id(),
+            record::created.id(),
+            record::modified.id(),
+            record::trashed.id(),
+            record::deactivated.id(),
+            record::state.id(),
+            record::source_rows.id(),
+            sales::number.id(),
+            sales::date.id(),
+            sales::due_date.id(),
+            sales::delivery_date.id(),
+            sales::customer.id(),
+            sales::attention.id(),
+            sales::currency.id(),
+            sales::customer_reference.id(),
+            sales::net_total.id(),
+            sales::tax_total.id(),
+            sales::gross_total.id(),
+            sales::outstanding.id(),
+            sales::tax_rate_full.id(),
+            sales::tax_rate_reduced.id(),
+            sales::project.id(),
+            sales::query_to.id(),
+        ],
+        "l_261_12" => vec![
+            metadata::name.id(),
+            line::description.id(),
+            line::position_type.id(),
+            line::tax_class.id(),
+            line::line_number.id(),
+            line::unit.id(),
+            line::quantity.id(),
+            line::discount.id(),
+            line::unit_price.id(),
+            line::total.id(),
+            line::net_full.id(),
+            line::net_reduced.id(),
+            line::net_free.id(),
+            record::deactivated.id(),
+            record::subtotal.id(),
+            record::item_level.id(),
+            record::source_rows.id(),
+        ],
+        "l_260" => vec![
+            metadata::name.id(),
+            record::doctype.id(),
+            record::created.id(),
+            record::modified.id(),
+            record::trashed.id(),
+            record::deactivated.id(),
+            record::state.id(),
+            record::source_rows.id(),
+            purchase::supplier.id(),
+            purchase::attention.id(),
+            purchase::date.id(),
+            purchase::number.id(),
+            purchase::net_total.id(),
+            purchase::tax_total.id(),
+            purchase::gross_total.id(),
+            purchase::address.id(),
+            purchase::outstanding.id(),
+            purchase::external_number.id(),
+            purchase::delivery_method.id(),
+            purchase::due_date.id(),
+            purchase::cash_purchase.id(),
+            purchase::net_full.id(),
+            purchase::net_reduced.id(),
+            purchase::net_free.id(),
+            purchase::tax_rate_full.id(),
+            purchase::tax_rate_reduced.id(),
+            purchase::tax_full.id(),
+            purchase::tax_reduced.id(),
+            purchase::is_delivery_note.id(),
+            purchase::payment_terms_days.id(),
+            purchase::discount_1_days.id(),
+            purchase::discount_2_days.id(),
+            purchase::discount_1_rate.id(),
+            purchase::discount_2_rate.id(),
+            purchase::discount_1_due.id(),
+            purchase::discount_2_due.id(),
+            purchase::currency.id(),
+            purchase::foreign_currency.id(),
+            purchase::entered_in_foreign.id(),
+            purchase::division.id(),
+            purchase::query_to.id(),
+            purchase::print_query.id(),
+        ],
+        _ => Vec::new(),
+    }
 }
 
 fn collect_unobserved_by_head(
@@ -1955,22 +2052,26 @@ fn collect_unobserved_by_head(
     by_head
 }
 
-/// For every existing snapshot stamped with `observed`, collect its complete
-/// V1-observed attribute projection (excluding snapshot envelope attributes and
-/// `unobserved` V2-only attributes) keyed by its anchor. Exact set equality
-/// against a replayed V1 capture ignores only columns V1 never carried, while
-/// preserving sensitivity to presence vs SQL NULL in every V1-captured column.
+/// For every materialized Revolver snapshot (carrying `revolver::content`)
+/// stamped with `observed`, collect its exact attribute projection over
+/// `observed_attrs` keyed by its anchor. Partial external observations without
+/// `revolver::content` are excluded, and attributes outside `observed_attrs`
+/// (both V2-only columns and arbitrary open-world annotations) are ignored.
 fn collect_v1_projections_at_stamp(
     current: &TribleSet,
-    unobserved: &HashSet<Id>,
+    observed_attrs: &HashSet<Id>,
     observed: IntervalValue,
 ) -> HashMap<Id, HashSet<BTreeSet<(Id, [u8; 32])>>> {
+    if observed_attrs.is_empty() {
+        return HashMap::new();
+    }
     let mut snap_anchor: HashMap<Id, Id> = HashMap::new();
     for (snap, anchor) in find!(
         (snap: Id, anchor: Id),
         pattern!(current, [
             { ?snap @ metadata::tag: &KIND_SNAPSHOT,
               revolver::of: ?anchor,
+              revolver::content: _?digest,
               metadata::created_at: observed }
         ])
     ) {
@@ -1984,7 +2085,7 @@ fn collect_v1_projections_at_stamp(
     for trible in current.iter() {
         if let Some(fields) = fields_by_snap.get_mut(trible.e()) {
             let attr = *trible.a();
-            if !is_snapshot_envelope_attr(attr) && !unobserved.contains(&attr) {
+            if observed_attrs.contains(&attr) {
                 let raw = trible
                     .v::<triblespace::core::inline::encodings::UnknownInline>()
                     .raw;
@@ -2509,14 +2610,17 @@ pub fn ingest(
                 &statement_with_fields(table, options.include_removed, options.mandant, &options.field_bindings)?,
             )?;
             let (columns, is_legacy_v1) = columns_for_capture(table, source, &body)?;
-            let (unobserved_by_head, v1_projections_at_stamp) = if is_legacy_v1 {
+            let (unobserved_by_head, v1_observed_attrs, v1_projections_at_stamp) = if is_legacy_v1 {
                 let unobserved: HashSet<Id> = unobserved_in_legacy_v1(table).into_iter().collect();
+                let v1_attrs: HashSet<Id> = observed_in_legacy_v1(table).into_iter().collect();
+                let projections = collect_v1_projections_at_stamp(&current, &v1_attrs, stamp);
                 (
                     collect_unobserved_by_head(&current, &unobserved),
-                    collect_v1_projections_at_stamp(&current, &unobserved, stamp),
+                    v1_attrs,
+                    projections,
                 )
             } else {
-                (HashMap::new(), HashMap::new())
+                (HashMap::new(), HashSet::new(), HashMap::new())
             };
             let rows = decode_copy(&body, columns.len(), table)?;
             let mut outcome = TableOutcome {
@@ -2550,6 +2654,7 @@ pub fn ingest(
                             converge_narrow_v1(
                                 &observation,
                                 &unobserved_by_head,
+                                &v1_observed_attrs,
                                 &v1_projections_at_stamp,
                                 &mut convergence,
                                 stamp,
@@ -6613,17 +6718,10 @@ mod tests {
         let (_, sales_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 79);
         let mar_head = head_of(&fixture.facts(), sales_anchor).unwrap();
 
-        // 4. Replay the exact identical February narrow V1 capture at --as-of Feb (t=20):
-        //    even though the existing Feb snapshot is enriched with Jan's VAT+address, its
-        //    complete V1 projection matches, so ZERO new snapshots are emitted.
-        fixture.table("l_261", &feb_v1_with_due);
-        let feb_replay = fixture.ingest(&options_at(20));
-        assert_eq!(
-            feb_replay.changed(),
-            0,
-            "replaying identical Feb V1 capture at --as-of Feb must not emit a duplicate bare snapshot"
-        );
-        let feb_snaps_after_idempotent: Vec<Id> = find!(
+        // 4. Add an open-world reviewer annotation (`metadata::description`) to the
+        //    existing enriched February snapshot AND also inject a partial external
+        //    observation at t=20 lacking `revolver::content`.
+        let feb_existing: Vec<Id> = find!(
             snap: Id,
             pattern!(&fixture.facts(), [
                 { ?snap @ metadata::tag: &KIND_SNAPSHOT,
@@ -6632,12 +6730,84 @@ mod tests {
             ])
         )
         .collect();
-        assert_eq!(feb_snaps_after_idempotent.len(), 1);
+        assert_eq!(feb_existing.len(), 1);
+        let feb_enriched = feb_existing[0];
+        {
+            let signer = load_signer(&fixture.pile, Some(&fixture.key)).unwrap();
+            let mut pile = open_pile_strict(&fixture.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, fixture.collection, &signer, true).unwrap();
+            let mut note_frag = Fragment::empty();
+            let note_blob = note_frag.put("Reviewer note: verified against bank statement".to_owned());
+            note_frag += entity! {
+                ExclusiveId::force_ref(&feb_enriched) @
+                metadata::description: note_blob,
+            };
+            // Partial external observation at t=20 carrying the exact same V1 attributes
+            // as `feb_v1_null_due` below, but WITHOUT `revolver::content`: without the
+            // `revolver::content` requirement this partial entity would suppress the
+            // genuine NULL-due-date V1 capture below.
+            let mut partial = Fragment::empty();
+            let partial_entity = entity! {
+                metadata::tag: &KIND_SNAPSHOT,
+                revolver::of: sales_anchor,
+                metadata::created_at: at(20),
+            };
+            let partial_root = partial_entity.root().unwrap();
+            partial += partial_entity;
+            let current_facts = fixture.facts();
+            for trible in current_facts.iter() {
+                if trible.e() == &feb_enriched {
+                    let attr = *trible.a();
+                    if observed_in_legacy_v1("l_261").contains(&attr)
+                        && attr != sales::due_date.id()
+                    {
+                        let raw = trible
+                            .v::<triblespace::core::inline::encodings::UnknownInline>()
+                            .raw;
+                        let mut set = TribleSet::new();
+                        set.insert(&Trible::new(
+                            &ExclusiveId::force_ref(&partial_root),
+                            &attr,
+                            &Inline::<triblespace::core::inline::encodings::UnknownInline>::new(raw),
+                        ));
+                        partial += Fragment::from_facts_and_blobs(set, Default::default());
+                    }
+                }
+            }
+            note_frag += partial;
+            pile.commit(collection, &signer, note_frag).unwrap();
+            pile.close().unwrap();
+        }
 
-        // 5. Now replay a DIFFERENT same-time February V1 capture at --as-of Feb (t=20)
+        // 5. Replay the exact identical February narrow V1 capture at --as-of Feb (t=20):
+        //    even though the existing Feb snapshot is enriched with Jan's VAT+address AND
+        //    carries an unrelated open-world reviewer annotation, its projection over
+        //    l_261's V1-expressible attributes matches, so ZERO new snapshots are emitted.
+        fixture.table("l_261", &feb_v1_with_due);
+        let feb_replay = fixture.ingest(&options_at(20));
+        assert_eq!(
+            feb_replay.changed(),
+            0,
+            "replaying identical Feb V1 capture at --as-of Feb must ignore V2-only fields and open-world annotations"
+        );
+        let feb_materialized_after_idempotent: Vec<Id> = find!(
+            snap: Id,
+            pattern!(&fixture.facts(), [
+                { ?snap @ metadata::tag: &KIND_SNAPSHOT,
+                  revolver::of: sales_anchor,
+                  revolver::content: _?digest,
+                  metadata::created_at: at(20) }
+            ])
+        )
+        .collect();
+        assert_eq!(feb_materialized_after_idempotent, vec![feb_enriched]);
+
+        // 6. Now replay a DIFFERENT same-time February V1 capture at --as-of Feb (t=20)
         //    where V1-captured `f_25` (due_date) is SQL NULL (absent): exact V1 projection
-        //    MUST distinguish absence from presence and emit the genuine same-time alternative,
-        //    while keeping March as current head.
+        //    MUST distinguish absence from presence (and MUST NOT confuse the partial
+        //    external entity lacking `revolver::content` with a materialized observation),
+        //    emitting the genuine same-time alternative while keeping March as current head.
         let feb_v1_null_due = row_for_cols(
             L_261_COLUMNS_V1,
             &[
@@ -6663,7 +6833,7 @@ mod tests {
         assert_eq!(
             feb_null_due.changed(),
             1,
-            "SQL NULL in a V1-captured column at the same timestamp is a distinct observation"
+            "SQL NULL in a represented V1-captured column (f_25) at the same timestamp is a distinct observation"
         );
         // Replaying that second Feb V1 capture again is also idempotent.
         assert_eq!(fixture.ingest(&options_at(20)).changed(), 0);
@@ -6679,6 +6849,7 @@ mod tests {
             pattern!(&facts, [
                 { ?snap @ metadata::tag: &KIND_SNAPSHOT,
                   revolver::of: sales_anchor,
+                  revolver::content: _?digest,
                   metadata::created_at: at(20) }
             ])
         )
@@ -6686,7 +6857,7 @@ mod tests {
         assert_eq!(
             feb_snaps.len(),
             2,
-            "both the original enriched Feb snapshot and the distinct null-due-date Feb alternative must stay visible"
+            "both the original annotated enriched Feb snapshot and the distinct null-due-date Feb alternative must stay visible"
         );
         let with_due = feb_snaps
             .iter()
