@@ -3,7 +3,7 @@
 
 use crate::{
     config::{NodeBinding, NodeLocator},
-    node_store::ConfigView,
+    node_store::{ConfigView, read_only_snapshot},
     paths::Layout,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -23,10 +23,7 @@ use trible::migration::{self, BranchDecision, Outcome, Requirement};
 use triblespace::core::{
     collection::Collection,
     id::genid,
-    repo::{
-        BlobStoreList, SnapshotSource,
-        pile::{Pile, PileFile, PileSnapshot},
-    },
+    repo::{BlobStoreList, pile::PileSnapshot},
 };
 
 /// One pending native choice. The response belongs only to this startup.
@@ -203,9 +200,7 @@ impl StartupControl {
 }
 
 fn config_snapshot(path: &Path, signer: &SigningKey) -> Result<PileSnapshot> {
-    let file = PileFile::open_read_only(path)?;
-    let mut pile = Pile::with_host(file, Some(signer.verifying_key()));
-    Ok(pile.snapshot()?)
+    read_only_snapshot(path, signer.verifying_key())
 }
 
 fn config_view(snapshot: PileSnapshot, signer: &SigningKey) -> Result<ConfigView> {

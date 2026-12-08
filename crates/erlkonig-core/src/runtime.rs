@@ -177,49 +177,79 @@ impl Runtime {
             .map_err(|error| faculties::storage::pile_read_error(&binding.pile, error))
             .and_then(|_| control.check());
         if let Err(error) = replay {
-            return Err(with_close_error(error, pile.close().context("close node pile")));
+            return Err(crate::node_store::with_close_error(error, pile.close().context("close node pile")));
         }
         let mut node = NodeStore::from_pile(pile, signer.clone())?;
         let port = node.config().and_then(|view| view.mcp_port())
             .unwrap_or_else(|_| NodeSettings::default().mcp_port);
-        let token = credentials::load_or_create(&layout.dir.join("mcp.token"))
-            .map_err(anyhow::Error::msg)?;
-        let mut config = http::Config::new(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-            http::BearerToken::new(&token)?,
-        );
         let node = Arc::new(Mutex::new(Some(node)));
-        let source = if let Some(authority) = control.delivery_authority() {
-            delivery_authority::Source::Injected(authority)
-        } else {
-            delivery_authority::Source::Provisioned(delivery_policy::Provisioned::load_all(&layout.dir, binding.signer)?
-                .into_iter().map(Arc::new).collect())
+        let prepared = (|| -> Result<_> {
+            let token = credentials::load_or_create(&layout.dir.join("mcp.token"))
+                .map_err(anyhow::Error::msg)?;
+            let mut config = http::Config::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                http::BearerToken::new(&token)?,
+            );
+            let source = if let Some(authority) = control.delivery_authority() {
+                delivery_authority::Source::Injected(authority)
+            } else {
+                delivery_authority::Source::Provisioned(
+                    delivery_policy::Provisioned::load_all(&layout.dir, binding.signer)?
+                        .into_iter()
+                        .map(Arc::new)
+                        .collect(),
+                )
+            };
+            let (has_channel, codex): (_, Vec<_>) = match &source {
+                delivery_authority::Source::Injected(_) => (true, Vec::new()),
+                delivery_authority::Source::Provisioned(policies) => (
+                    policies.iter().any(|p| p.adapter.is_none()),
+                    policies.iter().filter(|p| p.adapter.is_some()).cloned().collect(),
+                ),
+            };
+            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(
+                source,
+                binding.clone(),
+                node.clone(),
+            ));
+            let channel = has_channel.then(|| {
+                faculties::mcp::delivery::Delivery::new(
+                    authority.clone(),
+                    layout.dir.join("delivery-ledger"),
+                )
+            });
+            if let Some(delivery) = &channel {
+                config = config.with_delivery(delivery.clone());
+            }
+            config.body_timeout = Duration::from_secs(5);
+            let endpoint = http::Endpoint::bind(config)
+                .context("cannot open the local authenticated MCP service")?;
+            let fd_diagnostics = Arc::new(Diagnostics::new().with_http(endpoint.connection_metrics()));
+            let status = Arc::new(Mutex::new(Status {
+                running: true,
+                node_id: Some(hex::encode(signer.verifying_key().as_bytes())),
+                mcp_url: Some(format!("http://{}/", endpoint.local_addr()?)),
+                node: NodeStatus {
+                    pile: binding.pile.display().to_string(),
+                    key: binding.key.display().to_string(),
+                    node_id: Some(hex::encode(binding.signer)),
+                    ..NodeStatus::default()
+                },
+                ..Status::default()
+            }));
+            Ok((codex, authority, channel, endpoint, fd_diagnostics, status))
+        })();
+        let (codex, authority, channel, endpoint, fd_diagnostics, status) = match prepared {
+            Ok(parts) => parts,
+            Err(error) => {
+                let closed = node
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .map_or(Ok(()), NodeStore::close);
+                return Err(crate::node_store::with_close_error(error, closed));
+            }
         };
-        let (has_channel, codex): (_, Vec<_>) = match &source {
-            delivery_authority::Source::Injected(_) => (true, Vec::new()),
-            delivery_authority::Source::Provisioned(policies) => (
-                policies.iter().any(|p| p.adapter.is_none()),
-                policies.iter().filter(|p| p.adapter.is_some()).cloned().collect()),
-        };
-        let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(source, binding.clone(), node.clone()));
-        let channel = has_channel.then(|| faculties::mcp::delivery::Delivery::new(authority.clone(), layout.dir.join("delivery-ledger")));
-        if let Some(delivery) = &channel { config = config.with_delivery(delivery.clone()); }
-        config.body_timeout = Duration::from_secs(5);
-        let endpoint = http::Endpoint::bind(config)
-            .context("cannot open the local authenticated MCP service")?;
-        let fd_diagnostics = Arc::new(Diagnostics::new().with_http(endpoint.connection_metrics()));
-        let status = Arc::new(Mutex::new(Status {
-            running: true,
-            node_id: Some(hex::encode(signer.verifying_key().as_bytes())),
-            mcp_url: Some(format!("http://{}/", endpoint.local_addr()?)),
-            node: NodeStatus {
-                pile: binding.pile.display().to_string(),
-                key: binding.key.display().to_string(),
-                node_id: Some(hex::encode(binding.signer)),
-                ..NodeStatus::default()
-            },
-            ..Status::default()
-        }));
         let (stop, _) = watch::channel(false);
         let (services, retries) = ServiceControl::new(status.clone(), stop.clone());
         let mut app = Self {
@@ -1072,13 +1102,6 @@ async fn climb_until_stopped(
     }
 }
 
-fn with_close_error(error: anyhow::Error, close: Result<()>) -> anyhow::Error {
-    match close {
-        Ok(()) => error,
-        Err(close) => error.context(format!("cleanup also failed: {close:#}")),
-    }
-}
-
 fn node_session(
     binding: &NodeBinding,
     signer: &ed25519_dalek::SigningKey,
@@ -1143,7 +1166,7 @@ fn node_session(
                         Ok(error) => faculties::storage::pile_read_error(&binding.pile, error),
                         Err(error) => error,
                     };
-                    Err(with_close_error(error, closed))
+                    Err(crate::node_store::with_close_error(error, closed))
                 }
             };
         }

@@ -172,3 +172,41 @@ fn mcp_token_failure_closes_the_node_pile_before_releasing_the_owner_lock() {
     store.close().unwrap();
     drop(lock);
 }
+
+#[test]
+fn inspect_node_closes_read_only_pile_cleanly() {
+    let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    drop(held);
+    let (scratch, home, _data, node, before) = prepare_synthetic_node("inspect-node", port);
+    let bootstrap = Bootstrap::new(&node);
+
+    let key_out = Command::new(env!("CARGO_BIN_EXE_erlkonig"))
+        .args(["public-key", "--key"])
+        .arg(&bootstrap.key)
+        .env_clear()
+        .env("HOME", &home)
+        .env("TMPDIR", scratch.0.join("tmp"))
+        .output()
+        .unwrap();
+    assert!(key_out.status.success(), "{key_out:?}");
+    let public = String::from_utf8(key_out.stdout).unwrap();
+    let public = public.trim();
+
+    let inspect_out = Command::new(env!("CARGO_BIN_EXE_erlkonig"))
+        .args(["inspect-node", "--pile"])
+        .arg(&bootstrap.pile)
+        .args(["--public", public])
+        .env_clear()
+        .env("HOME", &home)
+        .env("TMPDIR", scratch.0.join("tmp"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&inspect_out.stderr);
+    assert!(inspect_out.status.success(), "stderr:\n{stderr}");
+    assert!(
+        !stderr.contains("dropped without calling close()"),
+        "unclosed read-only pile on inspect-node:\n{stderr}"
+    );
+    assert_eq!(fs::read(&bootstrap.pile).unwrap(), before);
+}

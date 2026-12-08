@@ -2,7 +2,7 @@
 //! constructs a Peer or starts app services. Plans are read-only.
 use crate::{
     config::{NodeLocator, parse_handle},
-    node_store::{ConfigView, NodeSettings, NodeStore},
+    node_store::{ConfigView, NodeSettings, NodeStore, read_only_snapshot},
     paths::Layout,
 };
 use anyhow::{Context, Result, bail};
@@ -14,8 +14,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use triblespace::core::collection::{Collection, CollectionHandle, descriptor};
-use triblespace::core::repo::pile::{Pile, PileFile, PileSnapshot};
-use triblespace::core::repo::{BlobStoreGet, BlobStoreList, SnapshotSource};
+use triblespace::core::repo::pile::PileSnapshot;
+use triblespace::core::repo::{BlobStoreGet, BlobStoreList};
 use triblespace::prelude::*;
 
 fn options(args: &[OsString]) -> Result<std::collections::BTreeMap<String, String>> {
@@ -41,9 +41,7 @@ fn public(text: &str) -> Result<VerifyingKey> {
 }
 
 fn snapshot(path: &Path, signer: VerifyingKey) -> Result<PileSnapshot> {
-    let file = PileFile::open_read_only(path)?;
-    let mut pile = Pile::with_host(file, Some(signer));
-    Ok(pile.snapshot()?)
+    read_only_snapshot(path, signer)
 }
 
 /// Bind only existing prepared storage after validating its expected key and

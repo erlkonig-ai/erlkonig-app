@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use ed25519_dalek::VerifyingKey;
 use triblespace::core::collection::{Collection, CollectionHandle, descriptor};
 use triblespace::core::metadata;
-use triblespace::core::repo::pile::{Pile, PileFile, PileSnapshot};
-use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StoreRead};
+use triblespace::core::repo::pile::PileSnapshot;
+use triblespace::core::repo::{BlobStoreGet, StoreRead};
 use triblespace::core::signing_key_file;
 use triblespace::prelude::*;
 
@@ -96,11 +96,7 @@ impl Discovery {
         if signer.to_bytes() != node.signer {
             bail!("node signing identity changed; restart only after an explicit identity handoff");
         }
-        let file = PileFile::open_read_only(&node.pile)
-            .context("open selected workspace pile read-only")?;
-        let mut pile = Pile::with_host(file, Some(signer));
-        let snapshot = pile
-            .snapshot()
+        let snapshot = crate::node_store::read_only_snapshot(&node.pile, signer)
             .context("freeze local workspace discovery")?;
         Ok(Self { snapshot, signer })
     }
