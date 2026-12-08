@@ -967,11 +967,14 @@ fn converge(
 }
 
 /// Converge a narrow legacy V1 observation without erasing richer unobserved
-/// facts, without unioning competing forked heads into a chimera, and without
-/// carrying newer fields backward onto an out-of-order earlier `--as-of` stamp.
+/// facts, without unioning competing forked heads into a chimera, without
+/// carrying newer fields backward onto an out-of-order earlier `--as-of` stamp,
+/// and without duplicating an existing snapshot at `(anchor, observed)` whose
+/// complete V1-observed attribute projection already matches.
 fn converge_narrow_v1(
     observation: &Observation,
     unobserved_by_head: &HashMap<Id, Vec<(Id, [u8; 32])>>,
+    v1_projections_at_stamp: &HashMap<Id, HashSet<BTreeSet<(Id, [u8; 32])>>>,
     convergence: &mut Convergence,
     observed: IntervalValue,
 ) -> Option<Fragment> {
@@ -983,6 +986,15 @@ fn converge_narrow_v1(
     // backward in time and never demoting newer current heads.
     let is_earlier_backfill = newest_stamp.is_some_and(|newest| observed.raw < newest);
     if existing_heads.is_empty() || is_earlier_backfill {
+        if is_earlier_backfill {
+            let observed_v1 = fields_of(&observation.content, None);
+            if v1_projections_at_stamp
+                .get(&observation.anchor_id)
+                .is_some_and(|existing| existing.contains(&observed_v1))
+            {
+                return None;
+            }
+        }
         let content_id = observation
             .content
             .root()
@@ -1913,6 +1925,14 @@ fn with_extra_facts(content: &Fragment, extras: &[(Id, [u8; 32])]) -> Fragment {
     fragment
 }
 
+fn is_snapshot_envelope_attr(attribute: Id) -> bool {
+    attribute == metadata::tag.id()
+        || attribute == revolver::of.id()
+        || attribute == revolver::content.id()
+        || attribute == metadata::created_at.id()
+        || attribute == metadata::supersedes.id()
+}
+
 fn collect_unobserved_by_head(
     current: &TribleSet,
     unobserved: &HashSet<Id>,
@@ -1933,6 +1953,52 @@ fn collect_unobserved_by_head(
         }
     }
     by_head
+}
+
+/// For every existing snapshot stamped with `observed`, collect its complete
+/// V1-observed attribute projection (excluding snapshot envelope attributes and
+/// `unobserved` V2-only attributes) keyed by its anchor. Exact set equality
+/// against a replayed V1 capture ignores only columns V1 never carried, while
+/// preserving sensitivity to presence vs SQL NULL in every V1-captured column.
+fn collect_v1_projections_at_stamp(
+    current: &TribleSet,
+    unobserved: &HashSet<Id>,
+    observed: IntervalValue,
+) -> HashMap<Id, HashSet<BTreeSet<(Id, [u8; 32])>>> {
+    let mut snap_anchor: HashMap<Id, Id> = HashMap::new();
+    for (snap, anchor) in find!(
+        (snap: Id, anchor: Id),
+        pattern!(current, [
+            { ?snap @ metadata::tag: &KIND_SNAPSHOT,
+              revolver::of: ?anchor,
+              metadata::created_at: observed }
+        ])
+    ) {
+        snap_anchor.insert(snap, anchor);
+    }
+    if snap_anchor.is_empty() {
+        return HashMap::new();
+    }
+    let mut fields_by_snap: HashMap<Id, BTreeSet<(Id, [u8; 32])>> =
+        snap_anchor.keys().map(|&s| (s, BTreeSet::new())).collect();
+    for trible in current.iter() {
+        if let Some(fields) = fields_by_snap.get_mut(trible.e()) {
+            let attr = *trible.a();
+            if !is_snapshot_envelope_attr(attr) && !unobserved.contains(&attr) {
+                let raw = trible
+                    .v::<triblespace::core::inline::encodings::UnknownInline>()
+                    .raw;
+                fields.insert((attr, raw));
+            }
+        }
+    }
+    let mut by_anchor: HashMap<Id, HashSet<BTreeSet<(Id, [u8; 32])>>> = HashMap::new();
+    for (snap, fields) in fields_by_snap {
+        if let Some(&anchor) = snap_anchor.get(&snap) {
+            by_anchor.entry(anchor).or_default().insert(fields);
+        }
+    }
+    by_anchor
 }
 
 const USERLIST_COLUMNS: &[&str] = &["userid", "name", "initials", "first_name", "last_name"];
@@ -2443,11 +2509,14 @@ pub fn ingest(
                 &statement_with_fields(table, options.include_removed, options.mandant, &options.field_bindings)?,
             )?;
             let (columns, is_legacy_v1) = columns_for_capture(table, source, &body)?;
-            let unobserved_by_head = if is_legacy_v1 {
+            let (unobserved_by_head, v1_projections_at_stamp) = if is_legacy_v1 {
                 let unobserved: HashSet<Id> = unobserved_in_legacy_v1(table).into_iter().collect();
-                collect_unobserved_by_head(&current, &unobserved)
+                (
+                    collect_unobserved_by_head(&current, &unobserved),
+                    collect_v1_projections_at_stamp(&current, &unobserved, stamp),
+                )
             } else {
-                HashMap::new()
+                (HashMap::new(), HashMap::new())
             };
             let rows = decode_copy(&body, columns.len(), table)?;
             let mut outcome = TableOutcome {
@@ -2481,6 +2550,7 @@ pub fn ingest(
                             converge_narrow_v1(
                                 &observation,
                                 &unobserved_by_head,
+                                &v1_projections_at_stamp,
                                 &mut convergence,
                                 stamp,
                             )
@@ -6442,6 +6512,191 @@ mod tests {
             !exists!(pattern!(&facts, [{ jan_snap @ sales::address: _?v }])),
             "earlier January V1 snapshot must never carry February's address backward in time"
         );
+    }
+
+    #[test]
+    fn replaying_historical_v1_after_later_rich_head_matches_complete_v1_projection() {
+        let fixture = Fixture::new();
+        let at = |s: i64| {
+            let e = Epoch::from_tai_seconds(1_700_000_000.0 + s as f64);
+            (e, e).try_to_inline().unwrap()
+        };
+        let options_at = |s: i64| Options {
+            tables: vec!["l_261".to_owned()],
+            observed: Some(at(s)),
+            ..Options::default()
+        };
+
+        // 1. January rich capture (t=10): due_date set, outstanding=119000, VAT+address set.
+        fixture.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("docid", "79"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24079"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_13", "Jan Address\\nBremen"),
+                    ("f_17", "119000"),
+                    ("f_17_c", "64"),
+                    ("f_25", "2026-02-28"),
+                    ("f_58", "DE-JAN-111"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        assert_eq!(fixture.ingest(&options_at(10)).changed(), 1);
+
+        // 2. February narrow V1 capture (t=20): outstanding changes to 59000, due_date still
+        //    2026-02-28 -> enriched Feb snapshot inherits Jan's VAT+address.
+        let feb_v1_with_due = row_for_cols(
+            L_261_COLUMNS_V1,
+            &[
+                ("docid", "79"),
+                ("company", "1"),
+                ("doctype", "285"),
+                ("f_3", "RE24079"),
+                ("f_7", "64"),
+                ("f_8", "100000"),
+                ("f_8_c", "64"),
+                ("f_9", "19000"),
+                ("f_9_c", "64"),
+                ("f_10", "119000"),
+                ("f_10_c", "64"),
+                ("f_17", "59000"),
+                ("f_17_c", "64"),
+                ("f_25", "2026-02-28"),
+                ("trashed", "f"),
+                ("deactivated", "f"),
+            ],
+        );
+        fixture.table("l_261", &feb_v1_with_due);
+        assert_eq!(fixture.ingest(&options_at(20)).changed(), 1);
+
+        // 3. March rich capture (t=30): outstanding=0, becomes newest current head.
+        fixture.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("docid", "79"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24079"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_13", "Mar Address\\nBremen"),
+                    ("f_17", "0"),
+                    ("f_17_c", "64"),
+                    ("f_25", "2026-02-28"),
+                    ("f_58", "DE-MAR-333"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        assert_eq!(fixture.ingest(&options_at(30)).changed(), 1);
+        let (_, sales_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 79);
+        let mar_head = head_of(&fixture.facts(), sales_anchor).unwrap();
+
+        // 4. Replay the exact identical February narrow V1 capture at --as-of Feb (t=20):
+        //    even though the existing Feb snapshot is enriched with Jan's VAT+address, its
+        //    complete V1 projection matches, so ZERO new snapshots are emitted.
+        fixture.table("l_261", &feb_v1_with_due);
+        let feb_replay = fixture.ingest(&options_at(20));
+        assert_eq!(
+            feb_replay.changed(),
+            0,
+            "replaying identical Feb V1 capture at --as-of Feb must not emit a duplicate bare snapshot"
+        );
+        let feb_snaps_after_idempotent: Vec<Id> = find!(
+            snap: Id,
+            pattern!(&fixture.facts(), [
+                { ?snap @ metadata::tag: &KIND_SNAPSHOT,
+                  revolver::of: sales_anchor,
+                  metadata::created_at: at(20) }
+            ])
+        )
+        .collect();
+        assert_eq!(feb_snaps_after_idempotent.len(), 1);
+
+        // 5. Now replay a DIFFERENT same-time February V1 capture at --as-of Feb (t=20)
+        //    where V1-captured `f_25` (due_date) is SQL NULL (absent): exact V1 projection
+        //    MUST distinguish absence from presence and emit the genuine same-time alternative,
+        //    while keeping March as current head.
+        let feb_v1_null_due = row_for_cols(
+            L_261_COLUMNS_V1,
+            &[
+                ("docid", "79"),
+                ("company", "1"),
+                ("doctype", "285"),
+                ("f_3", "RE24079"),
+                ("f_7", "64"),
+                ("f_8", "100000"),
+                ("f_8_c", "64"),
+                ("f_9", "19000"),
+                ("f_9_c", "64"),
+                ("f_10", "119000"),
+                ("f_10_c", "64"),
+                ("f_17", "59000"),
+                ("f_17_c", "64"),
+                ("trashed", "f"),
+                ("deactivated", "f"),
+            ],
+        );
+        fixture.table("l_261", &feb_v1_null_due);
+        let feb_null_due = fixture.ingest(&options_at(20));
+        assert_eq!(
+            feb_null_due.changed(),
+            1,
+            "SQL NULL in a V1-captured column at the same timestamp is a distinct observation"
+        );
+        // Replaying that second Feb V1 capture again is also idempotent.
+        assert_eq!(fixture.ingest(&options_at(20)).changed(), 0);
+
+        let facts = fixture.facts();
+        assert_eq!(
+            head_of(&facts, sales_anchor),
+            Some(mar_head),
+            "March rich head must remain current"
+        );
+        let feb_snaps: Vec<Id> = find!(
+            snap: Id,
+            pattern!(&facts, [
+                { ?snap @ metadata::tag: &KIND_SNAPSHOT,
+                  revolver::of: sales_anchor,
+                  metadata::created_at: at(20) }
+            ])
+        )
+        .collect();
+        assert_eq!(
+            feb_snaps.len(),
+            2,
+            "both the original enriched Feb snapshot and the distinct null-due-date Feb alternative must stay visible"
+        );
+        let with_due = feb_snaps
+            .iter()
+            .filter(|&&s| exists!(pattern!(&facts, [{ s @ sales::due_date: _?d }])))
+            .count();
+        let without_due = feb_snaps
+            .iter()
+            .filter(|&&s| !exists!(pattern!(&facts, [{ s @ sales::due_date: _?d }])))
+            .count();
+        assert_eq!((with_due, without_due), (1, 1));
     }
 
     fn content_digest(facts: &TribleSet, head: Id) -> Id {
