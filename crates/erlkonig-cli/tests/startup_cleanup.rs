@@ -1,0 +1,174 @@
+//! Real `erlkonig serve` subprocess checks on a synthetic isolated node.
+//! Any startup failure before `Runtime` exists must close the node pile
+//! explicitly before releasing the owner lock, leaving the pile reopenable.
+
+use erlkonig_core::{
+    config::Bootstrap,
+    init,
+    node_store::{NodeSettings, NodeStore},
+};
+use std::fs::{self, OpenOptions};
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Scratch directory removed on drop, including on failure.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_store(node: &Path) -> NodeStore {
+    let bootstrap = Bootstrap::new(node);
+    NodeStore::open(&bootstrap.pile, init::prepare(&bootstrap).unwrap()).unwrap()
+}
+
+fn prepare_synthetic_node(prefix: &str, mcp_port: u16) -> (Scratch, PathBuf, PathBuf, PathBuf, Vec<u8>) {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(
+        Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{prefix}-{}-{nanos}", std::process::id())),
+    );
+    let home = scratch.0.join("home");
+    let tmp = scratch.0.join("tmp");
+    let data = scratch.0.join("data");
+    let node = home.join(".local/share/triblespace/custody");
+    for dir in [&home, &tmp, &data, &node] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let bootstrap = Bootstrap::new(&node);
+    let _signer = init::prepare(&bootstrap).unwrap();
+    let mut store = open_store(&node);
+    let view = store.config().unwrap();
+    store
+        .put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port,
+                sync_enabled: false,
+                maintenance_enabled: false,
+            },
+        )
+        .unwrap();
+    store.close().unwrap();
+    let before = fs::read(&bootstrap.pile).unwrap();
+    (scratch, home, data, node, before)
+}
+
+fn run_serve(root: &Path, home: &Path, data: &Path) -> (ExitStatus, String) {
+    let log = root.join("serve.stderr");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_erlkonig"))
+        .args(["serve", "--data-dir"])
+        .arg(data)
+        .env_clear()
+        .env("HOME", home)
+        .env("TMPDIR", root.join("tmp"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let limit = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "serve did not exit within 60 s:\n{}",
+                fs::read_to_string(&log).unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = fs::read_to_string(&log).unwrap();
+    (status, stderr)
+}
+
+#[test]
+fn bind_refusal_closes_the_node_pile_before_releasing_the_owner_lock() {
+    let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let (scratch, home, data, node, before) = prepare_synthetic_node("bind-refusal", port);
+
+    let (status, stderr) = run_serve(&scratch.0, &home, &data);
+    eprintln!("serve {status}, stderr:\n{stderr}");
+
+    assert_eq!(status.code(), Some(1));
+    assert!(
+        stderr.contains("cannot open the local authenticated MCP service"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Local endpoint:"), "{stderr}");
+    assert!(
+        !stderr.contains("dropped without calling close()"),
+        "unclosed pile on bind refusal:\n{stderr}"
+    );
+    assert!(!stderr.contains("cleanup also failed"), "{stderr}");
+    assert_eq!(
+        fs::read(Bootstrap::new(&node).pile).unwrap(),
+        before,
+        "the refused start changed the pile"
+    );
+
+    // Owner lock is released and the next owner reopens the pile with unchanged settings.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data.join("node.lock"))
+        .unwrap();
+    lock.try_lock().expect("owner lock was not released");
+    let mut store = open_store(&node);
+    assert_eq!(store.config().unwrap().settings().unwrap().mcp_port, port);
+    store.close().unwrap();
+    drop(lock);
+    drop(held);
+}
+
+#[test]
+fn mcp_token_failure_closes_the_node_pile_before_releasing_the_owner_lock() {
+    let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    drop(held);
+    let (scratch, home, data, node, before) = prepare_synthetic_node("token-failure", port);
+
+    // Place a directory at mcp.token so credentials::load_or_create fails
+    // after NodeStore::from_pile succeeded and before Runtime exists.
+    fs::create_dir(data.join("mcp.token")).unwrap();
+
+    let (status, stderr) = run_serve(&scratch.0, &home, &data);
+    eprintln!("serve {status}, stderr:\n{stderr}");
+
+    assert_eq!(status.code(), Some(1));
+    assert!(!stderr.contains("Local endpoint:"), "{stderr}");
+    assert!(
+        !stderr.contains("dropped without calling close()"),
+        "unclosed pile on mcp.token failure:\n{stderr}"
+    );
+    assert!(!stderr.contains("cleanup also failed"), "{stderr}");
+    assert_eq!(
+        fs::read(Bootstrap::new(&node).pile).unwrap(),
+        before,
+        "the refused start changed the pile"
+    );
+
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data.join("node.lock"))
+        .unwrap();
+    lock.try_lock().expect("owner lock was not released");
+    let mut store = open_store(&node);
+    assert_eq!(store.config().unwrap().settings().unwrap().mcp_port, port);
+    store.close().unwrap();
+    drop(lock);
+}
