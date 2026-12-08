@@ -42,6 +42,7 @@ use self::schema::{
 };
 use crate::access::{load_signer, open_pile_strict, open_collection};
 
+pub mod decisions;
 pub mod dossier;
 pub mod schema;
 

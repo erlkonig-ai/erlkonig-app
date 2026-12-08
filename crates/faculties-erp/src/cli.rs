@@ -260,6 +260,58 @@ enum RevolverCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Record an attributed human or agent decision on one billing lead
+    /// (`work`, `invoice`, or `offer`) keyed by its Revolver record anchor ID.
+    Decide {
+        /// Revolver record anchor ID (32 hex chars) this lead is about.
+        #[arg(long, value_name = "HEX_ID")]
+        subject: String,
+        /// Lead kind: `work`, `invoice`, or `offer`.
+        #[arg(long, value_name = "KIND")]
+        kind: String,
+        /// Verdict: `still-to-invoice` / `intentionally-unbilled` (work),
+        /// `balance-confirmed-outstanding` / `paid-elsewhere` (invoice),
+        /// `still-open` / `dropped` (offer).
+        #[arg(long, value_name = "VERDICT")]
+        verdict: String,
+        /// Optional confirmed outstanding EUR balance (strictly positive;
+        /// valid only with `--verdict balance-confirmed-outstanding`).
+        #[arg(long, value_name = "EUR")]
+        amount: Option<String>,
+        /// Person or zooid reaching/recording this decision.
+        #[arg(long, value_name = "NAME")]
+        author: String,
+        /// Optional Relations persona ID (32 hex chars) for the author.
+        #[arg(long, value_name = "HEX_ID")]
+        author_id: Option<String>,
+        /// Optional colleague who supplied context, distinct from `--author`.
+        #[arg(long, value_name = "NAME")]
+        informant: Option<String>,
+        /// What informed the decision (e.g. "asked Anna on Teams", "checked DATEV").
+        #[arg(long, value_name = "TEXT")]
+        basis: String,
+        /// Explicit decision timestamp (`YYYY-MM-DD HH:MM:SS`) instead of now.
+        #[arg(long, value_name = "TIMESTAMP")]
+        as_of: Option<String>,
+        /// Emit structured JSON receipt.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect recorded billing-lead decisions and any cross-author disagreements.
+    Decisions {
+        /// Filter to one Revolver record anchor ID (32 hex chars).
+        #[arg(long, value_name = "HEX_ID")]
+        subject: Option<String>,
+        /// Filter to one lead kind (`work`, `invoice`, or `offer`).
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Show only leads with cross-author or concurrent disagreement.
+        #[arg(long)]
+        conflicts_only: bool,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_currency_codes(pairs: &[String]) -> Result<BTreeMap<String, String>> {
@@ -558,6 +610,126 @@ fn cmd_document(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cmd_decide(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    subject: &str,
+    kind: &str,
+    verdict: &str,
+    amount: Option<&str>,
+    author: &str,
+    author_id: Option<&str>,
+    informant: Option<&str>,
+    basis: &str,
+    as_of: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    use crate::revolver::decisions::{
+        decide, parse_eur_amount, parse_lead_kind, parse_verdict, DecisionRequest,
+    };
+    let subject = crate::finance::cli::parse_id(subject)
+        .with_context(|| format!("--subject {subject:?}"))?;
+    let kind = parse_lead_kind(kind)?;
+    let verdict = parse_verdict(verdict)?;
+    let confirmed_outstanding = amount.map(parse_eur_amount).transpose()?;
+    let author_id = author_id
+        .map(|raw| crate::finance::cli::parse_id(raw).with_context(|| format!("--author-id {raw:?}")))
+        .transpose()?;
+    let decided_at = match as_of {
+        None => None,
+        Some(text) => Some(
+            parse_timestamp(text)
+                .with_context(|| format!("--as-of {text:?} is not a timestamp"))?
+                .with_context(|| format!("--as-of {text:?} is too early"))?,
+        ),
+    };
+    let request = DecisionRequest {
+        subject,
+        kind,
+        verdict,
+        confirmed_outstanding,
+        author: author.to_owned(),
+        author_id,
+        informant: informant.map(str::to_owned),
+        basis: basis.to_owned(),
+        decided_at,
+    };
+    let receipt = decide(pile, key, handle, &request)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+    } else {
+        let amt = receipt
+            .confirmed_outstanding_eur
+            .as_deref()
+            .map(|a| format!(" ({a})"))
+            .unwrap_or_default();
+        let status = if receipt.already_recorded {
+            "already recorded"
+        } else {
+            "recorded"
+        };
+        println!(
+            "{status} decision {} on {} [{}]: {}{} by {} — basis: {}",
+            receipt.decision_id,
+            receipt.subject,
+            receipt.kind.as_str(),
+            receipt.verdict.as_str(),
+            amt,
+            receipt.author,
+            receipt.basis
+        );
+    }
+    Ok(())
+}
+
+fn cmd_decisions(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    subject: Option<&str>,
+    kind: Option<&str>,
+    conflicts_only: bool,
+    json: bool,
+) -> Result<()> {
+    use crate::revolver::decisions::{
+        decisions_for_space, format_decisions_report, parse_lead_kind, LeadStatus,
+    };
+    let subject_filter = subject
+        .map(|raw| {
+            crate::finance::cli::parse_id(raw)
+                .with_context(|| format!("--subject {raw:?}"))
+                .map(|id| format!("{id:X}"))
+        })
+        .transpose()?;
+    let kind_filter = kind.map(parse_lead_kind).transpose()?;
+    let snapshot = crate::revolver::read_snapshot(pile, key, handle)?;
+    let mut report = decisions_for_space(&snapshot.facts, &snapshot.reader);
+    if let Some(hex) = &subject_filter {
+        report.leads.retain(|lead| &lead.subject == hex);
+    }
+    if let Some(k) = kind_filter {
+        report.leads.retain(|lead| lead.kind == k);
+    }
+    if conflicts_only {
+        report
+            .leads
+            .retain(|lead| lead.status == LeadStatus::Disagreement);
+    }
+    report.conflicts = report
+        .leads
+        .iter()
+        .filter(|lead| lead.status == LeadStatus::Disagreement)
+        .count();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", format_decisions_report(&report));
+    }
+    Ok(())
+}
+
 fn require_pile(pile: Option<&Path>) -> Result<&Path> {
     pile.context("this operation requires --pile PATH or the PILE environment variable")
 }
@@ -633,6 +805,46 @@ where
                     json,
                 )
             }
+            RevolverCommand::Decide {
+                subject,
+                kind,
+                verdict,
+                amount,
+                author,
+                author_id,
+                informant,
+                basis,
+                as_of,
+                json,
+            } => cmd_decide(
+                require_pile(pile.as_deref())?,
+                key.as_deref(),
+                require_collection(collection)?,
+                &subject,
+                &kind,
+                &verdict,
+                amount.as_deref(),
+                &author,
+                author_id.as_deref(),
+                informant.as_deref(),
+                &basis,
+                as_of.as_deref(),
+                json,
+            ),
+            RevolverCommand::Decisions {
+                subject,
+                kind,
+                conflicts_only,
+                json,
+            } => cmd_decisions(
+                require_pile(pile.as_deref())?,
+                key.as_deref(),
+                require_collection(collection)?,
+                subject.as_deref(),
+                kind.as_deref(),
+                conflicts_only,
+                json,
+            ),
             RevolverCommand::Verify { source, selection } => cmd_verify(
                 require_pile(pile.as_deref())?,
                 key.as_deref(),
