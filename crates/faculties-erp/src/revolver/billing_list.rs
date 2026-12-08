@@ -531,22 +531,194 @@ pub fn billing_lists(
     as_of: &str,
 ) -> Result<BillingLists> {
     let as_of = parse_as_of(as_of)?;
-    let _ = (space, reader);
-    let empty = || ListTotal {
-        rows: 0,
-        total_eur: format_eur(zero()),
-        rows_outside_total: 0,
+    let ctx = Ctx {
+        space,
+        reader,
+        heads: heads(space),
     };
+    let docs = sales_documents(&ctx);
+    let allocations = allocations_by_document(&ctx);
+
+    // ---- 1. overdue ----
+    let mut overdue = Vec::new();
+    for doc in docs.iter().filter(|d| d.is(DOCTYPE_INVOICE)) {
+        let outstanding = euros(space, &doc.live, &sales::outstanding);
+        let due = dates(space, &doc.live, &sales::due_date);
+        let open = outstanding.iter().any(|v| *v > zero());
+        let past_due = due.iter().any(|d| d.as_str() < as_of.as_str());
+        if !(open && past_due) {
+            continue;
+        }
+        let gross = euros(space, &doc.live, &sales::gross_total);
+        let (allocated, n_alloc) = allocations.get(&doc.anchor).copied().unwrap_or((zero(), 0));
+        let expected: Vec<Ratio<i128>> = gross.iter().map(|g| *g - allocated).collect();
+        let agrees =
+            matches!((single(&outstanding), single(&expected)), (Some(a), Some(b)) if a == b);
+        let open_amount = single(&outstanding);
+        overdue.push((
+            OverdueRow {
+                invoice: ctx.document_signal(doc.anchor, &doc.live),
+                due_date: due,
+                outstanding_eur: fmt_all(&outstanding),
+                allocated_eur: format_eur(allocated),
+                allocations: n_alloc,
+                gross_minus_allocated_eur: fmt_all(&expected),
+                outstanding_agrees_with_allocations: agrees,
+                customer: ids(space, &doc.live, &sales::customer)
+                    .into_iter()
+                    .map(|p| ctx.party_label(p))
+                    .collect(),
+                project: doc.projects.first().map(|&p| ctx.project_ref(p)),
+                document_owner: ctx.owners(&doc.live),
+                chaser: UNASSIGNED.to_owned(),
+                forked_heads: ctx.all_heads(doc.anchor).len().saturating_sub(1),
+            },
+            open_amount,
+        ));
+    }
+    overdue.sort_by(|a, b| {
+        a.0.due_date
+            .cmp(&b.0.due_date)
+            .then(a.0.invoice.anchor.cmp(&b.0.invoice.anchor))
+    });
+    let overdue_total = total(overdue.iter().map(|p| p.1));
+    let overdue: Vec<OverdueRow> = overdue.into_iter().map(|p| p.0).collect();
+
+    // Documents per project.
+    let mut offers_of: HashMap<Id, Vec<&SalesDoc>> = HashMap::new();
+    let mut invoices_of: HashMap<Id, Vec<&SalesDoc>> = HashMap::new();
+    for doc in &docs {
+        for &p in &doc.projects {
+            if doc.is(DOCTYPE_OFFER) {
+                offers_of.entry(p).or_default().push(doc);
+            }
+            if doc.is(DOCTYPE_INVOICE) {
+                invoices_of.entry(p).or_default().push(doc);
+            }
+        }
+    }
+    let bookings = bookings_before(&ctx, &as_of);
+
+    let mut waiting = Vec::new();
+    let mut waiting_amounts = Vec::new();
+    let mut ready_none: Vec<(ReadyRow, Option<Ratio<i128>>)> = Vec::new();
+    let mut ready_part: Vec<(ReadyRow, Option<Ratio<i128>>)> = Vec::new();
+    for (anchor,) in find!(
+        (anchor: Id),
+        pattern!(space, [{ ?anchor @ metadata::tag: &KIND_PROJECT }])
+    ) {
+        let live = ctx.live_heads(anchor);
+        if live.is_empty() {
+            continue;
+        }
+        let offers = offers_of.get(&anchor).map_or(&[][..], Vec::as_slice);
+        let invoices = invoices_of.get(&anchor).map_or(&[][..], Vec::as_slice);
+        let owners = || {
+            let mut set = BTreeSet::new();
+            for d in offers.iter().chain(invoices.iter()) {
+                set.extend(ctx.owners(&d.live));
+            }
+            set.into_iter().collect::<Vec<_>>()
+        };
+        let forked = ctx.all_heads(anchor).len().saturating_sub(1);
+
+        // ---- 2. waiting on approval ----
+        let f9 = shorts(space, &live, &project::number);
+        let f12 = dates(space, &live, &project::date);
+        if !offers.is_empty() && invoices.is_empty() {
+            let mut sum = Some(zero());
+            for d in offers {
+                match (sum, single(&euros(space, &d.live, &sales::gross_total))) {
+                    (Some(s), Some(g)) => sum = Some(s + g),
+                    _ => sum = None,
+                }
+            }
+            waiting_amounts.push(sum);
+            waiting.push(WaitingRow {
+                project: ctx.project_ref(anchor),
+                offers: offers
+                    .iter()
+                    .map(|d| ctx.document_signal(d.anchor, &d.live))
+                    .collect(),
+                project_f9: f9,
+                project_f12: f12,
+                invoices: 0,
+                offered_gross_eur: sum.map(format_eur),
+                document_owner: owners(),
+                chaser: UNASSIGNED.to_owned(),
+                forked_heads: forked,
+            });
+        }
+
+        // ---- 3. ready to invoice ----
+        let delivery = dates(space, &live, &project::delivery_date);
+        let delivered = delivery.iter().any(|d| d.as_str() < as_of.as_str());
+        let booked = bookings.get(&anchor);
+        let worked = delivered || booked.is_some();
+        let sales_total = euros(space, &live, &project::sales_total);
+        let mut gross = zero();
+        let mut net = zero();
+        for d in invoices {
+            gross += euros(space, &d.live, &sales::gross_total)
+                .first()
+                .copied()
+                .unwrap_or_else(zero);
+            net += euros(space, &d.live, &sales::net_total)
+                .first()
+                .copied()
+                .unwrap_or_else(zero);
+        }
+        let no_invoice = worked && invoices.is_empty();
+        let partly = !invoices.is_empty() && sales_total.iter().any(|t| *t > net);
+        if !(no_invoice || partly) {
+            continue;
+        }
+        let uninvoiced = single(&sales_total).map(|t| t - net);
+        let row = ReadyRow {
+            project: ctx.project_ref(anchor),
+            bookings_before_as_of: booked.map_or(0, |b| b.0),
+            last_booking_date: booked.map(|b| b.1.clone()),
+            delivery_date: delivery,
+            sales_total_eur: fmt_all(&sales_total),
+            invoices: invoices.len(),
+            invoiced_gross_eur: format_eur(gross),
+            invoiced_net_eur: format_eur(net),
+            uninvoiced_eur: uninvoiced.map(format_eur),
+            document_owner: owners(),
+            chaser: UNASSIGNED.to_owned(),
+            forked_heads: forked,
+        };
+        if no_invoice {
+            ready_none.push((row, uninvoiced));
+        } else {
+            ready_part.push((row, uninvoiced));
+        }
+    }
+    let mut waiting_pairs: Vec<_> = waiting.into_iter().zip(waiting_amounts).collect();
+    waiting_pairs.sort_by(|a, b| {
+        b.0.offers
+            .iter()
+            .flat_map(|o| o.date.iter())
+            .max()
+            .cmp(&a.0.offers.iter().flat_map(|o| o.date.iter()).max())
+            .then(a.0.project.anchor.cmp(&b.0.project.anchor))
+    });
+    let waiting_total = total(waiting_pairs.iter().map(|p| p.1));
+    let waiting = waiting_pairs.into_iter().map(|p| p.0).collect();
+
+    let (ready_no_invoice_total, ready_no_invoice) = finish_ready(ready_none);
+    let (ready_partly_invoiced_total, ready_partly_invoiced) = finish_ready(ready_part);
+
     Ok(BillingLists {
         as_of,
-        overdue_total: empty(),
-        waiting_total: empty(),
-        ready_no_invoice_total: empty(),
-        ready_partly_invoiced_total: empty(),
-        overdue: Vec::new(),
-        waiting_on_approval: Vec::new(),
-        ready_no_invoice: Vec::new(),
-        ready_partly_invoiced: Vec::new(),
+        overdue_total,
+        waiting_total,
+        ready_no_invoice_total,
+        ready_partly_invoiced_total,
+        overdue,
+        waiting_on_approval: waiting,
+        ready_no_invoice,
+        ready_partly_invoiced,
     })
 }
 
