@@ -1,0 +1,9 @@
+== plant kind: verified_keyed_commit becomes [return f[3] == "ok"]
+WRONG PLANT the line naming the commit is an attach, not a keyed commit (wanted red)
+WRONG PLANT both pairs only on an attach line (wanted red)
+selftest: 2 wrong
+== plant signature: verified_keyed_commit becomes [return f[0] == "keyed-commit"]
+WRONG PLANT the carrying keyed commit's signature is INVALID (wanted red)
+WRONG PLANT both pairs only on a keyed commit whose signature is INVALID (wanted red)
+WRONG an INVALID line's wrong pairing is not provenance; a verified line resolves both (wanted green)
+selftest: 3 wrong

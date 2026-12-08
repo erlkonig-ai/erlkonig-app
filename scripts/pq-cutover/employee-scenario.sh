@@ -410,7 +410,7 @@ keyed keyed-edits-A-on-B team A B "A team during B offline" "A team after"
 keyed keyed-edit-B-on-A personal B A "B personal after"
 keyed keyed-edit-C-on-A-and-B team C "A B" "C team after"
 # B's unswitched /36 edit (Astra cba08259 (1)), by its own ids: carried into the successor on both A and B
-# (seen there by goal id, and a successor record names its commit in sources=), or B's
+# (seen there by goal id, and a verified successor keyed-commit line names its commit in sources=), or B's
 # config_inspect.migration.pending names that goal or commit. An unrelated pending entry does not count.
 carried=$([ "$UNSW_SEEN" = 1 ] && [ -n "$C_UNSW" ] && $LIB carried "$OUT/succ-personal-A" "$C_UNSW" && $LIB carried "$OUT/succ-personal-B" "$C_UNSW" && echo 1)
 pend=$([ -n "$G_UNSW$C_UNSW" ] && $LIB pending_names "$OUT/inspect-B-a0.json" "${G_UNSW:--}" "${C_UNSW:--}" 2>/dev/null)

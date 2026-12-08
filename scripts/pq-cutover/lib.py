@@ -17,6 +17,11 @@ def tool_text(path):
     return text, bool(d.get("isError"))
 
 
+def verified_keyed_commit(f):
+    """A `records` line (kind id signer signature ...) that is a keyed commit with signature=ok."""
+    return f[0] == "keyed-commit" and f[3] == "ok"
+
+
 def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "text":  # PATH -> text; exit 1 when the tool reported an error
@@ -120,11 +125,11 @@ def main():
         want = bytes.fromhex(args[1])
         ok = len(b) % 64 == 0 and any(b[i:i + 16] == want for i in range(0, len(b), 64))
         sys.exit(0 if ok else 1)
-    if cmd == "carried":  # RECORDS_FILE COMMIT -> exit 0 iff some record names COMMIT in sources=
+    if cmd == "carried":  # RECORDS_FILE COMMIT -> exit 0 iff a verified keyed commit names COMMIT in sources=
         c = args[1].lower()
         for line in open(args[0]):
             f = line.split()
-            if len(f) >= 5 and c in f[4].split(","):
+            if len(f) >= 5 and verified_keyed_commit(f) and c in f[4].split(","):
                 sys.exit(0)
         sys.exit(1)
     if cmd == "pending_names":  # INSPECT_PATH ID... -> pending entries naming one of the IDs; exit 1 if none
@@ -159,7 +164,10 @@ def main():
         pairs = set()
         for line in open(args[1]):
             f = line.split()
-            if len(f) < 6 or f[4] == "-":
+            # Only a keyed commit whose signature verified is an adoption; the log
+            # still prints resolved sources on an INVALID line, and that is not
+            # provenance.
+            if len(f) < 6 or f[4] == "-" or not verified_keyed_commit(f):
                 continue
             src, aut = f[4].split(","), f[5].split(",")
             if len(src) != len(aut):
