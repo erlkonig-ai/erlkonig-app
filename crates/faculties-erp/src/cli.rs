@@ -260,6 +260,19 @@ enum RevolverCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Read-only billing lists as of a day: overdue invoices, offers waiting on
+    /// approval, and projects ready to invoice (no invoice yet, or partly invoiced).
+    Billing {
+        /// Day the lists are computed for (YYYY-MM-DD); signals must lie before it.
+        #[arg(long = "as-of", value_name = "DAY")]
+        as_of: String,
+        /// Rows printed per list in human output (0 = all). JSON always has all rows.
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Emit structured JSON instead of human-readable rows.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_currency_codes(pairs: &[String]) -> Result<BTreeMap<String, String>> {
@@ -514,6 +527,29 @@ fn cmd_projects(
     Ok(())
 }
 
+fn cmd_billing(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    as_of: &str,
+    limit: usize,
+    json: bool,
+) -> Result<()> {
+    let day = crate::revolver::billing_list::parse_as_of(as_of)?;
+    let snapshot = crate::revolver::read_snapshot(pile, key, handle)?;
+    let lists =
+        crate::revolver::billing_list::billing_lists(&snapshot.facts, &snapshot.reader, &day)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&lists)?);
+    } else {
+        print!(
+            "{}",
+            crate::revolver::billing_list::format_billing_lists(&lists, limit)
+        );
+    }
+    Ok(())
+}
+
 fn cmd_project(
     pile: &Path,
     key: Option<&Path>,
@@ -624,6 +660,14 @@ where
                     json,
                 )
             }
+            RevolverCommand::Billing { as_of, limit, json } => cmd_billing(
+                require_pile(pile.as_deref())?,
+                key.as_deref(),
+                require_collection(collection)?,
+                &as_of,
+                limit,
+                json,
+            ),
             RevolverCommand::Document { selector, json } => {
                 cmd_document(
                     require_pile(pile.as_deref())?,
