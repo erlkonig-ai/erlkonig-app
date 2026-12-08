@@ -2081,6 +2081,13 @@ fn format_sales_document_body(doc: &SalesDocumentDossier, indent: &str) -> Strin
         doc.docid,
         doc.anchor
     );
+    if doc.forked_heads > 0 {
+        let _ = writeln!(
+            out,
+            "{indent}  WARNING: sales document anchor has {} extra forked head snapshot(s)",
+            doc.forked_heads
+        );
+    }
     if let Some(owner) = &doc.document_owner {
         let _ = writeln!(
             out,
@@ -2262,6 +2269,13 @@ pub fn format_document_dossier(d: &DocumentDossier) -> String {
             );
             if let Some(s) = &document.supplier {
                 let _ = writeln!(out, "  supplier: {}", s.name);
+            }
+            if document.forked_heads > 0 {
+                let _ = writeln!(
+                    out,
+                    "  WARNING: purchase document anchor has {} extra forked head snapshot(s)",
+                    document.forked_heads
+                );
             }
             let _ = writeln!(
                 out,
@@ -3624,5 +3638,181 @@ mod tests {
         assert_eq!(v1_doc.net_free_eur, None);
         assert_eq!(v1_doc.tax_full_eur, None);
         assert_eq!(v1_doc.tax_reduced_eur, None);
+    }
+
+    #[test]
+    fn narrow_v1_replay_over_forked_rich_heads_preserves_fork_and_never_mixes_pairings() {
+        let f = DossierFixture::new();
+
+        // 1. Two competing equal-time rich 72-column heads at 2024-02-01:
+        //    Head 1: (address "Alpha Str 1, Bremen", vat_id "DE-ZZZ")
+        //    Head 2: (address "Beta Str 2, Hamburg", vat_id "DE-YYY")
+        f.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("company", "1"),
+                    ("docid", "920"),
+                    ("doctype", "285"),
+                    ("f_3", "RE-2024-920"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_13", "Alpha Str 1, Bremen"),
+                    ("f_17", "119000"),
+                    ("f_17_c", "64"),
+                    ("f_58", "DE-ZZZ"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        f.ingest_at("2024-02-01 10:00:00");
+
+        f.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("company", "1"),
+                    ("docid", "920"),
+                    ("doctype", "285"),
+                    ("f_3", "RE-2024-920"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_13", "Beta Str 2, Hamburg"),
+                    ("f_17", "119000"),
+                    ("f_17_c", "64"),
+                    ("f_58", "DE-YYY"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        f.ingest_at("2024-02-01 10:00:00");
+
+        let assert_intact_fork = |f: &DossierFixture, expected_outstanding: Option<&str>| {
+            let snap = read_snapshot(&f.pile, Some(&f.key), f.collection).unwrap();
+            let doc_ref = resolve_document(&snap.facts, "RE-2024-920").unwrap();
+            let DocumentAnchor::Sales(doc_anchor) = doc_ref else {
+                panic!("expected sales anchor");
+            };
+            let head_map = heads(&snap.facts);
+            let current = head_map.get(&doc_anchor).expect("heads");
+            assert_eq!(current.len(), 2, "fork must stay visible (2 heads)");
+
+            // Verify every individual head snapshot carries ONLY an authentic source pairing
+            // — never the chimera ("Alpha Str 1, Bremen", "DE-YYY") or ("Beta Str 2, Hamburg", "DE-ZZZ").
+            let mut pairings: Vec<(Option<String>, Option<String>)> = current
+                .iter()
+                .map(|&h| {
+                    (
+                        one_text(&snap.facts, &snap.reader, h, &sales::address),
+                        one_text(&snap.facts, &snap.reader, h, &sales::vat_id),
+                    )
+                })
+                .collect();
+            pairings.sort();
+            assert_eq!(
+                pairings,
+                vec![
+                    (Some("Alpha Str 1, Bremen".to_owned()), Some("DE-ZZZ".to_owned())),
+                    (Some("Beta Str 2, Hamburg".to_owned()), Some("DE-YYY".to_owned())),
+                ],
+                "every head must keep its original (address, vat_id) pairing intact"
+            );
+
+            let dossier = document_dossier(&snap.facts, &snap.reader, doc_ref).unwrap();
+            let DocumentDossier::Sales { document: doc, .. } = &dossier else {
+                panic!("expected sales dossier");
+            };
+            assert_eq!(doc.forked_heads, 1, "dossier must report the fork loudly");
+            assert_eq!(doc.outstanding_eur.as_deref(), expected_outstanding);
+            let shown = (doc.frozen_address.as_deref(), doc.frozen_vat_id.as_deref());
+            assert!(
+                shown == (Some("Alpha Str 1, Bremen"), Some("DE-ZZZ"))
+                    || shown == (Some("Beta Str 2, Hamburg"), Some("DE-YYY")),
+                "dossier mixed attributes across forked heads: {shown:?}"
+            );
+            let rendered = format_document_dossier(&dossier);
+            assert!(rendered.contains("extra forked head snapshot"));
+        };
+
+        assert_intact_fork(&f, Some("119.00 EUR"));
+
+        // 2. Later narrow 29-column V1 capture with UNCHANGED V1 fields -> zero new
+        //    snapshots, fork & intact pairings preserved.
+        let v1_row = |outstanding: &str| -> String {
+            let cols: Vec<&str> = crate::revolver::L_261_COLUMNS_V1
+                .iter()
+                .map(|c| match *c {
+                    "docid" => "920",
+                    "company" => "1",
+                    "doctype" => "285",
+                    "f_3" => "RE-2024-920",
+                    "f_7" => "64",
+                    "f_8" => "100000",
+                    "f_8_c" => "64",
+                    "f_9" => "19000",
+                    "f_9_c" => "64",
+                    "f_10" => "119000",
+                    "f_10_c" => "64",
+                    "f_17" => outstanding,
+                    "f_17_c" => "64",
+                    "trashed" => "f",
+                    "deactivated" => "f",
+                    _ => "\\N",
+                })
+                .collect();
+            format!("{}\n", cols.join("\t"))
+        };
+        f.table("l_261", &v1_row("119000"));
+        let report_same = ingest(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &Source::Files {
+                directory: f.snapshot_dir.clone(),
+            },
+            &Options {
+                batch: 1,
+                observed: parse_timestamp("2024-03-01 10:00:00").unwrap(),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report_same.changed(), 0);
+        assert_intact_fork(&f, Some("119.00 EUR"));
+
+        // 3. Later narrow 29-column V1 capture where a V1-observed field (f_17) changes
+        //    to 0 -> emits two parallel successor snapshots at 2024-04-01, updating f_17
+        //    while keeping BOTH intact pairings and forked_heads == 1!
+        f.table("l_261", &v1_row("0"));
+        let report_updated = ingest(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &Source::Files {
+                directory: f.snapshot_dir.clone(),
+            },
+            &Options {
+                batch: 1,
+                observed: parse_timestamp("2024-04-01 10:00:00").unwrap(),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report_updated.changed(), 1);
+        assert_intact_fork(&f, None);
     }
 }

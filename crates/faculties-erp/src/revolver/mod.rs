@@ -803,6 +803,7 @@ pub fn head_register(space: &TribleSet) -> HeadOrder<'_> {
 #[derive(Default)]
 struct Heads {
     by_anchor: HashMap<Id, Vec<Id>>,
+    stamp: HashMap<Id, [u8; 32]>,
 }
 
 impl Heads {
@@ -850,11 +851,18 @@ impl Heads {
             .into_par_iter()
             .map(|(anchor, snapshots)| (anchor, maximal_snapshots(&snapshots, &stamp, &superseded)))
             .collect();
-        Self { by_anchor }
+        Self { by_anchor, stamp }
     }
 
     fn heads(&self, anchor: Id) -> &[Id] {
         self.by_anchor.get(&anchor).map_or(&[], Vec::as_slice)
+    }
+
+    fn newest_stamp(&self, anchor: Id) -> Option<[u8; 32]> {
+        self.heads(anchor)
+            .iter()
+            .filter_map(|head| self.stamp.get(head).copied())
+            .max()
     }
 }
 
@@ -889,8 +897,14 @@ impl Convergence {
         }
     }
 
-    fn advance(&mut self, anchor: Id, snapshot: Id, content: Id) {
+    fn advance(&mut self, anchor: Id, snapshot: Id, content: Id, observed: [u8; 32]) {
         self.heads.by_anchor.insert(anchor, vec![snapshot]);
+        self.heads.stamp.insert(snapshot, observed);
+        self.content.insert(snapshot, content);
+    }
+
+    fn record_historical(&mut self, snapshot: Id, content: Id, observed: [u8; 32]) {
+        self.heads.stamp.insert(snapshot, observed);
         self.content.insert(snapshot, content);
     }
 }
@@ -948,7 +962,120 @@ fn converge(
     fragment += observation.anchor.clone();
     fragment += snapshot;
     fragment += rebase(&observation.content, snapshot_id);
-    convergence.advance(observation.anchor_id, snapshot_id, content_id);
+    convergence.advance(observation.anchor_id, snapshot_id, content_id, observed.raw);
+    Some(fragment)
+}
+
+/// Converge a narrow legacy V1 observation without erasing richer unobserved
+/// facts, without unioning competing forked heads into a chimera, and without
+/// carrying newer fields backward onto an out-of-order earlier `--as-of` stamp.
+fn converge_narrow_v1(
+    observation: &Observation,
+    unobserved_by_head: &HashMap<Id, Vec<(Id, [u8; 32])>>,
+    convergence: &mut Convergence,
+    observed: IntervalValue,
+) -> Option<Fragment> {
+    let existing_heads: Vec<Id> = convergence.heads.heads(observation.anchor_id).to_vec();
+    let newest_stamp = convergence.heads.newest_stamp(observation.anchor_id);
+
+    // Cold anchor OR out-of-order backfill older than current head(s): emit
+    // strictly what this narrow capture observed, never carrying newer facts
+    // backward in time and never demoting newer current heads.
+    let is_earlier_backfill = newest_stamp.is_some_and(|newest| observed.raw < newest);
+    if existing_heads.is_empty() || is_earlier_backfill {
+        let content_id = observation
+            .content
+            .root()
+            .expect("intrinsic content has one root");
+        let snapshot = entity! {
+            metadata::tag: &KIND_SNAPSHOT,
+            revolver::of: observation.anchor_id,
+            revolver::content: content_id,
+            metadata::created_at: observed,
+        };
+        let snapshot_id = snapshot.root().expect("intrinsic snapshot has one root");
+        if convergence.content.contains_key(&snapshot_id) {
+            return None;
+        }
+        let mut fragment = Fragment::empty();
+        fragment += observation.anchor.clone();
+        fragment += snapshot;
+        fragment += rebase(&observation.content, snapshot_id);
+        if is_earlier_backfill {
+            convergence.record_historical(snapshot_id, content_id, observed.raw);
+        } else {
+            convergence.advance(observation.anchor_id, snapshot_id, content_id, observed.raw);
+        }
+        return Some(fragment);
+    }
+
+    // Same-time or later narrow observation (`observed >= newest_stamp`):
+    // construct one candidate per existing head carrying ONLY that head's own
+    // intact unobserved attributes (never unioning across competing heads).
+    let mut candidates: Vec<(Id, Fragment)> = Vec::new();
+    let mut seen_contents: HashSet<Id> = HashSet::new();
+    for &head in &existing_heads {
+        let extras = unobserved_by_head
+            .get(&head)
+            .map_or(&[][..], Vec::as_slice);
+        let cand_content = with_extra_facts(&observation.content, extras);
+        let cand_content_id = cand_content.root().expect("intrinsic content has one root");
+        if seen_contents.insert(cand_content_id) {
+            candidates.push((cand_content_id, cand_content));
+        }
+    }
+
+    // If every existing head's content is already accounted for by the exact
+    // candidate set (nothing V1 can observe changed on any head), write zero
+    // snapshots so single and forked heads remain intact.
+    let existing_contents: HashSet<Id> = existing_heads
+        .iter()
+        .filter_map(|head| convergence.content.get(head).copied())
+        .collect();
+    if existing_contents.len() == existing_heads.len() && existing_contents == seen_contents {
+        return None;
+    }
+
+    let mut fragment = Fragment::empty();
+    let mut emitted_any = false;
+    let mut emitted_heads: Vec<Id> = Vec::new();
+    for (cand_content_id, cand_content) in candidates {
+        let snapshot = entity! {
+            metadata::tag: &KIND_SNAPSHOT,
+            revolver::of: observation.anchor_id,
+            revolver::content: cand_content_id,
+            metadata::created_at: observed,
+        };
+        let snapshot_id = snapshot.root().expect("intrinsic snapshot has one root");
+        emitted_heads.push(snapshot_id);
+        if convergence.content.contains_key(&snapshot_id) {
+            continue;
+        }
+        if !emitted_any {
+            fragment += observation.anchor.clone();
+            emitted_any = true;
+        }
+        fragment += snapshot;
+        fragment += rebase(&cand_content, snapshot_id);
+        convergence.record_historical(snapshot_id, cand_content_id, observed.raw);
+    }
+    if !emitted_any {
+        return None;
+    }
+
+    let mut next_heads = if newest_stamp == Some(observed.raw) {
+        let mut merged = existing_heads;
+        merged.extend(emitted_heads);
+        merged
+    } else {
+        emitted_heads
+    };
+    next_heads.sort_unstable();
+    next_heads.dedup();
+    convergence
+        .heads
+        .by_anchor
+        .insert(observation.anchor_id, next_heads);
     Some(fragment)
 }
 
@@ -1808,32 +1935,6 @@ fn collect_unobserved_by_head(
     by_head
 }
 
-fn preserve_unobserved_from_heads(
-    observation: &mut Observation,
-    heads: &Heads,
-    unobserved_by_head: &HashMap<Id, Vec<(Id, [u8; 32])>>,
-) {
-    if unobserved_by_head.is_empty() {
-        return;
-    }
-    let existing_heads = heads.heads(observation.anchor_id);
-    if existing_heads.is_empty() {
-        return;
-    }
-    let mut carried: BTreeSet<(Id, [u8; 32])> = BTreeSet::new();
-    for &head in existing_heads {
-        if let Some(facts) = unobserved_by_head.get(&head) {
-            for &fact in facts {
-                carried.insert(fact);
-            }
-        }
-    }
-    if !carried.is_empty() {
-        let extras: Vec<(Id, [u8; 32])> = carried.into_iter().collect();
-        observation.content = with_extra_facts(&observation.content, &extras);
-    }
-}
-
 const USERLIST_COLUMNS: &[&str] = &["userid", "name", "initials", "first_name", "last_name"];
 
 fn columns_of(table: &str) -> Result<&'static [&'static str]> {
@@ -2368,22 +2469,25 @@ pub fn ingest(
                 };
                 if !continues {
                     if let Some(finished) = group.take() {
-                        let mut observation = finished.finish();
+                        let observation = finished.finish();
                         if !settled.insert(observation.anchor_id) {
                             bail!(
                                 "{table}: rows resolving to one identity were not adjacent, so \
                                  the source did not honour the ingest statement's ordering"
                             );
                         }
-                        if is_legacy_v1 {
-                            preserve_unobserved_from_heads(
-                                &mut observation,
-                                &convergence.heads,
-                                &unobserved_by_head,
-                            );
-                        }
                         outcome.records += 1;
-                        if let Some(fragment) = converge(&observation, &mut convergence, stamp) {
+                        let emitted = if is_legacy_v1 {
+                            converge_narrow_v1(
+                                &observation,
+                                &unobserved_by_head,
+                                &mut convergence,
+                                stamp,
+                            )
+                        } else {
+                            converge(&observation, &mut convergence, stamp)
+                        };
+                        if let Some(fragment) = emitted {
                             outcome.changed += 1;
                             pending_facts += fragment.facts().len();
                             pending += fragment;
@@ -6240,6 +6344,104 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("expected 72 columns, found 30"), "{err}");
+    }
+
+    #[test]
+    fn out_of_order_earlier_v1_backfill_never_copies_newer_rich_fields_backward() {
+        let fixture = Fixture::new();
+
+        // 1. Ingest a February rich 72-column head (stamp = t=20) with frozen VAT ID
+        //    and address, and outstanding = 0.
+        fixture.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("docid", "78"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24078"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_13", "Feb Address\\nBremen"),
+                    ("f_17", "0"),
+                    ("f_17_c", "64"),
+                    ("f_58", "DE-FEB-999"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        let feb = fixture.ingest(&options_at(20));
+        assert_eq!(feb.changed(), 1);
+        let (_, sales_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 78);
+        let feb_head = head_of(&fixture.facts(), sales_anchor).unwrap();
+
+        // 2. Import an out-of-order earlier `--as-of January` (stamp = t=10 < t=20)
+        //    29-column V1 capture with a different January outstanding balance (119000).
+        fixture.table(
+            "l_261",
+            &row_for_cols(
+                L_261_COLUMNS_V1,
+                &[
+                    ("docid", "78"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24078"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_17", "119000"),
+                    ("f_17_c", "64"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        let jan = fixture.ingest(&options_at(10));
+        assert_eq!(jan.changed(), 1);
+
+        // 3. Replaying the exact same January capture is idempotent.
+        let jan_again = fixture.ingest(&options_at(10));
+        assert_eq!(jan_again.changed(), 0);
+
+        let facts = fixture.facts();
+        // Current head MUST remain February's rich head.
+        assert_eq!(head_of(&facts, sales_anchor), Some(feb_head));
+        assert!(exists!(pattern!(&facts, [{ feb_head @ sales::vat_id: _?v }])));
+        assert!(exists!(pattern!(&facts, [{ feb_head @ sales::address: _?v }])));
+
+        // Inspect the January snapshot directly: it must record January's outstanding
+        // balance AND carry ZERO February VAT ID or address!
+        let jan_snaps: Vec<Id> = find!(
+            snap: Id,
+            pattern!(&facts, [
+                { ?snap @ metadata::tag: &KIND_SNAPSHOT,
+                  revolver::of: sales_anchor,
+                  metadata::created_at: at(10) }
+            ])
+        )
+        .collect();
+        assert_eq!(jan_snaps.len(), 1);
+        let jan_snap = jan_snaps[0];
+        assert!(exists!(pattern!(&facts, [{ jan_snap @ sales::outstanding: _?v }])));
+        assert!(
+            !exists!(pattern!(&facts, [{ jan_snap @ sales::vat_id: _?v }])),
+            "earlier January V1 snapshot must never carry February's VAT ID backward in time"
+        );
+        assert!(
+            !exists!(pattern!(&facts, [{ jan_snap @ sales::address: _?v }])),
+            "earlier January V1 snapshot must never carry February's address backward in time"
+        );
     }
 
     fn content_digest(facts: &TribleSet, head: Id) -> Id {
