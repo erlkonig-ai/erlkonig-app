@@ -27,13 +27,13 @@ use self::schema::{
     revolver, sales, step, supply, task, time, user, Euros, DOMAIN_ACTIVITY_CATEGORY,
     DOMAIN_ACTIVITY_STATUS, DOMAIN_ADDRESS_TYPE, DOMAIN_ARTICLE_CATEGORY, DOMAIN_ARTICLE_TAX_CLASS,
     DOMAIN_BILLING_MODE, DOMAIN_CURRENCY, DOMAIN_DELIVERY_METHOD, DOMAIN_DOCTYPE,
-    DOMAIN_EMPLOYEE_MARITAL_STATUS, DOMAIN_EMPLOYEE_STATUS, DOMAIN_EMPLOYEE_TAX_CLASS,
-    DOMAIN_NEXT_STEP_TYPE, DOMAIN_OPPORTUNITY_SOURCE,
+    DOMAIN_EINVOICE_FORMAT, DOMAIN_EMPLOYEE_MARITAL_STATUS, DOMAIN_EMPLOYEE_STATUS,
+    DOMAIN_EMPLOYEE_TAX_CLASS, DOMAIN_NEXT_STEP_TYPE, DOMAIN_OPPORTUNITY_SOURCE,
     DOMAIN_OPPORTUNITY_STATUS, DOMAIN_OPPORTUNITY_STEP_CATEGORY, DOMAIN_PAYMENT_MODE,
     DOMAIN_POSITION_TYPE, DOMAIN_PRICE_CATEGORY, DOMAIN_PRICE_SELECTION, DOMAIN_PROJECT_DIVISION,
     DOMAIN_PROJECT_STATUS, DOMAIN_PURCHASE_DIVISION, DOMAIN_PURCHASE_TAX_CLASS,
-    DOMAIN_RECORD_STATE, DOMAIN_REQUEST_DOCUMENT_TYPE, DOMAIN_SALES_TAX_CLASS,
-    DOMAIN_STEP_TAX_CLASS, DOMAIN_STEP_UNIT, DOMAIN_TASK_CATEGORY, KIND_ACTIVITY, KIND_ARTICLE,
+    DOMAIN_RECORD_STATE, DOMAIN_REQUEST_DOCUMENT_TYPE, DOMAIN_SALES_DIVISION,
+    DOMAIN_SALES_TAX_CLASS, DOMAIN_STEP_TAX_CLASS, DOMAIN_STEP_UNIT, DOMAIN_TASK_CATEGORY, KIND_ACTIVITY, KIND_ARTICLE,
     KIND_ARTICLE_PRICE, KIND_ARTICLE_SUPPLY, KIND_CODE, KIND_CODE_DOMAIN, KIND_CORPORATE_GROUP,
     KIND_EMPLOYEE, KIND_HR_REQUEST, KIND_OPPORTUNITY, KIND_OPPORTUNITY_STEP, KIND_PARTY,
     KIND_PAYMENT, KIND_PAYMENT_ALLOCATION, KIND_PROJECT, KIND_PROJECT_STEP, KIND_PURCHASE_DOCUMENT,
@@ -1009,9 +1009,15 @@ const L_261_COLUMNS: &[&str] = &[
     "trashed",
     "deactivated",
     "state",
+    "doclanguage",
+    "attachment",
+    "attinfo",
+    "attid",
     "f_1",
     "f_2",
     "f_3",
+    "f_4",
+    "f_5",
     "f_7",
     "f_8",
     "f_8_c",
@@ -1019,17 +1025,54 @@ const L_261_COLUMNS: &[&str] = &[
     "f_9_c",
     "f_10",
     "f_10_c",
+    "f_13",
     "f_16",
     "f_17",
     "f_17_c",
     "f_18",
+    "f_19",
+    "f_20",
+    "f_21",
+    "f_23",
     "f_24",
     "f_25",
+    "f_27",
     "f_28",
+    "f_30",
+    "f_31",
+    "f_32",
+    "f_33",
+    "f_34",
+    "f_35",
+    "f_36",
+    "f_36_c",
+    "f_37",
+    "f_37_c",
+    "f_38",
+    "f_38_c",
     "f_39",
     "f_40",
+    "f_41",
+    "f_41_c",
+    "f_42",
+    "f_42_c",
+    "f_43",
     "f_44",
     "f_45",
+    "f_55",
+    "f_58",
+    "f_61tjjlcxmhhapefcj",
+    "f_62tjjlcsphxecspps",
+    "f_61kqpmymujkhhqfse",
+    "f_62qfhyucullxcuxjsu",
+    "f_68lxlkxqqsukqqyjj",
+    "f_69lxlkxstjfqlklyy",
+    "f_63qyusmqfpjucquhxp",
+    "f_64qyusmqhpjxpfkcjc",
+    "f_65qyustfqcjhtulpmt",
+    "f_102qspfqcqtluptapkx",
+    "f_pdfmailbetreff",
+    "f_xrechnungabnummer",
 ];
 const L_261_12_COLUMNS: &[&str] = &[
     "parent",
@@ -1039,6 +1082,7 @@ const L_261_12_COLUMNS: &[&str] = &[
     "itemlevel",
     "numtext",
     "f_1",
+    "f_2",
     "f_3",
     "f_5",
     "f_6",
@@ -1049,12 +1093,16 @@ const L_261_12_COLUMNS: &[&str] = &[
     "f_10",
     "f_11",
     "f_12",
+    "f_16",
     "f_19",
     "f_19_c",
     "f_20",
     "f_20_c",
     "f_21",
     "f_21_c",
+    "f_27",
+    "f_28",
+    "f_31qyplxkljclxakpcj",
 ];
 const L_264_COLUMNS: &[&str] = &[
     "docid",
@@ -1166,9 +1214,15 @@ const L_260_COLUMNS: &[&str] = &[
     "trashed",
     "deactivated",
     "state",
+    "doclanguage",
+    "attachment",
+    "attinfo",
+    "attid",
     "f_1",
     "f_2",
     "f_3",
+    "f_4",
+    "f_5",
     "f_7",
     "f_8",
     "f_8_c",
@@ -1199,6 +1253,9 @@ const L_260_COLUMNS: &[&str] = &[
     "f_36",
     "f_36_c",
     "f_38",
+    "f_39",
+    "f_40",
+    "f_41",
     "f_45tjuahssckklqthm",
     "f_46tjuacyxufskesax",
     "f_47tjuachslcffatyy",
@@ -2191,6 +2248,9 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
     let project = row
         .reference("f_28")?
         .map(|target| run.anchor(KIND_PROJECT, "l_259", mandant, target));
+    let related_document = row
+        .reference("f_21")?
+        .map(|target| run.anchor(KIND_SALES_DOCUMENT, "l_261", mandant, target));
     let doctype = run
         .vocabulary
         .code_opt(DOMAIN_DOCTYPE, row.raw("doctype")?)?;
@@ -2200,10 +2260,46 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
     let state = run
         .vocabulary
         .code_opt(DOMAIN_RECORD_STATE, row.raw("state")?)?;
+    let delivery_method = run
+        .vocabulary
+        .code_opt(DOMAIN_DELIVERY_METHOD, row.raw("f_20")?)?;
+    let division = run
+        .vocabulary
+        .code_opt(DOMAIN_SALES_DIVISION, row.raw("f_61kqpmymujkhhqfse")?)?;
+    let e_invoice_format = run
+        .vocabulary
+        .code_opt(DOMAIN_EINVOICE_FORMAT, row.raw("f_102qspfqcqtluptapkx")?)?;
 
     let mut blobs = Fragment::empty();
     let title = row.text("f_44")?.map(|text| blobs.put(text));
     let reference = row.text("f_18")?.map(|text| blobs.put(text));
+    let language = row.text("doclanguage")?.map(|text| blobs.put(text));
+    let attachment_info = row.text("attinfo")?.map(|text| blobs.put(text));
+    let address = row.text("f_13")?.map(|text| blobs.put(text));
+    let delivery_address = row.text("f_19")?.map(|text| blobs.put(text));
+    let alternate_billing_address = row
+        .text("f_69lxlkxstjfqlklyy")?
+        .map(|text| blobs.put(text));
+    let preface = row.text("f_4")?.map(|text| blobs.put(text));
+    let closing = row.text("f_5")?.map(|text| blobs.put(text));
+    let preface_en = row
+        .text("f_63qyusmqfpjucquhxp")?
+        .map(|text| blobs.put(text));
+    let closing_en = row
+        .text("f_64qyusmqhpjxpfkcjc")?
+        .map(|text| blobs.put(text));
+    let payment_terms = row.text("f_43")?.map(|text| blobs.put(text));
+    let payment_terms_en = row
+        .text("f_65qyustfqcjhtulpmt")?
+        .map(|text| blobs.put(text));
+    let vat_id = row.text("f_58")?.map(|text| blobs.put(text));
+    let service_period = row
+        .text("f_62qfhyucullxcuxjsu")?
+        .map(|text| blobs.put(text));
+    let e_invoice_order_number = row
+        .text("f_xrechnungabnummer")?
+        .map(|text| blobs.put(text));
+    let pdf_mail_subject = row.text("f_pdfmailbetreff")?.map(|text| blobs.put(text));
     let mut content = entity! {
         metadata::name?: title,
         record::doctype?: doctype,
@@ -2212,6 +2308,10 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
         record::trashed?: row.flag("trashed")?,
         record::deactivated?: row.flag("deactivated")?,
         record::state?: state,
+        record::language?: language,
+        record::has_attachment?: row.flag("attachment")?,
+        record::attachment_info?: attachment_info,
+        record::attachment_group_id?: row.reference("attid")?,
         sales::number?: row.short("f_3")?,
         sales::date?: row.date("f_2")?,
         sales::due_date?: row.date("f_25")?,
@@ -2228,6 +2328,40 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
         sales::tax_rate_reduced?: row.proportion("f_40")?,
         sales::project?: project,
         sales::query_to?: row.reference("f_24")?,
+        sales::address?: address,
+        sales::delivery_address?: delivery_address,
+        sales::alternate_billing_address_flag?: row.flag("f_68lxlkxqqsukqqyjj")?,
+        sales::alternate_billing_address?: alternate_billing_address,
+        sales::preface?: preface,
+        sales::closing?: closing,
+        sales::preface_en?: preface_en,
+        sales::closing_en?: closing_en,
+        sales::payment_terms?: payment_terms,
+        sales::payment_terms_en?: payment_terms_en,
+        sales::payment_terms_days?: row.rational("f_31")?,
+        sales::discount_1_days?: row.rational("f_32")?,
+        sales::discount_1_rate?: row.proportion("f_33")?,
+        sales::discount_1_due?: row.date("f_61tjjlcxmhhapefcj")?,
+        sales::discount_2_days?: row.rational("f_34")?,
+        sales::discount_2_rate?: row.proportion("f_35")?,
+        sales::discount_2_due?: row.date("f_62tjjlcsphxecspps")?,
+        sales::vat_id?: vat_id,
+        sales::service_period?: service_period,
+        sales::related_document?: related_document,
+        sales::net_full?: row.money("f_36", options)?,
+        sales::net_reduced?: row.money("f_37", options)?,
+        sales::net_free?: row.money("f_38", options)?,
+        sales::tax_full?: row.money("f_41", options)?,
+        sales::tax_reduced?: row.money("f_42", options)?,
+        sales::delivery_method?: delivery_method,
+        sales::division?: division,
+        sales::e_invoice_format?: e_invoice_format,
+        sales::e_invoice_order_number?: e_invoice_order_number,
+        sales::pdf_mail_subject?: pdf_mail_subject,
+        sales::foreign_currency?: row.flag("f_55")?,
+        sales::cash_sale?: row.flag("f_30")?,
+        sales::print_query?: row.flag("f_23")?,
+        sales::debit_account?: row.reference("f_27")?,
     };
     content += blobs;
     Ok(Observation::new(row, anchor, anchor_id, content))
@@ -2236,9 +2370,15 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
 fn observe_sales_line(row: &Row<'_>, options: &Options, run: &mut Run) -> Result<Observation> {
     let parent = row.required_integer("parent")?;
     let itemid = row.required_integer("itemid")?;
-    let (document, _) = run.parent("l_261", parent, "l_261_12", &row.key)?;
+    let (document, mandant) = run.parent("l_261", parent, "l_261_12", &row.key)?;
     let (anchor, anchor_id) = sales_line_anchor(document, itemid);
 
+    let article_ref = row
+        .reference("f_2")?
+        .map(|target| run.anchor(KIND_ARTICLE, "l_262", mandant, target));
+    let project_ref = row
+        .reference("f_27")?
+        .map(|target| run.anchor(KIND_PROJECT, "l_259", mandant, target));
     let position_type = run
         .vocabulary
         .code_opt(DOMAIN_POSITION_TYPE, row.raw("f_1")?)?;
@@ -2263,6 +2403,11 @@ fn observe_sales_line(row: &Row<'_>, options: &Options, run: &mut Run) -> Result
         line::net_full?: row.money("f_19", options)?,
         line::net_reduced?: row.money("f_20", options)?,
         line::net_free?: row.money("f_21", options)?,
+        line::optional?: row.flag("f_31qyplxkljclxakpcj")?,
+        line::article?: article_ref,
+        line::project?: project_ref,
+        line::step_record?: row.reference("f_28")?,
+        line::credit_account?: row.reference("f_16")?,
         record::deactivated?: row.flag("deactivated")?,
         record::subtotal?: row.flag("subtotal")?,
         record::item_level?: row.nonzero("itemlevel")?,
@@ -2501,9 +2646,13 @@ fn observe_purchase_document(
         .code_opt(DOMAIN_PURCHASE_DIVISION, row.raw("f_45xlqkqjxucqqkpyj")?)?;
 
     let mut blobs = Fragment::empty();
+    let language = row.text("doclanguage")?.map(|text| blobs.put(text));
+    let attachment_info = row.text("attinfo")?.map(|text| blobs.put(text));
     let address = row.text("f_13")?.map(|text| blobs.put(text));
     let external = row.text("f_18")?.map(|text| blobs.put(text));
     let name = row.text("f_3")?.map(|text| blobs.put(text));
+    let preface = row.text("f_4")?.map(|text| blobs.put(text));
+    let closing = row.text("f_5")?.map(|text| blobs.put(text));
     let mut content = entity! {
         metadata::name?: name,
         record::doctype?: doctype,
@@ -2512,6 +2661,10 @@ fn observe_purchase_document(
         record::trashed?: row.flag("trashed")?,
         record::deactivated?: row.flag("deactivated")?,
         record::state?: state,
+        record::language?: language,
+        record::has_attachment?: row.flag("attachment")?,
+        record::attachment_info?: attachment_info,
+        record::attachment_group_id?: row.reference("attid")?,
         purchase::supplier?: supplier,
         purchase::attention?: attention,
         purchase::date?: row.date("f_2")?,
@@ -2546,6 +2699,11 @@ fn observe_purchase_document(
         purchase::division?: division,
         purchase::query_to?: row.reference("f_24")?,
         purchase::print_query?: row.flag("f_23")?,
+        purchase::preface?: preface,
+        purchase::closing?: closing,
+        purchase::scan_ref_1?: row.reference("f_39")?,
+        purchase::scan_ref_2?: row.reference("f_40")?,
+        purchase::scan_ref_3?: row.reference("f_41")?,
     };
     content += blobs;
     Ok(Observation::new(row, anchor, anchor_id, content))
@@ -5336,6 +5494,120 @@ mod tests {
         assert_eq!(
             recomputed_content(&facts, head),
             content_digest(&facts, head)
+        );
+    }
+
+    #[test]
+    fn frozen_sales_optional_line_and_purchase_scan_ref_columns_select_and_converge() {
+        let sales_sql = statement("l_261", false, Some(1)).unwrap();
+        for col in [
+            "t.doclanguage",
+            "t.attachment",
+            "t.attinfo",
+            "t.attid",
+            "t.f_4",
+            "t.f_5",
+            "t.f_13",
+            "t.f_19",
+            "t.f_20",
+            "t.f_21",
+            "t.f_31",
+            "t.f_36",
+            "t.f_36_c",
+            "t.f_41",
+            "t.f_41_c",
+            "t.f_43",
+            "t.f_58",
+            "t.f_62qfhyucullxcuxjsu",
+            "t.f_68lxlkxqqsukqqyjj",
+            "t.f_69lxlkxstjfqlklyy",
+            "t.f_102qspfqcqtluptapkx",
+            "t.f_xrechnungabnummer",
+            "t.f_pdfmailbetreff",
+        ] {
+            assert!(sales_sql.contains(col), "missing {col} in {sales_sql}");
+        }
+        let line_sql = statement("l_261_12", false, Some(1)).unwrap();
+        for col in [
+            "s.f_2",
+            "s.f_16",
+            "s.f_27",
+            "s.f_28",
+            "s.f_31qyplxkljclxakpcj",
+        ] {
+            assert!(line_sql.contains(col), "missing {col} in {line_sql}");
+        }
+        let purch_sql = statement("l_260", false, Some(1)).unwrap();
+        for col in [
+            "t.doclanguage",
+            "t.attachment",
+            "t.attinfo",
+            "t.attid",
+            "t.f_4",
+            "t.f_5",
+            "t.f_39",
+            "t.f_40",
+            "t.f_41",
+        ] {
+            assert!(purch_sql.contains(col), "missing {col} in {purch_sql}");
+        }
+
+        // Verify idempotent convergence when frozen sales fields & purchase scan refs are populated.
+        let fixture = Fixture::new();
+        fixture
+            .table(
+                "l_261",
+                &row_for(
+                    "l_261",
+                    &[
+                        ("docid", "77"),
+                        ("company", "1"),
+                        ("doctype", "285"),
+                        ("doclanguage", "de"),
+                        ("attachment", "t"),
+                        ("attid", "701"),
+                        ("attinfo", "scope.pdf"),
+                        ("f_3", "RE24077"),
+                        ("f_4", "Einleitung"),
+                        ("f_5", "Schluss"),
+                        ("f_13", "Acme GmbH\\nBremen"),
+                        ("f_36", "100000"),
+                        ("f_36_c", "64"),
+                        ("f_41", "19000"),
+                        ("f_41_c", "64"),
+                        ("f_43", "14 Tage netto"),
+                        ("f_58", "DE111111111"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            )
+            .table(
+                "l_260",
+                &row_for(
+                    "l_260",
+                    &[
+                        ("docid", "88"),
+                        ("company", "1"),
+                        ("doctype", "275"),
+                        ("attachment", "t"),
+                        ("attid", "802"),
+                        ("f_3", "EK24088"),
+                        ("f_39", "91001"),
+                        ("f_40", "91002"),
+                        ("f_41", "0"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            );
+        let first = fixture.ingest(&options_at(1));
+        assert_eq!(first.changed(), 2);
+        let second = fixture.ingest(&options_at(2));
+        assert_eq!(
+            second.changed(),
+            0,
+            "re-ingesting unchanged frozen sales and purchase scan-ref records must add zero snapshots"
         );
     }
 
