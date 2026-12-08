@@ -5,6 +5,10 @@ Usage: lib.py COMMAND ARGS...  (each prints one result on stdout)
 import json
 import sys
 
+# The two concrete names of the one scheme the /38 identity uses: trible's CLI name and
+# SCHEME_ML_DSA_44 (triblespace-core signing.rs; trible signing.rs scheme_name).
+ML_DSA_44_NAMES = {"ml-dsa-44", "4f17cebe3e215c5ff276fba80cd2eac2"}
+
 
 def tool_text(path):
     """The text of an `erlkonig call --output json` result, and its isError."""
@@ -92,16 +96,116 @@ def main():
             sys.exit(1)
         print(json.dumps(pend))
         return
-    if cmd == "records":  # TRIBLE_LOG_FILE -> "kind commit signer status sources authors" per record ('-' if absent)
+    if cmd == "records":  # TRIBLE_LOG_FILE -> "kind record signer status sources authors data" per record ('-' if absent)
+        # Every record line `trible pile collection log --long` prints has the shape
+        # "<kind>  <64 hex>  key=value...", whatever the kind (commit, merge, derive,
+        # attach, and whatever the after build adds for keyed records). Any other
+        # non-header line is printed as kind "unparsed" so the caller fails on it
+        # rather than skipping it: a check that claims every record sees every line.
         import re
         for line in open(args[0]):
-            m = re.match(r"(commit|merge|derive\S*|map\S*|adopt\S*)\s+([0-9A-Fa-f]{64})\b", line)
+            s = line.strip()
+            if not s or s.startswith(("collection:", "records:")):
+                continue
+            m = re.match(r"([a-z][\w-]*)\s+([0-9A-Fa-f]{64})\b", s)
             if not m:
+                print("unparsed - - - - - -")
+                continue
+            f = dict(re.findall(r"(\w+)=(\S+)", s))
+            print(m.group(1), m.group(2).lower(), f.get("signer", "-").lower(), f.get("signature", "-"),
+                  f.get("sources", "-").lower(), f.get("authors", "-").lower(), f.get("data", "-").lower())
+        return
+    if cmd == "has_entity":  # BLOB_FILE ID32 -> exit 0 iff ID is the entity of some trible in a SimpleArchive blob
+        b = open(args[0], "rb").read()
+        want = bytes.fromhex(args[1])
+        ok = len(b) % 64 == 0 and any(b[i:i + 16] == want for i in range(0, len(b), 64))
+        sys.exit(0 if ok else 1)
+    if cmd == "carried":  # RECORDS_FILE COMMIT -> exit 0 iff some record names COMMIT in sources=
+        c = args[1].lower()
+        for line in open(args[0]):
+            f = line.split()
+            if len(f) >= 5 and c in f[4].split(","):
+                sys.exit(0)
+        sys.exit(1)
+    if cmd == "pending_names":  # INSPECT_PATH ID... -> pending entries naming one of the IDs; exit 1 if none
+        text, _ = tool_text(args[0])
+        try:
+            pend = (json.loads(text).get("migration") or {}).get("pending") or []
+        except (ValueError, AttributeError):
+            pend = []
+        ids = [i.lower() for i in args[1:] if i and i != "-"]
+        hits = [e for e in pend if any(i in json.dumps(e).lower() for i in ids)] if isinstance(pend, list) else []
+        if not hits:
+            sys.exit(1)
+        print(json.dumps(hits))
+        return
+    if cmd == "transport":  # EXPECT_ALPN ALPN SCHEME AUTHD -> PASS/FAIL: exact ALPN, exactly ML-DSA-44, authenticated
+        want, alpn, scheme, authd = args
+        ok = alpn == want and scheme.lower() in ML_DSA_44_NAMES and authd == "true"
+        print("PASS" if ok else "FAIL")
+        return
+    if cmd == "provenance":  # LEGACY_FILE SUCC_FILE COMPASS_ROOT NODE WS -> problems, one per line
+        # Legacy lines: "root commit signer status kind". Successor lines: records output.
+        # Each legacy goals commit must appear as a (source, author) PAIR in some successor
+        # record, author = that commit's own signer; and no successor record may pair a known
+        # legacy commit with any other author. Independent signers of the same content are
+        # separate legacy commits, so they are separate pairs and both must resolve.
+        n, w = args[3], args[4]
+        legacy = {}
+        for line in open(args[0]):
+            f = line.split()
+            if len(f) >= 3 and f[0] == args[2]:
+                legacy[f[1]] = f[2]
+        pairs = set()
+        for line in open(args[1]):
+            f = line.split()
+            if len(f) < 6 or f[4] == "-":
+                continue
+            src, aut = f[4].split(","), f[5].split(",")
+            if len(src) != len(aut):
+                print(f"{n}:{w}:{f[1][:8]}:sources-authors-unpaired")
+                continue
+            for c, a in zip(src, aut):
+                pairs.add((c, a))
+                if c in legacy and a != legacy[c]:
+                    print(f"{n}:{w}:{c[:8]}:misattributed-to-{a[:8]}")
+        for c, signer in sorted(legacy.items()):
+            if (c, signer) not in pairs:
+                print(f"{n}:{w}:{c[:8]}:unresolved")
+        return
+    if cmd == "keyed_tie":  # RECORDS_FILE BLOBDIR WRITER_HANDLE GOAL NODE -> exit 0 iff a non-carried, verified record
+        # signed by WRITER_HANDLE has a data blob holding GOAL as an entity; prints what it found.
+        import os
+        recs, blobdir, k, g, node = args
+        found = []
+        for line in open(recs):
+            f = line.split()
+            if len(f) < 7 or f[6] == "-":
+                continue
+            p = os.path.join(blobdir, f"{node}-{f[6]}")
+            if not os.path.exists(p):
+                continue
+            b = open(p, "rb").read()
+            want = bytes.fromhex(g)
+            if len(b) % 64 == 0 and any(b[i:i + 16] == want for i in range(0, len(b), 64)):
+                found.append(f)
+        good = [f for f in found if f[2] == k.lower() and f[3] == "ok" and f[4] == "-"]
+        if good:
+            print(f"{good[0][0]}:{good[0][1][:8]}")
+            sys.exit(0)
+        print("in:" + (",".join(f"{f[1][:8]}/{f[2][:8]}/{f[3]}/{'carried' if f[4] != '-' else 'fresh'}" for f in found) or "none"))
+        sys.exit(1)
+    if cmd == "grants":  # GRANTS_LOG -> "subject access signer status" per grant line; exit 3 if no grant line
+        # The after build's read-only grant listing (README, "What the after build must expose").
+        import re
+        n = 0
+        for line in open(args[0]):
+            if not re.match(r"grant\s+[0-9A-Fa-f]{64}\b", line.strip()):
                 continue
             f = dict(re.findall(r"(\w+)=(\S+)", line))
-            print(m.group(1), m.group(2).lower(), f.get("signer", "-").lower(), f.get("signature", "-"),
-                  f.get("sources", "-").lower(), f.get("authors", "-").lower())
-        return
+            print(f.get("subject", "-").lower(), f.get("access", "-"), f.get("signer", "-").lower(), f.get("signature", "-"))
+            n += 1
+        sys.exit(0 if n else 3)
     sys.exit(f"unknown command {cmd}")
 
 

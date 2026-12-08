@@ -1,0 +1,34 @@
+# 1. unswitched-edit-not-lost: pending must name B's goal or commit; carried must name the commit
+ok    pending names the goal id
+ok    pending names the commit id (case-insensitive)
+ok    PLANT unrelated pending recipient
+ok    successor record carries the commit
+ok    PLANT successor carries only another commit
+# 2. pq-transport: exact ALPN, exactly ML-DSA-44, authenticated
+ok    exact ALPN, ml-dsa-44
+ok    exact ALPN, scheme id
+ok    PLANT wrong ALPN expectation (/38/ substring)
+ok    PLANT negotiated /36
+ok    PLANT ALPN with /38 as a substring
+ok    PLANT another non-Ed25519 scheme
+ok    PLANT ed25519
+ok    PLANT not authenticated
+# 3. keyed-edits: goal id -> its own record's data blob, fresh, verified, writer's handle
+ok    fresh verified record by the writer holds the goal
+ok    PLANT the only record holding it is carried
+ok    PLANT signed by the old key
+ok    PLANT signature invalid
+ok    PLANT two fresh records by the writer, neither holds this goal (old count check passed)
+ok    PLANT goal id only inside a value
+# 4. provenance: (source, author) pairs, not 'A in the author set'
+ok    A and B independently signed the same content; one successor resolves both
+ok    PLANT B's commit attributed to A
+ok    PLANT B's commit not carried
+ok    PLANT sources and authors of different length
+# 5. every record line parsed; grant listing read on its own
+ok    attach line is parsed, not skipped
+ok    a new record kind is parsed by shape
+ok    PLANT a truncated listing is reported, not dropped
+ok    grant line parsed
+ok    PLANT an empty grant listing does not count as read
+selftest: 0 wrong

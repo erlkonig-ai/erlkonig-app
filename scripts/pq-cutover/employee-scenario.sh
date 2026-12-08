@@ -41,7 +41,7 @@ WAIT=${PQEMP_WAIT:-300}
 OUT=$S/out
 LIB="python3 -I $HERE/lib.py"
 declare -A PORT=([A]=47101 [B]=47102 [C]=47103 [D]=47104 [E]=47105)
-EXPECT_ALPN=${PQEMP_EXPECT_ALPN:-38}  # regex the /38 connection's negotiated protocol must match
+EXPECT_ALPN=${PQEMP_EXPECT_ALPN:-/triblespace/pile-sync/38}  # exact ALPN (triblespace-net protocol.rs PILE_SYNC_ALPN on the /38 line)
 declare -A PID=()
 
 mkdir -p "$OUT"; : > "$OUT/checks.tsv"
@@ -89,8 +89,9 @@ trap cleanup EXIT
 call() { # call NODE BIN TOOL JSON OUTFILE  (returns the tool's error state)
   local n=$1 bin=$2 tool=$3 json=$4 out=$5
   HOME=$(home_of "$n") "$bin" call "$tool" --url "$(url_of "$n")" --data-dir "$(data_of "$n")" \
-    --json "$json" --output json > "$out" 2> "$out.err" < /dev/null || return 2
-  $LIB text "$out" > "$out.txt"
+    --json "$json" --output json > "$out" 2> "$out.err" < /dev/null; local rc=$?
+  $LIB text "$out" > "$out.txt" 2>/dev/null; local t=$?  # always written: the stale-observation retries read it
+  [ $rc = 0 ] || return 2; return $t
 }
 inspect() { call "$1" "$2" config_inspect '{}' "$OUT/inspect-$1-$3.json"; }
 observation() { $LIB field "$OUT/inspect-$1-$2.json" observation; }
@@ -227,11 +228,12 @@ privacy before C-cannot-read-personal C "$BEFORE" "$OUT/routes-personal-before" 
 # Writers stopped; the legacy record stream of every holder, record by record.
 for n in $NODES; do stop "$n"; done
 for n in A B C; do for r in $(cat "$OUT/routes-legacy"); do
-  records "$TRIBLE_BEFORE" "$n" "$r" before | awk -v r="$r" '{print r, $2, $3, $4}'; done | sort > "$OUT/legacy-$n-before"; done
+  records "$TRIBLE_BEFORE" "$n" "$r" before | awk -v r="$r" '{print r, $2, $3, $4, $1}'; done | sort > "$OUT/legacy-$n-before"; done
 nb=$(cat "$OUT"/legacy-[ABC]-before | awk '{print $3}' | sort -u | tr '\n' ' ')
 want=$(printf '%s\n' "${OLD[A]}" "${OLD[B]}" "${OLD[C]}" | sort | tr '\n' ' ')
 bad=$(cat "$OUT"/legacy-[ABC]-before | awk '$4 != "ok"' | head -3)
-check before authors "$([ "$nb" = "$want" ] && [ -z "$bad" ] && echo PASS || echo FAIL)" "$(cat "$OUT"/legacy-[ABC]-before | wc -l) legacy records; signers exactly A, B, C's old keys; all signatures ok${bad:+; unverified: $bad}"
+kinds() { cat "$@" | awk '{c[$5]++} END{for(k in c) printf "%s=%d ", k, c[k]}' | sed 's/ $//'; }  # record kinds seen, unparsed lines included
+check before authors "$([ "$nb" = "$want" ] && [ -z "$bad" ] && echo PASS || echo FAIL)" "$(cat "$OUT"/legacy-[ABC]-before | wc -l) legacy records (every line of the log, kinds: $(kinds "$OUT"/legacy-[ABC]-before)); signers exactly A, B, C's old keys; all signatures ok${bad:+; unverified or unparsed: $bad}"
 # Commit ids of the goals (compass) history each holder must carry.
 for w in team personal; do role_root "$OUT/roles-$w-before" compass > "$OUT/compass-$w-before"; done
 
@@ -287,6 +289,16 @@ check after successor-map-function "$(verdict "$([ -s "$OUT/successor-map" ] && 
 
 # B, still unswitched and alone, makes a local edit on /36, then goes offline again.
 serve B "$BEFORE"; add_goal B "$BEFORE" "$B_PERS" "B personal while unswitched"; stop B
+# Pin that edit by its own ids (Astra cba08259 (1)): the goal id the tool returned, and the
+# commit on B's legacy personal goals collection whose data blob holds that goal as an entity.
+G_UNSW=$(goal_id B "B personal while unswitched"); C_UNSW=""
+mkdir -p "$OUT/blobs"
+blob() { # blob TRIBLE NODE DATA_HEX -> extracts that blob from NODE's stopped pile into $OUT/blobs/NODE-DATA
+  local f=$OUT/blobs/$2-$3; [ -s "$f" ] || "$1" pile blob get "$(pile_of "$2")" "blake3:$3" "$f" 2>> "$OUT/blobs/errors" || rm -f "$f"; }
+while read -r _ cid _ _ _ _ data; do [ -n "$G_UNSW" ] && [ "$data" != - ] || continue
+  blob "$TRIBLE_BEFORE" B "$data"; [ -s "$OUT/blobs/B-$data" ] && $LIB has_entity "$OUT/blobs/B-$data" "$G_UNSW" && { C_UNSW=$cid; break; }
+done < <(records "$TRIBLE_BEFORE" B "$(cat "$OUT/compass-personal-before")" unswitched)
+log "B's unswitched edit: goal ${G_UNSW:-none} commit ${C_UNSW:-not found}"
 
 hook switch C; hook regrant C "${MAPARG[@]}"; serve C "$AFTER"
 hook switch B; hook regrant B "${MAPARG[@]}"; serve B "$AFTER"   # B returns last; D, E stay offline
@@ -324,9 +336,8 @@ seen after B-personal-history B "$AFTER" "$B_PERS2" 1 "A personal before" "B per
 seen after C-team-history C "$AFTER" "$C_TEAM2" 1 "A team before" "B team before" "C team before"
 seen after offline-write-reaches-B B "$AFTER" "$B_TEAM2" 1 "A team during B offline"
 # B's unswitched /36 edit: reconciled into the successor on both devices, or explicitly pending on B.
-m=$( { [ -n "$B_PERS2" ] && until_sees B "$AFTER" "$B_PERS2" "B personal while unswitched"; } && { [ -n "$A_PERS2" ] && until_sees A "$AFTER" "$A_PERS2" "B personal while unswitched"; } && echo carried)
-pend=$($LIB migration_pending "$OUT/inspect-B-a0.json" 2>/dev/null)
-check after unswitched-edit-not-lost "$( { [ "$m" = carried ] && [ $SUCC = 1 ]; } || [ -n "$pend" ] && echo PASS || echo FAIL)" "B's edit made on /36 after A switched: $([ "$m" = carried ] && echo 'in the successor on A and B' || echo 'not seen in the successor on A and B'); B's config_inspect migration.pending: ${pend:-absent}$(note)"
+# Seen by its goal id on both devices now; the verdict (carried or pending, by id) comes after the records are read.
+UNSW_SEEN=$( [ -n "$G_UNSW" ] && { [ -n "$B_PERS2" ] && until_sees B "$AFTER" "$B_PERS2" "$G_UNSW"; } >/dev/null && { [ -n "$A_PERS2" ] && until_sees A "$AFTER" "$A_PERS2" "$G_UNSW"; } >/dev/null && echo 1)
 check after C-no-personal "$(verdict "$([ -z "$C_PERS2" ] && [ -n "$C_TEAM2" ] && echo 1)")" "C has a team workspace and none over personal's current roots$(note)"
 privacy after C-cannot-read-personal C "$AFTER" "$OUT/routes-personal-after" "$OUT/routes-team-after" 1 after
 privacy after C-cannot-read-legacy-personal C "$AFTER" "$OUT/routes-personal-before" <(cat "$OUT/routes-team-after" "$OUT/routes-team-before") 0 after-legacy
@@ -345,50 +356,84 @@ fresh edit-A-to-B A "$A_TEAM2" "A team after" B "$B_TEAM2"
 fresh edit-B-to-A B "$B_PERS2" "B personal after" A "$A_PERS2"
 fresh edit-C-to-A-and-B C "$C_TEAM2" "C team after" A "$A_TEAM2" B "$B_TEAM2"
 
-# /38 evidence from the live post-switch connection (Astra 8a0a02c9 (4)): A's view of B.
-inspect A "$AFTER" peers || true
-pv=$($LIB peer "$OUT/inspect-A-peers.json" "${NEW[B]:-none}" 2>/dev/null)
-[ -n "$pv" ] || pv=$(sed -nE "s/.*peer connection node=${NEW[B]:-none} alpn=(\S+) key_scheme=(\S+) authenticated=(\S+).*/\1 \2 \3/p" "$OUT/serve-A.log" 2>/dev/null | tail -1)
-read -r alpn scheme authd <<<"${pv:-- - -}"
-check after pq-transport-A-B "$([ -n "${NEW[B]}" ] && [[ $alpn =~ $EXPECT_ALPN ]] && [ "$scheme" != - ] && [ "$scheme" != ed25519 ] && [ "$authd" = true ] && echo PASS || echo FAIL)" "A's live connection to B's new handle: alpn=$alpn key_scheme=$scheme authenticated=$authd (want alpn~/$EXPECT_ALPN/, a typed non-Ed25519 scheme, authenticated; from config_inspect.peers[] or the serve log line)"
+# /38 evidence from the live post-switch connection between A and B, read from both ends
+# (Astra 8a0a02c9 (4), cba08259 (2)): exactly the /38 ALPN, exactly the ML-DSA-44 identity scheme
+# (lib.py ML_DSA_44_NAMES), authenticated.
+transport() { # transport ID VIEWER PEER
+  local id=$1 v=$2 p=$3 pv alpn scheme authd
+  inspect "$v" "$AFTER" peers || true
+  pv=$($LIB peer "$OUT/inspect-$v-peers.json" "${NEW[$p]:-none}" 2>/dev/null)
+  [ -n "$pv" ] || pv=$(sed -nE "s/.*peer connection node=${NEW[$p]:-none} alpn=(\S+) key_scheme=(\S+) authenticated=(\S+).*/\1 \2 \3/p" "$OUT/serve-$v.log" 2>/dev/null | tail -1)
+  read -r alpn scheme authd <<<"${pv:-- - -}"
+  check after "$id" "$([ -n "${NEW[$p]}" ] && echo "$($LIB transport "$EXPECT_ALPN" "$alpn" "$scheme" "$authd")" || echo FAIL)" "$v's live connection to $p's new handle ${NEW[$p]:-none}: alpn=$alpn key_scheme=$scheme authenticated=$authd (want alpn exactly $EXPECT_ALPN, key_scheme exactly ml-dsa-44 or its scheme id 4F17CEBE3E215C5FF276FBA80CD2EAC2, authenticated=true; from config_inspect.peers[] or the serve log line)"; }
+transport pq-transport-A-B A B
+transport pq-transport-B-A B A
 
 # Records, read with every node stopped.
 for n in A B C; do stop "$n" || true; done
 for n in A B C; do for r in $(cat "$OUT/routes-legacy"); do
-  records "$TRIBLE_AFTER" "$n" "$r" after | awk -v r="$r" '{print r, $2, $3, $4}'; done | sort > "$OUT/legacy-$n-after"; done
+  records "$TRIBLE_AFTER" "$n" "$r" after | awk -v r="$r" '{print r, $2, $3, $4, $1}'; done | sort > "$OUT/legacy-$n-after"; done
 d=""; for n in A B C; do
   lost=$(comm -23 "$OUT/legacy-$n-before" "$OUT/legacy-$n-after" | wc -l); nok=$(awk '$4!="ok"' "$OUT/legacy-$n-after" | wc -l)
   [ "$lost" = 0 ] && [ "$nok" = 0 ] || d="$d $n:lost=$lost,unverified=$nok"; done
-check after legacy-records-unchanged "$([ -z "$d" ] && echo PASS || echo FAIL)" "every legacy record (commit id, signer) each holder had is still there and verifies${d:+;$d}"
+check after legacy-records-unchanged "$([ -z "$d" ] && echo PASS || echo FAIL)" "every legacy record (kind, id, signer) each holder had is still there and verifies, every log line parsed (kinds after: $(kinds "$OUT"/legacy-[ABC]-after))${d:+;$d}"
 
 # Successor compass (goals) records on each holder.
 succ_compass() { role_root "$OUT/roles-$1-after" compass 2>/dev/null; }
 for w in team personal; do sc=$(succ_compass $w); for n in A B C; do
   [ -n "$sc" ] && ! grep -qxF "$sc" "$OUT/routes-legacy" && records "$TRIBLE_AFTER" "$n" "$sc" succ-$w > "$OUT/succ-$w-$n" || : > "$OUT/succ-$w-$n"; done; done
-# Provenance (Astra 8a0a02c9 (1)): every legacy goals commit resolves from the successor
-# to its source commit and that commit's original author; A is never the author of B's or C's.
+# Provenance (Astra 8a0a02c9 (1), cba08259 (3)): every legacy goals commit resolves from the successor as a
+# (sources=, authors=) PAIR whose author is that commit's own signer; no successor record pairs a legacy
+# commit with another author. A and B independently signing the same content are two legacy commits,
+# two pairs, and both must resolve; A appearing in an author set is not by itself a problem.
 prov=""; for w in team personal; do lc=$(cat "$OUT/compass-$w-before"); holders=$([ $w = team ] && echo "A B C" || echo "A B")
-  for n in $holders; do
-    while read -r _ cid signer _; do
-      line=$(awk -v c="$cid" '$5 ~ c' "$OUT/succ-$w-$n" | head -1)
-      [ -n "$line" ] || { prov="$prov $n:$w:${cid:0:8}:unresolved"; continue; }
-      grep -q "$signer" <<<"$(awk '{print $6}' <<<"$line")" || prov="$prov $n:$w:${cid:0:8}:author-not-$([ "$signer" = "${OLD[A]}" ] && echo A || ([ "$signer" = "${OLD[B]}" ] && echo B || echo C))"
-      [ "$signer" != "${OLD[A]}" ] && grep -qE "${OLD[A]}|${NEW[A]:-NONE}" <<<"$(awk '{print $6}' <<<"$line")" && prov="$prov $n:$w:${cid:0:8}:labelled-A"
-    done < <(awk -v r="$lc" '$1==r' "$OUT/legacy-$n-before")
-  done; done
-check after provenance-original-authors "$(verdict "$([ -z "$prov" ] && echo 1)")" "each successor goals record resolves (sources=, authors=) to its legacy commit and original author, never A for B's or C's edits$([ -n "$prov" ] && echo "; $(wc -w <<<"$prov") problems, first:$(cut -d' ' -f1-4 <<<"$prov")")$(note)"
-# Each fresh edit is its own verified keyed commit on the receiving device: not carried (no sources),
-# signed by the writer's new handle, signature ok -- at least as many as the writer's fresh goals there.
-keyed() { # keyed ID WORKSPACE WRITER COUNT RECEIVER...
-  local id=$1 w=$2 wr=$3 c=$4; shift 4; local r got bad det=""
-  for r in "$@"; do
-    got=$(awk -v k="${NEW[$wr]:-NONE}" '$3==k && $4=="ok" && $5=="-"' "$OUT/succ-$w-$r" | wc -l)
-    bad=$(awk -v k="${NEW[$wr]:-NONE}" '$3==k && $4!="ok"' "$OUT/succ-$w-$r" | wc -l)
-    [ "$got" -ge "$c" ] && [ "$bad" = 0 ] || det="$det $r:$got/$c-verified,$bad-bad"; done
-  check after "$id" "$(verdict "$([ -n "${NEW[$wr]}" ] && [ -z "$det" ] && echo 1)")" "fresh $w goals by $wr (new handle ${NEW[$wr]:-none}) held as non-carried, verified keyed commits${det:+;$det}$(note)"; }
-keyed keyed-edits-A-on-B team A 2 B
-keyed keyed-edit-B-on-A personal B 1 A
-keyed keyed-edit-C-on-A-and-B team C 1 A B
+  for n in $holders; do prov="$prov $($LIB provenance "$OUT/legacy-$n-before" "$OUT/succ-$w-$n" "$lc" "$n" "$w" | tr '\n' ' ')"; done; done
+prov=$(xargs <<<"$prov")
+check after provenance-original-authors "$(verdict "$([ -z "$prov" ] && echo 1)")" "every legacy goals commit is named by a successor record as a (source, author) pair with its own signer, and no legacy commit is paired with another author$([ -n "$prov" ] && echo "; $(wc -w <<<"$prov") problems, first:$(cut -d' ' -f1-4 <<<"$prov")")$(note)"
+# The data blob of every successor goals record, for the id ties below.
+for w in team personal; do for n in A B C; do
+  while read -r _ _ _ _ _ _ data; do [ "$data" != - ] && blob "$TRIBLE_AFTER" "$n" "$data"; done < "$OUT/succ-$w-$n"; done; done
+# Each fresh edit, by its goal id, is held on the receiving device in its own record (Astra cba08259 (3)):
+# a record whose data blob holds that goal as an entity, not carried (no sources=), signed by the
+# writer's new handle, signature ok. And no record by that handle fails verification there.
+keyed() { # keyed ID WORKSPACE WRITER RECEIVERS TITLE...
+  local id=$1 w=$2 wr=$3 rs=$4; shift 4; local r t g got bad="" det=""
+  for t in "$@"; do g=$(goal_id "$wr" "$t")
+    for r in $rs; do
+      if [ -z "$g" ]; then det="$det $r:[$t]:no-goal-id"; continue; fi
+      got=$($LIB keyed_tie "$OUT/succ-$w-$r" "$OUT/blobs" "${NEW[$wr]:-NONE}" "$g" "$r") && det="$det $r:${g:0:8}->$got" || { det="$det $r:${g:0:8}:$got"; bad=1; }
+    done; done
+  local nbad; nbad=$(for r in $rs; do awk -v k="${NEW[$wr]:-NONE}" '$3==k && $4!="ok"' "$OUT/succ-$w-$r"; done | wc -l)
+  [ "$nbad" = 0 ] || { det="$det; $nbad record(s) by ${wr}'s handle fail verification"; bad=1; }
+  check after "$id" "$(verdict "$([ -n "${NEW[$wr]}" ] && [ -z "${bad:-}" ] && echo 1)")" "fresh $w goals by $wr (new handle ${NEW[$wr]:-none}), each tied by goal id to its own non-carried, verified record:$det$(note)"; }
+keyed keyed-edits-A-on-B team A B "A team during B offline" "A team after"
+keyed keyed-edit-B-on-A personal B A "B personal after"
+keyed keyed-edit-C-on-A-and-B team C "A B" "C team after"
+# B's unswitched /36 edit (Astra cba08259 (1)), by its own ids: carried into the successor on both A and B
+# (seen there by goal id, and a successor record names its commit in sources=), or B's
+# config_inspect.migration.pending names that goal or commit. An unrelated pending entry does not count.
+carried=$([ "$UNSW_SEEN" = 1 ] && [ -n "$C_UNSW" ] && $LIB carried "$OUT/succ-personal-A" "$C_UNSW" && $LIB carried "$OUT/succ-personal-B" "$C_UNSW" && echo 1)
+pend=$([ -n "$G_UNSW$C_UNSW" ] && $LIB pending_names "$OUT/inspect-B-a0.json" "${G_UNSW:--}" "${C_UNSW:--}" 2>/dev/null)
+allpend=$($LIB migration_pending "$OUT/inspect-B-a0.json" 2>/dev/null)
+check after unswitched-edit-not-lost "$( { [ "$carried" = 1 ] && [ $SUCC = 1 ]; } || [ -n "$pend" ] && echo PASS || echo FAIL)" "B's edit made on /36 after A switched, goal ${G_UNSW:-none} commit ${C_UNSW:-unknown}: $([ "$carried" = 1 ] && echo 'carried (seen by id on A and B, commit in a successor sources= on both)' || echo "not carried (seen by id on A and B: ${UNSW_SEEN:-no}; commit in successor sources=: $({ [ -n "$C_UNSW" ] && $LIB carried "$OUT/succ-personal-A" "$C_UNSW" && echo A; } 2>/dev/null)$({ [ -n "$C_UNSW" ] && $LIB carried "$OUT/succ-personal-B" "$C_UNSW" && echo B; } 2>/dev/null))"); B's migration.pending entries naming it: ${pend:-none}$([ -n "$allpend" ] && [ -z "$pend" ] && echo " (pending list present but names neither id: $(head -c 160 <<<"$allpend"))")$(note)"
+# Which successor grants actually landed (Astra b65bd065): read from A's stopped pile with the after
+# trible's grant listing, independent of the regrant command's own report. D (no binding) and E
+# (conflicting binding) must hold no grant on any successor root, under any of their identities;
+# B and C must hold a grant on the team successors, so an empty listing can't pass.
+succ_roots=$(cat "$OUT/routes-team-after" "$OUT/routes-personal-after" 2>/dev/null | sort -u | grep -vxFf "$OUT/routes-legacy")
+: > "$OUT/grants-A"; glist=ok
+for r in $succ_roots; do f=$OUT/grantlog-A-$(echo "$r" | cut -c8-19)
+  "$TRIBLE_AFTER" pile collection grants "$(pile_of A)" "$r" --long > "$f" 2> "$f.err" || glist="failed: $(head -c 120 "$f.err")"
+  $LIB grants "$f" 2>/dev/null | awk -v r="$r" '{print r, $0}' >> "$OUT/grants-A"; done
+[ -n "$succ_roots" ] || glist="no successor roots"
+holds() { awk -v k="$1" '$2==k && $5=="ok"' "$OUT/grants-A" | grep -c .; }  # verified grants naming subject K
+team_succ=$(grep -vxFf "$OUT/routes-legacy" "$OUT/routes-team-after" 2>/dev/null | grep -c .)
+nB=$(holds "${NEW[B]:-NONE}"); nC=$(holds "${NEW[C]:-NONE}")
+gnote="listing: $glist; B's new handle holds $nB verified grant(s), C's $nC, over $team_succ team successor roots"
+for who in D E; do ids="${OLD[$who]} ${NEW[$who]:-}"; landed=""
+  for k in $ids; do c=$(awk -v k="$k" '$2==k' "$OUT/grants-A" | grep -c .); [ "$c" = 0 ] || landed="$landed ${k:0:8}:$c"; done
+  check after grants-$who-none "$(verdict "$([ "$glist" = ok ] && [ "$nB" -gt 0 ] && [ "$nC" -gt 0 ] && [ -z "$landed" ] && echo 1)")" "no successor grant on A names $who ($([ $who = D ] && echo 'missing binding' || echo 'conflicting binding'); ids: $(for k in $ids; do printf '%s ' "${k:0:8}"; done)); landed:${landed:- none}; $gnote$(note)"
+done
 nold=""; for f in "$OUT"/succ-*-[ABC]; do awk -v a="${OLD[A]}" -v b="${OLD[B]}" -v c="${OLD[C]}" '$3==a||$3==b||$3==c' "$f" | grep -q . && nold="$nold $(basename "$f")"; done
 check after no-ed25519-in-successors "$(verdict "$([ -z "$nold" ] && [ -s "$OUT/succ-team-A" ] && echo 1)")" "no successor goals record is signed by an old Ed25519 key${nold:+; found in$nold}$([ -s "$OUT/succ-team-A" ] || echo '; no successor records read')$(note)"
 

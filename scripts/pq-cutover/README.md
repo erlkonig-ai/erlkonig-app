@@ -22,7 +22,8 @@ Only the employee path is here (Astra's design answer 8de22b41). Nothing in
 - `sandbox.sh SCRATCH CMD...` runs CMD as liora in netns `pqemp-firod`, which holds only `lo` and a multicast dummy `d0` and has no route out. CMD runs in a capped transient system unit under bwrap. Every live pile, key, app and Orient path is covered with tmpfs, and so is `/run/user/1000`, so there is no session bus. The environment is rebuilt from `env -i`, so no `TRIBLESPACE_*`, `PILE` or `PERSONA` reaches it. Each sudo call is appended to the lane's `receipts/sudo.log`.
 - `employee-scenario.sh` is the driver. It refuses to run unless its isolation preflight passes.
 - `hook-unavailable.sh` is the placeholder upgrade hook. On /36 every verb refuses with exit code 3.
-- `lib.py` holds JSON helpers over `erlkonig call --output json` results.
+- `lib.py` holds JSON helpers over `erlkonig call --output json` results, and the pure decisions of the checks changed after Astra's re-review (record parsing, goal-to-commit ties, provenance pairs, transport, pending-by-id, grant listing).
+- `selftest.sh` runs those decisions on fabricated inputs: each legitimate case green, each planted break red. On /36 the checks are red anyway, so this is where they show they discriminate. It needs no netns and touches no pile.
 
 Bash rather than a Rust test, because the scenario has to exercise the shipped
 binaries unchanged. The before build, the after build and the hook are
@@ -107,16 +108,17 @@ After: the checks below, then fresh edits A→B, B→A and C→A+B, tracked by g
 | `identity-N`, `old-key-retained-N`, `no-manual-step-N` | runs as the prepared identity; old key kept byte-identical as `self.ed25519.key`; services run and every hook step succeeded with stdin closed |
 | `successor-roles-{team,personal}` | **every** role of the workspace, by name, has a root that is not any legacy root; no role is added or lost |
 | `successor-map-function` | each legacy root maps to exactly one successor |
-| `regrant-{B,C}-admitted`, `regrant-D-missing-pending`, `regrant-E-conflict-pending` | only recipients with a missing or conflicting binding are pending (the conflict case is SKIP in app mode) |
+| `regrant-{B,C}-admitted`, `regrant-D-missing-pending`, `regrant-E-conflict-pending` | A's regrant report: only recipients with a missing or conflicting binding are pending (the conflict case is SKIP in app mode) |
+| `grants-D-none`, `grants-E-none` | independent of that report: the after trible's grant listing over every successor root in A's stopped pile names no grant for D's or E's old id or E's prepared handle, and B's and C's new handles each hold a verified grant (so an empty listing can't pass). Limit: a grant to B's new handle made because of E's conflicting line is indistinguishable from B's own |
 | `{A,B,C}-*-history` | A and B see their whole history under the successor routes, and C sees the team history |
 | `offline-write-reaches-B` | A's write made while B was offline is visible to B after it returns |
-| `unswitched-edit-not-lost` | B's /36 edit made after A switched is in the successor on A and B, or B's `config_inspect` reports it in `migration.pending` |
+| `unswitched-edit-not-lost` | B's /36 edit made after A switched is pinned by its goal id (from `goals_add`) and its commit id (the record on B's legacy goals collection whose data blob holds that goal as an entity). Then either it is carried (seen by goal id on A and B, and a successor goals record on each names that commit in `sources=`), or an entry of B's `config_inspect.migration.pending` names that goal or commit. Any other pending entry does not count |
 | `C-no-personal`, `C-cannot-read-personal`, `C-cannot-read-legacy-personal` | one successful, well-formed `config_list_collections` response shows C reading team roots and no `personal` root, successor or legacy |
 | `edit-A-to-B`, `edit-B-to-A`, `edit-C-to-A-and-B` | each fresh edit, found by its goal id, reaches each reader through a switched writer |
-| `pq-transport-A-B` | A's live connection to B's new handle negotiated a protocol matching `PQEMP_EXPECT_ALPN` (default `38`) with a typed, non-Ed25519, authenticated key scheme |
-| `legacy-records-unchanged` | every legacy record (commit id and signer) each holder had is still there, and all of them verify |
-| `provenance-original-authors` | every legacy goals commit is named by a successor record's `sources=`, whose `authors=` gives the original author; A never appears for B's or C's edits |
-| `keyed-edits-*` | each receiver holds, for each fresh edit, a non-carried (no `sources=`) keyed commit signed by the writer's new handle with `signature=ok`; no commit by that handle fails verification |
+| `pq-transport-A-B`, `pq-transport-B-A` | A's live connection to B's new handle, and B's to A's: ALPN exactly `PQEMP_EXPECT_ALPN` (default `/triblespace/pile-sync/38`, triblespace-net protocol.rs:77 `PILE_SYNC_ALPN` on the /38 line), `key_scheme` exactly `ml-dsa-44` or its scheme id `4F17CEBE3E215C5FF276FBA80CD2EAC2` (triblespace-core `SCHEME_ML_DSA_44`), `authenticated=true` |
+| `legacy-records-unchanged` | every legacy record (kind, id, signer) each holder had is still there, and all of them verify. Every line of `collection log` is read: any record kind is parsed by its shape (`<kind> <64 hex> key=value...`), and a line that is neither a header nor a record (for example a truncation notice) counts as an unverified record, so it fails. The detail names the kinds seen |
+| `provenance-original-authors` | every legacy goals commit appears in some successor record as a (`sources=`, `authors=`) pair, matched by position, whose author is that commit's own signer; no successor record pairs a legacy commit with any other author. If A and B independently signed the same content, those are two legacy commits and both pairs must resolve: A in an author set is not a problem by itself |
+| `keyed-edits-*` | for each fresh edit, by its goal id: the receiver holds a record whose data blob (`trible pile blob get`) has that goal id as the entity of a trible (64-byte aligned), not carried (no `sources=`), signed by the writer's new handle, `signature=ok`; and no record by that handle fails verification there |
 | `no-ed25519-in-successors` | no successor goals record is signed by an old Ed25519 key |
 
 On /36, every check that needs successor collections is failed with "no successor collections". It can't pass on the legacy routes.
@@ -148,18 +150,23 @@ HOOK regrant --home H --data-dir D [--peer-map FILE]
 The after build must then start with `erlkonig serve --data-dir D` (HOME=H), with no further step, and expose the following:
 
 - **Provenance.** `trible pile collection log --long` on a successor prints, on each carried record, `sources=<legacy commit id>[,...]` and `authors=<original signer>[,...]`. Fresh records print neither.
-- **Explicit pending state.** `config_inspect.migration.pending` is a non-empty list naming edits that couldn't be carried, such as an unswitched device's /36 edits. It is absent or empty when nothing is pending.
-- **Transport evidence.** `config_inspect.peers[]` lists live connections as `{node_id, alpn, key_scheme, authenticated}`. As an alternative, the serve log carries a line `peer connection node=<hex> alpn=<protocol> key_scheme=<scheme> authenticated=true`.
+- **Explicit pending state.** `config_inspect.migration.pending` is a non-empty list naming edits that couldn't be carried, such as an unswitched device's /36 edits. Each entry must name the goal id or the commit id it is about (any field; the check searches the entry). It is absent or empty when nothing is pending.
+- **Keyed records in the log.** On the /38 line (sim39 46117ba2) `trible pile collection log` prints only commit, merge, derive and attach records (collection.rs ~2036-2073), not keyed commits. The after trible must print every keyed record of the collection as `<kind>  <64 hex>  data=<handle>  ...  signer=<handle>  signature=ok|INVALID(...)`, with `sources=` and `authors=` on carried ones.
+- **Grant listing.** `trible pile collection grants PILE ROOT --long` (read-only) prints each capability grant on ROOT as `grant  <64 hex proof id>  subject=<handle>  access=read|write  signer=<handle>  signature=ok|INVALID(...)`. No such verb exists on the /38 line yet; the name and shape are this harness's proposal.
+- **Transport evidence.** `config_inspect.peers[]` lists live connections as `{node_id, alpn, key_scheme, authenticated}`, with `alpn` the negotiated protocol string and `key_scheme` the peer's authenticated identity scheme by name. As an alternative, the serve log carries a line `peer connection node=<hex> alpn=<protocol> key_scheme=<scheme> authenticated=true`.
 
-## Result on /36 (`receipts-36/`, r9 aa3dfcce CLI, trible 1394c026, 2026-12-08)
+## Result on /36 (`receipts-36/`, r9 aa3dfcce CLI, trible 1394c026, 2026-12-08, after Astra's re-review cba08259/b65bd065)
 
-**Before: 8 of 8 PASS.**
-- A and B each hold `team` and `personal` records written on the other device and received by sync, and C holds `team` only.
-- C's single collections listing shows it reading 37 team roots and no `personal` root.
-- The legacy streams hold 13 records across A, B and C. Their signers are exactly the three old keys, and all signatures verify.
+**Before: 8 of 8 PASS.** The legacy streams hold 13 records across A, B and C, every log line parsed (kinds: commit=13), with signers exactly the three old keys, all verifying. C's single collections listing shows 37 team roots readable and no `personal` root.
 
 **Upgrade: all 10 hook steps FAIL** (the placeholder exits 3).
 
-**After: 34 of 36 FAIL.** Every check that needs successors fails with the reason "no successor collections", "no line" from regrant, "new handle none", or an absent `peers` or `migration` field. None passes on the legacy routes. The 2 that pass are invariants the cutover must keep, and both rest on real data:
-- `C-cannot-read-legacy-personal`: the same response shows C reading 37 team roots.
-- `legacy-records-unchanged`: all 13 records are present and verify.
+**After: 37 of 39 FAIL**, each because no successor exists yet ("no successor collections", "new handle none", "no successor roots", absent `peers` or `migration`). The same 2 invariants pass on real data: `C-cannot-read-legacy-personal` and `legacy-records-unchanged` (kinds after: commit=26). B's unswitched /36 edit was pinned to its goal and its exact legacy commit, and seen by goal id on A and B. The check still fails, because no successor record carries that commit and nothing is pending. Seeing the edit alone can't pass.
+
+**Discrimination: `selftest.sh`, 28 of 28 as expected** (`receipts-36/selftest.txt`). For each changed check the legitimate case is green and every planted break is red:
+- an unrelated pending recipient;
+- a successor carrying only another commit;
+- a `/38/` substring expectation, a negotiated `/36`, a longer ALPN containing `/38`, `ml-dsa-65`, `ed25519`, and an unauthenticated connection;
+- a carried, old-key, invalid or other-goal record, and a goal id only in a value position. This includes the case the old count check passed: two fresh records by the writer, neither holding the goal;
+- B's commit attributed to A, an uncarried commit, and unpaired sources/authors (while A and B independently signing the same content passes);
+- a truncated log listing and an empty grant listing.
