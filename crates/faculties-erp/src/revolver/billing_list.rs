@@ -1,29 +1,40 @@
-//! Read-only billing lists over an ingested Revolver collection, as of a day.
+//! Read-only billing lists over an ingested Revolver collection.
 //!
-//! Three lists, each from structural signals only (the meaning of the
-//! customer-added project status codes in `l_259.f_4` is not recoverable, so
-//! the raw code is shown and never interpreted):
+//! The lists describe evidence recorded in Revolver, never what it implies.
+//! The meaning of the customer-added project status codes in `l_259.f_4` is
+//! not recoverable, so the raw code is shown and never interpreted.
 //!
-//! 1. *Overdue*: sales invoices (`l_261` doctype 285) with a positive
-//!    `f_17` "Offener Betrag" and a set `f_25` due date before the day,
-//!    cross-checked against the payment allocations (`l_264_9.f_2`/`f_1`).
-//!    A disagreement is shown, never resolved.
-//! 2. *Waiting on approval*: projects with an offer (doctype 281 on `f_28`)
-//!    and no invoice on the project. `l_259.f_9`/`f_12` are shown, not used:
-//!    they are the project number and date, set on nearly every project.
-//! 3. *Ready to invoice*, two sub-lists:
-//!    a. *work, no invoice*: booked time (`l_263_3.f_3`, dated by its parent
-//!       `l_263.f_2`) or a delivery date (`l_259.f_6`) before the day, and no
-//!       invoice on the project;
-//!    b. *partly invoiced*: at least one invoice, and a set `f_23` "Summe
-//!       Verkauf" greater than the invoices' net (what `f_23` matches).
-//!    The remaining amount is `f_23` minus invoiced net, printed only when
-//!    `f_23` is set (the importer records a `0` as absent).
+//! 1. *Past due with a balance recorded*: sales invoices (`l_261` doctype
+//!    285) with a positive `f_17` "Offener Betrag" and a set `f_25` due date
+//!    before the day. Payment is unverified: the payment allocations
+//!    (`l_264_9.f_2`/`f_1`) are compared with `f_17`, and that comparison is
+//!    from the same source, so agreement does not establish that the invoice
+//!    is unpaid.
+//! 2. *Offer with no invoice recorded*: projects with an offer (doctype 281,
+//!    or a 338 cost estimate shown with its own label) on `f_28` and no
+//!    invoice on the project. An order confirmation (283), a draft invoice
+//!    (337) or a credit note (286) is shown on the row as a signal.
+//! 3. *Work recorded, no invoice recorded*: a billable booking with non-zero
+//!    hours (`l_263_3.f_7`/`f_6`, dated by its parent `l_263.f_2`) or a
+//!    delivery date (`l_259.f_6`) before the day, and no invoice on the
+//!    project. Non-billable or zero-hour bookings are counted beside it.
+//! 4. *Summe Verkauf above invoiced net*: at least one invoice, and a set
+//!    `f_23` "Summe Verkauf" greater than the invoices' net minus credit notes.
 //!
-//! Every value is read from the current head snapshots at the point of use;
-//! where heads or one snapshot carry several values, all are shown. Amounts
-//! are exact rationals. Totals add a row only when its amount has exactly one
-//! observed value; rows left out are counted beside the total.
+//! *As-of.* The lists read one source snapshot: documents, balances,
+//! allocations and project states are as recorded when the source was
+//! observed (reported as `source_observed_*`), whatever their own date.
+//! `--as-of` is compared only with due dates, booking dates and delivery
+//! dates (strictly before the day).
+//!
+//! *Forks and unknowns.* Every head snapshot of a record is one observation,
+//! and its values are only read together. A row is *definite* when every
+//! record that decides it has exactly one live head with one value per
+//! deciding field; otherwise the row is listed separately as forked or
+//! unknown, with each observation shown, and is never added to a total. An
+//! absent amount is unknown, not zero (the importer drops a recorded `0` for
+//! these columns, so absence means "0 or not captured"); an absent `f_17` is
+//! "no positive balance recorded" and the invoice is not listed.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -44,9 +55,42 @@ use super::schema::{
 };
 use super::{heads, read_text, TextHandle};
 
-const DOCTYPE_INVOICE: &str = "285";
 const DOCTYPE_OFFER: &str = "281";
+const DOCTYPE_ORDER_CONFIRMATION: &str = "283";
+const DOCTYPE_INVOICE: &str = "285";
+const DOCTYPE_CREDIT_NOTE: &str = "286";
+const DOCTYPE_DRAFT_INVOICE: &str = "337QKSHEYMXEQUSSPAP";
+const DOCTYPE_COST_ESTIMATE: &str = "338QLUXSTJMFYSMLQQP";
 const UNASSIGNED: &str = "unassigned";
+
+/// What `--as-of` is compared with, stated in every output.
+pub const AS_OF_SCOPE: &str = "--as-of is compared only with due dates, booking dates and \
+delivery dates (strictly before the day); documents, balances, allocations and project \
+states are as recorded when the source was observed, whatever their own date";
+
+type Euros = Ratio<i128>;
+
+fn kind_label(doctype: &str) -> String {
+    let label = match doctype {
+        DOCTYPE_OFFER => "offer (Angebot)",
+        DOCTYPE_ORDER_CONFIRMATION => "order confirmation (Auftragsbestätigung)",
+        "284" => "delivery note (Lieferschein)",
+        DOCTYPE_INVOICE => "invoice (Rechnung)",
+        DOCTYPE_CREDIT_NOTE => "credit note (Gutschrift)",
+        DOCTYPE_DRAFT_INVOICE => "draft invoice (Rechnungsentwurf)",
+        DOCTYPE_COST_ESTIMATE => "cost estimate (Kostenvoranschlag)",
+        _ => return format!("doctype {doctype}"),
+    };
+    label.to_owned()
+}
+
+fn offer_like(doctype: &str) -> bool {
+    doctype == DOCTYPE_OFFER || doctype == DOCTYPE_COST_ESTIMATE
+}
+
+fn invoice_family(doctype: &str) -> bool {
+    doctype == DOCTYPE_INVOICE || doctype == DOCTYPE_CREDIT_NOTE
+}
 
 /// A project as it appears on a billing row.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -58,94 +102,152 @@ pub struct ProjectRef {
     pub customer: Vec<String>,
     /// Raw `l_259.f_4` codes. Their meanings are not known; never labelled.
     pub status_raw: Vec<String>,
+    /// Head snapshots beyond the first; values above are joined over all heads.
+    pub forked_heads: usize,
 }
 
-/// One sales document summarised as a signal.
+/// One head snapshot of a sales document: values read together.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DocObservation {
+    pub snapshot: String,
+    /// Trashed or deactivated in this observation.
+    pub trashed: bool,
+    pub kind: Vec<String>,
+    pub number: Vec<String>,
+    pub date: Vec<String>,
+    pub due_date: Vec<String>,
+    pub gross_eur: Vec<String>,
+    pub net_eur: Vec<String>,
+    /// `l_261.f_17` Offener Betrag; empty = no positive balance recorded.
+    pub outstanding_eur: Vec<String>,
+    /// Project numbers (or anchors) named by `f_28` in this observation.
+    pub projects: Vec<String>,
+    pub customer: Vec<String>,
+    pub document_owner: Vec<String>,
+}
+
+/// A sales document with each of its head observations.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DocumentSignal {
     pub anchor: String,
     pub docid: Option<i128>,
-    pub number: Vec<String>,
-    pub date: Vec<String>,
-    pub gross_eur: Vec<String>,
-    pub net_eur: Vec<String>,
+    pub observations: Vec<DocObservation>,
+}
+
+/// One head observation of a payment allocation: destination and amount together.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AllocationObservation {
+    pub trashed: bool,
+    pub destinations: Vec<String>,
+    pub amount_eur: Vec<String>,
+}
+
+/// A payment allocation that is not a single unambiguous amount to one document.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct UncertainAllocation {
+    pub allocation: String,
+    /// The parent payment has several heads, or some are trashed.
+    pub payment_forked: bool,
+    pub observations: Vec<AllocationObservation>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct OverdueRow {
+pub struct PastDueRow {
     pub invoice: DocumentSignal,
-    pub due_date: Vec<String>,
-    /// `l_261.f_17` Offener Betrag, as recorded.
-    pub outstanding_eur: Vec<String>,
-    /// Sum of live `l_264_9.f_1` allocations settling this invoice.
+    /// The single recorded `f_17`, on definite rows.
+    pub outstanding_eur: Option<String>,
+    pub due_date: Option<String>,
+    /// Sum of the unambiguous live `l_264_9.f_1` allocations to this invoice.
     pub allocated_eur: String,
     pub allocations: usize,
-    /// Gross minus allocations, one per observed gross value.
-    pub gross_minus_allocated_eur: Vec<String>,
-    /// True only when the single recorded `f_17` equals the single gross minus allocations.
-    pub outstanding_agrees_with_allocations: bool,
-    pub customer: Vec<String>,
-    pub project: Option<ProjectRef>,
-    pub document_owner: Vec<String>,
+    /// Allocations naming this invoice whose destination or amount is not single.
+    pub uncertain_allocations: Vec<UncertainAllocation>,
+    /// Single gross minus the unambiguous allocations, when comparable.
+    pub gross_minus_allocated_eur: Option<String>,
+    /// "agrees", "differs", or "not comparable: <why>". Both sides are Revolver
+    /// records, so agreement does not establish that the invoice is unpaid.
+    pub allocation_check: String,
+    pub projects: Vec<ProjectRef>,
     pub chaser: String,
-    pub forked_heads: usize,
+    /// Why the row is not definite; empty on definite rows.
+    pub uncertain: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct WaitingRow {
+pub struct OfferRow {
     pub project: ProjectRef,
     pub offers: Vec<DocumentSignal>,
     /// `l_259.f_9` values (project number; shown, not a criterion).
     pub project_f9: Vec<String>,
     /// `l_259.f_12` values (project date; shown, not a criterion).
     pub project_f12: Vec<String>,
-    pub invoices: usize,
+    /// Other documents on the project, each as a recorded signal.
+    pub signals: Vec<String>,
     pub offered_gross_eur: Option<String>,
     pub document_owner: Vec<String>,
     pub chaser: String,
-    pub forked_heads: usize,
+    pub uncertain: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ReadyRow {
+pub struct WorkRow {
     pub project: ProjectRef,
-    pub bookings_before_as_of: usize,
+    /// Billable bookings with non-zero hours, dated before the day.
+    pub billable_bookings_before_as_of: usize,
     pub last_booking_date: Option<String>,
+    /// Non-billable or zero-hour bookings dated before the day.
+    pub other_bookings_before_as_of: usize,
+    /// Bookings whose record is forked or has several values.
+    pub uncertain_bookings: usize,
     pub delivery_date: Vec<String>,
     /// `l_259.f_23` Summe Verkauf.
     pub sales_total_eur: Vec<String>,
     pub invoices: usize,
-    pub invoiced_gross_eur: String,
-    pub invoiced_net_eur: String,
-    /// Summe Verkauf minus invoiced net, when Summe Verkauf has one set value.
-    pub uninvoiced_eur: Option<String>,
+    pub credit_notes: usize,
+    /// Invoices minus credit notes; absent when any amount is unknown.
+    pub invoiced_gross_eur: Option<String>,
+    pub invoiced_net_eur: Option<String>,
+    /// Summe Verkauf minus invoiced net, on definite rows with a single f_23.
+    pub remaining_eur: Option<String>,
+    pub signals: Vec<String>,
     pub document_owner: Vec<String>,
     pub chaser: String,
-    pub forked_heads: usize,
+    pub uncertain: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ListTotal {
+    /// Definite rows.
     pub rows: usize,
     pub total_eur: String,
-    /// Rows whose amount had zero or several observed values, left out of the total.
+    /// Definite rows without a single known amount, left out of the total.
     pub rows_outside_total: usize,
+    /// Forked or unknown rows, listed separately and never totalled.
+    pub forked_or_unknown_rows: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BillingLists {
     pub as_of: String,
-    pub overdue_total: ListTotal,
-    pub waiting_total: ListTotal,
-    pub ready_no_invoice_total: ListTotal,
-    pub ready_partly_invoiced_total: ListTotal,
-    pub overdue: Vec<OverdueRow>,
-    pub waiting_on_approval: Vec<WaitingRow>,
-    pub ready_no_invoice: Vec<ReadyRow>,
-    pub ready_partly_invoiced: Vec<ReadyRow>,
+    pub as_of_scope: String,
+    /// Observation stamps of the head snapshots read (earliest, latest).
+    pub source_observed_earliest: Option<String>,
+    pub source_observed_latest: Option<String>,
+    pub past_due_total: ListTotal,
+    pub offer_total: ListTotal,
+    pub work_total: ListTotal,
+    pub above_net_total: ListTotal,
+    pub past_due_with_balance: Vec<PastDueRow>,
+    pub past_due_forked_or_unknown: Vec<PastDueRow>,
+    pub offer_without_invoice: Vec<OfferRow>,
+    pub offer_forked_or_unknown: Vec<OfferRow>,
+    pub work_without_invoice: Vec<WorkRow>,
+    pub work_forked_or_unknown: Vec<WorkRow>,
+    pub sales_total_above_invoiced_net: Vec<WorkRow>,
+    pub above_net_forked_or_unknown: Vec<WorkRow>,
 }
 
-/// Validate an `--as-of` day as `YYYY-MM-DD`.
+/// Validate an `--as-of` day as a real calendar `YYYY-MM-DD`.
 pub fn parse_as_of(day: &str) -> Result<String> {
     let day = day.trim();
     let bytes = day.as_bytes();
@@ -159,9 +261,18 @@ pub fn parse_as_of(day: &str) -> Result<String> {
     if !shape {
         bail!("--as-of {day:?} is not YYYY-MM-DD");
     }
+    let year: u32 = day[0..4].parse()?;
     let month: u32 = day[5..7].parse()?;
     let dom: u32 = day[8..10].parse()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&dom) {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => bail!("--as-of {day:?} is not a calendar day"),
+    };
+    if !(1..=days).contains(&dom) {
         bail!("--as-of {day:?} is not a calendar day");
     }
     Ok(day.to_owned())
@@ -171,7 +282,7 @@ fn hex(id: Id) -> String {
     format!("{id:X}")
 }
 
-fn zero() -> Ratio<i128> {
+fn zero() -> Euros {
     Ratio::from_integer(0)
 }
 
@@ -235,15 +346,27 @@ fn ints(space: &TribleSet, snaps: &[Id], attr: &Attribute<inlineencodings::I256B
     out.into_iter().collect()
 }
 
+fn ratios(space: &TribleSet, snap: Id, attr: &Attribute<inlineencodings::R256BE>) -> Vec<Euros> {
+    let mut out = BTreeSet::new();
+    for (v,) in find!((v: Ratio<i128>), pattern!(space, [{ snap @ attr: ?v }])) {
+        out.insert(v);
+    }
+    out.into_iter().collect()
+}
+
 fn flag(space: &TribleSet, snap: Id, attr: &Attribute<inlineencodings::Boolean>) -> bool {
     find!((v: bool), pattern!(space, [{ snap @ attr: ?v }])).any(|(v,)| v)
+}
+
+fn trashed(space: &TribleSet, snap: Id) -> bool {
+    flag(space, snap, &record::trashed) || flag(space, snap, &record::deactivated)
 }
 
 fn euros(
     space: &TribleSet,
     snaps: &[Id],
     attr: &Attribute<inlineencodings::Currency<Euro>>,
-) -> Vec<Ratio<i128>> {
+) -> Vec<Euros> {
     let mut out = BTreeSet::new();
     for &s in snaps {
         for (v,) in find!((v: Amount<Euro>), pattern!(space, [{ s @ attr: ?v }])) {
@@ -256,6 +379,11 @@ fn euros(
 fn day_of(epoch: Epoch) -> Option<String> {
     let (y, m, d, _, _, _, _) = epoch.to_gregorian_utc();
     (y >= 1900).then(|| format!("{y:04}-{m:02}-{d:02}"))
+}
+
+fn stamp_of(epoch: Epoch) -> String {
+    let (y, m, d, h, mi, s, _) = epoch.to_gregorian_utc();
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}")
 }
 
 fn dates(
@@ -289,19 +417,18 @@ fn code_raws(
     out.into_iter().collect()
 }
 
-fn fmt_all(values: &[Ratio<i128>]) -> Vec<String> {
+fn fmt_all(values: &[Euros]) -> Vec<String> {
     values.iter().copied().map(format_eur).collect()
 }
 
-fn single(values: &[Ratio<i128>]) -> Option<Ratio<i128>> {
+fn single<T: Clone>(values: &[T]) -> Option<T> {
     match values {
-        [v] => Some(*v),
+        [v] => Some(v.clone()),
         _ => None,
     }
 }
 
-/// Context shared by the three lists for one call: the head map and the live
-/// (not trashed, not deactivated) head snapshots per anchor.
+/// Context shared by the lists for one call.
 struct Ctx<'a> {
     space: &'a TribleSet,
     reader: &'a PileSnapshot,
@@ -313,13 +440,24 @@ impl<'a> Ctx<'a> {
         self.heads.get(&anchor).map_or(&[], Vec::as_slice)
     }
 
+    /// One live head and nothing else: the record is read as one observation.
+    fn sure_head(&self, anchor: Id) -> Option<Id> {
+        match self.all_heads(anchor) {
+            [h] if !trashed(self.space, *h) => Some(*h),
+            _ => None,
+        }
+    }
+
+    fn all_trashed(&self, anchor: Id) -> bool {
+        let heads = self.all_heads(anchor);
+        !heads.is_empty() && heads.iter().all(|&h| trashed(self.space, h))
+    }
+
     fn live_heads(&self, anchor: Id) -> Vec<Id> {
         self.all_heads(anchor)
             .iter()
             .copied()
-            .filter(|&s| {
-                !flag(self.space, s, &record::trashed) && !flag(self.space, s, &record::deactivated)
-            })
+            .filter(|&s| !trashed(self.space, s))
             .collect()
     }
 
@@ -327,6 +465,23 @@ impl<'a> Ctx<'a> {
         find!((v: i128), pattern!(self.space, [{ anchor @ revolver::record: ?v }]))
             .map(|(v,)| v)
             .min()
+    }
+
+    fn observed_range(&self) -> (Option<String>, Option<String>) {
+        let mut lo: Option<Epoch> = None;
+        let mut hi: Option<Epoch> = None;
+        for snaps in self.heads.values() {
+            for &s in snaps {
+                for ((start, _),) in find!(
+                    (at: (Epoch, Epoch)),
+                    pattern!(self.space, [{ s @ metadata::created_at: ?at }])
+                ) {
+                    lo = Some(lo.map_or(start, |l| l.min(start)));
+                    hi = Some(hi.map_or(start, |h| h.max(start)));
+                }
+            }
+        }
+        (lo.map(stamp_of), hi.map(stamp_of))
     }
 
     fn user_label(&self, userid: i128) -> String {
@@ -394,6 +549,15 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    fn project_number(&self, anchor: Id) -> String {
+        let n = shorts(self.space, self.all_heads(anchor), &project::number);
+        if n.is_empty() {
+            format!("project {}", hex(anchor))
+        } else {
+            n.join("|")
+        }
+    }
+
     fn project_ref(&self, anchor: Id) -> ProjectRef {
         let snaps = self.all_heads(anchor).to_vec();
         ProjectRef {
@@ -406,60 +570,144 @@ impl<'a> Ctx<'a> {
                 .map(|p| self.party_label(p))
                 .collect(),
             status_raw: code_raws(self.space, &snaps, &project::status),
+            forked_heads: snaps.len().saturating_sub(1),
         }
     }
 
-    fn document_signal(&self, anchor: Id, snaps: &[Id]) -> DocumentSignal {
+    fn document_signal(&self, doc: &Doc) -> DocumentSignal {
+        let observations = doc
+            .heads
+            .iter()
+            .map(|h| {
+                let s = [h.snap];
+                DocObservation {
+                    snapshot: hex(h.snap),
+                    trashed: h.trashed,
+                    kind: h.doctypes.iter().map(|d| kind_label(d)).collect(),
+                    number: shorts(self.space, &s, &sales::number),
+                    date: dates(self.space, &s, &sales::date),
+                    due_date: h.due.clone(),
+                    gross_eur: fmt_all(&h.gross),
+                    net_eur: fmt_all(&h.net),
+                    outstanding_eur: fmt_all(&h.outstanding),
+                    projects: h.projects.iter().map(|&p| self.project_number(p)).collect(),
+                    customer: ids(self.space, &s, &sales::customer)
+                        .into_iter()
+                        .map(|p| self.party_label(p))
+                        .collect(),
+                    document_owner: self.owners(&s),
+                }
+            })
+            .collect();
         DocumentSignal {
-            anchor: hex(anchor),
-            docid: self.docid(anchor),
-            number: shorts(self.space, snaps, &sales::number),
-            date: dates(self.space, snaps, &sales::date),
-            gross_eur: fmt_all(&euros(self.space, snaps, &sales::gross_total)),
-            net_eur: fmt_all(&euros(self.space, snaps, &sales::net_total)),
+            anchor: hex(doc.anchor),
+            docid: self.docid(doc.anchor),
+            observations,
+        }
+    }
+
+    fn doc_name(&self, doc: &Doc) -> String {
+        let snaps: Vec<Id> = doc.heads.iter().map(|h| h.snap).collect();
+        let n = shorts(self.space, &snaps, &sales::number);
+        if n.is_empty() {
+            format!("document {}", hex(doc.anchor))
+        } else {
+            n.join("|")
         }
     }
 }
 
-/// A live sales document head set with its doctype codes.
-struct SalesDoc {
-    anchor: Id,
-    live: Vec<Id>,
+/// One head snapshot of a sales document.
+struct DocHead {
+    snap: Id,
+    trashed: bool,
     doctypes: Vec<String>,
     projects: Vec<Id>,
+    gross: Vec<Euros>,
+    net: Vec<Euros>,
+    outstanding: Vec<Euros>,
+    due: Vec<String>,
 }
 
-impl SalesDoc {
+impl DocHead {
     fn is(&self, doctype: &str) -> bool {
         self.doctypes.iter().any(|d| d == doctype)
     }
 }
 
-fn sales_documents(ctx: &Ctx) -> Vec<SalesDoc> {
+/// A sales document with all of its head snapshots.
+struct Doc {
+    anchor: Id,
+    heads: Vec<DocHead>,
+}
+
+impl Doc {
+    /// The single live observation with one doctype and at most one project.
+    fn sure(&self) -> Option<&DocHead> {
+        match self.heads.as_slice() {
+            [h] if !h.trashed && h.doctypes.len() == 1 && h.projects.len() <= 1 => Some(h),
+            _ => None,
+        }
+    }
+
+    fn live(&self) -> impl Iterator<Item = &DocHead> {
+        self.heads.iter().filter(|h| !h.trashed)
+    }
+
+    fn forked_reason(&self, name: &str) -> String {
+        if self.heads.len() > 1 {
+            format!("{name} has {} head observations", self.heads.len())
+        } else {
+            format!("{name} has several doctypes or projects in one observation")
+        }
+    }
+}
+
+fn sales_documents(ctx: &Ctx) -> Vec<Doc> {
     let mut out = Vec::new();
     for (anchor,) in find!(
         (anchor: Id),
         pattern!(ctx.space, [{ ?anchor @ metadata::tag: &KIND_SALES_DOCUMENT }])
     ) {
-        let live = ctx.live_heads(anchor);
-        if live.is_empty() {
+        if ctx.all_trashed(anchor) {
             continue;
         }
-        let doctypes = code_raws(ctx.space, &live, &record::doctype);
-        let projects = ids(ctx.space, &live, &sales::project);
-        out.push(SalesDoc {
-            anchor,
-            live,
-            doctypes,
-            projects,
-        });
+        let heads: Vec<DocHead> = ctx
+            .all_heads(anchor)
+            .iter()
+            .map(|&snap| {
+                let s = [snap];
+                DocHead {
+                    snap,
+                    trashed: trashed(ctx.space, snap),
+                    doctypes: code_raws(ctx.space, &s, &record::doctype),
+                    projects: ids(ctx.space, &s, &sales::project),
+                    gross: euros(ctx.space, &s, &sales::gross_total),
+                    net: euros(ctx.space, &s, &sales::net_total),
+                    outstanding: euros(ctx.space, &s, &sales::outstanding),
+                    due: dates(ctx.space, &s, &sales::due_date),
+                }
+            })
+            .collect();
+        if heads.is_empty() {
+            continue;
+        }
+        out.push(Doc { anchor, heads });
     }
     out
 }
 
-/// Live payment allocations settling each sales document: (sum, count).
-fn allocations_by_document(ctx: &Ctx) -> HashMap<Id, (Ratio<i128>, usize)> {
-    let mut out: HashMap<Id, (Ratio<i128>, usize)> = HashMap::new();
+/// Payment allocations per sales document.
+#[derive(Default)]
+struct Allocations {
+    /// Unambiguous live allocations: (sum, count).
+    sure: HashMap<Id, (Euros, usize)>,
+    /// Allocations naming the document whose destination or amount is not single.
+    unsure: HashMap<Id, Vec<UncertainAllocation>>,
+}
+
+fn allocations_by_document(ctx: &Ctx, docs: &HashMap<Id, String>) -> Allocations {
+    let mut out = Allocations::default();
     let mut seen = HashSet::new();
     for (alloc, pay) in find!(
         (alloc: Id, pay: Id),
@@ -468,63 +716,158 @@ fn allocations_by_document(ctx: &Ctx) -> HashMap<Id, (Ratio<i128>, usize)> {
         if !seen.insert(alloc) {
             continue;
         }
-        if ctx.live_heads(pay).is_empty() && !ctx.all_heads(pay).is_empty() {
+        if ctx.all_trashed(pay) || ctx.all_trashed(alloc) {
             continue;
         }
-        let live = ctx.live_heads(alloc);
-        for doc in ids(ctx.space, &live, &allocation::sales_document) {
-            let amounts = euros(ctx.space, &live, &allocation::amount);
-            let entry = out.entry(doc).or_insert((zero(), 0));
-            // Several observed amounts on one allocation: the smallest is
-            // summed and the row's disagreement surfaces against f_17.
-            entry.0 += amounts.first().copied().unwrap_or_else(zero);
-            entry.1 += 1;
+        let payment_sure = ctx.all_heads(pay).is_empty() || ctx.sure_head(pay).is_some();
+        let heads = ctx.all_heads(alloc);
+        if let (true, Some(h)) = (payment_sure, ctx.sure_head(alloc)) {
+            let dest = ids(ctx.space, &[h], &allocation::sales_document);
+            let amount = euros(ctx.space, &[h], &allocation::amount);
+            if let (Some(d), Some(a)) = (single(&dest), single(&amount)) {
+                let entry = out.sure.entry(d).or_insert((zero(), 0));
+                entry.0 += a;
+                entry.1 += 1;
+                continue;
+            }
+        }
+        let mut named = BTreeSet::new();
+        let observations = heads
+            .iter()
+            .map(|&h| {
+                let dest = ids(ctx.space, &[h], &allocation::sales_document);
+                let dead = trashed(ctx.space, h);
+                if !dead {
+                    named.extend(dest.iter().copied());
+                }
+                AllocationObservation {
+                    trashed: dead,
+                    destinations: dest
+                        .iter()
+                        .map(|d| docs.get(d).cloned().unwrap_or_else(|| hex(*d)))
+                        .collect(),
+                    amount_eur: fmt_all(&euros(ctx.space, &[h], &allocation::amount)),
+                }
+            })
+            .collect();
+        let entry = UncertainAllocation {
+            allocation: hex(alloc),
+            payment_forked: !payment_sure,
+            observations,
+        };
+        for d in named {
+            out.unsure.entry(d).or_default().push(entry.clone());
         }
     }
     out
 }
 
-/// Bookings per project dated before the day: (count, last date).
-fn bookings_before(ctx: &Ctx, as_of: &str) -> HashMap<Id, (usize, String)> {
-    let mut entry_dates: HashMap<Id, Vec<String>> = HashMap::new();
-    let mut out: HashMap<Id, (usize, String)> = HashMap::new();
+/// Bookings per project relative to the day.
+#[derive(Default, Clone)]
+struct Work {
+    billable: usize,
+    last: Option<String>,
+    other: usize,
+    unsure: usize,
+}
+
+fn bookings_before(ctx: &Ctx, as_of: &str) -> HashMap<Id, Work> {
+    let mut entry_day: HashMap<Id, (bool, Vec<String>)> = HashMap::new();
+    let mut out: HashMap<Id, Work> = HashMap::new();
     for (line,) in find!(
         (line: Id),
         pattern!(ctx.space, [{ ?line @ metadata::tag: &KIND_TIME_LINE }])
     ) {
-        let live = ctx.live_heads(line);
-        if live.is_empty() {
-            continue;
-        }
-        let projects = ids(ctx.space, &live, &booking::project);
-        if projects.is_empty() {
+        if ctx.all_trashed(line) {
             continue;
         }
         let entries: Vec<Id> = find!((e: Id), pattern!(ctx.space, [{ line @ booking::entry: ?e }]))
             .map(|(e,)| e)
             .collect();
+        let mut entry_sure = entries.len() == 1;
         let mut days = Vec::new();
         for e in entries {
-            let d = entry_dates
-                .entry(e)
-                .or_insert_with(|| dates(ctx.space, &ctx.live_heads(e), &time::date));
+            let (sure, d) = entry_day.entry(e).or_insert_with(|| {
+                let sure = ctx.sure_head(e).is_some();
+                (sure, dates(ctx.space, &ctx.live_heads(e), &time::date))
+            });
+            entry_sure &= *sure && d.len() == 1;
             days.extend(d.iter().cloned());
         }
-        let Some(day) = days.into_iter().filter(|d| d.as_str() < as_of).max() else {
+        let Some(before) = days.iter().filter(|d| d.as_str() < as_of).max().cloned() else {
             continue;
         };
-        for p in projects {
-            let slot = out.entry(p).or_insert((0, String::new()));
-            slot.0 += 1;
-            if day > slot.1 {
-                slot.1 = day.clone();
+        match (entry_sure, ctx.sure_head(line)) {
+            (true, Some(h)) => {
+                let projects = ids(ctx.space, &[h], &booking::project);
+                let Some(p) = single(&projects) else {
+                    for p in projects {
+                        out.entry(p).or_default().unsure += 1;
+                    }
+                    continue;
+                };
+                let hours = ratios(ctx.space, h, &booking::quantity);
+                let billable = flag(ctx.space, h, &booking::billable);
+                let w = out.entry(p).or_default();
+                match single(&hours) {
+                    Some(q) if billable && q != zero() => {
+                        w.billable += 1;
+                        if w.last.as_ref().is_none_or(|l| before > *l) {
+                            w.last = Some(before);
+                        }
+                    }
+                    _ if hours.len() > 1 => w.unsure += 1,
+                    _ => w.other += 1,
+                }
+            }
+            _ => {
+                for p in ids(ctx.space, &ctx.live_heads(line), &booking::project) {
+                    out.entry(p).or_default().unsure += 1;
+                }
             }
         }
     }
     out
 }
 
-/// Compute the three billing lists as of `as_of` (`YYYY-MM-DD`, exclusive).
+/// Documents touching one project.
+#[derive(Default)]
+struct ProjectDocs<'d> {
+    sure: Vec<&'d Doc>,
+    unsure: Vec<&'d Doc>,
+}
+
+impl<'d> ProjectDocs<'d> {
+    fn sure_of(&self, f: impl Fn(&str) -> bool) -> Vec<&'d Doc> {
+        self.sure
+            .iter()
+            .copied()
+            .filter(|d| d.sure().is_some_and(|h| f(&h.doctypes[0])))
+            .collect()
+    }
+
+    /// Unsure documents with a live observation of this kind on project `p`.
+    fn unsure_could_be(&self, p: Id, f: impl Fn(&str) -> bool) -> Vec<&'d Doc> {
+        self.unsure
+            .iter()
+            .copied()
+            .filter(|d| {
+                d.live()
+                    .any(|h| h.projects.contains(&p) && h.doctypes.iter().any(|t| f(t)))
+            })
+            .collect()
+    }
+}
+
+fn sum_single(docs: &[&Doc], amount: impl Fn(&DocHead) -> &Vec<Euros>) -> Option<Euros> {
+    let mut s = zero();
+    for d in docs {
+        s += single(amount(d.sure()?))?;
+    }
+    Some(s)
+}
+
+/// Compute the billing lists for `as_of` (`YYYY-MM-DD`, exclusive).
 pub fn billing_lists(
     space: &TribleSet,
     reader: &PileSnapshot,
@@ -536,203 +879,367 @@ pub fn billing_lists(
         reader,
         heads: heads(space),
     };
+    let (source_observed_earliest, source_observed_latest) = ctx.observed_range();
     let docs = sales_documents(&ctx);
-    let allocations = allocations_by_document(&ctx);
+    let names: HashMap<Id, String> = docs.iter().map(|d| (d.anchor, ctx.doc_name(d))).collect();
+    let allocations = allocations_by_document(&ctx, &names);
 
-    // ---- 1. overdue ----
-    let mut overdue = Vec::new();
-    for doc in docs.iter().filter(|d| d.is(DOCTYPE_INVOICE)) {
-        let outstanding = euros(space, &doc.live, &sales::outstanding);
-        let due = dates(space, &doc.live, &sales::due_date);
-        let open = outstanding.iter().any(|v| *v > zero());
-        let past_due = due.iter().any(|d| d.as_str() < as_of.as_str());
-        if !(open && past_due) {
+    // ---- 1. past due with a balance recorded ----
+    let mut past_due = Vec::new();
+    let mut past_due_unsure = Vec::new();
+    for doc in &docs {
+        let candidate = doc.live().any(|h| {
+            h.is(DOCTYPE_INVOICE)
+                && h.outstanding.iter().any(|v| *v > zero())
+                && h.due.iter().any(|d| d.as_str() < as_of.as_str())
+        });
+        if !candidate {
             continue;
         }
-        let gross = euros(space, &doc.live, &sales::gross_total);
-        let (allocated, n_alloc) = allocations.get(&doc.anchor).copied().unwrap_or((zero(), 0));
-        let expected: Vec<Ratio<i128>> = gross.iter().map(|g| *g - allocated).collect();
-        let agrees =
-            matches!((single(&outstanding), single(&expected)), (Some(a), Some(b)) if a == b);
-        let open_amount = single(&outstanding);
-        overdue.push((
-            OverdueRow {
-                invoice: ctx.document_signal(doc.anchor, &doc.live),
-                due_date: due,
-                outstanding_eur: fmt_all(&outstanding),
-                allocated_eur: format_eur(allocated),
-                allocations: n_alloc,
-                gross_minus_allocated_eur: fmt_all(&expected),
-                outstanding_agrees_with_allocations: agrees,
-                customer: ids(space, &doc.live, &sales::customer)
-                    .into_iter()
-                    .map(|p| ctx.party_label(p))
-                    .collect(),
-                project: doc.projects.first().map(|&p| ctx.project_ref(p)),
-                document_owner: ctx.owners(&doc.live),
-                chaser: UNASSIGNED.to_owned(),
-                forked_heads: ctx.all_heads(doc.anchor).len().saturating_sub(1),
-            },
-            open_amount,
-        ));
+        let sure = doc.sure().filter(|h| h.is(DOCTYPE_INVOICE));
+        let open = sure.and_then(|h| single(&h.outstanding));
+        let due = sure.and_then(|h| single(&h.due));
+        let mut uncertain = Vec::new();
+        if sure.is_none() {
+            uncertain.push(doc.forked_reason(&names[&doc.anchor]));
+        } else {
+            if open.is_none() {
+                uncertain.push("several outstanding amounts in one observation".into());
+            }
+            if due.is_none() {
+                uncertain.push("several due dates in one observation".into());
+            }
+        }
+        let (allocated, n_alloc) = allocations
+            .sure
+            .get(&doc.anchor)
+            .copied()
+            .unwrap_or((zero(), 0));
+        let unsure_alloc = allocations
+            .unsure
+            .get(&doc.anchor)
+            .cloned()
+            .unwrap_or_default();
+        let gross = sure.and_then(|h| single(&h.gross));
+        let expected = gross.map(|g| g - allocated);
+        let allocation_check = match (open, expected) {
+            _ if !unsure_alloc.is_empty() => {
+                "not comparable: an allocation naming this invoice is forked or has an unknown amount"
+                    .to_owned()
+            }
+            (None, _) => "not comparable: outstanding amount not single".to_owned(),
+            (_, None) => "not comparable: gross not recorded or not single".to_owned(),
+            (Some(a), Some(b)) if a == b => "agrees".to_owned(),
+            _ => "differs".to_owned(),
+        };
+        let mut project_ids = BTreeSet::new();
+        for h in doc.live() {
+            project_ids.extend(h.projects.iter().copied());
+        }
+        let row = PastDueRow {
+            invoice: ctx.document_signal(doc),
+            outstanding_eur: open.filter(|_| uncertain.is_empty()).map(format_eur),
+            due_date: due.filter(|_| uncertain.is_empty()),
+            allocated_eur: format_eur(allocated),
+            allocations: n_alloc,
+            uncertain_allocations: unsure_alloc,
+            gross_minus_allocated_eur: expected.map(format_eur),
+            allocation_check,
+            projects: project_ids
+                .into_iter()
+                .map(|p| ctx.project_ref(p))
+                .collect(),
+            chaser: UNASSIGNED.to_owned(),
+            uncertain,
+        };
+        if row.uncertain.is_empty() {
+            past_due.push((row, open));
+        } else {
+            past_due_unsure.push(row);
+        }
     }
-    overdue.sort_by(|a, b| {
+    past_due.sort_by(|a, b| {
         a.0.due_date
             .cmp(&b.0.due_date)
             .then(a.0.invoice.anchor.cmp(&b.0.invoice.anchor))
     });
-    let overdue_total = total(overdue.iter().map(|p| p.1));
-    let overdue: Vec<OverdueRow> = overdue.into_iter().map(|p| p.0).collect();
+    past_due_unsure.sort_by(|a, b| a.invoice.anchor.cmp(&b.invoice.anchor));
+    let past_due_total = total(past_due.iter().map(|p| p.1), past_due_unsure.len());
+    let past_due: Vec<PastDueRow> = past_due.into_iter().map(|p| p.0).collect();
 
     // Documents per project.
-    let mut offers_of: HashMap<Id, Vec<&SalesDoc>> = HashMap::new();
-    let mut invoices_of: HashMap<Id, Vec<&SalesDoc>> = HashMap::new();
+    let mut by_project: HashMap<Id, ProjectDocs> = HashMap::new();
     for doc in &docs {
-        for &p in &doc.projects {
-            if doc.is(DOCTYPE_OFFER) {
-                offers_of.entry(p).or_default().push(doc);
+        match doc.sure() {
+            Some(h) => {
+                if let Some(&p) = h.projects.first() {
+                    by_project.entry(p).or_default().sure.push(doc);
+                }
             }
-            if doc.is(DOCTYPE_INVOICE) {
-                invoices_of.entry(p).or_default().push(doc);
+            None => {
+                let mut touched = BTreeSet::new();
+                for h in doc.live() {
+                    touched.extend(h.projects.iter().copied());
+                }
+                for p in touched {
+                    by_project.entry(p).or_default().unsure.push(doc);
+                }
             }
         }
     }
     let bookings = bookings_before(&ctx, &as_of);
+    let empty_docs = ProjectDocs::default();
 
-    let mut waiting = Vec::new();
-    let mut waiting_amounts = Vec::new();
-    let mut ready_none: Vec<(ReadyRow, Option<Ratio<i128>>)> = Vec::new();
-    let mut ready_part: Vec<(ReadyRow, Option<Ratio<i128>>)> = Vec::new();
+    let mut offers_rows = Vec::new();
+    let mut offers_unsure = Vec::new();
+    let mut work_rows = Vec::new();
+    let mut work_unsure = Vec::new();
+    let mut above_rows = Vec::new();
+    let mut above_unsure = Vec::new();
     for (anchor,) in find!(
         (anchor: Id),
         pattern!(space, [{ ?anchor @ metadata::tag: &KIND_PROJECT }])
     ) {
-        let live = ctx.live_heads(anchor);
-        if live.is_empty() {
+        if ctx.all_trashed(anchor) || ctx.all_heads(anchor).is_empty() {
             continue;
         }
-        let offers = offers_of.get(&anchor).map_or(&[][..], Vec::as_slice);
-        let invoices = invoices_of.get(&anchor).map_or(&[][..], Vec::as_slice);
+        let live = ctx.live_heads(anchor);
+        let project_sure = ctx.sure_head(anchor).is_some();
+        let pd = by_project.get(&anchor).unwrap_or(&empty_docs);
+        let sure_offers = pd.sure_of(offer_like);
+        let sure_invoices = pd.sure_of(|t| t == DOCTYPE_INVOICE);
+        let sure_credits = pd.sure_of(|t| t == DOCTYPE_CREDIT_NOTE);
+        let unsure_offers = pd.unsure_could_be(anchor, offer_like);
+        let unsure_invoices = pd.unsure_could_be(anchor, invoice_family);
+        let unsure_any_invoice = pd.unsure_could_be(anchor, |t| t == DOCTYPE_INVOICE);
+
+        let mut signals = Vec::new();
+        for (t, what) in [
+            (DOCTYPE_ORDER_CONFIRMATION, "order confirmation recorded"),
+            (DOCTYPE_DRAFT_INVOICE, "draft invoice recorded"),
+            (DOCTYPE_CREDIT_NOTE, "credit note recorded"),
+            (DOCTYPE_COST_ESTIMATE, "cost estimate recorded"),
+        ] {
+            for d in pd.sure_of(|x| x == t) {
+                signals.push(format!("{what} ({})", names[&d.anchor]));
+            }
+            for d in pd.unsure_could_be(anchor, |x| x == t) {
+                signals.push(format!(
+                    "{what} in some observations ({})",
+                    names[&d.anchor]
+                ));
+            }
+        }
+        let mut base_unsure = Vec::new();
+        if !project_sure {
+            base_unsure.push(format!(
+                "project has {} head observations",
+                ctx.all_heads(anchor).len()
+            ));
+        }
         let owners = || {
             let mut set = BTreeSet::new();
-            for d in offers.iter().chain(invoices.iter()) {
-                set.extend(ctx.owners(&d.live));
+            for d in pd.sure.iter().chain(pd.unsure.iter()) {
+                for h in d.live() {
+                    set.extend(ctx.owners(&[h.snap]));
+                }
             }
             set.into_iter().collect::<Vec<_>>()
         };
-        let forked = ctx.all_heads(anchor).len().saturating_sub(1);
 
-        // ---- 2. waiting on approval ----
-        let f9 = shorts(space, &live, &project::number);
-        let f12 = dates(space, &live, &project::date);
-        if !offers.is_empty() && invoices.is_empty() {
-            let mut sum = Some(zero());
-            for d in offers {
-                match (sum, single(&euros(space, &d.live, &sales::gross_total))) {
-                    (Some(s), Some(g)) => sum = Some(s + g),
-                    _ => sum = None,
+        // ---- 2. offer with no invoice recorded ----
+        let offers_definite = project_sure
+            && !sure_offers.is_empty()
+            && sure_invoices.is_empty()
+            && unsure_any_invoice.is_empty();
+        let offers_possible =
+            (!sure_offers.is_empty() || !unsure_offers.is_empty()) && sure_invoices.is_empty();
+        if offers_definite || offers_possible {
+            let mut uncertain = base_unsure.clone();
+            if !offers_definite {
+                for d in unsure_offers.iter().chain(unsure_any_invoice.iter()) {
+                    let r = d.forked_reason(&names[&d.anchor]);
+                    if !uncertain.contains(&r) {
+                        uncertain.push(r);
+                    }
                 }
             }
-            waiting_amounts.push(sum);
-            waiting.push(WaitingRow {
+            let amount = if offers_definite {
+                sum_single(&sure_offers, |h| &h.gross)
+            } else {
+                None
+            };
+            let mut shown: Vec<&Doc> = sure_offers.clone();
+            for d in &unsure_offers {
+                if !shown.iter().any(|s| s.anchor == d.anchor) {
+                    shown.push(d);
+                }
+            }
+            let row = OfferRow {
                 project: ctx.project_ref(anchor),
-                offers: offers
-                    .iter()
-                    .map(|d| ctx.document_signal(d.anchor, &d.live))
-                    .collect(),
-                project_f9: f9,
-                project_f12: f12,
-                invoices: 0,
-                offered_gross_eur: sum.map(format_eur),
+                offers: shown.iter().map(|d| ctx.document_signal(d)).collect(),
+                project_f9: shorts(space, &live, &project::number),
+                project_f12: dates(space, &live, &project::date),
+                signals: signals.clone(),
+                offered_gross_eur: amount.map(format_eur),
                 document_owner: owners(),
                 chaser: UNASSIGNED.to_owned(),
-                forked_heads: forked,
-            });
+                uncertain,
+            };
+            if offers_definite {
+                offers_rows.push((row, amount));
+            } else {
+                offers_unsure.push(row);
+            }
         }
 
-        // ---- 3. ready to invoice ----
+        // ---- 3. work recorded, no invoice recorded; 4. Summe Verkauf above invoiced net ----
         let delivery = dates(space, &live, &project::delivery_date);
-        let delivered = delivery.iter().any(|d| d.as_str() < as_of.as_str());
-        let booked = bookings.get(&anchor);
-        let worked = delivered || booked.is_some();
+        let work = bookings.get(&anchor).cloned().unwrap_or_default();
+        let delivered_sure =
+            project_sure && single(&delivery).is_some_and(|d| d.as_str() < as_of.as_str());
+        let delivered_possible = delivery.iter().any(|d| d.as_str() < as_of.as_str());
+        let worked_sure = delivered_sure || work.billable > 0;
+        let worked_possible = worked_sure || delivered_possible || work.unsure > 0;
         let sales_total = euros(space, &live, &project::sales_total);
-        let mut gross = zero();
-        let mut net = zero();
-        for d in invoices {
-            gross += euros(space, &d.live, &sales::gross_total)
-                .first()
-                .copied()
-                .unwrap_or_else(zero);
-            net += euros(space, &d.live, &sales::net_total)
-                .first()
-                .copied()
-                .unwrap_or_else(zero);
-        }
-        let no_invoice = worked && invoices.is_empty();
-        let partly = !invoices.is_empty() && sales_total.iter().any(|t| *t > net);
-        if !(no_invoice || partly) {
-            continue;
-        }
-        let uninvoiced = single(&sales_total).map(|t| t - net);
-        let row = ReadyRow {
+        let gross = sum_single(&sure_invoices, |h| &h.gross)
+            .zip(sum_single(&sure_credits, |h| &h.gross))
+            .map(|(i, c)| i - c);
+        let net = sum_single(&sure_invoices, |h| &h.net)
+            .zip(sum_single(&sure_credits, |h| &h.net))
+            .map(|(i, c)| i - c);
+        let make_row = |uncertain: Vec<String>, remaining: Option<Euros>| WorkRow {
             project: ctx.project_ref(anchor),
-            bookings_before_as_of: booked.map_or(0, |b| b.0),
-            last_booking_date: booked.map(|b| b.1.clone()),
-            delivery_date: delivery,
+            billable_bookings_before_as_of: work.billable,
+            last_booking_date: work.last.clone(),
+            other_bookings_before_as_of: work.other,
+            uncertain_bookings: work.unsure,
+            delivery_date: delivery.clone(),
             sales_total_eur: fmt_all(&sales_total),
-            invoices: invoices.len(),
-            invoiced_gross_eur: format_eur(gross),
-            invoiced_net_eur: format_eur(net),
-            uninvoiced_eur: uninvoiced.map(format_eur),
+            invoices: sure_invoices.len(),
+            credit_notes: sure_credits.len(),
+            invoiced_gross_eur: gross.map(format_eur),
+            invoiced_net_eur: net.map(format_eur),
+            remaining_eur: remaining.map(format_eur),
+            signals: signals.clone(),
             document_owner: owners(),
             chaser: UNASSIGNED.to_owned(),
-            forked_heads: forked,
+            uncertain,
         };
-        if no_invoice {
-            ready_none.push((row, uninvoiced));
-        } else {
-            ready_part.push((row, uninvoiced));
+
+        let no_invoice_definite = project_sure
+            && worked_sure
+            && sure_invoices.is_empty()
+            && unsure_any_invoice.is_empty();
+        let no_invoice_possible = worked_possible && sure_invoices.is_empty();
+        if no_invoice_definite {
+            let remaining = single(&sales_total);
+            work_rows.push((make_row(Vec::new(), remaining), remaining));
+        } else if no_invoice_possible {
+            let mut uncertain = base_unsure.clone();
+            for d in &unsure_any_invoice {
+                uncertain.push(d.forked_reason(&names[&d.anchor]));
+            }
+            if !worked_sure {
+                if work.unsure > 0 {
+                    uncertain.push(format!(
+                        "{} booking(s) forked or with several values",
+                        work.unsure
+                    ));
+                }
+                if delivered_possible && !delivered_sure {
+                    uncertain.push("delivery date not single".to_owned());
+                }
+            }
+            work_unsure.push(make_row(uncertain, None));
+        }
+
+        if !sure_invoices.is_empty() || !sure_credits.is_empty() || !unsure_invoices.is_empty() {
+            if sales_total.is_empty() {
+                continue;
+            }
+            let decidable = project_sure && unsure_invoices.is_empty();
+            match (decidable, net, single(&sales_total)) {
+                (true, Some(n), Some(t)) => {
+                    if t > n {
+                        above_rows.push((make_row(Vec::new(), Some(t - n)), Some(t - n)));
+                    }
+                }
+                _ => {
+                    let mut uncertain = base_unsure.clone();
+                    for d in &unsure_invoices {
+                        uncertain.push(d.forked_reason(&names[&d.anchor]));
+                    }
+                    if net.is_none() {
+                        uncertain.push(
+                            "an invoice or credit note net is not recorded or not single"
+                                .to_owned(),
+                        );
+                    }
+                    if sales_total.len() > 1 {
+                        uncertain.push("several Summe Verkauf values".to_owned());
+                    }
+                    above_unsure.push(make_row(uncertain, None));
+                }
+            }
         }
     }
-    let mut waiting_pairs: Vec<_> = waiting.into_iter().zip(waiting_amounts).collect();
-    waiting_pairs.sort_by(|a, b| {
-        b.0.offers
-            .iter()
-            .flat_map(|o| o.date.iter())
-            .max()
-            .cmp(&a.0.offers.iter().flat_map(|o| o.date.iter()).max())
+    offers_rows.sort_by(|a, b| {
+        let newest = |r: &OfferRow| {
+            r.offers
+                .iter()
+                .flat_map(|o| o.observations.iter().flat_map(|x| x.date.iter()))
+                .max()
+                .cloned()
+        };
+        newest(&b.0)
+            .cmp(&newest(&a.0))
             .then(a.0.project.anchor.cmp(&b.0.project.anchor))
     });
-    let waiting_total = total(waiting_pairs.iter().map(|p| p.1));
-    let waiting = waiting_pairs.into_iter().map(|p| p.0).collect();
+    offers_unsure.sort_by(|a, b| a.project.anchor.cmp(&b.project.anchor));
+    let offer_total = total(offers_rows.iter().map(|p| p.1), offers_unsure.len());
+    let offer_without_invoice = offers_rows.into_iter().map(|p| p.0).collect();
 
-    let (ready_no_invoice_total, ready_no_invoice) = finish_ready(ready_none);
-    let (ready_partly_invoiced_total, ready_partly_invoiced) = finish_ready(ready_part);
+    work_unsure.sort_by(|a, b| a.project.anchor.cmp(&b.project.anchor));
+    above_unsure.sort_by(|a, b| a.project.anchor.cmp(&b.project.anchor));
+    let (work_total, work_without_invoice) = finish_work(work_rows, work_unsure.len());
+    let (above_net_total, sales_total_above_invoiced_net) =
+        finish_work(above_rows, above_unsure.len());
 
     Ok(BillingLists {
         as_of,
-        overdue_total,
-        waiting_total,
-        ready_no_invoice_total,
-        ready_partly_invoiced_total,
-        overdue,
-        waiting_on_approval: waiting,
-        ready_no_invoice,
-        ready_partly_invoiced,
+        as_of_scope: AS_OF_SCOPE.to_owned(),
+        source_observed_earliest,
+        source_observed_latest,
+        past_due_total,
+        offer_total,
+        work_total,
+        above_net_total,
+        past_due_with_balance: past_due,
+        past_due_forked_or_unknown: past_due_unsure,
+        offer_without_invoice,
+        offer_forked_or_unknown: offers_unsure,
+        work_without_invoice,
+        work_forked_or_unknown: work_unsure,
+        sales_total_above_invoiced_net,
+        above_net_forked_or_unknown: above_unsure,
     })
 }
 
-fn finish_ready(mut pairs: Vec<(ReadyRow, Option<Ratio<i128>>)>) -> (ListTotal, Vec<ReadyRow>) {
+fn finish_work(
+    mut pairs: Vec<(WorkRow, Option<Euros>)>,
+    unsure: usize,
+) -> (ListTotal, Vec<WorkRow>) {
     pairs.sort_by(|a, b| {
         b.1.cmp(&a.1)
             .then(b.0.last_booking_date.cmp(&a.0.last_booking_date))
             .then(a.0.project.anchor.cmp(&b.0.project.anchor))
     });
-    let t = total(pairs.iter().map(|p| p.1));
+    let t = total(pairs.iter().map(|p| p.1), unsure);
     (t, pairs.into_iter().map(|p| p.0).collect())
 }
 
-fn total(amounts: impl Iterator<Item = Option<Ratio<i128>>>) -> ListTotal {
+fn total(amounts: impl Iterator<Item = Option<Euros>>, unsure: usize) -> ListTotal {
     let mut rows = 0;
     let mut outside = 0;
     let mut sum = zero();
@@ -747,6 +1254,7 @@ fn total(amounts: impl Iterator<Item = Option<Ratio<i128>>>) -> ListTotal {
         rows,
         total_eur: format_eur(sum),
         rows_outside_total: outside,
+        forked_or_unknown_rows: unsure,
     }
 }
 
@@ -760,7 +1268,7 @@ fn or_dash(values: &[String]) -> String {
 
 fn project_line(p: &ProjectRef) -> String {
     format!(
-        "{} {} — {} — status {}",
+        "{} {} — {} — status {}{}",
         or_dash(&p.number),
         or_dash(&p.name),
         or_dash(&p.customer),
@@ -769,115 +1277,243 @@ fn project_line(p: &ProjectRef) -> String {
         } else {
             format!("{} (raw, meaning unknown)", p.status_raw.join(" | "))
         },
+        if p.forked_heads > 0 {
+            format!(" — {} head observations", p.forked_heads + 1)
+        } else {
+            String::new()
+        },
     )
 }
 
-/// Human-readable rendering; `limit` rows per list (0 = all).
+fn write_doc(out: &mut String, indent: &str, d: &DocumentSignal) {
+    let many = d.observations.len() > 1;
+    for (i, o) in d.observations.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "{indent}{}{} {} dated {} due {}  net {}  gross {}  open (f_17) {}  project {}{}",
+            if many {
+                format!("observation {}: ", i + 1)
+            } else {
+                String::new()
+            },
+            or_dash(&o.kind),
+            or_dash(&o.number),
+            or_dash(&o.date),
+            or_dash(&o.due_date),
+            or_dash(&o.net_eur),
+            or_dash(&o.gross_eur),
+            or_dash(&o.outstanding_eur),
+            or_dash(&o.projects),
+            if o.trashed { "  (trashed)" } else { "" },
+        );
+        let _ = writeln!(
+            out,
+            "{indent}  customer {}; document owner {}",
+            or_dash(&o.customer),
+            or_dash(&o.document_owner)
+        );
+    }
+}
+
+fn write_uncertain(out: &mut String, reasons: &[String]) {
+    if !reasons.is_empty() {
+        let _ = writeln!(out, "    forked or unknown: {}", reasons.join("; "));
+    }
+}
+
+fn write_past_due(out: &mut String, r: &PastDueRow) {
+    let _ = writeln!(out, "  invoice:");
+    write_doc(out, "    ", &r.invoice);
+    let _ = writeln!(
+        out,
+        "    allocations in Revolver: {} in {}, gross − allocated {}; f_17 vs allocations: {}",
+        r.allocated_eur,
+        r.allocations,
+        r.gross_minus_allocated_eur.as_deref().unwrap_or("—"),
+        r.allocation_check
+    );
+    for a in &r.uncertain_allocations {
+        for (i, o) in a.observations.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "      allocation {} observation {}: to {} amount {}{}{}",
+                a.allocation,
+                i + 1,
+                or_dash(&o.destinations),
+                or_dash(&o.amount_eur),
+                if o.trashed { " (trashed)" } else { "" },
+                if a.payment_forked {
+                    " (payment record forked)"
+                } else {
+                    ""
+                },
+            );
+        }
+    }
+    for p in &r.projects {
+        let _ = writeln!(out, "    project {}", project_line(p));
+    }
+    let _ = writeln!(out, "    chaser {}", r.chaser);
+    write_uncertain(out, &r.uncertain);
+}
+
+fn write_offer(out: &mut String, r: &OfferRow) {
+    let _ = writeln!(out, "  {}", project_line(&r.project));
+    for o in &r.offers {
+        write_doc(out, "    ", o);
+    }
+    let _ = writeln!(
+        out,
+        "    signals: f_9 {}, f_12 {}{}; owner {}; chaser {}",
+        or_dash(&r.project_f9),
+        or_dash(&r.project_f12),
+        if r.signals.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", r.signals.join(", "))
+        },
+        or_dash(&r.document_owner),
+        r.chaser
+    );
+    write_uncertain(out, &r.uncertain);
+}
+
+fn write_work(out: &mut String, r: &WorkRow) {
+    let _ = writeln!(out, "  {}", project_line(&r.project));
+    let _ = writeln!(
+        out,
+        "    f_23 {}  invoiced net {} (gross {}) in {} invoice(s), {} credit note(s)  remaining {}",
+        or_dash(&r.sales_total_eur),
+        r.invoiced_net_eur.as_deref().unwrap_or("unknown"),
+        r.invoiced_gross_eur.as_deref().unwrap_or("unknown"),
+        r.invoices,
+        r.credit_notes,
+        r.remaining_eur.as_deref().unwrap_or("—")
+    );
+    let _ = writeln!(
+        out,
+        "    signals: billable bookings before as-of {} (last {}), other bookings {}, uncertain bookings {}, delivery date {}{}; owner {}; chaser {}",
+        r.billable_bookings_before_as_of,
+        r.last_booking_date.as_deref().unwrap_or("—"),
+        r.other_bookings_before_as_of,
+        r.uncertain_bookings,
+        or_dash(&r.delivery_date),
+        if r.signals.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", r.signals.join(", "))
+        },
+        or_dash(&r.document_owner),
+        r.chaser
+    );
+    write_uncertain(out, &r.uncertain);
+}
+
+/// Human-readable rendering; `limit` rows per section (0 = all).
 pub fn format_billing_lists(lists: &BillingLists, limit: usize) -> String {
     let take = |n: usize| if limit == 0 { n } else { n.min(limit) };
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Billing lists as of {} (signals before that day; chaser unassigned throughout)",
+        "Billing lists from Revolver records observed {} (earliest head {}); as of {}.",
+        lists.source_observed_latest.as_deref().unwrap_or("—"),
+        lists.source_observed_earliest.as_deref().unwrap_or("—"),
         lists.as_of
     );
-
-    let t = &lists.overdue_total;
+    let _ = writeln!(out, "{}.", AS_OF_SCOPE);
     let _ = writeln!(
         out,
-        "\n1. Overdue invoices: {} rows, f_17 total {} ({} rows outside total)",
-        t.rows, t.total_eur, t.rows_outside_total
+        "Rows describe what Revolver records, not what it implies; chaser unassigned throughout."
     );
-    for r in lists.overdue.iter().take(take(lists.overdue.len())) {
-        let _ = writeln!(out, "  {} dated {} due {}  open (f_17) {}  gross {}  allocated {} in {}  gross−allocated {}{}",
-            or_dash(&r.invoice.number), or_dash(&r.invoice.date), or_dash(&r.due_date),
-            or_dash(&r.outstanding_eur), or_dash(&r.invoice.gross_eur), r.allocated_eur, r.allocations,
-            or_dash(&r.gross_minus_allocated_eur),
-            if r.outstanding_agrees_with_allocations { "" } else { "  DISAGREES" });
-        let _ = writeln!(
-            out,
-            "    customer {}; owner {}; chaser {}",
-            or_dash(&r.customer),
-            or_dash(&r.document_owner),
-            r.chaser
-        );
-        if let Some(p) = &r.project {
-            let _ = writeln!(out, "    project {}", project_line(p));
-        }
-        if r.forked_heads > 0 {
-            let _ = writeln!(out, "    forked heads: {}", r.forked_heads);
+    if let Some(latest) = &lists.source_observed_latest {
+        if lists.as_of.as_str() > &latest[..10] {
+            let _ = writeln!(
+                out,
+                "Note: as-of is after the source observation; payments, invoices and work after {} are not in these records.",
+                &latest[..10]
+            );
         }
     }
 
-    let t = &lists.waiting_total;
-    let _ = writeln!(
-        out,
-        "\n2. Waiting on approval: {} rows, offered gross {} ({} rows outside total)",
-        t.rows, t.total_eur, t.rows_outside_total
+    let section = |out: &mut String, title: &str, t: &ListTotal, what: &str| {
+        let _ = writeln!(
+            out,
+            "\n{title}: {} definite rows, {what} {} ({} rows outside total); {} forked or unknown rows, not totalled",
+            t.rows, t.total_eur, t.rows_outside_total, t.forked_or_unknown_rows
+        );
+    };
+
+    section(
+        &mut out,
+        "1. Past due with a balance recorded in Revolver, payment unverified",
+        &lists.past_due_total,
+        "f_17 total",
     );
     for r in lists
-        .waiting_on_approval
+        .past_due_with_balance
         .iter()
-        .take(take(lists.waiting_on_approval.len()))
+        .take(take(lists.past_due_with_balance.len()))
     {
-        let _ = writeln!(out, "  {}", project_line(&r.project));
-        for o in &r.offers {
-            let _ = writeln!(
-                out,
-                "    offer {} dated {} gross {}",
-                or_dash(&o.number),
-                or_dash(&o.date),
-                or_dash(&o.gross_eur)
-            );
-        }
-        let _ = writeln!(
-            out,
-            "    signals: f_9 {}, f_12 {}, invoices {}; owner {}; chaser {}",
-            or_dash(&r.project_f9),
-            or_dash(&r.project_f12),
-            r.invoices,
-            or_dash(&r.document_owner),
-            r.chaser
-        );
-        if r.forked_heads > 0 {
-            let _ = writeln!(out, "    forked heads: {}", r.forked_heads);
-        }
+        write_past_due(&mut out, r);
+    }
+    if !lists.past_due_forked_or_unknown.is_empty() {
+        let _ = writeln!(out, "  -- forked or unknown --");
+    }
+    for r in lists
+        .past_due_forked_or_unknown
+        .iter()
+        .take(take(lists.past_due_forked_or_unknown.len()))
+    {
+        write_past_due(&mut out, r);
     }
 
-    for (title, t, rows) in [
+    section(
+        &mut out,
+        "2. Offer with no invoice recorded",
+        &lists.offer_total,
+        "offered gross",
+    );
+    for r in lists
+        .offer_without_invoice
+        .iter()
+        .take(take(lists.offer_without_invoice.len()))
+    {
+        write_offer(&mut out, r);
+    }
+    if !lists.offer_forked_or_unknown.is_empty() {
+        let _ = writeln!(out, "  -- forked or unknown --");
+    }
+    for r in lists
+        .offer_forked_or_unknown
+        .iter()
+        .take(take(lists.offer_forked_or_unknown.len()))
+    {
+        write_offer(&mut out, r);
+    }
+
+    for (title, t, rows, unsure) in [
         (
-            "3a. Ready to invoice, work and no invoice",
-            &lists.ready_no_invoice_total,
-            &lists.ready_no_invoice,
+            "3. Work recorded (billable bookings or delivery date before as-of), no invoice recorded",
+            &lists.work_total,
+            &lists.work_without_invoice,
+            &lists.work_forked_or_unknown,
         ),
         (
-            "3b. Ready to invoice, partly invoiced",
-            &lists.ready_partly_invoiced_total,
-            &lists.ready_partly_invoiced,
+            "4. Summe Verkauf (f_23) above invoiced net recorded",
+            &lists.above_net_total,
+            &lists.sales_total_above_invoiced_net,
+            &lists.above_net_forked_or_unknown,
         ),
     ] {
-        let _ = writeln!(
-            out,
-            "\n{title}: {} rows, remaining (f_23 − invoiced net) {} ({} rows outside total)",
-            t.rows, t.total_eur, t.rows_outside_total
-        );
+        section(&mut out, title, t, "remaining (f_23 − invoiced net)");
         for r in rows.iter().take(take(rows.len())) {
-            let _ = writeln!(out, "  {}", project_line(&r.project));
-            let _ = writeln!(
-                out,
-                "    f_23 {}  invoiced net {} (gross {}) in {}  remaining {}",
-                or_dash(&r.sales_total_eur),
-                r.invoiced_net_eur,
-                r.invoiced_gross_eur,
-                r.invoices,
-                r.uninvoiced_eur.as_deref().unwrap_or("—")
-            );
-            let _ = writeln!(out, "    signals: bookings before as-of {} (last {}), delivery date {}; owner {}; chaser {}",
-                r.bookings_before_as_of, r.last_booking_date.as_deref().unwrap_or("—"),
-                or_dash(&r.delivery_date), or_dash(&r.document_owner), r.chaser);
-            if r.forked_heads > 0 {
-                let _ = writeln!(out, "    forked heads: {}", r.forked_heads);
-            }
+            write_work(&mut out, r);
+        }
+        if !unsure.is_empty() {
+            let _ = writeln!(out, "  -- forked or unknown --");
+        }
+        for r in unsure.iter().take(take(unsure.len())) {
+            write_work(&mut out, r);
         }
     }
     out
@@ -1356,36 +1992,45 @@ mod tests {
     fn overdue_lists_open_past_due_invoices_and_shows_allocation_disagreement() {
         let l = lists();
         let got: Vec<String> = l
-            .overdue
+            .past_due_with_balance
             .iter()
-            .map(|r| r.invoice.number.join("|"))
+            .map(|r| r.invoice.observations[0].number.join("|"))
             .collect();
         assert_eq!(
             got,
             vec!["RE-701", "RE-704"],
             "paid, unset-due and not-yet-due invoices stay out"
         );
-        let r701 = &l.overdue[0];
-        assert_eq!(r701.outstanding_eur, vec!["590.00 EUR"]);
+        let r701 = &l.past_due_with_balance[0];
+        assert_eq!(r701.outstanding_eur.as_deref(), Some("590.00 EUR"));
         assert_eq!(r701.allocated_eur, "600.00 EUR");
-        assert_eq!(r701.gross_minus_allocated_eur, vec!["590.00 EUR"]);
-        assert!(r701.outstanding_agrees_with_allocations);
-        assert_eq!(r701.document_owner, vec!["Jan Schmidt (#12)"]);
+        assert_eq!(
+            r701.gross_minus_allocated_eur.as_deref(),
+            Some("590.00 EUR")
+        );
+        assert_eq!(r701.allocation_check, "agrees");
+        assert_eq!(
+            r701.invoice.observations[0].document_owner,
+            vec!["Jan Schmidt (#12)"]
+        );
         assert_eq!(r701.chaser, "unassigned");
-        let p = r701.project.as_ref().unwrap();
+        let p = &r701.projects[0];
         assert_eq!(numbers(p), "P-500");
         assert_eq!(p.status_raw, vec!["9STCTJQFSQXULCMM"]);
-        let r704 = &l.overdue[1];
-        assert_eq!(r704.outstanding_eur, vec!["476.00 EUR"]);
-        assert_eq!(r704.gross_minus_allocated_eur, vec!["376.00 EUR"]);
-        assert!(
-            !r704.outstanding_agrees_with_allocations,
+        let r704 = &l.past_due_with_balance[1];
+        assert_eq!(r704.outstanding_eur.as_deref(), Some("476.00 EUR"));
+        assert_eq!(
+            r704.gross_minus_allocated_eur.as_deref(),
+            Some("376.00 EUR")
+        );
+        assert_eq!(
+            r704.allocation_check, "differs",
             "a disagreement is shown, not resolved"
         );
-        assert_eq!(l.overdue_total.total_eur, "1066.00 EUR");
-        assert_eq!(l.overdue_total.rows_outside_total, 0);
+        assert_eq!(l.past_due_total.total_eur, "1066.00 EUR");
+        assert_eq!(l.past_due_total.rows_outside_total, 0);
         let text = format_billing_lists(&l, 0);
-        assert!(text.contains("DISAGREES"));
+        assert!(text.contains("f_17 vs allocations: differs"));
         assert!(text.contains("raw, meaning unknown"));
     }
 
@@ -1393,7 +2038,7 @@ mod tests {
     fn waiting_lists_offers_on_projects_without_invoice() {
         let l = lists();
         let got: Vec<String> = l
-            .waiting_on_approval
+            .offer_without_invoice
             .iter()
             .map(|r| numbers(&r.project))
             .collect();
@@ -1402,18 +2047,18 @@ mod tests {
             vec!["P-510"],
             "a project with an offer and an invoice is not waiting"
         );
-        let r = &l.waiting_on_approval[0];
+        let r = &l.offer_without_invoice[0];
         assert_eq!(r.offered_gross_eur.as_deref(), Some("595.00 EUR"));
         assert_eq!(r.project_f9, vec!["P-510"], "f_9 is shown, not a criterion");
         assert_eq!(r.document_owner, vec!["Maja Müller (#7)"]);
-        assert_eq!(l.waiting_total.total_eur, "595.00 EUR");
+        assert_eq!(l.offer_total.total_eur, "595.00 EUR");
     }
 
     #[test]
     fn ready_splits_work_without_invoice_from_partly_invoiced_against_net() {
         let l = lists();
         let none: Vec<String> = l
-            .ready_no_invoice
+            .work_without_invoice
             .iter()
             .map(|r| numbers(&r.project))
             .collect();
@@ -1422,25 +2067,25 @@ mod tests {
             vec!["P-540", "P-530"],
             "booking after the day does not count"
         );
-        assert_eq!(l.ready_no_invoice[0].bookings_before_as_of, 1);
+        assert_eq!(l.work_without_invoice[0].billable_bookings_before_as_of, 1);
         assert_eq!(
-            l.ready_no_invoice[0].last_booking_date.as_deref(),
+            l.work_without_invoice[0].last_booking_date.as_deref(),
             Some("2026-08-01")
         );
         assert_eq!(
-            l.ready_no_invoice[0].uninvoiced_eur.as_deref(),
+            l.work_without_invoice[0].remaining_eur.as_deref(),
             Some("300.00 EUR")
         );
-        assert_eq!(l.ready_no_invoice[1].delivery_date, vec!["2026-07-31"]);
+        assert_eq!(l.work_without_invoice[1].delivery_date, vec!["2026-07-31"]);
         assert_eq!(
-            l.ready_no_invoice[1].uninvoiced_eur, None,
+            l.work_without_invoice[1].remaining_eur, None,
             "f_23 unset: no remaining amount"
         );
-        assert_eq!(l.ready_no_invoice_total.total_eur, "300.00 EUR");
-        assert_eq!(l.ready_no_invoice_total.rows_outside_total, 1);
+        assert_eq!(l.work_total.total_eur, "300.00 EUR");
+        assert_eq!(l.work_total.rows_outside_total, 1);
 
         let part: Vec<String> = l
-            .ready_partly_invoiced
+            .sales_total_above_invoiced_net
             .iter()
             .map(|r| numbers(&r.project))
             .collect();
@@ -1450,15 +2095,20 @@ mod tests {
             "compared with invoiced net; fully invoiced stays out"
         );
         assert_eq!(
-            l.ready_partly_invoiced[0].uninvoiced_eur.as_deref(),
+            l.sales_total_above_invoiced_net[0].remaining_eur.as_deref(),
             Some("600.00 EUR")
         );
         assert_eq!(
-            l.ready_partly_invoiced[1].uninvoiced_eur.as_deref(),
+            l.sales_total_above_invoiced_net[1].remaining_eur.as_deref(),
             Some("50.00 EUR")
         );
-        assert_eq!(l.ready_partly_invoiced[1].invoiced_gross_eur, "476.00 EUR");
-        assert_eq!(l.ready_partly_invoiced_total.total_eur, "650.00 EUR");
+        assert_eq!(
+            l.sales_total_above_invoiced_net[1]
+                .invoiced_gross_eur
+                .as_deref(),
+            Some("476.00 EUR")
+        );
+        assert_eq!(l.above_net_total.total_eur, "650.00 EUR");
     }
 
     #[test]
@@ -1587,22 +2237,77 @@ mod tests {
                 project("910", "P-910", "2026-07-01", "", "1000000", "2"),
             ],
         );
-        let unknown_net = doc_row("901", "285", "RE-901", "900", "0", "0", "0", "2026-07-01", "2026-06-01");
+        let unknown_net = doc_row(
+            "901",
+            "285",
+            "RE-901",
+            "900",
+            "0",
+            "0",
+            "0",
+            "2026-07-01",
+            "2026-06-01",
+        );
         f.table(
             "l_261",
-            &[unknown_net.clone(), doc_row("911", "285", "RE-911", "910", "400000", "476000", "0", "2026-07-01", "2026-06-01")],
+            &[
+                unknown_net.clone(),
+                doc_row(
+                    "911",
+                    "285",
+                    "RE-911",
+                    "910",
+                    "400000",
+                    "476000",
+                    "0",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
+            ],
         );
         f.ingest();
         f.table(
             "l_261",
-            &[unknown_net, doc_row("911", "285", "RE-911", "910", "1000000", "1190000", "0", "2026-07-01", "2026-06-01")],
+            &[
+                unknown_net,
+                doc_row(
+                    "911",
+                    "285",
+                    "RE-911",
+                    "910",
+                    "1000000",
+                    "1190000",
+                    "0",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
+            ],
         );
         f.ingest();
         let l = read(&f);
-        assert_eq!(l.ready_partly_invoiced_total.total_eur, "0.00 EUR", "no definite remaining amount");
-        for r in &l.ready_partly_invoiced {
-            assert_eq!(r.uninvoiced_eur, None, "{:?}: unknown or forked net gives no remaining amount", r.project.number);
+        assert_eq!(
+            l.above_net_total.total_eur, "0.00 EUR",
+            "no definite remaining amount"
+        );
+        for r in &l.sales_total_above_invoiced_net {
+            assert_eq!(
+                r.remaining_eur, None,
+                "{:?}: unknown or forked net gives no remaining amount",
+                r.project.number
+            );
         }
+        let shown: Vec<String> = l
+            .above_net_forked_or_unknown
+            .iter()
+            .map(|r| numbers(&r.project))
+            .collect();
+        assert_eq!(
+            shown.len(),
+            2,
+            "both stay visible as forked or unknown: {shown:?}"
+        );
+        assert!(shown.contains(&"P-900".to_owned()) && shown.contains(&"P-910".to_owned()));
+        assert_eq!(l.above_net_total.forked_or_unknown_rows, 2);
     }
 
     /// Review 2: competing or unknown allocation amounts never count as agreement.
@@ -1610,35 +2315,135 @@ mod tests {
     fn competing_or_unknown_allocations_never_agree() {
         let f = Fixture::new();
         base(&f);
-        f.table("l_259", &[project("500", "P-500", "2026-05-01", "", "", "1")]);
+        f.table(
+            "l_259",
+            &[project("500", "P-500", "2026-05-01", "", "", "1")],
+        );
         f.table(
             "l_261",
             &[
-                doc_row("920", "285", "RE-920", "500", "84030", "100000", "80000", "2026-07-01", "2026-06-01"),
-                doc_row("921", "285", "RE-921", "500", "84030", "100000", "100000", "2026-07-01", "2026-06-01"),
-                doc_row("922", "285", "RE-922", "500", "84030", "100000", "80000", "2026-07-01", "2026-06-01"),
-                doc_row("923", "285", "RE-923", "500", "84030", "100000", "60000", "2026-07-01", "2026-06-01"),
+                doc_row(
+                    "920",
+                    "285",
+                    "RE-920",
+                    "500",
+                    "84030",
+                    "100000",
+                    "80000",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
+                doc_row(
+                    "921",
+                    "285",
+                    "RE-921",
+                    "500",
+                    "84030",
+                    "100000",
+                    "100000",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
+                doc_row(
+                    "922",
+                    "285",
+                    "RE-922",
+                    "500",
+                    "84030",
+                    "100000",
+                    "80000",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
+                doc_row(
+                    "923",
+                    "285",
+                    "RE-923",
+                    "500",
+                    "84030",
+                    "100000",
+                    "60000",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
             ],
         );
         f.table("l_264", &[payment("1000")]);
         f.table(
             "l_264_9",
-            &[alloc("1000", "1", "20000", "920"), alloc("1000", "2", "0", "921"), alloc("1000", "3", "20000", "922")],
+            &[
+                alloc("1000", "1", "20000", "920"),
+                alloc("1000", "2", "0", "921"),
+                alloc("1000", "3", "20000", "922"),
+            ],
         );
         f.ingest();
         f.table(
             "l_264_9",
-            &[alloc("1000", "1", "40000", "920"), alloc("1000", "2", "0", "921"), alloc("1000", "3", "40000", "923")],
+            &[
+                alloc("1000", "1", "40000", "920"),
+                alloc("1000", "2", "0", "921"),
+                alloc("1000", "3", "40000", "923"),
+            ],
         );
         f.ingest();
         let l = read(&f);
         let got: Vec<(String, bool)> = l
-            .overdue
+            .past_due_with_balance
             .iter()
-            .map(|r| (r.invoice.number.join("|"), r.outstanding_agrees_with_allocations))
+            .map(|r| {
+                (
+                    r.invoice.observations[0].number.join("|"),
+                    r.allocation_check == "agrees",
+                )
+            })
             .collect();
+        let r920 = l
+            .past_due_with_balance
+            .iter()
+            .find(|r| r.invoice.observations[0].number == ["RE-920"])
+            .unwrap();
+        assert_eq!(
+            r920.allocated_eur, "0.00 EUR",
+            "a forked amount is not summed"
+        );
+        let amounts: Vec<Vec<String>> = r920.uncertain_allocations[0]
+            .observations
+            .iter()
+            .map(|o| o.amount_eur.clone())
+            .collect();
+        assert_eq!(
+            amounts.len(),
+            2,
+            "each observed amount stays visible: {amounts:?}"
+        );
+        assert!(
+            amounts.contains(&vec!["20.00 EUR".to_owned()])
+                && amounts.contains(&vec!["40.00 EUR".to_owned()])
+        );
+        let r923 = l
+            .past_due_with_balance
+            .iter()
+            .find(|r| r.invoice.observations[0].number == ["RE-923"])
+            .unwrap();
+        let to: Vec<(Vec<String>, Vec<String>)> = r923.uncertain_allocations[0]
+            .observations
+            .iter()
+            .map(|o| (o.destinations.clone(), o.amount_eur.clone()))
+            .collect();
+        assert!(
+            to.contains(&(vec!["RE-923".to_owned()], vec!["40.00 EUR".to_owned()])),
+            "destination kept with its amount: {to:?}"
+        );
+        assert!(
+            to.contains(&(vec!["RE-922".to_owned()], vec!["20.00 EUR".to_owned()])),
+            "destination kept with its amount: {to:?}"
+        );
         for (number, agrees) in &got {
-            assert!(!agrees, "{number}: agreement needs complete, unambiguous allocation evidence");
+            assert!(
+                !agrees,
+                "{number}: agreement needs complete, unambiguous allocation evidence"
+            );
         }
         assert_eq!(got.len(), 4, "all four stay visible: {got:?}");
     }
@@ -1659,25 +2464,89 @@ mod tests {
         f.table(
             "l_261",
             &[
-                doc_row("931", "285", "RE-931", "930", "84030", "100000", "0", "2026-07-01", "2026-06-01"),
-                doc_row("933", "285", "RE-933", "932", "84030", "100000", "100000", "2026-07-01", "2026-06-01"),
+                doc_row(
+                    "931",
+                    "285",
+                    "RE-931",
+                    "930",
+                    "84030",
+                    "100000",
+                    "0",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
+                doc_row(
+                    "933",
+                    "285",
+                    "RE-933",
+                    "932",
+                    "84030",
+                    "100000",
+                    "100000",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
             ],
         );
         f.ingest();
         f.table(
             "l_261",
             &[
-                doc_row("931", "285", "RE-931", "930", "84030", "100000", "100000", "2026-09-15", "2026-06-01"),
-                doc_row("933", "281", "RE-933", "932", "84030", "100000", "0", "0002-11-30", "2026-06-01"),
+                doc_row(
+                    "931",
+                    "285",
+                    "RE-931",
+                    "930",
+                    "84030",
+                    "100000",
+                    "100000",
+                    "2026-09-15",
+                    "2026-06-01",
+                ),
+                doc_row(
+                    "933",
+                    "281",
+                    "RE-933",
+                    "932",
+                    "84030",
+                    "100000",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-01",
+                ),
             ],
         );
         f.ingest();
         let l = read(&f);
         assert!(
-            !l.overdue.iter().any(|r| r.invoice.number.contains(&"RE-931".to_owned())),
+            !l.past_due_with_balance
+                .iter()
+                .chain(l.past_due_forked_or_unknown.iter())
+                .any(|r| r
+                    .invoice
+                    .observations
+                    .iter()
+                    .any(|o| o.number == ["RE-931"])),
             "neither observation of RE-931 is past due with a balance"
         );
-        assert_eq!(l.overdue_total.total_eur, "0.00 EUR", "a forked invoice is not in the definite total");
+        assert_eq!(
+            l.past_due_forked_or_unknown.len(),
+            1,
+            "RE-933 is shown as forked"
+        );
+        assert_eq!(
+            l.past_due_forked_or_unknown[0].invoice.observations.len(),
+            2
+        );
+        assert!(
+            l.offer_without_invoice.is_empty(),
+            "a forked document is not a definite offer"
+        );
+        assert_eq!(l.offer_forked_or_unknown.len(), 1);
+        assert_eq!(
+            l.past_due_total.total_eur, "0.00 EUR",
+            "a forked invoice is not in the definite total"
+        );
         assert!(format_billing_lists(&l, 0).contains("forked or unknown"));
     }
 
@@ -1690,22 +2559,51 @@ mod tests {
         assert!(parse_as_of("2026-04-31").is_err());
         let f = Fixture::new();
         base(&f);
-        f.table("l_259", &[project("940", "P-940", "2026-05-01", "", "", "1")]);
+        f.table(
+            "l_259",
+            &[project("940", "P-940", "2026-05-01", "", "", "1")],
+        );
         f.table(
             "l_261",
             &[
-                doc_row("941", "281", "AN-941", "940", "100000", "119000", "0", "0002-11-30", "2026-06-01"),
-                doc_row("942", "285", "RE-942", "940", "100000", "119000", "119000", "2026-10-01", "2026-09-01"),
+                doc_row(
+                    "941",
+                    "281",
+                    "AN-941",
+                    "940",
+                    "100000",
+                    "119000",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-01",
+                ),
+                doc_row(
+                    "942",
+                    "285",
+                    "RE-942",
+                    "940",
+                    "100000",
+                    "119000",
+                    "119000",
+                    "2026-10-01",
+                    "2026-09-01",
+                ),
             ],
         );
         f.ingest();
         let l = read(&f);
         let text = format_billing_lists(&l, 0);
         assert!(text.contains("observed 2026-08-13 09:00:01"), "{text}");
-        assert!(text.contains("as recorded when the source was observed"), "{text}");
+        assert!(
+            text.contains("as recorded when the source was observed"),
+            "{text}"
+        );
         let json = serde_json::to_value(&l).unwrap();
         assert_eq!(json["source_observed_latest"], "2026-08-13 09:00:01");
-        assert!(json["as_of_scope"].as_str().unwrap().contains("due dates, booking dates and delivery dates"));
+        assert!(json["as_of_scope"]
+            .as_str()
+            .unwrap()
+            .contains("due dates, booking dates and delivery dates"));
     }
 
     /// Labels describe evidence; other doctypes and bookings are signals.
@@ -1726,35 +2624,128 @@ mod tests {
         f.table(
             "l_261",
             &[
-                doc_row("953", "281", "AN-953", "952", "100000", "119000", "0", "0002-11-30", "2026-06-01"),
-                doc_row("954", "283", "AB-954", "952", "100000", "119000", "0", "0002-11-30", "2026-06-10"),
-                doc_row("961", "285", "RE-961", "960", "1000000", "1190000", "0", "2026-07-01", "2026-06-01"),
-                doc_row("962", "286", "GS-962", "960", "300000", "357000", "0", "0002-11-30", "2026-06-15"),
-                doc_row("971", "281", "AN-971", "970", "100000", "119000", "0", "0002-11-30", "2026-06-01"),
-                doc_row("972", "337QKSHEYMXEQUSSPAP", "RE-ENTWURF", "970", "100000", "119000", "0", "0002-11-30", "2026-06-20"),
+                doc_row(
+                    "953",
+                    "281",
+                    "AN-953",
+                    "952",
+                    "100000",
+                    "119000",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-01",
+                ),
+                doc_row(
+                    "954",
+                    "283",
+                    "AB-954",
+                    "952",
+                    "100000",
+                    "119000",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-10",
+                ),
+                doc_row(
+                    "961",
+                    "285",
+                    "RE-961",
+                    "960",
+                    "1000000",
+                    "1190000",
+                    "0",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
+                doc_row(
+                    "962",
+                    "286",
+                    "GS-962",
+                    "960",
+                    "300000",
+                    "357000",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-15",
+                ),
+                doc_row(
+                    "971",
+                    "281",
+                    "AN-971",
+                    "970",
+                    "100000",
+                    "119000",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-01",
+                ),
+                doc_row(
+                    "972",
+                    "337QKSHEYMXEQUSSPAP",
+                    "RE-ENTWURF",
+                    "970",
+                    "100000",
+                    "119000",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-20",
+                ),
             ],
         );
-        f.table("l_263", &[time_entry("800", "2026-08-01"), time_entry("801", "2026-08-01")]);
-        f.table("l_263_3", &[booking_row("800", "950", "2", "f"), booking_row("801", "951", "0", "t")]);
+        f.table(
+            "l_263",
+            &[
+                time_entry("800", "2026-08-01"),
+                time_entry("801", "2026-08-01"),
+            ],
+        );
+        f.table(
+            "l_263_3",
+            &[
+                booking_row("800", "950", "2", "f"),
+                booking_row("801", "951", "0", "t"),
+            ],
+        );
         f.ingest();
         let l = read(&f);
         let text = format_billing_lists(&l, 0);
-        for implied in ["Waiting on approval", "Ready to invoice", "Overdue invoices"] {
-            assert!(!text.contains(implied), "label implies more than the evidence: {implied}");
+        for implied in [
+            "Waiting on approval",
+            "Ready to invoice",
+            "Overdue invoices",
+        ] {
+            assert!(
+                !text.contains(implied),
+                "label implies more than the evidence: {implied}"
+            );
         }
         assert!(text.contains("payment unverified"));
         assert!(text.contains("Offer with no invoice recorded"));
         assert!(text.contains("Work recorded"));
         assert!(text.contains("order confirmation recorded"));
         assert!(text.contains("draft invoice recorded"));
-        let ready: Vec<String> = l.ready_no_invoice.iter().map(|r| numbers(&r.project)).collect();
-        assert!(!ready.contains(&"P-950".to_owned()), "a non-billable booking is not work recorded");
-        assert!(!ready.contains(&"P-951".to_owned()), "a zero-hour booking is not work recorded");
-        let part: Vec<(String, Option<String>)> = l
-            .ready_partly_invoiced
+        let ready: Vec<String> = l
+            .work_without_invoice
             .iter()
-            .map(|r| (numbers(&r.project), r.uninvoiced_eur.clone()))
+            .map(|r| numbers(&r.project))
             .collect();
-        assert_eq!(part, vec![("P-960".to_owned(), Some("300.00 EUR".to_owned()))], "credit notes reduce invoiced net");
+        assert!(
+            !ready.contains(&"P-950".to_owned()),
+            "a non-billable booking is not work recorded"
+        );
+        assert!(
+            !ready.contains(&"P-951".to_owned()),
+            "a zero-hour booking is not work recorded"
+        );
+        let part: Vec<(String, Option<String>)> = l
+            .sales_total_above_invoiced_net
+            .iter()
+            .map(|r| (numbers(&r.project), r.remaining_eur.clone()))
+            .collect();
+        assert_eq!(
+            part,
+            vec![("P-960".to_owned(), Some("300.00 EUR".to_owned()))],
+            "credit notes reduce invoiced net"
+        );
     }
 }

@@ -260,10 +260,12 @@ enum RevolverCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Read-only billing lists as of a day: overdue invoices, offers waiting on
-    /// approval, and projects ready to invoice (no invoice yet, or partly invoiced).
+    /// Read-only billing lists from one Revolver snapshot: invoices past due with a balance
+    /// recorded, offers with no invoice recorded, work recorded with no invoice recorded,
+    /// and Summe Verkauf above invoiced net. Forked or unknown records are listed apart.
     Billing {
-        /// Day the lists are computed for (YYYY-MM-DD); signals must lie before it.
+        /// Day compared with due, booking and delivery dates only (YYYY-MM-DD, exclusive);
+        /// documents, balances, allocations and states are as recorded in the snapshot.
         #[arg(long = "as-of", value_name = "DAY")]
         as_of: String,
         /// Rows printed per list in human output (0 = all). JSON always has all rows.
