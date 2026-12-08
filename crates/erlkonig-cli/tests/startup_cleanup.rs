@@ -27,7 +27,10 @@ fn open_store(node: &Path) -> NodeStore {
     NodeStore::open(&bootstrap.pile, init::prepare(&bootstrap).unwrap()).unwrap()
 }
 
-fn prepare_synthetic_node(prefix: &str, mcp_port: u16) -> (Scratch, PathBuf, PathBuf, PathBuf, Vec<u8>) {
+fn prepare_synthetic_node(
+    prefix: &str,
+    mcp_port: u16,
+) -> (Scratch, PathBuf, PathBuf, PathBuf, Vec<u8>, String) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -44,7 +47,13 @@ fn prepare_synthetic_node(prefix: &str, mcp_port: u16) -> (Scratch, PathBuf, Pat
         fs::create_dir_all(dir).unwrap();
     }
     let bootstrap = Bootstrap::new(&node);
-    let _signer = init::prepare(&bootstrap).unwrap();
+    let signer = init::prepare(&bootstrap).unwrap();
+    let public: String = signer
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let mut store = open_store(&node);
     let view = store.config().unwrap();
     store
@@ -59,7 +68,7 @@ fn prepare_synthetic_node(prefix: &str, mcp_port: u16) -> (Scratch, PathBuf, Pat
         .unwrap();
     store.close().unwrap();
     let before = fs::read(&bootstrap.pile).unwrap();
-    (scratch, home, data, node, before)
+    (scratch, home, data, node, before, public)
 }
 
 fn run_serve(root: &Path, home: &Path, data: &Path) -> (ExitStatus, String) {
@@ -98,7 +107,7 @@ fn run_serve(root: &Path, home: &Path, data: &Path) -> (ExitStatus, String) {
 fn bind_refusal_closes_the_node_pile_before_releasing_the_owner_lock() {
     let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = held.local_addr().unwrap().port();
-    let (scratch, home, data, node, before) = prepare_synthetic_node("bind-refusal", port);
+    let (scratch, home, data, node, before, _public) = prepare_synthetic_node("bind-refusal", port);
 
     let (status, stderr) = run_serve(&scratch.0, &home, &data);
     eprintln!("serve {status}, stderr:\n{stderr}");
@@ -139,7 +148,7 @@ fn mcp_token_failure_closes_the_node_pile_before_releasing_the_owner_lock() {
     let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = held.local_addr().unwrap().port();
     drop(held);
-    let (scratch, home, data, node, before) = prepare_synthetic_node("token-failure", port);
+    let (scratch, home, data, node, before, _public) = prepare_synthetic_node("token-failure", port);
 
     // Place a directory at mcp.token so credentials::load_or_create fails
     // after NodeStore::from_pile succeeded and before Runtime exists.
@@ -178,35 +187,44 @@ fn inspect_node_closes_read_only_pile_cleanly() {
     let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = held.local_addr().unwrap().port();
     drop(held);
-    let (scratch, home, _data, node, before) = prepare_synthetic_node("inspect-node", port);
+    let (scratch, home, _data, node, before, public) = prepare_synthetic_node("inspect-node", port);
     let bootstrap = Bootstrap::new(&node);
 
-    let key_out = Command::new(env!("CARGO_BIN_EXE_erlkonig"))
-        .args(["public-key", "--key"])
-        .arg(&bootstrap.key)
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "inspect_node_child", "--ignored", "--nocapture"])
         .env_clear()
         .env("HOME", &home)
         .env("TMPDIR", scratch.0.join("tmp"))
+        .env("ERLKONIG_TEST_PILE", &bootstrap.pile)
+        .env("ERLKONIG_TEST_PUBLIC", &public)
         .output()
         .unwrap();
-    assert!(key_out.status.success(), "{key_out:?}");
-    let public = String::from_utf8(key_out.stdout).unwrap();
-    let public = public.trim();
-
-    let inspect_out = Command::new(env!("CARGO_BIN_EXE_erlkonig"))
-        .args(["inspect-node", "--pile"])
-        .arg(&bootstrap.pile)
-        .args(["--public", public])
-        .env_clear()
-        .env("HOME", &home)
-        .env("TMPDIR", scratch.0.join("tmp"))
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&inspect_out.stderr);
-    assert!(inspect_out.status.success(), "stderr:\n{stderr}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout:\n{}\nstderr:\n{stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert!(
         !stderr.contains("dropped without calling close()"),
         "unclosed read-only pile on inspect-node:\n{stderr}"
     );
     assert_eq!(fs::read(&bootstrap.pile).unwrap(), before);
+}
+
+#[test]
+#[ignore = "subprocess helper invoked by inspect_node_closes_read_only_pile_cleanly"]
+fn inspect_node_child() {
+    use std::ffi::OsString;
+    let pile = std::env::var_os("ERLKONIG_TEST_PILE").unwrap();
+    let public = std::env::var_os("ERLKONIG_TEST_PUBLIC").unwrap();
+    let handled = erlkonig_core::node_cli::run(&[
+        OsString::from("inspect-node"),
+        OsString::from("--pile"),
+        pile,
+        OsString::from("--public"),
+        public,
+    ])
+    .unwrap();
+    assert!(handled);
 }
