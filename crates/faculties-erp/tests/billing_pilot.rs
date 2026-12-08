@@ -7,15 +7,22 @@ use std::fs;
 use faculties::collection_names::open_workspace_write_in;
 use faculties::storage::Storage;
 use faculties_erp::access::{initialize_collection, initialize_signer};
+use faculties_erp::billing::schema::{
+    billing_mode, civil_date, tax_rate, unit_label, BILLING_FIXED, KIND_QUOTE, KIND_QUOTE_LINE,
+    KIND_TIME_RECORD,
+};
 use faculties_erp::billing::{
     Billing, BillingMode, NewInvoiceDraft, NewProject, NewQuote, NewQuoteLine, NewTimeEntry,
 };
 use faculties_erp::bookkeeping::DEFAULT_SCOPE_ID;
-use faculties_erp::revolver::schema::line;
+use faculties_erp::finance::civil_day::CivilDate;
+use faculties_erp::revolver::schema::{booking, line, revolver, sales};
+use num_rational::Ratio;
 use tempfile::TempDir;
 use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::inline::encodings::money::{Amount, Euro};
 use triblespace::core::inline::TryToInline;
+use triblespace::core::metadata;
 use triblespace::prelude::*;
 
 struct Harness {
@@ -420,7 +427,36 @@ fn exact_rationals_discounts_mixed_vat_and_refusals_behave_honestly() {
         })
         .unwrap();
 
-    let err_conflict = h.billing.project_summary(project_id).unwrap_err();
+    // Read-only project_summary must stay open-world: keep unrelated time entries and intact
+    // drafts readable while surfacing the contradictory quote price in diagnostics.
+    let summary_with_conflict = h.billing.project_summary(project_id).unwrap();
+    assert_eq!(summary_with_conflict.time_entries.len(), 2);
+    assert_eq!(summary_with_conflict.drafts.len(), 1);
+    assert_eq!(summary_with_conflict.drafts[0].gross_eur, "1002.66 EUR");
+    assert!(
+        summary_with_conflict
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("contradictory") && d.contains("unit_price")),
+        "expected contradictory unit_price diagnostic, got {:?}",
+        summary_with_conflict.diagnostics
+    );
+
+    // Billing/writing path MUST still refuse the contradictory quote line loudly.
+    let err_conflict = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-11".into(),
+            draft_label: Some("Must refuse conflict".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![id_from_hex(&t_frac.time_entry)]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![id_from_hex(&draft.draft)],
+        })
+        .unwrap_err();
     assert!(
         format!("{err_conflict:#}").contains("contradictory"),
         "expected contradictory unit_price error, got {err_conflict:#}"
@@ -717,4 +753,589 @@ fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_gu
         .unwrap();
     assert_eq!(d_time_v2.net_eur, "600.00 EUR");
     assert_eq!(d_time_v2.included_time_entries, vec![t_corr.time_entry]);
+}
+
+#[test]
+fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
+    let h = Harness::new();
+    let actor = genid().id;
+    let worker = genid().id;
+
+    // -------------------------------------------------------------------------
+    // A. Forked time-entry corrections vs genuinely independent bookings
+    // -------------------------------------------------------------------------
+    let proj_fork = h
+        .billing
+        .add_project(NewProject {
+            title: "Fork & Lineage Guard Project".into(),
+            customer_label: "Lineage Beispiel GmbH".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let project_id = id_from_hex(&proj_fork.project);
+
+    let quote = h
+        .billing
+        .add_quote(NewQuote {
+            project: project_id,
+            quote_date: "2026-11-01".into(),
+            label: Some("Hourly Quote".into()),
+            lines: vec![NewQuoteLine {
+                description: "Engineering".into(),
+                billing_mode: BillingMode::TimeAndMaterials,
+                quantity: "40".into(),
+                unit: "Std.".into(),
+                unit_price_eur: "120.00".into(),
+                tax_rate_percent: "19".into(),
+                discount_percent: None,
+            }],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let quote_id = id_from_hex(&quote.quote);
+    let hour_line = id_from_hex(&quote.lines[0].id);
+
+    // Book 8 h, then correct that same original twice -> 7 h and 6 h (both active forks)
+    let t0 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-05".into(),
+            hours: "8".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "API integration".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let t1 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-05".into(),
+            hours: "7".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "API integration (correction A: 7 h)".into(),
+            actor,
+            supersedes: vec![id_from_hex(&t0.time_entry)],
+        })
+        .unwrap();
+    let t2 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-05".into(),
+            hours: "6".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "API integration (correction B: 6 h)".into(),
+            actor,
+            supersedes: vec![id_from_hex(&t0.time_entry)],
+        })
+        .unwrap();
+
+    // Two genuinely independent bookings (identical date/performer/quote_line, no shared lineage)
+    let b1 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-06".into(),
+            hours: "2".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Pair review".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let b2 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-06".into(),
+            hours: "3".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Pair review".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+
+    // Summary must keep BOTH corrections visible, flag the fork in diagnostics, and NOT sum 7+6=13
+    let summary_fork = h.billing.project_summary(project_id).unwrap();
+    let t1_sum = summary_fork
+        .time_entries
+        .iter()
+        .find(|e| e.id == t1.time_entry)
+        .unwrap();
+    let t2_sum = summary_fork
+        .time_entries
+        .iter()
+        .find(|e| e.id == t2.time_entry)
+        .unwrap();
+    assert!(t1_sum.active);
+    assert!(t2_sum.active);
+    assert_eq!(t1_sum.supersedes, vec![t0.time_entry.clone()]);
+    assert_eq!(t2_sum.supersedes, vec![t0.time_entry.clone()]);
+    assert_eq!(summary_fork.billable_hours_active, "5"); // only unambiguous b1+b2
+    assert!(
+        summary_fork
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("forked active time-entry lineage")),
+        "expected fork diagnostic, got {:?}",
+        summary_fork.diagnostics
+    );
+
+    // Automatic selection MUST refuse while the fork is unresolved (never bills 7 + 6 = 13 h)
+    let err_auto_fork = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-10".into(),
+            draft_label: Some("Auto fork refusal".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: None,
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_auto_fork:#}").contains("forked active revisions"),
+        "expected auto fork refusal, got {err_auto_fork:#}"
+    );
+
+    // Explicit selection of BOTH sibling corrections MUST refuse
+    let err_explicit_fork = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-10".into(),
+            draft_label: Some("Explicit fork refusal".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![
+                id_from_hex(&t1.time_entry),
+                id_from_hex(&t2.time_entry),
+            ]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_explicit_fork:#}").contains("same supersedes lineage"),
+        "expected explicit sibling refusal, got {err_explicit_fork:#}"
+    );
+
+    // Explicit selection of two genuinely independent bookings MUST succeed (2 + 3 = 5 h -> 600 EUR)
+    let d_indep = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-10".into(),
+            draft_label: Some("Independent bookings".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![
+                id_from_hex(&b1.time_entry),
+                id_from_hex(&b2.time_entry),
+            ]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(d_indep.lines[0].quantity, "5");
+    assert_eq!(d_indep.net_eur, "600.00 EUR");
+
+    // Replacing-original-draft case: draft r0 (8 h), then fork r0 into r1 (7 h) & r2 (6 h)
+    let r0 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-07".into(),
+            hours: "8".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Initial workshop".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let d_r0 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-11".into(),
+            draft_label: Some("Original r0 draft".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![id_from_hex(&r0.time_entry)]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let r1 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-07".into(),
+            hours: "7".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Workshop correction 7 h".into(),
+            actor,
+            supersedes: vec![id_from_hex(&r0.time_entry)],
+        })
+        .unwrap();
+    let r2 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-07".into(),
+            hours: "6".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Workshop correction 6 h".into(),
+            actor,
+            supersedes: vec![id_from_hex(&r0.time_entry)],
+        })
+        .unwrap();
+
+    // Superseding d_r0 with BOTH r1 and r2 MUST refuse
+    let err_replace_both = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-12".into(),
+            draft_label: Some("Replace both refusal".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![
+                id_from_hex(&r1.time_entry),
+                id_from_hex(&r2.time_entry),
+            ]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![id_from_hex(&d_r0.draft)],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_replace_both:#}").contains("same supersedes lineage"),
+        "expected replace-both refusal, got {err_replace_both:#}"
+    );
+
+    // Superseding d_r0 with automatic selection (time_entries: None) MUST also refuse while r1/r2 are forked
+    let err_replace_auto = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-12".into(),
+            draft_label: Some("Replace auto fork refusal".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: None,
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![id_from_hex(&d_r0.draft)],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_replace_auto:#}").contains("forked active revisions"),
+        "expected replace-auto fork refusal, got {err_replace_auto:#}"
+    );
+
+    // Resolve both forks cleanly by recording one superseding revision over each pair
+    let t3 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-05".into(),
+            hours: "6.5".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "API integration (agreed 6.5 h)".into(),
+            actor,
+            supersedes: vec![id_from_hex(&t1.time_entry), id_from_hex(&t2.time_entry)],
+        })
+        .unwrap();
+    let r3 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: project_id,
+            quote_line: Some(hour_line),
+            service_date: "2026-11-07".into(),
+            hours: "7.5".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Workshop (agreed 7.5 h)".into(),
+            actor,
+            supersedes: vec![id_from_hex(&r1.time_entry), id_from_hex(&r2.time_entry)],
+        })
+        .unwrap();
+
+    // Now automatic selection replacing d_r0 bills exactly t3 (6.5 h) + r3 (7.5 h) = 14 h -> 1680 EUR
+    let d_resolved = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: project_id,
+            draft_date: "2026-11-12".into(),
+            draft_label: Some("Resolved forks draft".into()),
+            quote: Some(quote_id),
+            include_fixed_quote_lines: false,
+            time_entries: None,
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![id_from_hex(&d_r0.draft)],
+        })
+        .unwrap();
+    assert_eq!(d_resolved.lines[0].quantity, "14");
+    assert_eq!(d_resolved.net_eur, "1680.00 EUR");
+    assert_eq!(d_resolved.included_time_entries.len(), 2);
+    assert!(d_resolved.included_time_entries.contains(&t3.time_entry));
+    assert!(d_resolved.included_time_entries.contains(&r3.time_entry));
+    let summary_clean = h.billing.project_summary(project_id).unwrap();
+    assert!(
+        summary_clean.diagnostics.is_empty(),
+        "expected zero diagnostics after resolving forks, got {:?}",
+        summary_clean.diagnostics
+    );
+    assert_eq!(summary_clean.billable_hours_active, "19"); // 5 + 6.5 + 7.5
+
+    // -------------------------------------------------------------------------
+    // B. Unavailable text blobs refuse in create_invoice_draft (never persist placeholders)
+    //    while remaining visible with diagnostics in read-only project_summary
+    // -------------------------------------------------------------------------
+    let proj_blob = h
+        .billing
+        .add_project(NewProject {
+            title: "Missing Blob Guard Project".into(),
+            customer_label: "Blob Beispiel GmbH".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let proj_blob_id = id_from_hex(&proj_blob.project);
+    let absent_desc: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        Inline::new([0x55; 32]);
+    let absent_note: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        Inline::new([0x66; 32]);
+
+    let ghost_quote_id = genid();
+    let ghost_qline_id = genid();
+    let ghost_time_id = genid();
+    let qdate = CivilDate::parse("2026-11-01").unwrap();
+    let eur_100 = Amount::<Euro>::from_minor(10000)
+        .unwrap()
+        .try_to_inline()
+        .unwrap();
+    h.storage
+        .with_store(|store, signer, _| {
+            let snap = store.snapshot()?;
+            let handle = h.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID];
+            let col = open_workspace_write_in(&snap, signer.verifying_key(), handle)?;
+            let mut change = entity! { &ghost_quote_id @
+                metadata::tag: KIND_QUOTE,
+                sales::project: proj_blob_id,
+                civil_date: &qdate,
+            };
+            change += entity! { &ghost_qline_id @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: ghost_quote_id.id,
+                revolver::position: 1i128,
+                line::description: absent_desc,
+                billing_mode: BILLING_FIXED,
+                line::quantity: Ratio::from_integer(1i128),
+                unit_label: "Pauschal",
+                line::unit_price: eur_100,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_100,
+            };
+            change += entity! { &ghost_time_id @
+                metadata::tag: KIND_TIME_RECORD,
+                booking::project: proj_blob_id,
+                civil_date: &qdate,
+                booking::quantity: Ratio::from_integer(2i128),
+                booking::billable: true,
+                booking::unit_price: eur_100,
+                booking::note: absent_note,
+            };
+            store.commit(col, signer, change)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let err_missing_qdesc = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: proj_blob_id,
+            draft_date: "2026-11-15".into(),
+            draft_label: Some("Must refuse missing quote desc".into()),
+            quote: Some(ghost_quote_id.id),
+            include_fixed_quote_lines: true,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_missing_qdesc:#}").contains("unavailable text blob"),
+        "expected unavailable quote description refusal, got {err_missing_qdesc:#}"
+    );
+
+    let err_missing_tnote = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: proj_blob_id,
+            draft_date: "2026-11-15".into(),
+            draft_label: Some("Must refuse missing time note".into()),
+            quote: None,
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![ghost_time_id.id]),
+            default_tax_rate_percent: Some("19".into()),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_missing_tnote:#}").contains("unavailable text blob"),
+        "expected unavailable time note refusal, got {err_missing_tnote:#}"
+    );
+
+    let summary_blob = h.billing.project_summary(proj_blob_id).unwrap();
+    assert!(summary_blob.drafts.is_empty());
+    assert_eq!(summary_blob.quotes.len(), 1);
+    assert_eq!(summary_blob.time_entries.len(), 1);
+    assert!(
+        summary_blob.quotes[0].lines[0]
+            .description
+            .contains("[unavailable text attachment"),
+        "expected placeholder marker in read-only summary, got {:?}",
+        summary_blob.quotes[0].lines[0].description
+    );
+    assert!(
+        summary_blob
+            .diagnostics
+            .iter()
+            .filter(|d| d.contains("unavailable text blob"))
+            .count()
+            >= 2,
+        "expected >=2 unavailable-blob diagnostics, got {:?}",
+        summary_blob.diagnostics
+    );
+
+    // -------------------------------------------------------------------------
+    // C. Cent-reconciled displayed line sums (two €0.005 lines at 0% VAT)
+    // -------------------------------------------------------------------------
+    let proj_round = h
+        .billing
+        .add_project(NewProject {
+            title: "Half-Cent Reconciliation Project".into(),
+            customer_label: "Rounding Beispiel GmbH".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let proj_round_id = id_from_hex(&proj_round.project);
+
+    let q_half = h
+        .billing
+        .add_quote(NewQuote {
+            project: proj_round_id,
+            quote_date: "2026-11-01".into(),
+            label: Some("Two half-cent lines".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "Half-cent item A".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stk.".into(),
+                    unit_price_eur: "0.005".into(),
+                    tax_rate_percent: "0".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Half-cent item B".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stk.".into(),
+                    unit_price_eur: "0.005".into(),
+                    tax_rate_percent: "0".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(q_half.lines[0].net_eur, "0.01 EUR");
+    assert_eq!(q_half.lines[1].net_eur, "0.01 EUR");
+    assert_eq!(q_half.net_exact_eur, "0.01 EUR");
+    assert_eq!(q_half.net_eur, "0.02 EUR");
+    assert_eq!(q_half.tax_eur, "0.00 EUR");
+    assert_eq!(q_half.gross_eur, "0.02 EUR");
+
+    let d_half = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: proj_round_id,
+            draft_date: "2026-11-20".into(),
+            draft_label: Some("Half-cent draft".into()),
+            quote: Some(id_from_hex(&q_half.quote)),
+            include_fixed_quote_lines: true,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(d_half.lines[0].net_exact_eur, "0.005 EUR");
+    assert_eq!(d_half.lines[0].net_eur, "0.01 EUR");
+    assert_eq!(d_half.lines[1].net_exact_eur, "0.005 EUR");
+    assert_eq!(d_half.lines[1].net_eur, "0.01 EUR");
+    assert_eq!(d_half.net_exact_eur, "0.01 EUR");
+    assert_eq!(d_half.gross_exact_eur, "0.01 EUR");
+    assert_eq!(d_half.tax_breakdown[0].net_eur, "0.02 EUR");
+    assert_eq!(d_half.net_eur, "0.02 EUR");
+    assert_eq!(d_half.tax_eur, "0.00 EUR");
+    assert_eq!(d_half.gross_eur, "0.02 EUR");
+    assert_eq!(d_half.rounding_delta_eur, "0.01 EUR");
 }
