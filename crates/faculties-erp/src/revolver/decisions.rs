@@ -416,6 +416,19 @@ fn validate_request(request: &DecisionRequest) -> Result<ValidatedRequest<'_>> {
     })
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum AuthorKey {
+    Id(Id),
+    Label(String),
+}
+
+fn author_key(author_id: Option<Id>, author: &str) -> AuthorKey {
+    match author_id {
+        Some(id) => AuthorKey::Id(id),
+        None => AuthorKey::Label(author.to_owned()),
+    }
+}
+
 /// Record one attributed billing-lead decision in the ERP collection.
 pub fn decide(
     pile_path: &Path,
@@ -438,45 +451,71 @@ pub fn decide(
             .view()
             .context("materialize ERP collection")?;
 
-        let existing = decisions_for_space(&current, &reader).review_for(valid.subject, valid.kind);
-        let same_author_heads: Vec<&LeadDecision> = existing
-            .latest_by_author
-            .iter()
-            .filter(|d| d.author == valid.author)
-            .collect();
-
+        let target_author_key = author_key(valid.author_id, valid.author);
         let requested_ratio = valid.confirmed_outstanding.map(|a| a.ratio());
-        let requested_author_hex = valid.author_id.map(|id| format!("{id:X}"));
-        if let Some(matched) = same_author_heads.iter().find(|d| {
-            let expected_informants: Vec<String> = valid.informant.map(str::to_owned).into_iter().collect();
-            d.verdict == valid.verdict
-                && d.confirmed_outstanding_ratio == requested_ratio
-                && d.author_id == requested_author_hex
-                && d.informants == expected_informants
-                && d.bases.len() == 1
-                && d.bases[0] == valid.basis
-                && d.decided_at_raw == Some(decided_at.raw)
-        }) {
-            return Ok(DecisionReceipt {
-                decision_id: matched.decision_id.clone(),
-                subject: format!("{:X}", valid.subject),
-                kind: valid.kind,
-                verdict: valid.verdict,
-                confirmed_outstanding_eur: valid.confirmed_outstanding.map(|a| format_eur(a.ratio())),
-                author: valid.author.to_owned(),
-                informant: valid.informant.map(str::to_owned),
-                basis: valid.basis.to_owned(),
-                superseded_same_author: Vec::new(),
-                already_recorded: true,
-            });
-        }
+        let expected_informants: Vec<String> =
+            valid.informant.map(str::to_owned).into_iter().collect();
+        let expected_bases = vec![valid.basis.to_owned()];
 
-        let mut previous_ids: Vec<Id> = Vec::with_capacity(same_author_heads.len());
-        for head in &same_author_heads {
-            if let Some(id) = Id::from_hex(&head.decision_id) {
-                previous_ids.push(id);
+        // Check ALL existing decisions by the same author on `(subject, kind)` — not
+        // only current heads — so replaying an exact historical decision after a later
+        // correction is idempotent and never supersedes the newer decision.
+        let decision_ids: Vec<Id> = find!(
+            (d: Id),
+            pattern!(&current, [{ ?d @ metadata::tag: &KIND_BILLING_DECISION }])
+        )
+        .map(|(d,)| d)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+        let mut same_author_all: Vec<ParsedDecision> = Vec::new();
+        for id in decision_ids {
+            if let Ok(parsed) = parse_decision(&current, &reader, id) {
+                if parsed.subject == valid.subject
+                    && parsed.kind == valid.kind
+                    && author_key(parsed.author_id, &parsed.author) == target_author_key
+                {
+                    if parsed.verdict == valid.verdict
+                        && parsed.confirmed_outstanding_ratio == requested_ratio
+                        && parsed.author == valid.author
+                        && parsed.author_id == valid.author_id
+                        && parsed.informants == expected_informants
+                        && parsed.bases == expected_bases
+                        && parsed.decided_at_raw == Some(decided_at.raw)
+                    {
+                        return Ok(DecisionReceipt {
+                            decision_id: format!("{:X}", parsed.id),
+                            subject: format!("{:X}", valid.subject),
+                            kind: valid.kind,
+                            verdict: valid.verdict,
+                            confirmed_outstanding_eur: valid
+                                .confirmed_outstanding
+                                .map(|a| format_eur(a.ratio())),
+                            author: valid.author.to_owned(),
+                            informant: valid.informant.map(str::to_owned),
+                            basis: valid.basis.to_owned(),
+                            superseded_same_author: Vec::new(),
+                            already_recorded: true,
+                        });
+                    }
+                    same_author_all.push(parsed);
+                }
             }
         }
+
+        // Compute this author's current live heads, and only supersede heads whose
+        // timestamp is not strictly newer than `decided_at` so an earlier backfill
+        // never reverses a newer decision.
+        let same_author_live = live_decisions_for_author(&same_author_all, None);
+        let mut previous_ids: Vec<Id> = same_author_live
+            .into_iter()
+            .filter(|head| {
+                head.decided_at_raw
+                    .is_none_or(|existing_raw| existing_raw <= decided_at.raw)
+            })
+            .map(|head| head.id)
+            .collect();
         previous_ids.sort_unstable();
         previous_ids.dedup();
 
@@ -541,11 +580,58 @@ struct ParsedDecision {
     confirmed_outstanding_ratio: Option<Ratio<i128>>,
     author: String,
     author_id: Option<Id>,
-    informant: Option<String>,
-    basis: String,
+    informants: Vec<String>,
+    bases: Vec<String>,
     decided_at: Option<String>,
     decided_at_raw: Option<[u8; 32]>,
     supersedes: Vec<Id>,
+}
+
+struct MalformedDecision {
+    id: Id,
+    message: String,
+    touched_leads: Vec<(Id, LeadKind)>,
+}
+
+fn live_decisions_for_author<'a>(
+    entries: &'a [ParsedDecision],
+    mut cyclic_diagnostic: Option<&mut Vec<String>>,
+) -> Vec<&'a ParsedDecision> {
+    let same_author_ids: HashSet<Id> = entries.iter().map(|d| d.id).collect();
+    // Strictly same-author supersession only: cross-author supersedes edges
+    // are ignored so no author can overwrite another author's decision.
+    let mut superseded: HashSet<Id> = HashSet::new();
+    for entry in entries {
+        for &old in &entry.supersedes {
+            if old != entry.id && same_author_ids.contains(&old) {
+                superseded.insert(old);
+            }
+        }
+    }
+    let mut live: Vec<&ParsedDecision> = entries
+        .iter()
+        .filter(|d| !superseded.contains(&d.id))
+        .collect();
+    if live.is_empty() && !entries.is_empty() {
+        if let Some(diagnostics) = cyclic_diagnostic.as_deref_mut() {
+            let sample = &entries[0];
+            diagnostics.push(format!(
+                "lead {:X} [{}] author {:?}: cyclic supersedes chain; retaining all {} decisions",
+                sample.subject,
+                sample.kind.as_str(),
+                sample.author,
+                entries.len()
+            ));
+        }
+        live = entries.iter().collect();
+    }
+    // Among remaining non-superseded decisions by the same author, keep
+    // the newest timestamp(s) (preserving concurrent equal-time forks).
+    if let Some(newest) = live.iter().filter_map(|d| d.decided_at_raw).max() {
+        live.retain(|d| d.decided_at_raw == Some(newest));
+    }
+    live.sort_by_key(|d| d.id);
+    live
 }
 
 fn read_text_values(
@@ -579,7 +665,7 @@ fn parse_decision(
     space: &TribleSet,
     reader: &PileSnapshot,
     id: Id,
-) -> std::result::Result<ParsedDecision, String> {
+) -> std::result::Result<ParsedDecision, MalformedDecision> {
     let mut problems = Vec::new();
 
     let subjects: Vec<Id> = find!((s: Id), pattern!(space, [{ id @ attrs::subject: ?s }]))
@@ -681,11 +767,8 @@ fn parse_decision(
     if authors.len() != 1 {
         problems.push(format!("expected 1 author, found {}", authors.len()));
     }
-    if bases.len() != 1 {
-        problems.push(format!("expected 1 basis, found {}", bases.len()));
-    }
-    if informants.len() > 1 {
-        problems.push(format!("expected at most 1 informant, found {}", informants.len()));
+    if bases.is_empty() {
+        problems.push("expected at least 1 basis, found 0".to_owned());
     }
     if author_ids.len() > 1 {
         problems.push(format!("expected at most 1 author_id, found {}", author_ids.len()));
@@ -708,7 +791,19 @@ fn parse_decision(
     }
 
     if !problems.is_empty() {
-        return Err(format!("decision {id:X}: {}", problems.join("; ")));
+        let mut touched_leads = Vec::new();
+        for &s in &subjects {
+            for &kid in &kind_ids {
+                if let Some(k) = LeadKind::from_id(kid) {
+                    touched_leads.push((s, k));
+                }
+            }
+        }
+        return Err(MalformedDecision {
+            id,
+            message: format!("decision {id:X}: {}", problems.join("; ")),
+            touched_leads,
+        });
     }
 
     let (decided_at, decided_at_raw) = match stamps.first() {
@@ -732,8 +827,8 @@ fn parse_decision(
         confirmed_outstanding_ratio: amounts.first().copied(),
         author: authors[0].clone(),
         author_id: author_ids.first().copied(),
-        informant: informants.first().cloned(),
-        basis: bases[0].clone(),
+        informants,
+        bases,
         decided_at,
         decided_at_raw,
         supersedes,
@@ -752,92 +847,119 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
     .into_iter()
     .collect();
 
-    // Group valid decisions by `(subject, kind)` -> `author` -> `Vec<ParsedDecision>`.
-    let mut by_lead: BTreeMap<(Id, LeadKind), BTreeMap<String, Vec<ParsedDecision>>> =
+    // Group valid decisions by `(subject, kind)` -> `AuthorKey` -> `Vec<ParsedDecision>`.
+    let mut by_lead: BTreeMap<(Id, LeadKind), BTreeMap<AuthorKey, Vec<ParsedDecision>>> =
         BTreeMap::new();
+    let mut malformed_by_lead: BTreeMap<(Id, LeadKind), BTreeSet<Id>> = BTreeMap::new();
     for id in decision_ids {
         match parse_decision(space, reader, id) {
             Ok(parsed) => {
+                let key = author_key(parsed.author_id, &parsed.author);
                 by_lead
                     .entry((parsed.subject, parsed.kind))
                     .or_default()
-                    .entry(parsed.author.clone())
+                    .entry(key)
                     .or_default()
                     .push(parsed);
             }
-            Err(diag) => diagnostics.push(diag),
+            Err(malformed) => {
+                diagnostics.push(malformed.message);
+                for lead_key in malformed.touched_leads {
+                    malformed_by_lead
+                        .entry(lead_key)
+                        .or_default()
+                        .insert(malformed.id);
+                }
+            }
         }
     }
+
+    let mut all_leads: BTreeSet<(Id, LeadKind)> = by_lead.keys().copied().collect();
+    all_leads.extend(malformed_by_lead.keys().copied());
 
     let mut leads = Vec::new();
     let mut conflicts = 0usize;
 
-    for ((subject, kind), by_author) in by_lead {
+    for (subject, kind) in all_leads {
         let mut latest_by_author: Vec<LeadDecision> = Vec::new();
-        for (author, entries) in by_author {
-            let same_author_ids: HashSet<Id> = entries.iter().map(|d| d.id).collect();
-            // Strictly same-author supersession only: cross-author supersedes edges
-            // are ignored so no author can overwrite another author's decision.
-            let mut superseded: HashSet<Id> = HashSet::new();
-            for entry in &entries {
-                for &old in &entry.supersedes {
-                    if old != entry.id && same_author_ids.contains(&old) {
-                        superseded.insert(old);
-                    }
+        if let Some(by_author) = by_lead.get(&(subject, kind)) {
+            for entries in by_author.values() {
+                let live = live_decisions_for_author(entries, Some(&mut diagnostics));
+                for d in live {
+                    latest_by_author.push(LeadDecision {
+                        decision_id: format!("{:X}", d.id),
+                        subject: format!("{:X}", d.subject),
+                        kind: d.kind,
+                        verdict: d.verdict,
+                        confirmed_outstanding_eur: d.confirmed_outstanding_ratio.map(format_eur),
+                        confirmed_outstanding_ratio: d.confirmed_outstanding_ratio,
+                        author: d.author.clone(),
+                        author_id: d.author_id.map(|id| format!("{id:X}")),
+                        informants: d.informants.clone(),
+                        bases: d.bases.clone(),
+                        decided_at: d.decided_at.clone(),
+                        decided_at_raw: d.decided_at_raw,
+                    });
                 }
-            }
-            let mut live: Vec<&ParsedDecision> = entries
-                .iter()
-                .filter(|d| !superseded.contains(&d.id))
-                .collect();
-            if live.is_empty() {
-                diagnostics.push(format!(
-                    "lead {subject:X} [{}] author {author:?}: cyclic supersedes chain; retaining all {} decisions",
-                    kind.as_str(),
-                    entries.len()
-                ));
-                live = entries.iter().collect();
-            }
-            // Among remaining non-superseded decisions by the same author, keep
-            // the newest timestamp(s) (preserving concurrent equal-time forks).
-            if let Some(newest) = live.iter().filter_map(|d| d.decided_at_raw).max() {
-                live.retain(|d| d.decided_at_raw == Some(newest));
-            }
-            live.sort_by_key(|d| d.id);
-            for d in live {
-                latest_by_author.push(LeadDecision {
-                    decision_id: format!("{:X}", d.id),
-                    subject: format!("{:X}", d.subject),
-                    kind: d.kind,
-                    verdict: d.verdict,
-                    confirmed_outstanding_eur: d.confirmed_outstanding_ratio.map(format_eur),
-                    confirmed_outstanding_ratio: d.confirmed_outstanding_ratio,
-                    author: d.author.clone(),
-                    author_id: d.author_id.map(|id| format!("{id:X}")),
-                    informants: d.informant.clone().into_iter().collect(),
-                    bases: vec![d.basis.clone()],
-                    decided_at: d.decided_at.clone(),
-                    decided_at_raw: d.decided_at_raw,
-                });
             }
         }
         latest_by_author.sort_by(|a, b| {
             a.author
                 .cmp(&b.author)
+                .then(a.author_id.cmp(&b.author_id))
                 .then(a.decision_id.cmp(&b.decision_id))
         });
 
-        let outcomes: BTreeSet<(Verdict, Option<Ratio<i128>>)> = latest_by_author
-            .iter()
-            .map(|d| (d.verdict, d.confirmed_outstanding_ratio))
-            .collect();
-        let (status, agreed_verdict, agreed_confirmed_outstanding_eur) = if outcomes.len() == 1 {
-            let (v, amt) = outcomes.into_iter().next().unwrap();
-            (LeadStatus::Agreed, Some(v), amt.map(format_eur))
-        } else {
-            conflicts += 1;
-            (LeadStatus::Disagreement, None, None)
-        };
+        let malformed_count = malformed_by_lead
+            .get(&(subject, kind))
+            .map_or(0, BTreeSet::len);
+        let (status, agreed_verdict, agreed_confirmed_outstanding_eur, disagreement_reason) =
+            if malformed_count > 0 {
+                conflicts += 1;
+                (
+                    LeadStatus::Disagreement,
+                    None,
+                    None,
+                    Some(format!(
+                        "malformed decision observation(s) present on this lead ({malformed_count} record(s); see diagnostics)"
+                    )),
+                )
+            } else {
+                let verdicts: BTreeSet<Verdict> =
+                    latest_by_author.iter().map(|d| d.verdict).collect();
+                let amounts: BTreeSet<Option<Ratio<i128>>> = latest_by_author
+                    .iter()
+                    .map(|d| d.confirmed_outstanding_ratio)
+                    .collect();
+                if verdicts.len() == 1 && amounts.len() == 1 {
+                    let v = *verdicts.iter().next().unwrap();
+                    let amt = *amounts.iter().next().unwrap();
+                    (LeadStatus::Agreed, Some(v), amt.map(format_eur), None)
+                } else if verdicts.len() == 1 {
+                    let v = *verdicts.iter().next().unwrap();
+                    conflicts += 1;
+                    let reason = if amounts.contains(&None) {
+                        format!(
+                            "verdict agrees ({}), but confirmed outstanding amount is specified by some authors and unspecified by others",
+                            v.as_str()
+                        )
+                    } else {
+                        format!(
+                            "verdict agrees ({}), but confirmed outstanding amounts differ",
+                            v.as_str()
+                        )
+                    };
+                    (LeadStatus::Disagreement, Some(v), None, Some(reason))
+                } else {
+                    conflicts += 1;
+                    (
+                        LeadStatus::Disagreement,
+                        None,
+                        None,
+                        Some("verdicts differ".to_owned()),
+                    )
+                }
+            };
 
         leads.push(LeadReview {
             subject: format!("{subject:X}"),
@@ -845,7 +967,7 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
             status,
             agreed_verdict,
             agreed_confirmed_outstanding_eur,
-            disagreement_reason: None,
+            disagreement_reason,
             latest_by_author,
         });
     }
@@ -888,7 +1010,10 @@ pub fn format_decisions_report(report: &DecisionsReport) -> String {
                 (Some(v), None) => format!("agreed: {}", v.as_str()),
                 (None, _) => "agreed".to_owned(),
             },
-            LeadStatus::Disagreement => "DISAGREEMENT".to_owned(),
+            LeadStatus::Disagreement => match &lead.disagreement_reason {
+                Some(reason) => format!("DISAGREEMENT ({reason})"),
+                None => "DISAGREEMENT".to_owned(),
+            },
         };
         let _ = writeln!(
             out,
