@@ -1,0 +1,1722 @@
+//! Native agency project, quote, time-entry, and customer-invoice-draft workflow
+//! over the workspace's routed ERP collection.
+//!
+//! Pilot scope: strictly draft-only customer invoice calculations derived from
+//! explicit projects, quotes, and billable booked time entries. Never assigns
+//! an official sequential invoice number, sends to a client, or writes an
+//! accounting export format.
+//!
+//! No collection-wide Rust catalog is retained; every operation queries the
+//! frozen `TribleSet` snapshot at the point of use and refuses contradictory
+//! financial values rather than picking arbitrarily.
+
+pub mod schema;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anybytes::View;
+use anyhow::{bail, ensure, Context, Result};
+use ed25519_dalek::SigningKey;
+use faculties::collection_names::{open_workspace_read_in, open_workspace_write_in};
+use faculties::schemas::compass::board;
+use faculties::storage::{FacultySnapshot, FacultyStore, Storage};
+use num_rational::Ratio;
+use serde::{Deserialize, Serialize};
+use triblespace::core::collection::{
+    Collection, CollectionHandle, CollectionSnapshotExt, CollectionStoreExt,
+};
+use triblespace::core::inline::encodings::money::{Amount, Currency, Euro};
+use triblespace::core::inline::{TryFromInline, TryToInline};
+use triblespace::core::metadata;
+use triblespace::core::repo::BlobStoreGet;
+use triblespace::prelude::*;
+
+use crate::bookkeeping::DEFAULT_SCOPE_ID;
+use crate::finance::civil_day::{CivilDate, CivilDay};
+use crate::revolver::schema::{booking, line, project, revolver, sales, KIND_PROJECT};
+use schema::*;
+
+type Text = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
+
+/// Workspace-scoped billing operations over the same ERP collection as
+/// [`crate::bookkeeping::Bookkeeping`]. Construction performs no I/O.
+#[derive(Clone, Debug)]
+pub struct Billing {
+    storage: Storage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingMode {
+    Fixed,
+    TimeAndMaterials,
+}
+
+impl BillingMode {
+    fn id(self) -> Id {
+        match self {
+            Self::Fixed => BILLING_FIXED,
+            Self::TimeAndMaterials => BILLING_TIME_AND_MATERIALS,
+        }
+    }
+
+    fn from_id(id: Id) -> Result<Self> {
+        if id == BILLING_FIXED {
+            Ok(Self::Fixed)
+        } else if id == BILLING_TIME_AND_MATERIALS {
+            Ok(Self::TimeAndMaterials)
+        } else {
+            bail!("unknown billing mode entity {id:X}");
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NewProject {
+    pub title: String,
+    pub customer_label: String,
+    pub customer: Option<Id>,
+    pub project_ref: Option<String>,
+    pub description: Option<String>,
+    pub budget_eur: Option<String>,
+    pub actor: Id,
+}
+
+fn present_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewQuoteLine {
+    pub description: String,
+    pub billing_mode: BillingMode,
+    pub quantity: String,
+    pub unit: String,
+    pub unit_price_eur: String,
+    pub tax_rate_percent: String,
+    #[serde(default, deserialize_with = "present_string")]
+    pub discount_percent: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewQuote {
+    pub project: Id,
+    pub quote_date: String,
+    pub label: Option<String>,
+    pub lines: Vec<NewQuoteLine>,
+    pub actor: Id,
+    pub supersedes: Vec<Id>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewTimeEntry {
+    pub project: Id,
+    pub quote_line: Option<Id>,
+    pub service_date: String,
+    pub hours: String,
+    pub billable: bool,
+    pub hourly_rate_eur: Option<String>,
+    pub performer: Id,
+    pub note: String,
+    pub actor: Id,
+    pub supersedes: Vec<Id>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewInvoiceDraft {
+    pub project: Id,
+    pub draft_date: String,
+    pub draft_label: Option<String>,
+    pub quote: Option<Id>,
+    pub include_fixed_quote_lines: bool,
+    /// When `None`, includes all active non-superseded billable time entries on
+    /// `project` not already referenced by an active non-superseded draft.
+    /// When `Some`, includes exactly the specified time entries.
+    pub time_entries: Option<Vec<Id>>,
+    /// Explicit VAT percentage for billable time entries not linked to a quote
+    /// line. Never defaulted silently.
+    pub default_tax_rate_percent: Option<String>,
+    pub actor: Id,
+    pub supersedes: Vec<Id>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectAdded {
+    pub project: String,
+    pub title: String,
+    pub customer_label: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuoteLineView {
+    pub id: String,
+    pub position: i128,
+    pub description: String,
+    pub billing_mode: BillingMode,
+    pub quantity: String,
+    pub unit: String,
+    pub unit_price_eur: String,
+    pub discount_percent: String,
+    pub tax_rate_percent: String,
+    pub net_exact_eur: String,
+    pub net_eur: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaxBreakdown {
+    pub tax_rate_percent: String,
+    pub net_exact_eur: String,
+    pub net_eur: String,
+    pub tax_exact_eur: String,
+    pub tax_eur: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuoteAdded {
+    pub quote: String,
+    pub project: String,
+    pub quote_date: String,
+    pub lines: Vec<QuoteLineView>,
+    pub net_exact_eur: String,
+    pub tax_exact_eur: String,
+    pub gross_exact_eur: String,
+    pub net_eur: String,
+    pub tax_eur: String,
+    pub gross_eur: String,
+    pub tax_breakdown: Vec<TaxBreakdown>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TimeAdded {
+    pub time_entry: String,
+    pub project: String,
+    pub quote_line: Option<String>,
+    pub service_date: String,
+    pub hours: String,
+    pub billable: bool,
+    pub hourly_rate_eur: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DraftLineView {
+    pub id: String,
+    pub position: i128,
+    pub description: String,
+    pub billing_mode: BillingMode,
+    pub quantity: String,
+    pub unit: String,
+    pub unit_price_eur: String,
+    pub discount_percent: String,
+    pub tax_rate_percent: String,
+    pub net_exact_eur: String,
+    pub net_eur: String,
+    pub source_quote_line: Option<String>,
+    pub source_time_entries: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuoteVariance {
+    pub quote_line: String,
+    pub description: String,
+    pub planned_hours: String,
+    pub draft_hours: String,
+    pub variance_hours: String,
+    pub quoted_net_eur: String,
+    pub draft_net_eur: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InvoiceDraftView {
+    pub draft: String,
+    pub draft_only: bool,
+    pub official_invoice_number: Option<String>,
+    pub draft_label: Option<String>,
+    pub project: String,
+    pub draft_date: String,
+    pub source_quote: Option<String>,
+    pub active: bool,
+    pub lines: Vec<DraftLineView>,
+    pub tax_breakdown: Vec<TaxBreakdown>,
+    pub net_exact_eur: String,
+    pub tax_exact_eur: String,
+    pub gross_exact_eur: String,
+    pub net_eur: String,
+    pub tax_eur: String,
+    pub gross_eur: String,
+    pub rounding_delta_eur: String,
+    pub quote_variances: Vec<QuoteVariance>,
+    pub included_time_entries: Vec<String>,
+    pub excluded_non_billable_time_entries: Vec<String>,
+    pub other_unbilled_billable_time_entries: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuoteSummary {
+    pub id: String,
+    pub quote_date: String,
+    pub label: Option<String>,
+    pub active: bool,
+    pub lines: Vec<QuoteLineView>,
+    pub net_eur: String,
+    pub tax_eur: String,
+    pub gross_eur: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TimeSummary {
+    pub id: String,
+    pub service_date: String,
+    pub hours: String,
+    pub billable: bool,
+    pub active: bool,
+    pub drafted_in: Vec<String>,
+    pub quote_line: Option<String>,
+    pub hourly_rate_eur: Option<String>,
+    pub performer: Option<String>,
+    pub note: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectSummary {
+    pub project: String,
+    pub titles: Vec<String>,
+    pub customer_labels: Vec<String>,
+    pub project_refs: Vec<String>,
+    pub budgets_eur: Vec<String>,
+    pub quotes: Vec<QuoteSummary>,
+    pub time_entries: Vec<TimeSummary>,
+    pub billable_hours_active: String,
+    pub non_billable_hours_active: String,
+    pub unbilled_billable_hours_active: String,
+    pub drafts: Vec<InvoiceDraftView>,
+}
+
+fn hex(id: Id) -> String {
+    format!("{id:X}")
+}
+
+/// Parse an exact rational from a decimal (`"18.5"`, `"2400.00"`) or fraction (`"1/3"`).
+/// Never passes through binary floating point.
+pub fn parse_rational(text: &str) -> Result<Ratio<i128>> {
+    let s = text.trim();
+    ensure!(!s.is_empty(), "rational value must not be empty");
+    if let Some((num_s, den_s)) = s.split_once('/') {
+        let num: i128 = num_s
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid rational numerator in {text:?}"))?;
+        let den: i128 = den_s
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid rational denominator in {text:?}"))?;
+        ensure!(den != 0, "rational denominator must not be zero in {text:?}");
+        return Ok(Ratio::new(num, den));
+    }
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    ensure!(!body.is_empty(), "invalid decimal {text:?}");
+    let (whole, frac) = match body.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (body, ""),
+    };
+    ensure!(
+        (!whole.is_empty() || !frac.is_empty())
+            && whole.bytes().all(|b| b.is_ascii_digit())
+            && frac.bytes().all(|b| b.is_ascii_digit()),
+        "invalid decimal {text:?}"
+    );
+    let digits = format!("{whole}{frac}");
+    let mut numer: i128 = digits
+        .parse()
+        .with_context(|| format!("decimal {text:?} overflows i128"))?;
+    if neg {
+        numer = numer
+            .checked_neg()
+            .with_context(|| format!("decimal {text:?} negation overflow"))?;
+    }
+    let scale = u32::try_from(frac.len()).context("decimal scale overflow")?;
+    let denom = 10i128
+        .checked_pow(scale)
+        .with_context(|| format!("decimal scale {scale} overflows i128"))?;
+    Ok(Ratio::new(numer, denom))
+}
+
+/// Parse an exact EUR amount (`"120.00"`, `"2400"`, `"120.00 EUR"`, `"1/3"`).
+pub fn parse_eur(text: &str) -> Result<Amount<Euro>> {
+    let trimmed = text.trim();
+    let body = trimmed
+        .strip_suffix("EUR")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let ratio = parse_rational(body).with_context(|| format!("invalid EUR amount {text:?}"))?;
+    Ok(Amount::<Euro>::from_ratio(ratio))
+}
+
+/// Parse a percentage (`"19"`, `"7.5"`, `"0"`) into an exact proportion in `[0, 1]`.
+pub fn parse_percent_proportion(text: &str, label: &str) -> Result<Ratio<i128>> {
+    let trimmed = text.trim();
+    let body = trimmed.strip_suffix('%').map(str::trim).unwrap_or(trimmed);
+    let pct = parse_rational(body).with_context(|| format!("invalid {label} {text:?}"))?;
+    ensure!(
+        pct >= Ratio::from_integer(0) && pct <= Ratio::from_integer(100),
+        "{label} must be within 0..=100, got {text:?}"
+    );
+    Ok(pct / Ratio::from_integer(100))
+}
+
+/// Commercial half-away-from-zero rounding to exact EUR cents.
+pub fn round_eur_cents(amount: Amount<Euro>) -> Result<Amount<Euro>> {
+    let r = amount.ratio();
+    let numer = r
+        .numer()
+        .checked_mul(100)
+        .context("cent rounding numerator overflow")?;
+    let denom = *r.denom();
+    let mut q = numer / denom;
+    let rem = numer % denom;
+    let twice_rem = rem
+        .abs()
+        .checked_mul(2)
+        .context("cent rounding remainder overflow")?;
+    if twice_rem >= denom {
+        q = q
+            .checked_add(if numer >= 0 { 1 } else { -1 })
+            .context("cent rounding overflow")?;
+    }
+    Amount::<Euro>::from_minor(q).map_err(|e| anyhow::anyhow!("cent amount overflow: {e:?}"))
+}
+
+fn format_ratio(r: Ratio<i128>) -> String {
+    if *r.denom() == 1 {
+        return r.numer().to_string();
+    }
+    // Check if denominator divides 10^4 for clean decimal display (e.g. 18.5, 19.25).
+    for scale in 1u32..=4 {
+        let factor = 10i128.pow(scale);
+        if factor % *r.denom() == 0 {
+            if let Some(scaled) = r.numer().checked_mul(factor / *r.denom()) {
+                let sign = if scaled < 0 { "-" } else { "" };
+                let mag = scaled.unsigned_abs();
+                let div = 10u128.pow(scale);
+                let whole = mag / div;
+                let frac_num = mag % div;
+                let frac_padded = format!("{frac_num:0>width$}", width = scale as usize);
+                let frac_trimmed = frac_padded.trim_end_matches('0');
+                return if frac_trimmed.is_empty() {
+                    format!("{sign}{whole}")
+                } else {
+                    format!("{sign}{whole}.{frac_trimmed}")
+                };
+            }
+        }
+    }
+    format!("{}/{}", r.numer(), r.denom())
+}
+
+fn format_percent(prop: Ratio<i128>) -> String {
+    format_ratio(prop * Ratio::from_integer(100))
+}
+
+fn format_eur_cents(amount: Amount<Euro>) -> Result<String> {
+    let minor = amount
+        .to_minor()
+        .map_err(|e| anyhow::anyhow!("format non-cent EUR amount: {e:?}"))?;
+    let sign = if minor < 0 { "-" } else { "" };
+    let mag = minor.unsigned_abs();
+    Ok(format!("{sign}{}.{:02} EUR", mag / 100, mag % 100))
+}
+
+fn format_eur_exact(amount: Amount<Euro>) -> String {
+    if let Ok(text) = format_eur_cents(amount) {
+        return text;
+    }
+    format!("{} EUR", format_ratio(amount.ratio()))
+}
+
+fn encode_eur(amount: Amount<Euro>) -> Result<Inline<Currency<Euro>>> {
+    amount
+        .try_to_inline()
+        .map_err(|e| anyhow::anyhow!("encode EUR amount: {e:?}"))
+}
+
+fn decode_eur(value: Inline<Currency<Euro>>) -> Result<Amount<Euro>> {
+    Amount::<Euro>::try_from_inline(&value)
+        .map_err(|e| anyhow::anyhow!("decode EUR amount: {e:?}"))
+}
+
+fn decode_ratio(value: Inline<inlineencodings::R256BE>) -> Result<Ratio<i128>> {
+    Ratio::<i128>::try_from_inline(&value)
+        .map_err(|e| anyhow::anyhow!("decode rational value: {e:?}"))
+}
+
+fn text_values(
+    facts: &TribleSet,
+    reader: &FacultySnapshot,
+    subject: Id,
+    attr: &Attribute<inlineencodings::Handle<blobencodings::UTF8String>>,
+) -> Result<Vec<String>> {
+    let mut values = Vec::new();
+    for handle in find!(value: Text, pattern!(facts, [{ subject @ attr: ?value }])) {
+        match BlobStoreGet::get::<View<str>, _>(reader, handle) {
+            Ok(value) => values.push(value.to_string()),
+            Err(_) => values.push(format!("[unavailable text attachment {handle:?}]")),
+        }
+    }
+    values.sort();
+    values.dedup();
+    Ok(values)
+}
+
+fn one_unique<T: Eq + std::fmt::Debug>(
+    values: impl IntoIterator<Item = T>,
+    what: &str,
+) -> Result<T> {
+    let mut unique: Vec<T> = Vec::new();
+    for v in values {
+        if !unique.contains(&v) {
+            unique.push(v);
+        }
+    }
+    match unique.len() {
+        0 => bail!("missing {what}"),
+        1 => Ok(unique.pop().unwrap()),
+        n => bail!("contradictory {what}: found {n} distinct values ({unique:?})"),
+    }
+}
+
+fn optional_unique<T: Eq + std::fmt::Debug>(
+    values: impl IntoIterator<Item = T>,
+    what: &str,
+) -> Result<Option<T>> {
+    let mut unique: Vec<T> = Vec::new();
+    for v in values {
+        if !unique.contains(&v) {
+            unique.push(v);
+        }
+    }
+    match unique.len() {
+        0 => Ok(None),
+        1 => Ok(unique.pop()),
+        n => bail!("contradictory {what}: found {n} distinct values ({unique:?})"),
+    }
+}
+
+fn is_superseded(facts: &TribleSet, target: Id, kind: Id) -> bool {
+    exists!(pattern!(facts, [
+        { _?newer @ metadata::tag: kind, metadata::supersedes: target }
+    ]))
+}
+
+struct ComputedTotals {
+    net_exact: Amount<Euro>,
+    tax_exact: Amount<Euro>,
+    gross_exact: Amount<Euro>,
+    net_rounded: Amount<Euro>,
+    tax_rounded: Amount<Euro>,
+    gross_rounded: Amount<Euro>,
+    rounding_delta: Amount<Euro>,
+    breakdown: Vec<TaxBreakdown>,
+}
+
+/// Compute exact rational and commercial-rounded EUR totals, grouping net by
+/// exact VAT rate before applying VAT (per standard § 14 UStG invoicing).
+fn compute_totals(lines: &[(Ratio<i128>, Amount<Euro>)]) -> Result<ComputedTotals> {
+    let mut by_rate: BTreeMap<Ratio<i128>, Amount<Euro>> = BTreeMap::new();
+    let mut net_exact = Amount::<Euro>::from_minor(0).unwrap();
+    for &(rate, line_net) in lines {
+        net_exact = net_exact
+            .checked_add(line_net)
+            .map_err(|e| anyhow::anyhow!("net sum overflow: {e:?}"))?;
+        let entry = by_rate
+            .entry(rate)
+            .or_insert_with(|| Amount::<Euro>::from_minor(0).unwrap());
+        *entry = entry
+            .checked_add(line_net)
+            .map_err(|e| anyhow::anyhow!("rate net sum overflow: {e:?}"))?;
+    }
+
+    let mut tax_exact = Amount::<Euro>::from_minor(0).unwrap();
+    let mut net_rounded = Amount::<Euro>::from_minor(0).unwrap();
+    let mut tax_rounded = Amount::<Euro>::from_minor(0).unwrap();
+    let mut breakdown = Vec::new();
+
+    for (rate, rate_net_exact) in by_rate {
+        let rate_tax_exact = rate_net_exact
+            .checked_mul_ratio(rate)
+            .map_err(|e| anyhow::anyhow!("tax multiply overflow: {e:?}"))?;
+        let rate_net_rounded = round_eur_cents(rate_net_exact)?;
+        let rate_tax_rounded = round_eur_cents(
+            rate_net_rounded
+                .checked_mul_ratio(rate)
+                .map_err(|e| anyhow::anyhow!("rounded tax multiply overflow: {e:?}"))?,
+        )?;
+        tax_exact = tax_exact
+            .checked_add(rate_tax_exact)
+            .map_err(|e| anyhow::anyhow!("tax sum overflow: {e:?}"))?;
+        net_rounded = net_rounded
+            .checked_add(rate_net_rounded)
+            .map_err(|e| anyhow::anyhow!("rounded net sum overflow: {e:?}"))?;
+        tax_rounded = tax_rounded
+            .checked_add(rate_tax_rounded)
+            .map_err(|e| anyhow::anyhow!("rounded tax sum overflow: {e:?}"))?;
+        breakdown.push(TaxBreakdown {
+            tax_rate_percent: format_percent(rate),
+            net_exact_eur: format_eur_exact(rate_net_exact),
+            net_eur: format_eur_cents(rate_net_rounded)?,
+            tax_exact_eur: format_eur_exact(rate_tax_exact),
+            tax_eur: format_eur_cents(rate_tax_rounded)?,
+        });
+    }
+
+    let gross_exact = net_exact
+        .checked_add(tax_exact)
+        .map_err(|e| anyhow::anyhow!("gross sum overflow: {e:?}"))?;
+    let gross_rounded = net_rounded
+        .checked_add(tax_rounded)
+        .map_err(|e| anyhow::anyhow!("rounded gross sum overflow: {e:?}"))?;
+    let rounding_delta = gross_rounded
+        .checked_sub(gross_exact)
+        .map_err(|e| anyhow::anyhow!("rounding delta overflow: {e:?}"))?;
+
+    Ok(ComputedTotals {
+        net_exact,
+        tax_exact,
+        gross_exact,
+        net_rounded,
+        tax_rounded,
+        gross_rounded,
+        rounding_delta,
+        breakdown,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct StoredQuoteLine {
+    id: Id,
+    position: i128,
+    description: String,
+    mode: BillingMode,
+    quantity: Ratio<i128>,
+    unit: String,
+    unit_price: Amount<Euro>,
+    discount: Ratio<i128>,
+    tax_rate: Ratio<i128>,
+    net_exact: Amount<Euro>,
+}
+
+fn read_quote_lines(
+    facts: &TribleSet,
+    reader: &FacultySnapshot,
+    quote_id: Id,
+) -> Result<Vec<StoredQuoteLine>> {
+    let mut line_ids: Vec<Id> = find!(
+        lid: Id,
+        pattern!(facts, [{ ?lid @ metadata::tag: KIND_QUOTE_LINE, line::document: quote_id }])
+    )
+    .collect();
+    line_ids.sort();
+    line_ids.dedup();
+
+    let mut out = Vec::with_capacity(line_ids.len());
+    for lid in line_ids {
+        let pos = one_unique(
+            find!(p: i128, pattern!(facts, [{ lid @ revolver::position: ?p }])),
+            &format!("quote line {lid:X} position"),
+        )?;
+        let desc = one_unique(
+            text_values(facts, reader, lid, &line::description)?,
+            &format!("quote line {lid:X} description"),
+        )?;
+        let mode_id = one_unique(
+            find!(m: Id, pattern!(facts, [{ lid @ billing_mode: ?m }])),
+            &format!("quote line {lid:X} billing_mode"),
+        )?;
+        let mode = BillingMode::from_id(mode_id)?;
+        let qty_vals: Result<Vec<_>> =
+            find!(q: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::quantity: ?q }]))
+                .map(decode_ratio)
+                .collect();
+        let quantity = one_unique(qty_vals?, &format!("quote line {lid:X} quantity"))?;
+        let unit = one_unique(
+            text_values(facts, reader, lid, &unit_label)?,
+            &format!("quote line {lid:X} unit"),
+        )?;
+        let price_vals: Result<Vec<_>> =
+            find!(p: Inline<Currency<Euro>>, pattern!(facts, [{ lid @ line::unit_price: ?p }]))
+                .map(decode_eur)
+                .collect();
+        let unit_price = one_unique(price_vals?, &format!("quote line {lid:X} unit_price"))?;
+        let disc_vals: Result<Vec<_>> =
+            find!(d: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::discount: ?d }]))
+                .map(decode_ratio)
+                .collect();
+        let discount = optional_unique(disc_vals?, &format!("quote line {lid:X} discount"))?
+            .unwrap_or_else(|| Ratio::from_integer(0));
+        let tax_vals: Result<Vec<_>> =
+            find!(t: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ tax_rate: ?t }]))
+                .map(decode_ratio)
+                .collect();
+        let tr = one_unique(tax_vals?, &format!("quote line {lid:X} tax_rate"))?;
+        let factor = quantity * (Ratio::from_integer(1) - discount);
+        let net_exact = unit_price
+            .checked_mul_ratio(factor)
+            .map_err(|e| anyhow::anyhow!("quote line {lid:X} net overflow: {e:?}"))?;
+        out.push(StoredQuoteLine {
+            id: lid,
+            position: pos,
+            description: desc,
+            mode,
+            quantity,
+            unit,
+            unit_price,
+            discount,
+            tax_rate: tr,
+            net_exact,
+        });
+    }
+    out.sort_by_key(|l| (l.position, l.id));
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+struct StoredTimeEntry {
+    id: Id,
+    service_date: CivilDate,
+    hours: Ratio<i128>,
+    billable: bool,
+    hourly_rate: Option<Amount<Euro>>,
+    quote_line: Option<Id>,
+    performer: Option<Id>,
+    note: String,
+    active: bool,
+}
+
+fn read_time_entry(
+    facts: &TribleSet,
+    reader: &FacultySnapshot,
+    tid: Id,
+) -> Result<StoredTimeEntry> {
+    let _proj = one_unique(
+        find!(p: Id, pattern!(facts, [{ tid @ booking::project: ?p }])),
+        &format!("time entry {tid:X} project"),
+    )?;
+    let day_vals: Result<Vec<_>> =
+        find!(d: Inline<CivilDay>, pattern!(facts, [{ tid @ civil_date: ?d }]))
+            .map(|v| {
+                CivilDate::try_from_inline(&v)
+                    .map_err(|e| anyhow::anyhow!("decode time entry {tid:X} civil_date: {e:?}"))
+            })
+            .collect();
+    let service_date = one_unique(day_vals?, &format!("time entry {tid:X} service_date"))?;
+    let hrs_vals: Result<Vec<_>> =
+        find!(h: Inline<inlineencodings::R256BE>, pattern!(facts, [{ tid @ booking::quantity: ?h }]))
+            .map(decode_ratio)
+            .collect();
+    let hours = one_unique(hrs_vals?, &format!("time entry {tid:X} hours"))?;
+    let billable = one_unique(
+        find!(b: bool, pattern!(facts, [{ tid @ booking::billable: ?b }])),
+        &format!("time entry {tid:X} billable"),
+    )?;
+    let rate_vals: Result<Vec<_>> =
+        find!(r: Inline<Currency<Euro>>, pattern!(facts, [{ tid @ booking::unit_price: ?r }]))
+            .map(decode_eur)
+            .collect();
+    let hourly_rate = optional_unique(rate_vals?, &format!("time entry {tid:X} hourly_rate"))?;
+    let qline = optional_unique(
+        find!(ql: Id, pattern!(facts, [{ tid @ quote_line: ?ql }])),
+        &format!("time entry {tid:X} quote_line"),
+    )?;
+    let perf = optional_unique(
+        find!(p: Id, pattern!(facts, [{ tid @ performer: ?p }])),
+        &format!("time entry {tid:X} performer"),
+    )?;
+    let note = one_unique(
+        text_values(facts, reader, tid, &booking::note)?,
+        &format!("time entry {tid:X} note"),
+    )?;
+    let active = !is_superseded(facts, tid, KIND_TIME_RECORD);
+    Ok(StoredTimeEntry {
+        id: tid,
+        service_date,
+        hours,
+        billable,
+        hourly_rate,
+        quote_line: qline,
+        performer: perf,
+        note,
+        active,
+    })
+}
+
+fn active_drafts_referencing_time(
+    facts: &TribleSet,
+    project_id: Id,
+    ignored_drafts: &BTreeSet<Id>,
+) -> BTreeMap<Id, Vec<Id>> {
+    let mut map: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    let drafts: Vec<Id> = find!(
+        d: Id,
+        pattern!(facts, [{ ?d @ metadata::tag: KIND_INVOICE_DRAFT, sales::project: project_id }])
+    )
+    .collect();
+    for d in drafts {
+        if ignored_drafts.contains(&d) || is_superseded(facts, d, KIND_INVOICE_DRAFT) {
+            continue;
+        }
+        for tid in find!(t: Id, pattern!(facts, [{ d @ draft_source_time: ?t }])) {
+            let entry = map.entry(tid).or_default();
+            if !entry.contains(&d) {
+                entry.push(d);
+            }
+        }
+    }
+    for v in map.values_mut() {
+        v.sort();
+    }
+    map
+}
+
+fn read_draft_view(
+    facts: &TribleSet,
+    reader: &FacultySnapshot,
+    draft_id: Id,
+    project_id: Id,
+    all_project_time: &[StoredTimeEntry],
+    active_draft_map: &BTreeMap<Id, Vec<Id>>,
+) -> Result<InvoiceDraftView> {
+    let draft_day_vals: Result<Vec<_>> =
+        find!(d: Inline<CivilDay>, pattern!(facts, [{ draft_id @ civil_date: ?d }]))
+            .map(|v| {
+                CivilDate::try_from_inline(&v)
+                    .map_err(|e| anyhow::anyhow!("decode draft {draft_id:X} civil_date: {e:?}"))
+            })
+            .collect();
+    let draft_date = one_unique(draft_day_vals?, &format!("draft {draft_id:X} date"))?;
+    let label = optional_unique(
+        text_values(facts, reader, draft_id, &draft_label)?,
+        &format!("draft {draft_id:X} draft_label"),
+    )?;
+    let src_quote = optional_unique(
+        find!(q: Id, pattern!(facts, [{ draft_id @ draft_source_quote: ?q }])),
+        &format!("draft {draft_id:X} source_quote"),
+    )?;
+    let mut line_ids: Vec<Id> = find!(
+        lid: Id,
+        pattern!(facts, [{ ?lid @ metadata::tag: KIND_DRAFT_LINE, line::document: draft_id }])
+    )
+    .collect();
+    line_ids.sort();
+    line_ids.dedup();
+
+    let mut raw_lines = Vec::new();
+    let mut rate_nets = Vec::new();
+    for lid in line_ids {
+        let pos = one_unique(
+            find!(p: i128, pattern!(facts, [{ lid @ revolver::position: ?p }])),
+            &format!("draft line {lid:X} position"),
+        )?;
+        let desc = one_unique(
+            text_values(facts, reader, lid, &line::description)?,
+            &format!("draft line {lid:X} description"),
+        )?;
+        let mode_id = one_unique(
+            find!(m: Id, pattern!(facts, [{ lid @ billing_mode: ?m }])),
+            &format!("draft line {lid:X} billing_mode"),
+        )?;
+        let mode = BillingMode::from_id(mode_id)?;
+        let qty_vals: Result<Vec<_>> =
+            find!(q: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::quantity: ?q }]))
+                .map(decode_ratio)
+                .collect();
+        let quantity = one_unique(qty_vals?, &format!("draft line {lid:X} quantity"))?;
+        let unit = one_unique(
+            text_values(facts, reader, lid, &unit_label)?,
+            &format!("draft line {lid:X} unit"),
+        )?;
+        let price_vals: Result<Vec<_>> =
+            find!(p: Inline<Currency<Euro>>, pattern!(facts, [{ lid @ line::unit_price: ?p }]))
+                .map(decode_eur)
+                .collect();
+        let unit_price = one_unique(price_vals?, &format!("draft line {lid:X} unit_price"))?;
+        let disc_vals: Result<Vec<_>> =
+            find!(d: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::discount: ?d }]))
+                .map(decode_ratio)
+                .collect();
+        let discount = optional_unique(disc_vals?, &format!("draft line {lid:X} discount"))?
+            .unwrap_or_else(|| Ratio::from_integer(0));
+        let tax_vals: Result<Vec<_>> =
+            find!(t: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ tax_rate: ?t }]))
+                .map(decode_ratio)
+                .collect();
+        let tr = one_unique(tax_vals?, &format!("draft line {lid:X} tax_rate"))?;
+        let net_vals: Result<Vec<_>> =
+            find!(n: Inline<Currency<Euro>>, pattern!(facts, [{ lid @ line::total: ?n }]))
+                .map(decode_eur)
+                .collect();
+        let net_exact = one_unique(net_vals?, &format!("draft line {lid:X} total"))?;
+        let qline = optional_unique(
+            find!(ql: Id, pattern!(facts, [{ lid @ quote_line: ?ql }])),
+            &format!("draft line {lid:X} quote_line"),
+        )?;
+        let mut t_ids: Vec<Id> =
+            find!(t: Id, pattern!(facts, [{ lid @ draft_source_time: ?t }])).collect();
+        t_ids.sort();
+        t_ids.dedup();
+
+        rate_nets.push((tr, net_exact));
+        raw_lines.push((
+            pos,
+            lid,
+            DraftLineView {
+                id: hex(lid),
+                position: pos,
+                description: desc,
+                billing_mode: mode,
+                quantity: format_ratio(quantity),
+                unit,
+                unit_price_eur: format_eur_exact(unit_price),
+                discount_percent: format_percent(discount),
+                tax_rate_percent: format_percent(tr),
+                net_exact_eur: format_eur_exact(net_exact),
+                net_eur: format_eur_cents(round_eur_cents(net_exact)?)?,
+                source_quote_line: qline.map(hex),
+                source_time_entries: t_ids.into_iter().map(hex).collect(),
+            },
+            qline,
+            quantity,
+            net_exact,
+        ));
+    }
+    raw_lines.sort_by_key(|(pos, lid, _, _, _, _)| (*pos, *lid));
+
+    let totals = compute_totals(&rate_nets)?;
+
+    let mut included_time: Vec<Id> =
+        find!(t: Id, pattern!(facts, [{ draft_id @ draft_source_time: ?t }])).collect();
+    included_time.sort();
+    included_time.dedup();
+    let included_set: BTreeSet<Id> = included_time.iter().copied().collect();
+
+    let mut quote_variances = Vec::new();
+    if let Some(qid) = src_quote {
+        let qlines = read_quote_lines(facts, reader, qid)?;
+        let mut billed_by_qline: BTreeMap<Id, (Ratio<i128>, Amount<Euro>)> = BTreeMap::new();
+        for (_, _, _, qline, qty, net) in &raw_lines {
+            if let Some(ql) = *qline {
+                let entry = billed_by_qline
+                    .entry(ql)
+                    .or_insert_with(|| (Ratio::from_integer(0), Amount::<Euro>::from_minor(0).unwrap()));
+                entry.0 += *qty;
+                entry.1 = entry
+                    .1
+                    .checked_add(*net)
+                    .map_err(|e| anyhow::anyhow!("variance net sum overflow: {e:?}"))?;
+            }
+        }
+        for ql in qlines {
+            if ql.mode == BillingMode::TimeAndMaterials {
+                let (draft_hrs, draft_net) = billed_by_qline
+                    .get(&ql.id)
+                    .copied()
+                    .unwrap_or_else(|| (Ratio::from_integer(0), Amount::<Euro>::from_minor(0).unwrap()));
+                quote_variances.push(QuoteVariance {
+                    quote_line: hex(ql.id),
+                    description: ql.description,
+                    planned_hours: format_ratio(ql.quantity),
+                    draft_hours: format_ratio(draft_hrs),
+                    variance_hours: format_ratio(draft_hrs - ql.quantity),
+                    quoted_net_eur: format_eur_cents(round_eur_cents(ql.net_exact)?)?,
+                    draft_net_eur: format_eur_cents(round_eur_cents(draft_net)?)?,
+                });
+            }
+        }
+    }
+
+    let mut excluded_non_billable = Vec::new();
+    let mut other_unbilled_billable = Vec::new();
+    for t in all_project_time {
+        if !t.active {
+            continue;
+        }
+        if !t.billable {
+            excluded_non_billable.push(hex(t.id));
+        } else if !included_set.contains(&t.id) && !active_draft_map.contains_key(&t.id) {
+            other_unbilled_billable.push(hex(t.id));
+        }
+    }
+
+    Ok(InvoiceDraftView {
+        draft: hex(draft_id),
+        draft_only: true,
+        official_invoice_number: None,
+        draft_label: label,
+        project: hex(project_id),
+        draft_date: draft_date.to_string(),
+        source_quote: src_quote.map(hex),
+        active: !is_superseded(facts, draft_id, KIND_INVOICE_DRAFT),
+        lines: raw_lines.into_iter().map(|(_, _, view, _, _, _)| view).collect(),
+        tax_breakdown: totals.breakdown,
+        net_exact_eur: format_eur_exact(totals.net_exact),
+        tax_exact_eur: format_eur_exact(totals.tax_exact),
+        gross_exact_eur: format_eur_exact(totals.gross_exact),
+        net_eur: format_eur_cents(totals.net_rounded)?,
+        tax_eur: format_eur_cents(totals.tax_rounded)?,
+        gross_eur: format_eur_cents(totals.gross_rounded)?,
+        rounding_delta_eur: format_eur_exact(totals.rounding_delta),
+        quote_variances,
+        included_time_entries: included_time.into_iter().map(hex).collect(),
+        excluded_non_billable_time_entries: excluded_non_billable,
+        other_unbilled_billable_time_entries: other_unbilled_billable,
+    })
+}
+
+impl Billing {
+    pub fn with_storage(storage: Storage) -> Self {
+        Self { storage }
+    }
+
+    fn handle(&self) -> Result<CollectionHandle> {
+        self.storage
+            .collection_routes()
+            .and_then(|r| r.get(&DEFAULT_SCOPE_ID))
+            .copied()
+            .context("ERP collection role is unconfigured; explicit routing is required")
+    }
+
+    fn with_view<T>(
+        &self,
+        write: bool,
+        f: impl FnOnce(
+            &mut FacultyStore,
+            &SigningKey,
+            Collection<blobencodings::SimpleArchive>,
+            &TribleSet,
+            &FacultySnapshot,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        let handle = self.handle()?;
+        self.storage.with_store(|store, signer, _| {
+            let snapshot = store.snapshot()?;
+            let collection = open_workspace_read_in(&snapshot, signer.verifying_key(), handle)?;
+            if write {
+                open_workspace_write_in(&snapshot, signer.verifying_key(), handle)?;
+            }
+            let facts = snapshot.collection(collection)?.view()?;
+            f(store, signer, collection, &facts, &snapshot)
+        })
+    }
+
+    /// Create a native project entity inside the routed ERP collection.
+    pub fn add_project(&self, input: NewProject) -> Result<ProjectAdded> {
+        ensure!(!input.title.trim().is_empty(), "project title must not be empty");
+        ensure!(
+            !input.customer_label.trim().is_empty(),
+            "customer_label must not be empty"
+        );
+        let budget = input
+            .budget_eur
+            .as_deref()
+            .map(|s| {
+                let amt = parse_eur(s)?;
+                ensure!(
+                    amt.ratio() >= Ratio::from_integer(0),
+                    "project budget must not be negative"
+                );
+                encode_eur(amt)
+            })
+            .transpose()?;
+        let id = genid();
+        let change = entity! { &id @
+            metadata::tag: KIND_PROJECT,
+            metadata::name: input.title.as_str(),
+            customer_label: input.customer_label.as_str(),
+            project::customer?: input.customer,
+            project_ref?: input.project_ref.as_deref(),
+            project::description?: input.description.as_deref(),
+            project::budget?: budget,
+            board::by: input.actor,
+        };
+        self.with_view(true, |store, signer, collection, _, _| {
+            store.commit(collection, signer, change)?;
+            Ok(ProjectAdded {
+                project: hex(id.id),
+                title: input.title,
+                customer_label: input.customer_label,
+            })
+        })
+    }
+
+    /// Record an immutable customer quote (Angebot) for an existing project.
+    pub fn add_quote(&self, input: NewQuote) -> Result<QuoteAdded> {
+        ensure!(!input.lines.is_empty(), "quote must contain at least one line");
+        let qdate = CivilDate::parse(&input.quote_date)?;
+
+        let mut parsed_lines = Vec::with_capacity(input.lines.len());
+        let mut rate_nets = Vec::with_capacity(input.lines.len());
+        for (idx, l) in input.lines.iter().enumerate() {
+            let pos = (idx + 1) as i128;
+            ensure!(
+                !l.description.trim().is_empty(),
+                "quote line {pos} description must not be empty"
+            );
+            ensure!(
+                !l.unit.trim().is_empty(),
+                "quote line {pos} unit must not be empty"
+            );
+            let qty = parse_rational(&l.quantity)
+                .with_context(|| format!("quote line {pos} quantity"))?;
+            ensure!(
+                qty > Ratio::from_integer(0),
+                "quote line {pos} quantity must be positive"
+            );
+            let unit_price = parse_eur(&l.unit_price_eur)
+                .with_context(|| format!("quote line {pos} unit_price_eur"))?;
+            ensure!(
+                unit_price.ratio() >= Ratio::from_integer(0),
+                "quote line {pos} unit_price_eur must not be negative"
+            );
+            let tr = parse_percent_proportion(&l.tax_rate_percent, "tax_rate_percent")?;
+            let disc = match l.discount_percent.as_deref() {
+                Some(d) => parse_percent_proportion(d, "discount_percent")?,
+                None => Ratio::from_integer(0),
+            };
+            let net_exact = unit_price
+                .checked_mul_ratio(qty * (Ratio::from_integer(1) - disc))
+                .map_err(|e| anyhow::anyhow!("quote line {pos} net overflow: {e:?}"))?;
+            rate_nets.push((tr, net_exact));
+            parsed_lines.push((pos, l, qty, unit_price, disc, tr, net_exact));
+        }
+
+        let totals = compute_totals(&rate_nets)?;
+        let quote_id = genid();
+        let mut change = entity! { &quote_id @
+            metadata::tag: KIND_QUOTE,
+            sales::project: input.project,
+            civil_date: &qdate,
+            metadata::name?: input.label.as_deref(),
+            sales::net_total: encode_eur(totals.net_exact)?,
+            sales::tax_total: encode_eur(totals.tax_exact)?,
+            sales::gross_total: encode_eur(totals.gross_exact)?,
+            board::by: input.actor,
+            metadata::supersedes*: input.supersedes.iter(),
+        };
+
+        let mut line_views = Vec::with_capacity(parsed_lines.len());
+        for (pos, l, qty, unit_price, disc, tr, net_exact) in parsed_lines {
+            let lid = genid();
+            change += entity! { &lid @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: quote_id.id,
+                revolver::position: pos,
+                line::description: l.description.as_str(),
+                billing_mode: l.billing_mode.id(),
+                line::quantity: qty,
+                unit_label: l.unit.as_str(),
+                line::unit_price: encode_eur(unit_price)?,
+                line::discount: disc,
+                tax_rate: tr,
+                line::total: encode_eur(net_exact)?,
+                board::by: input.actor,
+            };
+            line_views.push(QuoteLineView {
+                id: hex(lid.id),
+                position: pos,
+                description: l.description.clone(),
+                billing_mode: l.billing_mode,
+                quantity: format_ratio(qty),
+                unit: l.unit.clone(),
+                unit_price_eur: format_eur_exact(unit_price),
+                discount_percent: format_percent(disc),
+                tax_rate_percent: format_percent(tr),
+                net_exact_eur: format_eur_exact(net_exact),
+                net_eur: format_eur_cents(round_eur_cents(net_exact)?)?,
+            });
+        }
+
+        self.with_view(true, |store, signer, collection, facts, _| {
+            ensure!(
+                exists!(pattern!(facts, [{ input.project @ metadata::tag: KIND_PROJECT }])),
+                "unknown project {:X}",
+                input.project
+            );
+            for prev in &input.supersedes {
+                ensure!(
+                    exists!(pattern!(facts, [{ prev @ metadata::tag: KIND_QUOTE, sales::project: input.project }])),
+                    "superseded quote {:X} does not belong to project {:X}",
+                    prev,
+                    input.project
+                );
+            }
+            store.commit(collection, signer, change)?;
+            Ok(QuoteAdded {
+                quote: hex(quote_id.id),
+                project: hex(input.project),
+                quote_date: qdate.to_string(),
+                lines: line_views,
+                net_exact_eur: format_eur_exact(totals.net_exact),
+                tax_exact_eur: format_eur_exact(totals.tax_exact),
+                gross_exact_eur: format_eur_exact(totals.gross_exact),
+                net_eur: format_eur_cents(totals.net_rounded)?,
+                tax_eur: format_eur_cents(totals.tax_rounded)?,
+                gross_eur: format_eur_cents(totals.gross_rounded)?,
+                tax_breakdown: totals.breakdown,
+            })
+        })
+    }
+
+    /// Book one immutable time entry against an existing project (and optional quote line).
+    pub fn add_time(&self, input: NewTimeEntry) -> Result<TimeAdded> {
+        let day = CivilDate::parse(&input.service_date)?;
+        let hours = parse_rational(&input.hours).context("invalid time hours")?;
+        ensure!(
+            hours > Ratio::from_integer(0),
+            "time entry hours must be positive"
+        );
+        ensure!(!input.note.trim().is_empty(), "time entry note must not be empty");
+        let rate_amt = input
+            .hourly_rate_eur
+            .as_deref()
+            .map(|s| {
+                let a = parse_eur(s)?;
+                ensure!(
+                    a.ratio() >= Ratio::from_integer(0),
+                    "hourly_rate_eur must not be negative"
+                );
+                Ok::<_, anyhow::Error>(a)
+            })
+            .transpose()?;
+        let rate_enc = rate_amt.map(encode_eur).transpose()?;
+
+        let tid = genid();
+        let change = entity! { &tid @
+            metadata::tag: KIND_TIME_RECORD,
+            booking::project: input.project,
+            civil_date: &day,
+            booking::quantity: hours,
+            booking::billable: input.billable,
+            booking::unit_price?: rate_enc,
+            quote_line?: input.quote_line,
+            performer: input.performer,
+            booking::note: input.note.as_str(),
+            board::by: input.actor,
+            metadata::supersedes*: input.supersedes.iter(),
+        };
+
+        self.with_view(true, |store, signer, collection, facts, _| {
+            ensure!(
+                exists!(pattern!(facts, [{ input.project @ metadata::tag: KIND_PROJECT }])),
+                "unknown project {:X}",
+                input.project
+            );
+            if let Some(ql) = input.quote_line {
+                ensure!(
+                    exists!(pattern!(facts, [
+                        { ql @ metadata::tag: KIND_QUOTE_LINE, line::document: _?q },
+                        { _?q @ metadata::tag: KIND_QUOTE, sales::project: input.project },
+                    ])),
+                    "quote line {:X} does not belong to a quote of project {:X}",
+                    ql,
+                    input.project
+                );
+            }
+            for prev in &input.supersedes {
+                ensure!(
+                    exists!(pattern!(facts, [{ prev @ metadata::tag: KIND_TIME_RECORD, booking::project: input.project }])),
+                    "superseded time entry {:X} does not belong to project {:X}",
+                    prev,
+                    input.project
+                );
+            }
+            store.commit(collection, signer, change)?;
+            Ok(TimeAdded {
+                time_entry: hex(tid.id),
+                project: hex(input.project),
+                quote_line: input.quote_line.map(hex),
+                service_date: day.to_string(),
+                hours: format_ratio(hours),
+                billable: input.billable,
+                hourly_rate_eur: rate_amt.map(format_eur_exact),
+            })
+        })
+    }
+
+    /// Compute and persist an immutable draft-only customer invoice for a project.
+    /// Never assigns an official sequential invoice number.
+    pub fn create_invoice_draft(&self, input: NewInvoiceDraft) -> Result<InvoiceDraftView> {
+        let draft_day = CivilDate::parse(&input.draft_date)?;
+        let default_tax_rate = input
+            .default_tax_rate_percent
+            .as_deref()
+            .map(|s| parse_percent_proportion(s, "default_tax_rate_percent"))
+            .transpose()?;
+
+        self.with_view(true, |store, signer, collection, facts, reader| {
+            ensure!(
+                exists!(pattern!(facts, [{ input.project @ metadata::tag: KIND_PROJECT }])),
+                "unknown project {:X}",
+                input.project
+            );
+            for prev in &input.supersedes {
+                ensure!(
+                    exists!(pattern!(facts, [{ prev @ metadata::tag: KIND_INVOICE_DRAFT, sales::project: input.project }])),
+                    "superseded draft {:X} does not belong to project {:X}",
+                    prev,
+                    input.project
+                );
+            }
+
+            let quote_lines_by_id: BTreeMap<Id, StoredQuoteLine>;
+            let ordered_quote_lines: Vec<StoredQuoteLine>;
+            if let Some(qid) = input.quote {
+                ensure!(
+                    exists!(pattern!(facts, [{ qid @ metadata::tag: KIND_QUOTE, sales::project: input.project }])),
+                    "quote {:X} does not belong to project {:X}",
+                    qid,
+                    input.project
+                );
+                ordered_quote_lines = read_quote_lines(facts, reader, qid)?;
+                quote_lines_by_id = ordered_quote_lines
+                    .iter()
+                    .map(|ql| (ql.id, ql.clone()))
+                    .collect();
+            } else {
+                ensure!(
+                    !input.include_fixed_quote_lines,
+                    "include_fixed_quote_lines=true requires an explicit quote id"
+                );
+                ordered_quote_lines = Vec::new();
+                quote_lines_by_id = BTreeMap::new();
+            }
+
+            let mut all_tids: Vec<Id> = find!(
+                t: Id,
+                pattern!(facts, [{ ?t @ metadata::tag: KIND_TIME_RECORD, booking::project: input.project }])
+            )
+            .collect();
+            all_tids.sort();
+            all_tids.dedup();
+            let mut all_time = Vec::with_capacity(all_tids.len());
+            let mut time_by_id = BTreeMap::new();
+            for tid in all_tids {
+                let rec = read_time_entry(facts, reader, tid)?;
+                time_by_id.insert(tid, rec.clone());
+                all_time.push(rec);
+            }
+
+            let superseded_set: BTreeSet<Id> = input.supersedes.iter().copied().collect();
+            let already_drafted =
+                active_drafts_referencing_time(facts, input.project, &superseded_set);
+
+            let selected_time_ids: Vec<Id> = match &input.time_entries {
+                Some(explicit) => {
+                    let mut seen = BTreeSet::new();
+                    let mut list = Vec::with_capacity(explicit.len());
+                    for &tid in explicit {
+                        ensure!(seen.insert(tid), "duplicate time entry {:X} in selection", tid);
+                        let rec = time_by_id.get(&tid).with_context(|| {
+                            format!(
+                                "time entry {:X} does not belong to project {:X}",
+                                tid, input.project
+                            )
+                        })?;
+                        ensure!(rec.active, "time entry {:X} has been superseded", tid);
+                        ensure!(
+                            rec.billable,
+                            "time entry {:X} is marked non-billable and cannot be billed",
+                            tid
+                        );
+                        if let Some(existing) = already_drafted.get(&tid) {
+                            let existing_hex: Vec<String> = existing.iter().map(|d| hex(*d)).collect();
+                            bail!(
+                                "time entry {:X} is already included in active draft(s) {}; supersede those draft(s) to re-draft",
+                                tid,
+                                existing_hex.join(", ")
+                            );
+                        }
+                        list.push(tid);
+                    }
+                    list
+                }
+                None => all_time
+                    .iter()
+                    .filter(|t| t.active && t.billable && !already_drafted.contains_key(&t.id))
+                    .map(|t| t.id)
+                    .collect(),
+            };
+
+            // Build draft lines: first fixed quote positions (if requested), then grouped billable time.
+            struct DraftLineSpec {
+                description: String,
+                mode: BillingMode,
+                quantity: Ratio<i128>,
+                unit: String,
+                unit_price: Amount<Euro>,
+                discount: Ratio<i128>,
+                tax_rate: Ratio<i128>,
+                net_exact: Amount<Euro>,
+                source_quote_line: Option<Id>,
+                source_time_entries: Vec<Id>,
+            }
+            let mut specs: Vec<DraftLineSpec> = Vec::new();
+
+            if input.include_fixed_quote_lines {
+                for ql in &ordered_quote_lines {
+                    if ql.mode == BillingMode::Fixed {
+                        specs.push(DraftLineSpec {
+                            description: ql.description.clone(),
+                            mode: BillingMode::Fixed,
+                            quantity: ql.quantity,
+                            unit: ql.unit.clone(),
+                            unit_price: ql.unit_price,
+                            discount: ql.discount,
+                            tax_rate: ql.tax_rate,
+                            net_exact: ql.net_exact,
+                            source_quote_line: Some(ql.id),
+                            source_time_entries: Vec::new(),
+                        });
+                    }
+                }
+            }
+
+            // Group selected billable time entries by (quote_line, resolved_unit_price, tax_rate, discount, description, unit).
+            type TimeGroupKey = (
+                Option<i128>, // quote line position for deterministic ordering
+                Option<Id>,
+                Ratio<i128>, // unit price
+                Ratio<i128>, // tax rate
+                Ratio<i128>, // discount
+                String,      // description
+                String,      // unit
+            );
+            let mut time_groups: BTreeMap<TimeGroupKey, (Ratio<i128>, Vec<Id>)> = BTreeMap::new();
+
+            for tid in &selected_time_ids {
+                let rec = &time_by_id[tid];
+                let linked_ql: Option<StoredQuoteLine> = match rec.quote_line {
+                    Some(ql_id) => {
+                        if let Some(ql) = quote_lines_by_id.get(&ql_id) {
+                            Some(ql.clone())
+                        } else {
+                            // Allow time linked to another quote revision of the same project if resolvable unambiguously.
+                            let parent_quote = one_unique(
+                                find!(q: Id, pattern!(facts, [
+                                    { ql_id @ metadata::tag: KIND_QUOTE_LINE, line::document: ?q },
+                                    { ?q @ metadata::tag: KIND_QUOTE, sales::project: input.project },
+                                ])),
+                                &format!("quote for quote_line {ql_id:X}"),
+                            )?;
+                            let lines = read_quote_lines(facts, reader, parent_quote)?;
+                            lines.into_iter().find(|l| l.id == ql_id)
+                        }
+                    }
+                    None => None,
+                };
+
+                let (pos_ord, unit_price, tax_r, discount, desc, unit) = if let Some(ql) = linked_ql {
+                    ensure!(
+                        ql.mode == BillingMode::TimeAndMaterials,
+                        "time entry {:X} links to fixed-price quote line {:X}; bill fixed lines separately or link to a time_and_materials line",
+                        tid,
+                        ql.id
+                    );
+                    let rate = rec.hourly_rate.unwrap_or(ql.unit_price);
+                    (
+                        Some(ql.position),
+                        rate,
+                        ql.tax_rate,
+                        ql.discount,
+                        ql.description,
+                        ql.unit,
+                    )
+                } else {
+                    let rate = rec.hourly_rate.with_context(|| {
+                        format!(
+                            "time entry {:X} has no quote_line and no explicit hourly_rate_eur; refusing to guess rate",
+                            tid
+                        )
+                    })?;
+                    let tr = default_tax_rate.with_context(|| {
+                        format!(
+                            "time entry {:X} has no quote_line and no default_tax_rate_percent was supplied; refusing to guess VAT rate",
+                            tid
+                        )
+                    })?;
+                    (
+                        None,
+                        rate,
+                        tr,
+                        Ratio::from_integer(0),
+                        rec.note.clone(),
+                        "Std.".to_owned(),
+                    )
+                };
+
+                let key = (
+                    pos_ord,
+                    rec.quote_line,
+                    unit_price.ratio(),
+                    tax_r,
+                    discount,
+                    desc,
+                    unit,
+                );
+                let entry = time_groups
+                    .entry(key)
+                    .or_insert_with(|| (Ratio::from_integer(0), Vec::new()));
+                entry.0 += rec.hours;
+                entry.1.push(*tid);
+            }
+
+            for ((_, qline_id, price_r, tax_r, disc, desc, unit), (hours, mut tids)) in time_groups {
+                tids.sort();
+                let unit_price = Amount::<Euro>::from_ratio(price_r);
+                let net_exact = unit_price
+                    .checked_mul_ratio(hours * (Ratio::from_integer(1) - disc))
+                    .map_err(|e| anyhow::anyhow!("draft time line net overflow: {e:?}"))?;
+                specs.push(DraftLineSpec {
+                    description: desc,
+                    mode: BillingMode::TimeAndMaterials,
+                    quantity: hours,
+                    unit,
+                    unit_price,
+                    discount: disc,
+                    tax_rate: tax_r,
+                    net_exact,
+                    source_quote_line: qline_id,
+                    source_time_entries: tids,
+                });
+            }
+
+            ensure!(
+                !specs.is_empty(),
+                "invoice draft has zero billable lines (no fixed quote lines and no unbilled billable time entries)"
+            );
+
+            let rate_nets: Vec<(Ratio<i128>, Amount<Euro>)> =
+                specs.iter().map(|s| (s.tax_rate, s.net_exact)).collect();
+            let totals = compute_totals(&rate_nets)?;
+
+            let draft_id = genid();
+            let mut change = entity! { &draft_id @
+                metadata::tag: KIND_INVOICE_DRAFT,
+                sales::project: input.project,
+                civil_date: &draft_day,
+                draft_label?: input.draft_label.as_deref(),
+                draft_source_quote?: input.quote,
+                draft_source_time*: selected_time_ids.iter(),
+                sales::net_total: encode_eur(totals.net_exact)?,
+                sales::tax_total: encode_eur(totals.tax_exact)?,
+                sales::gross_total: encode_eur(totals.gross_exact)?,
+                board::by: input.actor,
+                metadata::supersedes*: input.supersedes.iter(),
+            };
+
+            for (idx, s) in specs.iter().enumerate() {
+                let lid = genid();
+                let pos = (idx + 1) as i128;
+                change += entity! { &lid @
+                    metadata::tag: KIND_DRAFT_LINE,
+                    line::document: draft_id.id,
+                    revolver::position: pos,
+                    line::description: s.description.as_str(),
+                    billing_mode: s.mode.id(),
+                    line::quantity: s.quantity,
+                    unit_label: s.unit.as_str(),
+                    line::unit_price: encode_eur(s.unit_price)?,
+                    line::discount: s.discount,
+                    tax_rate: s.tax_rate,
+                    line::total: encode_eur(s.net_exact)?,
+                    quote_line?: s.source_quote_line,
+                    draft_source_time*: s.source_time_entries.iter(),
+                    board::by: input.actor,
+                };
+            }
+
+            store.commit(collection, signer, change)?;
+
+            // Re-read from a fresh snapshot so the returned view is strictly projected
+            // from committed pile facts (zero drift between write and read).
+            let fresh_snapshot = store.snapshot()?;
+            let fresh_facts = fresh_snapshot.collection(collection)?.view()?;
+            let fresh_draft_map =
+                active_drafts_referencing_time(&fresh_facts, input.project, &BTreeSet::new());
+            read_draft_view(
+                &fresh_facts,
+                &fresh_snapshot,
+                draft_id.id,
+                input.project,
+                &all_time,
+                &fresh_draft_map,
+            )
+        })
+    }
+
+    /// Read-only project summary: quotes, booked time entries, unbilled hours,
+    /// and draft-only customer invoices with full provenance. Performs zero writes.
+    pub fn project_summary(&self, project_id: Id) -> Result<ProjectSummary> {
+        self.with_view(false, |_, _, _, facts, reader| {
+            ensure!(
+                exists!(pattern!(facts, [{ project_id @ metadata::tag: KIND_PROJECT }])),
+                "unknown project {:X}",
+                project_id
+            );
+            let titles = text_values(facts, reader, project_id, &metadata::name)?;
+            let customer_labels = text_values(facts, reader, project_id, &customer_label)?;
+            let project_refs = text_values(facts, reader, project_id, &project_ref)?;
+            let mut budgets = Vec::new();
+            for b in find!(v: Inline<Currency<Euro>>, pattern!(facts, [{ project_id @ project::budget: ?v }])) {
+                budgets.push(format_eur_exact(decode_eur(b)?));
+            }
+            budgets.sort();
+            budgets.dedup();
+
+            // Quotes
+            let mut qids: Vec<Id> = find!(
+                q: Id,
+                pattern!(facts, [{ ?q @ metadata::tag: KIND_QUOTE, sales::project: project_id }])
+            )
+            .collect();
+            qids.sort();
+            qids.dedup();
+            let mut quotes = Vec::with_capacity(qids.len());
+            for qid in qids {
+                let qdate_vals: Result<Vec<_>> =
+                    find!(d: Inline<CivilDay>, pattern!(facts, [{ qid @ civil_date: ?d }]))
+                        .map(|v| {
+                            CivilDate::try_from_inline(&v)
+                                .map_err(|e| anyhow::anyhow!("decode quote {qid:X} date: {e:?}"))
+                        })
+                        .collect();
+                let qdate = one_unique(qdate_vals?, &format!("quote {qid:X} date"))?;
+                let label = optional_unique(
+                    text_values(facts, reader, qid, &metadata::name)?,
+                    &format!("quote {qid:X} label"),
+                )?;
+                let qlines = read_quote_lines(facts, reader, qid)?;
+                let rate_nets: Vec<_> = qlines.iter().map(|l| (l.tax_rate, l.net_exact)).collect();
+                let totals = compute_totals(&rate_nets)?;
+                let line_views = qlines
+                    .into_iter()
+                    .map(|l| {
+                        Ok(QuoteLineView {
+                            id: hex(l.id),
+                            position: l.position,
+                            description: l.description,
+                            billing_mode: l.mode,
+                            quantity: format_ratio(l.quantity),
+                            unit: l.unit,
+                            unit_price_eur: format_eur_exact(l.unit_price),
+                            discount_percent: format_percent(l.discount),
+                            tax_rate_percent: format_percent(l.tax_rate),
+                            net_exact_eur: format_eur_exact(l.net_exact),
+                            net_eur: format_eur_cents(round_eur_cents(l.net_exact)?)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                quotes.push(QuoteSummary {
+                    id: hex(qid),
+                    quote_date: qdate.to_string(),
+                    label,
+                    active: !is_superseded(facts, qid, KIND_QUOTE),
+                    lines: line_views,
+                    net_eur: format_eur_cents(totals.net_rounded)?,
+                    tax_eur: format_eur_cents(totals.tax_rounded)?,
+                    gross_eur: format_eur_cents(totals.gross_rounded)?,
+                });
+            }
+            quotes.sort_by(|a, b| (&a.quote_date, &a.id).cmp(&(&b.quote_date, &b.id)));
+
+            // Time entries
+            let mut tids: Vec<Id> = find!(
+                t: Id,
+                pattern!(facts, [{ ?t @ metadata::tag: KIND_TIME_RECORD, booking::project: project_id }])
+            )
+            .collect();
+            tids.sort();
+            tids.dedup();
+            let mut all_time = Vec::with_capacity(tids.len());
+            for tid in tids {
+                all_time.push(read_time_entry(facts, reader, tid)?);
+            }
+            all_time.sort_by(|a, b| (&a.service_date, a.id).cmp(&(&b.service_date, b.id)));
+
+            let active_draft_map =
+                active_drafts_referencing_time(facts, project_id, &BTreeSet::new());
+            let mut billable_hours = Ratio::from_integer(0);
+            let mut non_billable_hours = Ratio::from_integer(0);
+            let mut unbilled_billable_hours = Ratio::from_integer(0);
+
+            let time_entries: Vec<TimeSummary> = all_time
+                .iter()
+                .map(|t| {
+                    let drafted_in = active_draft_map
+                        .get(&t.id)
+                        .map(|v| v.iter().map(|d| hex(*d)).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    if t.active {
+                        if t.billable {
+                            billable_hours += t.hours;
+                            if drafted_in.is_empty() {
+                                unbilled_billable_hours += t.hours;
+                            }
+                        } else {
+                            non_billable_hours += t.hours;
+                        }
+                    }
+                    TimeSummary {
+                        id: hex(t.id),
+                        service_date: t.service_date.to_string(),
+                        hours: format_ratio(t.hours),
+                        billable: t.billable,
+                        active: t.active,
+                        drafted_in,
+                        quote_line: t.quote_line.map(hex),
+                        hourly_rate_eur: t.hourly_rate.map(format_eur_exact),
+                        performer: t.performer.map(hex),
+                        note: t.note.clone(),
+                    }
+                })
+                .collect();
+
+            // Drafts
+            let mut dids: Vec<Id> = find!(
+                d: Id,
+                pattern!(facts, [{ ?d @ metadata::tag: KIND_INVOICE_DRAFT, sales::project: project_id }])
+            )
+            .collect();
+            dids.sort();
+            dids.dedup();
+            let mut drafts = Vec::with_capacity(dids.len());
+            for did in dids {
+                drafts.push(read_draft_view(
+                    facts,
+                    reader,
+                    did,
+                    project_id,
+                    &all_time,
+                    &active_draft_map,
+                )?);
+            }
+            drafts.sort_by(|a, b| (&a.draft_date, &a.draft).cmp(&(&b.draft_date, &b.draft)));
+
+            Ok(ProjectSummary {
+                project: hex(project_id),
+                titles,
+                customer_labels,
+                project_refs,
+                budgets_eur: budgets,
+                quotes,
+                time_entries,
+                billable_hours_active: format_ratio(billable_hours),
+                non_billable_hours_active: format_ratio(non_billable_hours),
+                unbilled_billable_hours_active: format_ratio(unbilled_billable_hours),
+                drafts,
+            })
+        })
+    }
+}

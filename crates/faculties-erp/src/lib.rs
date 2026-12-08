@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod amex;
+pub mod billing;
 pub mod bookkeeping;
 pub mod cli;
 pub mod datev;

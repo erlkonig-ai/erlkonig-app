@@ -4,6 +4,7 @@
 
 use super::{original_content, schema, AccountMapping, Bookkeeping, InvoiceOriginal, Migration};
 use crate::amex::Month;
+use crate::billing::{Billing, NewInvoiceDraft, NewProject, NewQuote, NewQuoteLine, NewTimeEntry};
 use anybytes::Bytes;
 use anyhow::{bail, Result};
 use faculties::files::operations::Files;
@@ -16,6 +17,7 @@ use triblespace::prelude::Id;
 
 pub struct Erp {
     operations: Bookkeeping,
+    billing: Billing,
     files: Files,
 }
 impl Erp {
@@ -24,6 +26,7 @@ impl Erp {
     pub fn with_storage(storage: Storage) -> Self {
         Self {
             files: Files::with_storage(storage.clone()),
+            billing: Billing::with_storage(storage.clone()),
             operations: Bookkeeping::with_storage(storage),
         }
     }
@@ -37,6 +40,11 @@ const TOOLS: &[Tool] = &[
     Tool { name: "erp_review", description: "Read selected-month transactions once each, with correlated semantic observation alternatives and original source evidence; unmigrated legacy rows are marked legacy. When any observation falls in the month all its alternatives are shown, never selected or summed. Claim values/authors are sets; migration provenance and original decisions are separate. Late mapped legacy decisions remain visible without writes. Invoice candidates match an observed signed EUR amount, not a judgment of identity or purpose; equal USD is not a candidate. Empty purposes means unresolved. Review performs no writes.", input_schema: r#"{"type":"object","properties":{"month":{"type":"string","description":"YYYY-MM"}},"required":["month"],"additionalProperties":false}"# },
     Tool { name: "erp_classify", description: "Assert whole-company or whole-private purpose of an activity OR invoice, with explicit actor and reason. No split expense and no inference from payment. Opposing claims remain visible unless explicitly superseded; supersedes names only this subject's known purpose claims.", input_schema: r#"{"type":"object","properties":{"subject":{"type":"string"},"purpose":{"type":"string","enum":["company","private"]},"actor":{"type":"string"},"note":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["subject","purpose","actor","note"],"additionalProperties":false}"# },
     Tool { name: "erp_match", description: "Explicitly associate one card activity with an invoice, with actor and reason. This is documentary matching, not allocation, tax, expense purpose, or settlement. Conflicting matches stay visible unless their known claim ids are explicitly superseded.", input_schema: r#"{"type":"object","properties":{"activity":{"type":"string"},"invoice":{"type":"string"},"actor":{"type":"string"},"note":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["activity","invoice","actor","note"],"additionalProperties":false}"# },
+    Tool { name: "erp_project_add", description: "Create an agency project in the routed ERP collection. Opaque identity independent of labels. Supply title, customer_label, actor (32-hex persona id), and optional customer id, project_ref, description, and exact budget_eur.", input_schema: r#"{"type":"object","properties":{"title":{"type":"string"},"customer_label":{"type":"string"},"customer":{"type":"string"},"project_ref":{"type":"string"},"description":{"type":"string"},"budget_eur":{"type":"string"},"actor":{"type":"string"}},"required":["title","customer_label","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_quote_add", description: "Record an immutable customer quote (Angebot) for an existing project with exact rational quantities, EUR unit prices, VAT percentages, optional discounts, and billing_mode (fixed or time_and_materials). Use supersedes for a revised quote without rewriting prior revisions.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"quote_date":{"type":"string","description":"YYYY-MM-DD"},"label":{"type":"string"},"lines":{"type":"array","minItems":1,"items":{"type":"object","properties":{"description":{"type":"string"},"billing_mode":{"type":"string","enum":["fixed","time_and_materials"]},"quantity":{"type":"string"},"unit":{"type":"string"},"unit_price_eur":{"type":"string"},"tax_rate_percent":{"type":"string"},"discount_percent":{"type":"string"}},"required":["description","billing_mode","quantity","unit","unit_price_eur","tax_rate_percent"],"additionalProperties":false}},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","quote_date","lines","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_time_add", description: "Record one immutable booked time entry for a project (and optional quote_line). Hours are exact rationals (e.g. '2.5' or '1/3'); civil service_date is YYYY-MM-DD; billable is explicit boolean. Performer (who did the work) is distinct from actor (who recorded it).", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"quote_line":{"type":"string"},"service_date":{"type":"string","description":"YYYY-MM-DD"},"hours":{"type":"string"},"billable":{"type":"boolean"},"hourly_rate_eur":{"type":"string"},"performer":{"type":"string"},"note":{"type":"string"},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","service_date","hours","billable","performer","note","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_invoice_draft_create", description: "Compute and persist a strictly draft-only customer invoice for a project from explicit quote and billable time entries. Never assigns an official sequential invoice number, sends to a client, or writes an accounting export. Refuses non-billable, already-drafted (unless superseded), missing-rate, missing-VAT, or contradictory values rather than guessing.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"draft_date":{"type":"string","description":"YYYY-MM-DD"},"draft_label":{"type":"string"},"quote":{"type":"string"},"include_fixed_quote_lines":{"type":"boolean","default":false},"time_entries":{"type":"array","items":{"type":"string"}},"default_tax_rate_percent":{"type":"string"},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","draft_date","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_project_summary", description: "Read-only summary of a project's quotes, booked time entries (billable vs non-billable, drafted vs unbilled), and draft-only customer invoices with full provenance and exact EUR totals. Performs no writes.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"}},"required":["project"],"additionalProperties":false}"# },
 ];
 
 #[derive(Deserialize)]
@@ -105,6 +113,11 @@ fn present_mappings<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<Vec<AccountMapping>>, D::Error> {
     Vec::<AccountMapping>::deserialize(d).map(Some)
 }
+fn present_strings<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Review {
@@ -129,6 +142,74 @@ struct Match {
     note: String,
     #[serde(default)]
     supersedes: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectAdd {
+    title: String,
+    customer_label: String,
+    #[serde(default, deserialize_with = "present_string")]
+    customer: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    project_ref: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    budget_eur: Option<String>,
+    actor: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuoteAdd {
+    project: String,
+    quote_date: String,
+    #[serde(default, deserialize_with = "present_string")]
+    label: Option<String>,
+    lines: Vec<NewQuoteLine>,
+    actor: String,
+    #[serde(default)]
+    supersedes: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimeAdd {
+    project: String,
+    #[serde(default, deserialize_with = "present_string")]
+    quote_line: Option<String>,
+    service_date: String,
+    hours: String,
+    billable: bool,
+    #[serde(default, deserialize_with = "present_string")]
+    hourly_rate_eur: Option<String>,
+    performer: String,
+    note: String,
+    actor: String,
+    #[serde(default)]
+    supersedes: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvoiceDraftCreate {
+    project: String,
+    draft_date: String,
+    #[serde(default, deserialize_with = "present_string")]
+    draft_label: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    quote: Option<String>,
+    #[serde(default)]
+    include_fixed_quote_lines: bool,
+    #[serde(default, deserialize_with = "present_strings")]
+    time_entries: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present_string")]
+    default_tax_rate_percent: Option<String>,
+    actor: String,
+    #[serde(default)]
+    supersedes: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectSummaryReq {
+    project: String,
 }
 
 fn id(value: &str) -> Result<Id> {
@@ -256,6 +337,75 @@ impl Faculty for Erp {
                 )?;
                 emit(out, serde_json::json!({"claim":format!("{claim:X}")}))
             }
+            "erp_project_add" => {
+                let a: ProjectAdd = decode_arguments(arguments)?;
+                emit(
+                    out,
+                    self.billing.add_project(NewProject {
+                        title: a.title,
+                        customer_label: a.customer_label,
+                        customer: a.customer.as_deref().map(id).transpose()?,
+                        project_ref: a.project_ref,
+                        description: a.description,
+                        budget_eur: a.budget_eur,
+                        actor: id(&a.actor)?,
+                    })?,
+                )
+            }
+            "erp_quote_add" => {
+                let a: QuoteAdd = decode_arguments(arguments)?;
+                emit(
+                    out,
+                    self.billing.add_quote(NewQuote {
+                        project: id(&a.project)?,
+                        quote_date: a.quote_date,
+                        label: a.label,
+                        lines: a.lines,
+                        actor: id(&a.actor)?,
+                        supersedes: ids(&a.supersedes)?,
+                    })?,
+                )
+            }
+            "erp_time_add" => {
+                let a: TimeAdd = decode_arguments(arguments)?;
+                emit(
+                    out,
+                    self.billing.add_time(NewTimeEntry {
+                        project: id(&a.project)?,
+                        quote_line: a.quote_line.as_deref().map(id).transpose()?,
+                        service_date: a.service_date,
+                        hours: a.hours,
+                        billable: a.billable,
+                        hourly_rate_eur: a.hourly_rate_eur,
+                        performer: id(&a.performer)?,
+                        note: a.note,
+                        actor: id(&a.actor)?,
+                        supersedes: ids(&a.supersedes)?,
+                    })?,
+                )
+            }
+            "erp_invoice_draft_create" => {
+                let a: InvoiceDraftCreate = decode_arguments(arguments)?;
+                let time_entries = a.time_entries.as_deref().map(ids).transpose()?;
+                emit(
+                    out,
+                    self.billing.create_invoice_draft(NewInvoiceDraft {
+                        project: id(&a.project)?,
+                        draft_date: a.draft_date,
+                        draft_label: a.draft_label,
+                        quote: a.quote.as_deref().map(id).transpose()?,
+                        include_fixed_quote_lines: a.include_fixed_quote_lines,
+                        time_entries,
+                        default_tax_rate_percent: a.default_tax_rate_percent,
+                        actor: id(&a.actor)?,
+                        supersedes: ids(&a.supersedes)?,
+                    })?,
+                )
+            }
+            "erp_project_summary" => {
+                let a: ProjectSummaryReq = decode_arguments(arguments)?;
+                emit(out, self.billing.project_summary(id(&a.project)?)?)
+            }
             _ => bail!("unknown ERP tool {name:?}"),
         }
     }
@@ -308,19 +458,35 @@ mod tests {
             Storage::shared_local("/not/a/pile".into(), Some("/not/a/key".into()))
                 .with_collections(Default::default()),
         );
-        assert_eq!(adapter.tools().len(), 7);
+        assert_eq!(adapter.tools().len(), 12);
         let mut discard = |_| Ok(());
         let mut out = Out::new(&mut discard);
-        let error = adapter
+        for (tool, body) in [
+            ("erp_review", br#"{"month":"2026-09"}"#.as_slice()),
+            (
+                "erp_project_summary",
+                br#"{"project":"00000000000000000000000000000001"}"#.as_slice(),
+            ),
+        ] {
+            let error = adapter
+                .call(tool, Bytes::from(body.to_vec()), &mut out)
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("ERP collection role is unconfigured"));
+        }
+        assert!(adapter
             .call(
-                "erp_review",
-                Bytes::from(br#"{"month":"2026-09"}"#.to_vec()),
+                "erp_invoice_draft_create",
+                Bytes::from(
+                    br#"{"project":"00000000000000000000000000000001","draft_date":"2026-11-28","time_entries":null,"actor":"00000000000000000000000000000002"}"#
+                        .to_vec(),
+                ),
                 &mut out,
             )
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("ERP collection role is unconfigured"));
+            .unwrap_err()
+            .downcast_ref::<faculties::mcp::InvalidArguments>()
+            .is_some());
         for args in [
             br#"{"month":"2026-09","unexpected":true}"#.as_slice(),
             br#"{"month":"2026-09","month":"2026-08"}"#.as_slice(),
