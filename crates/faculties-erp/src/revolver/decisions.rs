@@ -21,7 +21,7 @@
 //!   disagreement (whether on verdict, confirmed partial EUR balance, or
 //!   same-author equal-timestamp forks), never silently picking a winner.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -217,7 +217,14 @@ pub fn parse_eur_amount(text: &str) -> Result<Amount<Euro>> {
     if trimmed.is_empty() {
         bail!("EUR amount must not be empty");
     }
-    trimmed
+    let normalized = if trimmed.chars().any(char::is_whitespace)
+        || !trimmed.ends_with(|c: char| c.is_ascii_digit())
+    {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed} EUR")
+    };
+    normalized
         .parse::<Amount<Euro>>()
         .map_err(|error| anyhow!("invalid EUR amount {trimmed:?}: {error}"))
 }
@@ -329,38 +336,519 @@ impl DecisionsReport {
     }
 }
 
+fn format_utc_stamp(epoch: Epoch) -> String {
+    let (y, mo, d, h, mi, s, _) = epoch.to_gregorian_utc();
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}Z")
+}
+
+fn now_stamp() -> Result<IntervalValue> {
+    let now = Epoch::now().map_err(|error| anyhow!("read the system clock: {error}"))?;
+    (now, now)
+        .try_to_inline()
+        .map_err(|error| anyhow!("current instant is not representable: {error:?}"))
+}
+
+fn with_close_error(error: anyhow::Error, close: Result<()>) -> anyhow::Error {
+    match close {
+        Ok(()) => error,
+        Err(close) => error.context(format!("cleanup also failed: {close:#}")),
+    }
+}
+
+struct ValidatedRequest<'a> {
+    subject: Id,
+    kind: LeadKind,
+    verdict: Verdict,
+    confirmed_outstanding: Option<Amount<Euro>>,
+    author: &'a str,
+    author_id: Option<Id>,
+    informant: Option<&'a str>,
+    basis: &'a str,
+}
+
+fn validate_request(request: &DecisionRequest) -> Result<ValidatedRequest<'_>> {
+    let author = request.author.trim();
+    if author.is_empty() {
+        bail!("decision author must not be empty");
+    }
+    let basis = request.basis.trim();
+    if basis.is_empty() {
+        bail!("decision basis must not be empty");
+    }
+    let informant = match &request.informant {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("decision informant must not be blank");
+            }
+            Some(trimmed)
+        }
+    };
+    if request.verdict.lead_kind() != request.kind {
+        bail!(
+            "verdict {} does not match lead kind {}",
+            request.verdict.as_str(),
+            request.kind.as_str()
+        );
+    }
+    if let Some(amount) = request.confirmed_outstanding {
+        if request.verdict != Verdict::BalanceConfirmedOutstanding {
+            bail!("confirmed outstanding amount is only valid with balance-confirmed-outstanding");
+        }
+        if amount.ratio() <= Ratio::from_integer(0) {
+            bail!("confirmed outstanding amount must be strictly positive");
+        }
+    }
+    Ok(ValidatedRequest {
+        subject: request.subject,
+        kind: request.kind,
+        verdict: request.verdict,
+        confirmed_outstanding: request.confirmed_outstanding,
+        author,
+        author_id: request.author_id,
+        informant,
+        basis,
+    })
+}
+
 /// Record one attributed billing-lead decision in the ERP collection.
 pub fn decide(
-    _pile_path: &Path,
-    _key_path: Option<&Path>,
-    _handle: CollectionHandle,
-    _request: &DecisionRequest,
+    pile_path: &Path,
+    key_path: Option<&Path>,
+    handle: CollectionHandle,
+    request: &DecisionRequest,
 ) -> Result<DecisionReceipt> {
-    let _ = (
-        anyhow!("stub"),
-        load_signer,
-        open_collection,
-        open_pile_strict,
-        format_eur,
-        read_text,
-        Epoch::now,
+    let valid = validate_request(request)?;
+    let decided_at = match request.decided_at {
+        Some(stamp) => stamp,
+        None => now_stamp()?,
+    };
+    let signer = load_signer(pile_path, key_path)?;
+    let mut pile = open_pile_strict(pile_path)?;
+    let outcome = (|| -> Result<DecisionReceipt> {
+        let reader = pile.snapshot().context("freeze ERP pile observation")?;
+        let collection = open_collection(&reader, handle, &signer, true)?;
+        let current: TribleSet = reader
+            .collection(collection)?
+            .view()
+            .context("materialize ERP collection")?;
+
+        let existing = decisions_for_space(&current, &reader).review_for(valid.subject, valid.kind);
+        let same_author_heads: Vec<&LeadDecision> = existing
+            .latest_by_author
+            .iter()
+            .filter(|d| d.author == valid.author)
+            .collect();
+
+        let requested_ratio = valid.confirmed_outstanding.map(|a| a.ratio());
+        let requested_author_hex = valid.author_id.map(|id| format!("{id:X}"));
+        if let Some(matched) = same_author_heads.iter().find(|d| {
+            d.verdict == valid.verdict
+                && d.confirmed_outstanding_ratio == requested_ratio
+                && d.author_id == requested_author_hex
+                && d.informant.as_deref() == valid.informant
+                && d.basis == valid.basis
+                && d.decided_at_raw == Some(decided_at.raw)
+        }) {
+            return Ok(DecisionReceipt {
+                decision_id: matched.decision_id.clone(),
+                subject: format!("{:X}", valid.subject),
+                kind: valid.kind,
+                verdict: valid.verdict,
+                confirmed_outstanding_eur: valid.confirmed_outstanding.map(|a| format_eur(a.ratio())),
+                author: valid.author.to_owned(),
+                informant: valid.informant.map(str::to_owned),
+                basis: valid.basis.to_owned(),
+                superseded_same_author: Vec::new(),
+                already_recorded: true,
+            });
+        }
+
+        let mut previous_ids: Vec<Id> = Vec::with_capacity(same_author_heads.len());
+        for head in &same_author_heads {
+            if let Some(id) = Id::from_hex(&head.decision_id) {
+                previous_ids.push(id);
+            }
+        }
+        previous_ids.sort_unstable();
+        previous_ids.dedup();
+
+        let mut fragment = Fragment::empty();
+        let author_blob: TextHandle = fragment.put(valid.author.to_owned());
+        let basis_blob: TextHandle = fragment.put(valid.basis.to_owned());
+        let informant_blob: Option<TextHandle> =
+            valid.informant.map(|text| fragment.put(text.to_owned()));
+        let amount_inline = valid
+            .confirmed_outstanding
+            .map(|amount| amount.try_to_inline())
+            .transpose()
+            .map_err(|error| anyhow!("encode confirmed EUR amount: {error:?}"))?;
+
+        let decision = entity! {
+            metadata::tag: &KIND_BILLING_DECISION,
+            attrs::subject: valid.subject,
+            attrs::lead_kind: valid.kind.id(),
+            attrs::verdict: valid.verdict.id(),
+            attrs::confirmed_outstanding?: amount_inline,
+            attrs::author: author_blob,
+            attrs::author_id?: valid.author_id,
+            attrs::informant?: informant_blob,
+            attrs::basis: basis_blob,
+            metadata::created_at: decided_at,
+            metadata::supersedes*: previous_ids.clone(),
+        };
+        let decision_id = decision
+            .root()
+            .expect("billing decision entity has one intrinsic root");
+        fragment += decision;
+
+        pile.commit(collection, &signer, fragment)
+            .context("publish billing-lead decision")?;
+
+        Ok(DecisionReceipt {
+            decision_id: format!("{decision_id:X}"),
+            subject: format!("{:X}", valid.subject),
+            kind: valid.kind,
+            verdict: valid.verdict,
+            confirmed_outstanding_eur: valid.confirmed_outstanding.map(|a| format_eur(a.ratio())),
+            author: valid.author.to_owned(),
+            informant: valid.informant.map(str::to_owned),
+            basis: valid.basis.to_owned(),
+            superseded_same_author: previous_ids.into_iter().map(|id| format!("{id:X}")).collect(),
+            already_recorded: false,
+        })
+    })();
+    let closed = pile.close().context("close ERP pile");
+    match (outcome, closed) {
+        (Ok(receipt), Ok(())) => Ok(receipt),
+        (Ok(_), Err(close)) => Err(close),
+        (Err(error), closed) => Err(with_close_error(error, closed)),
+    }
+}
+
+struct ParsedDecision {
+    id: Id,
+    subject: Id,
+    kind: LeadKind,
+    verdict: Verdict,
+    confirmed_outstanding_ratio: Option<Ratio<i128>>,
+    author: String,
+    author_id: Option<Id>,
+    informant: Option<String>,
+    basis: String,
+    decided_at: Option<String>,
+    decided_at_raw: Option<[u8; 32]>,
+    supersedes: Vec<Id>,
+}
+
+fn read_text_values(
+    space: &TribleSet,
+    reader: &PileSnapshot,
+    entity: Id,
+    attr: &Attribute<inlineencodings::Handle<blobencodings::UTF8String>>,
+    label: &str,
+    errors: &mut Vec<String>,
+) -> Vec<String> {
+    let mut values = BTreeSet::new();
+    for (handle,) in find!((h: TextHandle), pattern!(space, [{ entity @ attr: ?h }])) {
+        match read_text(reader, handle) {
+            Ok(text) => {
+                let trimmed = text.trim().to_owned();
+                if trimmed.is_empty() {
+                    errors.push(format!("{label} is blank"));
+                } else {
+                    values.insert(trimmed);
+                }
+            }
+            Err(error) => {
+                errors.push(format!("{label} text blob unavailable: {error:#}"));
+            }
+        }
+    }
+    values.into_iter().collect()
+}
+
+fn parse_decision(
+    space: &TribleSet,
+    reader: &PileSnapshot,
+    id: Id,
+) -> std::result::Result<ParsedDecision, String> {
+    let mut problems = Vec::new();
+
+    let subjects: Vec<Id> = find!((s: Id), pattern!(space, [{ id @ attrs::subject: ?s }]))
+        .map(|(s,)| s)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let kind_ids: Vec<Id> = find!((k: Id), pattern!(space, [{ id @ attrs::lead_kind: ?k }]))
+        .map(|(k,)| k)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let verdict_ids: Vec<Id> = find!((v: Id), pattern!(space, [{ id @ attrs::verdict: ?v }]))
+        .map(|(v,)| v)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let authors = read_text_values(space, reader, id, &attrs::author, "author", &mut problems);
+    let bases = read_text_values(space, reader, id, &attrs::basis, "basis", &mut problems);
+    let informants = read_text_values(
+        space,
+        reader,
+        id,
+        &attrs::informant,
+        "informant",
+        &mut problems,
     );
-    bail!("billing-lead decide not yet implemented")
+
+    let author_ids: Vec<Id> = find!((a: Id), pattern!(space, [{ id @ attrs::author_id: ?a }]))
+        .map(|(a,)| a)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let amounts: Vec<Ratio<i128>> = find!(
+        (a: Amount<Euro>),
+        pattern!(space, [{ id @ attrs::confirmed_outstanding: ?a }])
+    )
+    .map(|(a,)| a.ratio())
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .collect();
+
+    let stamps: Vec<[u8; 32]> = find!(
+        (t: IntervalValue),
+        pattern!(space, [{ id @ metadata::created_at: ?t }])
+    )
+    .map(|(t,)| t.raw)
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .collect();
+
+    let supersedes: Vec<Id> = find!(
+        (old: Id),
+        pattern!(space, [{ id @ metadata::supersedes: ?old }])
+    )
+    .map(|(old,)| old)
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .collect();
+
+    if subjects.len() != 1 {
+        problems.push(format!("expected 1 subject, found {}", subjects.len()));
+    }
+    let kind = if kind_ids.len() == 1 {
+        match LeadKind::from_id(kind_ids[0]) {
+            Some(k) => Some(k),
+            None => {
+                problems.push(format!("unknown lead_kind {:X}", kind_ids[0]));
+                None
+            }
+        }
+    } else {
+        problems.push(format!("expected 1 lead_kind, found {}", kind_ids.len()));
+        None
+    };
+    let verdict = if verdict_ids.len() == 1 {
+        match Verdict::from_id(verdict_ids[0]) {
+            Some(v) => Some(v),
+            None => {
+                problems.push(format!("unknown verdict {:X}", verdict_ids[0]));
+                None
+            }
+        }
+    } else {
+        problems.push(format!("expected 1 verdict, found {}", verdict_ids.len()));
+        None
+    };
+    if let (Some(k), Some(v)) = (kind, verdict) {
+        if v.lead_kind() != k {
+            problems.push(format!(
+                "verdict {} does not match lead kind {}",
+                v.as_str(),
+                k.as_str()
+            ));
+        }
+    }
+    if authors.len() != 1 {
+        problems.push(format!("expected 1 author, found {}", authors.len()));
+    }
+    if bases.len() != 1 {
+        problems.push(format!("expected 1 basis, found {}", bases.len()));
+    }
+    if informants.len() > 1 {
+        problems.push(format!("expected at most 1 informant, found {}", informants.len()));
+    }
+    if author_ids.len() > 1 {
+        problems.push(format!("expected at most 1 author_id, found {}", author_ids.len()));
+    }
+    if amounts.len() > 1 {
+        problems.push(format!(
+            "expected at most 1 confirmed_outstanding amount, found {}",
+            amounts.len()
+        ));
+    } else if let Some(&amt) = amounts.first() {
+        if verdict != Some(Verdict::BalanceConfirmedOutstanding) {
+            problems.push("confirmed_outstanding present on non-outstanding verdict".to_owned());
+        }
+        if amt <= Ratio::from_integer(0) {
+            problems.push("confirmed_outstanding is non-positive".to_owned());
+        }
+    }
+    if stamps.len() > 1 {
+        problems.push(format!("expected at most 1 created_at, found {}", stamps.len()));
+    }
+
+    if !problems.is_empty() {
+        return Err(format!("decision {id:X}: {}", problems.join("; ")));
+    }
+
+    let (decided_at, decided_at_raw) = match stamps.first() {
+        Some(&raw) => {
+            let formatted: Option<String> = find!(
+                (pair: (Epoch, Epoch)),
+                pattern!(space, [{ id @ metadata::created_at: ?pair }])
+            )
+            .next()
+            .map(|((start, _),)| format_utc_stamp(start));
+            (formatted, Some(raw))
+        }
+        None => (None, None),
+    };
+
+    Ok(ParsedDecision {
+        id,
+        subject: subjects[0],
+        kind: kind.unwrap(),
+        verdict: verdict.unwrap(),
+        confirmed_outstanding_ratio: amounts.first().copied(),
+        author: authors[0].clone(),
+        author_id: author_ids.first().copied(),
+        informant: informants.first().cloned(),
+        basis: bases[0].clone(),
+        decided_at,
+        decided_at_raw,
+        supersedes,
+    })
 }
 
 /// Read all billing-lead decisions from a materialized ERP `TribleSet`.
-pub fn decisions_for_space(_space: &TribleSet, _reader: &PileSnapshot) -> DecisionsReport {
-    let _ = (
-        BTreeMap::<(), ()>::new(),
-        BTreeSet::<()>::new(),
-        HashMap::<(), ()>::new(),
-        HashSet::<()>::new(),
-        std::marker::PhantomData::<(TextHandle, IntervalValue)>,
-    );
+pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> DecisionsReport {
+    let mut diagnostics = Vec::new();
+    let decision_ids: Vec<Id> = find!(
+        (d: Id),
+        pattern!(space, [{ ?d @ metadata::tag: &KIND_BILLING_DECISION }])
+    )
+    .map(|(d,)| d)
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .collect();
+
+    // Group valid decisions by `(subject, kind)` -> `author` -> `Vec<ParsedDecision>`.
+    let mut by_lead: BTreeMap<(Id, LeadKind), BTreeMap<String, Vec<ParsedDecision>>> =
+        BTreeMap::new();
+    for id in decision_ids {
+        match parse_decision(space, reader, id) {
+            Ok(parsed) => {
+                by_lead
+                    .entry((parsed.subject, parsed.kind))
+                    .or_default()
+                    .entry(parsed.author.clone())
+                    .or_default()
+                    .push(parsed);
+            }
+            Err(diag) => diagnostics.push(diag),
+        }
+    }
+
+    let mut leads = Vec::new();
+    let mut conflicts = 0usize;
+
+    for ((subject, kind), by_author) in by_lead {
+        let mut latest_by_author: Vec<LeadDecision> = Vec::new();
+        for (author, entries) in by_author {
+            let same_author_ids: HashSet<Id> = entries.iter().map(|d| d.id).collect();
+            // Strictly same-author supersession only: cross-author supersedes edges
+            // are ignored so no author can overwrite another author's decision.
+            let mut superseded: HashSet<Id> = HashSet::new();
+            for entry in &entries {
+                for &old in &entry.supersedes {
+                    if old != entry.id && same_author_ids.contains(&old) {
+                        superseded.insert(old);
+                    }
+                }
+            }
+            let mut live: Vec<&ParsedDecision> = entries
+                .iter()
+                .filter(|d| !superseded.contains(&d.id))
+                .collect();
+            if live.is_empty() {
+                diagnostics.push(format!(
+                    "lead {subject:X} [{}] author {author:?}: cyclic supersedes chain; retaining all {} decisions",
+                    kind.as_str(),
+                    entries.len()
+                ));
+                live = entries.iter().collect();
+            }
+            // Among remaining non-superseded decisions by the same author, keep
+            // the newest timestamp(s) (preserving concurrent equal-time forks).
+            if let Some(newest) = live.iter().filter_map(|d| d.decided_at_raw).max() {
+                live.retain(|d| d.decided_at_raw == Some(newest));
+            }
+            live.sort_by_key(|d| d.id);
+            for d in live {
+                latest_by_author.push(LeadDecision {
+                    decision_id: format!("{:X}", d.id),
+                    subject: format!("{:X}", d.subject),
+                    kind: d.kind,
+                    verdict: d.verdict,
+                    confirmed_outstanding_eur: d.confirmed_outstanding_ratio.map(format_eur),
+                    confirmed_outstanding_ratio: d.confirmed_outstanding_ratio,
+                    author: d.author.clone(),
+                    author_id: d.author_id.map(|id| format!("{id:X}")),
+                    informant: d.informant.clone(),
+                    basis: d.basis.clone(),
+                    decided_at: d.decided_at.clone(),
+                    decided_at_raw: d.decided_at_raw,
+                });
+            }
+        }
+        latest_by_author.sort_by(|a, b| {
+            a.author
+                .cmp(&b.author)
+                .then(a.decision_id.cmp(&b.decision_id))
+        });
+
+        let outcomes: BTreeSet<(Verdict, Option<Ratio<i128>>)> = latest_by_author
+            .iter()
+            .map(|d| (d.verdict, d.confirmed_outstanding_ratio))
+            .collect();
+        let (status, agreed_verdict, agreed_confirmed_outstanding_eur) = if outcomes.len() == 1 {
+            let (v, amt) = outcomes.into_iter().next().unwrap();
+            (LeadStatus::Agreed, Some(v), amt.map(format_eur))
+        } else {
+            conflicts += 1;
+            (LeadStatus::Disagreement, None, None)
+        };
+
+        leads.push(LeadReview {
+            subject: format!("{subject:X}"),
+            kind,
+            status,
+            agreed_verdict,
+            agreed_confirmed_outstanding_eur,
+            latest_by_author,
+        });
+    }
+
+    leads.sort_by(|a, b| a.subject.cmp(&b.subject).then(a.kind.cmp(&b.kind)));
+
     DecisionsReport {
-        leads: Vec::new(),
-        conflicts: 0,
-        diagnostics: Vec::new(),
+        leads,
+        conflicts,
+        diagnostics,
     }
 }
 
@@ -835,6 +1323,13 @@ mod tests {
         let err = f.decide(&neg_amt).unwrap_err().to_string();
         assert!(err.contains("must be strictly positive"), "unexpected: {err}");
 
+        // EUR parser accepts explicit "EUR" or bare numeric figure, and refuses other currencies.
+        assert_eq!(
+            parse_eur_amount("425.50 EUR").unwrap(),
+            parse_eur_amount("425.50").unwrap()
+        );
+        assert!(parse_eur_amount("425.50 USD").is_err());
+
         // Blank author, blank basis, or whitespace-only informant must fail.
         let err = f
             .decide(&req(
@@ -919,5 +1414,46 @@ mod tests {
         let offer_review = report.review_for(good_offer, LeadKind::Offer);
         assert_eq!(offer_review.status, LeadStatus::Agreed);
         assert_eq!(offer_review.agreed_verdict, Some(Verdict::StillOpen));
+    }
+
+    #[test]
+    fn same_author_equal_timestamp_conflicting_fork_flags_disagreement() {
+        let f = Fixture::new();
+        let offer = genid().id;
+
+        // Two concurrent equal-timestamp decisions by the same author with conflicting verdicts
+        // (e.g. merged from two machines without supersedes).
+        let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+        let mut pile = open_pile_strict(&f.pile).unwrap();
+        let reader = pile.snapshot().unwrap();
+        let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+        let mut frag = Fragment::empty();
+        let a1 = frag.put("Marcel".to_owned());
+        let b1 = frag.put("client asked for revision".to_owned());
+        let b2 = frag.put("client cancelled by phone".to_owned());
+        frag += entity! {
+            metadata::tag: &KIND_BILLING_DECISION,
+            attrs::subject: offer,
+            attrs::lead_kind: LEAD_OFFER,
+            attrs::verdict: VERDICT_STILL_OPEN,
+            attrs::author: a1,
+            attrs::basis: b1,
+            metadata::created_at: at(50),
+        };
+        frag += entity! {
+            metadata::tag: &KIND_BILLING_DECISION,
+            attrs::subject: offer,
+            attrs::lead_kind: LEAD_OFFER,
+            attrs::verdict: VERDICT_DROPPED,
+            attrs::author: a1,
+            attrs::basis: b2,
+            metadata::created_at: at(50),
+        };
+        pile.commit(collection, &signer, frag).unwrap();
+        pile.close().unwrap();
+
+        let review = f.review(offer, LeadKind::Offer);
+        assert_eq!(review.status, LeadStatus::Disagreement);
+        assert_eq!(review.latest_by_author.len(), 2);
     }
 }
