@@ -649,6 +649,85 @@ struct StoredQuoteLine {
     net_exact: Amount<Euro>,
 }
 
+fn read_quote_line(
+    facts: &TribleSet,
+    reader: &FacultySnapshot,
+    lid: Id,
+    mode: TextReadMode,
+    mut diagnostics: Option<&mut Vec<String>>,
+) -> Result<StoredQuoteLine> {
+    let pos = one_unique(
+        find!(p: i128, pattern!(facts, [{ lid @ revolver::position: ?p }])),
+        &format!("quote line {lid:X} position"),
+    )?;
+    let desc = one_unique(
+        read_text_values(
+            facts,
+            reader,
+            lid,
+            &line::description,
+            mode,
+            &format!("quote line {lid:X} description"),
+            diagnostics.as_deref_mut(),
+        )?,
+        &format!("quote line {lid:X} description"),
+    )?;
+    let mode_id = one_unique(
+        find!(m: Id, pattern!(facts, [{ lid @ billing_mode: ?m }])),
+        &format!("quote line {lid:X} billing_mode"),
+    )?;
+    let line_mode = BillingMode::from_id(mode_id)?;
+    let qty_vals: Result<Vec<_>> =
+        find!(q: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::quantity: ?q }]))
+            .map(decode_ratio)
+            .collect();
+    let quantity = one_unique(qty_vals?, &format!("quote line {lid:X} quantity"))?;
+    let unit = one_unique(
+        read_text_values(
+            facts,
+            reader,
+            lid,
+            &unit_label,
+            mode,
+            &format!("quote line {lid:X} unit"),
+            diagnostics.as_deref_mut(),
+        )?,
+        &format!("quote line {lid:X} unit"),
+    )?;
+    let price_vals: Result<Vec<_>> =
+        find!(p: Inline<Currency<Euro>>, pattern!(facts, [{ lid @ line::unit_price: ?p }]))
+            .map(decode_eur)
+            .collect();
+    let unit_price = one_unique(price_vals?, &format!("quote line {lid:X} unit_price"))?;
+    let disc_vals: Result<Vec<_>> =
+        find!(d: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::discount: ?d }]))
+            .map(decode_ratio)
+            .collect();
+    let discount = optional_unique(disc_vals?, &format!("quote line {lid:X} discount"))?
+        .unwrap_or_else(|| Ratio::from_integer(0));
+    let tax_vals: Result<Vec<_>> =
+        find!(t: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ tax_rate: ?t }]))
+            .map(decode_ratio)
+            .collect();
+    let tr = one_unique(tax_vals?, &format!("quote line {lid:X} tax_rate"))?;
+    let factor = quantity * (Ratio::from_integer(1) - discount);
+    let net_exact = unit_price
+        .checked_mul_ratio(factor)
+        .map_err(|e| anyhow::anyhow!("quote line {lid:X} net overflow: {e:?}"))?;
+    Ok(StoredQuoteLine {
+        id: lid,
+        position: pos,
+        description: desc,
+        mode: line_mode,
+        quantity,
+        unit,
+        unit_price,
+        discount,
+        tax_rate: tr,
+        net_exact,
+    })
+}
+
 fn read_quote_lines(
     facts: &TribleSet,
     reader: &FacultySnapshot,
@@ -666,76 +745,13 @@ fn read_quote_lines(
 
     let mut out = Vec::with_capacity(line_ids.len());
     for lid in line_ids {
-        let pos = one_unique(
-            find!(p: i128, pattern!(facts, [{ lid @ revolver::position: ?p }])),
-            &format!("quote line {lid:X} position"),
-        )?;
-        let desc = one_unique(
-            read_text_values(
-                facts,
-                reader,
-                lid,
-                &line::description,
-                mode,
-                &format!("quote line {lid:X} description"),
-                diagnostics.as_deref_mut(),
-            )?,
-            &format!("quote line {lid:X} description"),
-        )?;
-        let mode_id = one_unique(
-            find!(m: Id, pattern!(facts, [{ lid @ billing_mode: ?m }])),
-            &format!("quote line {lid:X} billing_mode"),
-        )?;
-        let line_mode = BillingMode::from_id(mode_id)?;
-        let qty_vals: Result<Vec<_>> =
-            find!(q: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::quantity: ?q }]))
-                .map(decode_ratio)
-                .collect();
-        let quantity = one_unique(qty_vals?, &format!("quote line {lid:X} quantity"))?;
-        let unit = one_unique(
-            read_text_values(
-                facts,
-                reader,
-                lid,
-                &unit_label,
-                mode,
-                &format!("quote line {lid:X} unit"),
-                diagnostics.as_deref_mut(),
-            )?,
-            &format!("quote line {lid:X} unit"),
-        )?;
-        let price_vals: Result<Vec<_>> =
-            find!(p: Inline<Currency<Euro>>, pattern!(facts, [{ lid @ line::unit_price: ?p }]))
-                .map(decode_eur)
-                .collect();
-        let unit_price = one_unique(price_vals?, &format!("quote line {lid:X} unit_price"))?;
-        let disc_vals: Result<Vec<_>> =
-            find!(d: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::discount: ?d }]))
-                .map(decode_ratio)
-                .collect();
-        let discount = optional_unique(disc_vals?, &format!("quote line {lid:X} discount"))?
-            .unwrap_or_else(|| Ratio::from_integer(0));
-        let tax_vals: Result<Vec<_>> =
-            find!(t: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ tax_rate: ?t }]))
-                .map(decode_ratio)
-                .collect();
-        let tr = one_unique(tax_vals?, &format!("quote line {lid:X} tax_rate"))?;
-        let factor = quantity * (Ratio::from_integer(1) - discount);
-        let net_exact = unit_price
-            .checked_mul_ratio(factor)
-            .map_err(|e| anyhow::anyhow!("quote line {lid:X} net overflow: {e:?}"))?;
-        out.push(StoredQuoteLine {
-            id: lid,
-            position: pos,
-            description: desc,
-            mode: line_mode,
-            quantity,
-            unit,
-            unit_price,
-            discount,
-            tax_rate: tr,
-            net_exact,
-        });
+        out.push(read_quote_line(
+            facts,
+            reader,
+            lid,
+            mode,
+            diagnostics.as_deref_mut(),
+        )?);
     }
     out.sort_by_key(|l| (l.position, l.id));
     Ok(out)
@@ -1698,21 +1714,22 @@ impl Billing {
                             Some(ql.clone())
                         } else {
                             // Allow time linked to another quote revision of the same project if resolvable unambiguously.
-                            let parent_quote = one_unique(
+                            // Read only the linked line strictly so an unavailable blob on an unused sibling line
+                            // cannot cause a false refusal on a time-only draft.
+                            let _parent_quote = one_unique(
                                 find!(q: Id, pattern!(facts, [
                                     { ql_id @ metadata::tag: KIND_QUOTE_LINE, line::document: ?q },
                                     { ?q @ metadata::tag: KIND_QUOTE, sales::project: input.project },
                                 ])),
                                 &format!("quote for quote_line {ql_id:X}"),
                             )?;
-                            let lines = read_quote_lines(
+                            Some(read_quote_line(
                                 facts,
                                 reader,
-                                parent_quote,
+                                ql_id,
                                 TextReadMode::Strict,
                                 None,
-                            )?;
-                            lines.into_iter().find(|l| l.id == ql_id)
+                            )?)
                         }
                     }
                     None => None,
@@ -2009,6 +2026,17 @@ impl Billing {
             .collect();
             tids.sort();
             tids.dedup();
+            // Group raw active time-entry tips by supersedes lineage BEFORE dropping unreadable/conflicting
+            // siblings so a readable tip paired with a conflicting sibling is still flagged as forked and
+            // excluded from active/unbilled hour scalars (matching create_invoice_draft's auto-billing refusal).
+            let mut raw_active_by_lineage: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+            for &tid in &tids {
+                if !is_superseded(facts, tid, KIND_TIME_RECORD) {
+                    let root = lineage_root(facts, tid, KIND_TIME_RECORD);
+                    raw_active_by_lineage.entry(root).or_default().push(tid);
+                }
+            }
+
             let mut all_time = Vec::with_capacity(tids.len());
             for tid in tids {
                 match read_time_entry(
@@ -2029,24 +2057,17 @@ impl Billing {
             let active_draft_map =
                 active_drafts_referencing_time(facts, project_id, &BTreeSet::new());
 
-            let mut active_by_lineage: BTreeMap<Id, Vec<&StoredTimeEntry>> = BTreeMap::new();
-            for t in &all_time {
-                if t.active {
-                    let root = lineage_root(facts, t.id, KIND_TIME_RECORD);
-                    active_by_lineage.entry(root).or_default().push(t);
-                }
-            }
             let mut forked_active_ids: BTreeSet<Id> = BTreeSet::new();
-            for (root, members) in &active_by_lineage {
+            for (root, members) in &raw_active_by_lineage {
                 if members.len() > 1 {
-                    let ids_hex: Vec<String> = members.iter().map(|t| hex(t.id)).collect();
+                    let ids_hex: Vec<String> = members.iter().copied().map(hex).collect();
                     diagnostics.push(format!(
                         "forked active time-entry lineage {root:X} has {} active revisions [{}]; excluded from active hour totals and auto-billing until resolved",
                         members.len(),
                         ids_hex.join(", ")
                     ));
-                    for m in members {
-                        forked_active_ids.insert(m.id);
+                    for &m in members {
+                        forked_active_ids.insert(m);
                     }
                 }
             }

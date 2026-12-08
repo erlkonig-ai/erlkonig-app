@@ -8,8 +8,8 @@ use faculties::collection_names::open_workspace_write_in;
 use faculties::storage::Storage;
 use faculties_erp::access::{initialize_collection, initialize_signer};
 use faculties_erp::billing::schema::{
-    billing_mode, civil_date, tax_rate, unit_label, BILLING_FIXED, KIND_QUOTE, KIND_QUOTE_LINE,
-    KIND_TIME_RECORD,
+    billing_mode, civil_date, tax_rate, unit_label, BILLING_FIXED, BILLING_TIME_AND_MATERIALS,
+    KIND_QUOTE, KIND_QUOTE_LINE, KIND_TIME_RECORD,
 };
 use faculties_erp::billing::{
     Billing, BillingMode, NewInvoiceDraft, NewProject, NewQuote, NewQuoteLine, NewTimeEntry,
@@ -1338,4 +1338,247 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
     assert_eq!(d_half.tax_eur, "0.00 EUR");
     assert_eq!(d_half.gross_eur, "0.02 EUR");
     assert_eq!(d_half.rounding_delta_eur, "0.01 EUR");
+}
+
+#[test]
+fn astra_r4_followup_raw_fork_scalar_and_single_quote_line_lookup() {
+    let h = Harness::new();
+    let actor = genid().id;
+    let worker = genid().id;
+
+    // -------------------------------------------------------------------------
+    // Finding (2): Raw-lineage fork check before summary skip.
+    // An 8h booking superseded by BOTH a readable 7h tip AND a sibling with
+    // conflicting booking::quantity must NOT include 7h in active/unbilled
+    // hour scalars in project_summary (matching auto-draft's refusal).
+    // -------------------------------------------------------------------------
+    let proj_fork = h
+        .billing
+        .add_project(NewProject {
+            title: "Raw Fork Scalar Project".into(),
+            customer_label: "Fork Beispiel GmbH".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let proj_fork_id = id_from_hex(&proj_fork.project);
+
+    let t_orig = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: proj_fork_id,
+            quote_line: None,
+            service_date: "2026-11-10".into(),
+            hours: "8".into(),
+            billable: true,
+            hourly_rate_eur: Some("100.00".into()),
+            performer: worker,
+            note: "Initial 8h booking".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let t_orig_id = id_from_hex(&t_orig.time_entry);
+
+    let t_good = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: proj_fork_id,
+            quote_line: None,
+            service_date: "2026-11-10".into(),
+            hours: "7".into(),
+            billable: true,
+            hourly_rate_eur: Some("100.00".into()),
+            performer: worker,
+            note: "Readable 7h correction".into(),
+            actor,
+            supersedes: vec![t_orig_id],
+        })
+        .unwrap();
+
+    // Inject a second active sibling correction carrying conflicting booking::quantity (6h and 9h).
+    let t_conflict = genid();
+    let tdate = CivilDate::parse("2026-11-10").unwrap();
+    let eur_100 = Amount::<Euro>::from_minor(10000)
+        .unwrap()
+        .try_to_inline()
+        .unwrap();
+    h.storage
+        .with_store(|store, signer, _| {
+            let snap = store.snapshot()?;
+            let handle = h.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID];
+            let col = open_workspace_write_in(&snap, signer.verifying_key(), handle)?;
+            let mut change = entity! { &t_conflict @
+                metadata::tag: KIND_TIME_RECORD,
+                booking::project: proj_fork_id,
+                civil_date: &tdate,
+                booking::quantity: Ratio::from_integer(6i128),
+                booking::billable: true,
+                booking::unit_price: eur_100,
+                booking::note: "Conflicting sibling correction",
+                metadata::supersedes: t_orig_id,
+            };
+            change += entity! { &t_conflict @
+                booking::quantity: Ratio::from_integer(9i128),
+            };
+            store.commit(col, signer, change)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let summary_fork = h.billing.project_summary(proj_fork_id).unwrap();
+    assert_eq!(summary_fork.billable_hours_active, "0");
+    assert_eq!(summary_fork.unbilled_billable_hours_active, "0");
+    assert!(
+        summary_fork
+            .time_entries
+            .iter()
+            .any(|t| t.id == t_good.time_entry),
+        "readable sibling should remain visible in time_entries"
+    );
+    assert!(
+        summary_fork
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("skipped due to open-world conflict")),
+        "expected skipped conflicting sibling diagnostic, got {:?}",
+        summary_fork.diagnostics
+    );
+    assert!(
+        summary_fork
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("forked active time-entry lineage")),
+        "expected forked-lineage diagnostic, got {:?}",
+        summary_fork.diagnostics
+    );
+    let err_auto = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: proj_fork_id,
+            draft_date: "2026-11-15".into(),
+            draft_label: Some("Must refuse forked conflicting sibling".into()),
+            quote: None,
+            include_fixed_quote_lines: false,
+            time_entries: None,
+            default_tax_rate_percent: Some("19".into()),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err_auto:#}").contains("hours"),
+        "expected auto-draft refusal on conflicting sibling hours, got {err_auto:#}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Finding (3): Single-line strict lookup on time-only drafts.
+    // A time entry linked to a fully readable T&M quote line must bill cleanly
+    // when quote: None even if an unused sibling line on the same quote has an
+    // unavailable description blob.
+    // -------------------------------------------------------------------------
+    let proj_qline = h
+        .billing
+        .add_project(NewProject {
+            title: "Single Quote Line Lookup Project".into(),
+            customer_label: "Line Beispiel GmbH".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let proj_qline_id = id_from_hex(&proj_qline.project);
+
+    let q_mixed = genid();
+    let ql_readable = genid();
+    let ql_missing_sibling = genid();
+    let absent_desc: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        Inline::new([0x77; 32]);
+    let eur_120 = Amount::<Euro>::from_minor(12000)
+        .unwrap()
+        .try_to_inline()
+        .unwrap();
+    let eur_500 = Amount::<Euro>::from_minor(50000)
+        .unwrap()
+        .try_to_inline()
+        .unwrap();
+    h.storage
+        .with_store(|store, signer, _| {
+            let snap = store.snapshot()?;
+            let handle = h.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID];
+            let col = open_workspace_write_in(&snap, signer.verifying_key(), handle)?;
+            let mut change = entity! { &q_mixed @
+                metadata::tag: KIND_QUOTE,
+                sales::project: proj_qline_id,
+                civil_date: &tdate,
+            };
+            change += entity! { &ql_readable @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_mixed.id,
+                revolver::position: 1i128,
+                line::description: "Engineering support (readable)",
+                billing_mode: BILLING_TIME_AND_MATERIALS,
+                line::quantity: Ratio::from_integer(10i128),
+                unit_label: "Std.",
+                line::unit_price: eur_120,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_120,
+            };
+            change += entity! { &ql_missing_sibling @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_mixed.id,
+                revolver::position: 2i128,
+                line::description: absent_desc,
+                billing_mode: BILLING_FIXED,
+                line::quantity: Ratio::from_integer(1i128),
+                unit_label: "Pauschal",
+                line::unit_price: eur_500,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_500,
+            };
+            store.commit(col, signer, change)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let t_linked = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: proj_qline_id,
+            quote_line: Some(ql_readable.id),
+            service_date: "2026-11-12".into(),
+            hours: "3".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Time booked on readable line while sibling blob is absent".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+
+    let draft_ok = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: proj_qline_id,
+            draft_date: "2026-11-15".into(),
+            draft_label: Some("Time-only draft unaffected by unused sibling blob".into()),
+            quote: None,
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![id_from_hex(&t_linked.time_entry)]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(draft_ok.lines.len(), 1);
+    assert_eq!(draft_ok.lines[0].description, "Engineering support (readable)");
+    assert_eq!(draft_ok.lines[0].quantity, "3");
+    assert_eq!(draft_ok.lines[0].unit, "Std.");
+    assert_eq!(draft_ok.net_eur, "360.00 EUR");
 }
