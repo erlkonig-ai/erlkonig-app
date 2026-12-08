@@ -1,75 +1,103 @@
-16:46:17 isolation preflight ok: links {d0 lo } no default route, 41773 closed, no bus, live pile hidden
-16:46:17 before=/home/liora/.local/lib/erlkonig/aa3dfcce-r9/erlkonig (d218d8457a9c) after=/home/liora/.local/lib/erlkonig/aa3dfcce-r9/erlkonig (d218d8457a9c) hook=/home/liora/lanes/pq-employee-upgrade-20261208/erlkonig-app/scripts/pq-cutover/hook-unavailable.sh peer_map=inject
-16:46:18 serve A (aa3dfcce-r9) pid=3520805 url=http://127.0.0.1:41773/
-16:46:18 stopped A rc=0
-16:46:19 serve A (aa3dfcce-r9) pid=3520889 url=http://127.0.0.1:47101/
-16:46:20 A up at http://127.0.0.1:47101/
-16:46:21 serve B (aa3dfcce-r9) pid=3520987 url=http://127.0.0.1:41773/
-16:46:21 stopped B rc=0
-16:46:22 serve B (aa3dfcce-r9) pid=3521080 url=http://127.0.0.1:47102/
-16:46:22 B up at http://127.0.0.1:47102/
-16:46:23 serve C (aa3dfcce-r9) pid=3521160 url=http://127.0.0.1:41773/
-16:46:23 stopped C rc=0
-16:46:24 serve C (aa3dfcce-r9) pid=3521489 url=http://127.0.0.1:47103/
-16:46:24 C up at http://127.0.0.1:47103/
-16:46:24 old node ids: A=f71bfab760791e28f0d558f21ec5095ec62be07a23c147bf58446a8277b2167c B=f001056acf388f2740fae92c9074affbc4454dd357ae3abaa3214ff242253b19 C=1a1074fc66d739b0abf0459ec96242256aebb893ea90986da4f26b9dbfc28c41
-16:46:25 A team=EF66E74E4039154CE0431C0CBF610A4D (37 roots) personal=ADDDFE284B9C57E7CD4FD78C00BC6EE3 (37 roots)
-16:46:31 B team=ABFA69C953049DE527D5CB6F52BA6488 personal=C695BCA108CC217FEE1539A127E3D56E; C team=ABFA69C953049DE527D5CB6F52BA6488 personal=none
-16:46:36 CHECK before A-team PASS A sees team records of A, B, C
-16:46:36 CHECK before A-personal PASS A sees personal records of A, B
-16:46:36 CHECK before B-team PASS B sees team records of A, B, C
-16:46:36 CHECK before B-personal PASS B sees personal records of A, B
-16:46:36 CHECK before C-team PASS C sees team records of A, B, C
-16:46:36 CHECK before C-no-personal PASS C has no workspace over personal's roots
-16:46:36 CHECK before C-cannot-read-personal PASS C is admitted to READ none of personal's roots
-16:46:37 stopped A rc=0
-16:46:40 stopped B rc=0
-16:46:43 stopped C rc=0
-16:46:46 CHECK before authors PASS signers of the shared history are exactly A, B, C's old keys, all signatures ok (got: 1a1074fc66d739b0abf0459ec96242256aebb893ea90986da4f26b9dbfc28c41 f001056acf388f2740fae92c9074affbc4454dd357ae3abaa3214ff242253b19 f71bfab760791e28f0d558f21ec5095ec62be07a23c147bf58446a8277b2167c )
-16:46:47 serve A (aa3dfcce-r9) pid=3525820 url=http://127.0.0.1:47101/
-16:46:48 serve B (aa3dfcce-r9) pid=3525906 url=http://127.0.0.1:47102/
-16:46:49 serve C (aa3dfcce-r9) pid=3525982 url=http://127.0.0.1:47103/
-16:46:49 CHECK upgrade prepare-A FAIL rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
-16:46:49 CHECK upgrade prepare-B FAIL rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
-16:46:49 CHECK upgrade prepare-C FAIL rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
-16:46:49 stopped A rc=0
-16:46:52 stopped B rc=0
-16:46:56 stopped C rc=0
-16:46:56 CHECK upgrade switch-A FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: switch); no new identity, no binding, no successor collections
-16:46:56 CHECK upgrade regrant-A FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: regrant); no new identity, no binding, no successor collections
-16:46:57 serve A (aa3dfcce-r9) pid=3526790 url=http://127.0.0.1:47101/
-16:46:57 CHECK upgrade switch-C FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: switch); no new identity, no binding, no successor collections
-16:46:57 CHECK upgrade regrant-C FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: regrant); no new identity, no binding, no successor collections
-16:46:58 serve C (aa3dfcce-r9) pid=3526881 url=http://127.0.0.1:47103/
-16:46:58 CHECK upgrade switch-B FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: switch); no new identity, no binding, no successor collections
-16:46:58 CHECK upgrade regrant-B FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: regrant); no new identity, no binding, no successor collections
-16:46:59 serve B (aa3dfcce-r9) pid=3526971 url=http://127.0.0.1:47102/
-16:46:59 CHECK after identity-A FAIL node_id=f71bfab760791e28f0d558f21ec5095ec62be07a23c147bf58446a8277b2167c prepared=none old=f71bfab760791e28f0d558f21ec5095ec62be07a23c147bf58446a8277b2167c
-16:46:59 CHECK after no-manual-step-A FAIL services=running after a start with stdin closed; 9 hook step(s) failed, every one run with stdin closed
-16:46:59 CHECK after old-key-retained-A FAIL self.ed25519.key byte-identical to the old self.key (absent)
-16:46:59 CHECK after identity-B FAIL node_id=f001056acf388f2740fae92c9074affbc4454dd357ae3abaa3214ff242253b19 prepared=none old=f001056acf388f2740fae92c9074affbc4454dd357ae3abaa3214ff242253b19
-16:46:59 CHECK after no-manual-step-B FAIL services=running after a start with stdin closed; 9 hook step(s) failed, every one run with stdin closed
-16:46:59 CHECK after old-key-retained-B FAIL self.ed25519.key byte-identical to the old self.key (absent)
-16:46:59 CHECK after identity-C FAIL node_id=1a1074fc66d739b0abf0459ec96242256aebb893ea90986da4f26b9dbfc28c41 prepared=none old=1a1074fc66d739b0abf0459ec96242256aebb893ea90986da4f26b9dbfc28c41
-16:46:59 CHECK after no-manual-step-C FAIL services=running after a start with stdin closed; 9 hook step(s) failed, every one run with stdin closed
-16:46:59 CHECK after old-key-retained-C FAIL self.ed25519.key byte-identical to the old self.key (absent)
-16:46:59 CHECK after successor-routes-team FAIL A's team routes all moved to successor collections (37 of 37 still legacy)
-16:46:59 CHECK after successor-routes-personal FAIL A's personal routes all moved to successor collections (37 of 37 still legacy)
-16:46:59 CHECK after A-team-history FAIL A sees: A team before|B team before|C team before; no successor collections, so this observed the LEGACY routes
-16:46:59 CHECK after A-personal-history FAIL A sees: A personal before|B personal before; no successor collections, so this observed the LEGACY routes
-16:46:59 CHECK after B-team-history FAIL B sees: A team before|B team before|C team before; no successor collections, so this observed the LEGACY routes
-16:47:00 CHECK after B-personal-history FAIL B sees: A personal before|B personal before; no successor collections, so this observed the LEGACY routes
-16:47:00 CHECK after C-team-history FAIL C sees: A team before|B team before|C team before; no successor collections, so this observed the LEGACY routes
-16:47:00 CHECK after C-no-personal FAIL C has no workspace over personal's current roots; no successor collections, so this observed the LEGACY routes
-16:47:00 CHECK after C-cannot-read-personal FAIL C is admitted to READ none of personal's current roots; no successor collections, so this observed the LEGACY routes
-16:47:00 CHECK after C-cannot-read-legacy-personal PASS C still READs none of personal's legacy roots
-16:47:05 CHECK after edit-A-to-B FAIL A's new team edit reaches B; A or B still on its old identity; no successor collections, so this observed the LEGACY routes
-16:47:05 CHECK after edit-B-to-A FAIL B (offline while A upgraded) gets a new personal edit to A; A or B still on its old identity; no successor collections, so this observed the LEGACY routes
-16:47:05 stopped A rc=0
-16:47:05 stopped B rc=0
-16:47:05 stopped C rc=0
-16:47:08 CHECK after legacy-authors-unchanged PASS each holder's legacy record stream still verifies with the same signers
-16:47:09 CHECK after edit-signed-by-new-handle FAIL B holds team successor records signed by A's new handle none
-16:47:12 CHECK after no-ed25519-in-successors FAIL no record on the current routes is signed by an old Ed25519 key; found on 5 node:root pairs; no successor collections, so this observed the LEGACY routes
-16:47:12 CHECK after build-differs FAIL the after build is not the /36 release (sync over /38 is by construction of that build, not observed here)
-16:47:12 done: 10 PASS, 32 FAIL (checks in /home/liora/lanes/pq-employee-upgrade-20261208/run36-3/out/checks.tsv)
+16:57:51 isolation preflight ok: links {d0 lo } no default route, 41773 closed, no bus, live pile hidden
+16:57:51 before=/home/liora/.local/lib/erlkonig/aa3dfcce-r9/erlkonig (d218d8457a9c) after=/home/liora/.local/lib/erlkonig/aa3dfcce-r9/erlkonig (d218d8457a9c) hook=/home/liora/lanes/pq-employee-upgrade-20261208/erlkonig-app/scripts/pq-cutover/hook-unavailable.sh peer_map=inject
+16:57:52 serve A (aa3dfcce-r9) pid=3595825 url=http://127.0.0.1:41773/
+16:57:52 stopped A rc=0
+16:57:53 serve A (aa3dfcce-r9) pid=3596014 url=http://127.0.0.1:47101/
+16:57:53 A up at http://127.0.0.1:47101/
+16:57:54 serve B (aa3dfcce-r9) pid=3596120 url=http://127.0.0.1:41773/
+16:57:54 stopped B rc=0
+16:57:55 serve B (aa3dfcce-r9) pid=3596226 url=http://127.0.0.1:47102/
+16:57:55 B up at http://127.0.0.1:47102/
+16:57:56 serve C (aa3dfcce-r9) pid=3596318 url=http://127.0.0.1:41773/
+16:57:57 stopped C rc=0
+16:57:58 serve C (aa3dfcce-r9) pid=3596413 url=http://127.0.0.1:47103/
+16:57:58 C up at http://127.0.0.1:47103/
+16:57:59 serve D (aa3dfcce-r9) pid=3596511 url=http://127.0.0.1:41773/
+16:57:59 stopped D rc=0
+16:58:00 serve D (aa3dfcce-r9) pid=3596630 url=http://127.0.0.1:47104/
+16:58:00 D up at http://127.0.0.1:47104/
+16:58:01 serve E (aa3dfcce-r9) pid=3596973 url=http://127.0.0.1:41773/
+16:58:01 stopped E rc=0
+16:58:02 serve E (aa3dfcce-r9) pid=3597116 url=http://127.0.0.1:47105/
+16:58:02 E up at http://127.0.0.1:47105/
+16:58:02 old node ids: A=123bf21b2fd7924da20565591640793fd1e0b16c3f0c944854b7ceb169d018c9 B=d61d3e579925826083a5bcfc04df7297ea4cc1950ac028d9734a6ee85911ca34 C=b5e486f9bc981ca7926ed7291f5a740d61ea578dc7d5a7a1e00cdfb971468c78 D=15c150b7597f8f47e64eee309c007fd7f4fcc3977decdca54832269e45e83120 E=8b1793d3bb6a16406b12031c1905f4cc41f554e7fea05a0ec7c50a0bad432627 
+16:58:03 A team=56D7B1B3C8782F759960961A110D8451 (37 roles) personal=0B5CE8B6AE43CB05DF383DEC736B175B (37 roles)
+16:58:10 B team=9CD7670750A369BA9130FE1CE8FA5A39 personal=90EE4FBBC59335BD7B55D7F402CE5826; C team=9CD7670750A369BA9130FE1CE8FA5A39 personal=none
+16:58:15 CHECK before A-team PASS A sees: A team before|B team before|C team before
+16:58:15 CHECK before A-personal PASS A sees: A personal before|B personal before
+16:58:15 CHECK before B-team PASS B sees: A team before|B team before|C team before
+16:58:15 CHECK before B-personal PASS B sees: A personal before|B personal before
+16:58:15 CHECK before C-team PASS C sees: A team before|B team before|C team before
+16:58:15 CHECK before C-no-personal PASS C has no workspace over personal's roots
+16:58:16 CHECK before C-cannot-read-personal PASS C reads 37 of the expected team roots in the same listing; forbidden roots readable: none
+16:58:16 stopped A rc=0
+16:58:16 stopped B rc=0
+16:58:16 stopped C rc=0
+16:58:16 stopped D rc=0
+16:58:16 stopped E rc=0
+16:58:23 CHECK before authors PASS 13 legacy records; signers exactly A, B, C's old keys; all signatures ok
+16:58:24 serve A (aa3dfcce-r9) pid=3601270 url=http://127.0.0.1:47101/
+16:58:25 serve B (aa3dfcce-r9) pid=3601385 url=http://127.0.0.1:47102/
+16:58:26 serve C (aa3dfcce-r9) pid=3601541 url=http://127.0.0.1:47103/
+16:58:27 serve D (aa3dfcce-r9) pid=3601885 url=http://127.0.0.1:47104/
+16:58:28 serve E (aa3dfcce-r9) pid=3601985 url=http://127.0.0.1:47105/
+16:58:28 CHECK upgrade prepare-A FAIL rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
+16:58:28 CHECK upgrade prepare-B FAIL rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
+16:58:28 CHECK upgrade prepare-C FAIL rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
+16:58:28 CHECK upgrade prepare-E FAIL rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
+16:58:28 stopped A rc=0
+16:58:28 stopped B rc=0
+16:58:32 stopped C rc=0
+16:58:35 stopped D rc=0
+16:58:38 stopped E rc=0
+16:58:38 CHECK upgrade switch-A FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: switch); no new identity, no binding, no successor collections
+16:58:38 CHECK upgrade regrant-A FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: regrant); no new identity, no binding, no successor collections
+16:58:39 serve A (aa3dfcce-r9) pid=3603155 url=http://127.0.0.1:47101/
+16:58:39 CHECK after successor-roles-team FAIL every one of 37 team roles has a successor root, by name; without one: 37
+16:58:39 CHECK after successor-roles-personal FAIL every one of 37 personal roles has a successor root, by name; without one: 37
+16:58:39 CHECK after successor-map-function FAIL each legacy root maps to exactly one successor across A's workspaces; no successor collections, so this observed the LEGACY routes
+16:58:40 serve B (aa3dfcce-r9) pid=3603827 url=http://127.0.0.1:47102/
+16:58:40 stopped B rc=0
+16:58:40 CHECK upgrade switch-C FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: switch); no new identity, no binding, no successor collections
+16:58:40 CHECK upgrade regrant-C FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: regrant); no new identity, no binding, no successor collections
+16:58:41 serve C (aa3dfcce-r9) pid=3604024 url=http://127.0.0.1:47103/
+16:58:41 CHECK upgrade switch-B FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: switch); no new identity, no binding, no successor collections
+16:58:41 CHECK upgrade regrant-B FAIL rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: regrant); no new identity, no binding, no successor collections
+16:58:42 serve B (aa3dfcce-r9) pid=3604161 url=http://127.0.0.1:47102/
+16:58:42 CHECK after identity-A FAIL node_id=123bf21b2fd7924da20565591640793fd1e0b16c3f0c944854b7ceb169d018c9 prepared=none old=123bf21b2fd7924da20565591640793fd1e0b16c3f0c944854b7ceb169d018c9
+16:58:42 CHECK after no-manual-step-A FAIL services=running after a start with stdin closed; 10 hook step(s) failed, every one run with stdin closed
+16:58:42 CHECK after old-key-retained-A FAIL self.ed25519.key byte-identical to the old self.key (absent)
+16:58:43 CHECK after identity-B FAIL node_id=d61d3e579925826083a5bcfc04df7297ea4cc1950ac028d9734a6ee85911ca34 prepared=none old=d61d3e579925826083a5bcfc04df7297ea4cc1950ac028d9734a6ee85911ca34
+16:58:43 CHECK after no-manual-step-B FAIL services=running after a start with stdin closed; 10 hook step(s) failed, every one run with stdin closed
+16:58:43 CHECK after old-key-retained-B FAIL self.ed25519.key byte-identical to the old self.key (absent)
+16:58:43 CHECK after identity-C FAIL node_id=b5e486f9bc981ca7926ed7291f5a740d61ea578dc7d5a7a1e00cdfb971468c78 prepared=none old=b5e486f9bc981ca7926ed7291f5a740d61ea578dc7d5a7a1e00cdfb971468c78
+16:58:43 CHECK after no-manual-step-C FAIL services=running after a start with stdin closed; 10 hook step(s) failed, every one run with stdin closed
+16:58:43 CHECK after old-key-retained-C FAIL self.ed25519.key byte-identical to the old self.key (absent)
+16:58:43 CHECK after regrant-B-admitted FAIL A's regrant reports B (verified binding): no line
+16:58:43 CHECK after regrant-C-admitted FAIL A's regrant reports C (verified binding): no line
+16:58:43 CHECK after regrant-D-missing-pending FAIL A's regrant reports D (no binding): no line
+16:58:43 CHECK after regrant-E-conflict-pending FAIL A's regrant reports E (binding attests another identity): no line
+16:58:43 CHECK after A-team-history FAIL A sees: A team before|B team before|C team before; no successor collections, so this observed the LEGACY routes
+16:58:43 CHECK after A-personal-history FAIL A sees: A personal before|B personal before; no successor collections, so this observed the LEGACY routes
+16:58:43 CHECK after B-team-history FAIL B sees: A team before|B team before|C team before; no successor collections, so this observed the LEGACY routes
+16:58:43 CHECK after B-personal-history FAIL B sees: A personal before|B personal before; no successor collections, so this observed the LEGACY routes
+16:58:43 CHECK after C-team-history FAIL C sees: A team before|B team before|C team before; no successor collections, so this observed the LEGACY routes
+16:58:48 CHECK after offline-write-reaches-B FAIL B sees: A team during B offline; no successor collections, so this observed the LEGACY routes
+16:58:48 CHECK after unswitched-edit-not-lost FAIL B's edit made on /36 after A switched: in the successor on A and B; B's config_inspect migration.pending: absent; no successor collections, so this observed the LEGACY routes
+16:58:48 CHECK after C-no-personal FAIL C has a team workspace and none over personal's current roots; no successor collections, so this observed the LEGACY routes
+16:58:48 CHECK after C-cannot-read-personal FAIL C reads 37 of the expected team roots in the same listing; forbidden roots readable: none; no successor collections, so this observed the LEGACY routes
+16:58:48 CHECK after C-cannot-read-legacy-personal PASS C reads 37 of the expected team roots in the same listing; forbidden roots readable: none
+16:58:54 CHECK after edit-A-to-B FAIL goal 77ae777ac487502c26faced0908a545d "A team after" by A; A still on its old identity; no successor collections, so this observed the LEGACY routes
+16:58:59 CHECK after edit-B-to-A FAIL goal 36fd578cbbf940b458b5bdcd78966dd8 "B personal after" by B; B still on its old identity; no successor collections, so this observed the LEGACY routes
+16:59:04 CHECK after edit-C-to-A-and-B FAIL goal 7c9486dbf9c4b7915bc7cfa850b13e14 "C team after" by C; C still on its old identity; no successor collections, so this observed the LEGACY routes
+16:59:04 CHECK after pq-transport-A-B FAIL A's live connection to B's new handle: alpn=- key_scheme=- authenticated=- (want alpn~/38/, a typed non-Ed25519 scheme, authenticated; from config_inspect.peers[] or the serve log line)
+16:59:04 stopped A rc=0
+16:59:04 stopped B rc=0
+16:59:04 stopped C rc=0
+16:59:11 CHECK after legacy-records-unchanged PASS every legacy record (commit id, signer) each holder had is still there and verifies
+16:59:11 CHECK after provenance-original-authors FAIL each successor goals record resolves (sources=, authors=) to its legacy commit and original author, never A for B's or C's edits; 13 problems, first: A:team:382ba76d:unresolved A:team:a7216ccb:unresolved A:team:c012a12b:unresolved; no successor collections, so this observed the LEGACY routes
+16:59:11 CHECK after keyed-edits-A-on-B FAIL fresh team goals by A (new handle none) held as non-carried, verified keyed commits; B:0/2-verified,0-bad; no successor collections, so this observed the LEGACY routes
+16:59:11 CHECK after keyed-edit-B-on-A FAIL fresh personal goals by B (new handle none) held as non-carried, verified keyed commits; A:0/1-verified,0-bad; no successor collections, so this observed the LEGACY routes
+16:59:11 CHECK after keyed-edit-C-on-A-and-B FAIL fresh team goals by C (new handle none) held as non-carried, verified keyed commits; A:0/1-verified,0-bad B:0/1-verified,0-bad; no successor collections, so this observed the LEGACY routes
+16:59:11 CHECK after no-ed25519-in-successors FAIL no successor goals record is signed by an old Ed25519 key; no successor records read; no successor collections, so this observed the LEGACY routes
+16:59:11 done: 10 PASS, 44 FAIL, 0 SKIP (checks in /home/liora/lanes/pq-employee-upgrade-20261208/run36-4/out/checks.tsv)

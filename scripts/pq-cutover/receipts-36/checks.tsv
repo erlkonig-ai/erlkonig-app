@@ -1,42 +1,54 @@
-before	A-team	PASS	A sees team records of A, B, C
-before	A-personal	PASS	A sees personal records of A, B
-before	B-team	PASS	B sees team records of A, B, C
-before	B-personal	PASS	B sees personal records of A, B
-before	C-team	PASS	C sees team records of A, B, C
+before	A-team	PASS	A sees: A team before|B team before|C team before
+before	A-personal	PASS	A sees: A personal before|B personal before
+before	B-team	PASS	B sees: A team before|B team before|C team before
+before	B-personal	PASS	B sees: A personal before|B personal before
+before	C-team	PASS	C sees: A team before|B team before|C team before
 before	C-no-personal	PASS	C has no workspace over personal's roots
-before	C-cannot-read-personal	PASS	C is admitted to READ none of personal's roots
-before	authors	PASS	signers of the shared history are exactly A, B, C's old keys, all signatures ok (got: 1a1074fc66d739b0abf0459ec96242256aebb893ea90986da4f26b9dbfc28c41 f001056acf388f2740fae92c9074affbc4454dd357ae3abaa3214ff242253b19 f71bfab760791e28f0d558f21ec5095ec62be07a23c147bf58446a8277b2167c )
+before	C-cannot-read-personal	PASS	C reads 37 of the expected team roots in the same listing; forbidden roots readable: none
+before	authors	PASS	13 legacy records; signers exactly A, B, C's old keys; all signatures ok
 upgrade	prepare-A	FAIL	rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
 upgrade	prepare-B	FAIL	rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
 upgrade	prepare-C	FAIL	rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
+upgrade	prepare-E	FAIL	rc=3 new=none binding=absent: pq-upgrade hook: UNAVAILABLE on /36 (verb: prepare); no new identity, no binding, no successor collections
 upgrade	switch-A	FAIL	rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: switch); no new identity, no binding, no successor collections
 upgrade	regrant-A	FAIL	rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: regrant); no new identity, no binding, no successor collections
+after	successor-roles-team	FAIL	every one of 37 team roles has a successor root, by name; without one: 37
+after	successor-roles-personal	FAIL	every one of 37 personal roles has a successor root, by name; without one: 37
+after	successor-map-function	FAIL	each legacy root maps to exactly one successor across A's workspaces; no successor collections, so this observed the LEGACY routes
 upgrade	switch-C	FAIL	rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: switch); no new identity, no binding, no successor collections
 upgrade	regrant-C	FAIL	rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: regrant); no new identity, no binding, no successor collections
 upgrade	switch-B	FAIL	rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: switch); no new identity, no binding, no successor collections
 upgrade	regrant-B	FAIL	rc=3, stdin closed: pq-upgrade hook: UNAVAILABLE on /36 (verb: regrant); no new identity, no binding, no successor collections
-after	identity-A	FAIL	node_id=f71bfab760791e28f0d558f21ec5095ec62be07a23c147bf58446a8277b2167c prepared=none old=f71bfab760791e28f0d558f21ec5095ec62be07a23c147bf58446a8277b2167c
-after	no-manual-step-A	FAIL	services=running after a start with stdin closed; 9 hook step(s) failed, every one run with stdin closed
+after	identity-A	FAIL	node_id=123bf21b2fd7924da20565591640793fd1e0b16c3f0c944854b7ceb169d018c9 prepared=none old=123bf21b2fd7924da20565591640793fd1e0b16c3f0c944854b7ceb169d018c9
+after	no-manual-step-A	FAIL	services=running after a start with stdin closed; 10 hook step(s) failed, every one run with stdin closed
 after	old-key-retained-A	FAIL	self.ed25519.key byte-identical to the old self.key (absent)
-after	identity-B	FAIL	node_id=f001056acf388f2740fae92c9074affbc4454dd357ae3abaa3214ff242253b19 prepared=none old=f001056acf388f2740fae92c9074affbc4454dd357ae3abaa3214ff242253b19
-after	no-manual-step-B	FAIL	services=running after a start with stdin closed; 9 hook step(s) failed, every one run with stdin closed
+after	identity-B	FAIL	node_id=d61d3e579925826083a5bcfc04df7297ea4cc1950ac028d9734a6ee85911ca34 prepared=none old=d61d3e579925826083a5bcfc04df7297ea4cc1950ac028d9734a6ee85911ca34
+after	no-manual-step-B	FAIL	services=running after a start with stdin closed; 10 hook step(s) failed, every one run with stdin closed
 after	old-key-retained-B	FAIL	self.ed25519.key byte-identical to the old self.key (absent)
-after	identity-C	FAIL	node_id=1a1074fc66d739b0abf0459ec96242256aebb893ea90986da4f26b9dbfc28c41 prepared=none old=1a1074fc66d739b0abf0459ec96242256aebb893ea90986da4f26b9dbfc28c41
-after	no-manual-step-C	FAIL	services=running after a start with stdin closed; 9 hook step(s) failed, every one run with stdin closed
+after	identity-C	FAIL	node_id=b5e486f9bc981ca7926ed7291f5a740d61ea578dc7d5a7a1e00cdfb971468c78 prepared=none old=b5e486f9bc981ca7926ed7291f5a740d61ea578dc7d5a7a1e00cdfb971468c78
+after	no-manual-step-C	FAIL	services=running after a start with stdin closed; 10 hook step(s) failed, every one run with stdin closed
 after	old-key-retained-C	FAIL	self.ed25519.key byte-identical to the old self.key (absent)
-after	successor-routes-team	FAIL	A's team routes all moved to successor collections (37 of 37 still legacy)
-after	successor-routes-personal	FAIL	A's personal routes all moved to successor collections (37 of 37 still legacy)
+after	regrant-B-admitted	FAIL	A's regrant reports B (verified binding): no line
+after	regrant-C-admitted	FAIL	A's regrant reports C (verified binding): no line
+after	regrant-D-missing-pending	FAIL	A's regrant reports D (no binding): no line
+after	regrant-E-conflict-pending	FAIL	A's regrant reports E (binding attests another identity): no line
 after	A-team-history	FAIL	A sees: A team before|B team before|C team before; no successor collections, so this observed the LEGACY routes
 after	A-personal-history	FAIL	A sees: A personal before|B personal before; no successor collections, so this observed the LEGACY routes
 after	B-team-history	FAIL	B sees: A team before|B team before|C team before; no successor collections, so this observed the LEGACY routes
 after	B-personal-history	FAIL	B sees: A personal before|B personal before; no successor collections, so this observed the LEGACY routes
 after	C-team-history	FAIL	C sees: A team before|B team before|C team before; no successor collections, so this observed the LEGACY routes
-after	C-no-personal	FAIL	C has no workspace over personal's current roots; no successor collections, so this observed the LEGACY routes
-after	C-cannot-read-personal	FAIL	C is admitted to READ none of personal's current roots; no successor collections, so this observed the LEGACY routes
-after	C-cannot-read-legacy-personal	PASS	C still READs none of personal's legacy roots
-after	edit-A-to-B	FAIL	A's new team edit reaches B; A or B still on its old identity; no successor collections, so this observed the LEGACY routes
-after	edit-B-to-A	FAIL	B (offline while A upgraded) gets a new personal edit to A; A or B still on its old identity; no successor collections, so this observed the LEGACY routes
-after	legacy-authors-unchanged	PASS	each holder's legacy record stream still verifies with the same signers
-after	edit-signed-by-new-handle	FAIL	B holds team successor records signed by A's new handle none
-after	no-ed25519-in-successors	FAIL	no record on the current routes is signed by an old Ed25519 key; found on 5 node:root pairs; no successor collections, so this observed the LEGACY routes
-after	build-differs	FAIL	the after build is not the /36 release (sync over /38 is by construction of that build, not observed here)
+after	offline-write-reaches-B	FAIL	B sees: A team during B offline; no successor collections, so this observed the LEGACY routes
+after	unswitched-edit-not-lost	FAIL	B's edit made on /36 after A switched: in the successor on A and B; B's config_inspect migration.pending: absent; no successor collections, so this observed the LEGACY routes
+after	C-no-personal	FAIL	C has a team workspace and none over personal's current roots; no successor collections, so this observed the LEGACY routes
+after	C-cannot-read-personal	FAIL	C reads 37 of the expected team roots in the same listing; forbidden roots readable: none; no successor collections, so this observed the LEGACY routes
+after	C-cannot-read-legacy-personal	PASS	C reads 37 of the expected team roots in the same listing; forbidden roots readable: none
+after	edit-A-to-B	FAIL	goal 77ae777ac487502c26faced0908a545d "A team after" by A; A still on its old identity; no successor collections, so this observed the LEGACY routes
+after	edit-B-to-A	FAIL	goal 36fd578cbbf940b458b5bdcd78966dd8 "B personal after" by B; B still on its old identity; no successor collections, so this observed the LEGACY routes
+after	edit-C-to-A-and-B	FAIL	goal 7c9486dbf9c4b7915bc7cfa850b13e14 "C team after" by C; C still on its old identity; no successor collections, so this observed the LEGACY routes
+after	pq-transport-A-B	FAIL	A's live connection to B's new handle: alpn=- key_scheme=- authenticated=- (want alpn~/38/, a typed non-Ed25519 scheme, authenticated; from config_inspect.peers[] or the serve log line)
+after	legacy-records-unchanged	PASS	every legacy record (commit id, signer) each holder had is still there and verifies
+after	provenance-original-authors	FAIL	each successor goals record resolves (sources=, authors=) to its legacy commit and original author, never A for B's or C's edits; 13 problems, first: A:team:382ba76d:unresolved A:team:a7216ccb:unresolved A:team:c012a12b:unresolved; no successor collections, so this observed the LEGACY routes
+after	keyed-edits-A-on-B	FAIL	fresh team goals by A (new handle none) held as non-carried, verified keyed commits; B:0/2-verified,0-bad; no successor collections, so this observed the LEGACY routes
+after	keyed-edit-B-on-A	FAIL	fresh personal goals by B (new handle none) held as non-carried, verified keyed commits; A:0/1-verified,0-bad; no successor collections, so this observed the LEGACY routes
+after	keyed-edit-C-on-A-and-B	FAIL	fresh team goals by C (new handle none) held as non-carried, verified keyed commits; A:0/1-verified,0-bad B:0/1-verified,0-bad; no successor collections, so this observed the LEGACY routes
+after	no-ed25519-in-successors	FAIL	no successor goals record is signed by an old Ed25519 key; no successor records read; no successor collections, so this observed the LEGACY routes

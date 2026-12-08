@@ -61,12 +61,46 @@ def main():
             if share.get("enrollable"):
                 print(share["anchor"], " ".join(sorted(c["root"] for c in share["collections"])))
         return
-    if cmd == "readable":  # COLLECTIONS_PATH -> roots this node is admitted to READ
-        text, _ = tool_text(args[0])
-        d = json.loads(text)
-        for c in d.get("collections", []):
-            if c.get("read"):
+    if cmd == "readable":  # COLLECTIONS_PATH -> roots this node is admitted to READ; exit 3 unless a well-formed listing
+        text, err = tool_text(args[0])
+        cols = json.loads(text).get("collections") if not err else None
+        if not isinstance(cols, list) or not all(isinstance(c, dict) and "root" in c and "read" in c for c in cols):
+            sys.exit(3)
+        for c in cols:
+            if c["read"] is True:
                 print(c["root"])
+        return
+    if cmd == "roles":  # INSPECT_PATH LABEL -> "role root" per route of the workspace with that label
+        text, _ = tool_text(args[0])
+        rows = [w for w in json.loads(text).get("workspaces", []) if w.get("label") == args[1]]
+        if len(rows) != 1:
+            sys.exit(3)
+        for r in sorted(rows[0]["roles"], key=lambda r: r["role"]):
+            print(r["role"], r["root"])
+        return
+    if cmd == "peer":  # INSPECT_PATH NODE_ID -> "alpn key_scheme authenticated" of the live connection to NODE_ID
+        text, _ = tool_text(args[0])
+        for p in json.loads(text).get("peers", []) or []:
+            if str(p.get("node_id", "")).lower() == args[1]:
+                print(p.get("alpn") or "-", p.get("key_scheme") or "-", str(p.get("authenticated")).lower())
+                return
+        sys.exit(1)
+    if cmd == "migration_pending":  # INSPECT_PATH -> the after build's explicit pending list (JSON), exit 1 if absent
+        text, _ = tool_text(args[0])
+        pend = (json.loads(text).get("migration") or {}).get("pending")
+        if not pend:
+            sys.exit(1)
+        print(json.dumps(pend))
+        return
+    if cmd == "records":  # TRIBLE_LOG_FILE -> "kind commit signer status sources authors" per record ('-' if absent)
+        import re
+        for line in open(args[0]):
+            m = re.match(r"(commit|merge|derive\S*|map\S*|adopt\S*)\s+([0-9A-Fa-f]{64})\b", line)
+            if not m:
+                continue
+            f = dict(re.findall(r"(\w+)=(\S+)", line))
+            print(m.group(1), m.group(2).lower(), f.get("signer", "-").lower(), f.get("signature", "-"),
+                  f.get("sources", "-").lower(), f.get("authors", "-").lower())
         return
     sys.exit(f"unknown command {cmd}")
 

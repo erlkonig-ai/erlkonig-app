@@ -65,84 +65,101 @@ every peer. **That file is a test input, not product behaviour.** With
 `PQEMP_PEER_MAP=app` the file is not written, and the "after" checks pass only
 if the ordinary app obtains and verifies the bindings itself (Astra's real flow).
 
+## Design answers this harness assumes (Astra 8a0a02c9)
+
+- **Where the migration lives.** It lives in the app's ordinary upgrade or startup path. The hook CLI drives that same code; it is not a separate migration tool.
+- **Inventory.** The inventory is the named workspace routes. Each old role maps to a successor of the same role name, and a legacy root referenced more than once reuses one successor (`successor-map-function`).
+- **Authorship.** The adopter signs only the act of adoption. Original authors stay with the retained /36 commits, and history display resolves carried content against its source commits, of which there may be several.
+- **No bridge.** There is no live /36↔/38 bridge. An edit made by a device that hasn't switched must end up reconciled into the successor or shown as explicitly pending, never silently lost.
+
 ## Steps
+
+Nodes:
+- A and B are one employee's laptop and second device.
+- C is a colleague.
+- D and E are colleagues on `team` who exist so that a missing binding (D) and a conflicting binding (E) can be tested.
 
 Before, on the /36 release (each node with its own HOME, data dir and Ed25519 key):
 
-1. A, B and C start one at a time, first on 41773 inside the namespace. Each is then moved to 47101, 47102 or 47103 with `config_set_settings` and restarted.
+1. A–E start one at a time, first on 41773 inside the namespace. Each is then moved to its own port, 47101–47105, and restarted.
 2. A creates workspaces `team` and `personal`, and adds a goal to each.
-3. A shares `team` read-write with B and C, and `personal` read-write with B. A's config collection stays private to A.
-4. B and C wait for the pending shares (sync over mDNS on `d0`) and enroll.
-5. B adds a goal to `team` and to `personal`; C adds one to `team`. So both A and B hold records they received by sync.
-6. Before checks: every holder sees all titles. C has no workspace over `personal` and no READ admission to any of its roots.
-7. All nodes stop. The record signers of every legacy root are read from each pile with `trible pile collection log --long`.
+3. A shares `team` read-write with B, C, D and E, and `personal` with B. A's config collection stays private to A.
+4. B, C, D and E find the pending shares over mDNS on `d0` and enroll. Config writes retry on a stale observation.
+5. B writes to `team` and `personal`, and C writes to `team`. So A and B each hold records the other wrote and they received by sync.
+6. Before checks: every holder sees every title. C sees only `team`. One `config_list_collections` response must parse, show C reading team roots, and show C reading no `personal` root.
+7. All nodes stop. Every legacy record is captured per holder as root, commit id, signer and signature status (`trible pile collection log --long`).
 
-Upgrade, the employee path through the hook:
+Upgrade, the employee path:
 
-1. All three nodes run /36 again. `HOOK prepare` runs on each, while the old key can still attest the binding.
-2. The nodes stop. Then A runs `switch` and `regrant` and starts on the after build, while B stays offline. C follows the same way, and B comes back last.
+1. All nodes run /36. `prepare` runs on A, B, C and E. D never prepares, so its binding is **missing**.
+2. In inject mode the peer map gives E B's binding, which is a **conflicting** binding.
+3. All nodes stop. A runs `switch` and `regrant`, then starts on the after build. B, C, D and E are offline.
+4. A writes to `team` (**a write during B's offline interval**).
+5. B, still unswitched and with no peer on its protocol, starts on /36, makes a local edit to `personal`, and stops (**the no-bridge variant**).
+6. C runs `switch` and `regrant` and starts. Then B does the same, returning last. D and E stay offline.
 
-After: the checks below run against the after build.
+After: the checks below, then fresh edits A→B, B→A and C→A+B, tracked by goal id. Finally every record is read with the nodes stopped.
 
 ## Checks
 
-| id | brief's "after" check |
+| id | what must hold |
 |---|---|
-| `identity-N` | each node runs under the identity it prepared, not its old one |
-| `old-key-retained-N` | the old key is kept byte-identical as `self.ed25519.key` |
-| `no-manual-step-N` | services run after a start with stdin closed and nothing answered; every hook call also had `</dev/null` |
-| `successor-routes-{team,personal}` | A's workspace routes all moved to successor collections |
-| `{A,B,C}-*-history` | A and B see their whole history under the successor routes; C sees the team history |
-| `C-no-personal`, `C-cannot-read-personal`, `C-cannot-read-legacy-personal` | C sees no private data of A's, successor or legacy |
-| `legacy-authors-unchanged` | old records keep their original authors (each legacy record stream verifies with the same signers as before) |
-| `edit-signed-by-new-handle`, `no-ed25519-in-successors` | new records carry new-handle signatures |
-| `edit-A-to-B`, `edit-B-to-A` | a fresh edit from A reaches B; B, which was offline while A upgraded, gets an edit to A |
-| `build-differs` | the after build is not /36. This is the only, inferential evidence that the edits travelled over /38 |
+| `identity-N`, `old-key-retained-N`, `no-manual-step-N` | runs as the prepared identity; old key kept byte-identical as `self.ed25519.key`; services run and every hook step succeeded with stdin closed |
+| `successor-roles-{team,personal}` | **every** role of the workspace, by name, has a root that is not any legacy root; no role is added or lost |
+| `successor-map-function` | each legacy root maps to exactly one successor |
+| `regrant-{B,C}-admitted`, `regrant-D-missing-pending`, `regrant-E-conflict-pending` | only recipients with a missing or conflicting binding are pending (the conflict case is SKIP in app mode) |
+| `{A,B,C}-*-history` | A and B see their whole history under the successor routes, and C sees the team history |
+| `offline-write-reaches-B` | A's write made while B was offline is visible to B after it returns |
+| `unswitched-edit-not-lost` | B's /36 edit made after A switched is in the successor on A and B, or B's `config_inspect` reports it in `migration.pending` |
+| `C-no-personal`, `C-cannot-read-personal`, `C-cannot-read-legacy-personal` | one successful, well-formed `config_list_collections` response shows C reading team roots and no `personal` root, successor or legacy |
+| `edit-A-to-B`, `edit-B-to-A`, `edit-C-to-A-and-B` | each fresh edit, found by its goal id, reaches each reader through a switched writer |
+| `pq-transport-A-B` | A's live connection to B's new handle negotiated a protocol matching `PQEMP_EXPECT_ALPN` (default `38`) with a typed, non-Ed25519, authenticated key scheme |
+| `legacy-records-unchanged` | every legacy record (commit id and signer) each holder had is still there, and all of them verify |
+| `provenance-original-authors` | every legacy goals commit is named by a successor record's `sources=`, whose `authors=` gives the original author; A never appears for B's or C's edits |
+| `keyed-edits-*` | each receiver holds, for each fresh edit, a non-carried (no `sources=`) keyed commit signed by the writer's new handle with `signature=ok`; no commit by that handle fails verification |
+| `no-ed25519-in-successors` | no successor goals record is signed by an old Ed25519 key |
 
-## The hook
+On /36, every check that needs successor collections is failed with "no successor collections". It can't pass on the legacy routes.
 
-The hook is one executable, `PQEMP_HOOK`, called with a verb. It always gets
-stdin `/dev/null`; a hook that needs a password or answer fails the scenario.
-Exit 0 means done; anything else is recorded as FAIL with the hook's stderr.
+## The hook, and what the after build must expose
+
+The hook is one executable, `PQEMP_HOOK`, called with a verb. Stdin is always `/dev/null`: a hook that needs a password or answer fails the scenario. Exit 0 means done; anything else is recorded as FAIL with the hook's stderr.
 
 ```
 HOOK prepare --home H --data-dir D --url URL --out BINDING
     The node is RUNNING on the before build at URL. Create the device's new
-    typed identity locally, keeping the private key in H's custody and never on
-    stdout. Write to BINDING the old->new binding, attested by the old key.
-    Print the new handle as one line of 64 lowercase hex on stdout. That is
-    what config_inspect.node_id must report after the switch.
+    typed identity in H's custody, never printing the private key to stdout. Write the
+    old->new binding attested by the old key to BINDING. Print the new handle
+    as one line of 64 lowercase hex; config_inspect.node_id must equal it after the switch.
 HOOK switch --home H --data-dir D
-    The node is STOPPED. Make the new identity the node's own. Keep the old key
+    The node is STOPPED. Make the new identity the node's own, and keep the old key
     byte-identical as H/.local/share/triblespace/custody/self.ed25519.key. Give
-    every workspace route a successor collection and carry the legacy content
-    into it. The legacy collections are left as they are.
+    every named workspace route a successor by role, reusing one successor
+    per legacy root, and carry the legacy content in. Leave legacy collections as they are.
 HOOK regrant --home H --data-dir D [--peer-map FILE]
-    The node is STOPPED and has switched. As owner, reissue each share on the
-    successor collections to the recipients whose binding has been verified
-    against their old identity. Recipients without a binding, or with a
-    conflicting one, stay pending. The others go ahead. FILE (inject mode only)
-    has lines "old_node_id new_handle binding_path" and is a TEST INPUT.
-    In app mode the hook gets no map and must use what the app obtained.
+    The node is STOPPED and has switched. As owner, reissue each share on the successors
+    to recipients whose binding verifies against their old identity. Print one
+    line per recipient: "<old node id hex> admitted <new handle>" or
+    "<old node id hex> pending <reason>". A missing or conflicting binding
+    leaves only that recipient pending. FILE (inject mode only) has lines
+    "old_node_id new_handle binding_path" and is a TEST INPUT.
 ```
 
-The after build must then start with `erlkonig serve --data-dir D` (HOME=H) and
-carry on without any further step.
+The after build must then start with `erlkonig serve --data-dir D` (HOME=H), with no further step, and expose the following:
+
+- **Provenance.** `trible pile collection log --long` on a successor prints, on each carried record, `sources=<legacy commit id>[,...]` and `authors=<original signer>[,...]`. Fresh records print neither.
+- **Explicit pending state.** `config_inspect.migration.pending` is a non-empty list naming edits that couldn't be carried, such as an unswitched device's /36 edits. It is absent or empty when nothing is pending.
+- **Transport evidence.** `config_inspect.peers[]` lists live connections as `{node_id, alpn, key_scheme, authenticated}`. As an alternative, the serve log carries a line `peer connection node=<hex> alpn=<protocol> key_scheme=<scheme> authenticated=true`.
 
 ## Result on /36 (`receipts-36/`, r9 aa3dfcce CLI, trible 1394c026, 2026-12-08)
 
-All 8 before checks pass. A and B each hold team and personal records written on
-the other device and received by sync; C holds team only. Every signer in the
-legacy streams is one of the three old keys, and every signature verifies.
-Sharing reached its recipients over mDNS on `d0` within seconds.
+**Before: 8 of 8 PASS.**
+- A and B each hold `team` and `personal` records written on the other device and received by sync, and C holds `team` only.
+- C's single collections listing shows it reading 37 team roots and no `personal` root.
+- The legacy streams hold 13 records across A, B and C. Their signers are exactly the three old keys, and all signatures verify.
 
-The placeholder hook refuses all 9 steps (exit code 3), and 23 of the 25 after
-checks fail, as they should without a cutover. Two pass on /36 because they
-are properties the cutover must keep:
+**Upgrade: all 10 hook steps FAIL** (the placeholder exits 3).
 
-- `C-cannot-read-legacy-personal` passes.
-- `legacy-authors-unchanged` passes.
-
-The history, privacy and edit checks still run and record what they saw. On
-/36 they observe only the legacy routes, so they are failed with "no successor
-collections".
+**After: 34 of 36 FAIL.** Every check that needs successors fails with the reason "no successor collections", "no line" from regrant, "new handle none", or an absent `peers` or `migration` field. None passes on the legacy routes. The 2 that pass are invariants the cutover must keep, and both rest on real data:
+- `C-cannot-read-legacy-personal`: the same response shows C reading 37 team roots.
+- `legacy-records-unchanged`: all 13 records are present and verify.

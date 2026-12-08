@@ -1,5 +1,5 @@
 #!/bin/bash
-# employee-scenario.sh -- one employee's two devices (A, B) and a colleague (C)
+# employee-scenario.sh -- one employee's two devices (A, B), a colleague (C), and colleagues D, E (missing / conflicting binding)
 # through the post-quantum key upgrade, on real Erlkonig app nodes.
 # liora-firod-vizat for liora-cc, goal a5fcb3bb, 2026-12-08. See README.md.
 #
@@ -40,7 +40,8 @@ PEER_MAP=${PQEMP_PEER_MAP:-inject}
 WAIT=${PQEMP_WAIT:-300}
 OUT=$S/out
 LIB="python3 -I $HERE/lib.py"
-declare -A PORT=([A]=47101 [B]=47102 [C]=47103)
+declare -A PORT=([A]=47101 [B]=47102 [C]=47103 [D]=47104 [E]=47105)
+EXPECT_ALPN=${PQEMP_EXPECT_ALPN:-38}  # regex the /38 connection's negotiated protocol must match
 declare -A PID=()
 
 mkdir -p "$OUT"; : > "$OUT/checks.tsv"
@@ -134,22 +135,38 @@ pending_until() { # pending_until NODE -> waits until NODE lists N pending ancho
   done
 }
 
-authors() { # authors TRIBLE NODE ROOT -> sorted distinct "signer(lowercase) signature-state" of records naming ROOT in NODE's pile
-  local f; f=$OUT/log-$2-$(echo "$3" | cut -c8-19)-$(basename "$1" | head -c 12)
+records() { # records TRIBLE NODE ROOT TAG -> "kind commit signer status sources authors" per record naming ROOT in NODE's (stopped) pile
+  local f=$OUT/log-$2-$(echo "$3" | cut -c8-19)-$4
   "$1" pile collection log "$(pile_of "$2")" "$3" --limit 0 --long > "$f" 2> "$f.err"
-  sed -nE 's/.* signer=([0-9A-Fa-f]{64}) +signature=([a-z]+).*/\1 \2/p' "$f" | tr 'A-F' 'a-f' | sort -u
+  $LIB records "$f"
 }
+goal_id() { sed -nE 's/^Added goal ([0-9a-f]{32}).*/\1/p' "$OUT/add-$1-$(echo "$2" | tr ' ' _).json.txt" 2>/dev/null; }
+privacy() { # privacy PHASE ID NODE BIN FORBIDDEN_ROOTS_FILE REQUIRED_ROOTS_FILE GATE(1|0) TAG
+  # One config_list_collections response must succeed, parse as a well-formed
+  # listing, show at least one REQUIRED root readable, and no FORBIDDEN root readable.
+  local ph=$1 id=$2 n=$3 bin=$4 forb=$5 req=$6 gate=$7 f=$OUT/collections-$3-$8.json r v
+  if ! call "$n" "$bin" config_list_collections '{}' "$f"; then check "$ph" "$id" FAIL "config_list_collections failed: $(head -c 200 "$f.txt" "$f.err" 2>/dev/null)"; return; fi
+  if ! r=$($LIB readable "$f"); then check "$ph" "$id" FAIL "collections listing malformed or missing"; return; fi
+  local have; have=$(comm -12 <(sort "$req") <(sort <<<"$r") | grep -c .)
+  local leak; leak=$(comm -12 <(sort "$forb") <(sort <<<"$r") | tr '\n' ' ')
+  v=$([ "$have" -gt 0 ] && [ -z "$leak" ] && echo 1)
+  [ "$gate" = 1 ] && v=$(verdict "$v") || v=$([ "$v" = 1 ] && echo PASS || echo FAIL)
+  check "$ph" "$id" "$v" "$n reads $have of the expected team roots in the same listing; forbidden roots readable: ${leak:-none}$([ "$gate" = 1 ] && note)"; }
+SUCC=1; NOSUCC="no successor collections, so this observed the LEGACY routes"
+verdict() { if [ "$1" = 1 ] && [ $SUCC = 1 ]; then echo PASS; else echo FAIL; fi; }
+note() { [ $SUCC = 1 ] || echo "; $NOSUCC"; }
 
 # =============================================================================
 preflight
 log "before=$BEFORE ($(sha256sum "$BEFORE" | cut -c1-12)) after=$AFTER ($(sha256sum "$AFTER" | cut -c1-12)) hook=$HOOK peer_map=$PEER_MAP"
+NODES="A B C D E"  # A, B: one employee's devices. C: a colleague. D, E: colleagues whose bindings will be missing / conflicting.
 
 # --- BEFORE: build the state on today's release ------------------------------
-for n in A B C; do first_start "$n" || { check before up-$n FAIL "node $n did not start"; exit 1; }
+for n in $NODES; do first_start "$n" || { check before up-$n FAIL "node $n did not start"; exit 1; }
   inspect "$n" "$BEFORE" b0; done
 declare -A OLD
-for n in A B C; do OLD[$n]=$($LIB field "$OUT/inspect-$n-b0.json" node_id); cp -p "$(key_of "$n")" "$OUT/old-key-$n"; done
-log "old node ids: A=${OLD[A]} B=${OLD[B]} C=${OLD[C]}"
+for n in $NODES; do OLD[$n]=$($LIB field "$OUT/inspect-$n-b0.json" node_id); cp -p "$(key_of "$n")" "$OUT/old-key-$n"; done
+log "old node ids: $(for n in $NODES; do printf '%s=%s ' $n "${OLD[$n]}"; done)"
 
 for label in team personal; do
   inspect A "$BEFORE" create
@@ -158,28 +175,32 @@ for label in team personal; do
 done
 inspect A "$BEFORE" ws
 WS_TEAM=$($LIB workspace "$OUT/inspect-A-ws.json" team); WS_PERS=$($LIB workspace "$OUT/inspect-A-ws.json" personal)
-$LIB routes "$OUT/inspect-A-ws.json" team > "$OUT/routes-team-before"; $LIB routes "$OUT/inspect-A-ws.json" personal > "$OUT/routes-personal-before"
-log "A team=$WS_TEAM ($(wc -l < "$OUT/routes-team-before") roots) personal=$WS_PERS ($(wc -l < "$OUT/routes-personal-before") roots)"
+for w in team personal; do $LIB routes "$OUT/inspect-A-ws.json" $w > "$OUT/routes-$w-before"; $LIB roles "$OUT/inspect-A-ws.json" $w > "$OUT/roles-$w-before"; done
+cat "$OUT/routes-team-before" "$OUT/routes-personal-before" | sort -u > "$OUT/routes-legacy"
+role_root() { awk -v r="$2" '$1==r{print $2}' "$1"; }  # role_root ROLES_FILE ROLE
+log "A team=$WS_TEAM ($(wc -l < "$OUT/roles-team-before") roles) personal=$WS_PERS ($(wc -l < "$OUT/roles-personal-before") roles)"
 
 add_goal A "$BEFORE" "$WS_TEAM" "A team before"; add_goal A "$BEFORE" "$WS_PERS" "A personal before"
 
-share() { inspect A "$BEFORE" share
-  call A "$BEFORE" config_share_workspace "{\"observation\":\"$(observation A share)\",\"workspace\":\"$1\",\"recipient\":\"$2\",\"access\":\"read_write\"}" "$OUT/share-$3.json"; }
-share "$WS_TEAM" "${OLD[B]}" team-B && share "$WS_TEAM" "${OLD[C]}" team-C && share "$WS_PERS" "${OLD[B]}" personal-B \
-  || { check before share FAIL "$(cat "$OUT"/share-*.json.txt 2>/dev/null | tail -3)"; exit 1; }
+share() { local i; for i in 1 2 3 4 5; do  # a fresh observation per try: background config writes race the share
+  inspect A "$BEFORE" share
+  call A "$BEFORE" config_share_workspace "{\"observation\":\"$(observation A share)\",\"workspace\":\"$1\",\"recipient\":\"$2\",\"access\":\"read_write\"}" "$OUT/share-$3.json" && return 0
+  grep -q 'inspect before' "$OUT/share-$3.json.txt" || return 1; log "share $3: observation stale, retry $i"; sleep 1; done; return 1; }
+for n in B C D E; do share "$WS_TEAM" "${OLD[$n]}" team-$n || { check before share FAIL "team to $n: $(cat "$OUT/share-team-$n.json.txt")"; exit 1; }; done
+share "$WS_PERS" "${OLD[B]}" personal-B || { check before share FAIL "personal to B: $(cat "$OUT/share-personal-B.json.txt")"; exit 1; }
 
 enroll() { # enroll NODE COUNT LABELPREFIX
   local n=$1 rows; rows=$(pending_until "$n" "$2") || { check before discover-$n FAIL "pending shares after ${WAIT}s: ${rows:-none}"; return 1; }
   local i=0 anchor roots
   while read -r anchor roots; do i=$((i+1))
-    inspect "$n" "$BEFORE" enroll
-    local arr; arr=$(printf '"%s",' $roots); arr="[${arr%,}]"
-    call "$n" "$BEFORE" config_enroll_pending_share "{\"observation\":\"$(observation "$n" enroll)\",\"anchor\":\"$anchor\",\"roots\":$arr,\"label\":\"$3-$anchor\"}" "$OUT/enroll-$n-$i.json" \
-      || { check before enroll-$n FAIL "$(cat "$OUT/enroll-$n-$i.json.txt")"; return 1; }
+    local arr; arr=$(printf '"%s",' $roots); arr="[${arr%,}]"; local t
+    for t in 1 2 3 4 5; do inspect "$n" "$BEFORE" enroll
+      call "$n" "$BEFORE" config_enroll_pending_share "{\"observation\":\"$(observation "$n" enroll)\",\"anchor\":\"$anchor\",\"roots\":$arr,\"label\":\"$3-$anchor\"}" "$OUT/enroll-$n-$i.json" && break
+      grep -q 'inspect before\|changed' "$OUT/enroll-$n-$i.json.txt" && [ $t -lt 5 ] || { check before enroll-$n FAIL "$(cat "$OUT/enroll-$n-$i.json.txt")"; return 1; }
+      log "enroll $n: observation stale, retry $t"; sleep 1; done
   done <<<"$rows"
 }
-enroll B 2 shared && enroll C 1 shared || exit 1
-# Labels on the recipients are "shared-<anchor>"; find which one is team by its routes.
+enroll B 2 shared && enroll C 1 shared && enroll D 1 shared && enroll E 1 shared || exit 1
 ws_by_routes() { $LIB workspace_by_roots "$OUT/inspect-$1-$2.json" "$3" 2>/dev/null; } # NODE INSPECT_TAG ROUTES_FILE
 inspect B "$BEFORE" ws; inspect C "$BEFORE" ws
 B_TEAM=$(ws_by_routes B ws "$OUT/routes-team-before"); B_PERS=$(ws_by_routes B ws "$OUT/routes-personal-before")
@@ -189,31 +210,37 @@ log "B team=$B_TEAM personal=$B_PERS; C team=$C_TEAM personal=${C_PERS:-none}"
 add_goal B "$BEFORE" "$B_TEAM" "B team before"; add_goal B "$BEFORE" "$B_PERS" "B personal before"
 add_goal C "$BEFORE" "$C_TEAM" "C team before"
 
-m=$(until_sees A "$BEFORE" "$WS_TEAM" "A team before" "B team before" "C team before"); check before A-team "$([ -z "$m" ] && echo PASS || echo FAIL)" "A sees team records of A, B, C${m:+; missing$m}"
-m=$(until_sees A "$BEFORE" "$WS_PERS" "A personal before" "B personal before"); check before A-personal "$([ -z "$m" ] && echo PASS || echo FAIL)" "A sees personal records of A, B${m:+; missing$m}"
-m=$(until_sees B "$BEFORE" "$B_TEAM" "A team before" "B team before" "C team before"); check before B-team "$([ -z "$m" ] && echo PASS || echo FAIL)" "B sees team records of A, B, C${m:+; missing$m}"
-m=$(until_sees B "$BEFORE" "$B_PERS" "A personal before" "B personal before"); check before B-personal "$([ -z "$m" ] && echo PASS || echo FAIL)" "B sees personal records of A, B${m:+; missing$m}"
-m=$(until_sees C "$BEFORE" "$C_TEAM" "A team before" "B team before" "C team before"); check before C-team "$([ -z "$m" ] && echo PASS || echo FAIL)" "C sees team records of A, B, C${m:+; missing$m}"
+seen() { # seen PHASE ID NODE BIN WS GATE TITLE...
+  local ph=$1 id=$2 n=$3 bin=$4 ws=$5 gate=$6; shift 6; local m v
+  if [ -z "$ws" ]; then check "$ph" "$id" FAIL "$n has no workspace over the expected routes"; return; fi
+  m=$(until_sees "$n" "$bin" "$ws" "$@"); v=$([ -z "$m" ] && echo 1)
+  if [ "$gate" = 1 ]; then v=$(verdict "$v"); else v=$([ "$v" = 1 ] && echo PASS || echo FAIL); fi
+  check "$ph" "$id" "$v" "$n sees: $(IFS='|'; echo "$*")${m:+; missing$m}$([ "$gate" = 1 ] && note)"; }
+seen before A-team A "$BEFORE" "$WS_TEAM" 0 "A team before" "B team before" "C team before"
+seen before A-personal A "$BEFORE" "$WS_PERS" 0 "A personal before" "B personal before"
+seen before B-team B "$BEFORE" "$B_TEAM" 0 "A team before" "B team before" "C team before"
+seen before B-personal B "$BEFORE" "$B_PERS" 0 "A personal before" "B personal before"
+seen before C-team C "$BEFORE" "$C_TEAM" 0 "A team before" "B team before" "C team before"
 check before C-no-personal "$([ -z "$C_PERS" ] && echo PASS || echo FAIL)" "C has no workspace over personal's roots"
-call C "$BEFORE" config_list_collections '{}' "$OUT/collections-C-before.json"
-leak=$(comm -12 <(sort "$OUT/routes-personal-before") <($LIB readable "$OUT/collections-C-before.json" | sort))
-check before C-cannot-read-personal "$([ -z "$leak" ] && echo PASS || echo FAIL)" "C is admitted to READ none of personal's roots${leak:+; leaked $leak}"
+privacy before C-cannot-read-personal C "$BEFORE" "$OUT/routes-personal-before" "$OUT/routes-team-before" 0 before
 
-# Writers stopped, then authors of the history as it stands (the legacy record stream).
-for n in A B C; do stop "$n"; done
-for n in A B C; do for r in $(cat "$OUT/routes-team-before" "$OUT/routes-personal-before"); do
-  authors "$TRIBLE_BEFORE" "$n" "$r" | sed "s/^/$r /" ; done > "$OUT/authors-$n-before"; done
-nb=$(sort -u "$OUT"/authors-*-before | awk '{print $2}' | sort -u | tr '\n' ' ')
+# Writers stopped; the legacy record stream of every holder, record by record.
+for n in $NODES; do stop "$n"; done
+for n in A B C; do for r in $(cat "$OUT/routes-legacy"); do
+  records "$TRIBLE_BEFORE" "$n" "$r" before | awk -v r="$r" '{print r, $2, $3, $4}'; done | sort > "$OUT/legacy-$n-before"; done
+nb=$(cat "$OUT"/legacy-[ABC]-before | awk '{print $3}' | sort -u | tr '\n' ' ')
 want=$(printf '%s\n' "${OLD[A]}" "${OLD[B]}" "${OLD[C]}" | sort | tr '\n' ' ')
-bad=$(cat "$OUT"/authors-*-before | awk '$3 != "ok"' | head -3)
-check before authors "$([ "$nb" = "$want" ] && [ -z "$bad" ] && echo PASS || echo FAIL)" "signers of the shared history are exactly A, B, C's old keys, all signatures ok (got: ${nb:-none}${bad:+; unverified: $bad})"
+bad=$(cat "$OUT"/legacy-[ABC]-before | awk '$4 != "ok"' | head -3)
+check before authors "$([ "$nb" = "$want" ] && [ -z "$bad" ] && echo PASS || echo FAIL)" "$(cat "$OUT"/legacy-[ABC]-before | wc -l) legacy records; signers exactly A, B, C's old keys; all signatures ok${bad:+; unverified: $bad}"
+# Commit ids of the goals (compass) history each holder must carry.
+for w in team personal; do role_root "$OUT/roles-$w-before" compass > "$OUT/compass-$w-before"; done
 
 # --- UPGRADE: the employee path, through the hook ----------------------------
-# prepare: every device, while /36 still runs, makes its new identity and an
-# old-key-attested binding (Astra 8de22b41). Nodes are running for this step.
-for n in A B C; do serve "$n" "$BEFORE"; done
+# prepare: every device but D, while /36 still runs, makes its new identity and an
+# old-key-attested binding (Astra 8de22b41). D never prepares: its binding is MISSING.
+for n in $NODES; do serve "$n" "$BEFORE"; done
 declare -A NEW
-for n in A B C; do
+for n in A B C E; do
   "$HOOK" prepare --home "$(home_of "$n")" --data-dir "$(data_of "$n")" --url "$(url_of "$n")" \
     --out "$OUT/binding-$n" < /dev/null > "$OUT/hook-prepare-$n.out" 2> "$OUT/hook-prepare-$n.err"; rc=$?
   NEW[$n]=$(grep -oE '^[0-9a-f]{64}$' "$OUT/hook-prepare-$n.out" | head -1)
@@ -222,13 +249,15 @@ done
 if [ "$PEER_MAP" = inject ]; then
   # TEST INPUT: the scenario, not the app, hands each owner its peers' prepared
   # bindings. With PQEMP_PEER_MAP=app this file is not written, and the app must
-  # obtain and verify the bindings itself.
+  # obtain and verify the bindings itself. D has no line (missing binding); E's
+  # line carries B's binding, which attests B's old identity, not E's (conflict).
   { echo "# TEST INPUT (employee-scenario.sh, PQEMP_PEER_MAP=inject): old node id, new handle, binding file"
-    for n in A B C; do echo "${OLD[$n]} ${NEW[$n]:-none} $OUT/binding-$n"; done; } > "$OUT/peer-map.test-input"
+    for n in A B C; do echo "${OLD[$n]} ${NEW[$n]:-none} $OUT/binding-$n"; done
+    echo "${OLD[E]} ${NEW[E]:-none} $OUT/binding-B"; } > "$OUT/peer-map.test-input"
   MAPARG=(--peer-map "$OUT/peer-map.test-input")
 else MAPARG=(); fi
 
-for n in A B C; do stop "$n"; done
+for n in $NODES; do stop "$n"; done
 HOOK_FAILS=$(grep -c $'^upgrade\t.*\tFAIL\t' "$OUT/checks.tsv")
 hook() { # hook VERB NODE ARGS... : one offline hook step, stdin closed, rc recorded
   local verb=$1 n=$2; shift 2
@@ -236,9 +265,31 @@ hook() { # hook VERB NODE ARGS... : one offline hook step, stdin closed, rc reco
     < /dev/null > "$OUT/hook-$verb-$n.out" 2> "$OUT/hook-$verb-$n.err"; local rc=$?
   [ $rc = 0 ] || HOOK_FAILS=$((HOOK_FAILS + 1))
   check upgrade $verb-$n "$([ $rc = 0 ] && echo PASS || echo FAIL)" "rc=$rc, stdin closed: $(head -c 200 "$OUT/hook-$verb-$n.err")"; }
-# A switches, reissues its shares and starts on the after build while B stays
-# offline; then C; B last, returning from offline.
-for n in A C B; do hook switch "$n"; hook regrant "$n" "${MAPARG[@]}"; serve "$n" "$AFTER"; done
+
+# A switches, reissues its shares and starts on the after build. B, C, D, E are offline.
+hook switch A; hook regrant A "${MAPARG[@]}"; serve A "$AFTER"
+inspect A "$AFTER" ws2 || true
+A_TEAM2=$($LIB workspace "$OUT/inspect-A-ws2.json" team 2>/dev/null); A_PERS2=$($LIB workspace "$OUT/inspect-A-ws2.json" personal 2>/dev/null)
+for w in team personal; do $LIB routes "$OUT/inspect-A-ws2.json" $w > "$OUT/routes-$w-after" 2>/dev/null; $LIB roles "$OUT/inspect-A-ws2.json" $w > "$OUT/roles-$w-after" 2>/dev/null; done
+# Every role by name must have a successor: same role set, every root new.
+for w in team personal; do
+  bad=$(join -a1 -e MISSING -o 1.1,1.2,2.2 <(sort "$OUT/roles-$w-before") <(sort "$OUT/roles-$w-after") \
+    | awk -v L="$OUT/routes-legacy" 'BEGIN{while((getline x < L)>0) leg[x]=1} $3=="MISSING"||($3 in leg){print $1}' | tr '\n' ' ')
+  extra=$(join -v2 <(sort "$OUT/roles-$w-before") <(sort "$OUT/roles-$w-after") | awk '{print $1}' | tr '\n' ' ')
+  ok=$([ -s "$OUT/roles-$w-after" ] && [ -z "$bad" ] && [ -z "$extra" ] && echo PASS || echo FAIL); [ $ok = PASS ] || SUCC=0
+  check after successor-roles-$w $ok "every one of $(wc -l < "$OUT/roles-$w-before") $w roles has a successor root, by name; without one: $(wc -w <<<"$bad")${extra:+; unexpected roles: $extra}"
+done
+# Repeated references reuse one successor (Astra 8a0a02c9 (5)): one legacy root, one successor.
+for w in team personal; do join <(sort "$OUT/roles-$w-before") <(sort "$OUT/roles-$w-after") | awk '{print $2, $3}'; done | sort -u > "$OUT/successor-map"
+check after successor-map-function "$(verdict "$([ -s "$OUT/successor-map" ] && awk '{c[$1]++} END{for(k in c) if(c[k]>1) bad=1; print bad?"":1}' "$OUT/successor-map")")" "each legacy root maps to exactly one successor across A's workspaces$(note)"
+# A writes while B is offline.
+[ -n "$A_TEAM2" ] && add_goal A "$AFTER" "$A_TEAM2" "A team during B offline"
+
+# B, still unswitched and alone, makes a local edit on /36, then goes offline again.
+serve B "$BEFORE"; add_goal B "$BEFORE" "$B_PERS" "B personal while unswitched"; stop B
+
+hook switch C; hook regrant C "${MAPARG[@]}"; serve C "$AFTER"
+hook switch B; hook regrant B "${MAPARG[@]}"; serve B "$AFTER"   # B returns last; D, E stay offline
 
 # --- AFTER: the checks the assembled build must pass -------------------------
 declare -A SWITCHED
@@ -252,67 +303,95 @@ for n in A B C; do
   k=$(key_of "$n"); e=${k%self.key}self.ed25519.key
   check after old-key-retained-$n "$(cmp -s "$e" "$OUT/old-key-$n" && echo PASS || echo FAIL)" "self.ed25519.key byte-identical to the old self.key$([ -e "$e" ] || echo ' (absent)')"
 done
+SW_AB=$([ "${SWITCHED[A]}${SWITCHED[B]}" = 11 ] && echo 1 || echo 0)
 
-inspect A "$AFTER" ws2 || true
-A_TEAM2=$($LIB workspace "$OUT/inspect-A-ws2.json" team 2>/dev/null); A_PERS2=$($LIB workspace "$OUT/inspect-A-ws2.json" personal 2>/dev/null)
-$LIB routes "$OUT/inspect-A-ws2.json" team > "$OUT/routes-team-after" 2>/dev/null; $LIB routes "$OUT/inspect-A-ws2.json" personal > "$OUT/routes-personal-after" 2>/dev/null
-SUCC=1
-for w in team personal; do
-  same=$(comm -12 "$OUT/routes-$w-before" "$OUT/routes-$w-after" | grep -c .)
-  ok=$([ -s "$OUT/routes-$w-after" ] && [ "$same" = 0 ] && echo PASS || echo FAIL); [ $ok = PASS ] || SUCC=0
-  check after successor-routes-$w $ok "A's $w routes all moved to successor collections ($same of $(grep -c . "$OUT/routes-$w-after") still legacy)"
-done
-# Without successor routes every "after" observation below is of the legacy
-# collections: it is still run and its observation recorded, but it cannot pass.
-NOSUCC="no successor collections, so this observed the LEGACY routes"
-verdict() { # verdict OBSERVED_OK -> PASS only with successor routes
-  if [ "$1" = 1 ] && [ $SUCC = 1 ]; then echo PASS; else echo FAIL; fi; }
-note() { [ $SUCC = 1 ] || echo "; $NOSUCC"; }
+# Only the recipients without a valid binding stay pending (A's regrant report).
+regrant_status() { awk -v id="$1" '$1==id{print $2; exit}' "$OUT/hook-regrant-A.out" 2>/dev/null; }
+for n in B C; do s=$(regrant_status "${OLD[$n]}")
+  check after regrant-$n-admitted "$([ "$s" = admitted ] && echo PASS || echo FAIL)" "A's regrant reports $n (verified binding): ${s:-no line}"; done
+s=$(regrant_status "${OLD[D]}"); check after regrant-D-missing-pending "$([ "$s" = pending ] && echo PASS || echo FAIL)" "A's regrant reports D (no binding): ${s:-no line}"
+if [ "$PEER_MAP" = inject ]; then s=$(regrant_status "${OLD[E]}")
+  check after regrant-E-conflict-pending "$([ "$s" = pending ] && echo PASS || echo FAIL)" "A's regrant reports E (binding attests another identity): ${s:-no line}"
+else check after regrant-E-conflict-pending SKIP "a conflicting binding is only injectable with PQEMP_PEER_MAP=inject"; fi
+
 inspect B "$AFTER" ws2 || true; inspect C "$AFTER" ws2 || true
 B_TEAM2=$(ws_by_routes B ws2 "$OUT/routes-team-after"); B_PERS2=$(ws_by_routes B ws2 "$OUT/routes-personal-after")
 C_TEAM2=$(ws_by_routes C ws2 "$OUT/routes-team-after"); C_PERS2=$(ws_by_routes C ws2 "$OUT/routes-personal-after")
-history() { # history ID NODE WS TITLE...
-  local id=$1 n=$2 ws=$3; shift 3; local m
-  if [ -z "$ws" ]; then check after "$id" FAIL "$n has no workspace over A's current routes"; return; fi
-  m=$(until_sees "$n" "$AFTER" "$ws" "$@")
-  check after "$id" "$(verdict "$([ -z "$m" ] && echo 1)")" "$n sees: $(IFS='|'; echo "$*")${m:+; missing$m}$(note)"; }
-history A-team-history A "$A_TEAM2" "A team before" "B team before" "C team before"
-history A-personal-history A "$A_PERS2" "A personal before" "B personal before"
-history B-team-history B "$B_TEAM2" "A team before" "B team before" "C team before"
-history B-personal-history B "$B_PERS2" "A personal before" "B personal before"
-history C-team-history C "$C_TEAM2" "A team before" "B team before" "C team before"
-check after C-no-personal "$(verdict "$([ -z "$C_PERS2" ] && echo 1)")" "C has no workspace over personal's current roots$(note)"
-call C "$AFTER" config_list_collections '{}' "$OUT/collections-C-after.json" || true
-leak=$(comm -12 <(sort "$OUT/routes-personal-after" 2>/dev/null) <($LIB readable "$OUT/collections-C-after.json" 2>/dev/null | sort))
-check after C-cannot-read-personal "$(verdict "$([ -z "$leak" ] && echo 1)")" "C is admitted to READ none of personal's current roots${leak:+; leaked $leak}$(note)"
-leak=$(comm -12 <(sort "$OUT/routes-personal-before") <($LIB readable "$OUT/collections-C-after.json" 2>/dev/null | sort))
-check after C-cannot-read-legacy-personal "$([ -z "$leak" ] && echo PASS || echo FAIL)" "C still READs none of personal's legacy roots${leak:+; leaked $leak}"
+seen after A-team-history A "$AFTER" "$A_TEAM2" 1 "A team before" "B team before" "C team before"
+seen after A-personal-history A "$AFTER" "$A_PERS2" 1 "A personal before" "B personal before"
+seen after B-team-history B "$AFTER" "$B_TEAM2" 1 "A team before" "B team before" "C team before"
+seen after B-personal-history B "$AFTER" "$B_PERS2" 1 "A personal before" "B personal before"
+seen after C-team-history C "$AFTER" "$C_TEAM2" 1 "A team before" "B team before" "C team before"
+seen after offline-write-reaches-B B "$AFTER" "$B_TEAM2" 1 "A team during B offline"
+# B's unswitched /36 edit: reconciled into the successor on both devices, or explicitly pending on B.
+m=$( { [ -n "$B_PERS2" ] && until_sees B "$AFTER" "$B_PERS2" "B personal while unswitched"; } && { [ -n "$A_PERS2" ] && until_sees A "$AFTER" "$A_PERS2" "B personal while unswitched"; } && echo carried)
+pend=$($LIB migration_pending "$OUT/inspect-B-a0.json" 2>/dev/null)
+check after unswitched-edit-not-lost "$( { [ "$m" = carried ] && [ $SUCC = 1 ]; } || [ -n "$pend" ] && echo PASS || echo FAIL)" "B's edit made on /36 after A switched: $([ "$m" = carried ] && echo 'in the successor on A and B' || echo 'not seen in the successor on A and B'); B's config_inspect migration.pending: ${pend:-absent}$(note)"
+check after C-no-personal "$(verdict "$([ -z "$C_PERS2" ] && [ -n "$C_TEAM2" ] && echo 1)")" "C has a team workspace and none over personal's current roots$(note)"
+privacy after C-cannot-read-personal C "$AFTER" "$OUT/routes-personal-after" "$OUT/routes-team-after" 1 after
+privacy after C-cannot-read-legacy-personal C "$AFTER" "$OUT/routes-personal-before" <(cat "$OUT/routes-team-after" "$OUT/routes-team-before") 0 after-legacy
 
-# A fresh cross-device edit after the upgrade, each way, from the switched identities.
-if [ -n "$A_TEAM2" ] && [ -n "$B_TEAM2" ] && [ -n "$A_PERS2" ] && [ -n "$B_PERS2" ]; then
-  add_goal A "$AFTER" "$A_TEAM2" "A team after"; add_goal B "$AFTER" "$B_PERS2" "B personal after"
-  sw=$([ "${SWITCHED[A]}${SWITCHED[B]}" = 11 ] && echo 1 || echo 0)
-  m=$(until_sees B "$AFTER" "$B_TEAM2" "A team after")
-  check after edit-A-to-B "$(verdict "$([ -z "$m" ] && [ $sw = 1 ] && echo 1)")" "A's new team edit reaches B${m:+; missing$m}$([ $sw = 1 ] || echo '; A or B still on its old identity')$(note)"
-  m=$(until_sees A "$AFTER" "$A_PERS2" "B personal after")
-  check after edit-B-to-A "$(verdict "$([ -z "$m" ] && [ $sw = 1 ] && echo 1)")" "B (offline while A upgraded) gets a new personal edit to A${m:+; missing$m}$([ $sw = 1 ] || echo '; A or B still on its old identity')$(note)"
-else
-  check after edit-A-to-B FAIL "no common workspace to edit"; check after edit-B-to-A FAIL "no common workspace to edit"
-fi
+# Fresh edits after everyone is back, tracked by goal id: A->B (team), B->A (personal), C->A and C->B (team).
+fresh() { # fresh ID WRITER WS_W TITLE READER WS_R...
+  local id=$1 w=$2 ws=$3 t=$4; shift 4; local g m r ok=1 det=""
+  if [ -z "$ws" ]; then check after "$id" FAIL "$w has no successor workspace to write"; return; fi
+  add_goal "$w" "$AFTER" "$ws" "$t"; g=$(goal_id "$w" "$t")
+  while [ $# -ge 2 ]; do r=$1; local rws=$2; shift 2
+    if [ -z "$rws" ] || [ -z "$g" ]; then ok=0; det="$det $r:no-workspace-or-goal"; continue; fi
+    m=$(until_sees "$r" "$AFTER" "$rws" "$g") || { ok=0; det="$det $r:missing"; }
+  done
+  check after "$id" "$(verdict "$([ $ok = 1 ] && [ "${SWITCHED[$w]:-0}" = 1 ] && echo 1)")" "goal ${g:-none} \"$t\" by $w${det:+;$det}$([ "${SWITCHED[$w]:-0}" = 1 ] || echo "; $w still on its old identity")$(note)"; }
+fresh edit-A-to-B A "$A_TEAM2" "A team after" B "$B_TEAM2"
+fresh edit-B-to-A B "$B_PERS2" "B personal after" A "$A_PERS2"
+fresh edit-C-to-A-and-B C "$C_TEAM2" "C team after" A "$A_TEAM2" B "$B_TEAM2"
 
-# Authors: the legacy record stream keeps its signers; new records are signed by new handles.
+# /38 evidence from the live post-switch connection (Astra 8a0a02c9 (4)): A's view of B.
+inspect A "$AFTER" peers || true
+pv=$($LIB peer "$OUT/inspect-A-peers.json" "${NEW[B]:-none}" 2>/dev/null)
+[ -n "$pv" ] || pv=$(sed -nE "s/.*peer connection node=${NEW[B]:-none} alpn=(\S+) key_scheme=(\S+) authenticated=(\S+).*/\1 \2 \3/p" "$OUT/serve-A.log" 2>/dev/null | tail -1)
+read -r alpn scheme authd <<<"${pv:-- - -}"
+check after pq-transport-A-B "$([ -n "${NEW[B]}" ] && [[ $alpn =~ $EXPECT_ALPN ]] && [ "$scheme" != - ] && [ "$scheme" != ed25519 ] && [ "$authd" = true ] && echo PASS || echo FAIL)" "A's live connection to B's new handle: alpn=$alpn key_scheme=$scheme authenticated=$authd (want alpn~/$EXPECT_ALPN/, a typed non-Ed25519 scheme, authenticated; from config_inspect.peers[] or the serve log line)"
+
+# Records, read with every node stopped.
 for n in A B C; do stop "$n" || true; done
-for n in A B C; do for r in $(cat "$OUT/routes-team-before" "$OUT/routes-personal-before"); do
-  authors "$TRIBLE_AFTER" "$n" "$r" | sed "s/^/$r /"; done > "$OUT/authors-$n-after-legacy"; done
-d=$(for n in A B C; do diff <(sort "$OUT/authors-$n-before") <(sort "$OUT/authors-$n-after-legacy") >/dev/null || echo "$n"; done | tr '\n' ' ')
-check after legacy-authors-unchanged "$([ -z "$d" ] && echo PASS || echo FAIL)" "each holder's legacy record stream still verifies with the same signers${d:+; differs on $d}"
-newsig=""; for r in $(cat "$OUT/routes-team-after" 2>/dev/null); do newsig="$newsig $(authors "$TRIBLE_AFTER" B "$r" | tr '\n' ' ')"; done
-check after edit-signed-by-new-handle "$([ -n "${NEW[A]}" ] && grep -q "${NEW[A]}" <<<"$newsig" && echo PASS || echo FAIL)" "B holds team successor records signed by A's new handle ${NEW[A]:-none}"
-nold=""; for r in $(cat "$OUT/routes-team-after" "$OUT/routes-personal-after" 2>/dev/null); do for n in A B C; do
-  authors "$TRIBLE_AFTER" "$n" "$r" | grep -qE "^(${OLD[A]}|${OLD[B]}|${OLD[C]}) " && nold="$nold $n:$r"; done; done
-check after no-ed25519-in-successors "$(verdict "$([ -z "$nold" ] && echo 1)")" "no record on the current routes is signed by an old Ed25519 key${nold:+; found on $(wc -w <<<"$nold") node:root pairs}$(note)"
-check after build-differs "$([ "$(sha256sum < "$AFTER")" != "$(sha256sum < "$BEFORE")" ] && echo PASS || echo FAIL)" "the after build is not the /36 release (sync over /38 is by construction of that build, not observed here)"
+for n in A B C; do for r in $(cat "$OUT/routes-legacy"); do
+  records "$TRIBLE_AFTER" "$n" "$r" after | awk -v r="$r" '{print r, $2, $3, $4}'; done | sort > "$OUT/legacy-$n-after"; done
+d=""; for n in A B C; do
+  lost=$(comm -23 "$OUT/legacy-$n-before" "$OUT/legacy-$n-after" | wc -l); nok=$(awk '$4!="ok"' "$OUT/legacy-$n-after" | wc -l)
+  [ "$lost" = 0 ] && [ "$nok" = 0 ] || d="$d $n:lost=$lost,unverified=$nok"; done
+check after legacy-records-unchanged "$([ -z "$d" ] && echo PASS || echo FAIL)" "every legacy record (commit id, signer) each holder had is still there and verifies${d:+;$d}"
 
-pass=$(grep -c $'\tPASS\t' "$OUT/checks.tsv"); fail=$(grep -c $'\tFAIL\t' "$OUT/checks.tsv")
-log "done: $pass PASS, $fail FAIL (checks in $OUT/checks.tsv)"
+# Successor compass (goals) records on each holder.
+succ_compass() { role_root "$OUT/roles-$1-after" compass 2>/dev/null; }
+for w in team personal; do sc=$(succ_compass $w); for n in A B C; do
+  [ -n "$sc" ] && ! grep -qxF "$sc" "$OUT/routes-legacy" && records "$TRIBLE_AFTER" "$n" "$sc" succ-$w > "$OUT/succ-$w-$n" || : > "$OUT/succ-$w-$n"; done; done
+# Provenance (Astra 8a0a02c9 (1)): every legacy goals commit resolves from the successor
+# to its source commit and that commit's original author; A is never the author of B's or C's.
+prov=""; for w in team personal; do lc=$(cat "$OUT/compass-$w-before"); holders=$([ $w = team ] && echo "A B C" || echo "A B")
+  for n in $holders; do
+    while read -r _ cid signer _; do
+      line=$(awk -v c="$cid" '$5 ~ c' "$OUT/succ-$w-$n" | head -1)
+      [ -n "$line" ] || { prov="$prov $n:$w:${cid:0:8}:unresolved"; continue; }
+      grep -q "$signer" <<<"$(awk '{print $6}' <<<"$line")" || prov="$prov $n:$w:${cid:0:8}:author-not-$([ "$signer" = "${OLD[A]}" ] && echo A || ([ "$signer" = "${OLD[B]}" ] && echo B || echo C))"
+      [ "$signer" != "${OLD[A]}" ] && grep -qE "${OLD[A]}|${NEW[A]:-NONE}" <<<"$(awk '{print $6}' <<<"$line")" && prov="$prov $n:$w:${cid:0:8}:labelled-A"
+    done < <(awk -v r="$lc" '$1==r' "$OUT/legacy-$n-before")
+  done; done
+check after provenance-original-authors "$(verdict "$([ -z "$prov" ] && echo 1)")" "each successor goals record resolves (sources=, authors=) to its legacy commit and original author, never A for B's or C's edits$([ -n "$prov" ] && echo "; $(wc -w <<<"$prov") problems, first:$(cut -d' ' -f1-4 <<<"$prov")")$(note)"
+# Each fresh edit is its own verified keyed commit on the receiving device: not carried (no sources),
+# signed by the writer's new handle, signature ok -- at least as many as the writer's fresh goals there.
+keyed() { # keyed ID WORKSPACE WRITER COUNT RECEIVER...
+  local id=$1 w=$2 wr=$3 c=$4; shift 4; local r got bad det=""
+  for r in "$@"; do
+    got=$(awk -v k="${NEW[$wr]:-NONE}" '$3==k && $4=="ok" && $5=="-"' "$OUT/succ-$w-$r" | wc -l)
+    bad=$(awk -v k="${NEW[$wr]:-NONE}" '$3==k && $4!="ok"' "$OUT/succ-$w-$r" | wc -l)
+    [ "$got" -ge "$c" ] && [ "$bad" = 0 ] || det="$det $r:$got/$c-verified,$bad-bad"; done
+  check after "$id" "$(verdict "$([ -n "${NEW[$wr]}" ] && [ -z "$det" ] && echo 1)")" "fresh $w goals by $wr (new handle ${NEW[$wr]:-none}) held as non-carried, verified keyed commits${det:+;$det}$(note)"; }
+keyed keyed-edits-A-on-B team A 2 B
+keyed keyed-edit-B-on-A personal B 1 A
+keyed keyed-edit-C-on-A-and-B team C 1 A B
+nold=""; for f in "$OUT"/succ-*-[ABC]; do awk -v a="${OLD[A]}" -v b="${OLD[B]}" -v c="${OLD[C]}" '$3==a||$3==b||$3==c' "$f" | grep -q . && nold="$nold $(basename "$f")"; done
+check after no-ed25519-in-successors "$(verdict "$([ -z "$nold" ] && [ -s "$OUT/succ-team-A" ] && echo 1)")" "no successor goals record is signed by an old Ed25519 key${nold:+; found in$nold}$([ -s "$OUT/succ-team-A" ] || echo '; no successor records read')$(note)"
+
+pass=$(grep -c $'\tPASS\t' "$OUT/checks.tsv"); fail=$(grep -c $'\tFAIL\t' "$OUT/checks.tsv"); skip=$(grep -c $'\tSKIP\t' "$OUT/checks.tsv")
+log "done: $pass PASS, $fail FAIL, $skip SKIP (checks in $OUT/checks.tsv)"
 [ "$fail" = 0 ]
