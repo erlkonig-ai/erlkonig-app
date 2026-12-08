@@ -674,7 +674,16 @@ fn anchor_coords(space: &TribleSet, anchor: Id) -> (i128, i128) {
     (mandant, docid)
 }
 
+fn is_non_billable_position_kind(pos_type: &Option<CodeValue>) -> bool {
+    // Revolver's XRechnung SQL excludes position kinds 20 (text-only) and
+    // 30 (subtotal) regardless of any Optional flag.
+    matches!(pos_type.as_ref().map(|c| c.raw.as_str()), Some("20" | "30"))
+}
+
 fn is_optional_sales_line(pos_type: &Option<CodeValue>, optional_flag: bool) -> bool {
+    if is_non_billable_position_kind(pos_type) {
+        return false;
+    }
     optional_flag || matches!(pos_type.as_ref().map(|c| c.raw.as_str()), Some("10"))
 }
 
@@ -684,15 +693,14 @@ fn is_billable_sales_line(
     subtotal: bool,
     deactivated: bool,
 ) -> bool {
-    if subtotal || deactivated || is_optional_sales_line(pos_type, optional_flag) {
+    if subtotal
+        || deactivated
+        || is_non_billable_position_kind(pos_type)
+        || is_optional_sales_line(pos_type, optional_flag)
+    {
         return false;
     }
-    match pos_type.as_ref().map(|c| c.raw.as_str()) {
-        // Revolver's XRechnung SQL excludes position kinds 20 (text-only) and
-        // 30 (subtotal); optional lines (flag or kind 10) are excluded above.
-        Some("20" | "30") => false,
-        _ => true,
-    }
+    true
 }
 
 fn read_external_attachment(
@@ -2164,14 +2172,10 @@ fn format_sales_document_body(doc: &SalesDocumentDossier, indent: &str) -> Strin
             " [SUBTOTAL]"
         } else if l.deactivated {
             " [DEACTIVATED]"
+        } else if is_non_billable_position_kind(&l.position_type) {
+            " [NON-BILLABLE]"
         } else if l.optional {
             " [OPTIONAL]"
-        } else if l
-            .position_type
-            .as_ref()
-            .is_some_and(|c| matches!(c.raw.as_str(), "20" | "30"))
-        {
-            " [NON-BILLABLE]"
         } else {
             ""
         };
@@ -3435,5 +3439,190 @@ mod tests {
         assert!(rendered.contains("bytes NOT recovered"));
         let json = serde_json::to_string(&dossier).unwrap();
         assert!(json.contains("\"bytes_recovered\":false"));
+    }
+
+    #[test]
+    fn optional_flagged_text_and_subtotal_positions_never_enter_optional_sum_and_known_zero_vat_buckets_stay_distinct()
+    {
+        let f = DossierFixture::new();
+        // Rich 72-column sales document with explicit 0.00 EUR reduced/free VAT buckets
+        // and non-billable position kinds (20 text-only, 30 subtotal) carrying Optional=true
+        // while subtotal=false.
+        f.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("company", "1"),
+                    ("docid", "910"),
+                    ("doctype", "281"),
+                    ("f_3", "AN-2024-910"),
+                    ("f_7", "64"),
+                    ("f_8", "1000000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "190000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "1190000"),
+                    ("f_10_c", "64"),
+                    ("f_36", "1000000"),
+                    ("f_36_c", "64"),
+                    ("f_37", "0"),
+                    ("f_37_c", "64"),
+                    ("f_38", "0"),
+                    ("f_38_c", "64"),
+                    ("f_41", "190000"),
+                    ("f_41_c", "64"),
+                    ("f_42", "0"),
+                    ("f_42_c", "64"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        f.table(
+            "l_261_12",
+            &[
+                // Line 1: ordinary billable line (1,000.00 EUR)
+                row_for(
+                    "l_261_12",
+                    &[
+                        ("parent", "910"),
+                        ("itemid", "1"),
+                        ("deactivated", "f"),
+                        ("subtotal", "f"),
+                        ("numtext", "1"),
+                        ("f_1", "0"),
+                        ("f_3", "Konzept"),
+                        ("f_5", "1"),
+                        ("f_8", "1000000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "1000000"),
+                        ("f_9_c", "64"),
+                        ("f_31qyplxkljclxakpcj", "f"),
+                    ],
+                ),
+                // Line 2: genuine optional line (500.00 EUR)
+                row_for(
+                    "l_261_12",
+                    &[
+                        ("parent", "910"),
+                        ("itemid", "2"),
+                        ("deactivated", "f"),
+                        ("subtotal", "f"),
+                        ("numtext", "2"),
+                        ("f_1", "0"),
+                        ("f_3", "Optionale Erweiterung"),
+                        ("f_5", "1"),
+                        ("f_8", "500000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "500000"),
+                        ("f_9_c", "64"),
+                        ("f_31qyplxkljclxakpcj", "t"),
+                    ],
+                ),
+                // Line 3: text-only position (kind 20) with Optional=true, subtotal=false, non-zero total
+                row_for(
+                    "l_261_12",
+                    &[
+                        ("parent", "910"),
+                        ("itemid", "3"),
+                        ("deactivated", "f"),
+                        ("subtotal", "f"),
+                        ("numtext", "3"),
+                        ("f_1", "20"),
+                        ("f_3", "Hinweiszeile"),
+                        ("f_9", "250000"),
+                        ("f_9_c", "64"),
+                        ("f_31qyplxkljclxakpcj", "t"),
+                    ],
+                ),
+                // Line 4: subtotal position (kind 30) with Optional=true, subtotal=false, non-zero total
+                row_for(
+                    "l_261_12",
+                    &[
+                        ("parent", "910"),
+                        ("itemid", "4"),
+                        ("deactivated", "f"),
+                        ("subtotal", "f"),
+                        ("numtext", "4"),
+                        ("f_1", "30"),
+                        ("f_3", "Zwischensumme"),
+                        ("f_9", "1000000"),
+                        ("f_9_c", "64"),
+                        ("f_31qyplxkljclxakpcj", "t"),
+                    ],
+                ),
+            ]
+            .concat(),
+        );
+        f.ingest_at("2024-06-01 10:00:00");
+
+        let snap = read_snapshot(&f.pile, Some(&f.key), f.collection).unwrap();
+        let doc_ref = resolve_document(&snap.facts, "AN-2024-910").unwrap();
+        let dossier = document_dossier(&snap.facts, &snap.reader, doc_ref).unwrap();
+        let DocumentDossier::Sales { document: doc, .. } = &dossier else {
+            panic!("expected sales document");
+        };
+
+        assert_eq!(doc.billable_lines_sum_eur, "1000.00 EUR");
+        assert_eq!(
+            doc.optional_lines_sum_eur, "500.00 EUR",
+            "optional-flagged kind 20/30 lines must never enter optional_lines_sum_eur"
+        );
+        assert!(!doc.lines[0].optional);
+        assert!(doc.lines[1].optional);
+        assert!(!doc.lines[2].optional);
+        assert!(!doc.lines[3].optional);
+
+        // Recorded zero VAT buckets stay known 0.00 EUR, distinct from unavailable None.
+        assert_eq!(doc.net_full_eur.as_deref(), Some("1000.00 EUR"));
+        assert_eq!(doc.net_reduced_eur.as_deref(), Some("0.00 EUR"));
+        assert_eq!(doc.net_free_eur.as_deref(), Some("0.00 EUR"));
+        assert_eq!(doc.tax_full_eur.as_deref(), Some("190.00 EUR"));
+        assert_eq!(doc.tax_reduced_eur.as_deref(), Some("0.00 EUR"));
+
+        let rendered = format_document_dossier(&dossier);
+        assert!(rendered.contains("Hinweiszeile"));
+        assert!(rendered.contains("[NON-BILLABLE]"));
+        assert!(rendered.contains("[OPTIONAL]"));
+        assert!(rendered.contains("net_red=0.00 EUR"));
+        assert!(rendered.contains("net_free=0.00 EUR"));
+
+        // Companion 29-column legacy V1 capture lacks f_36..38,41..42 -> dossier must
+        // report them as None (unavailable), cleanly distinct from known 0.00 EUR above.
+        let f_v1 = DossierFixture::new();
+        let v1_row: Vec<&str> = crate::revolver::L_261_COLUMNS_V1
+            .iter()
+            .map(|c| match *c {
+                "docid" => "911",
+                "company" => "1",
+                "doctype" => "285",
+                "f_3" => "RE-2023-911",
+                "f_7" => "64",
+                "f_8" => "1000000",
+                "f_8_c" => "64",
+                "f_9" => "190000",
+                "f_9_c" => "64",
+                "f_10" => "1190000",
+                "f_10_c" => "64",
+                "trashed" => "f",
+                "deactivated" => "f",
+                _ => "\\N",
+            })
+            .collect();
+        f_v1.table("l_261", &format!("{}\n", v1_row.join("\t")));
+        f_v1.ingest_at("2023-12-01 10:00:00");
+        let snap_v1 = read_snapshot(&f_v1.pile, Some(&f_v1.key), f_v1.collection).unwrap();
+        let v1_ref = resolve_document(&snap_v1.facts, "RE-2023-911").unwrap();
+        let v1_dossier = document_dossier(&snap_v1.facts, &snap_v1.reader, v1_ref).unwrap();
+        let DocumentDossier::Sales { document: v1_doc, .. } = &v1_dossier else {
+            panic!("expected sales document");
+        };
+        assert_eq!(v1_doc.net_total_eur.as_deref(), Some("1000.00 EUR"));
+        assert_eq!(v1_doc.net_full_eur, None);
+        assert_eq!(v1_doc.net_reduced_eur, None);
+        assert_eq!(v1_doc.net_free_eur, None);
+        assert_eq!(v1_doc.tax_full_eur, None);
+        assert_eq!(v1_doc.tax_reduced_eur, None);
     }
 }

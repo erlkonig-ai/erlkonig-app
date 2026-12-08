@@ -232,14 +232,16 @@ struct Row<'a> {
 
 impl Row<'_> {
     fn raw(&self, column: &str) -> Result<Option<&str>> {
-        let index = self
-            .columns
-            .iter()
-            .position(|name| *name == column)
-            .ok_or_else(|| anyhow!("{}: column {column} was not selected", self.table))?;
-        Ok(self.values[index]
-            .as_deref()
-            .filter(|text| !text.is_empty()))
+        if let Some(index) = self.columns.iter().position(|name| *name == column) {
+            return Ok(self.values[index]
+                .as_deref()
+                .filter(|text| !text.is_empty()));
+        }
+        let canonical = columns_of(self.table)?;
+        if self.columns.len() < canonical.len() && canonical.contains(&column) {
+            return Ok(None);
+        }
+        bail!("{}: column {column} was not selected", self.table)
     }
 
     fn text(&self, column: &str) -> Result<Option<String>> {
@@ -306,13 +308,12 @@ impl Row<'_> {
         Ok(matches!(self.raw(column)?, Some("t") | Some("true")).then_some(true))
     }
 
-    fn money(&self, column: &str, options: &Options) -> Result<Option<EuroValue>> {
-        let Some(units) = self.integer(column)? else {
-            return Ok(None);
-        };
-        if units == 0 {
-            return Ok(None);
-        }
+    fn encode_money(
+        &self,
+        column: &str,
+        units: i128,
+        options: &Options,
+    ) -> Result<Option<EuroValue>> {
         let selector = self.raw(&format!("{column}_c"))?.map(str::to_owned);
         options.require_euro(selector.as_deref(), self.table, column, &self.key)?;
         if units % SOURCE_RESIDUE != 0
@@ -337,6 +338,25 @@ impl Row<'_> {
             .try_to_inline()
             .map(Some)
             .map_err(|error| anyhow!("{}.{column} {}: {error:?}", self.table, self.key))
+    }
+
+    fn money(&self, column: &str, options: &Options) -> Result<Option<EuroValue>> {
+        let Some(units) = self.integer(column)? else {
+            return Ok(None);
+        };
+        if units == 0 {
+            return Ok(None);
+        }
+        self.encode_money(column, units, options)
+    }
+
+    /// Read a monetary column while preserving a recorded `0` as exact `0.00 EUR`
+    /// distinct from `None` (SQL NULL or absent from an older capture layout).
+    fn money_preserving_zero(&self, column: &str, options: &Options) -> Result<Option<EuroValue>> {
+        let Some(units) = self.integer(column)? else {
+            return Ok(None);
+        };
+        self.encode_money(column, units, options)
     }
 
     fn date(&self, column: &str) -> Result<Option<IntervalValue>> {
@@ -1538,6 +1558,282 @@ const L_220_COLUMNS: &[&str] = &[
     "task_step",
 ];
 
+/// Historical 29-column `l_261` headerless COPY layout (pre-frozen-fields captures).
+pub(crate) const L_261_COLUMNS_V1: &[&str] = &[
+    "docid",
+    "company",
+    "doctype",
+    "credate",
+    "moddate",
+    "trashed",
+    "deactivated",
+    "state",
+    "f_1",
+    "f_2",
+    "f_3",
+    "f_7",
+    "f_8",
+    "f_8_c",
+    "f_9",
+    "f_9_c",
+    "f_10",
+    "f_10_c",
+    "f_16",
+    "f_17",
+    "f_17_c",
+    "f_18",
+    "f_24",
+    "f_25",
+    "f_28",
+    "f_39",
+    "f_40",
+    "f_44",
+    "f_45",
+];
+/// Historical 23-column `l_261_12` headerless COPY layout.
+const L_261_12_COLUMNS_V1: &[&str] = &[
+    "parent",
+    "itemid",
+    "deactivated",
+    "subtotal",
+    "itemlevel",
+    "numtext",
+    "f_1",
+    "f_3",
+    "f_5",
+    "f_6",
+    "f_8",
+    "f_8_c",
+    "f_9",
+    "f_9_c",
+    "f_10",
+    "f_11",
+    "f_12",
+    "f_19",
+    "f_19_c",
+    "f_20",
+    "f_20_c",
+    "f_21",
+    "f_21_c",
+];
+/// Historical 51-column `l_260` headerless COPY layout.
+const L_260_COLUMNS_V1: &[&str] = &[
+    "docid",
+    "company",
+    "doctype",
+    "credate",
+    "moddate",
+    "trashed",
+    "deactivated",
+    "state",
+    "f_1",
+    "f_2",
+    "f_3",
+    "f_7",
+    "f_8",
+    "f_8_c",
+    "f_9",
+    "f_9_c",
+    "f_10",
+    "f_10_c",
+    "f_13",
+    "f_16",
+    "f_17",
+    "f_17_c",
+    "f_18",
+    "f_20",
+    "f_23",
+    "f_24",
+    "f_25",
+    "f_28",
+    "f_30",
+    "f_30_c",
+    "f_31",
+    "f_31_c",
+    "f_32",
+    "f_32_c",
+    "f_33",
+    "f_34",
+    "f_35",
+    "f_35_c",
+    "f_36",
+    "f_36_c",
+    "f_38",
+    "f_45tjuahssckklqthm",
+    "f_46tjuacyxufskesax",
+    "f_47tjuachslcffatyy",
+    "f_48tjuakpxlapcpuhe",
+    "f_49tjuakhjxhltqpqh",
+    "f_52tjsqpmeltlcmptl",
+    "f_53tjsqptqheysfcxy",
+    "f_55",
+    "f_56",
+    "f_45xlqkqjxucqqkpyj",
+];
+
+fn columns_for_capture(
+    table: &str,
+    source: &Source,
+    body: &str,
+) -> Result<(&'static [&'static str], bool)> {
+    let canonical = columns_of(table)?;
+    if !matches!(source, Source::Files { .. }) {
+        return Ok((canonical, false));
+    }
+    let Some(first_row) = body
+        .split('\n')
+        .find(|line| !line.is_empty() && *line != "\\.")
+    else {
+        return Ok((canonical, false));
+    };
+    let width = first_row.split('\t').count();
+    if width == canonical.len() {
+        return Ok((canonical, false));
+    }
+    let legacy: Option<&'static [&'static str]> = match table {
+        "l_261" if width == L_261_COLUMNS_V1.len() => Some(L_261_COLUMNS_V1),
+        "l_261_12" if width == L_261_12_COLUMNS_V1.len() => Some(L_261_12_COLUMNS_V1),
+        "l_260" if width == L_260_COLUMNS_V1.len() => Some(L_260_COLUMNS_V1),
+        _ => None,
+    };
+    match legacy {
+        Some(cols) => Ok((cols, true)),
+        None => Ok((canonical, false)),
+    }
+}
+
+/// Attributes whose source columns are absent from the legacy V1 capture layout
+/// for `table`. Replaying a V1 capture treats these as unknown rather than
+/// absent, preserving already-known richer facts from current head snapshots.
+fn unobserved_in_legacy_v1(table: &str) -> Vec<Id> {
+    match table {
+        "l_261" => vec![
+            record::language.id(),
+            record::has_attachment.id(),
+            record::attachment_info.id(),
+            record::attachment_group_id.id(),
+            sales::address.id(),
+            sales::delivery_address.id(),
+            sales::alternate_billing_address_flag.id(),
+            sales::alternate_billing_address.id(),
+            sales::preface.id(),
+            sales::closing.id(),
+            sales::preface_en.id(),
+            sales::closing_en.id(),
+            sales::payment_terms.id(),
+            sales::payment_terms_en.id(),
+            sales::payment_terms_days.id(),
+            sales::discount_1_days.id(),
+            sales::discount_1_rate.id(),
+            sales::discount_1_due.id(),
+            sales::discount_2_days.id(),
+            sales::discount_2_rate.id(),
+            sales::discount_2_due.id(),
+            sales::vat_id.id(),
+            sales::service_period.id(),
+            sales::related_document.id(),
+            sales::net_full.id(),
+            sales::net_reduced.id(),
+            sales::net_free.id(),
+            sales::tax_full.id(),
+            sales::tax_reduced.id(),
+            sales::delivery_method.id(),
+            sales::division.id(),
+            sales::e_invoice_format.id(),
+            sales::e_invoice_order_number.id(),
+            sales::pdf_mail_subject.id(),
+            sales::foreign_currency.id(),
+            sales::cash_sale.id(),
+            sales::print_query.id(),
+            sales::debit_account.id(),
+        ],
+        "l_261_12" => vec![
+            line::optional.id(),
+            line::article.id(),
+            line::project.id(),
+            line::step_record.id(),
+            line::credit_account.id(),
+        ],
+        "l_260" => vec![
+            record::language.id(),
+            record::has_attachment.id(),
+            record::attachment_info.id(),
+            record::attachment_group_id.id(),
+            purchase::preface.id(),
+            purchase::closing.id(),
+            purchase::scan_ref_1.id(),
+            purchase::scan_ref_2.id(),
+            purchase::scan_ref_3.id(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn with_extra_facts(content: &Fragment, extras: &[(Id, [u8; 32])]) -> Fragment {
+    if extras.is_empty() {
+        return content.clone();
+    }
+    let mut rows: Vec<IntrinsicEntityRow> = fields_of(content, None)
+        .into_iter()
+        .map(|(attribute, value)| IntrinsicEntityRow::new(attribute, value))
+        .collect();
+    for &(attribute, value) in extras {
+        rows.push(IntrinsicEntityRow::new(attribute, value));
+    }
+    let (root, facts) = build_intrinsic_entity(rows);
+    let mut fragment = Fragment::rooted(root, facts);
+    fragment += Fragment::from_facts_and_blobs(TribleSet::new(), content.blobs().clone());
+    fragment
+}
+
+fn collect_unobserved_by_head(
+    current: &TribleSet,
+    unobserved: &HashSet<Id>,
+) -> HashMap<Id, Vec<(Id, [u8; 32])>> {
+    if unobserved.is_empty() {
+        return HashMap::new();
+    }
+    let mut by_head: HashMap<Id, Vec<(Id, [u8; 32])>> = HashMap::new();
+    for trible in current.iter() {
+        if unobserved.contains(trible.a()) {
+            let raw = trible
+                .v::<triblespace::core::inline::encodings::UnknownInline>()
+                .raw;
+            by_head
+                .entry(*trible.e())
+                .or_default()
+                .push((*trible.a(), raw));
+        }
+    }
+    by_head
+}
+
+fn preserve_unobserved_from_heads(
+    observation: &mut Observation,
+    heads: &Heads,
+    unobserved_by_head: &HashMap<Id, Vec<(Id, [u8; 32])>>,
+) {
+    if unobserved_by_head.is_empty() {
+        return;
+    }
+    let existing_heads = heads.heads(observation.anchor_id);
+    if existing_heads.is_empty() {
+        return;
+    }
+    let mut carried: BTreeSet<(Id, [u8; 32])> = BTreeSet::new();
+    for &head in existing_heads {
+        if let Some(facts) = unobserved_by_head.get(&head) {
+            for &fact in facts {
+                carried.insert(fact);
+            }
+        }
+    }
+    if !carried.is_empty() {
+        let extras: Vec<(Id, [u8; 32])> = carried.into_iter().collect();
+        observation.content = with_extra_facts(&observation.content, &extras);
+    }
+}
+
 const USERLIST_COLUMNS: &[&str] = &["userid", "name", "initials", "first_name", "last_name"];
 
 fn columns_of(table: &str) -> Result<&'static [&'static str]> {
@@ -2041,11 +2337,17 @@ pub fn ingest(
             if !options.tables.iter().any(|wanted| wanted == table) {
                 continue;
             }
-            let columns = columns_of(table)?;
             let body = source.fetch(
                 table,
                 &statement_with_fields(table, options.include_removed, options.mandant, &options.field_bindings)?,
             )?;
+            let (columns, is_legacy_v1) = columns_for_capture(table, source, &body)?;
+            let unobserved_by_head = if is_legacy_v1 {
+                let unobserved: HashSet<Id> = unobserved_in_legacy_v1(table).into_iter().collect();
+                collect_unobserved_by_head(&current, &unobserved)
+            } else {
+                HashMap::new()
+            };
             let rows = decode_copy(&body, columns.len(), table)?;
             let mut outcome = TableOutcome {
                 table: (*table).to_owned(),
@@ -2066,11 +2368,18 @@ pub fn ingest(
                 };
                 if !continues {
                     if let Some(finished) = group.take() {
-                        let observation = finished.finish();
+                        let mut observation = finished.finish();
                         if !settled.insert(observation.anchor_id) {
                             bail!(
                                 "{table}: rows resolving to one identity were not adjacent, so \
                                  the source did not honour the ingest statement's ordering"
+                            );
+                        }
+                        if is_legacy_v1 {
+                            preserve_unobserved_from_heads(
+                                &mut observation,
+                                &convergence.heads,
+                                &unobserved_by_head,
                             );
                         }
                         outcome.records += 1;
@@ -2348,11 +2657,11 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
         sales::vat_id?: vat_id,
         sales::service_period?: service_period,
         sales::related_document?: related_document,
-        sales::net_full?: row.money("f_36", options)?,
-        sales::net_reduced?: row.money("f_37", options)?,
-        sales::net_free?: row.money("f_38", options)?,
-        sales::tax_full?: row.money("f_41", options)?,
-        sales::tax_reduced?: row.money("f_42", options)?,
+        sales::net_full?: row.money_preserving_zero("f_36", options)?,
+        sales::net_reduced?: row.money_preserving_zero("f_37", options)?,
+        sales::net_free?: row.money_preserving_zero("f_38", options)?,
+        sales::tax_full?: row.money_preserving_zero("f_41", options)?,
+        sales::tax_reduced?: row.money_preserving_zero("f_42", options)?,
         sales::delivery_method?: delivery_method,
         sales::division?: division,
         sales::e_invoice_format?: e_invoice_format,
@@ -5609,6 +5918,328 @@ mod tests {
             0,
             "re-ingesting unchanged frozen sales and purchase scan-ref records must add zero snapshots"
         );
+    }
+
+    fn row_for_cols(cols: &[&str], values: &[(&str, &str)]) -> String {
+        let fields: Vec<&str> = cols
+            .iter()
+            .map(|column| {
+                values
+                    .iter()
+                    .find(|(name, _)| name == column)
+                    .map_or("\\N", |(_, value)| *value)
+            })
+            .collect();
+        copy_line(&fields)
+    }
+
+    #[test]
+    fn legacy_v1_headerless_captures_remain_readable_and_never_erase_richer_evidence() {
+        assert_eq!(L_261_COLUMNS_V1.len(), 29);
+        assert_eq!(L_261_12_COLUMNS_V1.len(), 23);
+        assert_eq!(L_260_COLUMNS_V1.len(), 51);
+
+        let fixture = Fixture::new();
+
+        // 1. Cold ingest from legacy 29/23/51-column headerless --from-dir captures.
+        fixture
+            .table(
+                "l_261",
+                &row_for_cols(
+                    L_261_COLUMNS_V1,
+                    &[
+                        ("docid", "77"),
+                        ("company", "1"),
+                        ("doctype", "285"),
+                        ("f_3", "RE24077"),
+                        ("f_7", "64"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "19000"),
+                        ("f_9_c", "64"),
+                        ("f_10", "119000"),
+                        ("f_10_c", "64"),
+                        ("f_17", "119000"),
+                        ("f_17_c", "64"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            )
+            .table(
+                "l_261_12",
+                &row_for_cols(
+                    L_261_12_COLUMNS_V1,
+                    &[
+                        ("parent", "77"),
+                        ("itemid", "1"),
+                        ("deactivated", "f"),
+                        ("numtext", "1"),
+                        ("f_1", "0"),
+                        ("f_3", "Konzept"),
+                        ("f_5", "1"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "100000"),
+                        ("f_9_c", "64"),
+                    ],
+                ),
+            )
+            .table(
+                "l_260",
+                &row_for_cols(
+                    L_260_COLUMNS_V1,
+                    &[
+                        ("docid", "88"),
+                        ("company", "1"),
+                        ("doctype", "275"),
+                        ("f_3", "EK24088"),
+                        ("f_7", "64"),
+                        ("f_8", "50000"),
+                        ("f_8_c", "64"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            );
+        let cold_v1 = fixture.ingest(&options_at(1));
+        assert_eq!(cold_v1.changed(), 3);
+
+        let facts_v1 = fixture.facts();
+        let (_, sales_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 77);
+        let sales_head_v1 = head_of(&facts_v1, sales_anchor).unwrap();
+        // Unobserved fields must be absent (unknown), not fabricated zeroes.
+        assert!(!exists!(pattern!(&facts_v1, [{ sales_head_v1 @ sales::address: _?v }])));
+        assert!(!exists!(pattern!(&facts_v1, [{ sales_head_v1 @ sales::net_full: _?v }])));
+        assert!(!exists!(pattern!(&facts_v1, [{ sales_head_v1 @ sales::net_reduced: _?v }])));
+
+        // 2. Upgrade with a richer 72/28/60-column capture carrying frozen fields,
+        //    known-zero VAT buckets (f_37=0, f_38=0, f_42=0), optional line flag, and scan_ref_1.
+        fixture
+            .table(
+                "l_261",
+                &row_for(
+                    "l_261",
+                    &[
+                        ("docid", "77"),
+                        ("company", "1"),
+                        ("doctype", "285"),
+                        ("doclanguage", "de"),
+                        ("attachment", "t"),
+                        ("attid", "701"),
+                        ("f_3", "RE24077"),
+                        ("f_4", "Einleitung"),
+                        ("f_7", "64"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "19000"),
+                        ("f_9_c", "64"),
+                        ("f_10", "119000"),
+                        ("f_10_c", "64"),
+                        ("f_13", "Acme GmbH\\nBremen"),
+                        ("f_17", "119000"),
+                        ("f_17_c", "64"),
+                        ("f_36", "100000"),
+                        ("f_36_c", "64"),
+                        ("f_37", "0"),
+                        ("f_37_c", "64"),
+                        ("f_38", "0"),
+                        ("f_38_c", "64"),
+                        ("f_41", "19000"),
+                        ("f_41_c", "64"),
+                        ("f_42", "0"),
+                        ("f_42_c", "64"),
+                        ("f_58", "DE111111111"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            )
+            .table(
+                "l_261_12",
+                &row_for(
+                    "l_261_12",
+                    &[
+                        ("parent", "77"),
+                        ("itemid", "1"),
+                        ("deactivated", "f"),
+                        ("numtext", "1"),
+                        ("f_1", "0"),
+                        ("f_3", "Konzept"),
+                        ("f_5", "1"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "100000"),
+                        ("f_9_c", "64"),
+                        ("f_31qyplxkljclxakpcj", "t"),
+                    ],
+                ),
+            )
+            .table(
+                "l_260",
+                &row_for(
+                    "l_260",
+                    &[
+                        ("docid", "88"),
+                        ("company", "1"),
+                        ("doctype", "275"),
+                        ("f_3", "EK24088"),
+                        ("f_7", "64"),
+                        ("f_8", "50000"),
+                        ("f_8_c", "64"),
+                        ("f_39", "91001"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            );
+        let rich_v2 = fixture.ingest(&options_at(2));
+        assert_eq!(rich_v2.changed(), 3);
+
+        let facts_v2 = fixture.facts();
+        let sales_head_v2 = head_of(&facts_v2, sales_anchor).unwrap();
+        let zero_eur = Euros::from_units(0, 3).unwrap();
+        let net_red: Vec<Euros> = find!(
+            v: Euros,
+            pattern!(&facts_v2, [{ sales_head_v2 @ sales::net_reduced: ?v }])
+        )
+        .collect();
+        assert_eq!(
+            net_red,
+            vec![zero_eur],
+            "recorded zero in f_37 must be preserved as exact 0.00 EUR, distinct from absent"
+        );
+
+        // 3. Replaying the older narrow 29/23/51 capture with unchanged V1 fields must
+        //    add ZERO snapshots and erase ZERO richer V2 evidence.
+        fixture
+            .table(
+                "l_261",
+                &row_for_cols(
+                    L_261_COLUMNS_V1,
+                    &[
+                        ("docid", "77"),
+                        ("company", "1"),
+                        ("doctype", "285"),
+                        ("f_3", "RE24077"),
+                        ("f_7", "64"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "19000"),
+                        ("f_9_c", "64"),
+                        ("f_10", "119000"),
+                        ("f_10_c", "64"),
+                        ("f_17", "119000"),
+                        ("f_17_c", "64"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            )
+            .table(
+                "l_261_12",
+                &row_for_cols(
+                    L_261_12_COLUMNS_V1,
+                    &[
+                        ("parent", "77"),
+                        ("itemid", "1"),
+                        ("deactivated", "f"),
+                        ("numtext", "1"),
+                        ("f_1", "0"),
+                        ("f_3", "Konzept"),
+                        ("f_5", "1"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "100000"),
+                        ("f_9_c", "64"),
+                    ],
+                ),
+            )
+            .table(
+                "l_260",
+                &row_for_cols(
+                    L_260_COLUMNS_V1,
+                    &[
+                        ("docid", "88"),
+                        ("company", "1"),
+                        ("doctype", "275"),
+                        ("f_3", "EK24088"),
+                        ("f_7", "64"),
+                        ("f_8", "50000"),
+                        ("f_8_c", "64"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            );
+        let replay_same = fixture.ingest(&options_at(3));
+        assert_eq!(
+            replay_same.changed(),
+            0,
+            "replaying a narrow V1 capture over richer V2 heads must not supersede them"
+        );
+
+        // 4. Replaying a narrow V1 capture where a V1-observed field (f_17 outstanding)
+        //    genuinely changes must update f_17 while preserving ALL richer unobserved V2 facts!
+        fixture.table(
+            "l_261",
+            &row_for_cols(
+                L_261_COLUMNS_V1,
+                &[
+                    ("docid", "77"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24077"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_17", "0"),
+                    ("f_17_c", "64"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        let replay_updated = fixture.ingest(&options_at(4));
+        assert_eq!(replay_updated.changed(), 1);
+
+        let facts_after = fixture.facts();
+        let sales_head_after = head_of(&facts_after, sales_anchor).unwrap();
+        assert!(!exists!(pattern!(&facts_after, [{ sales_head_after @ sales::outstanding: _?v }])));
+        assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::address: _?v }])));
+        assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::vat_id: _?v }])));
+        assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::preface: _?v }])));
+        assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::net_reduced: _?v }])));
+        assert_eq!(
+            recomputed_content(&facts_after, sales_head_after),
+            content_digest(&facts_after, sales_head_after)
+        );
+
+        let (_, line_anchor) = sales_line_anchor(sales_anchor, 1);
+        let line_head = head_of(&facts_after, line_anchor).unwrap();
+        assert!(exists!(pattern!(&facts_after, [{ line_head @ line::optional: true }])));
+
+        let (_, purch_anchor) = record_anchor(KIND_PURCHASE_DOCUMENT, 1, 88);
+        let purch_head = head_of(&facts_after, purch_anchor).unwrap();
+        assert!(exists!(pattern!(&facts_after, [{ purch_head @ purchase::scan_ref_1: 91001i128 }])));
+
+        // 5. Unknown malformed width (30 cols for l_261) still fails loudly.
+        let bad_row = format!("{}\n", vec!["\\N"; 30].join("\t"));
+        fixture.table("l_261", &bad_row);
+        let err = ingest(
+            &fixture.pile,
+            Some(&fixture.key),
+            fixture.collection,
+            &fixture.source(),
+            &options_at(5),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("expected 72 columns, found 30"), "{err}");
     }
 
     fn content_digest(facts: &TribleSet, head: Id) -> Id {
