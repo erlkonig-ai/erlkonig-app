@@ -232,6 +232,34 @@ enum RevolverCommand {
         /// Case-insensitive substring of the company name.
         needle: String,
     },
+    /// List historical Revolver projects from the ERP pile without Revolver running.
+    Projects {
+        /// Optional case-insensitive filter over project number, title, docid or customer.
+        needle: Option<String>,
+        /// Maximum number of rows to print (0 = unlimited).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Emit structured JSON instead of human-readable rows.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render a complete standalone historical dossier for one Revolver project
+    /// (steps, offers, invoices, booked time, external purchase costs and payments).
+    Project {
+        /// Project anchor ID/prefix, Revolver docid, or exact order number (`l_259.f_9`).
+        selector: String,
+        /// Emit structured JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render a standalone historical dossier for one Revolver sales or purchase document.
+    Document {
+        /// Document anchor ID/prefix, Revolver docid, or exact document number (`f_3`).
+        selector: String,
+        /// Emit structured JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_currency_codes(pairs: &[String]) -> Result<BTreeMap<String, String>> {
@@ -446,6 +474,90 @@ fn cmd_parties(pile: &Path, key: Option<&Path>, handle: CollectionHandle, needle
     Ok(())
 }
 
+fn cmd_projects(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    needle: Option<&str>,
+    limit: usize,
+    json: bool,
+) -> Result<()> {
+    let snapshot = crate::revolver::read_snapshot(pile, key, handle)?;
+    let rows = crate::revolver::dossier::list_projects(
+        &snapshot.facts,
+        &snapshot.reader,
+        needle,
+        limit,
+    );
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("no Revolver project matches");
+        return Ok(());
+    }
+    for row in &rows {
+        println!(
+            "{:<12} {:<10} {:<32} {:<24} offers={} inv={} time={}  ({})",
+            row.number.as_deref().unwrap_or("—"),
+            row.date.as_deref().unwrap_or("—"),
+            row.name.as_deref().unwrap_or("(unnamed)"),
+            row.customer.as_deref().unwrap_or("—"),
+            row.offers,
+            row.invoices,
+            row.time_entries,
+            row.anchor
+        );
+    }
+    println!("{} project(s)", rows.len());
+    Ok(())
+}
+
+fn cmd_project(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    selector: &str,
+    json: bool,
+) -> Result<()> {
+    let snapshot = crate::revolver::read_snapshot(pile, key, handle)?;
+    let anchor = crate::revolver::dossier::resolve_project(&snapshot.facts, selector)?;
+    let dossier = crate::revolver::dossier::project_dossier(
+        &snapshot.facts,
+        &snapshot.reader,
+        anchor,
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&dossier)?);
+    } else {
+        print!("{}", crate::revolver::dossier::format_project_dossier(&dossier));
+    }
+    Ok(())
+}
+
+fn cmd_document(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    selector: &str,
+    json: bool,
+) -> Result<()> {
+    let snapshot = crate::revolver::read_snapshot(pile, key, handle)?;
+    let anchor = crate::revolver::dossier::resolve_document(&snapshot.facts, selector)?;
+    let dossier = crate::revolver::dossier::document_dossier(
+        &snapshot.facts,
+        &snapshot.reader,
+        anchor,
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&dossier)?);
+    } else {
+        print!("{}", crate::revolver::dossier::format_document_dossier(&dossier));
+    }
+    Ok(())
+}
+
 fn require_pile(pile: Option<&Path>) -> Result<&Path> {
     pile.context("this operation requires --pile PATH or the PILE environment variable")
 }
@@ -492,6 +604,34 @@ where
             ),
             RevolverCommand::Parties { needle } => {
                 cmd_parties(require_pile(pile.as_deref())?, key.as_deref(), require_collection(collection)?, &needle)
+            }
+            RevolverCommand::Projects { needle, limit, json } => {
+                cmd_projects(
+                    require_pile(pile.as_deref())?,
+                    key.as_deref(),
+                    require_collection(collection)?,
+                    needle.as_deref(),
+                    limit,
+                    json,
+                )
+            }
+            RevolverCommand::Project { selector, json } => {
+                cmd_project(
+                    require_pile(pile.as_deref())?,
+                    key.as_deref(),
+                    require_collection(collection)?,
+                    &selector,
+                    json,
+                )
+            }
+            RevolverCommand::Document { selector, json } => {
+                cmd_document(
+                    require_pile(pile.as_deref())?,
+                    key.as_deref(),
+                    require_collection(collection)?,
+                    &selector,
+                    json,
+                )
             }
             RevolverCommand::Verify { source, selection } => cmd_verify(
                 require_pile(pile.as_deref())?,
@@ -681,5 +821,56 @@ mod tests {
     fn bare_invocation_reaches_the_usage_path() {
         let cli = Cli::try_parse_from(["erp"]).unwrap();
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn revolver_dossier_subcommands_parse() {
+        let projects = Cli::try_parse_from([
+            "erp",
+            "source",
+            "revolver",
+            "projects",
+            "nordlicht",
+            "--limit",
+            "10",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            projects.command,
+            Some(Command::Source {
+                system: SourceSystem::Revolver {
+                    command: RevolverCommand::Projects {
+                        needle: Some(_),
+                        limit: 10,
+                        json: true,
+                    }
+                }
+            })
+        ));
+
+        let project = Cli::try_parse_from([
+            "erp", "source", "revolver", "project", "P-2026-042", "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            project.command,
+            Some(Command::Source {
+                system: SourceSystem::Revolver {
+                    command: RevolverCommand::Project { json: true, .. }
+                }
+            })
+        ));
+
+        let document =
+            Cli::try_parse_from(["erp", "source", "revolver", "document", "RE-2026-088"]).unwrap();
+        assert!(matches!(
+            document.command,
+            Some(Command::Source {
+                system: SourceSystem::Revolver {
+                    command: RevolverCommand::Document { json: false, .. }
+                }
+            })
+        ));
     }
 }
