@@ -277,8 +277,8 @@ pub struct LeadDecision {
     pub confirmed_outstanding_ratio: Option<Ratio<i128>>,
     pub author: String,
     pub author_id: Option<String>,
-    pub informant: Option<String>,
-    pub basis: String,
+    pub informants: Vec<String>,
+    pub bases: Vec<String>,
     pub decided_at: Option<String>,
     #[serde(skip)]
     pub decided_at_raw: Option<[u8; 32]>,
@@ -299,11 +299,14 @@ pub struct LeadReview {
     pub subject: String,
     pub kind: LeadKind,
     pub status: LeadStatus,
-    /// Agreed verdict when `status == LeadStatus::Agreed`.
+    /// Agreed verdict whenever every live decision agrees on the same verdict
+    /// (even when confirmed outstanding EUR amounts differ or one is unspecified).
     pub agreed_verdict: Option<Verdict>,
     /// Agreed confirmed outstanding EUR balance when `status == LeadStatus::Agreed`
     /// and every current decision recorded the same amount.
     pub agreed_confirmed_outstanding_eur: Option<String>,
+    /// Explicit explanation of what disagrees when `status == LeadStatus::Disagreement`.
+    pub disagreement_reason: Option<String>,
     /// Latest decision(s) per author, deterministic order by `(author, decision_id)`.
     pub latest_by_author: Vec<LeadDecision>,
 }
@@ -331,6 +334,7 @@ impl DecisionsReport {
                 status: LeadStatus::Unreviewed,
                 agreed_verdict: None,
                 agreed_confirmed_outstanding_eur: None,
+                disagreement_reason: None,
                 latest_by_author: Vec::new(),
             })
     }
@@ -444,11 +448,13 @@ pub fn decide(
         let requested_ratio = valid.confirmed_outstanding.map(|a| a.ratio());
         let requested_author_hex = valid.author_id.map(|id| format!("{id:X}"));
         if let Some(matched) = same_author_heads.iter().find(|d| {
+            let expected_informants: Vec<String> = valid.informant.map(str::to_owned).into_iter().collect();
             d.verdict == valid.verdict
                 && d.confirmed_outstanding_ratio == requested_ratio
                 && d.author_id == requested_author_hex
-                && d.informant.as_deref() == valid.informant
-                && d.basis == valid.basis
+                && d.informants == expected_informants
+                && d.bases.len() == 1
+                && d.bases[0] == valid.basis
                 && d.decided_at_raw == Some(decided_at.raw)
         }) {
             return Ok(DecisionReceipt {
@@ -808,8 +814,8 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
                     confirmed_outstanding_ratio: d.confirmed_outstanding_ratio,
                     author: d.author.clone(),
                     author_id: d.author_id.map(|id| format!("{id:X}")),
-                    informant: d.informant.clone(),
-                    basis: d.basis.clone(),
+                    informants: d.informant.clone().into_iter().collect(),
+                    bases: vec![d.basis.clone()],
                     decided_at: d.decided_at.clone(),
                     decided_at_raw: d.decided_at_raw,
                 });
@@ -839,6 +845,7 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
             status,
             agreed_verdict,
             agreed_confirmed_outstanding_eur,
+            disagreement_reason: None,
             latest_by_author,
         });
     }
@@ -896,11 +903,11 @@ pub fn format_decisions_report(report: &DecisionsReport) -> String {
                 .as_deref()
                 .map(|a| format!(" ({a})"))
                 .unwrap_or_default();
-            let informant = d
-                .informant
-                .as_deref()
-                .map(|i| format!(" (context from {i})"))
-                .unwrap_or_default();
+            let informant = if d.informants.is_empty() {
+                String::new()
+            } else {
+                format!(" (context from {})", d.informants.join(", "))
+            };
             let at = d.decided_at.as_deref().unwrap_or("—");
             let _ = writeln!(
                 out,
@@ -910,7 +917,7 @@ pub fn format_decisions_report(report: &DecisionsReport) -> String {
                 at,
                 d.verdict.as_str(),
                 amount,
-                d.basis
+                d.bases.join(" | ")
             );
         }
     }
@@ -1042,7 +1049,7 @@ mod tests {
         assert_eq!(work_review.agreed_verdict, Some(Verdict::StillToInvoice));
         assert_eq!(work_review.latest_by_author.len(), 1);
         assert_eq!(work_review.latest_by_author[0].author, "Marcel");
-        assert_eq!(work_review.latest_by_author[0].informant, None);
+        assert!(work_review.latest_by_author[0].informants.is_empty());
 
         let offer_review = f.review(project, LeadKind::Offer);
         assert_eq!(offer_review.status, LeadStatus::Agreed);
@@ -1050,10 +1057,13 @@ mod tests {
         assert_eq!(offer_review.latest_by_author.len(), 1);
         assert_eq!(offer_review.latest_by_author[0].author, "liora-gpt");
         assert_eq!(
-            offer_review.latest_by_author[0].informant.as_deref(),
-            Some("Anna")
+            offer_review.latest_by_author[0].informants,
+            vec!["Anna".to_owned()]
         );
-        assert_eq!(offer_review.latest_by_author[0].basis, "asked Anna on Teams");
+        assert_eq!(
+            offer_review.latest_by_author[0].bases,
+            vec!["asked Anna on Teams".to_owned()]
+        );
 
         // An unrelated invoice stays unreviewed.
         assert_eq!(
@@ -1455,5 +1465,357 @@ mod tests {
         let review = f.review(offer, LeadKind::Offer);
         assert_eq!(review.status, LeadStatus::Disagreement);
         assert_eq!(review.latest_by_author.len(), 2);
+    }
+
+    #[test]
+    fn historical_replay_is_idempotent_and_earlier_backfill_never_supersedes_newer() {
+        let f = Fixture::new();
+        let project = genid().id;
+
+        // Monday (t=10): Marcel decides still-to-invoice.
+        let monday_req = req(
+            project,
+            LeadKind::Work,
+            Verdict::StillToInvoice,
+            "Marcel",
+            "Monday check",
+            10,
+        );
+        let mon = f.decide(&monday_req).unwrap();
+        assert!(!mon.already_recorded);
+
+        // Tuesday (t=20): Marcel corrects to intentionally-unbilled.
+        let tue = f
+            .decide(&req(
+                project,
+                LeadKind::Work,
+                Verdict::IntentionallyUnbilled,
+                "Marcel",
+                "Tuesday waiver agreed",
+                20,
+            ))
+            .unwrap();
+        assert_eq!(tue.superseded_same_author, vec![mon.decision_id.clone()]);
+
+        // Replaying Monday's exact decision MUST be idempotent and MUST NOT reverse Tuesday!
+        let mon_replay = f.decide(&monday_req).unwrap();
+        assert!(
+            mon_replay.already_recorded,
+            "replaying Monday's exact decision after Tuesday's correction must be idempotent"
+        );
+        assert_eq!(mon_replay.decision_id, mon.decision_id);
+        assert!(mon_replay.superseded_same_author.is_empty());
+
+        let after_replay = f.review(project, LeadKind::Work);
+        assert_eq!(after_replay.status, LeadStatus::Agreed);
+        assert_eq!(
+            after_replay.agreed_verdict,
+            Some(Verdict::IntentionallyUnbilled),
+            "replaying Monday must never supersede Tuesday's newer decision"
+        );
+        assert_eq!(after_replay.latest_by_author.len(), 1);
+        assert_eq!(after_replay.latest_by_author[0].decision_id, tue.decision_id);
+
+        // Recording a genuinely new earlier historical backfill (t=15 < t=20) must NOT supersede Tuesday!
+        let backfill = f
+            .decide(&req(
+                project,
+                LeadKind::Work,
+                Verdict::StillToInvoice,
+                "Marcel",
+                "Monday afternoon email",
+                15,
+            ))
+            .unwrap();
+        assert!(!backfill.already_recorded);
+        assert!(
+            !backfill.superseded_same_author.contains(&tue.decision_id),
+            "earlier backfill must never supersede a newer decision"
+        );
+        let after_backfill = f.review(project, LeadKind::Work);
+        assert_eq!(after_backfill.status, LeadStatus::Agreed);
+        assert_eq!(
+            after_backfill.agreed_verdict,
+            Some(Verdict::IntentionallyUnbilled),
+            "Tuesday's newer decision must remain active after an earlier historical backfill"
+        );
+        assert_eq!(after_backfill.latest_by_author.len(), 1);
+        assert_eq!(
+            after_backfill.latest_by_author[0].decision_id,
+            tue.decision_id
+        );
+    }
+
+    #[test]
+    fn author_id_separates_namesakes_and_unifies_renamed_author() {
+        let f = Fixture::new();
+        let project_namesake = genid().id;
+        let project_renamed = genid().id;
+        let alex_a = genid().id;
+        let alex_b = genid().id;
+        let marcel_id = genid().id;
+
+        // 1. Two distinct people both named "Alex" with distinct author_ids must NOT overwrite each other.
+        let mut req_a = req(
+            project_namesake,
+            LeadKind::Work,
+            Verdict::StillToInvoice,
+            "Alex",
+            "Alex A checked hours",
+            10,
+        );
+        req_a.author_id = Some(alex_a);
+        let ra = f.decide(&req_a).unwrap();
+
+        let mut req_b = req(
+            project_namesake,
+            LeadKind::Work,
+            Verdict::IntentionallyUnbilled,
+            "Alex",
+            "Alex B checked waiver",
+            20,
+        );
+        req_b.author_id = Some(alex_b);
+        let rb = f.decide(&req_b).unwrap();
+        assert!(
+            rb.superseded_same_author.is_empty(),
+            "distinct author_ids with the same display name must not supersede each other"
+        );
+        assert_ne!(ra.decision_id, rb.decision_id);
+
+        let namesake_review = f.review(project_namesake, LeadKind::Work);
+        assert_eq!(namesake_review.status, LeadStatus::Disagreement);
+        assert_eq!(namesake_review.latest_by_author.len(), 2);
+
+        // 2. One person with one author_id whose printable name changes must supersede cleanly, not split.
+        let mut m1_req = req(
+            project_renamed,
+            LeadKind::Work,
+            Verdict::StillToInvoice,
+            "Marcel",
+            "initial review",
+            10,
+        );
+        m1_req.author_id = Some(marcel_id);
+        let m1 = f.decide(&m1_req).unwrap();
+
+        let mut m2_req = req(
+            project_renamed,
+            LeadKind::Work,
+            Verdict::IntentionallyUnbilled,
+            "Marcel B.",
+            "waiver confirmed",
+            20,
+        );
+        m2_req.author_id = Some(marcel_id);
+        let m2 = f.decide(&m2_req).unwrap();
+        assert_eq!(
+            m2.superseded_same_author,
+            vec![m1.decision_id.clone()],
+            "same author_id under a new display name must supersede the earlier decision"
+        );
+
+        let renamed_review = f.review(project_renamed, LeadKind::Work);
+        assert_eq!(renamed_review.status, LeadStatus::Agreed);
+        assert_eq!(
+            renamed_review.agreed_verdict,
+            Some(Verdict::IntentionallyUnbilled)
+        );
+        assert_eq!(renamed_review.latest_by_author.len(), 1);
+        assert_eq!(renamed_review.latest_by_author[0].author, "Marcel B.");
+    }
+
+    #[test]
+    fn open_world_extra_basis_and_informant_preserve_correction_and_malformed_correction_blocks_agreed() {
+        let f = Fixture::new();
+        let project_extra = genid().id;
+        let project_corrupt = genid().id;
+
+        // 1. Monday -> Tuesday correction, then open-world write adds a second basis & second informant to Tuesday.
+        f.decide(&req(
+            project_extra,
+            LeadKind::Work,
+            Verdict::StillToInvoice,
+            "Marcel",
+            "Monday check",
+            10,
+        ))
+        .unwrap();
+        let mut tue_req = req(
+            project_extra,
+            LeadKind::Work,
+            Verdict::IntentionallyUnbilled,
+            "Marcel",
+            "Tuesday waiver",
+            20,
+        );
+        tue_req.informant = Some("Anna".to_owned());
+        let tue = f.decide(&tue_req).unwrap();
+        let tue_id = Id::from_hex(&tue.decision_id).unwrap();
+
+        {
+            let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut pile = open_pile_strict(&f.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+            let mut frag = Fragment::empty();
+            let b2 = frag.put("follow-up email archive".to_owned());
+            let i2 = frag.put("Michaela".to_owned());
+            frag += entity! {
+                ExclusiveId::force_ref(&tue_id) @
+                attrs::basis: b2,
+                attrs::informant: i2,
+            };
+            pile.commit(collection, &signer, frag).unwrap();
+            pile.close().unwrap();
+        }
+
+        let report_extra = f.report();
+        assert!(
+            report_extra.diagnostics.is_empty(),
+            "extra basis/informant annotations must be accepted cleanly: {:?}",
+            report_extra.diagnostics
+        );
+        let review_extra = report_extra.review_for(project_extra, LeadKind::Work);
+        assert_eq!(review_extra.status, LeadStatus::Agreed);
+        assert_eq!(
+            review_extra.agreed_verdict,
+            Some(Verdict::IntentionallyUnbilled),
+            "adding a second basis/informant must keep Tuesday's correction active, never revive Monday"
+        );
+        assert_eq!(review_extra.latest_by_author.len(), 1);
+        assert_eq!(
+            review_extra.latest_by_author[0].bases,
+            vec![
+                "Tuesday waiver".to_owned(),
+                "follow-up email archive".to_owned()
+            ]
+        );
+        assert_eq!(
+            review_extra.latest_by_author[0].informants,
+            vec!["Anna".to_owned(), "Michaela".to_owned()]
+        );
+
+        // 2. If a genuinely malformed core conflict (second conflicting verdict) lands on Tuesday,
+        //    Monday MUST NOT silently revive as Agreed!
+        f.decide(&req(
+            project_corrupt,
+            LeadKind::Work,
+            Verdict::StillToInvoice,
+            "Marcel",
+            "Monday check",
+            10,
+        ))
+        .unwrap();
+        let tue2 = f
+            .decide(&req(
+                project_corrupt,
+                LeadKind::Work,
+                Verdict::IntentionallyUnbilled,
+                "Marcel",
+                "Tuesday waiver",
+                20,
+            ))
+            .unwrap();
+        let tue2_id = Id::from_hex(&tue2.decision_id).unwrap();
+        {
+            let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut pile = open_pile_strict(&f.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+            let mut frag = Fragment::empty();
+            frag += entity! {
+                ExclusiveId::force_ref(&tue2_id) @
+                attrs::verdict: VERDICT_STILL_TO_INVOICE,
+            };
+            pile.commit(collection, &signer, frag).unwrap();
+            pile.close().unwrap();
+        }
+
+        let report_corrupt = f.report();
+        assert!(!report_corrupt.diagnostics.is_empty());
+        let review_corrupt = report_corrupt.review_for(project_corrupt, LeadKind::Work);
+        assert_eq!(
+            review_corrupt.status,
+            LeadStatus::Disagreement,
+            "a malformed superseding decision must block Agreed rather than silently reviving Monday"
+        );
+        assert_eq!(review_corrupt.agreed_verdict, None);
+        assert!(review_corrupt.disagreement_reason.is_some());
+    }
+
+    #[test]
+    fn unspecified_vs_explicit_confirmed_balance_shows_verdict_agreement_and_amount_disagreement() {
+        let f = Fixture::new();
+        let invoice = genid().id;
+
+        // Marcel confirms the invoice outstanding without specifying a partial amount.
+        f.decide(&req(
+            invoice,
+            LeadKind::Invoice,
+            Verdict::BalanceConfirmedOutstanding,
+            "Marcel",
+            "checked DATEV: still open",
+            10,
+        ))
+        .unwrap();
+
+        // Michaela confirms the same verdict with an explicit 500.00 EUR partial balance.
+        let mut r2 = req(
+            invoice,
+            LeadKind::Invoice,
+            Verdict::BalanceConfirmedOutstanding,
+            "Michaela",
+            "checked bank: partial payment leaves 500.00 EUR",
+            20,
+        );
+        r2.confirmed_outstanding = Some(parse_eur_amount("500.00").unwrap());
+        f.decide(&r2).unwrap();
+
+        let report = f.report();
+        assert_eq!(report.conflicts, 1);
+        let review = report.review_for(invoice, LeadKind::Invoice);
+        assert_eq!(review.status, LeadStatus::Disagreement);
+        assert_eq!(
+            review.agreed_verdict,
+            Some(Verdict::BalanceConfirmedOutstanding),
+            "verdict agreement must remain visible even when confirmed amounts differ/unspecified"
+        );
+        assert_eq!(review.agreed_confirmed_outstanding_eur, None);
+        let reason = review
+            .disagreement_reason
+            .as_deref()
+            .expect("disagreement_reason must explain what disagrees");
+        assert!(
+            reason.contains("unspecified") && reason.contains("balance-confirmed-outstanding"),
+            "unexpected disagreement_reason: {reason}"
+        );
+        let rendered = format_decisions_report(&report);
+        assert!(rendered.contains("balance-confirmed-outstanding"));
+        assert!(rendered.contains("unspecified"));
+    }
+
+    #[test]
+    fn decide_as_of_positive_utc_offset_normalizes_to_utc() {
+        let f = Fixture::new();
+        let invoice = genid().id;
+        let stamped = crate::revolver::parse_timestamp("2026-12-08 10:00:00+01")
+            .unwrap()
+            .unwrap();
+        let mut r = req(
+            invoice,
+            LeadKind::Invoice,
+            Verdict::PaidElsewhere,
+            "Marcel",
+            "checked DATEV",
+            0,
+        );
+        r.decided_at = Some(stamped);
+        f.decide(&r).unwrap();
+        let review = f.review(invoice, LeadKind::Invoice);
+        assert_eq!(
+            review.latest_by_author[0].decided_at.as_deref(),
+            Some("2026-12-08 09:00:00Z")
+        );
     }
 }
