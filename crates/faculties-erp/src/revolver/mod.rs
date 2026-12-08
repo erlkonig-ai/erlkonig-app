@@ -410,9 +410,40 @@ pub fn parse_time_of_day(text: &str) -> Result<i128> {
     Ok(((hour * 60 + minute) * 60 + second) * 1_000_000_000 + nanos)
 }
 
+fn parse_utc_offset_seconds(tz: &str) -> Result<i64> {
+    let (sign, rest) = match tz.as_bytes().first() {
+        Some(b'+') => (1i64, &tz[1..]),
+        Some(b'-') => (-1i64, &tz[1..]),
+        _ => bail!("invalid timezone offset {tz:?}"),
+    };
+    let (hours_str, mins_str) = if let Some((h, m)) = rest.split_once(':') {
+        if h.len() != 2 || m.len() != 2 {
+            bail!("invalid timezone offset {tz:?}");
+        }
+        (h, m)
+    } else if rest.len() == 2 {
+        (rest, "00")
+    } else if rest.len() == 4 {
+        (&rest[..2], &rest[2..])
+    } else {
+        bail!("invalid timezone offset {tz:?}");
+    };
+    if !hours_str.bytes().all(|b| b.is_ascii_digit())
+        || !mins_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        bail!("invalid timezone offset {tz:?}");
+    }
+    let hours: u8 = hours_str.parse().context("timezone offset hour")?;
+    let mins: u8 = mins_str.parse().context("timezone offset minute")?;
+    if hours >= 24 || mins >= 60 {
+        bail!("timezone offset {tz:?} out of range");
+    }
+    Ok(sign * (i64::from(hours) * 3600 + i64::from(mins) * 60))
+}
+
 pub fn parse_timestamp(text: &str) -> Result<Option<IntervalValue>> {
     let text = text.trim();
-    let (date, time) = match text.split_once(' ') {
+    let (date, time) = match text.split_once([' ', 'T', 't']) {
         Some((date, time)) => (date, Some(time)),
         None => (text, None),
     };
@@ -432,17 +463,37 @@ pub fn parse_timestamp(text: &str) -> Result<Option<IntervalValue>> {
         .ok_or_else(|| anyhow!("missing day"))?
         .parse()
         .context("day")?;
+    if parts.next().is_some() {
+        bail!("{text:?} has extra date components");
+    }
     if year < UNSET_DATE_YEAR {
         return Ok(None);
     }
-    let (hour, minute, second, nanos) = match time {
-        None => (0, 0, 0, 0),
+    let (hour, minute, second, nanos, offset_seconds) = match time {
+        None => (0, 0, 0, 0, 0i64),
         Some(time) => {
-            let time = time.split(['+', 'Z']).next().unwrap_or(time);
-            let mut clock = time.split(':');
-            let hour: u8 = clock.next().unwrap_or("0").parse().context("hour")?;
+            let (time_core, offset_seconds) = if let Some(stripped) =
+                time.strip_suffix('Z').or_else(|| time.strip_suffix('z'))
+            {
+                (stripped, 0i64)
+            } else if let Some(idx) = time.find(['+', '-']) {
+                let offset = parse_utc_offset_seconds(&time[idx..])?;
+                (&time[..idx], offset)
+            } else {
+                (time, 0i64)
+            };
+            let mut clock = time_core.split(':');
+            let hour: u8 = clock
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("missing hour"))?
+                .parse()
+                .context("hour")?;
             let minute: u8 = clock.next().unwrap_or("0").parse().context("minute")?;
             let seconds = clock.next().unwrap_or("0");
+            if clock.next().is_some() {
+                bail!("{text:?} has extra time components");
+            }
             let (whole, fraction) = match seconds.split_once('.') {
                 Some((whole, fraction)) => (whole, fraction),
                 None => (seconds, ""),
@@ -456,10 +507,18 @@ pub fn parse_timestamp(text: &str) -> Result<Option<IntervalValue>> {
                 }
                 nanos = nanos * 10 + u32::from(digit - b'0');
             }
-            (hour, minute, second, nanos)
+            if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("fractional seconds are not decimal");
+            }
+            if hour >= 24 || minute >= 60 || second > 60 {
+                bail!("{text:?} is not a valid time of day");
+            }
+            (hour, minute, second, nanos, offset_seconds)
         }
     };
-    let epoch = Epoch::from_gregorian_utc(year, month, day, hour, minute, second, nanos);
+    let local_epoch = Epoch::maybe_from_gregorian_utc(year, month, day, hour, minute, second, nanos)
+        .map_err(|error| anyhow!("{text:?} is not a valid calendar timestamp: {error}"))?;
+    let epoch = local_epoch - hifitime::Duration::from_seconds(offset_seconds as f64);
     Ok(Some((epoch, epoch).try_to_inline().map_err(|error| {
         anyhow!("{text} is not a representable instant: {error:?}")
     })?))
@@ -2908,10 +2967,10 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
         sales::attention?: attention,
         sales::currency?: currency_code,
         sales::customer_reference?: reference,
-        sales::net_total?: row.money("f_8", options)?,
-        sales::tax_total?: row.money("f_9", options)?,
-        sales::gross_total?: row.money("f_10", options)?,
-        sales::outstanding?: row.money("f_17", options)?,
+        sales::net_total?: row.money_preserving_zero("f_8", options)?,
+        sales::tax_total?: row.money_preserving_zero("f_9", options)?,
+        sales::gross_total?: row.money_preserving_zero("f_10", options)?,
+        sales::outstanding?: row.money_preserving_zero("f_17", options)?,
         sales::tax_rate_full?: row.proportion("f_39")?,
         sales::tax_rate_reduced?: row.proportion("f_40")?,
         sales::project?: project,
@@ -3061,7 +3120,7 @@ fn observe_allocation(row: &Row<'_>, options: &Options, run: &mut Run) -> Result
     let note = row.text("f_3")?.map(|text| blobs.put(text));
     let mut content = entity! {
         metadata::description?: note,
-        allocation::amount?: row.money("f_1", options)?,
+        allocation::amount?: row.money_preserving_zero("f_1", options)?,
         allocation::sales_document?: sales_document,
         allocation::purchase_document?: purchase_document,
         record::deactivated?: row.flag("deactivated")?,
