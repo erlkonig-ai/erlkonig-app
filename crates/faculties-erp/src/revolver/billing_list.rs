@@ -1467,4 +1467,294 @@ mod tests {
         assert!(parse_as_of("13.08.2026").is_err());
         assert!(parse_as_of("2026-13-01").is_err());
     }
+
+    // ---- review of 892fa67: forks, unknowns, as-of scope, evidence labels ----
+
+    fn doc_row(
+        docid: &str,
+        doctype: &str,
+        number: &str,
+        project: &str,
+        net: &str,
+        gross: &str,
+        open: &str,
+        due: &str,
+        date: &str,
+    ) -> String {
+        row_for(
+            "l_261",
+            &[
+                ("company", "1"),
+                ("docid", docid),
+                ("doctype", doctype),
+                ("f_1", "100"),
+                ("f_2", date),
+                ("f_3", number),
+                ("f_7", "64"),
+                ("f_8", net),
+                ("f_8_c", "64"),
+                ("f_10", gross),
+                ("f_10_c", "64"),
+                ("f_17", open),
+                ("f_17_c", "64"),
+                ("f_24", "7"),
+                ("f_25", due),
+                ("f_28", project),
+                ("trashed", "f"),
+                ("deactivated", "f"),
+            ],
+        )
+    }
+
+    fn payment(docid: &str) -> String {
+        row_for(
+            "l_264",
+            &[
+                ("company", "1"),
+                ("docid", docid),
+                ("doctype", "299"),
+                ("f_2", "2026-07-10"),
+                ("f_4", "100000"),
+                ("f_4_c", "64"),
+                ("f_10", "100"),
+                ("trashed", "f"),
+                ("deactivated", "f"),
+            ],
+        )
+    }
+
+    fn alloc(parent: &str, item: &str, amount: &str, doc: &str) -> String {
+        row_for(
+            "l_264_9",
+            &[
+                ("parent", parent),
+                ("itemid", item),
+                ("f_1", amount),
+                ("f_1_c", "64"),
+                ("f_2", doc),
+                ("deactivated", "f"),
+            ],
+        )
+    }
+
+    fn time_entry(docid: &str, day: &str) -> String {
+        row_for(
+            "l_263",
+            &[
+                ("company", "1"),
+                ("docid", docid),
+                ("f_1", "7"),
+                ("f_2", day),
+                ("trashed", "f"),
+                ("deactivated", "f"),
+            ],
+        )
+    }
+
+    fn booking_row(parent: &str, project: &str, hours: &str, billable: &str) -> String {
+        row_for(
+            "l_263_3",
+            &[
+                ("parent", parent),
+                ("itemid", "1"),
+                ("f_3", project),
+                ("f_6", hours),
+                ("f_7", billable),
+                ("deactivated", "f"),
+            ],
+        )
+    }
+
+    fn base(f: &Fixture) {
+        f.table("userlist", &[user("7", "Maja", "Müller")]);
+        f.table("l_256", &[customer("100", "Nordlicht GmbH", "K-100")]);
+    }
+
+    fn read(f: &Fixture) -> BillingLists {
+        let snap = read_snapshot(&f.pile, Some(&f.key), f.collection).unwrap();
+        billing_lists(&snap.facts, &snap.reader, "2026-08-13").unwrap()
+    }
+
+    /// Review 1: an unknown or competing invoice net never becomes a definite remaining amount.
+    #[test]
+    fn unknown_or_competing_invoice_net_stays_outside_remaining_total() {
+        let f = Fixture::new();
+        base(&f);
+        f.table(
+            "l_259",
+            &[
+                project("900", "P-900", "2026-07-01", "", "1000000", "2"),
+                project("910", "P-910", "2026-07-01", "", "1000000", "2"),
+            ],
+        );
+        let unknown_net = doc_row("901", "285", "RE-901", "900", "0", "0", "0", "2026-07-01", "2026-06-01");
+        f.table(
+            "l_261",
+            &[unknown_net.clone(), doc_row("911", "285", "RE-911", "910", "400000", "476000", "0", "2026-07-01", "2026-06-01")],
+        );
+        f.ingest();
+        f.table(
+            "l_261",
+            &[unknown_net, doc_row("911", "285", "RE-911", "910", "1000000", "1190000", "0", "2026-07-01", "2026-06-01")],
+        );
+        f.ingest();
+        let l = read(&f);
+        assert_eq!(l.ready_partly_invoiced_total.total_eur, "0.00 EUR", "no definite remaining amount");
+        for r in &l.ready_partly_invoiced {
+            assert_eq!(r.uninvoiced_eur, None, "{:?}: unknown or forked net gives no remaining amount", r.project.number);
+        }
+    }
+
+    /// Review 2: competing or unknown allocation amounts never count as agreement.
+    #[test]
+    fn competing_or_unknown_allocations_never_agree() {
+        let f = Fixture::new();
+        base(&f);
+        f.table("l_259", &[project("500", "P-500", "2026-05-01", "", "", "1")]);
+        f.table(
+            "l_261",
+            &[
+                doc_row("920", "285", "RE-920", "500", "84030", "100000", "80000", "2026-07-01", "2026-06-01"),
+                doc_row("921", "285", "RE-921", "500", "84030", "100000", "100000", "2026-07-01", "2026-06-01"),
+                doc_row("922", "285", "RE-922", "500", "84030", "100000", "80000", "2026-07-01", "2026-06-01"),
+                doc_row("923", "285", "RE-923", "500", "84030", "100000", "60000", "2026-07-01", "2026-06-01"),
+            ],
+        );
+        f.table("l_264", &[payment("1000")]);
+        f.table(
+            "l_264_9",
+            &[alloc("1000", "1", "20000", "920"), alloc("1000", "2", "0", "921"), alloc("1000", "3", "20000", "922")],
+        );
+        f.ingest();
+        f.table(
+            "l_264_9",
+            &[alloc("1000", "1", "40000", "920"), alloc("1000", "2", "0", "921"), alloc("1000", "3", "40000", "923")],
+        );
+        f.ingest();
+        let l = read(&f);
+        let got: Vec<(String, bool)> = l
+            .overdue
+            .iter()
+            .map(|r| (r.invoice.number.join("|"), r.outstanding_agrees_with_allocations))
+            .collect();
+        for (number, agrees) in &got {
+            assert!(!agrees, "{number}: agreement needs complete, unambiguous allocation evidence");
+        }
+        assert_eq!(got.len(), 4, "all four stay visible: {got:?}");
+    }
+
+    /// Review 3: classify on one observation; a fork is shown, not merged.
+    #[test]
+    fn forked_invoice_heads_are_classified_per_observation() {
+        let f = Fixture::new();
+        base(&f);
+        f.table(
+            "l_259",
+            &[
+                project("930", "P-930", "2026-05-01", "", "", "1"),
+                project("932", "P-932", "2026-05-01", "", "", "1"),
+            ],
+        );
+        // Observation A: paid and past due. Observation B: open, due next month.
+        f.table(
+            "l_261",
+            &[
+                doc_row("931", "285", "RE-931", "930", "84030", "100000", "0", "2026-07-01", "2026-06-01"),
+                doc_row("933", "285", "RE-933", "932", "84030", "100000", "100000", "2026-07-01", "2026-06-01"),
+            ],
+        );
+        f.ingest();
+        f.table(
+            "l_261",
+            &[
+                doc_row("931", "285", "RE-931", "930", "84030", "100000", "100000", "2026-09-15", "2026-06-01"),
+                doc_row("933", "281", "RE-933", "932", "84030", "100000", "0", "0002-11-30", "2026-06-01"),
+            ],
+        );
+        f.ingest();
+        let l = read(&f);
+        assert!(
+            !l.overdue.iter().any(|r| r.invoice.number.contains(&"RE-931".to_owned())),
+            "neither observation of RE-931 is past due with a balance"
+        );
+        assert_eq!(l.overdue_total.total_eur, "0.00 EUR", "a forked invoice is not in the definite total");
+        assert!(format_billing_lists(&l, 0).contains("forked or unknown"));
+    }
+
+    /// Review 4: the outputs say what --as-of fences; impossible days are refused.
+    #[test]
+    fn as_of_scope_is_stated_and_impossible_days_refused() {
+        assert!(parse_as_of("2026-02-31").is_err());
+        assert!(parse_as_of("2026-02-29").is_err());
+        assert!(parse_as_of("2024-02-29").is_ok());
+        assert!(parse_as_of("2026-04-31").is_err());
+        let f = Fixture::new();
+        base(&f);
+        f.table("l_259", &[project("940", "P-940", "2026-05-01", "", "", "1")]);
+        f.table(
+            "l_261",
+            &[
+                doc_row("941", "281", "AN-941", "940", "100000", "119000", "0", "0002-11-30", "2026-06-01"),
+                doc_row("942", "285", "RE-942", "940", "100000", "119000", "119000", "2026-10-01", "2026-09-01"),
+            ],
+        );
+        f.ingest();
+        let l = read(&f);
+        let text = format_billing_lists(&l, 0);
+        assert!(text.contains("observed 2026-08-13 09:00:01"), "{text}");
+        assert!(text.contains("as recorded when the source was observed"), "{text}");
+        let json = serde_json::to_value(&l).unwrap();
+        assert_eq!(json["source_observed_latest"], "2026-08-13 09:00:01");
+        assert!(json["as_of_scope"].as_str().unwrap().contains("due dates, booking dates and delivery dates"));
+    }
+
+    /// Labels describe evidence; other doctypes and bookings are signals.
+    #[test]
+    fn labels_describe_evidence_and_other_doctypes_are_signals() {
+        let f = Fixture::new();
+        base(&f);
+        f.table(
+            "l_259",
+            &[
+                project("950", "P-950", "2026-05-01", "", "", "1"),
+                project("951", "P-951", "2026-05-01", "", "", "1"),
+                project("952", "P-952", "2026-05-01", "", "", "1"),
+                project("960", "P-960", "2026-05-01", "", "1000000", "1"),
+                project("970", "P-970", "2026-05-01", "", "", "1"),
+            ],
+        );
+        f.table(
+            "l_261",
+            &[
+                doc_row("953", "281", "AN-953", "952", "100000", "119000", "0", "0002-11-30", "2026-06-01"),
+                doc_row("954", "283", "AB-954", "952", "100000", "119000", "0", "0002-11-30", "2026-06-10"),
+                doc_row("961", "285", "RE-961", "960", "1000000", "1190000", "0", "2026-07-01", "2026-06-01"),
+                doc_row("962", "286", "GS-962", "960", "300000", "357000", "0", "0002-11-30", "2026-06-15"),
+                doc_row("971", "281", "AN-971", "970", "100000", "119000", "0", "0002-11-30", "2026-06-01"),
+                doc_row("972", "337QKSHEYMXEQUSSPAP", "RE-ENTWURF", "970", "100000", "119000", "0", "0002-11-30", "2026-06-20"),
+            ],
+        );
+        f.table("l_263", &[time_entry("800", "2026-08-01"), time_entry("801", "2026-08-01")]);
+        f.table("l_263_3", &[booking_row("800", "950", "2", "f"), booking_row("801", "951", "0", "t")]);
+        f.ingest();
+        let l = read(&f);
+        let text = format_billing_lists(&l, 0);
+        for implied in ["Waiting on approval", "Ready to invoice", "Overdue invoices"] {
+            assert!(!text.contains(implied), "label implies more than the evidence: {implied}");
+        }
+        assert!(text.contains("payment unverified"));
+        assert!(text.contains("Offer with no invoice recorded"));
+        assert!(text.contains("Work recorded"));
+        assert!(text.contains("order confirmation recorded"));
+        assert!(text.contains("draft invoice recorded"));
+        let ready: Vec<String> = l.ready_no_invoice.iter().map(|r| numbers(&r.project)).collect();
+        assert!(!ready.contains(&"P-950".to_owned()), "a non-billable booking is not work recorded");
+        assert!(!ready.contains(&"P-951".to_owned()), "a zero-hour booking is not work recorded");
+        let part: Vec<(String, Option<String>)> = l
+            .ready_partly_invoiced
+            .iter()
+            .map(|r| (numbers(&r.project), r.uninvoiced_eur.clone()))
+            .collect();
+        assert_eq!(part, vec![("P-960".to_owned(), Some("300.00 EUR".to_owned()))], "credit notes reduce invoiced net");
+    }
 }
