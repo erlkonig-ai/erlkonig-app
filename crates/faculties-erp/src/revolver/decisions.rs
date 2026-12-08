@@ -1821,6 +1821,30 @@ mod tests {
             vec!["Anna".to_owned(), "Michaela".to_owned()]
         );
 
+        // 1b. Replaying the original Tuesday request after open-world annotations added a second
+        //     basis and informant MUST be idempotent and MUST NOT supersede or drop the added evidence!
+        let tue_replay = f.decide(&tue_req).unwrap();
+        assert!(
+            tue_replay.already_recorded,
+            "replaying original current request against open-world annotated decision must be idempotent"
+        );
+        assert_eq!(tue_replay.decision_id, tue.decision_id);
+        assert!(tue_replay.superseded_same_author.is_empty());
+        let review_after_replay = f.review(project_extra, LeadKind::Work);
+        assert_eq!(
+            review_after_replay.latest_by_author[0].bases,
+            vec![
+                "Tuesday waiver".to_owned(),
+                "follow-up email archive".to_owned()
+            ],
+            "replaying original request must preserve open-world added basis"
+        );
+        assert_eq!(
+            review_after_replay.latest_by_author[0].informants,
+            vec!["Anna".to_owned(), "Michaela".to_owned()],
+            "replaying original request must preserve open-world added informant"
+        );
+
         // 2. If a genuinely malformed core conflict (second conflicting verdict) lands on Tuesday,
         //    Monday MUST NOT silently revive as Agreed!
         f.decide(&req(
@@ -1941,6 +1965,68 @@ mod tests {
         assert_eq!(
             review.latest_by_author[0].decided_at.as_deref(),
             Some("2026-12-08 09:00:00Z")
+        );
+    }
+
+    #[test]
+    fn reader_ignores_merged_backward_in_time_same_author_supersedes_edge() {
+        let f = Fixture::new();
+        let project = genid().id;
+
+        // Tuesday (t=20) is stored first: Marcel decides intentionally-unbilled.
+        let tue = f
+            .decide(&req(
+                project,
+                LeadKind::Work,
+                Verdict::IntentionallyUnbilled,
+                "Marcel",
+                "Tuesday waiver agreed",
+                20,
+            ))
+            .unwrap();
+        let tue_id = Id::from_hex(&tue.decision_id).unwrap();
+
+        // Later an older Monday record (t=10) arrives via merge carrying a same-author
+        // metadata::supersedes edge pointing at the strictly newer Tuesday decision.
+        {
+            let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut pile = open_pile_strict(&f.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+            let mut frag = Fragment::empty();
+            let author = frag.put("Marcel".to_owned());
+            let basis = frag.put("Monday initial check".to_owned());
+            frag += entity! {
+                metadata::tag: &KIND_BILLING_DECISION,
+                attrs::subject: project,
+                attrs::lead_kind: LEAD_WORK,
+                attrs::verdict: VERDICT_STILL_TO_INVOICE,
+                attrs::author: author,
+                attrs::basis: basis,
+                metadata::created_at: at(10),
+                metadata::supersedes: tue_id,
+            };
+            pile.commit(collection, &signer, frag).unwrap();
+            pile.close().unwrap();
+        }
+
+        let report = f.report();
+        let review = report.review_for(project, LeadKind::Work);
+        assert_eq!(review.status, LeadStatus::Agreed);
+        assert_eq!(
+            review.agreed_verdict,
+            Some(Verdict::IntentionallyUnbilled),
+            "older merged record with backward supersedes edge must never hide newer Tuesday decision"
+        );
+        assert_eq!(review.latest_by_author.len(), 1);
+        assert_eq!(review.latest_by_author[0].decision_id, tue.decision_id);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("backward supersedes")),
+            "ignored backward supersedes edge should surface in diagnostics: {:?}",
+            report.diagnostics
         );
     }
 }
