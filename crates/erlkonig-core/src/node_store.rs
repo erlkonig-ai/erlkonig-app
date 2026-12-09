@@ -17,7 +17,7 @@ use triblespace::core::collection::{
 };
 use triblespace::core::metadata::{self, MetaDescribe};
 use triblespace::core::query::register::{ObservationOrder, maximal};
-use triblespace::core::repo::pile::{Pile, PileSnapshot};
+use triblespace::core::repo::pile::{Pile, PileFile, PileSnapshot};
 use triblespace::core::repo::{
     BlobStoreGet, SnapshotSource, StorageFlush, StoreChanges, StoreDependencies, StoreSnapshot,
 };
@@ -40,6 +40,26 @@ impl Default for NodeSettings {
             sync_enabled: true,
             maintenance_enabled: true,
         }
+    }
+}
+
+pub(crate) fn with_close_error(error: anyhow::Error, close: Result<()>) -> anyhow::Error {
+    match close {
+        Ok(()) => error,
+        Err(close) => error.context(format!("cleanup also failed: {close:#}")),
+    }
+}
+
+pub(crate) fn read_only_snapshot(path: &Path, signer: VerifyingKey) -> Result<PileSnapshot> {
+    let file = PileFile::open_read_only(path)
+        .with_context(|| format!("open pile read-only {}", path.display()))?;
+    let mut pile = Pile::with_host(file, Some(signer));
+    let snapshot = pile.snapshot().map_err(anyhow::Error::from);
+    let closed = pile.close().context("close read-only pile");
+    match (snapshot, closed) {
+        (Ok(snapshot), Ok(())) => Ok(snapshot),
+        (Ok(_), Err(close)) => Err(close),
+        (Err(error), closed) => Err(with_close_error(error, closed)),
     }
 }
 
@@ -324,19 +344,31 @@ impl NodeStore {
     }
 
     pub(crate) fn from_pile(mut pile: Pile, signer: SigningKey) -> Result<Self> {
-        let config = faculties::collection_names::open(
-            &mut pile,
-            faculties::schemas::config::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
-        )?;
-        debug_assert_eq!(
-            config.handle(),
-            faculties::config::handle(signer.verifying_key())
-        );
-        let metrics = pile.collection(
-            "erlkonig-metrics",
-            faculties::collection_names::private_policy(signer.verifying_key()),
-        )?;
+        let opened = (|| -> Result<_> {
+            let config = faculties::collection_names::open(
+                &mut pile,
+                faculties::schemas::config::DEFAULT_SCOPE_ID,
+                signer.verifying_key(),
+            )?;
+            debug_assert_eq!(
+                config.handle(),
+                faculties::config::handle(signer.verifying_key())
+            );
+            let metrics = pile.collection(
+                "erlkonig-metrics",
+                faculties::collection_names::private_policy(signer.verifying_key()),
+            )?;
+            Ok((config, metrics))
+        })();
+        let (config, metrics) = match opened {
+            Ok(collections) => collections,
+            Err(error) => {
+                return Err(with_close_error(
+                    error,
+                    pile.close().context("close node pile"),
+                ));
+            }
+        };
         Ok(Self {
             pile,
             signer,
