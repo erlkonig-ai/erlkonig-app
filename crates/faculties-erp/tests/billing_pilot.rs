@@ -3169,13 +3169,15 @@ fn credit_note_revision_removing_rate_refuses_undercredit_and_bucketless_credit_
     assert_eq!(cn_bc.credited_tax_eur, "0.01 EUR");
     assert_eq!(cn_bc.credited_gross_eur, "0.14 EUR");
 
-    // Ordinary read-back via project_summary matches the written credit note.
+    // Ordinary read-back via project_summary matches the written credit note (history preserved, 1 active).
     let summary = h.billing.project_summary(pid).unwrap();
-    assert_eq!(summary.credit_notes.len(), 1);
-    assert_eq!(summary.credit_notes[0].credit_note, cn_bc.credit_note);
-    assert_eq!(summary.credit_notes[0].credited_net_eur, "0.13 EUR");
-    assert_eq!(summary.credit_notes[0].credited_tax_eur, "0.01 EUR");
-    assert_eq!(summary.credit_notes[0].credited_gross_eur, "0.14 EUR");
+    assert_eq!(summary.credit_notes.len(), 3);
+    let active_cns: Vec<_> = summary.credit_notes.iter().filter(|c| c.active).collect();
+    assert_eq!(active_cns.len(), 1);
+    assert_eq!(active_cns[0].credit_note, cn_bc.credit_note);
+    assert_eq!(active_cns[0].credited_net_eur, "0.13 EUR");
+    assert_eq!(active_cns[0].credited_tax_eur, "0.01 EUR");
+    assert_eq!(active_cns[0].credited_gross_eur, "0.14 EUR");
     assert_eq!(summary.active_credits_net_eur, "0.13 EUR");
     assert_eq!(summary.net_after_credits_eur, "0.03 EUR");
     assert!(summary.diagnostics.is_empty(), "{:?}", summary.diagnostics);
@@ -3286,6 +3288,16 @@ fn credit_note_revision_removing_rate_refuses_undercredit_and_bucketless_credit_
     assert_eq!(cn_c2.credited_net_eur, "0.10 EUR");
     assert_eq!(cn_c2.credited_tax_eur, "0.00 EUR");
     assert_eq!(cn_c2.credited_gross_eur, "0.10 EUR");
+    let summary2 = h.billing.project_summary(pid).unwrap();
+    let active_inv2: Vec<_> = summary2
+        .credit_notes
+        .iter()
+        .filter(|c| c.active && c.source_draft == inv2.draft)
+        .collect();
+    assert_eq!(active_inv2.len(), 2);
+    assert!(active_inv2.iter().any(|c| c.credit_note == cn_a2.credit_note && c.credited_tax_eur == "0.01 EUR"));
+    assert!(active_inv2.iter().any(|c| c.credit_note == cn_c2.credit_note && c.credited_tax_eur == "0.00 EUR"));
+    assert!(summary2.diagnostics.is_empty(), "{:?}", summary2.diagnostics);
 
     // Historical bucketless credit note (pre-KIND_CREDIT_TAX_BUCKET) remains readable with its exact amounts.
     let proj_legacy = h
