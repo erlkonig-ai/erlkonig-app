@@ -12,8 +12,8 @@ use faculties_erp::billing::schema::{
     KIND_QUOTE, KIND_QUOTE_LINE, KIND_TIME_RECORD,
 };
 use faculties_erp::billing::{
-    Billing, BillingMode, FixedRollup, NewCreditNoteDraft, NewInvoiceDraft, NewProject, NewQuote,
-    NewQuoteLine, NewTimeEntry, ProjectsFilter,
+    Billing, BillingMode, DocumentFormat, FixedRollup, NewCreditNoteDraft, NewInvoiceDraft,
+    NewProject, NewQuote, NewQuoteLine, NewTimeEntry, ProjectsFilter,
 };
 use faculties_erp::bookkeeping::DEFAULT_SCOPE_ID;
 use faculties_erp::finance::civil_day::CivilDate;
@@ -3883,4 +3883,275 @@ fn billing_slice4_workspace_projects_list_unbilled_fixed_storno_and_open_world_i
             query: Some("".into()),
         })
         .is_err());
+}
+
+#[test]
+fn billing_slice5_render_document_markdown_typst_draft_banners_escaping_and_guards() {
+    use faculties_erp::billing::schema::{KIND_INVOICE_DRAFT, KIND_QUOTE};
+
+    let h = Harness::new();
+    let actor = genid().id;
+    let worker = genid().id;
+
+    let p = h
+        .billing
+        .add_project(NewProject {
+            title: "Kampagne #1 | [A*B]_$100".into(),
+            customer_label: "Müller & Söhne <GmbH> @2026".into(),
+            customer: None,
+            project_ref: Some("P-2026-R5".into()),
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let pid = id_from_hex(&p.project);
+
+    let q1 = h
+        .billing
+        .add_quote(NewQuote {
+            project: pid,
+            quote_date: "2026-11-01".into(),
+            label: Some("AN-R5-1".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "Abschnitt A: #Konzept | [Layout]".into(),
+                    billing_mode: BillingMode::Note,
+                    quantity: "0".into(),
+                    unit: "".into(),
+                    unit_price_eur: "0.00".into(),
+                    tax_rate_percent: "0".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Webdesign *Startseite*".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Pauschal".into(),
+                    unit_price_eur: "1000.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: Some("10".into()),
+                },
+                NewQuoteLine {
+                    description: "Beratung".into(),
+                    billing_mode: BillingMode::TimeAndMaterials,
+                    quantity: "5".into(),
+                    unit: "Std.".into(),
+                    unit_price_eur: "100.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let q1_id = id_from_hex(&q1.quote);
+    let tm_id = id_from_hex(&q1.lines[2].id);
+
+    // 1. Render Quote in Markdown and Typst (strictly read-only, exact totals, escaping, Note row clean)
+    let pile_before = fs::read(&h.pile).unwrap();
+    let q_md = h
+        .billing
+        .render_document(q1_id, DocumentFormat::Markdown)
+        .unwrap();
+    let q_typ = h
+        .billing
+        .render_document(q1_id, DocumentFormat::Typst)
+        .unwrap();
+    assert_eq!(fs::read(&h.pile).unwrap(), pile_before);
+
+    assert_eq!(q_md.document, q1.quote);
+    assert_eq!(q_md.kind, "quote");
+    assert_eq!(q_md.project, p.project);
+    assert!(q_md.active);
+    assert!(q_md.draft_only);
+    assert!(q_md.official_number.is_none());
+    assert_eq!(q_md.format, DocumentFormat::Markdown);
+    assert!(q_md.content.contains("ANGEBOT"));
+    assert!(q_md.content.contains("P-2026-R5"));
+    assert!(q_md.content.contains("1400.00 EUR"));
+    assert!(q_md.content.contains("266.00 EUR"));
+    assert!(q_md.content.contains("1666.00 EUR"));
+    // Pipe escaped in Markdown table cell; Note line has no fake 0.00 EUR price cell.
+    assert!(
+        q_md.content.contains(r"Abschnitt A: #Konzept \| [Layout]"),
+        "Markdown must escape pipe in table cells: {}",
+        q_md.content
+    );
+    let note_row = q_md
+        .content
+        .lines()
+        .find(|l| l.contains("Abschnitt A:"))
+        .expect("note row present");
+    assert!(
+        !note_row.contains("0.00 EUR"),
+        "Note row must not print fake 0.00 EUR price columns: {note_row}"
+    );
+
+    assert_eq!(q_typ.format, DocumentFormat::Typst);
+    assert!(q_typ.content.contains("ANGEBOT"));
+    assert!(q_typ.content.contains("1666.00 EUR"));
+    // Typst must escape markup characters so untrusted customer/project text cannot inject markup.
+    assert!(
+        q_typ.content.contains(r"\#1")
+            && q_typ.content.contains(r"\[A\*B\]\_\$100")
+            && q_typ.content.contains(r"\<GmbH\>")
+            && q_typ.content.contains(r"\@2026"),
+        "Typst must escape special markup chars cleanly:\n{}",
+        q_typ.content
+    );
+
+    // 2. Book time + create Invoice Draft -> render Markdown & Typst with ENTWURF banner and variance
+    let t1 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: pid,
+            quote_line: Some(tm_id),
+            service_date: "2026-11-04".into(),
+            hours: "2.5".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Review".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let inv = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-10".into(),
+            draft_label: Some("RE-R5-1".into()),
+            quote: Some(q1_id),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![id_from_hex(&t1.time_entry)]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let inv_id = id_from_hex(&inv.draft);
+    let inv_md = h
+        .billing
+        .render_document(inv_id, DocumentFormat::Markdown)
+        .unwrap();
+    let inv_typ = h
+        .billing
+        .render_document(inv_id, DocumentFormat::Typst)
+        .unwrap();
+    assert_eq!(inv_md.kind, "invoice_draft");
+    assert!(inv_md.draft_only);
+    assert!(inv_md.official_number.is_none());
+    assert!(inv_md.content.contains("ENTWURF"));
+    assert!(inv_md.content.contains("DRAFT ONLY"));
+    assert!(inv_md.content.contains(&q1.quote));
+    assert!(inv_md.content.contains("1150.00 EUR"));
+    assert!(inv_md.content.contains("218.50 EUR"));
+    assert!(inv_md.content.contains("1368.50 EUR"));
+    assert!(inv_md.content.contains("-2.5"));
+    assert!(inv_typ.content.contains("ENTWURF"));
+    assert!(inv_typ.content.contains("1368.50 EUR"));
+
+    // 3. Create Credit Note Draft -> render Markdown & Typst with reason, source draft, and ENTWURF banner
+    let cn = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv_id,
+            credit_date: "2026-11-12".into(),
+            credit_label: Some("GS-R5-1".into()),
+            reason: "Rechnungsanschrift korrigieren #1".into(),
+            draft_lines: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let cn_id = id_from_hex(&cn.credit_note);
+    let cn_md = h
+        .billing
+        .render_document(cn_id, DocumentFormat::Markdown)
+        .unwrap();
+    let cn_typ = h
+        .billing
+        .render_document(cn_id, DocumentFormat::Typst)
+        .unwrap();
+    assert_eq!(cn_md.kind, "credit_note_draft");
+    assert!(cn_md.draft_only);
+    assert!(cn_md.official_number.is_none());
+    assert!(cn_md.content.contains("GUTSCHRIFT"));
+    assert!(cn_md.content.contains("ENTWURF"));
+    assert!(cn_md.content.contains(&inv.draft));
+    assert!(cn_md.content.contains("Rechnungsanschrift korrigieren #1"));
+    assert!(cn_md.content.contains("1368.50 EUR"));
+    assert!(cn_typ.content.contains(r"Rechnungsanschrift korrigieren \#1"));
+    assert!(cn_typ.content.contains("1368.50 EUR"));
+
+    // 4. Superseded document clearly carries active=false and ÜBERHOLT / SUPERSEDED watermark
+    let _q2 = h
+        .billing
+        .add_quote(NewQuote {
+            project: pid,
+            quote_date: "2026-11-15".into(),
+            label: Some("AN-R5-2".into()),
+            lines: vec![NewQuoteLine {
+                description: "Revised".into(),
+                billing_mode: BillingMode::Fixed,
+                quantity: "1".into(),
+                unit: "Pauschal".into(),
+                unit_price_eur: "100.00".into(),
+                tax_rate_percent: "19".into(),
+                discount_percent: None,
+            }],
+            actor,
+            supersedes: vec![q1_id],
+        })
+        .unwrap();
+    let q1_sup = h
+        .billing
+        .render_document(q1_id, DocumentFormat::Markdown)
+        .unwrap();
+    assert!(!q1_sup.active);
+    assert!(
+        q1_sup.content.contains("SUPERSEDED") && q1_sup.content.contains("ÜBERHOLT"),
+        "superseded document must carry clear watermark:\n{}",
+        q1_sup.content
+    );
+
+    // 5. Unknown document ID refused
+    assert!(h
+        .billing
+        .render_document(genid().id, DocumentFormat::Markdown)
+        .is_err());
+
+    // 6. Ambiguous multi-kind entity (tagged as both KIND_QUOTE and KIND_INVOICE_DRAFT) refused loudly
+    let bad_doc = genid();
+    h.storage
+        .with_store(|store, signer, _| {
+            let snap = store.snapshot()?;
+            let handle = h.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID];
+            let col = open_workspace_write_in(&snap, signer.verifying_key(), handle)?;
+            let mut change = entity! { &bad_doc @
+                metadata::tag: KIND_QUOTE,
+                sales::project: pid,
+            };
+            change += entity! { &bad_doc @
+                metadata::tag: KIND_INVOICE_DRAFT,
+            };
+            store.commit(col, signer, change)?;
+            Ok(())
+        })
+        .unwrap();
+    let err = h
+        .billing
+        .render_document(bad_doc.id, DocumentFormat::Markdown)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("multiple billing document kinds"),
+        "expected ambiguous multi-kind refusal, got: {err:#}"
+    );
 }
