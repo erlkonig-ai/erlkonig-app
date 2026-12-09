@@ -3314,10 +3314,185 @@ mod tests {
         let text = format_billing_lists(&after, 0);
         assert!(text.contains("paid-elsewhere"));
         assert!(text.contains("asked Anna on Teams"));
-        assert!(text.contains("decision conflict: verdicts differ"));
+        assert!(text.contains("verdicts differ"));
         assert!(
             !text.to_ascii_lowercase().contains("agreed"),
             "private scratch billing list must not emit an Agreed label:\n{text}"
+        );
+    }
+
+    #[test]
+    fn sibling_offers_with_different_verdicts_are_compatible_and_text_preserves_subject_ids() {
+        use crate::revolver::decisions::{decide, DecisionRequest, Verdict};
+
+        let f = Fixture::new();
+        base(&f);
+        f.table(
+            "l_259",
+            &[project("750", "P-750-SIBLING-OFFERS", "2026-05-01", "", "", "1")],
+        );
+        f.table(
+            "l_261",
+            &[
+                doc_row(
+                    "751",
+                    "281",
+                    "AN-751",
+                    "750",
+                    "100000",
+                    "119000",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-05",
+                ),
+                doc_row(
+                    "752",
+                    "281",
+                    "AN-752",
+                    "750",
+                    "150000",
+                    "178500",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-12",
+                ),
+            ],
+        );
+        f.ingest();
+
+        let before = read(&f);
+        assert_eq!(before.offer_without_invoice.len(), 1);
+        let row = &before.offer_without_invoice[0];
+        assert_eq!(row.offers.len(), 2);
+        let proj_hex = row.project.anchor.clone();
+        let offer_a_hex = row
+            .offers
+            .iter()
+            .find(|o| o.observations[0].number == vec!["AN-751"])
+            .unwrap()
+            .anchor
+            .clone();
+        let offer_b_hex = row
+            .offers
+            .iter()
+            .find(|o| o.observations[0].number == vec!["AN-752"])
+            .unwrap()
+            .anchor
+            .clone();
+        let proj_anchor = Id::from_hex(&proj_hex).unwrap();
+        let offer_a = Id::from_hex(&offer_a_hex).unwrap();
+        let offer_b = Id::from_hex(&offer_b_hex).unwrap();
+
+        let ts = |s: &str| parse_timestamp(s).unwrap();
+        // Compatible decisions across distinct subjects on one project:
+        // AN-751 dropped, sibling AN-752 still-open, plus a project-level note.
+        decide(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &DecisionRequest {
+                subject: offer_a,
+                kind: LeadKind::Offer,
+                verdict: Verdict::Dropped,
+                confirmed_outstanding: None,
+                author: "Marcel".to_owned(),
+                author_id: None,
+                informant: None,
+                basis: "superseded by revised offer AN-752".to_owned(),
+                decided_at: ts("2026-08-14 10:00:00"),
+            },
+        )
+        .unwrap();
+        decide(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &DecisionRequest {
+                subject: offer_b,
+                kind: LeadKind::Offer,
+                verdict: Verdict::StillOpen,
+                confirmed_outstanding: None,
+                author: "Michaela".to_owned(),
+                author_id: None,
+                informant: None,
+                basis: "client reviewing revised offer AN-752".to_owned(),
+                decided_at: ts("2026-08-14 10:05:00"),
+            },
+        )
+        .unwrap();
+        decide(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &DecisionRequest {
+                subject: proj_anchor,
+                kind: LeadKind::Offer,
+                verdict: Verdict::StillOpen,
+                confirmed_outstanding: None,
+                author: "liora-gpt".to_owned(),
+                author_id: None,
+                informant: Some("Anna".to_owned()),
+                basis: "project awaits revised quote sign-off".to_owned(),
+                decided_at: ts("2026-08-14 10:10:00"),
+            },
+        )
+        .unwrap();
+
+        let compatible = read(&f);
+        assert_eq!(compatible.offer_without_invoice.len(), 1);
+        assert_eq!(compatible.offer_total.total_eur, "297.50 EUR");
+        let compat_text = format_billing_lists(&compatible, 0);
+        assert!(
+            !compat_text.contains("decision conflict"),
+            "compatible decisions on sibling offers must not report a conflict:\n{compat_text}"
+        );
+        assert!(
+            compat_text.contains(&offer_a_hex)
+                && compat_text.contains(&offer_b_hex)
+                && compat_text.contains(&proj_hex),
+            "text output must preserve each subject id ({proj_hex}, {offer_a_hex}, {offer_b_hex}):\n{compat_text}"
+        );
+
+        // Now add a genuine conflict on AN-751 only; AN-752 and project remain conflict-free.
+        decide(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &DecisionRequest {
+                subject: offer_a,
+                kind: LeadKind::Offer,
+                verdict: Verdict::StillOpen,
+                confirmed_outstanding: None,
+                author: "Anna".to_owned(),
+                author_id: None,
+                informant: None,
+                basis: "client asked about original option AN-751".to_owned(),
+                decided_at: ts("2026-08-14 10:15:00"),
+            },
+        )
+        .unwrap();
+
+        let conflicted = read(&f);
+        let conflict_text = format_billing_lists(&conflicted, 0);
+        let conflict_lines: Vec<&str> = conflict_text
+            .lines()
+            .filter(|line| line.contains("decision conflict"))
+            .collect();
+        assert_eq!(
+            conflict_lines.len(),
+            1,
+            "expected exactly one subject conflict line:\n{conflict_text}"
+        );
+        assert!(
+            conflict_lines[0].contains(&offer_a_hex)
+                && !conflict_lines[0].contains(&offer_b_hex)
+                && !conflict_lines[0].contains(&proj_hex),
+            "conflict must name only AN-751 ({offer_a_hex}), got: {}",
+            conflict_lines[0]
+        );
+        assert!(
+            !conflict_text.to_ascii_lowercase().contains("agreed"),
+            "private scratch billing list must not emit an Agreed label:\n{conflict_text}"
         );
     }
 }
