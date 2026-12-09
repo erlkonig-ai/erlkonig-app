@@ -420,4 +420,123 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.amount_units, -4200, "Haben is negative");
     }
+
+    #[test]
+    fn utf8_bom_and_cp1252_exports_decode_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. UTF-8 with BOM + Euro sign and umlauts
+        let utf8_path = dir.path().join("EXTF_utf8_bom.csv");
+        let utf8_content = format!(
+            "\u{feff}{}\r\n{}\r\n120,00;S;EUR;;;;10000;8400;9;0512;\"RE-1\";\"\";;\"Müller € 120\"\r\n",
+            header_line("13", "21"),
+            captions(),
+        );
+        std::fs::write(&utf8_path, utf8_content.as_bytes()).unwrap();
+        let stapel_utf8 = read(&utf8_path).unwrap();
+        assert_eq!(stapel_utf8.rows.len(), 1);
+        assert!(stapel_utf8.rejected.is_empty());
+        assert_eq!(stapel_utf8.rows[0].text, "Müller € 120");
+
+        // 2. Windows-1252 bytes: 0xFC='ü', 0x80='€', 0x96='–'
+        let cp_path = dir.path().join("EXTF_cp1252.csv");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(header_line("13", "21").as_bytes());
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(captions().as_bytes());
+        raw.extend_from_slice(b"\r\n50,00;S;EUR;;;;10000;8400;9;0512;\"RE-2\";\"\";;\"B");
+        raw.push(0xFC); // ü
+        raw.extend_from_slice(b"ro ");
+        raw.push(0x96); // – (en dash)
+        raw.extend_from_slice(b" 50 ");
+        raw.push(0x80); // € (CP1252 Euro sign)
+        raw.extend_from_slice(b"\"\r\n");
+        std::fs::write(&cp_path, &raw).unwrap();
+        let stapel_cp = read(&cp_path).unwrap();
+        assert_eq!(stapel_cp.rows.len(), 1);
+        assert!(stapel_cp.rejected.is_empty());
+        assert_eq!(stapel_cp.rows[0].text, "Büro – 50 €");
+    }
+
+    #[test]
+    fn three_digit_belegdatum_and_calendar_validation() {
+        let jan_2031 = NaiveDate {
+            year: 2031,
+            month: 1,
+            day: 1,
+        };
+        let dec5 = NaiveDate::parse_belegdatum("512", jan_2031).unwrap();
+        assert_eq!((dec5.year, dec5.month, dec5.day), (2031, 12, 5));
+        let apr1 = NaiveDate::parse_belegdatum("104", jan_2031).unwrap();
+        assert_eq!((apr1.year, apr1.month, apr1.day), (2031, 4, 1));
+        // Invalid calendar dates must be refused
+        assert!(NaiveDate::parse_belegdatum("3102", jan_2031).is_err());
+        assert!(NaiveDate::parse_belegdatum("2902", jan_2031).is_err()); // 2031 not leap
+        assert!(NaiveDate::parse_belegdatum("1513", jan_2031).is_err());
+        assert!(NaiveDate::parse_belegdatum("0001", jan_2031).is_err());
+        // Leap year 2028 accepts Feb 29
+        let jan_2028 = NaiveDate {
+            year: 2028,
+            month: 1,
+            day: 1,
+        };
+        let feb29 = NaiveDate::parse_belegdatum("2902", jan_2028).unwrap();
+        assert_eq!((feb29.year, feb29.month, feb29.day), (2028, 2, 29));
+        // Reversed period or impossible compact date in header refused
+        let bad_period = "\"EXTF\";700;21;\"Buchungsstapel\";13;20310502103000000;;\"\";\"\";\"\";\
+             10001;20002;20310101;4;20311231;20310101;\"Bad Period\";\"\";1;;0;\"EUR\"";
+        assert!(parse_header(bad_period).is_err());
+        let bad_date = "\"EXTF\";700;21;\"Buchungsstapel\";13;20310502103000000;;\"\";\"\";\"\";\
+             10001;20002;20310230;4;20310101;20311231;\"Bad Date\";\"\";1;;0;\"EUR\"";
+        assert!(parse_header(bad_date).is_err());
+    }
+
+    #[test]
+    fn currency_wkz_and_skonto_are_preserved_and_validated() {
+        let header = parse_header(&header_line("13", "21")).unwrap();
+        assert_eq!(header.currency, "EUR");
+        let usd_row = parse_row(
+            "100,00;S;usd;;;;1100;4100;;512;\"RE-USD\";\"\";\"2,50\";\"Foreign payment\"",
+            &header,
+        )
+        .unwrap();
+        assert_eq!(usd_row.currency, "USD");
+        assert_eq!(usd_row.skonto, Some((250, 2)));
+
+        // Blank WKZ inherits header currency
+        let chf_header = parse_header(
+            "\"EXTF\";700;21;\"Buchungsstapel\";13;20310502103000000;;\"\";\"\";\"\";\
+             10001;20002;20310101;4;20310101;20311231;\"CHF Batch\";\"\";1;;0;\"CHF\"",
+        )
+        .unwrap();
+        assert_eq!(chf_header.currency, "CHF");
+        let inherited = parse_row(
+            "42,00;H;;;;;8400;10000;;104;\"G-CHF\";\"\";;\"Inherited currency\"",
+            &chf_header,
+        )
+        .unwrap();
+        assert_eq!(inherited.currency, "CHF");
+        assert_eq!(inherited.skonto, None);
+
+        // Malformed Skonto is refused
+        assert!(parse_row(
+            "100,00;S;EUR;;;;1100;4100;;512;\"RE-BAD\";\"\";\"bad\";\"Bad skonto\"",
+            &header,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unclosed_quote_in_row_is_rejected_not_silently_shifted() {
+        let header = parse_header(&header_line("13", "21")).unwrap();
+        let err = parse_row(
+            "100,00;S;EUR;;;;1100;4100;;0204;\"unclosed;field;;text",
+            &header,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unclosed quote"),
+            "expected unclosed quote refusal, got: {err:#}"
+        );
+    }
 }
