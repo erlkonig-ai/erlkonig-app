@@ -155,7 +155,10 @@ impl Runtime {
         let (bootstrap, expected_signer) = layout.selected_node()?;
         let signer = if let Some(expected) = expected_signer {
             init::ensure_pile(&bootstrap.pile, false).map_err(anyhow::Error::msg)?;
-            let signer = signing_key_file::load_existing(&bootstrap.key)?;
+            // The legacy Ed25519 key that signs pile content: self.key
+            // before the /38 key switch, the retained self.ed25519.key after.
+            let signer =
+                signing_key_file::load_existing(&crate::node_keys::content_key(&bootstrap.key)?)?;
             if signer.verifying_key().to_bytes() != expected {
                 bail!("node locator signing identity mismatch");
             }
@@ -1030,7 +1033,7 @@ fn maintenance_observer<'a>(
                 publications
                     .merges
                     .saturating_add(publications.derives)
-                    .saturating_add(publications.maps),
+                    .saturating_add(publications.attaches),
                 error,
             ),
             Event::Failure { reference, error } => {
@@ -1126,7 +1129,7 @@ fn node_session(
     } else {
         None
     };
-    let current = signing_key_file::load_existing(&binding.key)?;
+    let current = signing_key_file::load_existing(&binding.content_key()?)?;
     if current.verifying_key().to_bytes() != binding.signer {
         bail!("node identity changed");
     }
@@ -1182,17 +1185,50 @@ fn node_session(
         let mut next_health = Instant::now();
         let mut next_telemetry = Instant::now();
         let mut telemetry = crate::sync_telemetry::Reporter::default();
+        // The /38 endpoint is the node's typed ML-DSA-44 self.key, and so is
+        // the peer's sync authority. An unswitched node stops here, naming
+        // the switch; resident work and MCP keep running without it. The
+        // retained Ed25519 key only signs pile content, explicitly legacy.
+        let (identity, authority) = match crate::node_keys::sync_identity(&binding.key) {
+            Ok(keys) => keys,
+            Err(error) => {
+                let closed = store.close().context("close service pile");
+                return Err(crate::node_store::with_close_error(
+                    error.context("/38 sync owner not started"),
+                    closed,
+                ));
+            }
+        };
         let mut peer = Peer::new(
             store,
-            signer.clone(),
+            identity,
+            authority,
             PeerConfig {
                 // This app owns the daemon, rather than dialing another one.
                 daemon: None,
                 provider_publication_budget: None,
                 bind: None,
+                relays: Vec::new(),
             },
         )
         .context("cannot start native node endpoint")?;
+        // Other processes of this user that read this pile -- Faculty CLIs,
+        // and this app's own workspace and delivery stores -- ask this peer
+        // to acquire an exact miss; none of them mints an endpoint.
+        let acquisition = match triblespace_net::owner::OwnerAcquisition::serve(
+            &binding.pile,
+            peer.exact_acquirer(),
+        ) {
+            Ok(acquisition) => Some(acquisition),
+            Err(error) => {
+                update(status, |s| {
+                    s.warnings.push(format!(
+                        "Exact acquisition for other local readers is unavailable: {error}"
+                    ))
+                });
+                None
+            }
+        };
         *entered = true;
         let mut selection = AllAccessible::default();
         let mut previous_snapshot = None;
@@ -1298,6 +1334,9 @@ fn node_session(
         });
         drop(driver);
         drop(previous_snapshot);
+        if let Some(acquisition) = acquisition {
+            acquisition.stop_and_join();
+        }
         let stopped = peer
             .shutdown_and_join()
             .context("stop owned native endpoint");
@@ -2140,7 +2179,7 @@ mod tests {
                 driver.retarget(selection.maintenance.iter().copied().map(Target::Handle));
                 let pass = driver.tick(&mut node.pile, &signer, &mut |event| {
                     if let Event::HopFinished { collection, publications, .. } = &event {
-                        if *collection == attached.handle() { metrics_maps += publications.maps; }
+                        if *collection == attached.handle() { metrics_maps += publications.attaches; }
                         if *collection == metrics_root { metrics_merges += publications.merges; }
                     }
                     observer(event, &family);

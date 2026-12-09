@@ -374,24 +374,46 @@ fn pause(peer: &mut Option<Peer<Pile>>, local: &mut Option<Pile>) -> Result<()> 
     Ok(())
 }
 
-fn foreground_pile(mut pile: Pile, current_key: SigningKey) -> Result<Peer<Pile>> {
+/// The replica's /38 endpoint identity and keyed sync authority: its typed
+/// ML-DSA-44 key file. A legacy Ed25519 key is refused with the endpoint
+/// loader's diagnostic, which names the switch; nothing is derived from it.
+fn endpoint_keys(key_path: &Path) -> Result<(iroh::MlDsa44SecretKey, triblespace_net::host::SyncAuthority)> {
+    use triblespace_core::signing_key_file::LoadedKey;
+    let loaded = signing_key_file::load_any(key_path)?;
+    triblespace_net::identity::refuse_non_endpoint_key(key_path, &loaded)?;
+    let LoadedKey::Typed(signer) = loaded else { unreachable!("refused above") };
+    let authority = triblespace_net::host::SyncAuthority::keyed(&signer.public_key())
+        .map_err(|error| anyhow::anyhow!("{}: {error}", key_path.display()))?;
+    let identity = triblespace_net::identity::endpoint_identity_of_loaded(key_path, LoadedKey::Typed(signer))?;
+    Ok((identity, authority))
+}
+
+/// The replica's peer: on the /38 endpoint when its key is a typed ML-DSA-44
+/// key, otherwise resident-only -- local collections stay readable -- with
+/// the reason sync is off.
+fn foreground_pile(mut pile: Pile, current_key: SigningKey, key_path: &Path) -> Result<(Peer<Pile>, Option<String>)> {
+    let (identity, authority) = match endpoint_keys(key_path) {
+        Ok(keys) => keys,
+        Err(error) => return Ok((Peer::local(pile), Some(format!("Sync is off: {error:#}")))),
+    };
     let listening = collections::listening(&mut pile, &current_key)?;
     let roots = selected(&mut pile, &current_key)?;
     let config = PeerConfig {
         daemon: None,
         provider_publication_budget: None,
         bind: None,
+        relays: Vec::new(),
     };
     let mut peer = if listening || !roots.is_empty() {
-        Peer::new(pile, current_key, config).context("start replica endpoint")?
+        Peer::new(pile, identity, authority, config).context("start replica endpoint")?
     } else {
-        Peer::lazy(pile, current_key, config)
+        Peer::lazy(pile, identity, authority, config)
     };
     peer.set_replication(ReplicationMode::Full, roots.iter().copied());
     if !roots.is_empty() {
         peer.activate_collections(roots);
     }
-    Ok(peer)
+    Ok((peer, None))
 }
 
 fn worker(
@@ -734,7 +756,10 @@ fn worker_with_cleanup(
                     // startup and serving indexes cannot delay that publication.
                     #[cfg(test)]
                     if let Some(checkpoint) = before_foreground.take() { checkpoint(&pile, &status); }
-                    let current = foreground_pile(pile, key.clone())?;
+                    let (current, sync_off) = foreground_pile(pile, key.clone(), &root.join("node.key"))?;
+                    if let Some(reason) = sync_off {
+                        publish(&status, |s| s.message = reason);
+                    }
                     sessions.store(Some(Arc::new(network::Session { serial: requested_activity, reader: current.health_reader() })));
                     peer = Some(current);
                     #[cfg(test)]

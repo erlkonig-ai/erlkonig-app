@@ -34,9 +34,17 @@ use triblespace_net::{
     reconcile::ReplicationMode,
 };
 
+/// A loopback endpoint for one synthetic proof pile. Its /38 identity is a
+/// fresh ML-DSA-44 key of this run: an endpoint runs only as a typed key,
+/// and none is derived from the pile's Ed25519 `key`, which keeps signing
+/// the proof's legacy pile content.
 pub(crate) async fn endpoint(key: &SigningKey) -> Result<Endpoint> {
-    Ok(Endpoint::builder(iroh::endpoint::presets::N0)
-        .secret_key(triblespace_net::identity::iroh_secret(key))
+    let _ = key;
+    let identity = iroh::MlDsa44SecretKey::generate()
+        .map_err(|error| anyhow::anyhow!("fresh proof endpoint key: {error}"))?;
+    Ok(Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .identity(identity)
+        .crypto_provider(triblespace_net::transport::iroh::transport_crypto_provider())
         .relay_mode(iroh::RelayMode::Disabled)
         .clear_address_lookup()
         .clear_ip_transports()
@@ -44,8 +52,17 @@ pub(crate) async fn endpoint(key: &SigningKey) -> Result<Endpoint> {
         .bind()
         .await?)
 }
-pub(crate) async fn peer(endpoint: Endpoint, pile: Pile) -> (Peer<Pile>, tokio::task::JoinHandle<()>) {
-    let (sender, receiver, wiring) = host::wire(endpoint.id());
+/// The proof's piles are configured under their legacy Ed25519 `authority`
+/// (the cutover bridge): their selections are written with that key.
+pub(crate) async fn peer(
+    endpoint: Endpoint,
+    pile: Pile,
+    authority: &SigningKey,
+) -> (Peer<Pile>, tokio::task::JoinHandle<()>) {
+    let (sender, receiver, wiring) = host::wire(
+        endpoint.id(),
+        host::SyncAuthority::legacy(authority.verifying_key()),
+    );
     let harness = triblespace_net::transport::iroh::bind_with_endpoint(endpoint).await;
     let owner = tokio::spawn(host::run_host(
         harness,
@@ -53,6 +70,7 @@ pub(crate) async fn peer(endpoint: Endpoint, pile: Pile) -> (Peer<Pile>, tokio::
             daemon: None,
             provider_publication_budget: Some(0),
             bind: None,
+            relays: Vec::new(),
         },
         wiring,
     ));
@@ -131,8 +149,8 @@ pub fn run(root: &Path) -> Result<serde_json::Value> {
         reader_endpoint.address_lookup()?.add(MemoryLookup::from_endpoint_info([
             EndpointInfo::from(iroh_base::EndpointAddr::from_parts(source_endpoint.id(),
                 source_endpoint.bound_sockets().into_iter().map(iroh_base::TransportAddr::Ip)))]));
-        let (mut source, source_owner) = peer(source_endpoint.clone(), source).await;
-        let (mut reader, reader_owner) = peer(reader_endpoint.clone(), reader).await;
+        let (mut source, source_owner) = peer(source_endpoint.clone(), source, &source_key).await;
+        let (mut reader, reader_owner) = peer(reader_endpoint.clone(), reader, &reader_key).await;
         let health = reader.health_reader();
         let mut observed_source = false;
         for peer in [&mut source, &mut reader] {

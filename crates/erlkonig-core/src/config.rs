@@ -20,6 +20,13 @@ pub struct NodeBinding {
 }
 
 impl NodeBinding {
+    /// The legacy Ed25519 key file that signs this node's pile content:
+    /// `key` before the /38 key switch, the retained `self.ed25519.key`
+    /// after it ([`crate::node_keys`]).
+    pub fn content_key(&self) -> anyhow::Result<PathBuf> {
+        crate::node_keys::content_key(&self.key)
+    }
+
     /// The active storage folder, not the app's configuration or key directory.
     /// The current single-Pile store lives in its containing directory.
     pub fn storage_folder(&self) -> Option<&Path> {

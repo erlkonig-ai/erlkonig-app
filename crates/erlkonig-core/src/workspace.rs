@@ -90,7 +90,7 @@ impl Discovery {
     /// Explicit picker action only. The key is loaded, never created, and the
     /// data file is opened read-only, so even a future accidental write fails.
     pub fn open(node: &NodeBinding) -> Result<Self> {
-        let signer = signing_key_file::load_existing(&node.key)
+        let signer = signing_key_file::load_existing(&node.content_key()?)
             .context("load selected workspace signing key")?
             .verifying_key();
         if signer.to_bytes() != node.signer {

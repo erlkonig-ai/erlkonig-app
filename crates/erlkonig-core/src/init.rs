@@ -40,7 +40,9 @@ pub fn prepare(config: &Bootstrap) -> Result<ed25519_dalek::SigningKey, String> 
         signing_key_file::init(&config.key)
             .map_err(|e| format!("cannot initialize signing identity: {e}"))?;
     }
-    signing_key_file::load_existing(&config.key)
+    let content = crate::node_keys::content_key(&config.key)
+        .map_err(|e| format!("cannot load signing identity: {e:#}"))?;
+    signing_key_file::load_existing(&content)
         .map_err(|e| format!("cannot load signing identity: {e}"))
 }
 

@@ -139,7 +139,7 @@ impl PlacementExecutor {
                 .with_context(|| format!("zooid workspace {:X} is unavailable", self.workspace))
         })?;
         Ok(
-            Storage::shared_local(binding.pile.clone(), Some(binding.key.clone())).with_workspace(
+            Storage::shared_local(binding.pile.clone(), Some(binding.content_key()?)).with_workspace(
                 faculties::workspace::Workspace {
                     id: workspace.id,
                     anchor: workspace.anchor,

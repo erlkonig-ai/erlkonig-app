@@ -56,6 +56,8 @@ pub struct WorkspaceDispatch {
     secret_entry: Option<SecretEntry>,
     protected_access: Option<ProtectedAccessBridge>,
     local_import: Option<LocalImport>,
+    /// Where the pile's owner listens, when not at its default socket.
+    owner_socket: Option<std::path::PathBuf>,
 }
 
 struct Owner {
@@ -99,7 +101,7 @@ impl WorkspaceDispatch {
         let path = PathBuf::new();
         let catalog = NativeFaculties::with_storage(
             catalog::Config::new(&path),
-            Storage::shared_with_daemon(path, None, None).with_collections(BTreeMap::new()),
+            Storage::shared(path, None).with_collections(BTreeMap::new()),
         );
         let mut tools = vec![LIST];
         let mut schemas = BTreeMap::new();
@@ -124,6 +126,7 @@ impl WorkspaceDispatch {
             secret_entry: None,
             protected_access: None,
             local_import: None,
+            owner_socket: None,
         })
     }
 
@@ -157,7 +160,7 @@ impl WorkspaceDispatch {
         // Even a tool without a storage entrypoint must not run under a
         // silently replaced binding. Storage repeats this at its own opening
         // boundary, so a replacement between these checks cannot retarget it.
-        let signer = triblespace::core::signing_key_file::load_existing(&self.node.key)
+        let signer = triblespace::core::signing_key_file::load_existing(&self.node.content_key()?)
             .context("load explicitly selected workspace signing identity")?;
         if signer.verifying_key().to_bytes() != self.node.signer {
             bail!("workspace signing identity changed; configure and select a new binding");
@@ -187,6 +190,13 @@ impl WorkspaceDispatch {
 
     pub fn with_local_import(mut self, local_import: LocalImport) -> Self {
         self.local_import = Some(local_import);
+        self
+    }
+
+    /// Ask the pile's owner at `socket` rather than at the pile's default
+    /// owner socket: for an owner serving a scratch pile at a scratch socket.
+    pub fn with_owner_socket(mut self, socket: std::path::PathBuf) -> Self {
+        self.owner_socket = Some(socket);
         self
     }
 
@@ -220,14 +230,16 @@ impl WorkspaceDispatch {
     fn open(&self, workspace: Workspace) -> Result<Owner> {
         let signer = VerifyingKey::from_bytes(&self.node.signer)
             .context("workspace has an invalid configured signing identity")?;
-        // An explicit Faculty operation may acquire its exact missing bytes.
-        // This lazy, non-serving client contacts the bound node first; it does
-        // not activate background replication or change the selected workspace.
-        let mut storage = Storage::shared_with_daemon(
-            self.node.pile.clone(), Some(self.node.key.clone()), Some(signer),
-        )
+        // An explicit Faculty operation may acquire its exact missing bytes:
+        // the store asks the pile's owner -- this app's sync owner, when it
+        // runs -- and mints no endpoint of its own. It does not activate
+        // background replication or change the selected workspace.
+        let mut storage = Storage::shared(self.node.pile.clone(), Some(self.node.content_key()?))
             .with_collections(workspace.routes.clone())
             .with_expected_signer(signer);
+        if let Some(socket) = &self.owner_socket {
+            storage = storage.with_owner_socket(socket.clone());
+        }
         if let Some(bridge) = &self.protected_access {
             let bridge = bridge.clone();
             let workspace_id = format!("{:X}", workspace.id);
@@ -245,7 +257,7 @@ impl WorkspaceDispatch {
             }));
         }
         let mut config = catalog::Config::new(&self.node.pile);
-        config.key = Some(self.node.key.clone());
+        config.key = Some(self.node.content_key()?);
         Ok(Owner {
             binding: workspace,
             storage: storage.clone(),

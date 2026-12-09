@@ -2066,7 +2066,7 @@ fn native_health_reporting_uses_only_the_explicit_host_destination() {
     ])));
     let now = mono_now();
     let observed = HealthSnapshot {
-        node: iroh_base::PublicKey::from_bytes(signer.as_bytes()).unwrap(),
+        node: iroh_base::EndpointId::from_bytes(signer.as_bytes()).unwrap(),
         started_at: Some(now), observed_at: Some(now),
         store: StoreHealth { resident_blobs: 31, serving_snapshot: true, last_snapshot_observed_at: Some(now), ..Default::default() },
         publication: Default::default(), blob_serving: Default::default(),

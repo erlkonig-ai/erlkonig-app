@@ -9,6 +9,7 @@ pub mod init;
 pub mod install;
 pub mod migration;
 pub mod node_cli;
+pub mod node_keys;
 pub mod node_metrics;
 pub mod node_schema;
 pub mod node_store;

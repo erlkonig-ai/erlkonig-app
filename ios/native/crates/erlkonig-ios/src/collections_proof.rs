@@ -142,8 +142,8 @@ pub fn run(root: &Path) -> Result<serde_json::Value> {
                         .map(iroh_base::TransportAddr::Ip),
                 ),
             )]));
-        let (mut source, source_task) = proof::peer(source_endpoint.clone(), source).await;
-        let (mut reader, reader_task) = proof::peer(reader_endpoint.clone(), reader).await;
+        let (mut source, source_task) = proof::peer(source_endpoint.clone(), source, &owner).await;
+        let (mut reader, reader_task) = proof::peer(reader_endpoint.clone(), reader, &phone).await;
         let result = async {
             source.set_replication(ReplicationMode::Full, [first]);
             source.activate_collection(first);

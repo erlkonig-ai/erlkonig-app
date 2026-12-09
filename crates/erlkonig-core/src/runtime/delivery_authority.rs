@@ -147,10 +147,9 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
             }
         }
         let signer = ed25519_dalek::VerifyingKey::from_bytes(&self.binding.signer)?;
-        let storage = faculties::storage::Storage::shared_with_daemon(
+        let storage = faculties::storage::Storage::shared(
             self.binding.pile.clone(),
-            Some(self.binding.key.clone()),
-            Some(signer),
+            Some(self.binding.content_key()?),
         )
         .with_workspace(
             faculties::workspace::Workspace {

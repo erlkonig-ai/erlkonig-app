@@ -48,7 +48,7 @@ fn snapshot(path: &Path, signer: VerifyingKey) -> Result<PileSnapshot> {
 /// interpretable settings. Retained old app files are never opened or deleted.
 pub fn bind(layout: &Layout, locator: &NodeLocator) -> Result<()> {
     let binding = locator.binding()?;
-    let signer = triblespace::core::signing_key_file::load_existing(&binding.key)?;
+    let signer = triblespace::core::signing_key_file::load_existing(&binding.content_key()?)?;
     if signer.verifying_key().to_bytes() != binding.signer {
         bail!("node locator signing identity mismatch");
     }
@@ -264,7 +264,9 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                 "retained":plan.retained,"apply":command=="migrate-settings"}))?
             );
             if command == "migrate-settings" {
-                let signer = triblespace::core::signing_key_file::load_existing(&target.key)?;
+                let signer = triblespace::core::signing_key_file::load_existing(
+                    &crate::node_keys::content_key(&target.key)?,
+                )?;
                 if signer.verifying_key() != target_public {
                     bail!("target signing identity mismatch");
                 }

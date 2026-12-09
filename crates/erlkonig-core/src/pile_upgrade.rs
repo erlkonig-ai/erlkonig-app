@@ -546,7 +546,7 @@ pub(crate) fn prepare(
                 "original pile changed during candidate validation; candidate was not activated"
             );
             ensure!(
-                triblespace::core::signing_key_file::load_existing(&binding.key)?
+                triblespace::core::signing_key_file::load_existing(&binding.content_key()?)?
                     .verifying_key()
                     .to_bytes()
                     == binding.signer,

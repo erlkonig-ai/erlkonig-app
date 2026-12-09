@@ -6,6 +6,15 @@ use triblespace::core::collection::{CollectionRecord, CollectionStore};
 use triblespace::core::repo::BlobStorePut;
 use triblespace_net::{dashboard::CountMetric, telemetry::Metric};
 
+/// The v5 `peer` annotation (an Ed25519 transport key) as existing node
+/// piles hold it; /38 replaced it with a typed-handle attribute.
+mod v5 {
+    use triblespace::prelude::*;
+    attributes! {
+        "898F9988C3C1628C3289C1D37174FF9B" as peer: inlineencodings::ED25519PublicKey;
+    }
+}
+
 fn scratch() -> (tempfile::TempDir, PathBuf, SigningKey, NodeStore) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("node.pile");
@@ -35,13 +44,12 @@ fn legacy_bundle(node: &mut NodeStore, roots: &[(Id, CollectionHandle)]) -> Work
 
 #[test]
 fn old_peer_annotations_are_inert_and_new_settings_do_not_emit_them() {
-    use triblespace_net::health_record;
     let (_dir, path, signer, mut node) = scratch();
     for peer in [SigningKey::from_bytes(&[40; 32]), SigningKey::from_bytes(&[41; 32])] {
         node.pile.commit(node.config, &signer, entity! {
             config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: 41773_u16,
             attrs::sync_enabled: true, attrs::maintenance_enabled: true,
-            health_record::attrs::peer: peer.verifying_key(),
+            v5::peer: peer.verifying_key(),
         }).unwrap();
     }
     node.pile.flush().unwrap();
@@ -51,8 +59,8 @@ fn old_peer_annotations_are_inert_and_new_settings_do_not_emit_them() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let revision = node.put_settings(&view, &NodeSettings::default()).unwrap();
     let facts = node.config().unwrap().facts().unwrap();
-    assert!(!exists!(pattern!(&facts, [{ revision @ health_record::attrs::peer: _?peer }])));
-    assert!(exists!(pattern!(&facts, [{ _?old @ health_record::attrs::peer: _?peer }])));
+    assert!(!exists!(pattern!(&facts, [{ revision @ v5::peer: _?peer }])));
+    assert!(exists!(pattern!(&facts, [{ _?old @ v5::peer: _?peer }])));
     node.close().unwrap();
 }
 

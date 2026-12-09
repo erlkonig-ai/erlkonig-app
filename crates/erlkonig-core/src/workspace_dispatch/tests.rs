@@ -29,10 +29,13 @@ impl Fixture {
             NodeStore::open(&node_path, signer).unwrap(),
         )));
         let reader = node.clone();
+        // Stores ask the pile's owner at a scratch socket, never at this
+        // user's default socket directory.
         let dispatch = WorkspaceDispatch::new(binding, move || {
             reader.lock().unwrap().as_mut().unwrap().config()
         })
-        .unwrap();
+        .unwrap()
+        .with_owner_socket(dir.path().join("owner").join("acquire.sock"));
         Self {
             dispatch,
             node,
@@ -1994,10 +1997,8 @@ fn cold_message_fixture(provider_has_foundation: bool, test_fetch_budget: bool) 
     use ed25519_dalek::SigningKey;
     use triblespace::core::blob::encodings::UnknownBlob;
     use triblespace::core::collection::{CollectionRead, CollectionStore};
-    use triblespace::core::repo::{BlobStoreGet, BlobStoreList, BlobStorePut, StorageClose, WantRead};
+    use triblespace::core::repo::{BlobStoreGet, BlobStoreList, BlobStorePut, WantRead};
     use triblespace::core::repo::memoryrepo::MemoryRepo;
-    use triblespace_net::peer::{Peer, PeerConfig};
-
     let f = Fixture::new();
     let writer = SigningKey::from_bytes(&[87; 32]);
     let mut source = MemoryRepo::for_host(writer.verifying_key());
@@ -2084,32 +2085,50 @@ fn cold_message_fixture(provider_has_foundation: bool, test_fetch_budget: bool) 
             "none of the requested foundation bytes is present in the only provider");
         source = partial;
     }
+    // The pile's owner -- the app's sync owner in production -- acquires
+    // exact bytes into the node pile for the workspace stores, which mint no
+    // endpoint. Here it lands what the source holds, or reports a completed
+    // lookup that found no provider. Real network acquisition is covered by
+    // triblespace-net's owner_acquisition tests and the scratch acceptance.
+    let node_pile = f.dir.path().join("node.pile");
+    let socket = f.dir.path().join("owner").join("acquire.sock");
     drop(snapshot);
-    let daemon = f.node.lock().unwrap().as_ref().unwrap().signer.clone();
-    let provider = Peer::new(source, daemon, PeerConfig {
-        daemon: None, provider_publication_budget: Some(0), bind: Some("127.0.0.1:0".parse().unwrap()),
-    }).unwrap();
-    struct Provider(Option<Peer<MemoryRepo>>);
-    impl Drop for Provider {
-        fn drop(&mut self) {
-            if let Some(mut peer) = self.0.take() {
-                let stopped = peer.shutdown_and_join();
-                let closed = peer.close();
-                if !std::thread::panicking() {
-                    stopped.unwrap();
-                    closed.unwrap();
+    let held = std::sync::Arc::new(std::sync::Mutex::new(source.snapshot().unwrap()));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let acquirer = {
+        let (held, asked, node_pile) = (held.clone(), asked.clone(), node_pile.clone());
+        move |hash: [u8; 32]| -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = triblespace_net::owner::OwnerAnswer> + Send>,
+        > {
+            use triblespace_net::owner::OwnerAnswer;
+            asked.lock().unwrap().push(hash);
+            let handle = Inline::<inlineencodings::Handle<UnknownBlob>>::new(hash);
+            let bytes: Option<Bytes> = held.lock().unwrap().get(handle).ok();
+            let answer = match bytes {
+                Some(bytes) => {
+                    let mut pile = triblespace::core::repo::pile::Pile::open(&node_pile).unwrap();
+                    pile.put::<UnknownBlob, _>(bytes).unwrap();
+                    pile.close().unwrap();
+                    OwnerAnswer::Readable
                 }
-            }
+                None => OwnerAnswer::NoProvider {
+                    contacted: vec![[0x5a; 32]],
+                },
+            };
+            Box::pin(async move { answer })
         }
-    }
-    let mut provider = Provider(Some(provider));
-    provider.0.as_mut().unwrap().try_refresh().unwrap();
-    let before = {
-        let mut guard = f.node.lock().unwrap();
-        let node = guard.as_mut().unwrap();
-        node.record_sync_addresses(&provider.0.as_ref().unwrap().bound_sockets()).unwrap();
-        node.pile.snapshot().unwrap()
     };
+    let owner =
+        triblespace_net::owner::OwnerAcquisition::serve_at(&node_pile, &socket, acquirer).unwrap();
+    let before = f
+        .node
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .pile
+        .snapshot()
+        .unwrap();
     assert!(!before.contains_blob(foundation).unwrap());
     assert!(!before.contains_blob(unrelated).unwrap());
     let records_before = before.records().unwrap().count();
@@ -2143,8 +2162,9 @@ fn cold_message_fixture(provider_has_foundation: bool, test_fetch_budget: bool) 
         parts.push(part);
         Ok(())
     }));
-    // Always join the synthetic provider, including the failing-first run.
-    drop(provider);
+    // Always stop the owner, including the failing-first run.
+    owner.stop_and_join();
+    assert!(!asked.lock().unwrap().contains(&unrelated.raw), "only requested handles are asked for");
     result.unwrap_or_else(|error| panic!("cold message_list: {error:#}"));
     let text: String = parts.iter().filter_map(|part| match part {
         Part::Text { text } => Some(text.as_str()),

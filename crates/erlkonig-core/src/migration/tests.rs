@@ -2,6 +2,15 @@ use super::*;
 use crate::{config::Bootstrap, init};
 use triblespace::core::repo::{SnapshotSource, StorageFlush};
 
+/// The v5 `peer` annotation (an Ed25519 transport key) as existing node
+/// piles hold it; /38 replaced it with a typed-handle attribute.
+mod v5 {
+    use triblespace::prelude::*;
+    attributes! {
+        "898F9988C3C1628C3289C1D37174FF9B" as peer: inlineencodings::ED25519PublicKey;
+    }
+}
+
 #[test]
 fn key_handoff_preserves_conflicts_and_out_of_store_data_without_changing_source() {
     let dir = tempfile::tempdir().unwrap();
@@ -36,7 +45,7 @@ fn key_handoff_preserves_conflicts_and_out_of_store_data_without_changing_source
                 &old,
                 entity! {
                     config::anchor:attrs::NODE_SETTINGS,attrs::mcp_port:port,
-                    triblespace_net::health_record::attrs::peer:old.verifying_key(),
+                    v5::peer:old.verifying_key(),
                 },
             )
             .unwrap();
