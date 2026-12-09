@@ -800,4 +800,182 @@ mod tests {
         assert_eq!(draft2["tax_eur"], "190.00 EUR");
         assert_eq!(draft2["gross_eur"], "1190.00 EUR");
     }
+
+    #[test]
+    fn billing_slice3_mcp_rollup_and_credit_note_storno_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("erp.pile");
+        let key = dir.path().join("erp.key");
+        std::fs::File::create(&pile).unwrap();
+        crate::access::initialize_signer(&pile, Some(&key)).unwrap();
+        let handle = crate::access::initialize_collection(&pile, Some(&key)).unwrap();
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert(crate::bookkeeping::DEFAULT_SCOPE_ID, handle);
+        let storage = Storage::shared_local(pile, Some(key)).with_collections(routes);
+        let adapter = Erp::with_storage(storage);
+        let actor = format!("{:X}", triblespace::prelude::genid().id);
+
+        let call_json = |tool: &str, args: serde_json::Value| -> Result<serde_json::Value> {
+            let mut captured = String::new();
+            let mut sink = |part: faculties::out::Part| -> Result<()> {
+                if let faculties::out::Part::Text { text } = part {
+                    captured.push_str(&text);
+                }
+                Ok(())
+            };
+            let mut out = Out::new(&mut sink);
+            adapter.call(tool, Bytes::from(serde_json::to_vec(&args)?), &mut out)?;
+            Ok(serde_json::from_str(&captured)?)
+        };
+
+        let proj = call_json(
+            "erp_project_add",
+            serde_json::json!({
+                "title": "Slice 3 Rollup & Storno Project",
+                "customer_label": "Weser Beispiel GmbH",
+                "actor": actor,
+            }),
+        )
+        .unwrap();
+        let pid = proj["project"].as_str().unwrap().to_owned();
+
+        // 3-line itemized net-only quote (mirrors Revolver proj_4E0819BE / proj_87087365)
+        let quote = call_json(
+            "erp_quote_add",
+            serde_json::json!({
+                "project": pid,
+                "quote_date": "2026-11-01",
+                "label": "AN-S3-1",
+                "lines": [
+                    {
+                        "description": "Konzeption",
+                        "billing_mode": "fixed",
+                        "quantity": "1",
+                        "unit": "pauschal",
+                        "unit_price_eur": "400.00",
+                        "tax_rate_percent": "0"
+                    },
+                    {
+                        "description": "Reinzeichnung",
+                        "billing_mode": "fixed",
+                        "quantity": "2",
+                        "unit": "Std.",
+                        "unit_price_eur": "150.00",
+                        "tax_rate_percent": "0"
+                    },
+                    {
+                        "description": "Zwischensumme (Note)",
+                        "billing_mode": "note",
+                        "quantity": "0",
+                        "unit": "",
+                        "unit_price_eur": "0.00",
+                        "tax_rate_percent": "0"
+                    }
+                ],
+                "actor": actor,
+            }),
+        )
+        .unwrap();
+        let qid = quote["quote"].as_str().unwrap().to_owned();
+
+        // 1. Roll up both fixed lines into 1 lump-sum invoice line at 19% VAT -> 700 net, 133 tax, 833 gross.
+        let draft1 = call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-10",
+                "draft_label": "RE-S3-1 (Draft)",
+                "quote": qid,
+                "include_fixed_quote_lines": true,
+                "fixed_rollup": {
+                    "description": "Leistungen gemäß Angebot AN-S3-1",
+                    "unit": "Stück"
+                },
+                "time_entries": [],
+                "tax_rate_override_percent": "19",
+                "actor": actor,
+            }),
+        )
+        .expect("lump-sum fixed_rollup draft must succeed");
+        let d1_id = draft1["draft"].as_str().unwrap().to_owned();
+        assert_eq!(draft1["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(draft1["lines"][0]["quantity"], "1");
+        assert_eq!(draft1["lines"][0]["unit"], "Stück");
+        assert_eq!(draft1["lines"][0]["source_quote_lines"].as_array().unwrap().len(), 2);
+        assert_eq!(draft1["net_eur"], "700.00 EUR");
+        assert_eq!(draft1["tax_eur"], "133.00 EUR");
+        assert_eq!(draft1["gross_eur"], "833.00 EUR");
+
+        // Re-billing either rolled-up quote line before Storno must still be refused!
+        assert!(call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-12",
+                "quote": qid,
+                "include_fixed_quote_lines": true,
+                "time_entries": [],
+                "actor": actor,
+            }),
+        )
+        .is_err());
+
+        // 2. Full Storno / Credit Note draft cancelling draft1 (mirrors Revolver proj_4736FD85).
+        let cn = call_json(
+            "erp_credit_note_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "source_draft": d1_id,
+                "credit_date": "2026-11-14",
+                "credit_label": "GS-S3-1 (Draft)",
+                "reason": "Rechnungsanschrift korrigieren — Vollstorno",
+                "actor": actor,
+            }),
+        )
+        .expect("full credit note draft must succeed");
+        assert_eq!(cn["draft_only"], true);
+        assert!(cn["official_credit_note_number"].is_null());
+        assert_eq!(cn["credited_net_eur"], "700.00 EUR");
+        assert_eq!(cn["credited_tax_eur"], "133.00 EUR");
+        assert_eq!(cn["credited_gross_eur"], "833.00 EUR");
+
+        // Double-crediting the same draft without superseding the credit note must be refused.
+        assert!(call_json(
+            "erp_credit_note_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "source_draft": d1_id,
+                "credit_date": "2026-11-15",
+                "reason": "Duplicate Storno attempt",
+                "actor": actor,
+            }),
+        )
+        .is_err());
+
+        // 3. After full Storno, re-billing the same quote on Invoice Draft 2 succeeds!
+        let draft2 = call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-16",
+                "draft_label": "RE-S3-2 (Draft)",
+                "quote": qid,
+                "include_fixed_quote_lines": true,
+                "fixed_rollup": {
+                    "description": "Leistungen gemäß Angebot AN-S3-1 (neu)",
+                    "unit": "Stück"
+                },
+                "time_entries": [],
+                "tax_rate_override_percent": "19",
+                "actor": actor,
+            }),
+        )
+        .expect("re-billing after full Storno must succeed");
+        assert_eq!(draft2["gross_eur"], "833.00 EUR");
+
+        // 4. Summary shows both drafts, the credit note, and net_after_credits_eur = 700.00 EUR.
+        let summary = call_json("erp_project_summary", serde_json::json!({ "project": pid })).unwrap();
+        assert_eq!(summary["credit_notes"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["net_after_credits_eur"], "700.00 EUR");
+    }
 }
