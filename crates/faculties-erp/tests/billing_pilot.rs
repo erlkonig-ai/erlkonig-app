@@ -4256,7 +4256,7 @@ fn slice5_markdown_literal_roundtrip_and_strict_variance_reads() {
                     quantity: "0".into(),
                     unit: "".into(),
                     unit_price_eur: "0.00".into(),
-                    tax_rate_percent: "19".into(),
+                    tax_rate_percent: "0".into(),
                     discount_percent: None,
                 },
                 NewQuoteLine {
