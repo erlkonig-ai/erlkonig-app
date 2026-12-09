@@ -26,6 +26,8 @@ pub const KIND_DRAFT_LINE: Id = id_hex!("975A757B1FC11F9B445A445CFD2F7748");
 pub const KIND_CREDIT_NOTE_DRAFT: Id = id_hex!("25E6E934636CC12A03170020D3162327");
 /// One credited line on a [`KIND_CREDIT_NOTE_DRAFT`] (minted 2026-12-09).
 pub const KIND_CREDIT_LINE: Id = id_hex!("3343BE2F2BADC7F2B5789240CA76177D");
+/// Persisted per-VAT-rate cumulative-rounded tax bucket on a [`KIND_CREDIT_NOTE_DRAFT`] (minted 2026-12-09).
+pub const KIND_CREDIT_TAX_BUCKET: Id = id_hex!("96557F38D7E9DAE25BB379958CD9EA38");
 
 /// Quote position billed at its quoted fixed quantity and price (Pauschal / Festpreis).
 pub const BILLING_FIXED: Id = id_hex!("07120864922888EB58060B10015357A4");

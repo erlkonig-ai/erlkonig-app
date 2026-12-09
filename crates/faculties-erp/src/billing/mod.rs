@@ -1258,6 +1258,269 @@ fn read_draft_line(
     })
 }
 
+fn read_credit_tax_buckets(
+    facts: &TribleSet,
+    cn_id: Id,
+) -> Result<BTreeMap<Ratio<i128>, Amount<Euro>>> {
+    let mut tb_ids: Vec<Id> = find!(
+        tb: Id,
+        pattern!(facts, [{ ?tb @ metadata::tag: KIND_CREDIT_TAX_BUCKET, line::document: cn_id }])
+    )
+    .collect();
+    tb_ids.sort();
+    tb_ids.dedup();
+    let mut buckets: BTreeMap<Ratio<i128>, Amount<Euro>> = BTreeMap::new();
+    for tb in tb_ids {
+        let rate_vals: Result<Vec<_>> =
+            find!(t: Inline<inlineencodings::R256BE>, pattern!(facts, [{ tb @ tax_rate: ?t }]))
+                .map(decode_ratio)
+                .collect();
+        let rate = one_unique(rate_vals?, &format!("credit tax bucket {tb:X} tax_rate"))?;
+        let tax_vals: Result<Vec<_>> =
+            find!(t: Inline<Currency<Euro>>, pattern!(facts, [{ tb @ sales::tax_total: ?t }]))
+                .map(decode_eur)
+                .collect();
+        let tax = one_unique(tax_vals?, &format!("credit tax bucket {tb:X} tax_total"))?;
+        if let Some(prev) = buckets.insert(rate, tax) {
+            bail!(
+                "credit note {cn_id:X} has duplicate tax buckets for rate {}% ({:?} vs {:?})",
+                format_percent(rate),
+                prev,
+                tax
+            );
+        }
+    }
+    Ok(buckets)
+}
+
+fn compute_totals_with_tax_overrides(
+    rate_nets: &[(Ratio<i128>, Amount<Euro>)],
+    tax_overrides: &BTreeMap<Ratio<i128>, Amount<Euro>>,
+) -> Result<ComputedTotals> {
+    let mut by_rate: BTreeMap<Ratio<i128>, (Amount<Euro>, Amount<Euro>)> = BTreeMap::new();
+    for &(rate, line_net_exact) in rate_nets {
+        let line_net_rounded = round_eur_cents(line_net_exact)?;
+        let entry = by_rate.entry(rate).or_insert_with(|| {
+            (
+                Amount::<Euro>::from_minor(0).unwrap(),
+                Amount::<Euro>::from_minor(0).unwrap(),
+            )
+        });
+        entry.0 = entry
+            .0
+            .checked_add(line_net_exact)
+            .map_err(|e| anyhow::anyhow!("net sum overflow: {e:?}"))?;
+        entry.1 = entry
+            .1
+            .checked_add(line_net_rounded)
+            .map_err(|e| anyhow::anyhow!("rounded net sum overflow: {e:?}"))?;
+    }
+    for &rate in tax_overrides.keys() {
+        ensure!(
+            by_rate.contains_key(&rate),
+            "persisted credit tax bucket rate {}% does not match any credit line",
+            format_percent(rate)
+        );
+    }
+
+    let mut net_exact = Amount::<Euro>::from_minor(0).unwrap();
+    let mut net_rounded = Amount::<Euro>::from_minor(0).unwrap();
+    let mut tax_exact = Amount::<Euro>::from_minor(0).unwrap();
+    let mut tax_rounded = Amount::<Euro>::from_minor(0).unwrap();
+    let mut breakdown = Vec::with_capacity(by_rate.len());
+
+    for (rate, (r_net_exact, r_net_rounded)) in by_rate {
+        let r_tax_exact = r_net_exact
+            .checked_mul_ratio(rate)
+            .map_err(|e| anyhow::anyhow!("tax overflow: {e:?}"))?;
+        let r_tax_rounded = match tax_overrides.get(&rate) {
+            Some(&persisted) => persisted,
+            None => round_eur_cents(
+                r_net_rounded
+                    .checked_mul_ratio(rate)
+                    .map_err(|e| anyhow::anyhow!("rounded tax overflow: {e:?}"))?,
+            )?,
+        };
+        net_exact = net_exact
+            .checked_add(r_net_exact)
+            .map_err(|e| anyhow::anyhow!("total net overflow: {e:?}"))?;
+        net_rounded = net_rounded
+            .checked_add(r_net_rounded)
+            .map_err(|e| anyhow::anyhow!("total rounded net overflow: {e:?}"))?;
+        tax_exact = tax_exact
+            .checked_add(r_tax_exact)
+            .map_err(|e| anyhow::anyhow!("total tax overflow: {e:?}"))?;
+        tax_rounded = tax_rounded
+            .checked_add(r_tax_rounded)
+            .map_err(|e| anyhow::anyhow!("total rounded tax overflow: {e:?}"))?;
+        breakdown.push(TaxBreakdown {
+            tax_rate_percent: format_percent(rate),
+            net_exact_eur: format_eur_exact(r_net_exact),
+            net_eur: format_eur_cents(r_net_rounded)?,
+            tax_exact_eur: format_eur_exact(r_tax_exact),
+            tax_eur: format_eur_cents(r_tax_rounded)?,
+        });
+    }
+
+    let gross_exact = net_exact
+        .checked_add(tax_exact)
+        .map_err(|e| anyhow::anyhow!("gross overflow: {e:?}"))?;
+    let gross_rounded = net_rounded
+        .checked_add(tax_rounded)
+        .map_err(|e| anyhow::anyhow!("rounded gross overflow: {e:?}"))?;
+    let rounding_delta = gross_rounded
+        .checked_sub(gross_exact)
+        .map_err(|e| anyhow::anyhow!("rounding delta overflow: {e:?}"))?;
+    Ok(ComputedTotals {
+        net_exact,
+        tax_exact,
+        gross_exact,
+        net_rounded,
+        tax_rounded,
+        gross_rounded,
+        rounding_delta,
+        breakdown,
+    })
+}
+
+/// Sum prior active non-superseded credit-note net and rounded tax per VAT rate
+/// for `source_draft`, excluding credit notes in `ignored_cns`.
+fn prior_credit_rate_totals(
+    facts: &TribleSet,
+    reader: &FacultySnapshot,
+    project_id: Id,
+    source_draft: Id,
+    ignored_cns: &BTreeSet<Id>,
+) -> Result<BTreeMap<Ratio<i128>, (Amount<Euro>, Amount<Euro>)>> {
+    let mut cn_ids: Vec<Id> = find!(
+        cn: Id,
+        pattern!(facts, [
+            { ?cn @ metadata::tag: KIND_CREDIT_NOTE_DRAFT, sales::project: project_id, credit_source_draft: source_draft }
+        ])
+    )
+    .collect();
+    cn_ids.sort();
+    cn_ids.dedup();
+    let mut prior: BTreeMap<Ratio<i128>, (Amount<Euro>, Amount<Euro>)> = BTreeMap::new();
+    for cn in cn_ids {
+        if ignored_cns.contains(&cn) || is_superseded(facts, cn, KIND_CREDIT_NOTE_DRAFT) {
+            continue;
+        }
+        let mut line_ids: Vec<Id> = find!(
+            lid: Id,
+            pattern!(facts, [{ ?lid @ metadata::tag: KIND_CREDIT_LINE, line::document: cn }])
+        )
+        .collect();
+        line_ids.sort();
+        line_ids.dedup();
+        let mut cn_net_by_rate: BTreeMap<Ratio<i128>, Amount<Euro>> = BTreeMap::new();
+        for lid in line_ids {
+            let stored = read_draft_line(facts, reader, lid, TextReadMode::Tolerant, None)?;
+            let entry = cn_net_by_rate
+                .entry(stored.tax_rate)
+                .or_insert_with(|| Amount::<Euro>::from_minor(0).unwrap());
+            *entry = entry
+                .checked_add(stored.net_rounded)
+                .map_err(|e| anyhow::anyhow!("prior credit net overflow: {e:?}"))?;
+        }
+        let stored_buckets = read_credit_tax_buckets(facts, cn)?;
+        for (rate, net_r) in cn_net_by_rate {
+            let tax_r = match stored_buckets.get(&rate) {
+                Some(&persisted) => persisted,
+                None => round_eur_cents(
+                    net_r
+                        .checked_mul_ratio(rate)
+                        .map_err(|e| anyhow::anyhow!("prior credit fallback tax overflow: {e:?}"))?,
+                )?,
+            };
+            let entry = prior.entry(rate).or_insert_with(|| {
+                (
+                    Amount::<Euro>::from_minor(0).unwrap(),
+                    Amount::<Euro>::from_minor(0).unwrap(),
+                )
+            });
+            entry.0 = entry
+                .0
+                .checked_add(net_r)
+                .map_err(|e| anyhow::anyhow!("prior cumulative credit net overflow: {e:?}"))?;
+            entry.1 = entry
+                .1
+                .checked_add(tax_r)
+                .map_err(|e| anyhow::anyhow!("prior cumulative credit tax overflow: {e:?}"))?;
+        }
+    }
+    Ok(prior)
+}
+
+/// Compute cumulative-rounded per-VAT-rate tax for a new/revised credit note so
+/// splitting credits across partial credit notes or revisions never overcredits
+/// VAT past `round_eur_cents(cumulative_net * rate)`.
+fn compute_cumulative_credit_totals(
+    rate_nets: &[(Ratio<i128>, Amount<Euro>)],
+    prior_by_rate: &BTreeMap<Ratio<i128>, (Amount<Euro>, Amount<Euro>)>,
+) -> Result<(ComputedTotals, BTreeMap<Ratio<i128>, Amount<Euro>>)> {
+    let mut this_net_by_rate: BTreeMap<Ratio<i128>, Amount<Euro>> = BTreeMap::new();
+    for &(rate, line_net_exact) in rate_nets {
+        let line_net_rounded = round_eur_cents(line_net_exact)?;
+        let entry = this_net_by_rate
+            .entry(rate)
+            .or_insert_with(|| Amount::<Euro>::from_minor(0).unwrap());
+        *entry = entry
+            .checked_add(line_net_rounded)
+            .map_err(|e| anyhow::anyhow!("credit rounded net overflow: {e:?}"))?;
+    }
+
+    // Verify rates carried only by remaining prior credit notes were not left overcredited by a revision.
+    for (&rate, &(prev_net, prev_tax)) in prior_by_rate {
+        if !this_net_by_rate.contains_key(&rate) {
+            let expected_tax = round_eur_cents(
+                prev_net
+                    .checked_mul_ratio(rate)
+                    .map_err(|e| anyhow::anyhow!("prior rate cumulative VAT overflow: {e:?}"))?,
+            )?;
+            ensure!(
+                prev_tax <= expected_tax,
+                "revising credit note would leave remaining active credit note(s) with more rounded VAT ({}) than cumulative VAT ({}) at {}%; supersede the affected prior credit note(s) together",
+                format_eur_cents(prev_tax)?,
+                format_eur_cents(expected_tax)?,
+                format_percent(rate)
+            );
+        }
+    }
+
+    let mut tax_overrides: BTreeMap<Ratio<i128>, Amount<Euro>> = BTreeMap::new();
+    for (&rate, &this_net) in &this_net_by_rate {
+        let (prev_net, prev_tax) = prior_by_rate.get(&rate).copied().unwrap_or_else(|| {
+            (
+                Amount::<Euro>::from_minor(0).unwrap(),
+                Amount::<Euro>::from_minor(0).unwrap(),
+            )
+        });
+        let cum_net = prev_net
+            .checked_add(this_net)
+            .map_err(|e| anyhow::anyhow!("cumulative credit net overflow: {e:?}"))?;
+        let cum_tax = round_eur_cents(
+            cum_net
+                .checked_mul_ratio(rate)
+                .map_err(|e| anyhow::anyhow!("cumulative credit VAT overflow: {e:?}"))?,
+        )?;
+        ensure!(
+            cum_tax >= prev_tax,
+            "revising credit note would leave prior active credit note(s) with more rounded VAT ({}) than cumulative VAT ({}) at {}%; supersede the affected prior credit note(s) together",
+            format_eur_cents(prev_tax)?,
+            format_eur_cents(cum_tax)?,
+            format_percent(rate)
+        );
+        let delta_tax = cum_tax
+            .checked_sub(prev_tax)
+            .map_err(|e| anyhow::anyhow!("credit delta VAT overflow: {e:?}"))?;
+        tax_overrides.insert(rate, delta_tax);
+    }
+
+    let totals = compute_totals_with_tax_overrides(rate_nets, &tax_overrides)?;
+    Ok((totals, tax_overrides))
+}
+
 fn read_credit_note_view(
     facts: &TribleSet,
     reader: &FacultySnapshot,
@@ -1338,7 +1601,12 @@ fn read_credit_note_view(
         ));
     }
     raw_lines.sort_by_key(|(pos, lid, _)| (*pos, *lid));
-    let totals = compute_totals(&rate_nets)?;
+    let stored_buckets = read_credit_tax_buckets(facts, cn_id)?;
+    let totals = if stored_buckets.is_empty() {
+        compute_totals(&rate_nets)?
+    } else {
+        compute_totals_with_tax_overrides(&rate_nets, &stored_buckets)?
+    };
     Ok(CreditNoteDraftView {
         credit_note: hex(cn_id),
         draft_only: true,
@@ -2453,6 +2721,17 @@ impl Billing {
                     prev,
                     input.project
                 );
+                let prev_source_draft = one_unique(
+                    find!(d: Id, pattern!(facts, [{ *prev @ credit_source_draft: ?d }])),
+                    &format!("superseded credit note {prev:X} source_draft"),
+                )?;
+                ensure!(
+                    prev_source_draft == input.source_draft,
+                    "superseded credit note draft {:X} references source invoice draft {:X}, not {:X}",
+                    prev,
+                    prev_source_draft,
+                    input.source_draft
+                );
             }
 
             let superseded_cns: BTreeSet<Id> = input.supersedes.iter().copied().collect();
@@ -2498,6 +2777,117 @@ impl Billing {
                 }
             };
 
+            // Verify that superseding prior credit note(s) never withdraws credit coverage from
+            // a draft line whose released fixed quote line or time entry is already re-billed in
+            // another active invoice draft.
+            if !input.supersedes.is_empty() {
+                let mut post_covered: BTreeSet<Id> = already_credited.keys().copied().collect();
+                post_covered.extend(selected_dl_ids.iter().copied());
+                let mut withdrawn_dl_ids = BTreeSet::new();
+                for &prev in &input.supersedes {
+                    if is_superseded(facts, prev, KIND_CREDIT_NOTE_DRAFT) {
+                        continue;
+                    }
+                    for dl in find!(
+                        dl: Id,
+                        pattern!(facts, [
+                            { _?cl @ metadata::tag: KIND_CREDIT_LINE, line::document: prev, credit_source_draft_line: ?dl }
+                        ])
+                    ) {
+                        if !post_covered.contains(&dl) {
+                            withdrawn_dl_ids.insert(dl);
+                        }
+                    }
+                }
+                if !withdrawn_dl_ids.is_empty() {
+                    let mut ignore_source = BTreeSet::new();
+                    ignore_source.insert(input.source_draft);
+                    let (other_fixed_lines, other_fixed_quotes) =
+                        active_drafts_referencing_fixed_quotes(facts, input.project, &ignore_source);
+                    let other_time =
+                        active_drafts_referencing_time(facts, input.project, &ignore_source);
+                    for wl in &withdrawn_dl_ids {
+                        for ql in find!(
+                            ql: Id,
+                            pattern!(facts, [{ *wl @ billing_mode: BILLING_FIXED, quote_line: ?ql }])
+                        ) {
+                            if let Some(existing) = other_fixed_lines.get(&ql) {
+                                let existing_hex: Vec<String> =
+                                    existing.iter().map(|d| hex(*d)).collect();
+                                bail!(
+                                    "cannot withdraw credit coverage of draft line {:X}: fixed quote line {:X} is already re-billed in active invoice draft(s) {}; supersede or credit those draft(s) first",
+                                    wl,
+                                    ql,
+                                    existing_hex.join(", ")
+                                );
+                            }
+                            for src_q in find!(
+                                q: Id,
+                                pattern!(facts, [{ ql @ metadata::tag: KIND_QUOTE_LINE, line::document: ?q }])
+                            ) {
+                                if let Some(lineage_drafts) = other_fixed_quotes.get(&src_q) {
+                                    let cross_drafts: BTreeSet<Id> = lineage_drafts
+                                        .iter()
+                                        .filter(|(other_q, _)| *other_q != src_q)
+                                        .map(|(_, d)| *d)
+                                        .collect();
+                                    if !cross_drafts.is_empty() {
+                                        let existing_hex: Vec<String> =
+                                            cross_drafts.into_iter().map(hex).collect();
+                                        bail!(
+                                            "cannot withdraw credit coverage of draft line {:X}: quote {:X}'s supersedes lineage is already re-billed in active invoice draft(s) {}; supersede or credit those draft(s) first",
+                                            wl,
+                                            src_q,
+                                            existing_hex.join(", ")
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        for tid in find!(t: Id, pattern!(facts, [{ *wl @ draft_source_time: ?t }])) {
+                            if let Some(existing) = other_time.get(&tid) {
+                                let existing_hex: Vec<String> =
+                                    existing.iter().map(|d| hex(*d)).collect();
+                                bail!(
+                                    "cannot withdraw credit coverage of draft line {:X}: time entry {:X} (or its supersedes lineage) is already re-billed in active invoice draft(s) {}; supersede or credit those draft(s) first",
+                                    wl,
+                                    tid,
+                                    existing_hex.join(", ")
+                                );
+                            }
+                        }
+                    }
+                    // Also check any draft-level unattached time entries on `source_draft` that
+                    // were released when `source_draft` was fully credited and would re-activate.
+                    let all_source_dls: Vec<Id> = find!(
+                        dl: Id,
+                        pattern!(facts, [{ ?dl @ metadata::tag: KIND_DRAFT_LINE, line::document: input.source_draft }])
+                    )
+                    .collect();
+                    let line_time: BTreeSet<Id> = all_source_dls
+                        .iter()
+                        .flat_map(|dl| find!(t: Id, pattern!(facts, [{ *dl @ draft_source_time: ?t }])))
+                        .collect();
+                    for tid in find!(
+                        t: Id,
+                        pattern!(facts, [{ input.source_draft @ draft_source_time: ?t }])
+                    ) {
+                        if !line_time.contains(&tid) {
+                            if let Some(existing) = other_time.get(&tid) {
+                                let existing_hex: Vec<String> =
+                                    existing.iter().map(|d| hex(*d)).collect();
+                                bail!(
+                                    "cannot withdraw credit coverage on invoice draft {:X}: time entry {:X} (or its supersedes lineage) is already re-billed in active invoice draft(s) {}; supersede or credit those draft(s) first",
+                                    input.source_draft,
+                                    tid,
+                                    existing_hex.join(", ")
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut target_lines = Vec::with_capacity(selected_dl_ids.len());
             for dl in selected_dl_ids {
                 if let Some(existing) = already_credited.get(&dl) {
@@ -2516,7 +2906,15 @@ impl Billing {
                 .iter()
                 .map(|l| (l.tax_rate, l.net_exact))
                 .collect();
-            let totals = compute_totals(&rate_nets)?;
+            let prior_by_rate = prior_credit_rate_totals(
+                facts,
+                reader,
+                input.project,
+                input.source_draft,
+                &superseded_cns,
+            )?;
+            let (totals, per_rate_tax_rounded) =
+                compute_cumulative_credit_totals(&rate_nets, &prior_by_rate)?;
 
             let cn_id = genid();
             let mut change = entity! { &cn_id @
@@ -2527,11 +2925,21 @@ impl Billing {
                 draft_label?: input.credit_label.as_deref(),
                 metadata::description: input.reason.as_str(),
                 sales::net_total: encode_eur(totals.net_exact)?,
-                sales::tax_total: encode_eur(totals.tax_exact)?,
-                sales::gross_total: encode_eur(totals.gross_exact)?,
+                sales::tax_total: encode_eur(totals.tax_rounded)?,
+                sales::gross_total: encode_eur(totals.gross_rounded)?,
                 board::by: input.actor,
                 metadata::supersedes*: input.supersedes.iter(),
             };
+            for (rate, bucket_tax) in &per_rate_tax_rounded {
+                let tb_id = genid();
+                change += entity! { &tb_id @
+                    metadata::tag: KIND_CREDIT_TAX_BUCKET,
+                    line::document: cn_id.id,
+                    tax_rate: *rate,
+                    sales::tax_total: encode_eur(*bucket_tax)?,
+                    board::by: input.actor,
+                };
+            }
             for (idx, dl) in target_lines.iter().enumerate() {
                 let cl_id = genid();
                 let pos = (idx + 1) as i128;

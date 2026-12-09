@@ -2660,6 +2660,142 @@ fn credit_note_cumulative_per_rate_vat_rounding_prevents_overcredit_and_handles_
         .unwrap();
     assert_eq!(cn3.credited_tax_eur, "0.01 EUR");
     assert_eq!(cn3.credited_gross_eur, "0.04 EUR");
+
+    // 4-line case (3 x 0.03 EUR + 1 x 0.01 EUR at 19%):
+    // CN_a (0.03 -> VAT 0.01), CN_b (0.03 -> VAT 0.00), CN_c (0.03 -> VAT 0.01).
+    // Attempting to supersede CN_b (0.00 VAT) with the 0.01 EUR line leaves CN_a + CN_c
+    // holding 0.02 VAT while cumulative 0.07 EUR warrants only 0.01 VAT -> must REFUSE!
+    let q4 = h
+        .billing
+        .add_quote(NewQuote {
+            project: pid,
+            quote_date: "2026-11-10".into(),
+            label: Some("AN-ROUND-4".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "L1".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.03".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "L2".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.03".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "L3".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.03".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "L4".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.01".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let inv4 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-11".into(),
+            draft_label: Some("RE-ROUND-4".into()),
+            quote: Some(id_from_hex(&q4.quote)),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let inv4_id = id_from_hex(&inv4.draft);
+    let d4_1 = id_from_hex(&inv4.lines[0].id);
+    let d4_2 = id_from_hex(&inv4.lines[1].id);
+    let d4_3 = id_from_hex(&inv4.lines[2].id);
+    let d4_4 = id_from_hex(&inv4.lines[3].id);
+
+    let c4_a = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv4_id,
+            credit_date: "2026-11-12".into(),
+            credit_label: None,
+            reason: "L1".into(),
+            draft_lines: Some(vec![d4_1]),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let c4_b = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv4_id,
+            credit_date: "2026-11-13".into(),
+            credit_label: None,
+            reason: "L2".into(),
+            draft_lines: Some(vec![d4_2]),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let c4_c = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv4_id,
+            credit_date: "2026-11-14".into(),
+            credit_label: None,
+            reason: "L3".into(),
+            draft_lines: Some(vec![d4_3]),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(c4_a.credited_tax_eur, "0.01 EUR");
+    assert_eq!(c4_b.credited_tax_eur, "0.00 EUR");
+    assert_eq!(c4_c.credited_tax_eur, "0.01 EUR");
+
+    let over_err = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv4_id,
+            credit_date: "2026-11-15".into(),
+            credit_label: None,
+            reason: "Shrink L2 to L4 while L1+L3 hold 0.02 VAT".into(),
+            draft_lines: Some(vec![d4_4]),
+            actor,
+            supersedes: vec![id_from_hex(&c4_b.credit_note)],
+        })
+        .unwrap_err();
+    assert!(
+        over_err.to_string().contains("more rounded VAT"),
+        "expected overcredit revision refusal, got: {over_err:#}"
+    );
 }
 
 #[test]
