@@ -1611,8 +1611,11 @@ pub fn project_dossier(
             .map(|u| resolve_user(space, reader, &order, u));
         let activity = one_id(space, bsnap, &booking::activity)
             .map(|a| resolve_article_name(space, reader, &order, a));
-        let hours = one_ratio(space, bsnap, &booking::duration)
-            .or_else(|| one_ratio(space, bsnap, &booking::quantity));
+        // Revolver stores booked hours in `l_263_3.f_6` (`booking::quantity`, "Menge");
+        // `f_11` (`booking::duration`, "Dauer (Eingabe)") is 0 on most production rows
+        // and must not shadow `booking::quantity`.
+        let hours = one_ratio(space, bsnap, &booking::quantity)
+            .or_else(|| one_ratio(space, bsnap, &booking::duration));
         let billable = one_bool(space, bsnap, &booking::billable);
         let cost = one_euros(space, bsnap, &booking::cost);
         let emp_key = employee
