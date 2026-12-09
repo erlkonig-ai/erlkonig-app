@@ -129,6 +129,15 @@ pub struct NewTimeEntry {
     pub supersedes: Vec<Id>,
 }
 
+/// Collapse selected same-VAT fixed quote lines into a single summary invoice
+/// line while keeping full provenance back to every rolled-up quote line.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedRollup {
+    pub description: String,
+    pub unit: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewInvoiceDraft {
     pub project: Id,
@@ -139,6 +148,10 @@ pub struct NewInvoiceDraft {
     /// When `Some`, bills exactly these `BILLING_FIXED` quote lines from `quote`
     /// (mutually exclusive with `include_fixed_quote_lines=true`; requires `quote: Some`).
     pub fixed_quote_lines: Option<Vec<Id>>,
+    /// When `Some`, rolls all selected fixed quote lines (which must share one
+    /// effective VAT rate) into a single lump-sum draft line while retaining all
+    /// `quote_line` provenance links for double-billing protection.
+    pub fixed_rollup: Option<FixedRollup>,
     /// When `None`, includes all active non-superseded billable time entries on
     /// `project` not already referenced by an active non-superseded draft.
     /// When `Some`, includes exactly the specified time entries.
@@ -150,6 +163,22 @@ pub struct NewInvoiceDraft {
     /// (e.g. billing a net-only 0% quote at 19% VAT without mutating the quote).
     /// Mutually exclusive with `default_tax_rate_percent`.
     pub tax_rate_override_percent: Option<String>,
+    pub actor: Id,
+    pub supersedes: Vec<Id>,
+}
+
+/// Input for creating a strictly draft-only credit note / Storno against an
+/// active invoice draft. Never assigns an official credit note number.
+#[derive(Clone, Debug)]
+pub struct NewCreditNoteDraft {
+    pub project: Id,
+    pub source_draft: Id,
+    pub credit_date: String,
+    pub credit_label: Option<String>,
+    pub reason: String,
+    /// When `None`, credits all lines of `source_draft` (full Storno).
+    /// When `Some`, credits exactly the named `KIND_DRAFT_LINE`s of `source_draft`.
+    pub draft_lines: Option<Vec<Id>>,
     pub actor: Id,
     pub supersedes: Vec<Id>,
 }
@@ -225,7 +254,46 @@ pub struct DraftLineView {
     pub net_exact_eur: String,
     pub net_eur: String,
     pub source_quote_line: Option<String>,
+    pub source_quote_lines: Vec<String>,
     pub source_time_entries: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreditLineView {
+    pub id: String,
+    pub position: i128,
+    pub source_draft_line: String,
+    pub description: String,
+    pub billing_mode: BillingMode,
+    pub quantity: String,
+    pub unit: String,
+    pub unit_price_eur: String,
+    pub discount_percent: String,
+    pub tax_rate_percent: String,
+    pub net_exact_eur: String,
+    pub net_eur: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreditNoteDraftView {
+    pub credit_note: String,
+    pub draft_only: bool,
+    pub official_credit_note_number: Option<String>,
+    pub credit_label: Option<String>,
+    pub project: String,
+    pub source_draft: String,
+    pub credit_date: String,
+    pub reason: String,
+    pub active: bool,
+    pub lines: Vec<CreditLineView>,
+    pub tax_breakdown: Vec<TaxBreakdown>,
+    pub credited_net_exact_eur: String,
+    pub credited_tax_exact_eur: String,
+    pub credited_gross_exact_eur: String,
+    pub credited_net_eur: String,
+    pub credited_tax_eur: String,
+    pub credited_gross_eur: String,
+    pub rounding_delta_eur: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -304,6 +372,10 @@ pub struct ProjectSummary {
     pub non_billable_hours_active: String,
     pub unbilled_billable_hours_active: String,
     pub drafts: Vec<InvoiceDraftView>,
+    pub credit_notes: Vec<CreditNoteDraftView>,
+    pub active_drafts_net_eur: String,
+    pub active_credits_net_eur: String,
+    pub net_after_credits_eur: String,
     pub diagnostics: Vec<String>,
 }
 
@@ -893,11 +965,75 @@ fn supersedes_lineage(facts: &TribleSet, start: Id, _kind: Id) -> BTreeSet<Id> {
     visited
 }
 
+/// Draft lines credited by active non-superseded credit-note drafts on `project_id`,
+/// optionally excluding credit-note drafts being superseded in this write.
+fn active_credit_notes_by_draft_line(
+    facts: &TribleSet,
+    project_id: Id,
+    ignored_credit_notes: &BTreeSet<Id>,
+) -> BTreeMap<Id, Vec<Id>> {
+    let mut map: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    let cns: Vec<Id> = find!(
+        cn: Id,
+        pattern!(facts, [{ ?cn @ metadata::tag: KIND_CREDIT_NOTE_DRAFT, sales::project: project_id }])
+    )
+    .collect();
+    for cn in cns {
+        if ignored_credit_notes.contains(&cn) || is_superseded(facts, cn, KIND_CREDIT_NOTE_DRAFT) {
+            continue;
+        }
+        for dl in find!(
+            dl: Id,
+            pattern!(facts, [
+                { _?cl @ metadata::tag: KIND_CREDIT_LINE, line::document: cn, credit_source_draft_line: ?dl }
+            ])
+        ) {
+            let entry = map.entry(dl).or_default();
+            if !entry.contains(&cn) {
+                entry.push(cn);
+            }
+        }
+    }
+    for v in map.values_mut() {
+        v.sort();
+    }
+    map
+}
+
+/// Active non-superseded credit-note drafts referencing each `KIND_INVOICE_DRAFT`.
+fn active_credit_notes_by_source_draft(
+    facts: &TribleSet,
+    project_id: Id,
+) -> BTreeMap<Id, Vec<Id>> {
+    let mut map: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    let cns: Vec<Id> = find!(
+        cn: Id,
+        pattern!(facts, [{ ?cn @ metadata::tag: KIND_CREDIT_NOTE_DRAFT, sales::project: project_id }])
+    )
+    .collect();
+    for cn in cns {
+        if is_superseded(facts, cn, KIND_CREDIT_NOTE_DRAFT) {
+            continue;
+        }
+        for sd in find!(d: Id, pattern!(facts, [{ cn @ credit_source_draft: ?d }])) {
+            let entry = map.entry(sd).or_default();
+            if !entry.contains(&cn) {
+                entry.push(cn);
+            }
+        }
+    }
+    for v in map.values_mut() {
+        v.sort();
+    }
+    map
+}
+
 fn active_drafts_referencing_time(
     facts: &TribleSet,
     project_id: Id,
     ignored_drafts: &BTreeSet<Id>,
 ) -> BTreeMap<Id, Vec<Id>> {
+    let credited_lines = active_credit_notes_by_draft_line(facts, project_id, &BTreeSet::new());
     let mut map: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
     let drafts: Vec<Id> = find!(
         d: Id,
@@ -908,7 +1044,40 @@ fn active_drafts_referencing_time(
         if ignored_drafts.contains(&d) || is_superseded(facts, d, KIND_INVOICE_DRAFT) {
             continue;
         }
-        for tid in find!(t: Id, pattern!(facts, [{ d @ draft_source_time: ?t }])) {
+        let dlines: Vec<Id> = find!(
+            dl: Id,
+            pattern!(facts, [{ ?dl @ metadata::tag: KIND_DRAFT_LINE, line::document: d }])
+        )
+        .collect();
+        let mut line_referenced_time = BTreeSet::new();
+        let mut active_time_ids = BTreeSet::new();
+        let mut has_uncredited_line = false;
+        let mut has_credited_line = false;
+        for dl in &dlines {
+            let dl_credited = credited_lines.contains_key(dl);
+            if dl_credited {
+                has_credited_line = true;
+            } else {
+                has_uncredited_line = true;
+            }
+            for tid in find!(t: Id, pattern!(facts, [{ *dl @ draft_source_time: ?t }])) {
+                line_referenced_time.insert(tid);
+                if !dl_credited {
+                    active_time_ids.insert(tid);
+                }
+            }
+        }
+        // Preserve draft-level `draft_source_time` entries that were not attached to any
+        // draft line unless every line of `d` has been credited (full Storno).
+        let fully_credited = has_credited_line && !has_uncredited_line;
+        if !fully_credited {
+            for tid in find!(t: Id, pattern!(facts, [{ d @ draft_source_time: ?t }])) {
+                if !line_referenced_time.contains(&tid) {
+                    active_time_ids.insert(tid);
+                }
+            }
+        }
+        for tid in active_time_ids {
             for member in supersedes_lineage(facts, tid, KIND_TIME_RECORD) {
                 let entry = map.entry(member).or_default();
                 if !entry.contains(&d) {
@@ -928,6 +1097,7 @@ fn active_drafts_referencing_fixed_quotes(
     project_id: Id,
     ignored_drafts: &BTreeSet<Id>,
 ) -> (BTreeMap<Id, Vec<Id>>, BTreeMap<Id, Vec<(Id, Id)>>) {
+    let credited_lines = active_credit_notes_by_draft_line(facts, project_id, &BTreeSet::new());
     let mut by_line: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
     let mut by_quote: BTreeMap<Id, Vec<(Id, Id)>> = BTreeMap::new();
     let drafts: Vec<Id> = find!(
@@ -939,12 +1109,15 @@ fn active_drafts_referencing_fixed_quotes(
         if ignored_drafts.contains(&d) || is_superseded(facts, d, KIND_INVOICE_DRAFT) {
             continue;
         }
-        for ql in find!(
-            ql: Id,
+        for (dl, ql) in find!(
+            (dl: Id, ql: Id),
             pattern!(facts, [
-                { _?dl @ metadata::tag: KIND_DRAFT_LINE, line::document: d, billing_mode: BILLING_FIXED, quote_line: ?ql }
+                { ?dl @ metadata::tag: KIND_DRAFT_LINE, line::document: d, billing_mode: BILLING_FIXED, quote_line: ?ql }
             ])
         ) {
+            if credited_lines.contains_key(&dl) {
+                continue;
+            }
             let entry = by_line.entry(ql).or_default();
             if !entry.contains(&d) {
                 entry.push(d);
@@ -975,6 +1148,217 @@ fn lineage_root(facts: &TribleSet, start: Id, kind: Id) -> Id {
         .iter()
         .next()
         .expect("supersedes_lineage always contains its start id")
+}
+
+#[derive(Clone, Debug)]
+struct StoredDraftLine {
+    id: Id,
+    position: i128,
+    description: String,
+    mode: BillingMode,
+    quantity: Ratio<i128>,
+    unit: String,
+    unit_price: Amount<Euro>,
+    discount: Ratio<i128>,
+    tax_rate: Ratio<i128>,
+    net_exact: Amount<Euro>,
+    net_rounded: Amount<Euro>,
+    quote_lines: Vec<Id>,
+    time_entries: Vec<Id>,
+}
+
+fn read_draft_line(
+    facts: &TribleSet,
+    reader: &FacultySnapshot,
+    lid: Id,
+    mode: TextReadMode,
+    mut diagnostics: Option<&mut Vec<String>>,
+) -> Result<StoredDraftLine> {
+    let pos = one_unique(
+        find!(p: i128, pattern!(facts, [{ lid @ revolver::position: ?p }])),
+        &format!("draft line {lid:X} position"),
+    )?;
+    let desc = one_unique(
+        read_text_values(
+            facts,
+            reader,
+            lid,
+            &line::description,
+            mode,
+            &format!("draft line {lid:X} description"),
+            diagnostics.as_deref_mut(),
+        )?,
+        &format!("draft line {lid:X} description"),
+    )?;
+    let mode_id = one_unique(
+        find!(m: Id, pattern!(facts, [{ lid @ billing_mode: ?m }])),
+        &format!("draft line {lid:X} billing_mode"),
+    )?;
+    let line_mode = BillingMode::from_id(mode_id)?;
+    let qty_vals: Result<Vec<_>> =
+        find!(q: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::quantity: ?q }]))
+            .map(decode_ratio)
+            .collect();
+    let quantity = one_unique(qty_vals?, &format!("draft line {lid:X} quantity"))?;
+    let unit = one_unique(
+        read_text_values(
+            facts,
+            reader,
+            lid,
+            &unit_label,
+            mode,
+            &format!("draft line {lid:X} unit"),
+            diagnostics.as_deref_mut(),
+        )?,
+        &format!("draft line {lid:X} unit"),
+    )?;
+    let price_vals: Result<Vec<_>> =
+        find!(p: Inline<Currency<Euro>>, pattern!(facts, [{ lid @ line::unit_price: ?p }]))
+            .map(decode_eur)
+            .collect();
+    let unit_price = one_unique(price_vals?, &format!("draft line {lid:X} unit_price"))?;
+    let disc_vals: Result<Vec<_>> =
+        find!(d: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::discount: ?d }]))
+            .map(decode_ratio)
+            .collect();
+    let discount = optional_unique(disc_vals?, &format!("draft line {lid:X} discount"))?
+        .unwrap_or_else(|| Ratio::from_integer(0));
+    let tax_vals: Result<Vec<_>> =
+        find!(t: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ tax_rate: ?t }]))
+            .map(decode_ratio)
+            .collect();
+    let tr = one_unique(tax_vals?, &format!("draft line {lid:X} tax_rate"))?;
+    let net_vals: Result<Vec<_>> =
+        find!(n: Inline<Currency<Euro>>, pattern!(facts, [{ lid @ line::total: ?n }]))
+            .map(decode_eur)
+            .collect();
+    let net_exact = one_unique(net_vals?, &format!("draft line {lid:X} total"))?;
+    let net_rounded = round_eur_cents(net_exact)?;
+    let mut qlines: Vec<Id> = find!(ql: Id, pattern!(facts, [{ lid @ quote_line: ?ql }])).collect();
+    qlines.sort();
+    qlines.dedup();
+    let mut t_ids: Vec<Id> =
+        find!(t: Id, pattern!(facts, [{ lid @ draft_source_time: ?t }])).collect();
+    t_ids.sort();
+    t_ids.dedup();
+    Ok(StoredDraftLine {
+        id: lid,
+        position: pos,
+        description: desc,
+        mode: line_mode,
+        quantity,
+        unit,
+        unit_price,
+        discount,
+        tax_rate: tr,
+        net_exact,
+        net_rounded,
+        quote_lines: qlines,
+        time_entries: t_ids,
+    })
+}
+
+fn read_credit_note_view(
+    facts: &TribleSet,
+    reader: &FacultySnapshot,
+    cn_id: Id,
+    project_id: Id,
+    mode: TextReadMode,
+    mut diagnostics: Option<&mut Vec<String>>,
+) -> Result<CreditNoteDraftView> {
+    let day_vals: Result<Vec<_>> =
+        find!(d: Inline<CivilDay>, pattern!(facts, [{ cn_id @ civil_date: ?d }]))
+            .map(|v| {
+                CivilDate::try_from_inline(&v)
+                    .map_err(|e| anyhow::anyhow!("decode credit note {cn_id:X} civil_date: {e:?}"))
+            })
+            .collect();
+    let credit_date = one_unique(day_vals?, &format!("credit note {cn_id:X} date"))?;
+    let source_draft = one_unique(
+        find!(d: Id, pattern!(facts, [{ cn_id @ credit_source_draft: ?d }])),
+        &format!("credit note {cn_id:X} source_draft"),
+    )?;
+    let label = optional_unique(
+        read_text_values(
+            facts,
+            reader,
+            cn_id,
+            &draft_label,
+            mode,
+            &format!("credit note {cn_id:X} credit_label"),
+            diagnostics.as_deref_mut(),
+        )?,
+        &format!("credit note {cn_id:X} credit_label"),
+    )?;
+    let reason = one_unique(
+        read_text_values(
+            facts,
+            reader,
+            cn_id,
+            &metadata::description,
+            mode,
+            &format!("credit note {cn_id:X} reason"),
+            diagnostics.as_deref_mut(),
+        )?,
+        &format!("credit note {cn_id:X} reason"),
+    )?;
+    let mut line_ids: Vec<Id> = find!(
+        lid: Id,
+        pattern!(facts, [{ ?lid @ metadata::tag: KIND_CREDIT_LINE, line::document: cn_id }])
+    )
+    .collect();
+    line_ids.sort();
+    line_ids.dedup();
+    let mut raw_lines = Vec::new();
+    let mut rate_nets = Vec::new();
+    for lid in line_ids {
+        let src_dl = one_unique(
+            find!(dl: Id, pattern!(facts, [{ lid @ credit_source_draft_line: ?dl }])),
+            &format!("credit line {lid:X} source_draft_line"),
+        )?;
+        let stored = read_draft_line(facts, reader, lid, mode, diagnostics.as_deref_mut())?;
+        rate_nets.push((stored.tax_rate, stored.net_exact));
+        raw_lines.push((
+            stored.position,
+            lid,
+            CreditLineView {
+                id: hex(lid),
+                position: stored.position,
+                source_draft_line: hex(src_dl),
+                description: stored.description,
+                billing_mode: stored.mode,
+                quantity: format_ratio(stored.quantity),
+                unit: stored.unit,
+                unit_price_eur: format_eur_exact(stored.unit_price),
+                discount_percent: format_percent(stored.discount),
+                tax_rate_percent: format_percent(stored.tax_rate),
+                net_exact_eur: format_eur_exact(stored.net_exact),
+                net_eur: format_eur_cents(stored.net_rounded)?,
+            },
+        ));
+    }
+    raw_lines.sort_by_key(|(pos, lid, _)| (*pos, *lid));
+    let totals = compute_totals(&rate_nets)?;
+    Ok(CreditNoteDraftView {
+        credit_note: hex(cn_id),
+        draft_only: true,
+        official_credit_note_number: None,
+        credit_label: label,
+        project: hex(project_id),
+        source_draft: hex(source_draft),
+        credit_date: credit_date.to_string(),
+        reason,
+        active: !is_superseded(facts, cn_id, KIND_CREDIT_NOTE_DRAFT),
+        lines: raw_lines.into_iter().map(|(_, _, v)| v).collect(),
+        tax_breakdown: totals.breakdown,
+        credited_net_exact_eur: format_eur_exact(totals.net_exact),
+        credited_tax_exact_eur: format_eur_exact(totals.tax_exact),
+        credited_gross_exact_eur: format_eur_exact(totals.gross_exact),
+        credited_net_eur: format_eur_cents(totals.net_rounded)?,
+        credited_tax_eur: format_eur_cents(totals.tax_rounded)?,
+        credited_gross_eur: format_eur_cents(totals.gross_rounded)?,
+        rounding_delta_eur: format_eur_exact(totals.rounding_delta),
+    })
 }
 
 fn read_draft_view(
@@ -1022,97 +1406,31 @@ fn read_draft_view(
     let mut raw_lines = Vec::new();
     let mut rate_nets = Vec::new();
     for lid in line_ids {
-        let pos = one_unique(
-            find!(p: i128, pattern!(facts, [{ lid @ revolver::position: ?p }])),
-            &format!("draft line {lid:X} position"),
-        )?;
-        let desc = one_unique(
-            read_text_values(
-                facts,
-                reader,
-                lid,
-                &line::description,
-                mode,
-                &format!("draft line {lid:X} description"),
-                diagnostics.as_deref_mut(),
-            )?,
-            &format!("draft line {lid:X} description"),
-        )?;
-        let mode_id = one_unique(
-            find!(m: Id, pattern!(facts, [{ lid @ billing_mode: ?m }])),
-            &format!("draft line {lid:X} billing_mode"),
-        )?;
-        let line_mode = BillingMode::from_id(mode_id)?;
-        let qty_vals: Result<Vec<_>> =
-            find!(q: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::quantity: ?q }]))
-                .map(decode_ratio)
-                .collect();
-        let quantity = one_unique(qty_vals?, &format!("draft line {lid:X} quantity"))?;
-        let unit = one_unique(
-            read_text_values(
-                facts,
-                reader,
-                lid,
-                &unit_label,
-                mode,
-                &format!("draft line {lid:X} unit"),
-                diagnostics.as_deref_mut(),
-            )?,
-            &format!("draft line {lid:X} unit"),
-        )?;
-        let price_vals: Result<Vec<_>> =
-            find!(p: Inline<Currency<Euro>>, pattern!(facts, [{ lid @ line::unit_price: ?p }]))
-                .map(decode_eur)
-                .collect();
-        let unit_price = one_unique(price_vals?, &format!("draft line {lid:X} unit_price"))?;
-        let disc_vals: Result<Vec<_>> =
-            find!(d: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ line::discount: ?d }]))
-                .map(decode_ratio)
-                .collect();
-        let discount = optional_unique(disc_vals?, &format!("draft line {lid:X} discount"))?
-            .unwrap_or_else(|| Ratio::from_integer(0));
-        let tax_vals: Result<Vec<_>> =
-            find!(t: Inline<inlineencodings::R256BE>, pattern!(facts, [{ lid @ tax_rate: ?t }]))
-                .map(decode_ratio)
-                .collect();
-        let tr = one_unique(tax_vals?, &format!("draft line {lid:X} tax_rate"))?;
-        let net_vals: Result<Vec<_>> =
-            find!(n: Inline<Currency<Euro>>, pattern!(facts, [{ lid @ line::total: ?n }]))
-                .map(decode_eur)
-                .collect();
-        let net_exact = one_unique(net_vals?, &format!("draft line {lid:X} total"))?;
-        let net_rounded = round_eur_cents(net_exact)?;
-        let qline = optional_unique(
-            find!(ql: Id, pattern!(facts, [{ lid @ quote_line: ?ql }])),
-            &format!("draft line {lid:X} quote_line"),
-        )?;
-        let mut t_ids: Vec<Id> =
-            find!(t: Id, pattern!(facts, [{ lid @ draft_source_time: ?t }])).collect();
-        t_ids.sort();
-        t_ids.dedup();
-
-        rate_nets.push((tr, net_exact));
+        let stored = read_draft_line(facts, reader, lid, mode, diagnostics.as_deref_mut())?;
+        let single_qline = (stored.quote_lines.len() == 1).then(|| stored.quote_lines[0]);
+        rate_nets.push((stored.tax_rate, stored.net_exact));
         raw_lines.push((
-            pos,
+            stored.position,
             lid,
             DraftLineView {
                 id: hex(lid),
-                position: pos,
-                description: desc,
-                billing_mode: line_mode,
-                quantity: format_ratio(quantity),
-                unit,
-                unit_price_eur: format_eur_exact(unit_price),
-                discount_percent: format_percent(discount),
-                tax_rate_percent: format_percent(tr),
-                net_exact_eur: format_eur_exact(net_exact),
-                net_eur: format_eur_cents(net_rounded)?,
-                source_quote_line: qline.map(hex),
-                source_time_entries: t_ids.into_iter().map(hex).collect(),
+                position: stored.position,
+                description: stored.description,
+                billing_mode: stored.mode,
+                quantity: format_ratio(stored.quantity),
+                unit: stored.unit,
+                unit_price_eur: format_eur_exact(stored.unit_price),
+                discount_percent: format_percent(stored.discount),
+                tax_rate_percent: format_percent(stored.tax_rate),
+                net_exact_eur: format_eur_exact(stored.net_exact),
+                net_eur: format_eur_cents(stored.net_rounded)?,
+                source_quote_line: single_qline.map(hex),
+                source_quote_lines: stored.quote_lines.iter().copied().map(hex).collect(),
+                source_time_entries: stored.time_entries.into_iter().map(hex).collect(),
             },
-            qline,
-            quantity,
-            net_rounded,
+            single_qline,
+            stored.quantity,
+            stored.net_rounded,
         ));
     }
     raw_lines.sort_by_key(|(pos, lid, _, _, _, _)| (*pos, *lid));
@@ -1583,6 +1901,7 @@ impl Billing {
                 "unknown project {:X}",
                 input.project
             );
+            let active_cns_by_draft = active_credit_notes_by_source_draft(facts, input.project);
             for prev in &input.supersedes {
                 ensure!(
                     exists!(pattern!(facts, [{ prev @ metadata::tag: KIND_INVOICE_DRAFT, sales::project: input.project }])),
@@ -1590,6 +1909,15 @@ impl Billing {
                     prev,
                     input.project
                 );
+                if let Some(cns) = active_cns_by_draft.get(prev) {
+                    let cn_hex: Vec<String> = cns.iter().map(|c| hex(*c)).collect();
+                    bail!(
+                        "cannot supersede invoice draft {:X} while active credit note draft(s) {} reference it; supersede those credit note draft(s) first or create a new draft without superseding {:X}",
+                        prev,
+                        cn_hex.join(", "),
+                        prev
+                    );
+                }
             }
 
             let mut selected_fixed_lines: Vec<StoredQuoteLine> = Vec::new();
@@ -1788,10 +2116,25 @@ impl Billing {
                 discount: Ratio<i128>,
                 tax_rate: Ratio<i128>,
                 net_exact: Amount<Euro>,
-                source_quote_line: Option<Id>,
+                source_quote_lines: Vec<Id>,
                 source_time_entries: Vec<Id>,
             }
             let mut specs: Vec<DraftLineSpec> = Vec::new();
+
+            if let Some(rollup) = &input.fixed_rollup {
+                ensure!(
+                    !rollup.description.trim().is_empty(),
+                    "fixed_rollup description must not be empty"
+                );
+                ensure!(
+                    !rollup.unit.trim().is_empty(),
+                    "fixed_rollup unit must not be empty"
+                );
+                ensure!(
+                    !selected_fixed_lines.is_empty(),
+                    "fixed_rollup requires at least one selected fixed quote line"
+                );
+            }
 
             if !selected_fixed_lines.is_empty() {
                 if let Some(qid) = input.quote {
@@ -1821,18 +2164,56 @@ impl Billing {
                             existing_hex.join(", ")
                         );
                     }
+                }
+                if let Some(rollup) = &input.fixed_rollup {
+                    let mut effective_rates = BTreeSet::new();
+                    let mut rolled_net = Amount::<Euro>::from_minor(0).unwrap();
+                    let mut rolled_ids = Vec::with_capacity(selected_fixed_lines.len());
+                    for ql in &selected_fixed_lines {
+                        effective_rates.insert(tax_rate_override.unwrap_or(ql.tax_rate));
+                        let line_net = round_eur_cents(ql.net_exact)?;
+                        rolled_net = rolled_net
+                            .checked_add(line_net)
+                            .map_err(|e| anyhow::anyhow!("fixed rollup net overflow: {e:?}"))?;
+                        rolled_ids.push(ql.id);
+                    }
+                    ensure!(
+                        effective_rates.len() == 1,
+                        "cannot roll up fixed quote lines with distinct VAT rates ({}) into one summary line; bill itemized or supply tax_rate_override_percent",
+                        effective_rates
+                            .iter()
+                            .map(|r| format!("{}%", format_percent(*r)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    let single_rate = *effective_rates.iter().next().unwrap();
                     specs.push(DraftLineSpec {
-                        description: ql.description.clone(),
+                        description: rollup.description.clone(),
                         mode: BillingMode::Fixed,
-                        quantity: ql.quantity,
-                        unit: ql.unit.clone(),
-                        unit_price: ql.unit_price,
-                        discount: ql.discount,
-                        tax_rate: tax_rate_override.unwrap_or(ql.tax_rate),
-                        net_exact: ql.net_exact,
-                        source_quote_line: Some(ql.id),
+                        quantity: Ratio::from_integer(1),
+                        unit: rollup.unit.clone(),
+                        unit_price: rolled_net,
+                        discount: Ratio::from_integer(0),
+                        tax_rate: single_rate,
+                        net_exact: rolled_net,
+                        source_quote_lines: rolled_ids,
                         source_time_entries: Vec::new(),
                     });
+                } else {
+                    for ql in &selected_fixed_lines {
+                        specs.push(DraftLineSpec {
+                            description: ql.description.clone(),
+                            mode: BillingMode::Fixed,
+                            quantity: ql.quantity,
+                            unit: ql.unit.clone(),
+                            unit_price: ql.unit_price,
+                            discount: ql.discount,
+                            tax_rate: tax_rate_override.unwrap_or(ql.tax_rate),
+                            net_exact: ql.net_exact,
+                            source_quote_lines: vec![ql.id],
+                            source_time_entries: Vec::new(),
+                        });
+                    }
                 }
             }
 
@@ -1960,7 +2341,7 @@ impl Billing {
                     discount: disc,
                     tax_rate: tax_r,
                     net_exact,
-                    source_quote_line: qline_id,
+                    source_quote_lines: qline_id.into_iter().collect(),
                     source_time_entries: tids,
                 });
             }
@@ -2004,7 +2385,7 @@ impl Billing {
                     line::discount: s.discount,
                     tax_rate: s.tax_rate,
                     line::total: encode_eur(s.net_exact)?,
-                    quote_line?: s.source_quote_line,
+                    quote_line*: s.source_quote_lines.iter(),
                     draft_source_time*: s.source_time_entries.iter(),
                     board::by: input.actor,
                 };
@@ -2025,6 +2406,161 @@ impl Billing {
                 input.project,
                 &all_time,
                 &fresh_draft_map,
+                TextReadMode::Strict,
+                None,
+            )
+        })
+    }
+
+    /// Compute and persist an immutable strictly draft-only credit note / Storno
+    /// cancelling all or selected lines of an active invoice draft.
+    /// Never assigns an official sequential credit note number.
+    pub fn create_credit_note_draft(
+        &self,
+        input: NewCreditNoteDraft,
+    ) -> Result<CreditNoteDraftView> {
+        let credit_day = CivilDate::parse(&input.credit_date)?;
+        ensure!(
+            !input.reason.trim().is_empty(),
+            "credit note reason must not be empty"
+        );
+
+        self.with_view(true, |store, signer, collection, facts, reader| {
+            ensure!(
+                exists!(pattern!(facts, [{ input.project @ metadata::tag: KIND_PROJECT }])),
+                "unknown project {:X}",
+                input.project
+            );
+            ensure!(
+                exists!(pattern!(facts, [
+                    { input.source_draft @ metadata::tag: KIND_INVOICE_DRAFT, sales::project: input.project }
+                ])),
+                "source invoice draft {:X} does not belong to project {:X}",
+                input.source_draft,
+                input.project
+            );
+            ensure!(
+                !is_superseded(facts, input.source_draft, KIND_INVOICE_DRAFT),
+                "source invoice draft {:X} has already been superseded and cannot be credited",
+                input.source_draft
+            );
+            for prev in &input.supersedes {
+                ensure!(
+                    exists!(pattern!(facts, [
+                        { prev @ metadata::tag: KIND_CREDIT_NOTE_DRAFT, sales::project: input.project }
+                    ])),
+                    "superseded credit note draft {:X} does not belong to project {:X}",
+                    prev,
+                    input.project
+                );
+            }
+
+            let superseded_cns: BTreeSet<Id> = input.supersedes.iter().copied().collect();
+            let already_credited =
+                active_credit_notes_by_draft_line(facts, input.project, &superseded_cns);
+
+            let selected_dl_ids: Vec<Id> = match &input.draft_lines {
+                Some(explicit) => {
+                    ensure!(
+                        !explicit.is_empty(),
+                        "credit note draft_lines must not be empty when explicitly supplied"
+                    );
+                    let mut seen = BTreeSet::new();
+                    let mut out = Vec::with_capacity(explicit.len());
+                    for &dl in explicit {
+                        ensure!(seen.insert(dl), "duplicate draft line {:X} in credit note selection", dl);
+                        ensure!(
+                            exists!(pattern!(facts, [
+                                { dl @ metadata::tag: KIND_DRAFT_LINE, line::document: input.source_draft }
+                            ])),
+                            "draft line {:X} does not belong to source invoice draft {:X}",
+                            dl,
+                            input.source_draft
+                        );
+                        out.push(dl);
+                    }
+                    out
+                }
+                None => {
+                    let mut ids: Vec<Id> = find!(
+                        dl: Id,
+                        pattern!(facts, [{ ?dl @ metadata::tag: KIND_DRAFT_LINE, line::document: input.source_draft }])
+                    )
+                    .collect();
+                    ids.sort();
+                    ids.dedup();
+                    ensure!(
+                        !ids.is_empty(),
+                        "source invoice draft {:X} has no draft lines to credit",
+                        input.source_draft
+                    );
+                    ids
+                }
+            };
+
+            let mut target_lines = Vec::with_capacity(selected_dl_ids.len());
+            for dl in selected_dl_ids {
+                if let Some(existing) = already_credited.get(&dl) {
+                    let existing_hex: Vec<String> = existing.iter().map(|c| hex(*c)).collect();
+                    bail!(
+                        "draft line {:X} is already credited by active credit note draft(s) {}; supersede those credit note draft(s) to re-credit",
+                        dl,
+                        existing_hex.join(", ")
+                    );
+                }
+                target_lines.push(read_draft_line(facts, reader, dl, TextReadMode::Strict, None)?);
+            }
+            target_lines.sort_by_key(|l| (l.position, l.id));
+
+            let rate_nets: Vec<(Ratio<i128>, Amount<Euro>)> = target_lines
+                .iter()
+                .map(|l| (l.tax_rate, l.net_exact))
+                .collect();
+            let totals = compute_totals(&rate_nets)?;
+
+            let cn_id = genid();
+            let mut change = entity! { &cn_id @
+                metadata::tag: KIND_CREDIT_NOTE_DRAFT,
+                sales::project: input.project,
+                credit_source_draft: input.source_draft,
+                civil_date: &credit_day,
+                draft_label?: input.credit_label.as_deref(),
+                metadata::description: input.reason.as_str(),
+                sales::net_total: encode_eur(totals.net_exact)?,
+                sales::tax_total: encode_eur(totals.tax_exact)?,
+                sales::gross_total: encode_eur(totals.gross_exact)?,
+                board::by: input.actor,
+                metadata::supersedes*: input.supersedes.iter(),
+            };
+            for (idx, dl) in target_lines.iter().enumerate() {
+                let cl_id = genid();
+                let pos = (idx + 1) as i128;
+                change += entity! { &cl_id @
+                    metadata::tag: KIND_CREDIT_LINE,
+                    line::document: cn_id.id,
+                    credit_source_draft_line: dl.id,
+                    revolver::position: pos,
+                    line::description: dl.description.as_str(),
+                    billing_mode: dl.mode.id(),
+                    line::quantity: dl.quantity,
+                    unit_label: dl.unit.as_str(),
+                    line::unit_price: encode_eur(dl.unit_price)?,
+                    line::discount: dl.discount,
+                    tax_rate: dl.tax_rate,
+                    line::total: encode_eur(dl.net_exact)?,
+                    board::by: input.actor,
+                };
+            }
+
+            store.commit(collection, signer, change)?;
+
+            let fresh_snapshot = store.snapshot()?;
+            let fresh_facts = fresh_snapshot.collection(collection)?.view()?;
+            read_credit_note_view(
+                &fresh_facts,
+                &fresh_snapshot,
+                cn_id.id,
+                input.project,
                 TextReadMode::Strict,
                 None,
             )
@@ -2280,6 +2816,66 @@ impl Billing {
             }
             drafts.sort_by(|a, b| (&a.draft_date, &a.draft).cmp(&(&b.draft_date, &b.draft)));
 
+            let active_draft_ids: BTreeSet<String> = drafts
+                .iter()
+                .filter(|d| d.active)
+                .map(|d| d.draft.clone())
+                .collect();
+            let mut active_drafts_net = Amount::<Euro>::from_minor(0).unwrap();
+            for d in &drafts {
+                if d.active {
+                    let net = parse_eur(&d.net_eur)?;
+                    active_drafts_net = active_drafts_net
+                        .checked_add(net)
+                        .map_err(|e| anyhow::anyhow!("active drafts net overflow: {e:?}"))?;
+                }
+            }
+
+            // Credit notes (per-credit-note error isolation)
+            let mut cnids: Vec<Id> = find!(
+                cn: Id,
+                pattern!(facts, [{ ?cn @ metadata::tag: KIND_CREDIT_NOTE_DRAFT, sales::project: project_id }])
+            )
+            .collect();
+            cnids.sort();
+            cnids.dedup();
+            let mut credit_notes = Vec::with_capacity(cnids.len());
+            let mut active_credits_net = Amount::<Euro>::from_minor(0).unwrap();
+            for cnid in cnids {
+                match read_credit_note_view(
+                    facts,
+                    reader,
+                    cnid,
+                    project_id,
+                    TextReadMode::Tolerant,
+                    Some(&mut diagnostics),
+                ) {
+                    Ok(view) => {
+                        if view.active {
+                            if active_draft_ids.contains(&view.source_draft) {
+                                let net = parse_eur(&view.credited_net_eur)?;
+                                active_credits_net = active_credits_net
+                                    .checked_add(net)
+                                    .map_err(|e| anyhow::anyhow!("active credits net overflow: {e:?}"))?;
+                            } else {
+                                diagnostics.push(format!(
+                                    "active credit note draft {} references superseded or unreadable invoice draft {}; excluded from net_after_credits_eur to avoid double cancellation",
+                                    view.credit_note, view.source_draft
+                                ));
+                            }
+                        }
+                        credit_notes.push(view);
+                    }
+                    Err(err) => diagnostics.push(format!(
+                        "credit note draft {cnid:X} skipped due to open-world conflict or incomplete facts: {err:#}"
+                    )),
+                }
+            }
+            credit_notes.sort_by(|a, b| (&a.credit_date, &a.credit_note).cmp(&(&b.credit_date, &b.credit_note)));
+            let net_after_credits = active_drafts_net
+                .checked_sub(active_credits_net)
+                .map_err(|e| anyhow::anyhow!("net after credits overflow: {e:?}"))?;
+
             Ok(ProjectSummary {
                 project: hex(project_id),
                 titles,
@@ -2292,6 +2888,10 @@ impl Billing {
                 non_billable_hours_active: format_ratio(non_billable_hours),
                 unbilled_billable_hours_active: format_ratio(unbilled_billable_hours),
                 drafts,
+                credit_notes,
+                active_drafts_net_eur: format_eur_cents(active_drafts_net)?,
+                active_credits_net_eur: format_eur_cents(active_credits_net)?,
+                net_after_credits_eur: format_eur_cents(net_after_credits)?,
                 diagnostics,
             })
         })

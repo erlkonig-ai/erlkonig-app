@@ -22,6 +22,10 @@ pub const KIND_TIME_RECORD: Id = id_hex!("7CC9D052070A8A1A3764BC78925879D6");
 pub const KIND_INVOICE_DRAFT: Id = id_hex!("7CFD99356101146780925D9602FBD7A8");
 /// One itemized line on a [`KIND_INVOICE_DRAFT`].
 pub const KIND_DRAFT_LINE: Id = id_hex!("975A757B1FC11F9B445A445CFD2F7748");
+/// One explicitly draft-only credit note / Storno calculation (minted 2026-12-09).
+pub const KIND_CREDIT_NOTE_DRAFT: Id = id_hex!("25E6E934636CC12A03170020D3162327");
+/// One credited line on a [`KIND_CREDIT_NOTE_DRAFT`] (minted 2026-12-09).
+pub const KIND_CREDIT_LINE: Id = id_hex!("3343BE2F2BADC7F2B5789240CA76177D");
 
 /// Quote position billed at its quoted fixed quantity and price (Pauschal / Festpreis).
 pub const BILLING_FIXED: Id = id_hex!("07120864922888EB58060B10015357A4");
@@ -53,4 +57,8 @@ attributes! {
     "AF72F7A6B17E2C414D869B1474867407" as pub performer: inlineencodings::GenId;
     /// Optional working label for a draft; explicitly not an official sequential invoice number.
     "1B34F5AF4C62FF4D24946E69E5932AA3" as pub draft_label: inlineencodings::Handle<blobencodings::UTF8String>;
+    /// Source [`KIND_INVOICE_DRAFT`] cancelled or partially credited by a [`KIND_CREDIT_NOTE_DRAFT`] (minted 2026-12-09).
+    "BE3A956220AC0EE4AF0F217B045360CC" as pub credit_source_draft: inlineencodings::GenId;
+    /// Exact [`KIND_DRAFT_LINE`] credited by a [`KIND_CREDIT_LINE`] (minted 2026-12-09).
+    "D59C273430133E710DF67B4352FFB13F" as pub credit_source_draft_line: inlineencodings::GenId;
 }

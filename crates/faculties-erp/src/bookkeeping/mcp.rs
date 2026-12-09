@@ -4,7 +4,10 @@
 
 use super::{original_content, schema, AccountMapping, Bookkeeping, InvoiceOriginal, Migration};
 use crate::amex::Month;
-use crate::billing::{Billing, NewInvoiceDraft, NewProject, NewQuote, NewQuoteLine, NewTimeEntry};
+use crate::billing::{
+    Billing, FixedRollup, NewCreditNoteDraft, NewInvoiceDraft, NewProject, NewQuote, NewQuoteLine,
+    NewTimeEntry,
+};
 use anybytes::Bytes;
 use anyhow::{bail, Result};
 use faculties::files::operations::Files;
@@ -43,7 +46,8 @@ const TOOLS: &[Tool] = &[
     Tool { name: "erp_project_add", description: "Create an agency project in the routed ERP collection. Opaque identity independent of labels. Supply title, customer_label, actor (32-hex persona id), and optional customer id, project_ref, description, and exact budget_eur.", input_schema: r#"{"type":"object","properties":{"title":{"type":"string"},"customer_label":{"type":"string"},"customer":{"type":"string"},"project_ref":{"type":"string"},"description":{"type":"string"},"budget_eur":{"type":"string"},"actor":{"type":"string"}},"required":["title","customer_label","actor"],"additionalProperties":false}"# },
     Tool { name: "erp_quote_add", description: "Record an immutable customer quote (Angebot) for an existing project with exact rational quantities, EUR unit prices, VAT percentages, optional discounts, and billing_mode (fixed, time_and_materials, or note for zero-qty/zero-price descriptive headings). Use supersedes for a revised quote without rewriting prior revisions.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"quote_date":{"type":"string","description":"YYYY-MM-DD"},"label":{"type":"string"},"lines":{"type":"array","minItems":1,"items":{"type":"object","properties":{"description":{"type":"string"},"billing_mode":{"type":"string","enum":["fixed","time_and_materials","note"]},"quantity":{"type":"string"},"unit":{"type":"string"},"unit_price_eur":{"type":"string"},"tax_rate_percent":{"type":"string"},"discount_percent":{"type":"string"}},"required":["description","billing_mode","quantity","unit","unit_price_eur","tax_rate_percent"],"additionalProperties":false}},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","quote_date","lines","actor"],"additionalProperties":false}"# },
     Tool { name: "erp_time_add", description: "Record one immutable booked time entry for a project (and optional quote_line). Hours are exact rationals (e.g. '2.5' or '1/3'); civil service_date is YYYY-MM-DD; billable is explicit boolean. Performer (who did the work) is distinct from actor (who recorded it).", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"quote_line":{"type":"string"},"service_date":{"type":"string","description":"YYYY-MM-DD"},"hours":{"type":"string"},"billable":{"type":"boolean"},"hourly_rate_eur":{"type":"string"},"performer":{"type":"string"},"note":{"type":"string"},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","service_date","hours","billable","performer","note","actor"],"additionalProperties":false}"# },
-    Tool { name: "erp_invoice_draft_create", description: "Compute and persist a strictly draft-only customer invoice for a project from explicit quote (all fixed lines via include_fixed_quote_lines or a chosen subset via fixed_quote_lines) and billable time entries, with optional explicit tax_rate_override_percent. Never assigns an official sequential invoice number, sends to a client, or writes an accounting export. Refuses non-billable, already-drafted (unless superseded), missing-rate, missing-VAT, or contradictory values rather than guessing.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"draft_date":{"type":"string","description":"YYYY-MM-DD"},"draft_label":{"type":"string"},"quote":{"type":"string"},"include_fixed_quote_lines":{"type":"boolean","default":false},"fixed_quote_lines":{"type":"array","items":{"type":"string"}},"time_entries":{"type":"array","items":{"type":"string"}},"default_tax_rate_percent":{"type":"string"},"tax_rate_override_percent":{"type":"string"},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","draft_date","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_invoice_draft_create", description: "Compute and persist a strictly draft-only customer invoice for a project from explicit quote (all fixed lines via include_fixed_quote_lines or a chosen subset via fixed_quote_lines, optionally collapsed via fixed_rollup) and billable time entries, with optional explicit tax_rate_override_percent. Never assigns an official sequential invoice number, sends to a client, or writes an accounting export. Refuses non-billable, already-drafted (unless superseded or credited), missing-rate, missing-VAT, or contradictory values rather than guessing.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"draft_date":{"type":"string","description":"YYYY-MM-DD"},"draft_label":{"type":"string"},"quote":{"type":"string"},"include_fixed_quote_lines":{"type":"boolean","default":false},"fixed_quote_lines":{"type":"array","items":{"type":"string"}},"fixed_rollup":{"type":"object","properties":{"description":{"type":"string"},"unit":{"type":"string"}},"required":["description","unit"],"additionalProperties":false},"time_entries":{"type":"array","items":{"type":"string"}},"default_tax_rate_percent":{"type":"string"},"tax_rate_override_percent":{"type":"string"},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","draft_date","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_credit_note_draft_create", description: "Compute and persist a strictly draft-only credit note / Storno cancelling all or selected draft_lines of an active invoice draft, releasing credited fixed quote lines and time entries for re-billing. Never assigns an official credit note number or sends to a client.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"source_draft":{"type":"string"},"credit_date":{"type":"string","description":"YYYY-MM-DD"},"credit_label":{"type":"string"},"reason":{"type":"string"},"draft_lines":{"type":"array","items":{"type":"string"}},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","source_draft","credit_date","reason","actor"],"additionalProperties":false}"# },
     Tool { name: "erp_project_summary", description: "Read-only summary of a project's quotes, booked time entries (billable vs non-billable, drafted vs unbilled), and draft-only customer invoices with full provenance and exact EUR totals. Performs no writes.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"}},"required":["project"],"additionalProperties":false}"# },
 ];
 
@@ -187,6 +191,11 @@ struct TimeAdd {
     #[serde(default)]
     supersedes: Vec<String>,
 }
+fn present_fixed_rollup<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<FixedRollup>, D::Error> {
+    FixedRollup::deserialize(deserializer).map(Some)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InvoiceDraftCreate {
@@ -200,12 +209,29 @@ struct InvoiceDraftCreate {
     include_fixed_quote_lines: bool,
     #[serde(default, deserialize_with = "present_strings")]
     fixed_quote_lines: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present_fixed_rollup")]
+    fixed_rollup: Option<FixedRollup>,
     #[serde(default, deserialize_with = "present_strings")]
     time_entries: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present_string")]
     default_tax_rate_percent: Option<String>,
     #[serde(default, deserialize_with = "present_string")]
     tax_rate_override_percent: Option<String>,
+    actor: String,
+    #[serde(default)]
+    supersedes: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreditNoteDraftCreate {
+    project: String,
+    source_draft: String,
+    credit_date: String,
+    #[serde(default, deserialize_with = "present_string")]
+    credit_label: Option<String>,
+    reason: String,
+    #[serde(default, deserialize_with = "present_strings")]
+    draft_lines: Option<Vec<String>>,
     actor: String,
     #[serde(default)]
     supersedes: Vec<String>,
@@ -401,9 +427,27 @@ impl Faculty for Erp {
                         quote: a.quote.as_deref().map(id).transpose()?,
                         include_fixed_quote_lines: a.include_fixed_quote_lines,
                         fixed_quote_lines,
+                        fixed_rollup: a.fixed_rollup,
                         time_entries,
                         default_tax_rate_percent: a.default_tax_rate_percent,
                         tax_rate_override_percent: a.tax_rate_override_percent,
+                        actor: id(&a.actor)?,
+                        supersedes: ids(&a.supersedes)?,
+                    })?,
+                )
+            }
+            "erp_credit_note_draft_create" => {
+                let a: CreditNoteDraftCreate = decode_arguments(arguments)?;
+                let draft_lines = a.draft_lines.as_deref().map(ids).transpose()?;
+                emit(
+                    out,
+                    self.billing.create_credit_note_draft(NewCreditNoteDraft {
+                        project: id(&a.project)?,
+                        source_draft: id(&a.source_draft)?,
+                        credit_date: a.credit_date,
+                        credit_label: a.credit_label,
+                        reason: a.reason,
+                        draft_lines,
                         actor: id(&a.actor)?,
                         supersedes: ids(&a.supersedes)?,
                     })?,
@@ -465,7 +509,7 @@ mod tests {
             Storage::shared_local("/not/a/pile".into(), Some("/not/a/key".into()))
                 .with_collections(Default::default()),
         );
-        assert_eq!(adapter.tools().len(), 12);
+        assert_eq!(adapter.tools().len(), 13);
         let mut discard = |_| Ok(());
         let mut out = Out::new(&mut discard);
         for (tool, body) in [

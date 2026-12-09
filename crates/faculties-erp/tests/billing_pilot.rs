@@ -12,7 +12,8 @@ use faculties_erp::billing::schema::{
     KIND_QUOTE, KIND_QUOTE_LINE, KIND_TIME_RECORD,
 };
 use faculties_erp::billing::{
-    Billing, BillingMode, NewInvoiceDraft, NewProject, NewQuote, NewQuoteLine, NewTimeEntry,
+    Billing, BillingMode, FixedRollup, NewCreditNoteDraft, NewInvoiceDraft, NewProject, NewQuote,
+    NewQuoteLine, NewTimeEntry,
 };
 use faculties_erp::bookkeeping::DEFAULT_SCOPE_ID;
 use faculties_erp::finance::civil_day::CivilDate;
@@ -188,6 +189,7 @@ fn synthetic_previously_billed_project_replays_quote_and_time_to_exact_draft() {
             quote: Some(quote_id),
             include_fixed_quote_lines: true,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: None,
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -245,6 +247,7 @@ fn synthetic_previously_billed_project_replays_quote_and_time_to_exact_draft() {
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&t1.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -267,6 +270,7 @@ fn synthetic_previously_billed_project_replays_quote_and_time_to_exact_draft() {
             quote: Some(quote_id),
             include_fixed_quote_lines: true,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: None,
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -382,6 +386,7 @@ fn exact_rationals_discounts_mixed_vat_and_refusals_behave_honestly() {
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&t_unlinked.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -404,6 +409,7 @@ fn exact_rationals_discounts_mixed_vat_and_refusals_behave_honestly() {
             quote: Some(quote_id),
             include_fixed_quote_lines: true,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&t_frac.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -462,6 +468,7 @@ fn exact_rationals_discounts_mixed_vat_and_refusals_behave_honestly() {
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&t_frac.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -548,6 +555,7 @@ fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_gu
             quote: Some(quote_id),
             include_fixed_quote_lines: true,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -566,6 +574,7 @@ fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_gu
             quote: Some(quote_id),
             include_fixed_quote_lines: true,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -588,6 +597,7 @@ fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_gu
             quote: Some(quote_id),
             include_fixed_quote_lines: true,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -622,6 +632,7 @@ fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_gu
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&t_day_mismatch.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -659,6 +670,7 @@ fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_gu
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&t_day_override.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -694,6 +706,7 @@ fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_gu
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&t_orig.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -730,6 +743,7 @@ fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_gu
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&t_corr.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -752,6 +766,7 @@ fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_gu
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: None,
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -774,6 +789,7 @@ fn fixed_line_double_billing_non_hourly_units_and_superseded_time_lineage_are_gu
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: None,
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -945,6 +961,7 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: None,
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -967,6 +984,7 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![
                 id_from_hex(&t1.time_entry),
                 id_from_hex(&t2.time_entry),
@@ -992,6 +1010,7 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![
                 id_from_hex(&b1.time_entry),
                 id_from_hex(&b2.time_entry),
@@ -1030,6 +1049,7 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&r0.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -1078,6 +1098,7 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![
                 id_from_hex(&r1.time_entry),
                 id_from_hex(&r2.time_entry),
@@ -1103,6 +1124,7 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: None,
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -1157,6 +1179,7 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
             quote: Some(quote_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: None,
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -1252,6 +1275,7 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
             quote: Some(ghost_quote_id.id),
             include_fixed_quote_lines: true,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -1273,6 +1297,7 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
             quote: None,
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![ghost_time_id.id]),
             default_tax_rate_percent: Some("19".into()),
             tax_rate_override_percent: None,
@@ -1370,6 +1395,7 @@ fn forked_time_corrections_unavailable_blobs_and_cent_reconciliation() {
             quote: Some(id_from_hex(&q_half.quote)),
             include_fixed_quote_lines: true,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -1514,6 +1540,7 @@ fn astra_r4_followup_raw_fork_scalar_and_single_quote_line_lookup() {
             quote: None,
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: None,
             default_tax_rate_percent: Some("19".into()),
             tax_rate_override_percent: None,
@@ -1623,6 +1650,7 @@ fn astra_r4_followup_raw_fork_scalar_and_single_quote_line_lookup() {
             quote: None,
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&t_linked.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -1737,6 +1765,7 @@ fn d51d5287_boundaries_unused_quote_line_blob_and_untagged_predecessor_fork() {
             quote: Some(q_mixed.id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![id_from_hex(&t_linked.time_entry)]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -1820,6 +1849,7 @@ fn d51d5287_boundaries_unused_quote_line_blob_and_untagged_predecessor_fork() {
             quote: None,
             include_fixed_quote_lines: false,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: None,
             default_tax_rate_percent: Some("19".into()),
             tax_rate_override_percent: None,
@@ -2003,6 +2033,7 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
             quote: Some(q1_id),
             include_fixed_quote_lines: true,
             fixed_quote_lines: Some(vec![fixed_a]),
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -2019,6 +2050,7 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
             quote: None,
             include_fixed_quote_lines: false,
             fixed_quote_lines: Some(vec![fixed_a]),
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -2035,6 +2067,7 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
             quote: Some(q1_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: Some(vec![note_lid]),
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -2051,6 +2084,7 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
             quote: Some(q1_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: Some(vec![fixed_a, fixed_a]),
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -2067,6 +2101,7 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
             quote: Some(q1_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: Some(vec![fixed_a]),
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: Some("19".into()),
             tax_rate_override_percent: Some("19".into()),
@@ -2086,6 +2121,7 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
             quote: Some(q1_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: Some(vec![fixed_a]),
+            fixed_rollup: None,
             time_entries: Some(vec![t_rc_id, t_unlinked_id]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: Some("19".into()),
@@ -2112,6 +2148,7 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
             quote: Some(q1_id),
             include_fixed_quote_lines: true,
             fixed_quote_lines: None,
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -2130,6 +2167,7 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
             quote: Some(q1_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: Some(vec![fixed_b]),
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: Some("19".into()),
@@ -2176,6 +2214,7 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
             quote: Some(q2_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: Some(vec![q2_fixed]),
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -2197,6 +2236,7 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
             quote: Some(q2_id),
             include_fixed_quote_lines: false,
             fixed_quote_lines: Some(vec![q2_fixed]),
+            fixed_rollup: None,
             time_entries: Some(vec![]),
             default_tax_rate_percent: None,
             tax_rate_override_percent: None,
@@ -2207,4 +2247,265 @@ fn billing_slice2_note_selective_fixed_cross_revision_and_vat_override_guards() 
     assert_eq!(d3.net_eur, "1500.00 EUR");
     assert_eq!(d3.tax_eur, "285.00 EUR");
     assert_eq!(d3.gross_eur, "1785.00 EUR");
+}
+
+#[test]
+fn billing_slice3_fixed_rollup_mixed_vat_and_partial_storno_time_release_guards() {
+    let h = Harness::new();
+    let actor = genid().id;
+    let worker = genid().id;
+
+    let proj = h
+        .billing
+        .add_project(NewProject {
+            title: "Slice 3 Rollup & Partial Credit Guards".into(),
+            customer_label: "Bremerhaven Beispiel GmbH".into(),
+            customer: None,
+            project_ref: Some("P-S3".into()),
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let pid = id_from_hex(&proj.project);
+
+    // Quote with mixed VAT fixed lines (19% + 7%) and one T&M line (19%).
+    let q = h
+        .billing
+        .add_quote(NewQuote {
+            project: pid,
+            quote_date: "2026-11-01".into(),
+            label: Some("AN-S3-MIX".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "Beratung (19%)".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "pauschal".into(),
+                    unit_price_eur: "500.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Lizenz/Buchanteil (7%)".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "pauschal".into(),
+                    unit_price_eur: "200.00".into(),
+                    tax_rate_percent: "7".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Entwicklung (19%)".into(),
+                    billing_mode: BillingMode::TimeAndMaterials,
+                    quantity: "4".into(),
+                    unit: "Std.".into(),
+                    unit_price_eur: "100.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let qid = id_from_hex(&q.quote);
+    let fixed_19 = id_from_hex(&q.lines[0].id);
+    let tm_line = id_from_hex(&q.lines[2].id);
+
+    let t1 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: pid,
+            quote_line: Some(tm_line),
+            service_date: "2026-11-05".into(),
+            hours: "3".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Initial implementation".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let t1_id = id_from_hex(&t1.time_entry);
+
+    // 1. Mixed-VAT rollup without tax_rate_override_percent must be refused.
+    let mixed_err = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-10".into(),
+            draft_label: None,
+            quote: Some(qid),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: Some(FixedRollup {
+                description: "Gesamtpaket".into(),
+                unit: "Stück".into(),
+            }),
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        mixed_err.to_string().contains("distinct VAT rates"),
+        "expected mixed-VAT rollup refusal, got: {mixed_err:#}"
+    );
+
+    // Rollup with zero fixed lines selected must be refused.
+    assert!(h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-10".into(),
+            draft_label: None,
+            quote: Some(qid),
+            include_fixed_quote_lines: false,
+            fixed_quote_lines: None,
+            fixed_rollup: Some(FixedRollup {
+                description: "Gesamtpaket".into(),
+                unit: "Stück".into(),
+            }),
+            time_entries: Some(vec![t1_id]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .is_err());
+
+    // 2. Draft 1 bills fixed_19 (500 EUR) + t1 (3h @ 100 = 300 EUR) = 800 net / 952 gross.
+    let d1 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-10".into(),
+            draft_label: Some("RE-1".into()),
+            quote: Some(qid),
+            include_fixed_quote_lines: false,
+            fixed_quote_lines: Some(vec![fixed_19]),
+            fixed_rollup: None,
+            time_entries: Some(vec![t1_id]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(d1.lines.len(), 2);
+    assert_eq!(d1.net_eur, "800.00 EUR");
+    let d1_id = id_from_hex(&d1.draft);
+    let d1_tm_dl = id_from_hex(
+        &d1.lines
+            .iter()
+            .find(|l| l.billing_mode == BillingMode::TimeAndMaterials)
+            .unwrap()
+            .id,
+    );
+
+    // Empty reason on credit note must be refused.
+    assert!(h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: d1_id,
+            credit_date: "2026-11-12".into(),
+            credit_label: None,
+            reason: "   ".into(),
+            draft_lines: Some(vec![d1_tm_dl]),
+            actor,
+            supersedes: vec![],
+        })
+        .is_err());
+
+    // 3. Partial credit note crediting ONLY the T&M draft line (300 EUR net):
+    let cn_partial = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: d1_id,
+            credit_date: "2026-11-12".into(),
+            credit_label: Some("GS-PART-1".into()),
+            reason: "Teilstorno Stundenposition".into(),
+            draft_lines: Some(vec![d1_tm_dl]),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(cn_partial.credited_net_eur, "300.00 EUR");
+    assert_eq!(cn_partial.credited_tax_eur, "57.00 EUR");
+    assert_eq!(cn_partial.credited_gross_eur, "357.00 EUR");
+
+    // Superseding d1 while an active credit note references d1 must be refused (anti-double-cancellation).
+    let sup_err = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-13".into(),
+            draft_label: None,
+            quote: Some(qid),
+            include_fixed_quote_lines: false,
+            fixed_quote_lines: Some(vec![fixed_19]),
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![d1_id],
+        })
+        .unwrap_err();
+    assert!(
+        sup_err.to_string().contains("active credit note"),
+        "expected refusal when superseding a credited draft, got: {sup_err:#}"
+    );
+
+    // fixed_19 was NOT credited, so trying to re-bill fixed_19 must STILL be refused!
+    assert!(h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-14".into(),
+            draft_label: None,
+            quote: Some(qid),
+            include_fixed_quote_lines: false,
+            fixed_quote_lines: Some(vec![fixed_19]),
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .is_err());
+
+    // t1 WAS credited by cn_partial, so re-billing t1 on Draft 2 succeeds!
+    let d2 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-14".into(),
+            draft_label: Some("RE-2 (re-billed hours)".into()),
+            quote: Some(qid),
+            include_fixed_quote_lines: false,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![t1_id]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(d2.net_eur, "300.00 EUR");
+
+    // Summary: active drafts = 800 + 300 = 1100, active credits = 300, net_after_credits = 800.00 EUR!
+    let summary = h.billing.project_summary(pid).unwrap();
+    assert_eq!(summary.active_drafts_net_eur, "1100.00 EUR");
+    assert_eq!(summary.active_credits_net_eur, "300.00 EUR");
+    assert_eq!(summary.net_after_credits_eur, "800.00 EUR");
+    assert!(summary.diagnostics.is_empty(), "{:?}", summary.diagnostics);
 }

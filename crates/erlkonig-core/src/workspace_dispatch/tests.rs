@@ -997,6 +997,7 @@ fn schema_registration_does_not_open_a_pile_key_or_configuration() {
             "erp_quote_add",
             "erp_time_add",
             "erp_invoice_draft_create",
+            "erp_credit_note_draft_create",
             "erp_project_summary",
         ])
     );
