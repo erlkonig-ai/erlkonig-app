@@ -1000,6 +1000,7 @@ fn schema_registration_does_not_open_a_pile_key_or_configuration() {
             "erp_credit_note_draft_create",
             "erp_project_summary",
             "erp_projects_list",
+            "erp_document_render",
         ])
     );
     let mut server = session(&dispatch);
@@ -2444,6 +2445,26 @@ fn erp_revolver_pilot_project_quote_time_to_invoice_draft_and_isolation() {
     .unwrap();
     assert_eq!(list_b["total_projects_in_workspace"], 0);
     assert_eq!(list_b["matched_projects_count"], 0);
+
+    // Read-only draft render works in Workspace A (pile byte-identical) and is refused in Workspace B
+    let rendered_a: Value = serde_json::from_str(
+        &f.call(
+            "erp_document_render",
+            json!({"workspace": ws_a, "document": draft["draft"], "format": "typst"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&f.dispatch.node.pile).unwrap(), before);
+    assert_eq!(rendered_a["kind"], "invoice_draft");
+    assert_eq!(rendered_a["draft_only"], true);
+    assert!(rendered_a["content"].as_str().unwrap().contains("5497.80 EUR"));
+    assert!(f
+        .call(
+            "erp_document_render",
+            json!({"workspace": ws_b, "document": draft["draft"]}),
+        )
+        .is_err());
 
     // Workspace B is strictly isolated: cannot read or draft against A's project
     assert!(f
