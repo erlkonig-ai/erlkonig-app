@@ -329,7 +329,7 @@ mod tests {
             Storage::shared_local("/not/a/pile".into(), Some("/not/a/key".into()))
                 .with_collections(Default::default()),
         );
-        assert_eq!(adapter.tools().len(), 7);
+        assert_eq!(adapter.tools().len(), 8);
         let mut discard = |_| Ok(());
         let mut out = Out::new(&mut discard);
         let error = adapter

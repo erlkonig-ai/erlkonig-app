@@ -208,9 +208,74 @@ impl Bookkeeping {
     /// file or any malformed row writes nothing. DVShuttle containers
     /// (`.dvsd*`) are refused before anything is read from them.
     pub fn import_datev(&self, bytes: Bytes, name: &str, actor: Id) -> Result<DatevImported> {
-        let _ = (bytes, name, actor, stage_records, batch_entity);
-        anyhow::bail!("DATEV import is not implemented yet")
-}
+        let export = datev::read_export(&bytes, name)?;
+        if !export.rejected.is_empty() {
+            let lines: Vec<String> = export
+                .rejected
+                .iter()
+                .map(|(line, reason)| format!("line {line}: {reason}"))
+                .collect();
+            anyhow::bail!(
+                "{} row(s) of {name:?} could not be read, so nothing was imported \
+                 (a partial import would mislead a reconciliation): {}",
+                lines.len(),
+                lines.join("; ")
+            );
+        }
+        let rows = match &export.rows {
+            ExportRows::Bookings(rows) => rows.len(),
+            ExportRows::Parties(rows) => rows.len(),
+        };
+        let mut original = faculties::files::stage(bytes, name, "text/csv")?;
+        let file = original.root().expect("Files fragment root");
+        let content = find!(
+            content: Content,
+            pattern!(original.facts(), [{ file @ faculties::schemas::files::file::content: ?content }])
+        )
+        .next()
+        .context("Files content")?;
+        original += entity! { ExclusiveId::force_ref(&file) @ board::by: actor };
+        let mut change = batch_entity(&export.header, content, file, actor)?;
+        let batch = change.root().expect("batch root");
+        let (records, records_count, accounts) = stage_records(&export, batch, actor)?;
+        change += records;
+
+        let written = self.with_view(true, |store, signer, collection, facts, snapshot| {
+            let files_handle = self
+                .storage
+                .collection_routes()
+                .and_then(|r| r.get(&faculties::schemas::files::DEFAULT_SCOPE_ID))
+                .copied()
+                .context("Files collection role is unconfigured")?;
+            let files_read =
+                open_workspace_read_in(snapshot, signer.verifying_key(), files_handle)?;
+            let files_facts = snapshot.collection(files_read)?.view()?;
+            let new_files = !original.facts().difference(&files_facts).is_empty();
+            let new_records = !change.facts().difference(facts).is_empty();
+            if new_files {
+                let files =
+                    open_workspace_write_in(snapshot, signer.verifying_key(), files_handle)?;
+                store.commit(files, signer, original)?;
+            }
+            if new_records {
+                store.commit(collection, signer, change)?;
+            }
+            Ok((new_files, new_records))
+        })?;
+        if written.0 {
+            self.ensure_files_after_commit()?;
+        }
+        Ok(DatevImported {
+            file: hex(file),
+            batch: hex(batch),
+            marker: export.header.marker.clone(),
+            category: export.header.category,
+            rows,
+            records: records_count,
+            accounts,
+            written: written.0 || written.1,
+        })
+    }
 }
 
 #[cfg(test)]

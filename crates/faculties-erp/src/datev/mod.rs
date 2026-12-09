@@ -204,7 +204,8 @@ pub fn parse_export_header(line: &str) -> Result<ExportHeader> {
     let magic = fields[header::MAGIC].trim();
     if magic != "EXTF" && magic != "DTVF" {
         bail!(
-            "not a DATEV export: first field is {magic:?}, expected EXTF or DTVF"
+            "not a DATEV-Format export: first field is {magic:?}, expected EXTF or DTVF. \
+             Please export 'DATEV-Format' (CSV) from DATEV Rechnungswesen"
         );
     }
     let category_text = fields[header::DATA_CATEGORY].trim();
@@ -429,12 +430,11 @@ pub fn parse_row(line: &str, header: &BatchHeader) -> Result<BookingRow> {
     } else {
         parse_currency_code(wkz, "WKZ Umsatz")?
     };
-    let (rate, base_amount) = (None, None);
-    let _unused_rate = match fields[columns::RATE].trim() {
+    let rate = match fields[columns::RATE].trim() {
         "" => None,
         kurs => Some(parse_unsigned_decimal(kurs, "Kurs")?),
     };
-    let _unused_base: Option<(i128, u32, String)> = match fields[columns::BASE_AMOUNT].trim() {
+    let base_amount = match fields[columns::BASE_AMOUNT].trim() {
         "" => {
             if !fields[columns::BASE_CURRENCY].trim().is_empty() {
                 bail!("WKZ Basis-Umsatz is stated without a Basis-Umsatz");
@@ -480,8 +480,15 @@ pub struct Buchungsstapel {
 
 /// A Konto or Gegenkonto: 1 to 9 digits, not all zero (DATEV-Format spec).
 fn parse_account_number(text: &str, label: &str) -> Result<String> {
-    let _ = label;
-    Ok(text.trim().to_owned())
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 9
+        || !trimmed.bytes().all(|b| b.is_ascii_digit())
+        || trimmed.bytes().all(|b| b == b'0')
+    {
+        bail!("{label} {text:?} is not a DATEV account number (1 to 9 digits, not all zero)");
+    }
+    Ok(trimmed.to_owned())
 }
 
 mod party_columns {
@@ -516,8 +523,36 @@ pub struct PartyRow {
 }
 
 pub fn parse_party_row(line: &str) -> Result<PartyRow> {
-    let _ = line;
-    bail!("Debitoren/Kreditoren rows are not read yet")
+    let fields = split_line(line)?;
+    if fields.len() < party_columns::MINIMUM_WIDTH {
+        bail!(
+            "row has {} fields, expected at least {}",
+            fields.len(),
+            party_columns::MINIMUM_WIDTH
+        );
+    }
+    let field = |index: usize| fields[index].trim().to_owned();
+    let addressee_type = field(party_columns::ADDRESSEE_TYPE);
+    if !matches!(addressee_type.as_str(), "" | "0" | "1" | "2") {
+        bail!("Adressatentyp {addressee_type:?} is none of 0, 1 or 2");
+    }
+    let vat_id = field(party_columns::EU_VAT_ID);
+    let eu_vat_id = if vat_id.is_empty() {
+        String::new()
+    } else {
+        format!("{}{vat_id}", field(party_columns::EU_COUNTRY))
+    };
+    Ok(PartyRow {
+        account: parse_account_number(&fields[party_columns::ACCOUNT], "Konto")?,
+        company_name: field(party_columns::COMPANY_NAME),
+        business_purpose: field(party_columns::BUSINESS_PURPOSE),
+        person_name: field(party_columns::PERSON_NAME),
+        person_first_name: field(party_columns::PERSON_FIRST_NAME),
+        unspecified_name: field(party_columns::UNSPECIFIED_NAME),
+        addressee_type,
+        short_name: field(party_columns::SHORT_NAME),
+        eu_vat_id,
+    })
 }
 
 /// The records of one DATEV-Format export, by its format category.
@@ -544,8 +579,34 @@ pub const DVSHUTTLE_MAGIC: &[u8] = b"Dvshuttle";
 /// extension; the answer says what it is and asks for DATEV-Format instead.
 /// Encryption and contents are not claimed: they are not verified.
 pub fn bestandssicherung_refusal(bytes: &[u8], name: &str) -> Option<String> {
-    let _ = (bytes, name, DVSHUTTLE_MAGIC);
-    None
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| e.starts_with("dvsd"));
+    if extension.is_none() && !bytes.starts_with(DVSHUTTLE_MAGIC) {
+        return None;
+    }
+    let what = match extension.as_deref() {
+        Some("dvsdsdd") => {
+            "a DATEV .dvsdSDD container (DVShuttle). A DATEV community report describes it \
+             as client master data that DATEV takes over when the file is opened in Windows \
+             Explorer on a DATEV workstation; DATEV Rechnungswesen's backup restore did not \
+             list it"
+        }
+        Some("dvsdrw") => {
+            "a DATEV .dvsdRW container (DVShuttle): a DATEV Rechnungswesen data backup, \
+             restored through DATEV Bestandsdienste"
+        }
+        _ => "a DATEV DVShuttle container (.dvsd*), read only by DATEV's own software",
+    };
+    Some(format!(
+        "{name:?} is {what}. It is not a record source, so nothing was read from it and \
+         nothing was imported; the file is unchanged. This importer reads DATEV-Format \
+         exports (CSV whose header starts with EXTF or DTVF): please export 'DATEV-Format' \
+         from DATEV Rechnungswesen, Buchungsstapel for bookings and Debitoren/Kreditoren for \
+         business partners"
+    ))
 }
 
 /// Decode one export from its exact bytes. `name` is used only to recognise a
