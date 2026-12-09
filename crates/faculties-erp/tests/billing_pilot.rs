@@ -3470,7 +3470,6 @@ fn billing_slice4_workspace_projects_list_unbilled_fixed_storno_and_open_world_i
         .unwrap();
     let q1_id = id_from_hex(&q1.quote);
     let f1_id = id_from_hex(&q1.lines[1].id);
-    let f2_id = id_from_hex(&q1.lines[2].id);
     let tm1_id = id_from_hex(&q1.lines[3].id);
 
     let t1_bill = h
