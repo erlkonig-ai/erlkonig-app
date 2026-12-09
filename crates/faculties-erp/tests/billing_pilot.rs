@@ -3974,16 +3974,16 @@ fn billing_slice5_render_document_markdown_typst_draft_banners_escaping_and_guar
     assert!(q_md.content.contains("1400.00 EUR"));
     assert!(q_md.content.contains("266.00 EUR"));
     assert!(q_md.content.contains("1666.00 EUR"));
-    // Pipe escaped in Markdown table cell; Note line has no fake 0.00 EUR price cell.
+    // Pipe and Markdown punctuation escaped in table cell; Note line has no fake 0.00 EUR price cell.
     assert!(
-        q_md.content.contains(r"Abschnitt A: #Konzept \| [Layout]"),
-        "Markdown must escape pipe in table cells: {}",
+        q_md.content.contains(r"Abschnitt A\: \#Konzept \| \[Layout\]"),
+        "Markdown must escape pipe and markup punctuation in table cells: {}",
         q_md.content
     );
     let note_row = q_md
         .content
         .lines()
-        .find(|l| l.contains("Abschnitt A:"))
+        .find(|l| l.contains(r"Abschnitt A\:"))
         .expect("note row present");
     assert!(
         !note_row.contains("0.00 EUR"),
@@ -4087,7 +4087,7 @@ fn billing_slice5_render_document_markdown_typst_draft_banners_escaping_and_guar
     assert!(cn_md.content.contains("GUTSCHRIFT"));
     assert!(cn_md.content.contains("ENTWURF"));
     assert!(cn_md.content.contains(&inv.draft));
-    assert!(cn_md.content.contains("Rechnungsanschrift korrigieren #1"));
+    assert!(cn_md.content.contains(r"Rechnungsanschrift korrigieren \#1"));
     assert!(cn_md.content.contains("1368.50 EUR"));
     assert!(cn_typ.content.contains(r"Rechnungsanschrift korrigieren \#1"));
     assert!(cn_typ.content.contains("1368.50 EUR"));

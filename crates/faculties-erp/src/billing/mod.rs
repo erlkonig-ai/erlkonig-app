@@ -1829,7 +1829,7 @@ fn read_draft_view(
                     facts,
                     reader,
                     lid,
-                    TextReadMode::Tolerant,
+                    mode,
                     diagnostics.as_deref_mut(),
                 )
             })
@@ -3569,22 +3569,37 @@ struct RenderModel<'a> {
     provenance: Vec<(String, String)>,
 }
 
-fn escape_md_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn escape_md_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {
-            '\\' => out.push_str(r"\\"),
-            '|' => out.push_str(r"\|"),
             '\r' | '\n' => out.push(' '),
+            '\\' | '*' | '_' | '`' | '~' | '[' | ']' | '(' | ')' | '<' | '>' | '|' | '!'
+            | '#' | '&' | '+' | '=' | '{' | '}' | ':' | '@' => {
+                out.push('\\');
+                out.push(ch);
+            }
             other => out.push(other),
         }
     }
     out
 }
 
-fn escape_md_inline(s: &str) -> String {
-    s.chars()
+fn format_md_note_cell(s: &str) -> String {
+    let flat: String = s
+        .chars()
         .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .collect();
+    let core = flat.trim_matches(|c| c == ' ' || c == '\t');
+    if core.is_empty() {
+        return escape_md_text(&flat);
+    }
+    format!("*{}*", escape_md_text(core))
+}
+
+fn escape_md_code_span(s: &str) -> String {
+    s.chars()
+        .map(|ch| if matches!(ch, '\r' | '\n' | '`') { ' ' } else { ch })
         .collect()
 }
 
@@ -3617,7 +3632,7 @@ fn render_markdown(m: &RenderModel<'_>) -> String {
     }
     let _ = writeln!(out);
     for (k, v) in &m.meta_rows {
-        let _ = writeln!(out, "- **{}:** {}", escape_md_inline(k), escape_md_inline(v));
+        let _ = writeln!(out, "- **{}:** {}", escape_md_text(k), escape_md_text(v));
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "## Positionen / Line Items");
@@ -3631,22 +3646,22 @@ fn render_markdown(m: &RenderModel<'_>) -> String {
         if l.is_note {
             let _ = writeln!(
                 out,
-                "| {} | *{}* | — | — | — | — | — | — |",
+                "| {} | {} | — | — | — | — | — | — |",
                 l.position,
-                escape_md_cell(&l.description)
+                format_md_note_cell(&l.description)
             );
         } else {
             let _ = writeln!(
                 out,
                 "| {} | {} | {} | {} | {} | {} | {} | {} |",
                 l.position,
-                escape_md_cell(&l.description),
-                escape_md_cell(&l.quantity),
-                escape_md_cell(&l.unit),
-                escape_md_cell(&l.unit_price_eur),
-                escape_md_cell(&l.discount_percent),
-                escape_md_cell(&l.tax_rate_percent),
-                escape_md_cell(&l.net_eur),
+                escape_md_text(&l.description),
+                escape_md_text(&l.quantity),
+                escape_md_text(&l.unit),
+                escape_md_text(&l.unit_price_eur),
+                escape_md_text(&l.discount_percent),
+                escape_md_text(&l.tax_rate_percent),
+                escape_md_text(&l.net_eur),
             );
         }
     }
@@ -3659,9 +3674,9 @@ fn render_markdown(m: &RenderModel<'_>) -> String {
         let _ = writeln!(
             out,
             "| {}% | {} | {} |",
-            escape_md_cell(&b.tax_rate_percent),
-            escape_md_cell(&b.net_eur),
-            escape_md_cell(&b.tax_eur),
+            escape_md_text(&b.tax_rate_percent),
+            escape_md_text(&b.net_eur),
+            escape_md_text(&b.tax_eur),
         );
     }
     let _ = writeln!(out);
@@ -3684,12 +3699,12 @@ fn render_markdown(m: &RenderModel<'_>) -> String {
             let _ = writeln!(
                 out,
                 "| {} | {} | {} | {} | {} | {} |",
-                escape_md_cell(&v.description),
-                escape_md_cell(&v.planned_hours),
-                escape_md_cell(&v.draft_hours),
-                escape_md_cell(&v.variance_hours),
-                escape_md_cell(&v.quoted_net_eur),
-                escape_md_cell(&v.draft_net_eur),
+                escape_md_text(&v.description),
+                escape_md_text(&v.planned_hours),
+                escape_md_text(&v.draft_hours),
+                escape_md_text(&v.variance_hours),
+                escape_md_text(&v.quoted_net_eur),
+                escape_md_text(&v.draft_net_eur),
             );
         }
     }
@@ -3697,7 +3712,7 @@ fn render_markdown(m: &RenderModel<'_>) -> String {
     let _ = writeln!(out, "## Provenance");
     let _ = writeln!(out);
     for (k, v) in &m.provenance {
-        let _ = writeln!(out, "- **{}:** `{}`", escape_md_inline(k), escape_md_inline(v));
+        let _ = writeln!(out, "- **{}:** `{}`", escape_md_text(k), escape_md_code_span(v));
     }
     out
 }
