@@ -2490,4 +2490,124 @@ mod tests {
         );
         assert_eq!(review.agreed_verdict, Some(Verdict::IntentionallyUnbilled));
     }
+
+    #[test]
+    fn equal_timestamp_retry_does_not_clear_malformed_record_and_unavailable_second_author_blocks_recovery() {
+        let f = Fixture::new();
+        let project_retry = genid().id;
+        let project_partial_author = genid().id;
+
+        // 1. Record A at t=10, then a conflicting verdict arrives on A.
+        //    Retrying the unchanged original request at t=10 MUST NOT clear the dispute!
+        let orig_req = req(
+            project_retry,
+            LeadKind::Work,
+            Verdict::StillToInvoice,
+            "Marcel",
+            "Monday check",
+            10,
+        );
+        let a = f.decide(&orig_req).unwrap();
+        let a_id = Id::from_hex(&a.decision_id).unwrap();
+        {
+            let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut pile = open_pile_strict(&f.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+            let mut frag = Fragment::empty();
+            frag += entity! {
+                ExclusiveId::force_ref(&a_id) @
+                attrs::verdict: VERDICT_INTENTIONALLY_UNBILLED,
+            };
+            pile.commit(collection, &signer, frag).unwrap();
+            pile.close().unwrap();
+        }
+        assert_eq!(
+            f.review(project_retry, LeadKind::Work).status,
+            LeadStatus::Disagreement
+        );
+
+        let retry = f.decide(&orig_req).unwrap();
+        assert!(
+            !retry.superseded_same_author.contains(&a.decision_id),
+            "equal-timestamp retry at t=10 must not supersede malformed A at t=10"
+        );
+        let after_retry = f.review(project_retry, LeadKind::Work);
+        assert_eq!(
+            after_retry.status,
+            LeadStatus::Disagreement,
+            "transport retry at the same timestamp must not clear a genuine dispute to Agreed"
+        );
+        assert_eq!(after_retry.agreed_verdict, None);
+
+        // A strictly later explicit decision at t=20 DOES recover Agreed cleanly.
+        let repair = f
+            .decide(&req(
+                project_retry,
+                LeadKind::Work,
+                Verdict::StillToInvoice,
+                "Marcel",
+                "explicit Tuesday repair",
+                20,
+            ))
+            .unwrap();
+        assert!(repair.superseded_same_author.contains(&a.decision_id));
+        assert_eq!(
+            f.review(project_retry, LeadKind::Work).status,
+            LeadStatus::Agreed
+        );
+
+        // 2. No author_id, one readable author blob ("Marcel") + one unavailable second author blob:
+        //    must NOT be treated as a unique author, so Marcel at t=20 cannot silently clear it!
+        let missing_blob_handle: TextHandle = Inline::new([0xAB; 32]);
+        let b_id = {
+            let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut pile = open_pile_strict(&f.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+            let mut frag = Fragment::empty();
+            let author = frag.put("Marcel".to_owned());
+            let basis = frag.put("record with missing second author blob".to_owned());
+            let e = entity! {
+                metadata::tag: &KIND_BILLING_DECISION,
+                attrs::subject: project_partial_author,
+                attrs::lead_kind: LEAD_WORK,
+                attrs::verdict: VERDICT_STILL_TO_INVOICE,
+                attrs::author: author,
+                attrs::basis: basis,
+                metadata::created_at: at(10),
+            };
+            let id = e.root().unwrap();
+            frag += e;
+            frag += entity! {
+                ExclusiveId::force_ref(&id) @
+                attrs::author: missing_blob_handle,
+            };
+            pile.commit(collection, &signer, frag).unwrap();
+            pile.close().unwrap();
+            id
+        };
+
+        let later = f
+            .decide(&req(
+                project_partial_author,
+                LeadKind::Work,
+                Verdict::IntentionallyUnbilled,
+                "Marcel",
+                "later attempt",
+                20,
+            ))
+            .unwrap();
+        assert!(
+            !later.superseded_same_author.contains(&format!("{b_id:X}")),
+            "record with an unavailable second author blob must not be attributed uniquely to Marcel"
+        );
+        let partial_review = f.review(project_partial_author, LeadKind::Work);
+        assert_eq!(
+            partial_review.status,
+            LeadStatus::Disagreement,
+            "missing second author blob must keep lead in Disagreement rather than Agreed"
+        );
+        assert_eq!(partial_review.agreed_verdict, None);
+    }
 }
