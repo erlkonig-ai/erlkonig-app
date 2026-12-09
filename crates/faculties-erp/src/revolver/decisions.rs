@@ -538,7 +538,7 @@ pub fn decide(
             let already_superseded = malformed_is_superseded(m, &same_author_all);
             if !already_superseded
                 && m.max_stamp_raw
-                    .is_none_or(|m_max| m_max <= decided_at.raw)
+                    .is_none_or(|m_max| m_max < decided_at.raw)
             {
                 previous_ids.push(m.id);
             }
@@ -633,7 +633,7 @@ fn malformed_is_superseded(m: &MalformedLeadRef, valid_same_author: &[ParsedDeci
     valid_same_author.iter().any(|b| {
         b.supersedes.contains(&m.id)
             && match (b.decided_at_raw, m.max_stamp_raw) {
-                (Some(b_ts), Some(m_max)) => b_ts >= m_max,
+                (Some(b_ts), Some(m_max)) => b_ts > m_max,
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
                 (None, None) => true,
@@ -743,9 +743,11 @@ fn read_text_values(
     attr: &Attribute<inlineencodings::Handle<blobencodings::UTF8String>>,
     label: &str,
     errors: &mut Vec<String>,
-) -> Vec<String> {
+) -> (Vec<String>, usize) {
     let mut values = BTreeSet::new();
+    let mut handles = BTreeSet::new();
     for (handle,) in find!((h: TextHandle), pattern!(space, [{ entity @ attr: ?h }])) {
+        handles.insert(handle.raw);
         match read_text(reader, handle) {
             Ok(text) => {
                 let trimmed = text.trim().to_owned();
@@ -760,7 +762,7 @@ fn read_text_values(
             }
         }
     }
-    values.into_iter().collect()
+    (values.into_iter().collect(), handles.len())
 }
 
 fn parse_decision(
@@ -786,9 +788,10 @@ fn parse_decision(
         .into_iter()
         .collect();
 
-    let authors = read_text_values(space, reader, id, &attrs::author, "author", &mut problems);
-    let bases = read_text_values(space, reader, id, &attrs::basis, "basis", &mut problems);
-    let informants = read_text_values(
+    let (authors, author_handle_count) =
+        read_text_values(space, reader, id, &attrs::author, "author", &mut problems);
+    let (bases, _) = read_text_values(space, reader, id, &attrs::basis, "basis", &mut problems);
+    let (informants, _) = read_text_values(
         space,
         reader,
         id,
@@ -903,7 +906,7 @@ fn parse_decision(
         }
         let author_key = if author_ids.len() == 1 {
             Some(AuthorKey::Id(author_ids[0]))
-        } else if author_ids.is_empty() && authors.len() == 1 {
+        } else if author_ids.is_empty() && author_handle_count == 1 && authors.len() == 1 {
             Some(AuthorKey::Label(authors[0].clone()))
         } else {
             None
