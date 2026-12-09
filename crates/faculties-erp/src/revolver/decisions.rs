@@ -471,45 +471,60 @@ pub fn decide(
         .collect();
 
         let mut same_author_all: Vec<ParsedDecision> = Vec::new();
+        let mut same_author_malformed: Vec<MalformedLeadRef> = Vec::new();
         for id in decision_ids {
-            if let Ok(parsed) = parse_decision(&current, &reader, id) {
-                if parsed.subject == valid.subject
-                    && parsed.kind == valid.kind
-                    && author_key(parsed.author_id, &parsed.author) == target_author_key
-                {
-                    if parsed.verdict == valid.verdict
-                        && parsed.confirmed_outstanding_ratio == requested_ratio
-                        && parsed.author == valid.author
-                        && parsed.author_id == valid.author_id
-                        && expected_informants
-                            .iter()
-                            .all(|inf| parsed.informants.contains(inf))
-                        && parsed.bases.iter().any(|b| b == valid.basis)
-                        && parsed.decided_at_raw == Some(decided_at.raw)
+            match parse_decision(&current, &reader, id) {
+                Ok(parsed) => {
+                    if parsed.subject == valid.subject
+                        && parsed.kind == valid.kind
+                        && author_key(parsed.author_id, &parsed.author) == target_author_key
                     {
-                        return Ok(DecisionReceipt {
-                            decision_id: format!("{:X}", parsed.id),
-                            subject: format!("{:X}", valid.subject),
-                            kind: valid.kind,
-                            verdict: valid.verdict,
-                            confirmed_outstanding_eur: valid
-                                .confirmed_outstanding
-                                .map(|a| format_eur(a.ratio())),
-                            author: valid.author.to_owned(),
-                            informant: valid.informant.map(str::to_owned),
-                            basis: valid.basis.to_owned(),
-                            superseded_same_author: Vec::new(),
-                            already_recorded: true,
+                        if parsed.verdict == valid.verdict
+                            && parsed.confirmed_outstanding_ratio == requested_ratio
+                            && parsed.author == valid.author
+                            && parsed.author_id == valid.author_id
+                            && expected_informants
+                                .iter()
+                                .all(|inf| parsed.informants.contains(inf))
+                            && parsed.bases.iter().any(|b| b == valid.basis)
+                            && parsed.decided_at_raw == Some(decided_at.raw)
+                        {
+                            return Ok(DecisionReceipt {
+                                decision_id: format!("{:X}", parsed.id),
+                                subject: format!("{:X}", valid.subject),
+                                kind: valid.kind,
+                                verdict: valid.verdict,
+                                confirmed_outstanding_eur: valid
+                                    .confirmed_outstanding
+                                    .map(|a| format_eur(a.ratio())),
+                                author: valid.author.to_owned(),
+                                informant: valid.informant.map(str::to_owned),
+                                basis: valid.basis.to_owned(),
+                                superseded_same_author: Vec::new(),
+                                already_recorded: true,
+                            });
+                        }
+                        same_author_all.push(parsed);
+                    }
+                }
+                Err(malformed) => {
+                    if malformed.touched_leads.contains(&(valid.subject, valid.kind))
+                        && malformed.author_key.as_ref() == Some(&target_author_key)
+                    {
+                        same_author_malformed.push(MalformedLeadRef {
+                            id: malformed.id,
+                            author_key: malformed.author_key,
+                            max_stamp_raw: malformed.max_stamp_raw,
                         });
                     }
-                    same_author_all.push(parsed);
                 }
             }
         }
 
         // Compute this author's current live heads, and only supersede heads whose
         // timestamp is not strictly newer than `decided_at` so an earlier backfill
-        // never reverses a newer decision.
+        // never reverses a newer decision. Also supersede any unsuperseded older
+        // malformed same-author record so ordinary `decide` can recover cleanly.
         let same_author_live = live_decisions_for_author(&same_author_all, None);
         let mut previous_ids: Vec<Id> = same_author_live
             .into_iter()
@@ -519,6 +534,15 @@ pub fn decide(
             })
             .map(|head| head.id)
             .collect();
+        for m in &same_author_malformed {
+            let already_superseded = malformed_is_superseded(m, &same_author_all);
+            if !already_superseded
+                && m.max_stamp_raw
+                    .is_none_or(|m_max| m_max <= decided_at.raw)
+            {
+                previous_ids.push(m.id);
+            }
+        }
         previous_ids.sort_unstable();
         previous_ids.dedup();
 
@@ -595,14 +619,42 @@ struct MalformedDecision {
     message: String,
     touched_leads: Vec<(Id, LeadKind)>,
     author_key: Option<AuthorKey>,
-    decided_at_raw: Option<[u8; 32]>,
+    max_stamp_raw: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug)]
 struct MalformedLeadRef {
     id: Id,
     author_key: Option<AuthorKey>,
-    decided_at_raw: Option<[u8; 32]>,
+    max_stamp_raw: Option<[u8; 32]>,
+}
+
+fn malformed_is_superseded(m: &MalformedLeadRef, valid_same_author: &[ParsedDecision]) -> bool {
+    valid_same_author.iter().any(|b| {
+        b.supersedes.contains(&m.id)
+            && match (b.decided_at_raw, m.max_stamp_raw) {
+                (Some(b_ts), Some(m_max)) => b_ts >= m_max,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => true,
+            }
+    })
+}
+
+fn can_reach(adj: &HashMap<Id, Vec<Id>>, start: Id, goal: Id) -> bool {
+    let mut stack = vec![start];
+    let mut visited = HashSet::new();
+    while let Some(node) = stack.pop() {
+        if node == goal {
+            return true;
+        }
+        if visited.insert(node) {
+            if let Some(nexts) = adj.get(&node) {
+                stack.extend(nexts.iter().copied());
+            }
+        }
+    }
+    false
 }
 
 fn live_decisions_for_author<'a>(
@@ -610,12 +662,15 @@ fn live_decisions_for_author<'a>(
     mut diagnostics: Option<&mut Vec<String>>,
 ) -> Vec<&'a ParsedDecision> {
     let by_id: HashMap<Id, &ParsedDecision> = entries.iter().map(|d| (d.id, d)).collect();
-    // Strictly same-author, non-backward supersession only:
+    // Strictly same-author, non-backward, acyclic supersession only:
     // - cross-author supersedes edges are ignored so no author can overwrite another;
     // - backward-in-time supersedes edges (an older record pointing at a strictly newer
     //   timestamped record by the same author) are ignored so a merged older record can
-    //   never hide a newer correction.
-    let mut superseded: HashSet<Id> = HashSet::new();
+    //   never hide a newer correction;
+    // - cyclic edges (where `target` can reach `entry`) never suppress cycle members, so
+    //   a disconnected equal-time cycle beside an earlier decision never lets the earlier
+    //   decision silently win.
+    let mut adj: HashMap<Id, Vec<Id>> = HashMap::new();
     for entry in entries {
         for &old in &entry.supersedes {
             if old == entry.id {
@@ -639,7 +694,32 @@ fn live_decisions_for_author<'a>(
                     ));
                 }
             } else {
-                superseded.insert(old);
+                adj.entry(entry.id).or_default().push(old);
+            }
+        }
+    }
+    let mut superseded: HashSet<Id> = HashSet::new();
+    let mut cyclic_nodes: BTreeSet<Id> = BTreeSet::new();
+    for (&entry_id, targets) in &adj {
+        for &target_id in targets {
+            if can_reach(&adj, target_id, entry_id) {
+                cyclic_nodes.insert(entry_id);
+                cyclic_nodes.insert(target_id);
+            } else {
+                superseded.insert(target_id);
+            }
+        }
+    }
+    if !cyclic_nodes.is_empty() {
+        if let Some(diags) = diagnostics.as_deref_mut() {
+            if let Some(sample) = entries.first() {
+                diags.push(format!(
+                    "lead {:X} [{}] author {:?}: cyclic supersedes chain across {} decision(s); retaining cyclic nodes",
+                    sample.subject,
+                    sample.kind.as_str(),
+                    sample.author,
+                    cyclic_nodes.len()
+                ));
             }
         }
     }
@@ -647,19 +727,6 @@ fn live_decisions_for_author<'a>(
         .iter()
         .filter(|d| !superseded.contains(&d.id))
         .collect();
-    if live.is_empty() && !entries.is_empty() {
-        if let Some(diags) = diagnostics.as_deref_mut() {
-            let sample = &entries[0];
-            diags.push(format!(
-                "lead {:X} [{}] author {:?}: cyclic supersedes chain; retaining all {} decisions",
-                sample.subject,
-                sample.kind.as_str(),
-                sample.author,
-                entries.len()
-            ));
-        }
-        live = entries.iter().collect();
-    }
     // Among remaining non-superseded decisions by the same author, keep
     // the newest timestamp(s) (preserving concurrent equal-time forks).
     if let Some(newest) = live.iter().filter_map(|d| d.decided_at_raw).max() {
@@ -841,17 +908,13 @@ fn parse_decision(
         } else {
             None
         };
-        let decided_at_raw = if stamps.len() == 1 {
-            Some(stamps[0])
-        } else {
-            None
-        };
+        let max_stamp_raw = stamps.iter().copied().max();
         return Err(MalformedDecision {
             id,
             message: format!("decision {id:X}: {}", problems.join("; ")),
             touched_leads,
             author_key,
-            decided_at_raw,
+            max_stamp_raw,
         });
     }
 
@@ -916,7 +979,7 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
                 let mref = MalformedLeadRef {
                     id: malformed.id,
                     author_key: malformed.author_key,
-                    decided_at_raw: malformed.decided_at_raw,
+                    max_stamp_raw: malformed.max_stamp_raw,
                 };
                 for lead_key in malformed.touched_leads {
                     let list = malformed_by_lead.entry(lead_key).or_default();
@@ -978,15 +1041,7 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
                             |m_key| {
                                 author_map
                                     .and_then(|map| map.get(m_key))
-                                    .is_some_and(|entries| {
-                                        entries.iter().any(|b| {
-                                            b.supersedes.contains(&m.id)
-                                                && match (b.decided_at_raw, m.decided_at_raw) {
-                                                    (Some(b_ts), Some(m_ts)) => b_ts >= m_ts,
-                                                    _ => true,
-                                                }
-                                        })
-                                    })
+                                    .is_some_and(|entries| malformed_is_superseded(m, entries))
                             },
                         );
                         !superseded_by_valid_same_author
