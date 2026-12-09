@@ -5,8 +5,8 @@
 use super::{original_content, schema, AccountMapping, Bookkeeping, InvoiceOriginal, Migration};
 use crate::amex::Month;
 use crate::billing::{
-    Billing, FixedRollup, NewCreditNoteDraft, NewInvoiceDraft, NewProject, NewQuote, NewQuoteLine,
-    NewTimeEntry, ProjectsFilter,
+    Billing, DocumentFormat, FixedRollup, NewCreditNoteDraft, NewInvoiceDraft, NewProject,
+    NewQuote, NewQuoteLine, NewTimeEntry, ProjectsFilter,
 };
 use anybytes::Bytes;
 use anyhow::{bail, Result};
@@ -50,6 +50,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "erp_credit_note_draft_create", description: "Compute and persist a strictly draft-only credit note / Storno cancelling all or selected draft_lines of an active invoice draft, releasing credited fixed quote lines and time entries for re-billing. Never assigns an official credit note number or sends to a client.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"source_draft":{"type":"string"},"credit_date":{"type":"string","description":"YYYY-MM-DD"},"credit_label":{"type":"string"},"reason":{"type":"string"},"draft_lines":{"type":"array","items":{"type":"string"}},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","source_draft","credit_date","reason","actor"],"additionalProperties":false}"# },
     Tool { name: "erp_project_summary", description: "Read-only summary of a project's quotes, booked time entries (billable vs non-billable, drafted vs unbilled), unbilled fixed quote lines (quoted fixed lines with no active uncredited draft, including Storno-released lines, offered for review only — these facts alone do not establish client approval, delivery, an instruction to rebill, or an amount due; those require separate evidence), and draft-only customer invoices/credit notes with full provenance, overlap diagnostics, and exact EUR totals. Performs no writes.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"}},"required":["project"],"additionalProperties":false}"# },
     Tool { name: "erp_projects_list", description: "Read-only workspace overview of projects, unbilled billable hours, unbilled fixed quote lines (quoted fixed lines with no active uncredited draft, including Storno-released lines, offered for review only — client approval, delivery, rebilling instructions, and payment due require separate evidence), active drafts, credit notes, and workspace definite totals (excluding projects with open-world diagnostics, including merged overlapping drafts or credits, from definite sums). Performs no writes.", input_schema: r#"{"type":"object","properties":{"only_with_unbilled":{"type":"boolean","default":false},"customer_contains":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}"# },
+    Tool { name: "erp_document_render", description: "Render a strictly read-only Markdown or Typst preview of one native quote, draft-only invoice, or draft-only credit note directly from committed pile facts, with explicit draft/superseded banners and full provenance. Performs no writes and never assigns an official document number.", input_schema: r#"{"type":"object","properties":{"document":{"type":"string"},"format":{"type":"string","enum":["markdown","typst"],"default":"markdown"}},"required":["document"],"additionalProperties":false}"# },
 ];
 
 #[derive(Deserialize)]
@@ -251,6 +252,16 @@ struct ProjectsListReq {
     customer_contains: Option<String>,
     #[serde(default, deserialize_with = "present_string")]
     query: Option<String>,
+}
+fn default_markdown() -> DocumentFormat {
+    DocumentFormat::Markdown
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentRenderReq {
+    document: String,
+    #[serde(default = "default_markdown")]
+    format: DocumentFormat,
 }
 
 fn id(value: &str) -> Result<Id> {
@@ -479,6 +490,10 @@ impl Faculty for Erp {
                     })?,
                 )
             }
+            "erp_document_render" => {
+                let a: DocumentRenderReq = decode_arguments(arguments)?;
+                emit(out, self.billing.render_document(id(&a.document)?, a.format)?)
+            }
             _ => bail!("unknown ERP tool {name:?}"),
         }
     }
@@ -531,7 +546,7 @@ mod tests {
             Storage::shared_local("/not/a/pile".into(), Some("/not/a/key".into()))
                 .with_collections(Default::default()),
         );
-        assert_eq!(adapter.tools().len(), 14);
+        assert_eq!(adapter.tools().len(), 15);
         let mut discard = |_| Ok(());
         let mut out = Out::new(&mut discard);
         for (tool, body) in [
@@ -541,6 +556,10 @@ mod tests {
                 br#"{"project":"00000000000000000000000000000001"}"#.as_slice(),
             ),
             ("erp_projects_list", br#"{}"#.as_slice()),
+            (
+                "erp_document_render",
+                br#"{"document":"00000000000000000000000000000001"}"#.as_slice(),
+            ),
         ] {
             let error = adapter
                 .call(tool, Bytes::from(body.to_vec()), &mut out)
@@ -1080,5 +1099,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unbilled_only["matched_projects_count"], 0);
+
+        // 6. Render draft invoice and credit note through erp_document_render (Markdown default + Typst)
+        let rendered_md = call_json(
+            "erp_document_render",
+            serde_json::json!({ "document": draft2["draft"] }),
+        )
+        .unwrap();
+        assert_eq!(rendered_md["kind"], "invoice_draft");
+        assert_eq!(rendered_md["format"], "markdown");
+        assert_eq!(rendered_md["draft_only"], true);
+        assert!(rendered_md["content"].as_str().unwrap().contains("833.00 EUR"));
+        let rendered_typ = call_json(
+            "erp_document_render",
+            serde_json::json!({ "document": cn["credit_note"], "format": "typst" }),
+        )
+        .unwrap();
+        assert_eq!(rendered_typ["kind"], "credit_note_draft");
+        assert_eq!(rendered_typ["format"], "typst");
+        assert!(rendered_typ["content"].as_str().unwrap().contains("833.00 EUR"));
     }
 }

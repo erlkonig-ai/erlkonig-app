@@ -432,6 +432,28 @@ pub struct ProjectsOverview {
     pub projects: Vec<ProjectListRow>,
 }
 
+/// Output format for [`Billing::render_document`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentFormat {
+    Markdown,
+    Typst,
+}
+
+/// Deterministic strictly read-only draft preview of one native quote, invoice
+/// draft, or credit note draft rendered directly from committed pile facts.
+#[derive(Debug, Serialize)]
+pub struct RenderedDocument {
+    pub document: String,
+    pub kind: String,
+    pub project: String,
+    pub active: bool,
+    pub draft_only: bool,
+    pub official_number: Option<String>,
+    pub format: DocumentFormat,
+    pub content: String,
+}
+
 fn hex(id: Id) -> String {
     format!("{id:X}")
 }
@@ -1813,7 +1835,7 @@ fn read_draft_view(
                     facts,
                     reader,
                     lid,
-                    TextReadMode::Tolerant,
+                    mode,
                     diagnostics.as_deref_mut(),
                 )
             })
@@ -3239,6 +3261,587 @@ impl Billing {
             })
         })
     }
+
+    /// Render a strictly read-only, deterministic Markdown or Typst preview of
+    /// one native quote (`KIND_QUOTE`), draft-only invoice (`KIND_INVOICE_DRAFT`),
+    /// or draft-only credit note (`KIND_CREDIT_NOTE_DRAFT`). Refuses unknown,
+    /// ambiguous multi-kind, or incomplete/contradictory records loudly.
+    pub fn render_document(
+        &self,
+        document_id: Id,
+        format: DocumentFormat,
+    ) -> Result<RenderedDocument> {
+        self.with_view(false, |_, _, _, facts, reader| {
+            let is_quote = exists!(pattern!(facts, [{ document_id @ metadata::tag: KIND_QUOTE }]));
+            let is_draft = exists!(pattern!(facts, [{ document_id @ metadata::tag: KIND_INVOICE_DRAFT }]));
+            let is_credit = exists!(pattern!(facts, [{ document_id @ metadata::tag: KIND_CREDIT_NOTE_DRAFT }]));
+            let kind_count = (is_quote as u8) + (is_draft as u8) + (is_credit as u8);
+            ensure!(
+                kind_count > 0,
+                "unknown billing document {:X} (not a quote, invoice draft, or credit note draft)",
+                document_id
+            );
+            ensure!(
+                kind_count == 1,
+                "entity {:X} carries multiple billing document kinds (quote={}, invoice_draft={}, credit_note_draft={}); refusing ambiguous render",
+                document_id,
+                is_quote,
+                is_draft,
+                is_credit
+            );
+
+            let project_id = one_unique(
+                find!(p: Id, pattern!(facts, [{ document_id @ sales::project: ?p }])),
+                &format!("document {document_id:X} project"),
+            )?;
+            ensure!(
+                exists!(pattern!(facts, [{ project_id @ metadata::tag: KIND_PROJECT }])),
+                "document {:X} references unknown project {:X}",
+                document_id,
+                project_id
+            );
+
+            let proj_title = one_unique(
+                read_text_values(
+                    facts,
+                    reader,
+                    project_id,
+                    &metadata::name,
+                    TextReadMode::Strict,
+                    &format!("project {project_id:X} title"),
+                    None,
+                )?,
+                &format!("project {project_id:X} title"),
+            )?;
+            let proj_customer = one_unique(
+                read_text_values(
+                    facts,
+                    reader,
+                    project_id,
+                    &customer_label,
+                    TextReadMode::Strict,
+                    &format!("project {project_id:X} customer_label"),
+                    None,
+                )?,
+                &format!("project {project_id:X} customer_label"),
+            )?;
+            let proj_ref = optional_unique(
+                read_text_values(
+                    facts,
+                    reader,
+                    project_id,
+                    &project_ref,
+                    TextReadMode::Strict,
+                    &format!("project {project_id:X} project_ref"),
+                    None,
+                )?,
+                &format!("project {project_id:X} project_ref"),
+            )?;
+
+            let mut meta_rows: Vec<(String, String)> = Vec::new();
+            meta_rows.push(("Kunde / Customer".into(), proj_customer));
+            meta_rows.push(("Projekt / Project".into(), proj_title));
+            if let Some(pref) = proj_ref {
+                meta_rows.push(("Projekt-Nr. / Ref".into(), pref));
+            }
+
+            let (kind_str, heading, banner, active, lines, breakdown, net_eur, tax_eur, gross_eur, rounding_delta, variances, provenance) =
+                if is_quote {
+                    let qdate_vals: Result<Vec<_>> =
+                        find!(d: Inline<CivilDay>, pattern!(facts, [{ document_id @ civil_date: ?d }]))
+                            .map(|v| {
+                                CivilDate::try_from_inline(&v)
+                                    .map_err(|e| anyhow::anyhow!("decode quote {document_id:X} date: {e:?}"))
+                            })
+                            .collect();
+                    let qdate = one_unique(qdate_vals?, &format!("quote {document_id:X} date"))?;
+                    let label = optional_unique(
+                        read_text_values(
+                            facts,
+                            reader,
+                            document_id,
+                            &metadata::name,
+                            TextReadMode::Strict,
+                            &format!("quote {document_id:X} label"),
+                            None,
+                        )?,
+                        &format!("quote {document_id:X} label"),
+                    )?;
+                    let qlines = read_quote_lines(facts, reader, document_id, TextReadMode::Strict, None)?;
+                    let rate_nets: Vec<_> = qlines.iter().map(|l| (l.tax_rate, l.net_exact)).collect();
+                    let totals = compute_totals(&rate_nets)?;
+                    let active = !is_superseded(facts, document_id, KIND_QUOTE);
+                    if let Some(lbl) = label {
+                        meta_rows.push(("Bezeichnung / Label".into(), lbl));
+                    }
+                    meta_rows.push(("Datum / Date".into(), qdate.to_string()));
+                    let render_lines: Vec<RenderLine> = qlines
+                        .iter()
+                        .map(|l| {
+                            Ok(RenderLine {
+                                position: l.position,
+                                description: l.description.clone(),
+                                is_note: l.mode == BillingMode::Note,
+                                quantity: format_ratio(l.quantity),
+                                unit: l.unit.clone(),
+                                unit_price_eur: format_eur_exact(l.unit_price),
+                                discount_percent: format_percent(l.discount),
+                                tax_rate_percent: format_percent(l.tax_rate),
+                                net_eur: format_eur_cents(round_eur_cents(l.net_exact)?)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let prov = vec![
+                        ("Document ID".into(), hex(document_id)),
+                        ("Project ID".into(), hex(project_id)),
+                        ("Status".into(), if active { "active".into() } else { "superseded".into() }),
+                    ];
+                    (
+                        "quote",
+                        "ANGEBOT / QUOTE",
+                        "ENTWURF / DRAFT PREVIEW — keine offizielle Belegnummer / no official number",
+                        active,
+                        render_lines,
+                        totals.breakdown,
+                        format_eur_cents(totals.net_rounded)?,
+                        format_eur_cents(totals.tax_rounded)?,
+                        format_eur_cents(totals.gross_rounded)?,
+                        format_eur_exact(totals.rounding_delta),
+                        Vec::new(),
+                        prov,
+                    )
+                } else if is_draft {
+                    let view = read_draft_view(
+                        facts,
+                        reader,
+                        document_id,
+                        project_id,
+                        &[],
+                        &BTreeMap::new(),
+                        TextReadMode::Strict,
+                        None,
+                    )?;
+                    if let Some(lbl) = view.draft_label.clone() {
+                        meta_rows.push(("Entwurfsbezeichnung / Label".into(), lbl));
+                    }
+                    meta_rows.push(("Datum / Date".into(), view.draft_date.clone()));
+                    if let Some(sq) = view.source_quote.clone() {
+                        meta_rows.push(("Quellangebot / Source Quote".into(), sq));
+                    }
+                    let render_lines: Vec<RenderLine> = view
+                        .lines
+                        .iter()
+                        .map(|l| RenderLine {
+                            position: l.position,
+                            description: l.description.clone(),
+                            is_note: l.billing_mode == BillingMode::Note,
+                            quantity: l.quantity.clone(),
+                            unit: l.unit.clone(),
+                            unit_price_eur: l.unit_price_eur.clone(),
+                            discount_percent: l.discount_percent.clone(),
+                            tax_rate_percent: l.tax_rate_percent.clone(),
+                            net_eur: l.net_eur.clone(),
+                        })
+                        .collect();
+                    let mut prov = vec![
+                        ("Document ID".into(), view.draft.clone()),
+                        ("Project ID".into(), view.project.clone()),
+                        ("Status".into(), if view.active { "active".into() } else { "superseded".into() }),
+                    ];
+                    if let Some(sq) = view.source_quote.clone() {
+                        prov.push(("Source Quote ID".into(), sq));
+                    }
+                    (
+                        "invoice_draft",
+                        "RECHNUNGSENTWURF / INVOICE DRAFT",
+                        "ENTWURF — KEINE OFFIZIELLE RECHNUNGSNUMMER / DRAFT ONLY — NO OFFICIAL NUMBER",
+                        view.active,
+                        render_lines,
+                        view.tax_breakdown,
+                        view.net_eur,
+                        view.tax_eur,
+                        view.gross_eur,
+                        view.rounding_delta_eur,
+                        view.quote_variances,
+                        prov,
+                    )
+                } else {
+                    let view = read_credit_note_view(
+                        facts,
+                        reader,
+                        document_id,
+                        project_id,
+                        TextReadMode::Strict,
+                        None,
+                    )?;
+                    if let Some(lbl) = view.credit_label.clone() {
+                        meta_rows.push(("Entwurfsbezeichnung / Label".into(), lbl));
+                    }
+                    meta_rows.push(("Datum / Date".into(), view.credit_date.clone()));
+                    meta_rows.push(("Quellrechnung / Source Draft".into(), view.source_draft.clone()));
+                    meta_rows.push(("Grund / Reason".into(), view.reason.clone()));
+                    let render_lines: Vec<RenderLine> = view
+                        .lines
+                        .iter()
+                        .map(|l| RenderLine {
+                            position: l.position,
+                            description: l.description.clone(),
+                            is_note: l.billing_mode == BillingMode::Note,
+                            quantity: l.quantity.clone(),
+                            unit: l.unit.clone(),
+                            unit_price_eur: l.unit_price_eur.clone(),
+                            discount_percent: l.discount_percent.clone(),
+                            tax_rate_percent: l.tax_rate_percent.clone(),
+                            net_eur: l.net_eur.clone(),
+                        })
+                        .collect();
+                    let prov = vec![
+                        ("Document ID".into(), view.credit_note.clone()),
+                        ("Project ID".into(), view.project.clone()),
+                        ("Source Invoice Draft ID".into(), view.source_draft.clone()),
+                        ("Status".into(), if view.active { "active".into() } else { "superseded".into() }),
+                    ];
+                    (
+                        "credit_note_draft",
+                        "GUTSCHRIFTSENTWURF (STORNO) / CREDIT NOTE DRAFT",
+                        "ENTWURF — KEINE OFFIZIELLE GUTSCHRIFTSNUMMER / DRAFT ONLY — NO OFFICIAL NUMBER",
+                        view.active,
+                        render_lines,
+                        view.tax_breakdown,
+                        view.credited_net_eur,
+                        view.credited_tax_eur,
+                        view.credited_gross_eur,
+                        view.rounding_delta_eur,
+                        Vec::new(),
+                        prov,
+                    )
+                };
+
+            let model = RenderModel {
+                heading,
+                banner,
+                superseded: !active,
+                meta_rows,
+                lines,
+                breakdown,
+                net_eur,
+                tax_eur,
+                gross_eur,
+                rounding_delta,
+                variances,
+                provenance,
+            };
+            let content = match format {
+                DocumentFormat::Markdown => render_markdown(&model),
+                DocumentFormat::Typst => render_typst(&model),
+            };
+            Ok(RenderedDocument {
+                document: hex(document_id),
+                kind: kind_str.to_owned(),
+                project: hex(project_id),
+                active,
+                draft_only: true,
+                official_number: None,
+                format,
+                content,
+            })
+        })
+    }
+}
+
+struct RenderLine {
+    position: i128,
+    description: String,
+    is_note: bool,
+    quantity: String,
+    unit: String,
+    unit_price_eur: String,
+    discount_percent: String,
+    tax_rate_percent: String,
+    net_eur: String,
+}
+
+struct RenderModel<'a> {
+    heading: &'a str,
+    banner: &'a str,
+    superseded: bool,
+    meta_rows: Vec<(String, String)>,
+    lines: Vec<RenderLine>,
+    breakdown: Vec<TaxBreakdown>,
+    net_eur: String,
+    tax_eur: String,
+    gross_eur: String,
+    rounding_delta: String,
+    variances: Vec<QuoteVariance>,
+    provenance: Vec<(String, String)>,
+}
+
+fn escape_md_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '*' | '_' | '`' | '~' | '[' | ']' | '(' | ')' | '<' | '>' | '|' | '!'
+            | '#' | '&' | '+' | '=' | '{' | '}' | ':' | '@' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn format_md_note_cell(s: &str) -> String {
+    let flat: String = s
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .collect();
+    let core = flat.trim_matches(|c| c == ' ' || c == '\t');
+    if core.is_empty() {
+        return escape_md_text(&flat);
+    }
+    format!("*{}*", escape_md_text(core))
+}
+
+fn escape_md_code_span(s: &str) -> String {
+    s.chars()
+        .map(|ch| if matches!(ch, '\r' | '\n' | '`') { ' ' } else { ch })
+        .collect()
+}
+
+fn escape_typst_content(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' | '#' | '[' | ']' | '*' | '_' | '$' | '<' | '>' | '@' | '`' | '~' | '=' | '/' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\r' | '\n' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn render_markdown(m: &RenderModel<'_>) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "# {}", m.heading);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "> **{}**", m.banner);
+    if m.superseded {
+        let _ = writeln!(
+            out,
+            "> **ÜBERHOLT / SUPERSEDED — dieser Beleg wurde durch eine neuere Revision ersetzt**"
+        );
+    }
+    let _ = writeln!(out);
+    for (k, v) in &m.meta_rows {
+        let _ = writeln!(out, "- **{}:** {}", escape_md_text(k), escape_md_text(v));
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Positionen / Line Items");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "| Pos | Beschreibung | Menge | Einheit | Einzelpreis | Rabatt % | MwSt % | Netto |"
+    );
+    let _ = writeln!(out, "|---:|---|---:|---|---:|---:|---:|---:|");
+    for l in &m.lines {
+        if l.is_note {
+            let _ = writeln!(
+                out,
+                "| {} | {} | — | — | — | — | — | — |",
+                l.position,
+                format_md_note_cell(&l.description)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} | {} | {} |",
+                l.position,
+                escape_md_text(&l.description),
+                escape_md_text(&l.quantity),
+                escape_md_text(&l.unit),
+                escape_md_text(&l.unit_price_eur),
+                escape_md_text(&l.discount_percent),
+                escape_md_text(&l.tax_rate_percent),
+                escape_md_text(&l.net_eur),
+            );
+        }
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Summen & MwSt / Totals & VAT Breakdown");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "| MwSt % | Netto | MwSt |");
+    let _ = writeln!(out, "|---:|---:|---:|");
+    for b in &m.breakdown {
+        let _ = writeln!(
+            out,
+            "| {}% | {} | {} |",
+            escape_md_text(&b.tax_rate_percent),
+            escape_md_text(&b.net_eur),
+            escape_md_text(&b.tax_eur),
+        );
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- **Netto / Net:** {}", m.net_eur);
+    let _ = writeln!(out, "- **MwSt / VAT:** {}", m.tax_eur);
+    let _ = writeln!(out, "- **Brutto / Gross:** {}", m.gross_eur);
+    if m.rounding_delta != "0 EUR" && m.rounding_delta != "0.00 EUR" {
+        let _ = writeln!(out, "- **Rundungsdifferenz / Rounding Delta:** {}", m.rounding_delta);
+    }
+    if !m.variances.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Angebotsabweichung / Quote Variance");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "| Beschreibung | Geplant (Std.) | Entwurf (Std.) | Differenz (Std.) | Angebot Netto | Entwurf Netto |"
+        );
+        let _ = writeln!(out, "|---|---:|---:|---:|---:|---:|");
+        for v in &m.variances {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} |",
+                escape_md_text(&v.description),
+                escape_md_text(&v.planned_hours),
+                escape_md_text(&v.draft_hours),
+                escape_md_text(&v.variance_hours),
+                escape_md_text(&v.quoted_net_eur),
+                escape_md_text(&v.draft_net_eur),
+            );
+        }
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Provenance");
+    let _ = writeln!(out);
+    for (k, v) in &m.provenance {
+        let _ = writeln!(out, "- **{}:** `{}`", escape_md_text(k), escape_md_code_span(v));
+    }
+    out
+}
+
+fn render_typst(m: &RenderModel<'_>) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "= {}", escape_typst_content(m.heading));
+    let _ = writeln!(out);
+    let _ = writeln!(out, "*{}*", escape_typst_content(m.banner));
+    if m.superseded {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "*ÜBERHOLT / SUPERSEDED — dieser Beleg wurde durch eine neuere Revision ersetzt*"
+        );
+    }
+    let _ = writeln!(out);
+    for (k, v) in &m.meta_rows {
+        let _ = writeln!(
+            out,
+            "- *{}:* {}",
+            escape_typst_content(k),
+            escape_typst_content(v)
+        );
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "== Positionen / Line Items");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "#table(");
+    let _ = writeln!(out, "  columns: 8,");
+    let _ = writeln!(
+        out,
+        "  table.header([Pos], [Beschreibung], [Menge], [Einheit], [Einzelpreis], [Rabatt %], [MwSt %], [Netto]),"
+    );
+    for l in &m.lines {
+        if l.is_note {
+            let _ = writeln!(
+                out,
+                "  [{}], [_{}_], [—], [—], [—], [—], [—], [—],",
+                l.position,
+                escape_typst_content(&l.description),
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  [{}], [{}], [{}], [{}], [{}], [{}], [{}], [{}],",
+                l.position,
+                escape_typst_content(&l.description),
+                escape_typst_content(&l.quantity),
+                escape_typst_content(&l.unit),
+                escape_typst_content(&l.unit_price_eur),
+                escape_typst_content(&l.discount_percent),
+                escape_typst_content(&l.tax_rate_percent),
+                escape_typst_content(&l.net_eur),
+            );
+        }
+    }
+    let _ = writeln!(out, ")");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "== Summen & MwSt / Totals & VAT Breakdown");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "#table(");
+    let _ = writeln!(out, "  columns: 3,");
+    let _ = writeln!(out, "  table.header([MwSt %], [Netto], [MwSt]),");
+    for b in &m.breakdown {
+        let _ = writeln!(
+            out,
+            "  [{}%], [{}], [{}],",
+            escape_typst_content(&b.tax_rate_percent),
+            escape_typst_content(&b.net_eur),
+            escape_typst_content(&b.tax_eur),
+        );
+    }
+    let _ = writeln!(out, ")");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- *Netto / Net:* {}", escape_typst_content(&m.net_eur));
+    let _ = writeln!(out, "- *MwSt / VAT:* {}", escape_typst_content(&m.tax_eur));
+    let _ = writeln!(out, "- *Brutto / Gross:* {}", escape_typst_content(&m.gross_eur));
+    if m.rounding_delta != "0 EUR" && m.rounding_delta != "0.00 EUR" {
+        let _ = writeln!(
+            out,
+            "- *Rundungsdifferenz / Rounding Delta:* {}",
+            escape_typst_content(&m.rounding_delta)
+        );
+    }
+    if !m.variances.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "== Angebotsabweichung / Quote Variance");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "#table(");
+        let _ = writeln!(out, "  columns: 6,");
+        let _ = writeln!(
+            out,
+            "  table.header([Beschreibung], [Geplant], [Entwurf], [Differenz], [Angebot Netto], [Entwurf Netto]),"
+        );
+        for v in &m.variances {
+            let _ = writeln!(
+                out,
+                "  [{}], [{}], [{}], [{}], [{}], [{}],",
+                escape_typst_content(&v.description),
+                escape_typst_content(&v.planned_hours),
+                escape_typst_content(&v.draft_hours),
+                escape_typst_content(&v.variance_hours),
+                escape_typst_content(&v.quoted_net_eur),
+                escape_typst_content(&v.draft_net_eur),
+            );
+        }
+        let _ = writeln!(out, ")");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "== Provenance");
+    let _ = writeln!(out);
+    for (k, v) in &m.provenance {
+        let _ = writeln!(
+            out,
+            "- *{}:* #raw({:?})",
+            escape_typst_content(k),
+            v
+        );
+    }
+    out
 }
 
 struct ProjectComputed {
