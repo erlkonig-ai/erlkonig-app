@@ -1040,19 +1040,40 @@ mod tests {
         .expect("re-billing after full Storno must succeed");
         assert_eq!(draft2["gross_eur"], "833.00 EUR");
 
-        // 4. Summary shows both drafts, the credit note, and net_after_credits_eur = 700.00 EUR.
+        // 4. Summary shows both drafts, the credit note, net_after_credits_eur = 700.00 EUR, and unbilled_fixed_scope.
         let summary = call_json("erp_project_summary", serde_json::json!({ "project": pid })).unwrap();
         assert_eq!(summary["credit_notes"].as_array().unwrap().len(), 1);
         assert_eq!(summary["net_after_credits_eur"], "700.00 EUR");
         assert_eq!(summary["unbilled_fixed_net_eur"], "0.00 EUR");
+        let summary_scope = summary["unbilled_fixed_scope"].as_str().unwrap_or("");
+        assert!(
+            summary_scope.contains("approval") && summary_scope.contains("delivery") && summary_scope.contains("Storno"),
+            "erp_project_summary response must surface unbilled_fixed_scope: {summary_scope:?}"
+        );
 
-        // 5. Workspace project overview via erp_projects_list sees this project and respects only_with_unbilled.
+        // 5. Workspace project overview via erp_projects_list sees this project, respects only_with_unbilled, and surfaces scope.
         let overview = call_json("erp_projects_list", serde_json::json!({})).unwrap();
         assert_eq!(overview["total_projects_in_workspace"], 1);
         assert_eq!(overview["matched_projects_count"], 1);
         assert_eq!(overview["definite_projects_count"], 1);
         assert_eq!(overview["definite_net_after_credits_eur"], "700.00 EUR");
         assert_eq!(overview["definite_unbilled_fixed_net_eur"], "0.00 EUR");
+        let overview_scope = overview["unbilled_fixed_scope"].as_str().unwrap_or("");
+        assert!(
+            overview_scope.contains("approval") && overview_scope.contains("delivery") && overview_scope.contains("Storno"),
+            "erp_projects_list response must surface unbilled_fixed_scope: {overview_scope:?}"
+        );
+        for tool_name in ["erp_project_summary", "erp_projects_list"] {
+            let desc = TOOLS
+                .iter()
+                .find(|t| t.name == tool_name)
+                .unwrap()
+                .description;
+            assert!(
+                desc.contains("approval") && desc.contains("delivery") && desc.contains("separate evidence"),
+                "{tool_name} description must carry a7985b83 scope: {desc}"
+            );
+        }
         let unbilled_only = call_json(
             "erp_projects_list",
             serde_json::json!({ "only_with_unbilled": true }),

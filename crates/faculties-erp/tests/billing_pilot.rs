@@ -3884,3 +3884,346 @@ fn billing_slice4_workspace_projects_list_unbilled_fixed_storno_and_open_world_i
         })
         .is_err());
 }
+
+#[test]
+fn slice4_merged_peer_overlaps_and_unbilled_fixed_scope() {
+    use std::io::Write;
+
+    let merge_piles = |dst: &std::path::Path, src: &std::path::Path| {
+        let bytes = fs::read(src).unwrap();
+        let mut f = fs::OpenOptions::new().append(true).open(dst).unwrap();
+        f.write_all(&bytes).unwrap();
+    };
+    let clone_peer = |h: &Harness, name: &str| -> (std::path::PathBuf, Billing) {
+        let p2 = h._dir.path().join(name);
+        fs::copy(&h.pile, &p2).unwrap();
+        let key = h._dir.path().join("erp.key");
+        let routes = h.storage.collection_routes().unwrap().clone();
+        let storage = Storage::shared_local(p2.clone(), Some(key)).with_collections(routes);
+        (p2, Billing::with_storage(storage))
+    };
+
+    let actor = genid().id;
+    let worker = genid().id;
+
+    // Case A: Two independent peers each draft the same €100 fixed quote line before syncing.
+    let h_fixed = Harness::new();
+    let pa = h_fixed
+        .billing
+        .add_project(NewProject {
+            title: "Merged Fixed Overlap".into(),
+            customer_label: "Peer A/B GmbH".into(),
+            customer: None,
+            project_ref: Some("P-OVERLAP-FIX".into()),
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let pa_id = id_from_hex(&pa.project);
+    let qa = h_fixed
+        .billing
+        .add_quote(NewQuote {
+            project: pa_id,
+            quote_date: "2026-11-01".into(),
+            label: Some("AN-FIX-1".into()),
+            lines: vec![NewQuoteLine {
+                description: "Fixed Deliverable".into(),
+                billing_mode: BillingMode::Fixed,
+                quantity: "1".into(),
+                unit: "pauschal".into(),
+                unit_price_eur: "100.00".into(),
+                tax_rate_percent: "19".into(),
+                discount_percent: None,
+            }],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let qa_id = id_from_hex(&qa.quote);
+    let ql_a = qa.lines[0].id.clone();
+
+    let (peer2_fixed_pile, peer2_fixed) = clone_peer(&h_fixed, "peer2-fixed.pile");
+    let d1 = h_fixed
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pa_id,
+            draft_date: "2026-11-05".into(),
+            draft_label: Some("RE-Peer1".into()),
+            quote: Some(qa_id),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let d2 = peer2_fixed
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pa_id,
+            draft_date: "2026-11-05".into(),
+            draft_label: Some("RE-Peer2".into()),
+            quote: Some(qa_id),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    merge_piles(&h_fixed.pile, &peer2_fixed_pile);
+
+    let sum_a = h_fixed.billing.project_summary(pa_id).unwrap();
+    assert!(
+        sum_a.unbilled_fixed_scope.contains("approval")
+            && sum_a.unbilled_fixed_scope.contains("delivery")
+            && sum_a.unbilled_fixed_scope.contains("Storno"),
+        "ProjectSummary must expose unbilled_fixed_scope: {:?}",
+        sum_a.unbilled_fixed_scope
+    );
+    assert!(
+        sum_a.diagnostics.iter().any(|d| d.contains(&ql_a) && d.contains(&d1.draft) && d.contains(&d2.draft)),
+        "merged duplicate fixed-line drafts must emit a diagnostic naming quote line and both drafts, got: {:?}",
+        sum_a.diagnostics
+    );
+    let ov_a = h_fixed.billing.list_projects(ProjectsFilter::default()).unwrap();
+    assert!(
+        ov_a.unbilled_fixed_scope.contains("approval")
+            && ov_a.unbilled_fixed_scope.contains("delivery")
+            && ov_a.unbilled_fixed_scope.contains("Storno"),
+        "ProjectsOverview must expose unbilled_fixed_scope: {:?}",
+        ov_a.unbilled_fixed_scope
+    );
+    assert_eq!(ov_a.definite_projects_count, 0);
+    assert_eq!(ov_a.projects_with_diagnostics_count, 1);
+    assert_eq!(ov_a.definite_active_drafts_net_eur, "0.00 EUR");
+    let ov_a_unbilled = h_fixed
+        .billing
+        .list_projects(ProjectsFilter {
+            only_with_unbilled: true,
+            customer_contains: None,
+            query: None,
+        })
+        .unwrap();
+    assert_eq!(ov_a_unbilled.excluded_projects_with_diagnostics, vec![pa.project.clone()]);
+
+    // Crediting d2 resolves the fixed-line overlap and restores definite totals (€100 net after credits).
+    h_fixed
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pa_id,
+            source_draft: id_from_hex(&d2.draft),
+            credit_date: "2026-11-06".into(),
+            credit_label: Some("GS-Resolve-Dup".into()),
+            reason: "Duplicate peer draft cancelled".into(),
+            draft_lines: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let ov_a_resolved = h_fixed.billing.list_projects(ProjectsFilter::default()).unwrap();
+    assert_eq!(ov_a_resolved.definite_projects_count, 1);
+    assert_eq!(ov_a_resolved.projects_with_diagnostics_count, 0);
+    assert_eq!(ov_a_resolved.definite_net_after_credits_eur, "100.00 EUR");
+
+    // Case B: Two independent peers each credit the same €100 source invoice draft line before syncing.
+    let h_cred = Harness::new();
+    let pb = h_cred
+        .billing
+        .add_project(NewProject {
+            title: "Merged Credit Overlap".into(),
+            customer_label: "Peer Credit GmbH".into(),
+            customer: None,
+            project_ref: Some("P-OVERLAP-CN".into()),
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let pb_id = id_from_hex(&pb.project);
+    let qb = h_cred
+        .billing
+        .add_quote(NewQuote {
+            project: pb_id,
+            quote_date: "2026-11-01".into(),
+            label: Some("AN-CN-1".into()),
+            lines: vec![NewQuoteLine {
+                description: "Fixed Item".into(),
+                billing_mode: BillingMode::Fixed,
+                quantity: "1".into(),
+                unit: "pauschal".into(),
+                unit_price_eur: "100.00".into(),
+                tax_rate_percent: "19".into(),
+                discount_percent: None,
+            }],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let db = h_cred
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pb_id,
+            draft_date: "2026-11-05".into(),
+            draft_label: Some("RE-CN-1".into()),
+            quote: Some(id_from_hex(&qb.quote)),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let db_id = id_from_hex(&db.draft);
+    let dl_b = db.lines[0].id.clone();
+
+    let (peer2_cred_pile, peer2_cred) = clone_peer(&h_cred, "peer2-cred.pile");
+    let cn1 = h_cred
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pb_id,
+            source_draft: db_id,
+            credit_date: "2026-11-06".into(),
+            credit_label: Some("GS-Peer1".into()),
+            reason: "Peer 1 Storno".into(),
+            draft_lines: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let cn2 = peer2_cred
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pb_id,
+            source_draft: db_id,
+            credit_date: "2026-11-06".into(),
+            credit_label: Some("GS-Peer2".into()),
+            reason: "Peer 2 Storno".into(),
+            draft_lines: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    merge_piles(&h_cred.pile, &peer2_cred_pile);
+
+    let sum_b = h_cred.billing.project_summary(pb_id).unwrap();
+    assert!(
+        sum_b.diagnostics.iter().any(|d| d.contains(&dl_b) && d.contains(&cn1.credit_note) && d.contains(&cn2.credit_note)),
+        "merged duplicate credit notes must emit a diagnostic naming source draft line and both credit notes, got: {:?}",
+        sum_b.diagnostics
+    );
+    let ov_b = h_cred.billing.list_projects(ProjectsFilter::default()).unwrap();
+    assert_eq!(ov_b.definite_projects_count, 0);
+    assert_eq!(ov_b.projects_with_diagnostics_count, 1);
+    assert_eq!(ov_b.definite_active_credits_net_eur, "0.00 EUR");
+    assert_eq!(ov_b.definite_net_after_credits_eur, "0.00 EUR");
+    assert_eq!(ov_b.definite_unbilled_fixed_net_eur, "0.00 EUR");
+
+    // Jointly superseding both duplicate credit notes into one resolves the overlap cleanly.
+    h_cred
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pb_id,
+            source_draft: db_id,
+            credit_date: "2026-11-07".into(),
+            credit_label: Some("GS-Reconciled".into()),
+            reason: "Reconciled single Storno".into(),
+            draft_lines: None,
+            actor,
+            supersedes: vec![id_from_hex(&cn1.credit_note), id_from_hex(&cn2.credit_note)],
+        })
+        .unwrap();
+    let ov_b_resolved = h_cred.billing.list_projects(ProjectsFilter::default()).unwrap();
+    assert_eq!(ov_b_resolved.definite_projects_count, 1);
+    assert_eq!(ov_b_resolved.projects_with_diagnostics_count, 0);
+    assert_eq!(ov_b_resolved.definite_active_credits_net_eur, "100.00 EUR");
+    assert_eq!(ov_b_resolved.definite_net_after_credits_eur, "0.00 EUR");
+    assert_eq!(ov_b_resolved.definite_unbilled_fixed_net_eur, "100.00 EUR");
+
+    // Case C: Two independent peers each draft the same active billable time entry before syncing.
+    let h_time = Harness::new();
+    let pc = h_time
+        .billing
+        .add_project(NewProject {
+            title: "Merged Time Overlap".into(),
+            customer_label: "Peer Time GmbH".into(),
+            customer: None,
+            project_ref: Some("P-OVERLAP-TM".into()),
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let pc_id = id_from_hex(&pc.project);
+    let tc = h_time
+        .billing
+        .add_time(NewTimeEntry {
+            project: pc_id,
+            quote_line: None,
+            service_date: "2026-11-02".into(),
+            hours: "2".into(),
+            billable: true,
+            hourly_rate_eur: Some("100.00".into()),
+            performer: worker,
+            note: "Workshop".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let tc_id = id_from_hex(&tc.time_entry);
+
+    let (peer2_time_pile, peer2_time) = clone_peer(&h_time, "peer2-time.pile");
+    let dt1 = h_time
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pc_id,
+            draft_date: "2026-11-05".into(),
+            draft_label: Some("RE-TM-1".into()),
+            quote: None,
+            include_fixed_quote_lines: false,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![tc_id]),
+            default_tax_rate_percent: Some("19".into()),
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let dt2 = peer2_time
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pc_id,
+            draft_date: "2026-11-05".into(),
+            draft_label: Some("RE-TM-2".into()),
+            quote: None,
+            include_fixed_quote_lines: false,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![tc_id]),
+            default_tax_rate_percent: Some("19".into()),
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    merge_piles(&h_time.pile, &peer2_time_pile);
+
+    let sum_c = h_time.billing.project_summary(pc_id).unwrap();
+    assert!(
+        sum_c.diagnostics.iter().any(|d| d.contains(&tc.time_entry) && d.contains(&dt1.draft) && d.contains(&dt2.draft)),
+        "merged duplicate time-entry drafts must emit a diagnostic naming time entry and both drafts, got: {:?}",
+        sum_c.diagnostics
+    );
+    let ov_c = h_time.billing.list_projects(ProjectsFilter::default()).unwrap();
+    assert_eq!(ov_c.definite_projects_count, 0);
+    assert_eq!(ov_c.projects_with_diagnostics_count, 1);
+    assert_eq!(ov_c.definite_active_drafts_net_eur, "0.00 EUR");
+}
