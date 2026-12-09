@@ -27,6 +27,8 @@ pub const KIND_DRAFT_LINE: Id = id_hex!("975A757B1FC11F9B445A445CFD2F7748");
 pub const BILLING_FIXED: Id = id_hex!("07120864922888EB58060B10015357A4");
 /// Quote position billed from actual billable booked time entries (Nach Aufwand).
 pub const BILLING_TIME_AND_MATERIALS: Id = id_hex!("50A0EE87C129D14A1BCFB644EF586DC8");
+/// Non-priced descriptive/heading/section quote line (quantity 0, price 0; minted 2026-12-09).
+pub const BILLING_NOTE: Id = id_hex!("6E8829260EFC3C6F6FB32BF8CE6320C7");
 
 attributes! {
     /// Human-readable customer label when no opaque party entity ID is supplied.
@@ -37,7 +39,7 @@ attributes! {
     "33895629C22A30858B501CC8FD12FAF5" as pub civil_date: CivilDay;
     /// Exact [`KIND_QUOTE_LINE`] referenced by a booked time record or draft line.
     "154285CE94A8D717BB279697B942DC30" as pub quote_line: inlineencodings::GenId;
-    /// Billing mode on a quote or draft line ([`BILLING_FIXED`] or [`BILLING_TIME_AND_MATERIALS`]).
+    /// Billing mode on a quote or draft line ([`BILLING_FIXED`], [`BILLING_TIME_AND_MATERIALS`], or [`BILLING_NOTE`]).
     "611A41DCC40F81F88E64C0408B35CE35" as pub billing_mode: inlineencodings::GenId;
     /// Unit wording on a quote or draft line (e.g. `"Std."`, `"Pauschal"`).
     "909F0A47C6D39ACA2773C77A4B43D010" as pub unit_label: inlineencodings::Handle<blobencodings::UTF8String>;

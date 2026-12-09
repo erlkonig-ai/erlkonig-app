@@ -50,6 +50,7 @@ pub struct Billing {
 pub enum BillingMode {
     Fixed,
     TimeAndMaterials,
+    Note,
 }
 
 impl BillingMode {
@@ -57,6 +58,7 @@ impl BillingMode {
         match self {
             Self::Fixed => BILLING_FIXED,
             Self::TimeAndMaterials => BILLING_TIME_AND_MATERIALS,
+            Self::Note => BILLING_NOTE,
         }
     }
 
@@ -65,6 +67,8 @@ impl BillingMode {
             Ok(Self::Fixed)
         } else if id == BILLING_TIME_AND_MATERIALS {
             Ok(Self::TimeAndMaterials)
+        } else if id == BILLING_NOTE {
+            Ok(Self::Note)
         } else {
             bail!("unknown billing mode entity {id:X}");
         }
@@ -132,6 +136,9 @@ pub struct NewInvoiceDraft {
     pub draft_label: Option<String>,
     pub quote: Option<Id>,
     pub include_fixed_quote_lines: bool,
+    /// When `Some`, bills exactly these `BILLING_FIXED` quote lines from `quote`
+    /// (mutually exclusive with `include_fixed_quote_lines=true`; requires `quote: Some`).
+    pub fixed_quote_lines: Option<Vec<Id>>,
     /// When `None`, includes all active non-superseded billable time entries on
     /// `project` not already referenced by an active non-superseded draft.
     /// When `Some`, includes exactly the specified time entries.
@@ -139,6 +146,10 @@ pub struct NewInvoiceDraft {
     /// Explicit VAT percentage for billable time entries not linked to a quote
     /// line. Never defaulted silently.
     pub default_tax_rate_percent: Option<String>,
+    /// Optional explicit VAT percentage overriding every line of this draft
+    /// (e.g. billing a net-only 0% quote at 19% VAT without mutating the quote).
+    /// Mutually exclusive with `default_tax_rate_percent`.
+    pub tax_rate_override_percent: Option<String>,
     pub actor: Id,
     pub supersedes: Vec<Id>,
 }
@@ -853,18 +864,18 @@ fn is_hourly_unit(unit: &str) -> bool {
     )
 }
 
-/// Connected component of `start` under `metadata::supersedes` among entities of `kind`.
-fn supersedes_lineage(facts: &TribleSet, start: Id, kind: Id) -> BTreeSet<Id> {
+/// Connected component of `start` under `metadata::supersedes` edges.
+///
+/// Traverses untagged predecessors as well so partial imports whose shared
+/// predecessor lacks its `kind` tag still group sibling tips into one lineage.
+fn supersedes_lineage(facts: &TribleSet, start: Id, _kind: Id) -> BTreeSet<Id> {
     let mut visited = BTreeSet::new();
     let mut queue = vec![start];
     visited.insert(start);
     while let Some(cur) = queue.pop() {
         for prev in find!(
             p: Id,
-            pattern!(facts, [
-                { cur @ metadata::tag: kind, metadata::supersedes: ?p },
-                { ?p @ metadata::tag: kind },
-            ])
+            pattern!(facts, [{ cur @ metadata::supersedes: ?p }])
         ) {
             if visited.insert(prev) {
                 queue.push(prev);
@@ -872,9 +883,7 @@ fn supersedes_lineage(facts: &TribleSet, start: Id, kind: Id) -> BTreeSet<Id> {
         }
         for next in find!(
             n: Id,
-            pattern!(facts, [
-                { ?n @ metadata::tag: kind, metadata::supersedes: cur },
-            ])
+            pattern!(facts, [{ ?n @ metadata::supersedes: cur }])
         ) {
             if visited.insert(next) {
                 queue.push(next);
@@ -918,9 +927,9 @@ fn active_drafts_referencing_fixed_quotes(
     facts: &TribleSet,
     project_id: Id,
     ignored_drafts: &BTreeSet<Id>,
-) -> (BTreeMap<Id, Vec<Id>>, BTreeMap<Id, Vec<Id>>) {
+) -> (BTreeMap<Id, Vec<Id>>, BTreeMap<Id, Vec<(Id, Id)>>) {
     let mut by_line: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
-    let mut by_quote: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    let mut by_quote: BTreeMap<Id, Vec<(Id, Id)>> = BTreeMap::new();
     let drafts: Vec<Id> = find!(
         d: Id,
         pattern!(facts, [{ ?d @ metadata::tag: KIND_INVOICE_DRAFT, sales::project: project_id }])
@@ -943,8 +952,9 @@ fn active_drafts_referencing_fixed_quotes(
             for qid in find!(q: Id, pattern!(facts, [{ ql @ metadata::tag: KIND_QUOTE_LINE, line::document: ?q }])) {
                 for qmember in supersedes_lineage(facts, qid, KIND_QUOTE) {
                     let qentry = by_quote.entry(qmember).or_default();
-                    if !qentry.contains(&d) {
-                        qentry.push(d);
+                    let pair = (qid, d);
+                    if !qentry.contains(&pair) {
+                        qentry.push(pair);
                     }
                 }
             }
@@ -1117,8 +1127,33 @@ fn read_draft_view(
 
     let mut quote_variances = Vec::new();
     if let Some(qid) = src_quote {
-        match read_quote_lines(facts, reader, qid, mode, diagnostics.as_deref_mut()) {
-            Ok(qlines) => {
+        // Only inspect TimeAndMaterials quote lines for informational variance so an
+        // unavailable blob on an unused Fixed or Note sibling line never breaks reading
+        // a draft whose billed lines are all valid.
+        let mut tm_lids: Vec<Id> = find!(
+            lid: Id,
+            pattern!(facts, [
+                { ?lid @ metadata::tag: KIND_QUOTE_LINE, line::document: qid, billing_mode: BILLING_TIME_AND_MATERIALS }
+            ])
+        )
+        .collect();
+        tm_lids.sort();
+        tm_lids.dedup();
+        let tm_res: Result<Vec<StoredQuoteLine>> = tm_lids
+            .into_iter()
+            .map(|lid| {
+                read_quote_line(
+                    facts,
+                    reader,
+                    lid,
+                    TextReadMode::Tolerant,
+                    diagnostics.as_deref_mut(),
+                )
+            })
+            .collect();
+        match tm_res {
+            Ok(mut qlines) => {
+                qlines.sort_by_key(|l| (l.position, l.id));
                 let mut billed_by_qline: BTreeMap<Id, (Ratio<i128>, Amount<Euro>)> =
                     BTreeMap::new();
                 for (_, _, _, qline, qty, net_rounded) in &raw_lines {
@@ -1297,27 +1332,63 @@ impl Billing {
                 !l.description.trim().is_empty(),
                 "quote line {pos} description must not be empty"
             );
-            ensure!(
-                !l.unit.trim().is_empty(),
-                "quote line {pos} unit must not be empty"
-            );
             let qty = parse_rational(&l.quantity)
                 .with_context(|| format!("quote line {pos} quantity"))?;
-            ensure!(
-                qty > Ratio::from_integer(0),
-                "quote line {pos} quantity must be positive"
-            );
             let unit_price = parse_eur(&l.unit_price_eur)
                 .with_context(|| format!("quote line {pos} unit_price_eur"))?;
-            ensure!(
-                unit_price.ratio() >= Ratio::from_integer(0),
-                "quote line {pos} unit_price_eur must not be negative"
-            );
             let tr = parse_percent_proportion(&l.tax_rate_percent, "tax_rate_percent")?;
             let disc = match l.discount_percent.as_deref() {
                 Some(d) => parse_percent_proportion(d, "discount_percent")?,
                 None => Ratio::from_integer(0),
             };
+            match l.billing_mode {
+                BillingMode::Fixed => {
+                    ensure!(
+                        !l.unit.trim().is_empty(),
+                        "quote line {pos} unit must not be empty"
+                    );
+                    ensure!(
+                        qty > Ratio::from_integer(0),
+                        "quote line {pos} quantity must be positive"
+                    );
+                    ensure!(
+                        unit_price.ratio() >= Ratio::from_integer(0),
+                        "quote line {pos} unit_price_eur must not be negative"
+                    );
+                }
+                BillingMode::TimeAndMaterials => {
+                    ensure!(
+                        !l.unit.trim().is_empty(),
+                        "quote line {pos} unit must not be empty"
+                    );
+                    ensure!(
+                        qty >= Ratio::from_integer(0),
+                        "quote line {pos} quantity must not be negative"
+                    );
+                    ensure!(
+                        unit_price.ratio() >= Ratio::from_integer(0),
+                        "quote line {pos} unit_price_eur must not be negative"
+                    );
+                }
+                BillingMode::Note => {
+                    ensure!(
+                        qty == Ratio::from_integer(0),
+                        "quote line {pos} note line must have quantity 0"
+                    );
+                    ensure!(
+                        unit_price.ratio() == Ratio::from_integer(0),
+                        "quote line {pos} note line must have unit_price_eur 0"
+                    );
+                    ensure!(
+                        disc == Ratio::from_integer(0),
+                        "quote line {pos} note line must have discount_percent 0"
+                    );
+                    ensure!(
+                        tr == Ratio::from_integer(0),
+                        "quote line {pos} note line must have tax_rate_percent 0"
+                    );
+                }
+            }
             let net_exact = unit_price
                 .checked_mul_ratio(qty * (Ratio::from_integer(1) - disc))
                 .map_err(|e| anyhow::anyhow!("quote line {pos} net overflow: {e:?}"))?;
@@ -1456,6 +1527,11 @@ impl Billing {
                     ql,
                     input.project
                 );
+                ensure!(
+                    !exists!(pattern!(facts, [{ ql @ billing_mode: BILLING_NOTE }])),
+                    "quote line {:X} is a descriptive note line and cannot accept booked time",
+                    ql
+                );
             }
             for prev in &input.supersedes {
                 ensure!(
@@ -1487,6 +1563,19 @@ impl Billing {
             .as_deref()
             .map(|s| parse_percent_proportion(s, "default_tax_rate_percent"))
             .transpose()?;
+        let tax_rate_override = input
+            .tax_rate_override_percent
+            .as_deref()
+            .map(|s| parse_percent_proportion(s, "tax_rate_override_percent"))
+            .transpose()?;
+        ensure!(
+            !(default_tax_rate.is_some() && tax_rate_override.is_some()),
+            "supply either default_tax_rate_percent or tax_rate_override_percent, not both"
+        );
+        ensure!(
+            !(input.include_fixed_quote_lines && input.fixed_quote_lines.is_some()),
+            "supply either include_fixed_quote_lines=true or explicit fixed_quote_lines, not both"
+        );
 
         self.with_view(true, |store, signer, collection, facts, reader| {
             ensure!(
@@ -1503,8 +1592,8 @@ impl Billing {
                 );
             }
 
-            let quote_lines_by_id: BTreeMap<Id, StoredQuoteLine>;
-            let ordered_quote_lines: Vec<StoredQuoteLine>;
+            let mut selected_fixed_lines: Vec<StoredQuoteLine> = Vec::new();
+            let mut quote_lines_by_id: BTreeMap<Id, StoredQuoteLine> = BTreeMap::new();
             if let Some(qid) = input.quote {
                 ensure!(
                     exists!(pattern!(facts, [{ qid @ metadata::tag: KIND_QUOTE, sales::project: input.project }])),
@@ -1512,19 +1601,71 @@ impl Billing {
                     qid,
                     input.project
                 );
-                ordered_quote_lines =
-                    read_quote_lines(facts, reader, qid, TextReadMode::Strict, None)?;
-                quote_lines_by_id = ordered_quote_lines
-                    .iter()
-                    .map(|ql| (ql.id, ql.clone()))
+                if let Some(explicit_fixed) = &input.fixed_quote_lines {
+                    let mut seen = BTreeSet::new();
+                    for &ql_id in explicit_fixed {
+                        ensure!(
+                            seen.insert(ql_id),
+                            "duplicate fixed quote line {:X} in selection",
+                            ql_id
+                        );
+                        ensure!(
+                            exists!(pattern!(facts, [
+                                { ql_id @ metadata::tag: KIND_QUOTE_LINE, line::document: qid }
+                            ])),
+                            "fixed quote line {:X} does not belong to quote {:X}",
+                            ql_id,
+                            qid
+                        );
+                        let ql = read_quote_line(facts, reader, ql_id, TextReadMode::Strict, None)?;
+                        ensure!(
+                            ql.mode == BillingMode::Fixed,
+                            "quote line {:X} has billing_mode {:?} (expected fixed for fixed_quote_lines)",
+                            ql_id,
+                            ql.mode
+                        );
+                        quote_lines_by_id.insert(ql.id, ql.clone());
+                        selected_fixed_lines.push(ql);
+                    }
+                    selected_fixed_lines.sort_by_key(|l| (l.position, l.id));
+                } else if input.include_fixed_quote_lines {
+                    let mut line_ids: Vec<Id> = find!(
+                        lid: Id,
+                        pattern!(facts, [{ ?lid @ metadata::tag: KIND_QUOTE_LINE, line::document: qid }])
+                    )
                     .collect();
+                    line_ids.sort();
+                    line_ids.dedup();
+                    for lid in line_ids {
+                        let modes: Vec<Id> =
+                            find!(m: Id, pattern!(facts, [{ lid @ billing_mode: ?m }])).collect();
+                        // Strictly read every fixed line (and any line with missing/contradictory
+                        // mode so corruption is not hidden), while leaving unrelated Note or T&M
+                        // sibling lines unread here.
+                        let is_only_non_fixed = !modes.is_empty()
+                            && modes
+                                .iter()
+                                .all(|&m| m == BILLING_TIME_AND_MATERIALS || m == BILLING_NOTE);
+                        if is_only_non_fixed {
+                            continue;
+                        }
+                        let ql = read_quote_line(facts, reader, lid, TextReadMode::Strict, None)?;
+                        if ql.mode == BillingMode::Fixed {
+                            quote_lines_by_id.insert(ql.id, ql.clone());
+                            selected_fixed_lines.push(ql);
+                        }
+                    }
+                    selected_fixed_lines.sort_by_key(|l| (l.position, l.id));
+                }
             } else {
                 ensure!(
                     !input.include_fixed_quote_lines,
                     "include_fixed_quote_lines=true requires an explicit quote id"
                 );
-                ordered_quote_lines = Vec::new();
-                quote_lines_by_id = BTreeMap::new();
+                ensure!(
+                    input.fixed_quote_lines.is_none(),
+                    "fixed_quote_lines requires an explicit quote id"
+                );
             }
 
             let mut all_tids: Vec<Id> = find!(
@@ -1652,45 +1793,46 @@ impl Billing {
             }
             let mut specs: Vec<DraftLineSpec> = Vec::new();
 
-            if input.include_fixed_quote_lines {
+            if !selected_fixed_lines.is_empty() {
                 if let Some(qid) = input.quote {
-                    let has_fixed = ordered_quote_lines
-                        .iter()
-                        .any(|ql| ql.mode == BillingMode::Fixed);
-                    if has_fixed {
-                        if let Some(existing) = already_drafted_fixed_quotes.get(&qid) {
-                            let existing_hex: Vec<String> = existing.iter().map(|d| hex(*d)).collect();
+                    if let Some(lineage_drafts) = already_drafted_fixed_quotes.get(&qid) {
+                        let other_revision_drafts: BTreeSet<Id> = lineage_drafts
+                            .iter()
+                            .filter(|(src_qid, _)| *src_qid != qid)
+                            .map(|(_, d)| *d)
+                            .collect();
+                        if !other_revision_drafts.is_empty() {
+                            let existing_hex: Vec<String> =
+                                other_revision_drafts.into_iter().map(hex).collect();
                             bail!(
-                                "fixed quote line(s) from quote {:X} (or its supersedes lineage) are already included in active draft(s) {}; supersede those draft(s) to re-draft",
+                                "fixed quote line(s) from another revision in quote {:X}'s supersedes lineage are already included in active draft(s) {}; supersede those draft(s) to re-draft",
                                 qid,
                                 existing_hex.join(", ")
                             );
                         }
                     }
                 }
-                for ql in &ordered_quote_lines {
-                    if ql.mode == BillingMode::Fixed {
-                        if let Some(existing) = already_drafted_fixed_lines.get(&ql.id) {
-                            let existing_hex: Vec<String> = existing.iter().map(|d| hex(*d)).collect();
-                            bail!(
-                                "fixed quote line {:X} is already included in active draft(s) {}; supersede those draft(s) to re-draft",
-                                ql.id,
-                                existing_hex.join(", ")
-                            );
-                        }
-                        specs.push(DraftLineSpec {
-                            description: ql.description.clone(),
-                            mode: BillingMode::Fixed,
-                            quantity: ql.quantity,
-                            unit: ql.unit.clone(),
-                            unit_price: ql.unit_price,
-                            discount: ql.discount,
-                            tax_rate: ql.tax_rate,
-                            net_exact: ql.net_exact,
-                            source_quote_line: Some(ql.id),
-                            source_time_entries: Vec::new(),
-                        });
+                for ql in &selected_fixed_lines {
+                    if let Some(existing) = already_drafted_fixed_lines.get(&ql.id) {
+                        let existing_hex: Vec<String> = existing.iter().map(|d| hex(*d)).collect();
+                        bail!(
+                            "fixed quote line {:X} is already included in active draft(s) {}; supersede those draft(s) to re-draft",
+                            ql.id,
+                            existing_hex.join(", ")
+                        );
                     }
+                    specs.push(DraftLineSpec {
+                        description: ql.description.clone(),
+                        mode: BillingMode::Fixed,
+                        quantity: ql.quantity,
+                        unit: ql.unit.clone(),
+                        unit_price: ql.unit_price,
+                        discount: ql.discount,
+                        tax_rate: tax_rate_override.unwrap_or(ql.tax_rate),
+                        net_exact: ql.net_exact,
+                        source_quote_line: Some(ql.id),
+                        source_time_entries: Vec::new(),
+                    });
                 }
             }
 
@@ -1738,8 +1880,9 @@ impl Billing {
                 let (pos_ord, unit_price, tax_r, discount, desc, unit) = if let Some(ql) = linked_ql {
                     ensure!(
                         ql.mode == BillingMode::TimeAndMaterials,
-                        "time entry {:X} links to fixed-price quote line {:X}; bill fixed lines separately or link to a time_and_materials line",
+                        "time entry {:X} links to {:?} quote line {:X}; bill fixed lines separately or link to a time_and_materials line",
                         tid,
+                        ql.mode,
                         ql.id
                     );
                     let (rate, billed_unit) = match rec.hourly_rate {
@@ -1758,7 +1901,7 @@ impl Billing {
                     (
                         Some(ql.position),
                         rate,
-                        ql.tax_rate,
+                        tax_rate_override.unwrap_or(ql.tax_rate),
                         ql.discount,
                         ql.description,
                         billed_unit,
@@ -1770,9 +1913,9 @@ impl Billing {
                             tid
                         )
                     })?;
-                    let tr = default_tax_rate.with_context(|| {
+                    let tr = tax_rate_override.or(default_tax_rate).with_context(|| {
                         format!(
-                            "time entry {:X} has no quote_line and no default_tax_rate_percent was supplied; refusing to guess VAT rate",
+                            "time entry {:X} has no quote_line and no default_tax_rate_percent or tax_rate_override_percent was supplied; refusing to guess VAT rate",
                             tid
                         )
                     })?;
