@@ -417,6 +417,9 @@ fn parse_utc_offset_seconds(tz: &str) -> Result<i64> {
         Some(b'-') => (-1i64, &tz[1..]),
         _ => bail!("invalid timezone offset {tz:?}"),
     };
+    if !rest.is_ascii() {
+        bail!("invalid timezone offset {tz:?}");
+    }
     let (hours_str, mins_str) = if let Some((h, m)) = rest.split_once(':') {
         if h.len() != 2 || m.len() != 2 {
             bail!("invalid timezone offset {tz:?}");

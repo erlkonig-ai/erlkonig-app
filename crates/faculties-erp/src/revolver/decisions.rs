@@ -21,7 +21,7 @@
 //!   disagreement (whether on verdict, confirmed partial EUR balance, or
 //!   same-author equal-timestamp forks), never silently picking a winner.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -455,11 +455,12 @@ pub fn decide(
         let requested_ratio = valid.confirmed_outstanding.map(|a| a.ratio());
         let expected_informants: Vec<String> =
             valid.informant.map(str::to_owned).into_iter().collect();
-        let expected_bases = vec![valid.basis.to_owned()];
 
         // Check ALL existing decisions by the same author on `(subject, kind)` — not
         // only current heads — so replaying an exact historical decision after a later
-        // correction is idempotent and never supersedes the newer decision.
+        // correction is idempotent and never supersedes the newer decision. Matching
+        // bases/informants by containment also preserves open-world annotations added
+        // to an already-recorded decision on replay.
         let decision_ids: Vec<Id> = find!(
             (d: Id),
             pattern!(&current, [{ ?d @ metadata::tag: &KIND_BILLING_DECISION }])
@@ -480,8 +481,10 @@ pub fn decide(
                         && parsed.confirmed_outstanding_ratio == requested_ratio
                         && parsed.author == valid.author
                         && parsed.author_id == valid.author_id
-                        && parsed.informants == expected_informants
-                        && parsed.bases == expected_bases
+                        && expected_informants
+                            .iter()
+                            .all(|inf| parsed.informants.contains(inf))
+                        && parsed.bases.iter().any(|b| b == valid.basis)
                         && parsed.decided_at_raw == Some(decided_at.raw)
                     {
                         return Ok(DecisionReceipt {
@@ -591,19 +594,51 @@ struct MalformedDecision {
     id: Id,
     message: String,
     touched_leads: Vec<(Id, LeadKind)>,
+    author_key: Option<AuthorKey>,
+    decided_at_raw: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug)]
+struct MalformedLeadRef {
+    id: Id,
+    author_key: Option<AuthorKey>,
+    decided_at_raw: Option<[u8; 32]>,
 }
 
 fn live_decisions_for_author<'a>(
     entries: &'a [ParsedDecision],
-    mut cyclic_diagnostic: Option<&mut Vec<String>>,
+    mut diagnostics: Option<&mut Vec<String>>,
 ) -> Vec<&'a ParsedDecision> {
-    let same_author_ids: HashSet<Id> = entries.iter().map(|d| d.id).collect();
-    // Strictly same-author supersession only: cross-author supersedes edges
-    // are ignored so no author can overwrite another author's decision.
+    let by_id: HashMap<Id, &ParsedDecision> = entries.iter().map(|d| (d.id, d)).collect();
+    // Strictly same-author, non-backward supersession only:
+    // - cross-author supersedes edges are ignored so no author can overwrite another;
+    // - backward-in-time supersedes edges (an older record pointing at a strictly newer
+    //   timestamped record by the same author) are ignored so a merged older record can
+    //   never hide a newer correction.
     let mut superseded: HashSet<Id> = HashSet::new();
     for entry in entries {
         for &old in &entry.supersedes {
-            if old != entry.id && same_author_ids.contains(&old) {
+            if old == entry.id {
+                continue;
+            }
+            let Some(&target) = by_id.get(&old) else {
+                continue;
+            };
+            let is_backward = match (entry.decided_at_raw, target.decided_at_raw) {
+                (Some(entry_ts), Some(target_ts)) => entry_ts < target_ts,
+                _ => false,
+            };
+            if is_backward {
+                if let Some(diags) = diagnostics.as_deref_mut() {
+                    diags.push(format!(
+                        "lead {:X} [{}] decision {:X} ignores backward supersedes edge to newer decision {:X}",
+                        entry.subject,
+                        entry.kind.as_str(),
+                        entry.id,
+                        target.id
+                    ));
+                }
+            } else {
                 superseded.insert(old);
             }
         }
@@ -613,9 +648,9 @@ fn live_decisions_for_author<'a>(
         .filter(|d| !superseded.contains(&d.id))
         .collect();
     if live.is_empty() && !entries.is_empty() {
-        if let Some(diagnostics) = cyclic_diagnostic.as_deref_mut() {
+        if let Some(diags) = diagnostics.as_deref_mut() {
             let sample = &entries[0];
-            diagnostics.push(format!(
+            diags.push(format!(
                 "lead {:X} [{}] author {:?}: cyclic supersedes chain; retaining all {} decisions",
                 sample.subject,
                 sample.kind.as_str(),
@@ -799,10 +834,24 @@ fn parse_decision(
                 }
             }
         }
+        let author_key = if author_ids.len() == 1 {
+            Some(AuthorKey::Id(author_ids[0]))
+        } else if author_ids.is_empty() && authors.len() == 1 {
+            Some(AuthorKey::Label(authors[0].clone()))
+        } else {
+            None
+        };
+        let decided_at_raw = if stamps.len() == 1 {
+            Some(stamps[0])
+        } else {
+            None
+        };
         return Err(MalformedDecision {
             id,
             message: format!("decision {id:X}: {}", problems.join("; ")),
             touched_leads,
+            author_key,
+            decided_at_raw,
         });
     }
 
@@ -850,7 +899,7 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
     // Group valid decisions by `(subject, kind)` -> `AuthorKey` -> `Vec<ParsedDecision>`.
     let mut by_lead: BTreeMap<(Id, LeadKind), BTreeMap<AuthorKey, Vec<ParsedDecision>>> =
         BTreeMap::new();
-    let mut malformed_by_lead: BTreeMap<(Id, LeadKind), BTreeSet<Id>> = BTreeMap::new();
+    let mut malformed_by_lead: BTreeMap<(Id, LeadKind), Vec<MalformedLeadRef>> = BTreeMap::new();
     for id in decision_ids {
         match parse_decision(space, reader, id) {
             Ok(parsed) => {
@@ -864,11 +913,16 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
             }
             Err(malformed) => {
                 diagnostics.push(malformed.message);
+                let mref = MalformedLeadRef {
+                    id: malformed.id,
+                    author_key: malformed.author_key,
+                    decided_at_raw: malformed.decided_at_raw,
+                };
                 for lead_key in malformed.touched_leads {
-                    malformed_by_lead
-                        .entry(lead_key)
-                        .or_default()
-                        .insert(malformed.id);
+                    let list = malformed_by_lead.entry(lead_key).or_default();
+                    if !list.iter().any(|existing| existing.id == mref.id) {
+                        list.push(mref.clone());
+                    }
                 }
             }
         }
@@ -882,7 +936,8 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
 
     for (subject, kind) in all_leads {
         let mut latest_by_author: Vec<LeadDecision> = Vec::new();
-        if let Some(by_author) = by_lead.get(&(subject, kind)) {
+        let author_map = by_lead.get(&(subject, kind));
+        if let Some(by_author) = author_map {
             for entries in by_author.values() {
                 let live = live_decisions_for_author(entries, Some(&mut diagnostics));
                 for d in live {
@@ -910,18 +965,43 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
                 .then(a.decision_id.cmp(&b.decision_id))
         });
 
-        let malformed_count = malformed_by_lead
+        // A malformed record blocks Agreed unless a valid, non-backward same-author
+        // successor explicitly supersedes it (historical superseded corruption remains
+        // visible in diagnostics without clearing a valid newer decision).
+        let active_malformed_count = malformed_by_lead
             .get(&(subject, kind))
-            .map_or(0, BTreeSet::len);
+            .map_or(0, |records| {
+                records
+                    .iter()
+                    .filter(|m| {
+                        let superseded_by_valid_same_author = m.author_key.as_ref().is_some_and(
+                            |m_key| {
+                                author_map
+                                    .and_then(|map| map.get(m_key))
+                                    .is_some_and(|entries| {
+                                        entries.iter().any(|b| {
+                                            b.supersedes.contains(&m.id)
+                                                && match (b.decided_at_raw, m.decided_at_raw) {
+                                                    (Some(b_ts), Some(m_ts)) => b_ts >= m_ts,
+                                                    _ => true,
+                                                }
+                                        })
+                                    })
+                            },
+                        );
+                        !superseded_by_valid_same_author
+                    })
+                    .count()
+            });
         let (status, agreed_verdict, agreed_confirmed_outstanding_eur, disagreement_reason) =
-            if malformed_count > 0 {
+            if active_malformed_count > 0 {
                 conflicts += 1;
                 (
                     LeadStatus::Disagreement,
                     None,
                     None,
                     Some(format!(
-                        "malformed decision observation(s) present on this lead ({malformed_count} record(s); see diagnostics)"
+                        "malformed decision observation(s) present on this lead ({active_malformed_count} record(s); see diagnostics)"
                     )),
                 )
             } else {
@@ -940,7 +1020,7 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
                     conflicts += 1;
                     let reason = if amounts.contains(&None) {
                         format!(
-                            "verdict agrees ({}), but confirmed outstanding amount is specified by some authors and unspecified by others",
+                            "verdict agrees ({}), but confirmed outstanding amount is specified in some decisions and unspecified in others",
                             v.as_str()
                         )
                     } else {
@@ -1033,11 +1113,15 @@ pub fn format_decisions_report(report: &DecisionsReport) -> String {
             } else {
                 format!(" (context from {})", d.informants.join(", "))
             };
+            let author_label = match d.author_id.as_deref() {
+                Some(id) => format!("{} [{id}]", d.author),
+                None => d.author.clone(),
+            };
             let at = d.decided_at.as_deref().unwrap_or("—");
             let _ = writeln!(
                 out,
                 "    {}{} at {}: {}{} — basis: {}",
-                d.author,
+                author_label,
                 informant,
                 at,
                 d.verdict.as_str(),
