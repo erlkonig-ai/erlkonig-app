@@ -3010,3 +3010,380 @@ fn credit_note_revision_cannot_withdraw_coverage_under_active_rebill_or_switch_s
         .unwrap();
     assert_eq!(cn_narrow.credited_net_eur, "600.00 EUR");
 }
+
+#[test]
+fn credit_note_revision_removing_rate_refuses_undercredit_and_bucketless_credit_stays_readable() {
+    use faculties_erp::billing::schema::{
+        credit_source_draft, credit_source_draft_line, KIND_CREDIT_LINE, KIND_CREDIT_NOTE_DRAFT,
+    };
+
+    let h = Harness::new();
+    let actor = genid().id;
+
+    let proj = h
+        .billing
+        .add_project(NewProject {
+            title: "Rate Removal Equality & Bucketless Compat".into(),
+            customer_label: "Equality Client GmbH".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let pid = id_from_hex(&proj.project);
+
+    // Astra 4f37afcb counterexample: A and B at 0.03 EUR / 19%, C at 0.10 EUR / 0%.
+    let q = h
+        .billing
+        .add_quote(NewQuote {
+            project: pid,
+            quote_date: "2026-11-01".into(),
+            label: Some("AN-ABC".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "A (19%)".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.03".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "B (19%)".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.03".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "C (0%)".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.10".into(),
+                    tax_rate_percent: "0".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+
+    let inv = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-05".into(),
+            draft_label: Some("RE-ABC".into()),
+            quote: Some(id_from_hex(&q.quote)),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let inv_id = id_from_hex(&inv.draft);
+    let dl_a = id_from_hex(&inv.lines[0].id);
+    let dl_b = id_from_hex(&inv.lines[1].id);
+    let dl_c = id_from_hex(&inv.lines[2].id);
+
+    // Credit A (0.03 @ 19% -> VAT 0.01), then B (0.03 @ 19% -> VAT 0.00).
+    let cn_a = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv_id,
+            credit_date: "2026-11-06".into(),
+            credit_label: Some("GS-A".into()),
+            reason: "Credit A".into(),
+            draft_lines: Some(vec![dl_a]),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let cn_b = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv_id,
+            credit_date: "2026-11-07".into(),
+            credit_label: Some("GS-B".into()),
+            reason: "Credit B".into(),
+            draft_lines: Some(vec![dl_b]),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(cn_a.credited_tax_eur, "0.01 EUR");
+    assert_eq!(cn_b.credited_tax_eur, "0.00 EUR");
+    let cn_a_id = id_from_hex(&cn_a.credit_note);
+    let cn_b_id = id_from_hex(&cn_b.credit_note);
+
+    // Revising cn_a alone to cover only C (0%) would leave cn_b alone on 19% at 0.00 VAT
+    // instead of round(0.03 * 19%) = 0.01 EUR -> must REFUSE and name cn_b!
+    let err = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv_id,
+            credit_date: "2026-11-08".into(),
+            credit_label: None,
+            reason: "Switch GS-A to C only".into(),
+            draft_lines: Some(vec![dl_c]),
+            actor,
+            supersedes: vec![cn_a_id],
+        })
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&cn_b.credit_note),
+        "refusal must name affected remaining credit note {} (got: {msg})",
+        cn_b.credit_note
+    );
+
+    // Superseding both cn_a and cn_b together to cover B + C restores exact cumulative VAT (0.01 EUR)!
+    let cn_bc = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv_id,
+            credit_date: "2026-11-09".into(),
+            credit_label: Some("GS-BC".into()),
+            reason: "Supersede GS-A and GS-B together for B + C".into(),
+            draft_lines: Some(vec![dl_b, dl_c]),
+            actor,
+            supersedes: vec![cn_a_id, cn_b_id],
+        })
+        .unwrap();
+    assert_eq!(cn_bc.credited_net_eur, "0.13 EUR");
+    assert_eq!(cn_bc.credited_tax_eur, "0.01 EUR");
+    assert_eq!(cn_bc.credited_gross_eur, "0.14 EUR");
+
+    // Ordinary read-back via project_summary matches the written credit note.
+    let summary = h.billing.project_summary(pid).unwrap();
+    assert_eq!(summary.credit_notes.len(), 1);
+    assert_eq!(summary.credit_notes[0].credit_note, cn_bc.credit_note);
+    assert_eq!(summary.credit_notes[0].credited_net_eur, "0.13 EUR");
+    assert_eq!(summary.credit_notes[0].credited_tax_eur, "0.01 EUR");
+    assert_eq!(summary.credit_notes[0].credited_gross_eur, "0.14 EUR");
+    assert_eq!(summary.active_credits_net_eur, "0.13 EUR");
+    assert_eq!(summary.net_after_credits_eur, "0.03 EUR");
+    assert!(summary.diagnostics.is_empty(), "{:?}", summary.diagnostics);
+
+    // Positive control: revising cn_b2 (VAT 0.00) alone to cover C2 (0%) leaves cn_a2 alone
+    // at 0.03 EUR / 19% with VAT 0.01 EUR == round(0.03 * 19%), so it succeeds and reads back cleanly.
+    let q2 = h
+        .billing
+        .add_quote(NewQuote {
+            project: pid,
+            quote_date: "2026-11-10".into(),
+            label: Some("AN-ABC-2".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "A2 (19%)".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.03".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "B2 (19%)".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.03".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "C2 (0%)".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.10".into(),
+                    tax_rate_percent: "0".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let inv2 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-11".into(),
+            draft_label: Some("RE-ABC-2".into()),
+            quote: Some(id_from_hex(&q2.quote)),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let inv2_id = id_from_hex(&inv2.draft);
+    let dl_a2 = id_from_hex(&inv2.lines[0].id);
+    let dl_b2 = id_from_hex(&inv2.lines[1].id);
+    let dl_c2 = id_from_hex(&inv2.lines[2].id);
+    let cn_a2 = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv2_id,
+            credit_date: "2026-11-12".into(),
+            credit_label: Some("GS-A2".into()),
+            reason: "Credit A2".into(),
+            draft_lines: Some(vec![dl_a2]),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let cn_b2 = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv2_id,
+            credit_date: "2026-11-13".into(),
+            credit_label: Some("GS-B2".into()),
+            reason: "Credit B2".into(),
+            draft_lines: Some(vec![dl_b2]),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(cn_a2.credited_tax_eur, "0.01 EUR");
+    assert_eq!(cn_b2.credited_tax_eur, "0.00 EUR");
+    let cn_c2 = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv2_id,
+            credit_date: "2026-11-14".into(),
+            credit_label: Some("GS-C2".into()),
+            reason: "Revise GS-B2 to C2 while GS-A2 keeps exact 0.01 VAT".into(),
+            draft_lines: Some(vec![dl_c2]),
+            actor,
+            supersedes: vec![id_from_hex(&cn_b2.credit_note)],
+        })
+        .unwrap();
+    assert_eq!(cn_c2.credited_net_eur, "0.10 EUR");
+    assert_eq!(cn_c2.credited_tax_eur, "0.00 EUR");
+    assert_eq!(cn_c2.credited_gross_eur, "0.10 EUR");
+
+    // Historical bucketless credit note (pre-KIND_CREDIT_TAX_BUCKET) remains readable with its exact amounts.
+    let proj_legacy = h
+        .billing
+        .add_project(NewProject {
+            title: "Bucketless Credit Compat".into(),
+            customer_label: "Legacy Client".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let pid_leg = id_from_hex(&proj_legacy.project);
+    let q_leg = h
+        .billing
+        .add_quote(NewQuote {
+            project: pid_leg,
+            quote_date: "2026-11-01".into(),
+            label: None,
+            lines: vec![NewQuoteLine {
+                description: "Legacy line".into(),
+                billing_mode: BillingMode::Fixed,
+                quantity: "1".into(),
+                unit: "Stück".into(),
+                unit_price_eur: "100.00".into(),
+                tax_rate_percent: "19".into(),
+                discount_percent: None,
+            }],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let inv_leg = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid_leg,
+            draft_date: "2026-11-02".into(),
+            draft_label: None,
+            quote: Some(id_from_hex(&q_leg.quote)),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let inv_leg_id = id_from_hex(&inv_leg.draft);
+    let dl_leg = id_from_hex(&inv_leg.lines[0].id);
+
+    let cn_leg = genid();
+    let cl_leg = genid();
+    let cday = CivilDate::parse("2026-11-03").unwrap();
+    let eur_100 = Amount::<Euro>::from_minor(10000).unwrap().try_to_inline().unwrap();
+    let eur_19 = Amount::<Euro>::from_minor(1900).unwrap().try_to_inline().unwrap();
+    let eur_119 = Amount::<Euro>::from_minor(11900).unwrap().try_to_inline().unwrap();
+    h.storage
+        .with_store(|store, signer, _| {
+            let snap = store.snapshot()?;
+            let handle = h.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID];
+            let col = open_workspace_write_in(&snap, signer.verifying_key(), handle)?;
+            let mut change = entity! { &cn_leg @
+                metadata::tag: KIND_CREDIT_NOTE_DRAFT,
+                sales::project: pid_leg,
+                credit_source_draft: inv_leg_id,
+                civil_date: &cday,
+                metadata::description: "Historical bucketless credit note",
+                sales::net_total: eur_100,
+                sales::tax_total: eur_19,
+                sales::gross_total: eur_119,
+            };
+            change += entity! { &cl_leg @
+                metadata::tag: KIND_CREDIT_LINE,
+                line::document: cn_leg.id,
+                credit_source_draft_line: dl_leg,
+                revolver::position: 1i128,
+                line::description: "Legacy line",
+                billing_mode: BILLING_FIXED,
+                line::quantity: Ratio::from_integer(1i128),
+                unit_label: "Stück",
+                line::unit_price: eur_100,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_100,
+            };
+            store.commit(col, signer, change)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let leg_summary = h.billing.project_summary(pid_leg).unwrap();
+    assert_eq!(leg_summary.credit_notes.len(), 1);
+    assert_eq!(leg_summary.credit_notes[0].credited_net_eur, "100.00 EUR");
+    assert_eq!(leg_summary.credit_notes[0].credited_tax_eur, "19.00 EUR");
+    assert_eq!(leg_summary.credit_notes[0].credited_gross_eur, "119.00 EUR");
+    assert_eq!(leg_summary.net_after_credits_eur, "0.00 EUR");
+    assert!(leg_summary.diagnostics.is_empty(), "{:?}", leg_summary.diagnostics);
+}
