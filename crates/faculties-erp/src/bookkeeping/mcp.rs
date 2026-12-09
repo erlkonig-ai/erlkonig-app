@@ -6,7 +6,7 @@ use super::{original_content, schema, AccountMapping, Bookkeeping, InvoiceOrigin
 use crate::amex::Month;
 use crate::billing::{
     Billing, FixedRollup, NewCreditNoteDraft, NewInvoiceDraft, NewProject, NewQuote, NewQuoteLine,
-    NewTimeEntry,
+    NewTimeEntry, ProjectsFilter,
 };
 use anybytes::Bytes;
 use anyhow::{bail, Result};
@@ -48,7 +48,8 @@ const TOOLS: &[Tool] = &[
     Tool { name: "erp_time_add", description: "Record one immutable booked time entry for a project (and optional quote_line). Hours are exact rationals (e.g. '2.5' or '1/3'); civil service_date is YYYY-MM-DD; billable is explicit boolean. Performer (who did the work) is distinct from actor (who recorded it).", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"quote_line":{"type":"string"},"service_date":{"type":"string","description":"YYYY-MM-DD"},"hours":{"type":"string"},"billable":{"type":"boolean"},"hourly_rate_eur":{"type":"string"},"performer":{"type":"string"},"note":{"type":"string"},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","service_date","hours","billable","performer","note","actor"],"additionalProperties":false}"# },
     Tool { name: "erp_invoice_draft_create", description: "Compute and persist a strictly draft-only customer invoice for a project from explicit quote (all fixed lines via include_fixed_quote_lines or a chosen subset via fixed_quote_lines, optionally collapsed via fixed_rollup) and billable time entries, with optional explicit tax_rate_override_percent. Never assigns an official sequential invoice number, sends to a client, or writes an accounting export. Refuses non-billable, already-drafted (unless superseded or credited), missing-rate, missing-VAT, or contradictory values rather than guessing.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"draft_date":{"type":"string","description":"YYYY-MM-DD"},"draft_label":{"type":"string"},"quote":{"type":"string"},"include_fixed_quote_lines":{"type":"boolean","default":false},"fixed_quote_lines":{"type":"array","items":{"type":"string"}},"fixed_rollup":{"type":"object","properties":{"description":{"type":"string"},"unit":{"type":"string"}},"required":["description","unit"],"additionalProperties":false},"time_entries":{"type":"array","items":{"type":"string"}},"default_tax_rate_percent":{"type":"string"},"tax_rate_override_percent":{"type":"string"},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","draft_date","actor"],"additionalProperties":false}"# },
     Tool { name: "erp_credit_note_draft_create", description: "Compute and persist a strictly draft-only credit note / Storno cancelling all or selected draft_lines of an active invoice draft, releasing credited fixed quote lines and time entries for re-billing. Never assigns an official credit note number or sends to a client.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"source_draft":{"type":"string"},"credit_date":{"type":"string","description":"YYYY-MM-DD"},"credit_label":{"type":"string"},"reason":{"type":"string"},"draft_lines":{"type":"array","items":{"type":"string"}},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","source_draft","credit_date","reason","actor"],"additionalProperties":false}"# },
-    Tool { name: "erp_project_summary", description: "Read-only summary of a project's quotes, booked time entries (billable vs non-billable, drafted vs unbilled), and draft-only customer invoices with full provenance and exact EUR totals. Performs no writes.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"}},"required":["project"],"additionalProperties":false}"# },
+    Tool { name: "erp_project_summary", description: "Read-only summary of a project's quotes, booked time entries (billable vs non-billable, drafted vs unbilled), unbilled fixed quote lines, and draft-only customer invoices/credit notes with full provenance and exact EUR totals. Performs no writes.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"}},"required":["project"],"additionalProperties":false}"# },
+    Tool { name: "erp_projects_list", description: "Read-only workspace overview of projects, unbilled billable hours, unbilled fixed quote lines, active drafts, credit notes, and workspace definite totals (excluding projects with open-world diagnostics from definite sums). Performs no writes.", input_schema: r#"{"type":"object","properties":{"only_with_unbilled":{"type":"boolean","default":false},"customer_contains":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}"# },
 ];
 
 #[derive(Deserialize)]
@@ -240,6 +241,16 @@ struct CreditNoteDraftCreate {
 #[serde(deny_unknown_fields)]
 struct ProjectSummaryReq {
     project: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectsListReq {
+    #[serde(default)]
+    only_with_unbilled: bool,
+    #[serde(default, deserialize_with = "present_string")]
+    customer_contains: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    query: Option<String>,
 }
 
 fn id(value: &str) -> Result<Id> {
@@ -457,6 +468,17 @@ impl Faculty for Erp {
                 let a: ProjectSummaryReq = decode_arguments(arguments)?;
                 emit(out, self.billing.project_summary(id(&a.project)?)?)
             }
+            "erp_projects_list" => {
+                let a: ProjectsListReq = decode_arguments(arguments)?;
+                emit(
+                    out,
+                    self.billing.list_projects(ProjectsFilter {
+                        only_with_unbilled: a.only_with_unbilled,
+                        customer_contains: a.customer_contains,
+                        query: a.query,
+                    })?,
+                )
+            }
             _ => bail!("unknown ERP tool {name:?}"),
         }
     }
@@ -509,7 +531,7 @@ mod tests {
             Storage::shared_local("/not/a/pile".into(), Some("/not/a/key".into()))
                 .with_collections(Default::default()),
         );
-        assert_eq!(adapter.tools().len(), 13);
+        assert_eq!(adapter.tools().len(), 14);
         let mut discard = |_| Ok(());
         let mut out = Out::new(&mut discard);
         for (tool, body) in [
@@ -518,6 +540,7 @@ mod tests {
                 "erp_project_summary",
                 br#"{"project":"00000000000000000000000000000001"}"#.as_slice(),
             ),
+            ("erp_projects_list", br#"{}"#.as_slice()),
         ] {
             let error = adapter
                 .call(tool, Bytes::from(body.to_vec()), &mut out)
@@ -1021,5 +1044,20 @@ mod tests {
         let summary = call_json("erp_project_summary", serde_json::json!({ "project": pid })).unwrap();
         assert_eq!(summary["credit_notes"].as_array().unwrap().len(), 1);
         assert_eq!(summary["net_after_credits_eur"], "700.00 EUR");
+        assert_eq!(summary["unbilled_fixed_net_eur"], "0.00 EUR");
+
+        // 5. Workspace project overview via erp_projects_list sees this project and respects only_with_unbilled.
+        let overview = call_json("erp_projects_list", serde_json::json!({})).unwrap();
+        assert_eq!(overview["total_projects_in_workspace"], 1);
+        assert_eq!(overview["matched_projects_count"], 1);
+        assert_eq!(overview["definite_projects_count"], 1);
+        assert_eq!(overview["definite_net_after_credits_eur"], "700.00 EUR");
+        assert_eq!(overview["definite_unbilled_fixed_net_eur"], "0.00 EUR");
+        let unbilled_only = call_json(
+            "erp_projects_list",
+            serde_json::json!({ "only_with_unbilled": true }),
+        )
+        .unwrap();
+        assert_eq!(unbilled_only["matched_projects_count"], 0);
     }
 }

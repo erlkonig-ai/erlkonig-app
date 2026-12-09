@@ -999,6 +999,7 @@ fn schema_registration_does_not_open_a_pile_key_or_configuration() {
             "erp_invoice_draft_create",
             "erp_credit_note_draft_create",
             "erp_project_summary",
+            "erp_projects_list",
         ])
     );
     let mut server = session(&dispatch);
@@ -2422,6 +2423,27 @@ fn erp_revolver_pilot_project_quote_time_to_invoice_draft_and_isolation() {
     assert_eq!(summary["non_billable_hours_active"], "2");
     assert_eq!(summary["unbilled_billable_hours_active"], "0");
     assert_eq!(summary["drafts"][0]["gross_eur"], "5497.80 EUR");
+    assert_eq!(summary["unbilled_fixed_net_eur"], "0.00 EUR");
+
+    // Workspace-wide erp_projects_list is read-only and strictly workspace-isolated
+    let list_a: Value = serde_json::from_str(
+        &f.call("erp_projects_list", json!({"workspace": ws_a}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&f.dispatch.node.pile).unwrap(), before);
+    assert_eq!(list_a["total_projects_in_workspace"], 1);
+    assert_eq!(list_a["matched_projects_count"], 1);
+    assert_eq!(list_a["definite_net_after_credits_eur"], "4620.00 EUR");
+    assert_eq!(list_a["projects"][0]["project"], project_id);
+
+    let list_b: Value = serde_json::from_str(
+        &f.call("erp_projects_list", json!({"workspace": ws_b}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_b["total_projects_in_workspace"], 0);
+    assert_eq!(list_b["matched_projects_count"], 0);
 
     // Workspace B is strictly isolated: cannot read or draft against A's project
     assert!(f

@@ -371,12 +371,59 @@ pub struct ProjectSummary {
     pub billable_hours_active: String,
     pub non_billable_hours_active: String,
     pub unbilled_billable_hours_active: String,
+    pub unbilled_fixed_quote_lines: Vec<String>,
+    pub unbilled_fixed_net_eur: String,
     pub drafts: Vec<InvoiceDraftView>,
     pub credit_notes: Vec<CreditNoteDraftView>,
     pub active_drafts_net_eur: String,
     pub active_credits_net_eur: String,
     pub net_after_credits_eur: String,
     pub diagnostics: Vec<String>,
+}
+
+/// Optional read-only filter for [`Billing::list_projects`].
+#[derive(Clone, Debug, Default)]
+pub struct ProjectsFilter {
+    pub only_with_unbilled: bool,
+    pub customer_contains: Option<String>,
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectListRow {
+    pub project: String,
+    pub titles: Vec<String>,
+    pub customer_labels: Vec<String>,
+    pub project_refs: Vec<String>,
+    pub budgets_eur: Vec<String>,
+    pub active_quotes_count: usize,
+    pub active_time_entries_count: usize,
+    pub active_drafts_count: usize,
+    pub active_credits_count: usize,
+    pub billable_hours_active: String,
+    pub unbilled_billable_hours_active: String,
+    pub unbilled_fixed_lines_count: usize,
+    pub unbilled_fixed_net_eur: String,
+    pub active_drafts_net_eur: String,
+    pub active_credits_net_eur: String,
+    pub net_after_credits_eur: String,
+    pub diagnostics_count: usize,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectsOverview {
+    pub total_projects_in_workspace: usize,
+    pub matched_projects_count: usize,
+    pub definite_projects_count: usize,
+    pub projects_with_diagnostics_count: usize,
+    pub excluded_projects_with_diagnostics: Vec<String>,
+    pub definite_unbilled_billable_hours: String,
+    pub definite_unbilled_fixed_net_eur: String,
+    pub definite_active_drafts_net_eur: String,
+    pub definite_active_credits_net_eur: String,
+    pub definite_net_after_credits_eur: String,
+    pub projects: Vec<ProjectListRow>,
 }
 
 fn hex(id: Id) -> String {
@@ -3004,7 +3051,8 @@ impl Billing {
     }
 
     /// Read-only project summary: quotes, booked time entries, unbilled hours,
-    /// and draft-only customer invoices with full provenance. Performs zero writes.
+    /// unbilled fixed quote lines, and draft-only customer invoices/credit notes
+    /// with full provenance. Performs zero writes.
     /// Open-world conflicts or unavailable attachments on individual entities are
     /// reported in `diagnostics` without hiding unrelated readable records.
     pub fn project_summary(&self, project_id: Id) -> Result<ProjectSummary> {
@@ -3014,322 +3062,578 @@ impl Billing {
                 "unknown project {:X}",
                 project_id
             );
-            let mut diagnostics = Vec::new();
-            let titles = read_text_values(
-                facts,
-                reader,
-                project_id,
-                &metadata::name,
-                TextReadMode::Tolerant,
-                &format!("project {project_id:X} title"),
-                Some(&mut diagnostics),
-            )?;
-            let customer_labels = read_text_values(
-                facts,
-                reader,
-                project_id,
-                &customer_label,
-                TextReadMode::Tolerant,
-                &format!("project {project_id:X} customer_label"),
-                Some(&mut diagnostics),
-            )?;
-            let project_refs = read_text_values(
-                facts,
-                reader,
-                project_id,
-                &project_ref,
-                TextReadMode::Tolerant,
-                &format!("project {project_id:X} project_ref"),
-                Some(&mut diagnostics),
-            )?;
-            let mut budgets = Vec::new();
-            for b in find!(v: Inline<Currency<Euro>>, pattern!(facts, [{ project_id @ project::budget: ?v }])) {
-                match decode_eur(b) {
-                    Ok(amt) => budgets.push(format_eur_exact(amt)),
-                    Err(err) => diagnostics.push(format!(
-                        "project {project_id:X} budget decode failed: {err:#}"
-                    )),
-                }
-            }
-            budgets.sort();
-            budgets.dedup();
+            Ok(project_summary_in(facts, reader, project_id)?.summary)
+        })
+    }
 
-            // Quotes (per-quote error isolation so one conflicting quote never hides unrelated records)
-            let mut qids: Vec<Id> = find!(
-                q: Id,
-                pattern!(facts, [{ ?q @ metadata::tag: KIND_QUOTE, sales::project: project_id }])
+    /// Read-only workspace overview of all `KIND_PROJECT` entities, their unbilled
+    /// billable hours, unbilled fixed quote lines, active drafts/credit notes, and
+    /// definite workspace totals (strictly excluding projects with diagnostics from
+    /// `definite_*` sums and naming any uncertain projects filtered out).
+    pub fn list_projects(&self, filter: ProjectsFilter) -> Result<ProjectsOverview> {
+        let customer_needle = match filter.customer_contains.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                ensure!(
+                    !trimmed.is_empty(),
+                    "customer_contains filter must not be empty when supplied"
+                );
+                Some(trimmed.to_lowercase())
+            }
+            None => None,
+        };
+        let query_needle = match filter.query.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                ensure!(
+                    !trimmed.is_empty(),
+                    "query filter must not be empty when supplied"
+                );
+                Some(trimmed.to_lowercase())
+            }
+            None => None,
+        };
+
+        self.with_view(false, |_, _, _, facts, reader| {
+            let mut pids: Vec<Id> = find!(
+                p: Id,
+                pattern!(facts, [{ ?p @ metadata::tag: KIND_PROJECT }])
             )
             .collect();
-            qids.sort();
-            qids.dedup();
-            let mut quotes = Vec::with_capacity(qids.len());
-            for qid in qids {
-                let quote_res: Result<QuoteSummary> = (|| {
-                    let qdate_vals: Result<Vec<_>> =
-                        find!(d: Inline<CivilDay>, pattern!(facts, [{ qid @ civil_date: ?d }]))
-                            .map(|v| {
-                                CivilDate::try_from_inline(&v)
-                                    .map_err(|e| anyhow::anyhow!("decode quote {qid:X} date: {e:?}"))
-                            })
-                            .collect();
-                    let qdate = one_unique(qdate_vals?, &format!("quote {qid:X} date"))?;
-                    let label = optional_unique(
-                        read_text_values(
-                            facts,
-                            reader,
-                            qid,
-                            &metadata::name,
-                            TextReadMode::Tolerant,
-                            &format!("quote {qid:X} label"),
-                            Some(&mut diagnostics),
-                        )?,
-                        &format!("quote {qid:X} label"),
-                    )?;
-                    let qlines = read_quote_lines(
-                        facts,
-                        reader,
-                        qid,
-                        TextReadMode::Tolerant,
-                        Some(&mut diagnostics),
-                    )?;
-                    let rate_nets: Vec<_> =
-                        qlines.iter().map(|l| (l.tax_rate, l.net_exact)).collect();
-                    let totals = compute_totals(&rate_nets)?;
-                    let line_views = qlines
-                        .into_iter()
-                        .map(|l| {
-                            Ok(QuoteLineView {
-                                id: hex(l.id),
-                                position: l.position,
-                                description: l.description,
-                                billing_mode: l.mode,
-                                quantity: format_ratio(l.quantity),
-                                unit: l.unit,
-                                unit_price_eur: format_eur_exact(l.unit_price),
-                                discount_percent: format_percent(l.discount),
-                                tax_rate_percent: format_percent(l.tax_rate),
-                                net_exact_eur: format_eur_exact(l.net_exact),
-                                net_eur: format_eur_cents(round_eur_cents(l.net_exact)?)?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(QuoteSummary {
-                        id: hex(qid),
-                        quote_date: qdate.to_string(),
-                        label,
-                        active: !is_superseded(facts, qid, KIND_QUOTE),
-                        lines: line_views,
-                        net_eur: format_eur_cents(totals.net_rounded)?,
-                        tax_eur: format_eur_cents(totals.tax_rounded)?,
-                        gross_eur: format_eur_cents(totals.gross_rounded)?,
-                    })
-                })();
-                match quote_res {
-                    Ok(q) => quotes.push(q),
-                    Err(err) => diagnostics.push(format!(
-                        "quote {qid:X} skipped due to open-world conflict or incomplete facts: {err:#}"
-                    )),
-                }
-            }
-            quotes.sort_by(|a, b| (&a.quote_date, &a.id).cmp(&(&b.quote_date, &b.id)));
+            pids.sort();
+            pids.dedup();
 
-            // Time entries (per-entry error isolation + explicit forked-lineage diagnostics)
-            let mut tids: Vec<Id> = find!(
-                t: Id,
-                pattern!(facts, [{ ?t @ metadata::tag: KIND_TIME_RECORD, booking::project: project_id }])
-            )
-            .collect();
-            tids.sort();
-            tids.dedup();
-            // Group raw active time-entry tips by supersedes lineage BEFORE dropping unreadable/conflicting
-            // siblings so a readable tip paired with a conflicting sibling is still flagged as forked and
-            // excluded from active/unbilled hour scalars (matching create_invoice_draft's auto-billing refusal).
-            let mut raw_active_by_lineage: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
-            for &tid in &tids {
-                if !is_superseded(facts, tid, KIND_TIME_RECORD) {
-                    let root = lineage_root(facts, tid, KIND_TIME_RECORD);
-                    raw_active_by_lineage.entry(root).or_default().push(tid);
-                }
-            }
+            let total_projects_in_workspace = pids.len();
+            let mut rows = Vec::new();
+            let mut excluded_projects_with_diagnostics = Vec::new();
+            let mut definite_projects_count = 0usize;
+            let mut projects_with_diagnostics_count = 0usize;
+            let mut def_unbilled_hours = Ratio::from_integer(0);
+            let mut def_unbilled_fixed = Amount::<Euro>::from_minor(0).unwrap();
+            let mut def_active_drafts = Amount::<Euro>::from_minor(0).unwrap();
+            let mut def_active_credits = Amount::<Euro>::from_minor(0).unwrap();
+            let mut def_net_after_credits = Amount::<Euro>::from_minor(0).unwrap();
 
-            let mut all_time = Vec::with_capacity(tids.len());
-            for tid in tids {
-                match read_time_entry(
-                    facts,
-                    reader,
-                    tid,
-                    TextReadMode::Tolerant,
-                    Some(&mut diagnostics),
-                ) {
-                    Ok(rec) => all_time.push(rec),
-                    Err(err) => diagnostics.push(format!(
-                        "time entry {tid:X} skipped due to open-world conflict or incomplete facts: {err:#}"
-                    )),
-                }
-            }
-            all_time.sort_by(|a, b| (&a.service_date, a.id).cmp(&(&b.service_date, b.id)));
+            for pid in pids {
+                let computed = project_summary_in(facts, reader, pid)?;
+                let s = &computed.summary;
 
-            let active_draft_map =
-                active_drafts_referencing_time(facts, project_id, &BTreeSet::new());
-
-            let mut forked_active_ids: BTreeSet<Id> = BTreeSet::new();
-            for (root, members) in &raw_active_by_lineage {
-                if members.len() > 1 {
-                    let ids_hex: Vec<String> = members.iter().copied().map(hex).collect();
-                    diagnostics.push(format!(
-                        "forked active time-entry lineage {root:X} has {} active revisions [{}]; excluded from active hour totals and auto-billing until resolved",
-                        members.len(),
-                        ids_hex.join(", ")
-                    ));
-                    for &m in members {
-                        forked_active_ids.insert(m);
+                let customer_ok = match customer_needle.as_deref() {
+                    Some(needle) => s
+                        .customer_labels
+                        .iter()
+                        .any(|c| c.to_lowercase().contains(needle)),
+                    None => true,
+                };
+                let query_ok = match query_needle.as_deref() {
+                    Some(needle) => {
+                        s.titles.iter().any(|t| t.to_lowercase().contains(needle))
+                            || s.project_refs
+                                .iter()
+                                .any(|r| r.to_lowercase().contains(needle))
+                            || s.customer_labels
+                                .iter()
+                                .any(|c| c.to_lowercase().contains(needle))
                     }
-                }
-            }
-
-            let mut billable_hours = Ratio::from_integer(0);
-            let mut non_billable_hours = Ratio::from_integer(0);
-            let mut unbilled_billable_hours = Ratio::from_integer(0);
-
-            let time_entries: Vec<TimeSummary> = all_time
-                .iter()
-                .map(|t| {
-                    let drafted_in = active_draft_map
-                        .get(&t.id)
-                        .map(|v| v.iter().map(|d| hex(*d)).collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    if t.active && !forked_active_ids.contains(&t.id) {
-                        if t.billable {
-                            billable_hours += t.hours;
-                            if drafted_in.is_empty() {
-                                unbilled_billable_hours += t.hours;
-                            }
-                        } else {
-                            non_billable_hours += t.hours;
-                        }
+                    None => true,
+                };
+                if !customer_ok || !query_ok {
+                    if computed.has_metadata_diagnostics {
+                        excluded_projects_with_diagnostics.push(s.project.clone());
                     }
-                    TimeSummary {
-                        id: hex(t.id),
-                        service_date: t.service_date.to_string(),
-                        hours: format_ratio(t.hours),
-                        billable: t.billable,
-                        active: t.active,
-                        supersedes: t.supersedes.iter().copied().map(hex).collect(),
-                        drafted_in,
-                        quote_line: t.quote_line.map(hex),
-                        hourly_rate_eur: t.hourly_rate.map(format_eur_exact),
-                        performer: t.performer.map(hex),
-                        note: t.note.clone(),
+                    continue;
+                }
+
+                let has_unbilled = computed.unbilled_billable_hours > Ratio::from_integer(0)
+                    || !s.unbilled_fixed_quote_lines.is_empty();
+                if filter.only_with_unbilled && !has_unbilled {
+                    if !s.diagnostics.is_empty() {
+                        excluded_projects_with_diagnostics.push(s.project.clone());
                     }
-                })
-                .collect();
-
-            // Drafts (per-draft error isolation)
-            let mut dids: Vec<Id> = find!(
-                d: Id,
-                pattern!(facts, [{ ?d @ metadata::tag: KIND_INVOICE_DRAFT, sales::project: project_id }])
-            )
-            .collect();
-            dids.sort();
-            dids.dedup();
-            let mut drafts = Vec::with_capacity(dids.len());
-            for did in dids {
-                match read_draft_view(
-                    facts,
-                    reader,
-                    did,
-                    project_id,
-                    &all_time,
-                    &active_draft_map,
-                    TextReadMode::Tolerant,
-                    Some(&mut diagnostics),
-                ) {
-                    Ok(view) => drafts.push(view),
-                    Err(err) => diagnostics.push(format!(
-                        "invoice draft {did:X} skipped due to open-world conflict or incomplete facts: {err:#}"
-                    )),
+                    continue;
                 }
-            }
-            drafts.sort_by(|a, b| (&a.draft_date, &a.draft).cmp(&(&b.draft_date, &b.draft)));
 
-            let active_draft_ids: BTreeSet<String> = drafts
-                .iter()
-                .filter(|d| d.active)
-                .map(|d| d.draft.clone())
-                .collect();
-            let mut active_drafts_net = Amount::<Euro>::from_minor(0).unwrap();
-            for d in &drafts {
-                if d.active {
-                    let net = parse_eur(&d.net_eur)?;
-                    active_drafts_net = active_drafts_net
-                        .checked_add(net)
-                        .map_err(|e| anyhow::anyhow!("active drafts net overflow: {e:?}"))?;
+                if s.diagnostics.is_empty() {
+                    definite_projects_count += 1;
+                    def_unbilled_hours += computed.unbilled_billable_hours;
+                    def_unbilled_fixed = def_unbilled_fixed
+                        .checked_add(computed.unbilled_fixed_net)
+                        .map_err(|e| anyhow::anyhow!("workspace unbilled fixed overflow: {e:?}"))?;
+                    def_active_drafts = def_active_drafts
+                        .checked_add(computed.active_drafts_net)
+                        .map_err(|e| anyhow::anyhow!("workspace active drafts overflow: {e:?}"))?;
+                    def_active_credits = def_active_credits
+                        .checked_add(computed.active_credits_net)
+                        .map_err(|e| anyhow::anyhow!("workspace active credits overflow: {e:?}"))?;
+                    def_net_after_credits = def_net_after_credits
+                        .checked_add(computed.net_after_credits)
+                        .map_err(|e| anyhow::anyhow!("workspace net after credits overflow: {e:?}"))?;
+                } else {
+                    projects_with_diagnostics_count += 1;
                 }
+
+                let active_quotes_count = s.quotes.iter().filter(|q| q.active).count();
+                let active_time_entries_count = s.time_entries.iter().filter(|t| t.active).count();
+                let active_drafts_count = s.drafts.iter().filter(|d| d.active).count();
+                let active_credits_count = s.credit_notes.iter().filter(|c| c.active).count();
+                let unbilled_fixed_lines_count = s.unbilled_fixed_quote_lines.len();
+                let diagnostics_count = s.diagnostics.len();
+
+                rows.push(ProjectListRow {
+                    project: computed.summary.project,
+                    titles: computed.summary.titles,
+                    customer_labels: computed.summary.customer_labels,
+                    project_refs: computed.summary.project_refs,
+                    budgets_eur: computed.summary.budgets_eur,
+                    active_quotes_count,
+                    active_time_entries_count,
+                    active_drafts_count,
+                    active_credits_count,
+                    billable_hours_active: computed.summary.billable_hours_active,
+                    unbilled_billable_hours_active: computed.summary.unbilled_billable_hours_active,
+                    unbilled_fixed_lines_count,
+                    unbilled_fixed_net_eur: computed.summary.unbilled_fixed_net_eur,
+                    active_drafts_net_eur: computed.summary.active_drafts_net_eur,
+                    active_credits_net_eur: computed.summary.active_credits_net_eur,
+                    net_after_credits_eur: computed.summary.net_after_credits_eur,
+                    diagnostics_count,
+                    diagnostics: computed.summary.diagnostics,
+                });
             }
 
-            // Credit notes (per-credit-note error isolation)
-            let mut cnids: Vec<Id> = find!(
-                cn: Id,
-                pattern!(facts, [{ ?cn @ metadata::tag: KIND_CREDIT_NOTE_DRAFT, sales::project: project_id }])
-            )
-            .collect();
-            cnids.sort();
-            cnids.dedup();
-            let mut credit_notes = Vec::with_capacity(cnids.len());
-            let mut active_credits_net = Amount::<Euro>::from_minor(0).unwrap();
-            for cnid in cnids {
-                match read_credit_note_view(
-                    facts,
-                    reader,
-                    cnid,
-                    project_id,
-                    TextReadMode::Tolerant,
-                    Some(&mut diagnostics),
-                ) {
-                    Ok(view) => {
-                        if view.active {
-                            if active_draft_ids.contains(&view.source_draft) {
-                                let net = parse_eur(&view.credited_net_eur)?;
-                                active_credits_net = active_credits_net
-                                    .checked_add(net)
-                                    .map_err(|e| anyhow::anyhow!("active credits net overflow: {e:?}"))?;
-                            } else {
-                                diagnostics.push(format!(
-                                    "active credit note draft {} references superseded or unreadable invoice draft {}; excluded from net_after_credits_eur to avoid double cancellation",
-                                    view.credit_note, view.source_draft
-                                ));
-                            }
-                        }
-                        credit_notes.push(view);
-                    }
-                    Err(err) => diagnostics.push(format!(
-                        "credit note draft {cnid:X} skipped due to open-world conflict or incomplete facts: {err:#}"
-                    )),
-                }
-            }
-            credit_notes.sort_by(|a, b| (&a.credit_date, &a.credit_note).cmp(&(&b.credit_date, &b.credit_note)));
-            let net_after_credits = active_drafts_net
-                .checked_sub(active_credits_net)
-                .map_err(|e| anyhow::anyhow!("net after credits overflow: {e:?}"))?;
+            rows.sort_by(|a, b| {
+                let key_a = (
+                    a.project_refs.first().map(String::as_str).unwrap_or(""),
+                    a.titles.first().map(String::as_str).unwrap_or(""),
+                    a.project.as_str(),
+                );
+                let key_b = (
+                    b.project_refs.first().map(String::as_str).unwrap_or(""),
+                    b.titles.first().map(String::as_str).unwrap_or(""),
+                    b.project.as_str(),
+                );
+                key_a.cmp(&key_b)
+            });
+            excluded_projects_with_diagnostics.sort();
+            excluded_projects_with_diagnostics.dedup();
 
-            Ok(ProjectSummary {
-                project: hex(project_id),
-                titles,
-                customer_labels,
-                project_refs,
-                budgets_eur: budgets,
-                quotes,
-                time_entries,
-                billable_hours_active: format_ratio(billable_hours),
-                non_billable_hours_active: format_ratio(non_billable_hours),
-                unbilled_billable_hours_active: format_ratio(unbilled_billable_hours),
-                drafts,
-                credit_notes,
-                active_drafts_net_eur: format_eur_cents(active_drafts_net)?,
-                active_credits_net_eur: format_eur_cents(active_credits_net)?,
-                net_after_credits_eur: format_eur_cents(net_after_credits)?,
-                diagnostics,
+            Ok(ProjectsOverview {
+                total_projects_in_workspace,
+                matched_projects_count: rows.len(),
+                definite_projects_count,
+                projects_with_diagnostics_count,
+                excluded_projects_with_diagnostics,
+                definite_unbilled_billable_hours: format_ratio(def_unbilled_hours),
+                definite_unbilled_fixed_net_eur: format_eur_cents(def_unbilled_fixed)?,
+                definite_active_drafts_net_eur: format_eur_cents(def_active_drafts)?,
+                definite_active_credits_net_eur: format_eur_cents(def_active_credits)?,
+                definite_net_after_credits_eur: format_eur_cents(def_net_after_credits)?,
+                projects: rows,
             })
         })
     }
+}
+
+struct ProjectComputed {
+    summary: ProjectSummary,
+    unbilled_billable_hours: Ratio<i128>,
+    unbilled_fixed_net: Amount<Euro>,
+    active_drafts_net: Amount<Euro>,
+    active_credits_net: Amount<Euro>,
+    net_after_credits: Amount<Euro>,
+    has_metadata_diagnostics: bool,
+}
+
+fn project_summary_in(
+    facts: &TribleSet,
+    reader: &FacultySnapshot,
+    project_id: Id,
+) -> Result<ProjectComputed> {
+    let mut diagnostics = Vec::new();
+    let titles = read_text_values(
+        facts,
+        reader,
+        project_id,
+        &metadata::name,
+        TextReadMode::Tolerant,
+        &format!("project {project_id:X} title"),
+        Some(&mut diagnostics),
+    )?;
+    let customer_labels = read_text_values(
+        facts,
+        reader,
+        project_id,
+        &customer_label,
+        TextReadMode::Tolerant,
+        &format!("project {project_id:X} customer_label"),
+        Some(&mut diagnostics),
+    )?;
+    let project_refs = read_text_values(
+        facts,
+        reader,
+        project_id,
+        &project_ref,
+        TextReadMode::Tolerant,
+        &format!("project {project_id:X} project_ref"),
+        Some(&mut diagnostics),
+    )?;
+    let has_metadata_diagnostics = !diagnostics.is_empty();
+
+    let mut budgets = Vec::new();
+    for b in find!(v: Inline<Currency<Euro>>, pattern!(facts, [{ project_id @ project::budget: ?v }])) {
+        match decode_eur(b) {
+            Ok(amt) => budgets.push(format_eur_exact(amt)),
+            Err(err) => diagnostics.push(format!(
+                "project {project_id:X} budget decode failed: {err:#}"
+            )),
+        }
+    }
+    budgets.sort();
+    budgets.dedup();
+
+    // Quotes (per-quote error isolation + explicit forked-lineage & cross-revision diagnostics)
+    let mut qids: Vec<Id> = find!(
+        q: Id,
+        pattern!(facts, [{ ?q @ metadata::tag: KIND_QUOTE, sales::project: project_id }])
+    )
+    .collect();
+    qids.sort();
+    qids.dedup();
+
+    let mut raw_active_quotes_by_lineage: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    for &qid in &qids {
+        if !is_superseded(facts, qid, KIND_QUOTE) {
+            let root = lineage_root(facts, qid, KIND_QUOTE);
+            raw_active_quotes_by_lineage.entry(root).or_default().push(qid);
+        }
+    }
+    let mut forked_active_quote_ids: BTreeSet<Id> = BTreeSet::new();
+    for (root, members) in &raw_active_quotes_by_lineage {
+        if members.len() > 1 {
+            let ids_hex: Vec<String> = members.iter().copied().map(hex).collect();
+            diagnostics.push(format!(
+                "forked active quote lineage {root:X} has {} active revisions [{}]; excluded from unbilled fixed totals until resolved",
+                members.len(),
+                ids_hex.join(", ")
+            ));
+            for &m in members {
+                forked_active_quote_ids.insert(m);
+            }
+        }
+    }
+
+    let (billed_fixed_lines, billed_fixed_quotes) =
+        active_drafts_referencing_fixed_quotes(facts, project_id, &BTreeSet::new());
+
+    let mut quotes = Vec::with_capacity(qids.len());
+    let mut unbilled_fixed_quote_lines = Vec::new();
+    let mut unbilled_fixed_net = Amount::<Euro>::from_minor(0).unwrap();
+    for qid in qids {
+        let quote_res: Result<(QuoteSummary, Vec<StoredQuoteLine>)> = (|| {
+            let qdate_vals: Result<Vec<_>> =
+                find!(d: Inline<CivilDay>, pattern!(facts, [{ qid @ civil_date: ?d }]))
+                    .map(|v| {
+                        CivilDate::try_from_inline(&v)
+                            .map_err(|e| anyhow::anyhow!("decode quote {qid:X} date: {e:?}"))
+                    })
+                    .collect();
+            let qdate = one_unique(qdate_vals?, &format!("quote {qid:X} date"))?;
+            let label = optional_unique(
+                read_text_values(
+                    facts,
+                    reader,
+                    qid,
+                    &metadata::name,
+                    TextReadMode::Tolerant,
+                    &format!("quote {qid:X} label"),
+                    Some(&mut diagnostics),
+                )?,
+                &format!("quote {qid:X} label"),
+            )?;
+            let qlines = read_quote_lines(
+                facts,
+                reader,
+                qid,
+                TextReadMode::Tolerant,
+                Some(&mut diagnostics),
+            )?;
+            let rate_nets: Vec<_> = qlines.iter().map(|l| (l.tax_rate, l.net_exact)).collect();
+            let totals = compute_totals(&rate_nets)?;
+            let line_views = qlines
+                .iter()
+                .map(|l| {
+                    Ok(QuoteLineView {
+                        id: hex(l.id),
+                        position: l.position,
+                        description: l.description.clone(),
+                        billing_mode: l.mode,
+                        quantity: format_ratio(l.quantity),
+                        unit: l.unit.clone(),
+                        unit_price_eur: format_eur_exact(l.unit_price),
+                        discount_percent: format_percent(l.discount),
+                        tax_rate_percent: format_percent(l.tax_rate),
+                        net_exact_eur: format_eur_exact(l.net_exact),
+                        net_eur: format_eur_cents(round_eur_cents(l.net_exact)?)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let summary = QuoteSummary {
+                id: hex(qid),
+                quote_date: qdate.to_string(),
+                label,
+                active: !is_superseded(facts, qid, KIND_QUOTE),
+                lines: line_views,
+                net_eur: format_eur_cents(totals.net_rounded)?,
+                tax_eur: format_eur_cents(totals.tax_rounded)?,
+                gross_eur: format_eur_cents(totals.gross_rounded)?,
+            };
+            Ok((summary, qlines))
+        })();
+        match quote_res {
+            Ok((q, qlines)) => {
+                if q.active && !forked_active_quote_ids.contains(&qid) {
+                    let cross_drafts: BTreeSet<Id> = billed_fixed_quotes
+                        .get(&qid)
+                        .into_iter()
+                        .flatten()
+                        .filter(|(other_q, _)| *other_q != qid)
+                        .map(|(_, d)| *d)
+                        .collect();
+                    if !cross_drafts.is_empty() {
+                        let existing_hex: Vec<String> = cross_drafts.into_iter().map(hex).collect();
+                        diagnostics.push(format!(
+                            "active quote {qid:X}'s supersedes lineage is already billed in active invoice draft(s) {}; fixed lines excluded from unbilled_fixed_net_eur until those draft(s) are superseded or credited",
+                            existing_hex.join(", ")
+                        ));
+                    } else {
+                        for l in &qlines {
+                            if l.mode == BillingMode::Fixed
+                                && !billed_fixed_lines.contains_key(&l.id)
+                            {
+                                let line_net = round_eur_cents(l.net_exact)?;
+                                unbilled_fixed_quote_lines.push(hex(l.id));
+                                unbilled_fixed_net = unbilled_fixed_net
+                                    .checked_add(line_net)
+                                    .map_err(|e| {
+                                        anyhow::anyhow!("unbilled fixed net overflow: {e:?}")
+                                    })?;
+                            }
+                        }
+                    }
+                }
+                quotes.push(q);
+            }
+            Err(err) => diagnostics.push(format!(
+                "quote {qid:X} skipped due to open-world conflict or incomplete facts: {err:#}"
+            )),
+        }
+    }
+    quotes.sort_by(|a, b| (&a.quote_date, &a.id).cmp(&(&b.quote_date, &b.id)));
+    unbilled_fixed_quote_lines.sort();
+    unbilled_fixed_quote_lines.dedup();
+
+    // Time entries (per-entry error isolation + explicit forked-lineage diagnostics)
+    let mut tids: Vec<Id> = find!(
+        t: Id,
+        pattern!(facts, [{ ?t @ metadata::tag: KIND_TIME_RECORD, booking::project: project_id }])
+    )
+    .collect();
+    tids.sort();
+    tids.dedup();
+    let mut raw_active_by_lineage: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    for &tid in &tids {
+        if !is_superseded(facts, tid, KIND_TIME_RECORD) {
+            let root = lineage_root(facts, tid, KIND_TIME_RECORD);
+            raw_active_by_lineage.entry(root).or_default().push(tid);
+        }
+    }
+
+    let mut all_time = Vec::with_capacity(tids.len());
+    for tid in tids {
+        match read_time_entry(
+            facts,
+            reader,
+            tid,
+            TextReadMode::Tolerant,
+            Some(&mut diagnostics),
+        ) {
+            Ok(rec) => all_time.push(rec),
+            Err(err) => diagnostics.push(format!(
+                "time entry {tid:X} skipped due to open-world conflict or incomplete facts: {err:#}"
+            )),
+        }
+    }
+    all_time.sort_by(|a, b| (&a.service_date, a.id).cmp(&(&b.service_date, b.id)));
+
+    let active_draft_map = active_drafts_referencing_time(facts, project_id, &BTreeSet::new());
+
+    let mut forked_active_ids: BTreeSet<Id> = BTreeSet::new();
+    for (root, members) in &raw_active_by_lineage {
+        if members.len() > 1 {
+            let ids_hex: Vec<String> = members.iter().copied().map(hex).collect();
+            diagnostics.push(format!(
+                "forked active time-entry lineage {root:X} has {} active revisions [{}]; excluded from active hour totals and auto-billing until resolved",
+                members.len(),
+                ids_hex.join(", ")
+            ));
+            for &m in members {
+                forked_active_ids.insert(m);
+            }
+        }
+    }
+
+    let mut billable_hours = Ratio::from_integer(0);
+    let mut non_billable_hours = Ratio::from_integer(0);
+    let mut unbilled_billable_hours = Ratio::from_integer(0);
+
+    let time_entries: Vec<TimeSummary> = all_time
+        .iter()
+        .map(|t| {
+            let drafted_in = active_draft_map
+                .get(&t.id)
+                .map(|v| v.iter().map(|d| hex(*d)).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if t.active && !forked_active_ids.contains(&t.id) {
+                if t.billable {
+                    billable_hours += t.hours;
+                    if drafted_in.is_empty() {
+                        unbilled_billable_hours += t.hours;
+                    }
+                } else {
+                    non_billable_hours += t.hours;
+                }
+            }
+            TimeSummary {
+                id: hex(t.id),
+                service_date: t.service_date.to_string(),
+                hours: format_ratio(t.hours),
+                billable: t.billable,
+                active: t.active,
+                supersedes: t.supersedes.iter().copied().map(hex).collect(),
+                drafted_in,
+                quote_line: t.quote_line.map(hex),
+                hourly_rate_eur: t.hourly_rate.map(format_eur_exact),
+                performer: t.performer.map(hex),
+                note: t.note.clone(),
+            }
+        })
+        .collect();
+
+    // Drafts (per-draft error isolation)
+    let mut dids: Vec<Id> = find!(
+        d: Id,
+        pattern!(facts, [{ ?d @ metadata::tag: KIND_INVOICE_DRAFT, sales::project: project_id }])
+    )
+    .collect();
+    dids.sort();
+    dids.dedup();
+    let mut drafts = Vec::with_capacity(dids.len());
+    for did in dids {
+        match read_draft_view(
+            facts,
+            reader,
+            did,
+            project_id,
+            &all_time,
+            &active_draft_map,
+            TextReadMode::Tolerant,
+            Some(&mut diagnostics),
+        ) {
+            Ok(view) => drafts.push(view),
+            Err(err) => diagnostics.push(format!(
+                "invoice draft {did:X} skipped due to open-world conflict or incomplete facts: {err:#}"
+            )),
+        }
+    }
+    drafts.sort_by(|a, b| (&a.draft_date, &a.draft).cmp(&(&b.draft_date, &b.draft)));
+
+    let active_draft_ids: BTreeSet<String> = drafts
+        .iter()
+        .filter(|d| d.active)
+        .map(|d| d.draft.clone())
+        .collect();
+    let mut active_drafts_net = Amount::<Euro>::from_minor(0).unwrap();
+    for d in &drafts {
+        if d.active {
+            let net = parse_eur(&d.net_eur)?;
+            active_drafts_net = active_drafts_net
+                .checked_add(net)
+                .map_err(|e| anyhow::anyhow!("active drafts net overflow: {e:?}"))?;
+        }
+    }
+
+    // Credit notes (per-credit-note error isolation)
+    let mut cnids: Vec<Id> = find!(
+        cn: Id,
+        pattern!(facts, [{ ?cn @ metadata::tag: KIND_CREDIT_NOTE_DRAFT, sales::project: project_id }])
+    )
+    .collect();
+    cnids.sort();
+    cnids.dedup();
+    let mut credit_notes = Vec::with_capacity(cnids.len());
+    let mut active_credits_net = Amount::<Euro>::from_minor(0).unwrap();
+    for cnid in cnids {
+        match read_credit_note_view(
+            facts,
+            reader,
+            cnid,
+            project_id,
+            TextReadMode::Tolerant,
+            Some(&mut diagnostics),
+        ) {
+            Ok(view) => {
+                if view.active {
+                    if active_draft_ids.contains(&view.source_draft) {
+                        let net = parse_eur(&view.credited_net_eur)?;
+                        active_credits_net = active_credits_net
+                            .checked_add(net)
+                            .map_err(|e| anyhow::anyhow!("active credits net overflow: {e:?}"))?;
+                    } else {
+                        diagnostics.push(format!(
+                            "active credit note draft {} references superseded or unreadable invoice draft {}; excluded from net_after_credits_eur to avoid double cancellation",
+                            view.credit_note, view.source_draft
+                        ));
+                    }
+                }
+                credit_notes.push(view);
+            }
+            Err(err) => diagnostics.push(format!(
+                "credit note draft {cnid:X} skipped due to open-world conflict or incomplete facts: {err:#}"
+            )),
+        }
+    }
+    credit_notes.sort_by(|a, b| (&a.credit_date, &a.credit_note).cmp(&(&b.credit_date, &b.credit_note)));
+    let net_after_credits = active_drafts_net
+        .checked_sub(active_credits_net)
+        .map_err(|e| anyhow::anyhow!("net after credits overflow: {e:?}"))?;
+
+    let summary = ProjectSummary {
+        project: hex(project_id),
+        titles,
+        customer_labels,
+        project_refs,
+        budgets_eur: budgets,
+        quotes,
+        time_entries,
+        billable_hours_active: format_ratio(billable_hours),
+        non_billable_hours_active: format_ratio(non_billable_hours),
+        unbilled_billable_hours_active: format_ratio(unbilled_billable_hours),
+        unbilled_fixed_quote_lines,
+        unbilled_fixed_net_eur: format_eur_cents(unbilled_fixed_net)?,
+        drafts,
+        credit_notes,
+        active_drafts_net_eur: format_eur_cents(active_drafts_net)?,
+        active_credits_net_eur: format_eur_cents(active_credits_net)?,
+        net_after_credits_eur: format_eur_cents(net_after_credits)?,
+        diagnostics,
+    };
+    Ok(ProjectComputed {
+        summary,
+        unbilled_billable_hours,
+        unbilled_fixed_net,
+        active_drafts_net,
+        active_credits_net,
+        net_after_credits,
+        has_metadata_diagnostics,
+    })
 }
