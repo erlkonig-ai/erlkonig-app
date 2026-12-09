@@ -32,9 +32,14 @@
 //! record that decides it has exactly one live head with one value per
 //! deciding field; otherwise the row is listed separately as forked or
 //! unknown, with each observation shown, and is never added to a total. An
-//! absent amount is unknown, not zero (the importer drops a recorded `0` for
-//! these columns, so absence means "0 or not captured"); an absent `f_17` is
-//! "no positive balance recorded" and the invoice is not listed.
+//! absent amount is unknown, not zero (the importer preserves recorded `0.00 EUR`
+//! separately from SQL NULL for sales totals and payment allocations); a past-due
+//! invoice with an absent `f_17` is listed under `past_due_forked_or_unknown`,
+//! while a recorded `0.00 EUR` is treated as no positive balance recorded.
+//!
+//! *Recorded decisions (private scratch inspection).* Any attributed billing-lead
+//! decisions in the same collection are attached per row without hiding leads or
+//! emitting a management-facing "Agreed" status label.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -48,7 +53,7 @@ use triblespace::core::metadata;
 use triblespace::core::repo::pile::PileSnapshot;
 use triblespace::prelude::*;
 
-use super::decisions::{decisions_for_space, LeadDecision, LeadKind};
+use super::decisions::{decisions_for_space, DecisionsReport, LeadDecision, LeadKind};
 use super::dossier::format_eur;
 use super::schema::{
     allocation, booking, code, party, project, record, revolver, sales, time, user,
@@ -884,6 +889,58 @@ fn sum_single(docs: &[&Doc], amount: impl Fn(&DocHead) -> &Vec<Euros>) -> Option
     Some(s)
 }
 
+fn lead_decisions(
+    report: &DecisionsReport,
+    anchors: &[Id],
+    kind: LeadKind,
+) -> (Vec<LeadDecision>, Option<String>) {
+    let mut seen_ids = HashSet::new();
+    let mut decisions = Vec::new();
+    let mut reasons = Vec::new();
+    for &anchor in anchors {
+        let review = report.review_for(anchor, kind);
+        for d in review.latest_by_author {
+            if seen_ids.insert(d.decision_id.clone()) {
+                decisions.push(d);
+            }
+        }
+        if let Some(reason) = review.disagreement_reason {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+    }
+    if reasons.is_empty() && decisions.len() > 1 {
+        let verdicts: BTreeSet<_> = decisions.iter().map(|d| d.verdict).collect();
+        let amounts: BTreeSet<_> = decisions
+            .iter()
+            .map(|d| d.confirmed_outstanding_ratio)
+            .collect();
+        if verdicts.len() > 1 {
+            reasons.push("verdicts differ".to_owned());
+        } else if amounts.len() > 1 {
+            let v = decisions[0].verdict;
+            if amounts.contains(&None) {
+                reasons.push(format!(
+                    "verdict agrees ({}), but confirmed outstanding amount is specified in some decisions and unspecified in others",
+                    v.as_str()
+                ));
+            } else {
+                reasons.push(format!(
+                    "verdict agrees ({}), but confirmed outstanding amounts differ",
+                    v.as_str()
+                ));
+            }
+        }
+    }
+    let disagreement = if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join("; "))
+    };
+    (decisions, disagreement)
+}
+
 /// Compute the billing lists for `as_of` (`YYYY-MM-DD`, exclusive).
 pub fn billing_lists(
     space: &TribleSet,
@@ -897,35 +954,43 @@ pub fn billing_lists(
         heads: heads(space),
     };
     let (source_observed_earliest, source_observed_latest) = ctx.observed_range();
+    let decisions_report = decisions_for_space(space, reader);
     let docs = sales_documents(&ctx);
     let names: HashMap<Id, String> = docs.iter().map(|d| (d.anchor, ctx.doc_name(d))).collect();
     let allocations = allocations_by_document(&ctx, &names);
 
-    // ---- 1. past due with a balance recorded ----
+    // ---- 1. past due with a balance recorded (or absent f_17 on a past-due invoice) ----
     let mut past_due = Vec::new();
     let mut past_due_unsure = Vec::new();
     for doc in &docs {
-        let candidate = doc.live().any(|h| {
+        let has_positive_balance = doc.live().any(|h| {
             h.is(DOCTYPE_INVOICE)
                 && h.outstanding.iter().any(|v| *v > zero())
                 && h.due.iter().any(|d| d.as_str() < as_of.as_str())
         });
-        if !candidate {
+        let has_absent_balance = doc.live().any(|h| {
+            h.is(DOCTYPE_INVOICE)
+                && h.outstanding.is_empty()
+                && h.due.iter().any(|d| d.as_str() < as_of.as_str())
+        });
+        if !has_positive_balance && !has_absent_balance {
             continue;
         }
         let sure = doc.sure().filter(|h| h.is(DOCTYPE_INVOICE));
         let open = sure.and_then(|h| single(&h.outstanding));
         let due = sure.and_then(|h| single(&h.due));
         let mut uncertain = Vec::new();
-        if sure.is_none() {
-            uncertain.push(doc.forked_reason(&names[&doc.anchor]));
-        } else {
-            if open.is_none() {
+        if let Some(h) = sure {
+            if h.outstanding.is_empty() {
+                uncertain.push("outstanding amount (f_17) is not recorded".into());
+            } else if open.is_none() {
                 uncertain.push("several outstanding amounts in one observation".into());
             }
             if due.is_none() {
                 uncertain.push("several due dates in one observation".into());
             }
+        } else {
+            uncertain.push(doc.forked_reason(&names[&doc.anchor]));
         }
         let (allocated, n_alloc) = allocations
             .sure
@@ -944,7 +1009,9 @@ pub fn billing_lists(
                 "not comparable: an allocation naming this invoice is forked or has an unknown amount"
                     .to_owned()
             }
-            (None, _) => "not comparable: outstanding amount not single".to_owned(),
+            (None, _) => {
+                "not comparable: outstanding amount not recorded or not single".to_owned()
+            }
             (_, None) => "not comparable: gross not recorded or not single".to_owned(),
             (Some(a), Some(b)) if a == b => "agrees".to_owned(),
             _ => "differs".to_owned(),
@@ -953,6 +1020,8 @@ pub fn billing_lists(
         for h in doc.live() {
             project_ids.extend(h.projects.iter().copied());
         }
+        let (recorded_decisions, decision_disagreement) =
+            lead_decisions(&decisions_report, &[doc.anchor], LeadKind::Invoice);
         let row = PastDueRow {
             invoice: ctx.document_signal(doc),
             outstanding_eur: open.filter(|_| uncertain.is_empty()).map(format_eur),
@@ -968,8 +1037,8 @@ pub fn billing_lists(
                 .collect(),
             chaser: UNASSIGNED.to_owned(),
             uncertain,
-            recorded_decisions: Vec::new(),
-            decision_disagreement: None,
+            recorded_decisions,
+            decision_disagreement,
         };
         if row.uncertain.is_empty() {
             past_due.push((row, open));
@@ -1069,6 +1138,7 @@ pub fn billing_lists(
         // ---- 2. offer with no invoice recorded ----
         let offers_definite = project_sure
             && !sure_offers.is_empty()
+            && unsure_offers.is_empty()
             && sure_invoices.is_empty()
             && unsure_any_invoice.is_empty();
         let offers_possible =
@@ -1094,6 +1164,10 @@ pub fn billing_lists(
                     shown.push(d);
                 }
             }
+            let mut offer_anchors = vec![anchor];
+            offer_anchors.extend(shown.iter().map(|d| d.anchor));
+            let (recorded_decisions, decision_disagreement) =
+                lead_decisions(&decisions_report, &offer_anchors, LeadKind::Offer);
             let row = OfferRow {
                 project: ctx.project_ref(anchor),
                 offers: shown.iter().map(|d| ctx.document_signal(d)).collect(),
@@ -1104,8 +1178,8 @@ pub fn billing_lists(
                 document_owner: owners(),
                 chaser: UNASSIGNED.to_owned(),
                 uncertain,
-                recorded_decisions: Vec::new(),
-                decision_disagreement: None,
+                recorded_decisions,
+                decision_disagreement,
             };
             if offers_definite {
                 offers_rows.push((row, amount));
@@ -1123,12 +1197,22 @@ pub fn billing_lists(
         let worked_sure = delivered_sure || work.billable > 0;
         let worked_possible = worked_sure || delivered_possible || work.unsure > 0;
         let sales_total = euros(space, &live, &project::sales_total);
-        let gross = sum_single(&sure_invoices, |h| &h.gross)
-            .zip(sum_single(&sure_credits, |h| &h.gross))
-            .map(|(i, c)| i - c);
-        let net = sum_single(&sure_invoices, |h| &h.net)
-            .zip(sum_single(&sure_credits, |h| &h.net))
-            .map(|(i, c)| i - c);
+        let gross = if unsure_invoices.is_empty() {
+            sum_single(&sure_invoices, |h| &h.gross)
+                .zip(sum_single(&sure_credits, |h| &h.gross))
+                .map(|(i, c)| i - c)
+        } else {
+            None
+        };
+        let net = if unsure_invoices.is_empty() {
+            sum_single(&sure_invoices, |h| &h.net)
+                .zip(sum_single(&sure_credits, |h| &h.net))
+                .map(|(i, c)| i - c)
+        } else {
+            None
+        };
+        let (work_decisions, work_decision_disagreement) =
+            lead_decisions(&decisions_report, &[anchor], LeadKind::Work);
         let make_row = |uncertain: Vec<String>, remaining: Option<Euros>| WorkRow {
             project: ctx.project_ref(anchor),
             billable_bookings_before_as_of: work.billable,
@@ -1139,7 +1223,7 @@ pub fn billing_lists(
             sales_total_eur: fmt_all(&sales_total),
             invoices: sure_invoices.len(),
             credit_notes: sure_credits.len(),
-            uncertain_invoices: 0,
+            uncertain_invoices: unsure_invoices.len(),
             invoiced_gross_eur: gross.map(format_eur),
             invoiced_net_eur: net.map(format_eur),
             remaining_eur: remaining.map(format_eur),
@@ -1147,8 +1231,8 @@ pub fn billing_lists(
             document_owner: owners(),
             chaser: UNASSIGNED.to_owned(),
             uncertain,
-            recorded_decisions: Vec::new(),
-            decision_disagreement: None,
+            recorded_decisions: work_decisions.clone(),
+            decision_disagreement: work_decision_disagreement.clone(),
         };
 
         let no_invoice_definite = project_sure
@@ -1178,7 +1262,7 @@ pub fn billing_lists(
             work_unsure.push(make_row(uncertain, None));
         }
 
-        if !sure_invoices.is_empty() || !sure_credits.is_empty() || !unsure_invoices.is_empty() {
+        if !sure_invoices.is_empty() || !unsure_any_invoice.is_empty() {
             if sales_total.is_empty() {
                 continue;
             }
@@ -1194,7 +1278,7 @@ pub fn billing_lists(
                     for d in &unsure_invoices {
                         uncertain.push(d.forked_reason(&names[&d.anchor]));
                     }
-                    if net.is_none() {
+                    if unsure_invoices.is_empty() && net.is_none() {
                         uncertain.push(
                             "an invoice or credit note net is not recorded or not single"
                                 .to_owned(),
@@ -1247,7 +1331,7 @@ pub fn billing_lists(
         work_forked_or_unknown: work_unsure,
         sales_total_above_invoiced_net,
         above_net_forked_or_unknown: above_unsure,
-        decision_diagnostics: Vec::new(),
+        decision_diagnostics: decisions_report.diagnostics,
     })
 }
 
@@ -1346,6 +1430,43 @@ fn write_uncertain(out: &mut String, reasons: &[String]) {
     }
 }
 
+fn write_decisions(out: &mut String, decisions: &[LeadDecision], disagreement: Option<&str>) {
+    if decisions.is_empty() && disagreement.is_none() {
+        let _ = writeln!(out, "    decisions: unreviewed");
+        return;
+    }
+    for d in decisions {
+        let author_label = match d.author_id.as_deref() {
+            Some(id) => format!("{} [{id}]", d.author),
+            None => d.author.clone(),
+        };
+        let informant = if d.informants.is_empty() {
+            String::new()
+        } else {
+            format!(" (context from {})", d.informants.join(", "))
+        };
+        let amount = d
+            .confirmed_outstanding_eur
+            .as_deref()
+            .map(|a| format!(" ({a})"))
+            .unwrap_or_default();
+        let at = d.decided_at.as_deref().unwrap_or("—");
+        let _ = writeln!(
+            out,
+            "    decision: {}{} at {}: {}{} — basis: {}",
+            author_label,
+            informant,
+            at,
+            d.verdict.as_str(),
+            amount,
+            d.bases.join(" | ")
+        );
+    }
+    if let Some(reason) = disagreement {
+        let _ = writeln!(out, "    decision conflict: {reason}");
+    }
+}
+
 fn write_past_due(out: &mut String, r: &PastDueRow) {
     let _ = writeln!(out, "  invoice:");
     write_doc(out, "    ", &r.invoice);
@@ -1379,6 +1500,11 @@ fn write_past_due(out: &mut String, r: &PastDueRow) {
         let _ = writeln!(out, "    project {}", project_line(p));
     }
     let _ = writeln!(out, "    chaser {}", r.chaser);
+    write_decisions(
+        out,
+        &r.recorded_decisions,
+        r.decision_disagreement.as_deref(),
+    );
     write_uncertain(out, &r.uncertain);
 }
 
@@ -1400,19 +1526,30 @@ fn write_offer(out: &mut String, r: &OfferRow) {
         or_dash(&r.document_owner),
         r.chaser
     );
+    write_decisions(
+        out,
+        &r.recorded_decisions,
+        r.decision_disagreement.as_deref(),
+    );
     write_uncertain(out, &r.uncertain);
 }
 
 fn write_work(out: &mut String, r: &WorkRow) {
     let _ = writeln!(out, "  {}", project_line(&r.project));
+    let uncertain_inv = if r.uncertain_invoices > 0 {
+        format!(", {} forked/unknown invoice/credit", r.uncertain_invoices)
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "    f_23 {}  invoiced net {} (gross {}) in {} invoice(s), {} credit note(s)  remaining {}",
+        "    f_23 {}  invoiced net {} (gross {}) in {} invoice(s), {} credit note(s){}  remaining {}",
         or_dash(&r.sales_total_eur),
         r.invoiced_net_eur.as_deref().unwrap_or("unknown"),
         r.invoiced_gross_eur.as_deref().unwrap_or("unknown"),
         r.invoices,
         r.credit_notes,
+        uncertain_inv,
         r.remaining_eur.as_deref().unwrap_or("—")
     );
     let _ = writeln!(
@@ -1430,6 +1567,11 @@ fn write_work(out: &mut String, r: &WorkRow) {
         },
         or_dash(&r.document_owner),
         r.chaser
+    );
+    write_decisions(
+        out,
+        &r.recorded_decisions,
+        r.decision_disagreement.as_deref(),
     );
     write_uncertain(out, &r.uncertain);
 }
@@ -1539,6 +1681,12 @@ pub fn format_billing_lists(lists: &BillingLists, limit: usize) -> String {
         }
         for r in unsure.iter().take(take(unsure.len())) {
             write_work(&mut out, r);
+        }
+    }
+    if !lists.decision_diagnostics.is_empty() {
+        let _ = writeln!(out, "\nDecision diagnostics:");
+        for note in &lists.decision_diagnostics {
+            let _ = writeln!(out, "  - {note}");
         }
     }
     out
