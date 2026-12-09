@@ -238,20 +238,47 @@ pub struct BookingRow {
 }
 
 fn parse_unsigned_decimal(text: &str, label: &str) -> Result<(i128, u32)> {
-    let cleaned: String = text.trim().chars().filter(|c| *c != '.').collect();
-    if cleaned.is_empty() {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         bail!("empty {label}");
     }
-    let (whole, fraction) = match cleaned.split_once(',') {
-        Some((whole, fraction)) => (whole, fraction),
-        None => (cleaned.as_str(), ""),
+    let (whole_raw, fraction) = match trimmed.split_once(',') {
+        Some((whole, fraction)) => {
+            if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("{label} {text:?} is not a valid German decimal");
+            }
+            (whole, fraction)
+        }
+        None => (trimmed, ""),
     };
-    if whole.is_empty()
-        || !whole.bytes().all(|b| b.is_ascii_digit())
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-    {
-        bail!("{label} {text:?} is not a plain decimal");
+    if whole_raw.is_empty() {
+        bail!("{label} {text:?} is not a valid German decimal");
     }
+    let whole: String = if whole_raw.contains('.') {
+        let mut groups = whole_raw.split('.');
+        let first = groups.next().unwrap_or("");
+        if first.is_empty()
+            || first.len() > 3
+            || first.starts_with('0')
+            || !first.bytes().all(|b| b.is_ascii_digit())
+        {
+            bail!("{label} {text:?} has invalid or ambiguous thousands grouping");
+        }
+        let mut out = String::with_capacity(whole_raw.len());
+        out.push_str(first);
+        for group in groups {
+            if group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("{label} {text:?} has invalid or ambiguous thousands grouping");
+            }
+            out.push_str(group);
+        }
+        out
+    } else {
+        if !whole_raw.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("{label} {text:?} is not a valid German decimal");
+        }
+        whole_raw.to_owned()
+    };
     let digits = format!("{whole}{fraction}");
     let magnitude: i128 = digits
         .parse()
