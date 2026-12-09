@@ -8,8 +8,9 @@ use faculties::collection_names::open_workspace_write_in;
 use faculties::storage::Storage;
 use faculties_erp::access::{initialize_collection, initialize_signer};
 use faculties_erp::billing::schema::{
-    billing_mode, civil_date, tax_rate, unit_label, BILLING_FIXED, BILLING_TIME_AND_MATERIALS,
-    KIND_QUOTE, KIND_QUOTE_LINE, KIND_TIME_RECORD,
+    billing_mode, civil_date, draft_label, draft_source_quote, tax_rate, unit_label, BILLING_FIXED,
+    BILLING_NOTE, BILLING_TIME_AND_MATERIALS, KIND_DRAFT_LINE, KIND_INVOICE_DRAFT, KIND_QUOTE,
+    KIND_QUOTE_LINE, KIND_TIME_RECORD,
 };
 use faculties_erp::billing::{
     Billing, BillingMode, DocumentFormat, FixedRollup, NewCreditNoteDraft, NewInvoiceDraft,
@@ -4154,4 +4155,565 @@ fn billing_slice5_render_document_markdown_typst_draft_banners_escaping_and_guar
         err.to_string().contains("multiple billing document kinds"),
         "expected ambiguous multi-kind refusal, got: {err:#}"
     );
+}
+
+#[test]
+fn slice5_markdown_literal_roundtrip_and_strict_variance_reads() {
+    // Helper: verify an escaped CommonMark/GFM inline text span has NO unescaped
+    // Markdown/HTML formatting punctuation and unescapes back to exact literal text.
+    fn decode_literal_md_span(raw: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some(esc) if esc.is_ascii_punctuation() => out.push(esc),
+                    Some(other) => return Err(format!("non-punctuation escape \\{other} in {raw:?}")),
+                    None => return Err(format!("dangling trailing backslash in {raw:?}")),
+                }
+            } else if matches!(
+                ch,
+                '*' | '_' | '`' | '~' | '[' | ']' | '<' | '>' | '&' | '|' | '!' | '#'
+            ) {
+                return Err(format!("unescaped Markdown/HTML char {ch:?} in {raw:?}"));
+            } else {
+                out.push(ch);
+            }
+        }
+        Ok(out)
+    }
+
+    fn split_md_table_row(row: &str) -> Vec<String> {
+        let trimmed = row.trim();
+        let inner = trimmed
+            .strip_prefix('|')
+            .and_then(|s| s.strip_suffix('|'))
+            .expect("table row starts and ends with |");
+        let mut cells = Vec::new();
+        let mut cur = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    cur.push(ch);
+                    cur.push(next);
+                    chars.next();
+                    continue;
+                }
+            }
+            if ch == '|' {
+                cells.push(cur.trim().to_string());
+                cur.clear();
+            } else {
+                cur.push(ch);
+            }
+        }
+        cells.push(cur.trim().to_string());
+        cells
+    }
+
+    let h = Harness::new();
+    let actor = genid().id;
+    let worker = genid().id;
+
+    // -------------------------------------------------------------------------
+    // Finding (1): Literal Markdown round-trip at rendered-text level for
+    // metadata, ordinary rows, italic Note rows, and credit note reasons.
+    // -------------------------------------------------------------------------
+    let customer_lit = "Atelier *Nord* & _Co_ [GmbH]";
+    let title_lit = "Relaunch *2026* _v2_ <b>Live</b>";
+    let ref_lit = "PRJ_2026 *A*";
+    let q_label_lit = "Angebot *final* _rev1_";
+    let note_lit = "Layout *final*";
+    let fixed_lit = "Layout *final* _rev_ ~~old~~ `raw` | [spec](x) &amp; \\";
+    let tm_lit = "Beratung *ad-hoc* _live_";
+    let cn_reason_lit = "Storno *Teil 1* _korr_ #1";
+
+    let p = h
+        .billing
+        .add_project(NewProject {
+            title: title_lit.into(),
+            customer_label: customer_lit.into(),
+            customer: None,
+            project_ref: Some(ref_lit.into()),
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let pid = id_from_hex(&p.project);
+
+    let q = h
+        .billing
+        .add_quote(NewQuote {
+            project: pid,
+            quote_date: "2026-11-01".into(),
+            label: Some(q_label_lit.into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: note_lit.into(),
+                    billing_mode: BillingMode::Note,
+                    quantity: "0".into(),
+                    unit: "".into(),
+                    unit_price_eur: "0.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: fixed_lit.into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Pauschal".into(),
+                    unit_price_eur: "500.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: tm_lit.into(),
+                    billing_mode: BillingMode::TimeAndMaterials,
+                    quantity: "4".into(),
+                    unit: "Std.".into(),
+                    unit_price_eur: "100.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let qid = id_from_hex(&q.quote);
+    let q_md = h
+        .billing
+        .render_document(qid, DocumentFormat::Markdown)
+        .unwrap();
+
+    // Check metadata lines decode back literally with zero unescaped Markdown syntax
+    let find_meta = |doc: &str, key_prefix: &str| -> String {
+        let prefix = format!("- **{key_prefix}:** ");
+        let line = doc
+            .lines()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing metadata line {prefix:?} in:\n{doc}"));
+        let raw_val = &line[prefix.len()..];
+        decode_literal_md_span(raw_val)
+            .unwrap_or_else(|e| panic!("metadata {key_prefix:?} not literal Markdown: {e}"))
+    };
+    assert_eq!(find_meta(&q_md.content, "Kunde / Customer"), customer_lit);
+    assert_eq!(find_meta(&q_md.content, "Projekt / Project"), title_lit);
+    assert_eq!(find_meta(&q_md.content, "Projekt-Nr. / Ref"), ref_lit);
+    assert_eq!(find_meta(&q_md.content, "Bezeichnung / Label"), q_label_lit);
+
+    // Check line item table rows (pos 1 = italic Note, pos 2 = ordinary Fixed, pos 3 = ordinary T&M)
+    let table_rows: Vec<Vec<String>> = q_md
+        .content
+        .lines()
+        .skip_while(|l| !l.starts_with("| Pos |"))
+        .skip(2)
+        .take_while(|l| l.starts_with('|'))
+        .map(split_md_table_row)
+        .collect();
+    assert_eq!(table_rows.len(), 3, "expected 3 quote rows, got: {table_rows:?}");
+    for r in &table_rows {
+        assert_eq!(r.len(), 8, "each line row must keep 8 table columns: {r:?}");
+    }
+    // Pos 1: italic Note row wrapped in one outer *...* with literal inner text
+    let note_cell = &table_rows[0][1];
+    let note_inner = note_cell
+        .strip_prefix('*')
+        .and_then(|s| s.strip_suffix('*'))
+        .unwrap_or_else(|| panic!("Note row must be wrapped in outer *...*: {note_cell:?}"));
+    assert!(
+        !note_inner.starts_with(char::is_whitespace) && !note_inner.ends_with(char::is_whitespace),
+        "italic delimiters must not touch inner whitespace: {note_cell:?}"
+    );
+    assert_eq!(
+        decode_literal_md_span(note_inner)
+            .unwrap_or_else(|e| panic!("Note row not literal Markdown: {e}")),
+        note_lit
+    );
+    // Pos 2 & 3: ordinary rows decode literally
+    assert_eq!(
+        decode_literal_md_span(&table_rows[1][1])
+            .unwrap_or_else(|e| panic!("Fixed row not literal Markdown: {e}")),
+        fixed_lit
+    );
+    assert_eq!(
+        decode_literal_md_span(&table_rows[2][1])
+            .unwrap_or_else(|e| panic!("T&M row not literal Markdown: {e}")),
+        tm_lit
+    );
+
+    // Also check invoice draft variance row + credit note reason literal round-trip
+    let inv = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-10".into(),
+            draft_label: Some("RE *draft* _1_".into()),
+            quote: Some(qid),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let inv_id = id_from_hex(&inv.draft);
+    let inv_md = h
+        .billing
+        .render_document(inv_id, DocumentFormat::Markdown)
+        .unwrap();
+    assert_eq!(
+        find_meta(&inv_md.content, "Entwurfsbezeichnung / Label"),
+        "RE *draft* _1_"
+    );
+    let var_rows: Vec<Vec<String>> = inv_md
+        .content
+        .lines()
+        .skip_while(|l| !l.starts_with("| Beschreibung | Geplant"))
+        .skip(2)
+        .take_while(|l| l.starts_with('|'))
+        .map(split_md_table_row)
+        .collect();
+    assert_eq!(var_rows.len(), 1);
+    assert_eq!(
+        decode_literal_md_span(&var_rows[0][0])
+            .unwrap_or_else(|e| panic!("variance description not literal Markdown: {e}")),
+        tm_lit
+    );
+
+    let cn = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv_id,
+            credit_date: "2026-11-12".into(),
+            credit_label: Some("GS *1*".into()),
+            reason: cn_reason_lit.into(),
+            draft_lines: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let cn_md = h
+        .billing
+        .render_document(id_from_hex(&cn.credit_note), DocumentFormat::Markdown)
+        .unwrap();
+    assert_eq!(find_meta(&cn_md.content, "Grund / Reason"), cn_reason_lit);
+
+    // -------------------------------------------------------------------------
+    // Finding (2): Strict source quote-variance path in render_document while
+    // preserving tolerant project_summary and skipping unused Fixed/Note siblings.
+    // -------------------------------------------------------------------------
+    let tdate = CivilDate::parse("2026-11-10").unwrap();
+    let eur_100 = Amount::<Euro>::from_minor(10000)
+        .unwrap()
+        .try_to_inline()
+        .unwrap();
+    let eur_500 = Amount::<Euro>::from_minor(50000)
+        .unwrap()
+        .try_to_inline()
+        .unwrap();
+    let eur_0 = Amount::<Euro>::from_minor(0)
+        .unwrap()
+        .try_to_inline()
+        .unwrap();
+
+    // 2a: Source quote hourly T&M line with missing description blob -> render_document MUST fail
+    // (never print placeholder), while project_summary MUST stay tolerant with a diagnostic.
+    let p_2a = h
+        .billing
+        .add_project(NewProject {
+            title: "Strict Variance Missing Desc".into(),
+            customer_label: "Strict Client".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let p_2a_id = id_from_hex(&p_2a.project);
+    let q_2a = genid();
+    let ql_2a_fixed = genid();
+    let ql_2a_tm = genid();
+    let d_2a = genid();
+    let dl_2a = genid();
+    let missing_blob_a: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        Inline::new([0xA1; 32]);
+    h.storage
+        .with_store(|store, signer, _| {
+            let snap = store.snapshot()?;
+            let handle = h.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID];
+            let col = open_workspace_write_in(&snap, signer.verifying_key(), handle)?;
+            let mut change = entity! { &q_2a @
+                metadata::tag: KIND_QUOTE,
+                sales::project: p_2a_id,
+                civil_date: &tdate,
+            };
+            change += entity! { &ql_2a_fixed @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_2a.id,
+                revolver::position: 1i128,
+                line::description: "Fixed readable",
+                billing_mode: BILLING_FIXED,
+                line::quantity: Ratio::from_integer(1i128),
+                unit_label: "Pauschal",
+                line::unit_price: eur_500,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_500,
+            };
+            change += entity! { &ql_2a_tm @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_2a.id,
+                revolver::position: 2i128,
+                line::description: missing_blob_a,
+                billing_mode: BILLING_TIME_AND_MATERIALS,
+                line::quantity: Ratio::from_integer(10i128),
+                unit_label: "Std.",
+                line::unit_price: eur_100,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_500,
+            };
+            change += entity! { &d_2a @
+                metadata::tag: KIND_INVOICE_DRAFT,
+                sales::project: p_2a_id,
+                civil_date: &tdate,
+                draft_label: "RE-2A",
+                draft_source_quote: q_2a.id,
+            };
+            change += entity! { &dl_2a @
+                metadata::tag: KIND_DRAFT_LINE,
+                line::document: d_2a.id,
+                revolver::position: 1i128,
+                line::description: "Fixed readable",
+                billing_mode: BILLING_FIXED,
+                line::quantity: Ratio::from_integer(1i128),
+                unit_label: "Pauschal",
+                line::unit_price: eur_500,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_500,
+            };
+            store.commit(col, signer, change)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        h.billing
+            .render_document(d_2a.id, DocumentFormat::Markdown)
+            .is_err(),
+        "render_document must refuse missing T&M description blob rather than printing a placeholder"
+    );
+    let sum_2a = h.billing.project_summary(p_2a_id).unwrap();
+    assert_eq!(sum_2a.drafts.len(), 1, "project_summary must remain tolerant");
+    assert!(
+        !sum_2a.diagnostics.is_empty(),
+        "project_summary must record diagnostic for missing T&M description blob"
+    );
+
+    // 2b: Source quote T&M line with missing unit blob -> render_document MUST fail
+    // (never silently suppress the variance row), while project_summary stays tolerant.
+    let p_2b = h
+        .billing
+        .add_project(NewProject {
+            title: "Strict Variance Missing Unit".into(),
+            customer_label: "Strict Client".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let p_2b_id = id_from_hex(&p_2b.project);
+    let q_2b = genid();
+    let ql_2b_fixed = genid();
+    let ql_2b_tm = genid();
+    let d_2b = genid();
+    let dl_2b = genid();
+    let missing_blob_b: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        Inline::new([0xA2; 32]);
+    h.storage
+        .with_store(|store, signer, _| {
+            let snap = store.snapshot()?;
+            let handle = h.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID];
+            let col = open_workspace_write_in(&snap, signer.verifying_key(), handle)?;
+            let mut change = entity! { &q_2b @
+                metadata::tag: KIND_QUOTE,
+                sales::project: p_2b_id,
+                civil_date: &tdate,
+            };
+            change += entity! { &ql_2b_fixed @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_2b.id,
+                revolver::position: 1i128,
+                line::description: "Fixed readable",
+                billing_mode: BILLING_FIXED,
+                line::quantity: Ratio::from_integer(1i128),
+                unit_label: "Pauschal",
+                line::unit_price: eur_500,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_500,
+            };
+            change += entity! { &ql_2b_tm @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_2b.id,
+                revolver::position: 2i128,
+                line::description: "Hourly work",
+                billing_mode: BILLING_TIME_AND_MATERIALS,
+                line::quantity: Ratio::from_integer(10i128),
+                unit_label: missing_blob_b,
+                line::unit_price: eur_100,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_500,
+            };
+            change += entity! { &d_2b @
+                metadata::tag: KIND_INVOICE_DRAFT,
+                sales::project: p_2b_id,
+                civil_date: &tdate,
+                draft_label: "RE-2B",
+                draft_source_quote: q_2b.id,
+            };
+            change += entity! { &dl_2b @
+                metadata::tag: KIND_DRAFT_LINE,
+                line::document: d_2b.id,
+                revolver::position: 1i128,
+                line::description: "Fixed readable",
+                billing_mode: BILLING_FIXED,
+                line::quantity: Ratio::from_integer(1i128),
+                unit_label: "Pauschal",
+                line::unit_price: eur_500,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_500,
+            };
+            store.commit(col, signer, change)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        h.billing
+            .render_document(d_2b.id, DocumentFormat::Markdown)
+            .is_err(),
+        "render_document must refuse missing T&M unit blob rather than silently suppressing variance"
+    );
+    let sum_2b = h.billing.project_summary(p_2b_id).unwrap();
+    assert_eq!(sum_2b.drafts.len(), 1, "project_summary must remain tolerant");
+    assert!(
+        !sum_2b.diagnostics.is_empty(),
+        "project_summary must record diagnostic for missing T&M unit blob"
+    );
+
+    // 2c: Unused Fixed and Note sibling lines with missing blobs on the source quote MUST NOT
+    // break rendering a draft that bills a readable T&M line.
+    let p_2c = h
+        .billing
+        .add_project(NewProject {
+            title: "Unused Sibling Blobs Ignored".into(),
+            customer_label: "Strict Client".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let p_2c_id = id_from_hex(&p_2c.project);
+    let q_2c = genid();
+    let ql_2c_tm = genid();
+    let ql_2c_fixed_bad = genid();
+    let ql_2c_note_bad = genid();
+    let missing_blob_c: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        Inline::new([0xA3; 32]);
+    h.storage
+        .with_store(|store, signer, _| {
+            let snap = store.snapshot()?;
+            let handle = h.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID];
+            let col = open_workspace_write_in(&snap, signer.verifying_key(), handle)?;
+            let mut change = entity! { &q_2c @
+                metadata::tag: KIND_QUOTE,
+                sales::project: p_2c_id,
+                civil_date: &tdate,
+            };
+            change += entity! { &ql_2c_tm @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_2c.id,
+                revolver::position: 1i128,
+                line::description: "Entwicklung",
+                billing_mode: BILLING_TIME_AND_MATERIALS,
+                line::quantity: Ratio::from_integer(5i128),
+                unit_label: "Std.",
+                line::unit_price: eur_100,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_500,
+            };
+            change += entity! { &ql_2c_fixed_bad @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_2c.id,
+                revolver::position: 2i128,
+                line::description: missing_blob_c,
+                billing_mode: BILLING_FIXED,
+                line::quantity: Ratio::from_integer(1i128),
+                unit_label: missing_blob_c,
+                line::unit_price: eur_500,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_500,
+            };
+            change += entity! { &ql_2c_note_bad @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_2c.id,
+                revolver::position: 3i128,
+                line::description: missing_blob_c,
+                billing_mode: BILLING_NOTE,
+                line::quantity: Ratio::from_integer(0i128),
+                unit_label: missing_blob_c,
+                line::unit_price: eur_0,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_0,
+            };
+            store.commit(col, signer, change)?;
+            Ok(())
+        })
+        .unwrap();
+    let t_2c = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: p_2c_id,
+            quote_line: Some(ql_2c_tm.id),
+            service_date: "2026-11-10".into(),
+            hours: "2".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Work".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let d_2c = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: p_2c_id,
+            draft_date: "2026-11-11".into(),
+            draft_label: Some("RE-2C".into()),
+            quote: Some(q_2c.id),
+            include_fixed_quote_lines: false,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![id_from_hex(&t_2c.time_entry)]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let d_2c_md = h
+        .billing
+        .render_document(id_from_hex(&d_2c.draft), DocumentFormat::Markdown)
+        .expect("unused Fixed/Note siblings with missing blobs must not break rendering a valid T&M draft");
+    assert!(d_2c_md.content.contains("Entwicklung"));
+    assert!(d_2c_md.content.contains("-3"));
 }
