@@ -37,8 +37,6 @@ pub struct Extraction {
     max_bytes: u64,
 }
 
-type Archive = ZipArchive<BufReader<File>>;
-
 struct Member {
     path: String,
     size: u64,
@@ -50,7 +48,7 @@ struct Member {
 }
 
 struct Backup {
-    archive: Archive,
+    archive: ZipArchive<BufReader<File>>,
     header_reader: File,
     members: Vec<Member>,
     paths: HashMap<String, usize>,
@@ -637,5 +635,38 @@ mod tests {
             .extract(options(&path, scratch.path(), "odd.unknown"), false)
             .is_err());
         assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn inventories_zip64_and_reports_unknown_compression_without_extracting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), &[("unknown.bin", b"data")]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let footer = bytes.len() - 22;
+        let central = u32_at(&bytes[footer..], 16) as usize;
+        bytes[8..10].copy_from_slice(&123u16.to_le_bytes());
+        bytes[central + 10..central + 12].copy_from_slice(&123u16.to_le_bytes());
+        let mut extra = vec![0u8; 76];
+        extra[..4].copy_from_slice(b"PK\x06\x06");
+        extra[4..12].copy_from_slice(&44u64.to_le_bytes());
+        extra[12..14].copy_from_slice(&45u16.to_le_bytes());
+        extra[14..16].copy_from_slice(&45u16.to_le_bytes());
+        extra[24..32].copy_from_slice(&1u64.to_le_bytes());
+        extra[32..40].copy_from_slice(&1u64.to_le_bytes());
+        extra[40..48].copy_from_slice(&((footer - central) as u64).to_le_bytes());
+        extra[48..56].copy_from_slice(&(central as u64).to_le_bytes());
+        extra[56..60].copy_from_slice(b"PK\x06\x07");
+        extra[64..72].copy_from_slice(&(footer as u64).to_le_bytes());
+        extra[72..76].copy_from_slice(&1u32.to_le_bytes());
+        bytes.splice(footer..footer, extra);
+        std::fs::write(&path, bytes).unwrap();
+        let mut backup = Backup::open(&path).unwrap();
+        assert_eq!(backup.members[0].method, 123);
+        let error = backup
+            .extract(options(&path, dir.path(), "unknown.bin"), false)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unsupported ZIP compression method 123"));
     }
 }
