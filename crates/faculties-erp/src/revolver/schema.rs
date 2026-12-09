@@ -81,6 +81,8 @@ pub const DOMAIN_STEP_TAX_CLASS: &str = "revolver/l_259_10/tax-class";
 pub const DOMAIN_BILLING_MODE: &str = "revolver/l_259_10/billing-mode";
 pub const DOMAIN_DELIVERY_METHOD: &str = "revolver/l_260/delivery-method";
 pub const DOMAIN_PURCHASE_DIVISION: &str = "revolver/l_260/division";
+pub const DOMAIN_SALES_DIVISION: &str = "revolver/l_261/division";
+pub const DOMAIN_EINVOICE_FORMAT: &str = "revolver/l_261/e-invoice-format";
 pub const DOMAIN_PRICE_SELECTION: &str = "revolver/l_260_12/price-selection";
 pub const DOMAIN_PURCHASE_TAX_CLASS: &str = "revolver/l_260_12/tax-class";
 pub const DOMAIN_ARTICLE_CATEGORY: &str = "revolver/l_262/category";
@@ -135,6 +137,14 @@ pub mod record {
         "4265884E340B9600A79E416FFC7E2058" as pub subtotal: inlineencodings::Boolean;
         /// Revolver column `itemlevel`.
         "BECF78E1B535E566A0719CD61A0F5E39" as pub item_level: inlineencodings::I256BE;
+        /// Revolver system column `doclanguage`.
+        "BE41A441F0D986EDFFA947C7FB981753" as pub language: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver system column `attachment` (external attachment flag; never recovered bytes).
+        "ACEDD23595E990C22F4A162009194F45" as pub has_attachment: inlineencodings::Boolean;
+        /// Revolver system column `attinfo` (external attachment metadata string; never recovered bytes).
+        "2A5498FE57ACA477925518E4C6A80A7A" as pub attachment_info: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver system column `attid` (external Revolver `files` group reference; never recovered bytes).
+        "6F9BE5E50D8950B9068D899A67A73FFD" as pub attachment_group_id: inlineencodings::I256BE;
     }
 }
 
@@ -217,6 +227,74 @@ pub mod sales {
         "00CC6DE1A91C2C02A1345AE986D85E48" as pub project: inlineencodings::GenId;
         /// Revolver column `f_24`.
         "27FDF9B93DCF380E6DA163F106625C97" as pub query_to: inlineencodings::I256BE;
+        /// Revolver column `f_13` (frozen recipient postal address at issue time).
+        "E28AF8FD5D215DD084F764B0EA121C1D" as pub address: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_19` (frozen delivery address at issue time).
+        "A7FE5DDCC9CAE580C289CC3AD4B79119" as pub delivery_address: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_68lxlkxqqsukqqyjj` (alternate billing address active flag).
+        "96FF7443241AC2B6D132B210D3DEE1ED" as pub alternate_billing_address_flag: inlineencodings::Boolean;
+        /// Revolver column `f_69lxlkxstjfqlklyy` (frozen alternate billing address).
+        "D5DE3E4F596F825A0C1B2C4AE86DB075" as pub alternate_billing_address: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_4` (frozen preface / intro text).
+        "1114DDBE63854EDA3FEA3DB979015842" as pub preface: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_5` (frozen closing text).
+        "7D325141FB1CF6BCEC61496EFF6CE531" as pub closing: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_63qyusmqfpjucquhxp` (frozen English preface text).
+        "088465CBEFB5B692BF98F1919FF4E1CD" as pub preface_en: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_64qyusmqhpjxpfkcjc` (frozen English closing text).
+        "051649A3DFCDE33F669DBC24BEF3EEB0" as pub closing_en: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_43` (frozen printed payment terms text).
+        "91E8A2A099A6C810D6EAA1430CCC55C2" as pub payment_terms: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_65qyustfqcjhtulpmt` (frozen English payment terms text).
+        "A8BE9B03C18548B6B861687AB4C46BC5" as pub payment_terms_en: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_31` (payment terms / credit period in days).
+        "BFCB58DDC65CE703F827805BBE9D2679" as pub payment_terms_days: inlineencodings::R256BE;
+        /// Revolver column `f_32` (Skonto 1 days).
+        "C74F8066E8276293B729A4FD8AC38AE1" as pub discount_1_days: inlineencodings::R256BE;
+        /// Revolver column `f_33` (Skonto 1 rate as an exact proportion).
+        "B3BEA292D7942A34F1CD4E299ABD1B5E" as pub discount_1_rate: inlineencodings::R256BE;
+        /// Revolver column `f_61tjjlcxmhhapefcj` (Skonto 1 due date).
+        "D3911A72524A91A66173797AE6F6C057" as pub discount_1_due: inlineencodings::NsTAIInterval;
+        /// Revolver column `f_34` (Skonto 2 days).
+        "FF2AB17454B67BFAEBF267CFA70877EF" as pub discount_2_days: inlineencodings::R256BE;
+        /// Revolver column `f_35` (Skonto 2 rate as an exact proportion).
+        "1F9988ED8918E086F16FDAF404B99379" as pub discount_2_rate: inlineencodings::R256BE;
+        /// Revolver column `f_62tjjlcsphxecspps` (Skonto 2 due date).
+        "4D0E87B001A473DEC5241CBA912971FD" as pub discount_2_due: inlineencodings::NsTAIInterval;
+        /// Revolver column `f_58` (frozen buyer VAT ID on the issued sales document).
+        "30B8FC9C8B507ACDAFBDA4D70BE20ECA" as pub vat_id: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_62qfhyucullxcuxjsu` (frozen service period wording / Leistungszeitraum).
+        "B3EAD632EBE340A1800BFDC9A1CFB7E1" as pub service_period: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_21` (linked sales document anchor, e.g. credit note -> invoice, invoice -> offer).
+        "A55B83CADC3D8A7578077ABF7DA93574" as pub related_document: inlineencodings::GenId;
+        /// Revolver column `f_36` (net subtotal at full VAT rate).
+        "AA2D45701AC2B61A7368C066ACDFCE44" as pub net_full: inlineencodings::Currency<Euro>;
+        /// Revolver column `f_37` (net subtotal at reduced VAT rate).
+        "CCFF08D4B32DB4824027178BBCD01C74" as pub net_reduced: inlineencodings::Currency<Euro>;
+        /// Revolver column `f_38` (tax-free net subtotal).
+        "DF732BFCFA3C6306A80217091CFF994F" as pub net_free: inlineencodings::Currency<Euro>;
+        /// Revolver column `f_41` (VAT subtotal at full rate).
+        "E61CBE5455803A1F41F70FC794F62A20" as pub tax_full: inlineencodings::Currency<Euro>;
+        /// Revolver column `f_42` (VAT subtotal at reduced rate).
+        "E3A4D7912982569360C7386A6640443C" as pub tax_reduced: inlineencodings::Currency<Euro>;
+        /// Revolver column `f_20` (delivery method code).
+        "E614469D91D03443DA748F28011875BE" as pub delivery_method: inlineencodings::GenId;
+        /// Revolver column `f_61kqpmymujkhhqfse` (sales division code).
+        "8BA6107199E51C6F27DADF7868D30E89" as pub division: inlineencodings::GenId;
+        /// Revolver column `f_102qspfqcqtluptapkx` (e-invoice format code).
+        "E3C0F90566C92530057A59E11BE5AAFD" as pub e_invoice_format: inlineencodings::GenId;
+        /// Revolver column `f_xrechnungabnummer` (XRechnung order reference number).
+        "12A7C26E3FC76895A88AB790FC42F3EB" as pub e_invoice_order_number: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_pdfmailbetreff` (PDF email subject line).
+        "29DF99BA382A61CAE496D6F0D521115C" as pub pdf_mail_subject: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_55` (foreign currency flag).
+        "1BAFECBC5F34C53486C13969D5E731C7" as pub foreign_currency: inlineencodings::Boolean;
+        /// Revolver column `f_30` (cash invoice flag / Bar-Rechnung).
+        "7DEC34D26F0359425C91F0DE5B2AFC60" as pub cash_sale: inlineencodings::Boolean;
+        /// Revolver column `f_23` (print contact person flag / Rückfrage drucken).
+        "1F68A37715C06E5797BAC04DBA2ACDDE" as pub print_query: inlineencodings::Boolean;
+        /// Revolver column `f_27` (debit account number / Soll-Konto).
+        "920EE65167833081AAC8B63E1AC0C15C" as pub debit_account: inlineencodings::I256BE;
     }
 }
 
@@ -249,6 +327,16 @@ pub mod line {
         "449F5EC3E8DC3DB84DB78AF786A1B1F5" as pub net_reduced: inlineencodings::Currency<Euro>;
         /// Revolver column `f_21`.
         "3179178B5EF414B4A2BE7401F17AAD2A" as pub net_free: inlineencodings::Currency<Euro>;
+        /// Revolver column `f_31qyplxkljclxakpcj` (optional quote line flag).
+        "5E07E6FF9D97A504FEB80924D013B16D" as pub optional: inlineencodings::Boolean;
+        /// Revolver column `f_2` (linked article anchor in `l_262`).
+        "7D5B040F16654420DE6D10E31AE32A0B" as pub article: inlineencodings::GenId;
+        /// Revolver column `f_27` (linked project anchor in `l_259`).
+        "57E270627FE5C7D228116BBFE416DAF1" as pub project: inlineencodings::GenId;
+        /// Revolver column `f_28` (raw Teilschritt record coordinate).
+        "3539AF85C3E0C2AFFA90B98CFE4A3E0D" as pub step_record: inlineencodings::I256BE;
+        /// Revolver column `f_16` (credit account number / Haben-Konto).
+        "7B7726F4500B064F8D038265EF02E2E1" as pub credit_account: inlineencodings::I256BE;
     }
 }
 
@@ -457,6 +545,16 @@ pub mod purchase {
         "AD5EFC65113F04A7340EBFE9E128CD18" as pub query_to: inlineencodings::I256BE;
         /// Revolver column `f_23`.
         "ABBB40A6E73055B679EB14BD13808154" as pub print_query: inlineencodings::Boolean;
+        /// Revolver column `f_4` (preface / intro text).
+        "218834F47DD73A9D9F8407DC25248DFB" as pub preface: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_5` (closing text).
+        "5454AC8F0304A5F6867616F4908C73AE" as pub closing: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Revolver column `f_39` (`Scan 1` external `pict` ID — reference only, never recovered attachment bytes).
+        "397CB91C45BE24CC08FFE4519D6DD13B" as pub scan_ref_1: inlineencodings::I256BE;
+        /// Revolver column `f_40` (`Scan 2` external `pict` ID — reference only, never recovered attachment bytes).
+        "D4DE0D12222A8676A029A018FC7E0093" as pub scan_ref_2: inlineencodings::I256BE;
+        /// Revolver column `f_41` (`Scan 3` external `pict` ID — reference only, never recovered attachment bytes).
+        "0848EF606FC2DFC1476A191041792D75" as pub scan_ref_3: inlineencodings::I256BE;
     }
 }
 

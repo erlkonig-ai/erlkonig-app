@@ -4,6 +4,10 @@
 
 use super::{original_content, schema, AccountMapping, Bookkeeping, InvoiceOriginal, Migration};
 use crate::amex::Month;
+use crate::billing::{
+    Billing, DocumentFormat, FixedRollup, NewCreditNoteDraft, NewInvoiceDraft, NewProject,
+    NewQuote, NewQuoteLine, NewTimeEntry, ProjectsFilter,
+};
 use anybytes::Bytes;
 use anyhow::{bail, Result};
 use faculties::files::operations::Files;
@@ -16,6 +20,7 @@ use triblespace::prelude::Id;
 
 pub struct Erp {
     operations: Bookkeeping,
+    billing: Billing,
     files: Files,
 }
 impl Erp {
@@ -24,6 +29,7 @@ impl Erp {
     pub fn with_storage(storage: Storage) -> Self {
         Self {
             files: Files::with_storage(storage.clone()),
+            billing: Billing::with_storage(storage.clone()),
             operations: Bookkeeping::with_storage(storage),
         }
     }
@@ -38,6 +44,14 @@ const TOOLS: &[Tool] = &[
     Tool { name: "erp_review", description: "Read selected-month transactions once each, with correlated semantic observation alternatives and original source evidence; unmigrated legacy rows are marked legacy. When any observation falls in the month all its alternatives are shown, never selected or summed. Claim values/authors are sets; migration provenance and original decisions are separate. Late mapped legacy decisions remain visible without writes. Invoice candidates match an observed signed EUR amount, not a judgment of identity or purpose; equal USD is not a candidate. Empty purposes means unresolved. Review performs no writes.", input_schema: r#"{"type":"object","properties":{"month":{"type":"string","description":"YYYY-MM"}},"required":["month"],"additionalProperties":false}"# },
     Tool { name: "erp_classify", description: "Assert whole-company or whole-private purpose of an activity OR invoice, with explicit actor and reason. No split expense and no inference from payment. Opposing claims remain visible unless explicitly superseded; supersedes names only this subject's known purpose claims.", input_schema: r#"{"type":"object","properties":{"subject":{"type":"string"},"purpose":{"type":"string","enum":["company","private"]},"actor":{"type":"string"},"note":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["subject","purpose","actor","note"],"additionalProperties":false}"# },
     Tool { name: "erp_match", description: "Explicitly associate one card activity with an invoice, with actor and reason. This is documentary matching, not allocation, tax, expense purpose, or settlement. Conflicting matches stay visible unless their known claim ids are explicitly superseded.", input_schema: r#"{"type":"object","properties":{"activity":{"type":"string"},"invoice":{"type":"string"},"actor":{"type":"string"},"note":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["activity","invoice","actor","note"],"additionalProperties":false}"# },
+    Tool { name: "erp_project_add", description: "Create an agency project in the routed ERP collection. Opaque identity independent of labels. Supply title, customer_label, actor (32-hex persona id), and optional customer id, project_ref, description, and exact budget_eur.", input_schema: r#"{"type":"object","properties":{"title":{"type":"string"},"customer_label":{"type":"string"},"customer":{"type":"string"},"project_ref":{"type":"string"},"description":{"type":"string"},"budget_eur":{"type":"string"},"actor":{"type":"string"}},"required":["title","customer_label","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_quote_add", description: "Record an immutable customer quote (Angebot) for an existing project with exact rational quantities, EUR unit prices, VAT percentages, optional discounts, and billing_mode (fixed, time_and_materials, or note for zero-qty/zero-price descriptive headings). Use supersedes for a revised quote without rewriting prior revisions.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"quote_date":{"type":"string","description":"YYYY-MM-DD"},"label":{"type":"string"},"lines":{"type":"array","minItems":1,"items":{"type":"object","properties":{"description":{"type":"string"},"billing_mode":{"type":"string","enum":["fixed","time_and_materials","note"]},"quantity":{"type":"string"},"unit":{"type":"string"},"unit_price_eur":{"type":"string"},"tax_rate_percent":{"type":"string"},"discount_percent":{"type":"string"}},"required":["description","billing_mode","quantity","unit","unit_price_eur","tax_rate_percent"],"additionalProperties":false}},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","quote_date","lines","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_time_add", description: "Record one immutable booked time entry for a project (and optional quote_line). Hours are exact rationals (e.g. '2.5' or '1/3'); civil service_date is YYYY-MM-DD; billable is explicit boolean. Performer (who did the work) is distinct from actor (who recorded it).", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"quote_line":{"type":"string"},"service_date":{"type":"string","description":"YYYY-MM-DD"},"hours":{"type":"string"},"billable":{"type":"boolean"},"hourly_rate_eur":{"type":"string"},"performer":{"type":"string"},"note":{"type":"string"},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","service_date","hours","billable","performer","note","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_invoice_draft_create", description: "Compute and persist a strictly draft-only customer invoice for a project from explicit quote (all fixed lines via include_fixed_quote_lines or a chosen subset via fixed_quote_lines, optionally collapsed via fixed_rollup) and billable time entries, with optional explicit tax_rate_override_percent. Never assigns an official sequential invoice number, sends to a client, or writes an accounting export. Refuses non-billable, already-drafted (unless superseded or credited), missing-rate, missing-VAT, or contradictory values rather than guessing.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"draft_date":{"type":"string","description":"YYYY-MM-DD"},"draft_label":{"type":"string"},"quote":{"type":"string"},"include_fixed_quote_lines":{"type":"boolean","default":false},"fixed_quote_lines":{"type":"array","items":{"type":"string"}},"fixed_rollup":{"type":"object","properties":{"description":{"type":"string"},"unit":{"type":"string"}},"required":["description","unit"],"additionalProperties":false},"time_entries":{"type":"array","items":{"type":"string"}},"default_tax_rate_percent":{"type":"string"},"tax_rate_override_percent":{"type":"string"},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","draft_date","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_credit_note_draft_create", description: "Compute and persist a strictly draft-only credit note / Storno cancelling all or selected draft_lines of an active invoice draft, releasing credited fixed quote lines and time entries for re-billing. Never assigns an official credit note number or sends to a client.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"},"source_draft":{"type":"string"},"credit_date":{"type":"string","description":"YYYY-MM-DD"},"credit_label":{"type":"string"},"reason":{"type":"string"},"draft_lines":{"type":"array","items":{"type":"string"}},"actor":{"type":"string"},"supersedes":{"type":"array","items":{"type":"string"},"default":[]}},"required":["project","source_draft","credit_date","reason","actor"],"additionalProperties":false}"# },
+    Tool { name: "erp_project_summary", description: "Read-only summary of a project's quotes, booked time entries (billable vs non-billable, drafted vs unbilled), unbilled fixed quote lines (quoted fixed lines with no active uncredited draft, including Storno-released lines, offered for review only — these facts alone do not establish client approval, delivery, an instruction to rebill, or an amount due; those require separate evidence), and draft-only customer invoices/credit notes with full provenance, overlap diagnostics, and exact EUR totals. Performs no writes.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"}},"required":["project"],"additionalProperties":false}"# },
+    Tool { name: "erp_projects_list", description: "Read-only workspace overview of projects, unbilled billable hours, unbilled fixed quote lines (quoted fixed lines with no active uncredited draft, including Storno-released lines, offered for review only — client approval, delivery, rebilling instructions, and payment due require separate evidence), active drafts, credit notes, and workspace definite totals (excluding projects with open-world diagnostics, including merged overlapping drafts or credits, from definite sums). Performs no writes.", input_schema: r#"{"type":"object","properties":{"only_with_unbilled":{"type":"boolean","default":false},"customer_contains":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}"# },
+    Tool { name: "erp_document_render", description: "Render a strictly read-only Markdown or Typst preview of one native quote, draft-only invoice, or draft-only credit note directly from committed pile facts, with explicit draft/superseded banners and full provenance. Performs no writes and never assigns an official document number.", input_schema: r#"{"type":"object","properties":{"document":{"type":"string"},"format":{"type":"string","enum":["markdown","typst"],"default":"markdown"}},"required":["document"],"additionalProperties":false}"# },
 ];
 
 #[derive(Deserialize)]
@@ -116,6 +130,11 @@ fn present_mappings<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<Vec<AccountMapping>>, D::Error> {
     Vec::<AccountMapping>::deserialize(d).map(Some)
 }
+fn present_strings<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Review {
@@ -140,6 +159,120 @@ struct Match {
     note: String,
     #[serde(default)]
     supersedes: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectAdd {
+    title: String,
+    customer_label: String,
+    #[serde(default, deserialize_with = "present_string")]
+    customer: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    project_ref: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    budget_eur: Option<String>,
+    actor: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuoteAdd {
+    project: String,
+    quote_date: String,
+    #[serde(default, deserialize_with = "present_string")]
+    label: Option<String>,
+    lines: Vec<NewQuoteLine>,
+    actor: String,
+    #[serde(default)]
+    supersedes: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimeAdd {
+    project: String,
+    #[serde(default, deserialize_with = "present_string")]
+    quote_line: Option<String>,
+    service_date: String,
+    hours: String,
+    billable: bool,
+    #[serde(default, deserialize_with = "present_string")]
+    hourly_rate_eur: Option<String>,
+    performer: String,
+    note: String,
+    actor: String,
+    #[serde(default)]
+    supersedes: Vec<String>,
+}
+fn present_fixed_rollup<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<FixedRollup>, D::Error> {
+    FixedRollup::deserialize(deserializer).map(Some)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvoiceDraftCreate {
+    project: String,
+    draft_date: String,
+    #[serde(default, deserialize_with = "present_string")]
+    draft_label: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    quote: Option<String>,
+    #[serde(default)]
+    include_fixed_quote_lines: bool,
+    #[serde(default, deserialize_with = "present_strings")]
+    fixed_quote_lines: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present_fixed_rollup")]
+    fixed_rollup: Option<FixedRollup>,
+    #[serde(default, deserialize_with = "present_strings")]
+    time_entries: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present_string")]
+    default_tax_rate_percent: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    tax_rate_override_percent: Option<String>,
+    actor: String,
+    #[serde(default)]
+    supersedes: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreditNoteDraftCreate {
+    project: String,
+    source_draft: String,
+    credit_date: String,
+    #[serde(default, deserialize_with = "present_string")]
+    credit_label: Option<String>,
+    reason: String,
+    #[serde(default, deserialize_with = "present_strings")]
+    draft_lines: Option<Vec<String>>,
+    actor: String,
+    #[serde(default)]
+    supersedes: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectSummaryReq {
+    project: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectsListReq {
+    #[serde(default)]
+    only_with_unbilled: bool,
+    #[serde(default, deserialize_with = "present_string")]
+    customer_contains: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    query: Option<String>,
+}
+fn default_markdown() -> DocumentFormat {
+    DocumentFormat::Markdown
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentRenderReq {
+    document: String,
+    #[serde(default = "default_markdown")]
+    format: DocumentFormat,
 }
 
 fn id(value: &str) -> Result<Id> {
@@ -277,6 +410,111 @@ impl Faculty for Erp {
                 )?;
                 emit(out, serde_json::json!({"claim":format!("{claim:X}")}))
             }
+            "erp_project_add" => {
+                let a: ProjectAdd = decode_arguments(arguments)?;
+                emit(
+                    out,
+                    self.billing.add_project(NewProject {
+                        title: a.title,
+                        customer_label: a.customer_label,
+                        customer: a.customer.as_deref().map(id).transpose()?,
+                        project_ref: a.project_ref,
+                        description: a.description,
+                        budget_eur: a.budget_eur,
+                        actor: id(&a.actor)?,
+                    })?,
+                )
+            }
+            "erp_quote_add" => {
+                let a: QuoteAdd = decode_arguments(arguments)?;
+                emit(
+                    out,
+                    self.billing.add_quote(NewQuote {
+                        project: id(&a.project)?,
+                        quote_date: a.quote_date,
+                        label: a.label,
+                        lines: a.lines,
+                        actor: id(&a.actor)?,
+                        supersedes: ids(&a.supersedes)?,
+                    })?,
+                )
+            }
+            "erp_time_add" => {
+                let a: TimeAdd = decode_arguments(arguments)?;
+                emit(
+                    out,
+                    self.billing.add_time(NewTimeEntry {
+                        project: id(&a.project)?,
+                        quote_line: a.quote_line.as_deref().map(id).transpose()?,
+                        service_date: a.service_date,
+                        hours: a.hours,
+                        billable: a.billable,
+                        hourly_rate_eur: a.hourly_rate_eur,
+                        performer: id(&a.performer)?,
+                        note: a.note,
+                        actor: id(&a.actor)?,
+                        supersedes: ids(&a.supersedes)?,
+                    })?,
+                )
+            }
+            "erp_invoice_draft_create" => {
+                let a: InvoiceDraftCreate = decode_arguments(arguments)?;
+                let fixed_quote_lines = a.fixed_quote_lines.as_deref().map(ids).transpose()?;
+                let time_entries = a.time_entries.as_deref().map(ids).transpose()?;
+                emit(
+                    out,
+                    self.billing.create_invoice_draft(NewInvoiceDraft {
+                        project: id(&a.project)?,
+                        draft_date: a.draft_date,
+                        draft_label: a.draft_label,
+                        quote: a.quote.as_deref().map(id).transpose()?,
+                        include_fixed_quote_lines: a.include_fixed_quote_lines,
+                        fixed_quote_lines,
+                        fixed_rollup: a.fixed_rollup,
+                        time_entries,
+                        default_tax_rate_percent: a.default_tax_rate_percent,
+                        tax_rate_override_percent: a.tax_rate_override_percent,
+                        actor: id(&a.actor)?,
+                        supersedes: ids(&a.supersedes)?,
+                    })?,
+                )
+            }
+            "erp_credit_note_draft_create" => {
+                let a: CreditNoteDraftCreate = decode_arguments(arguments)?;
+                let draft_lines = a.draft_lines.as_deref().map(ids).transpose()?;
+                emit(
+                    out,
+                    self.billing.create_credit_note_draft(NewCreditNoteDraft {
+                        project: id(&a.project)?,
+                        source_draft: id(&a.source_draft)?,
+                        credit_date: a.credit_date,
+                        credit_label: a.credit_label,
+                        reason: a.reason,
+                        draft_lines,
+                        actor: id(&a.actor)?,
+                        supersedes: ids(&a.supersedes)?,
+                    })?,
+                )
+            }
+            "erp_project_summary" => {
+                let a: ProjectSummaryReq = decode_arguments(arguments)?;
+                emit(out, self.billing.project_summary(id(&a.project)?)?)
+            }
+            "erp_projects_list" => {
+                let a: ProjectsListReq = decode_arguments(arguments)?;
+                emit(
+                    out,
+                    self.billing.list_projects(ProjectsFilter {
+                        only_with_unbilled: a.only_with_unbilled,
+                        customer_contains: a.customer_contains,
+                        query: a.query,
+                    })?,
+                )
+            }
+            "erp_document_render" => {
+                let a: DocumentRenderReq = decode_arguments(arguments)?;
+                emit(out, self.billing.render_document(id(&a.document)?, a.format)?)
+            }
             _ => bail!("unknown ERP tool {name:?}"),
         }
     }
@@ -329,19 +567,40 @@ mod tests {
             Storage::shared_local("/not/a/pile".into(), Some("/not/a/key".into()))
                 .with_collections(Default::default()),
         );
-        assert_eq!(adapter.tools().len(), 8);
+        assert_eq!(adapter.tools().len(), 16);
         let mut discard = |_| Ok(());
         let mut out = Out::new(&mut discard);
-        let error = adapter
+        for (tool, body) in [
+            ("erp_review", br#"{"month":"2026-09"}"#.as_slice()),
+            (
+                "erp_project_summary",
+                br#"{"project":"00000000000000000000000000000001"}"#.as_slice(),
+            ),
+            ("erp_projects_list", br#"{}"#.as_slice()),
+            (
+                "erp_document_render",
+                br#"{"document":"00000000000000000000000000000001"}"#.as_slice(),
+            ),
+        ] {
+            let error = adapter
+                .call(tool, Bytes::from(body.to_vec()), &mut out)
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("ERP collection role is unconfigured"));
+        }
+        assert!(adapter
             .call(
-                "erp_review",
-                Bytes::from(br#"{"month":"2026-09"}"#.to_vec()),
+                "erp_invoice_draft_create",
+                Bytes::from(
+                    br#"{"project":"00000000000000000000000000000001","draft_date":"2026-11-28","time_entries":null,"actor":"00000000000000000000000000000002"}"#
+                        .to_vec(),
+                ),
                 &mut out,
             )
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("ERP collection role is unconfigured"));
+            .unwrap_err()
+            .downcast_ref::<faculties::mcp::InvalidArguments>()
+            .is_some());
         for args in [
             br#"{"month":"2026-09","unexpected":true}"#.as_slice(),
             br#"{"month":"2026-09","month":"2026-08"}"#.as_slice(),
@@ -502,5 +761,383 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn billing_slice2_mcp_note_lines_selective_fixed_and_vat_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("erp.pile");
+        let key = dir.path().join("erp.key");
+        std::fs::File::create(&pile).unwrap();
+        crate::access::initialize_signer(&pile, Some(&key)).unwrap();
+        let handle = crate::access::initialize_collection(&pile, Some(&key)).unwrap();
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert(crate::bookkeeping::DEFAULT_SCOPE_ID, handle);
+        let storage = Storage::shared_local(pile, Some(key)).with_collections(routes);
+        let adapter = Erp::with_storage(storage);
+        let actor = format!("{:X}", triblespace::prelude::genid().id);
+
+        let call_json = |tool: &str, args: serde_json::Value| -> Result<serde_json::Value> {
+            let mut captured = String::new();
+            let mut sink = |part: faculties::out::Part| -> Result<()> {
+                if let faculties::out::Part::Text { text } = part {
+                    captured.push_str(&text);
+                }
+                Ok(())
+            };
+            let mut out = Out::new(&mut sink);
+            adapter.call(tool, Bytes::from(serde_json::to_vec(&args)?), &mut out)?;
+            Ok(serde_json::from_str(&captured)?)
+        };
+
+        let proj = call_json(
+            "erp_project_add",
+            serde_json::json!({
+                "title": "Slice 2 Real-Shape Project",
+                "customer_label": "Nordlicht GmbH",
+                "actor": actor,
+            }),
+        )
+        .unwrap();
+        let pid = proj["project"].as_str().unwrap().to_owned();
+
+        // Net-only quote with a descriptive Note line (qty 0, blank unit), two Fixed lines,
+        // and a 0-planned-hour T&M rate-card line.
+        let quote = call_json(
+            "erp_quote_add",
+            serde_json::json!({
+                "project": pid,
+                "quote_date": "2026-11-01",
+                "label": "AN-SLICE2-1",
+                "lines": [
+                    {
+                        "description": "Phase 1 — Konzeption (heading)",
+                        "billing_mode": "note",
+                        "quantity": "0",
+                        "unit": "",
+                        "unit_price_eur": "0.00",
+                        "tax_rate_percent": "0"
+                    },
+                    {
+                        "description": "Konzept & Gestaltung",
+                        "billing_mode": "fixed",
+                        "quantity": "1",
+                        "unit": "pauschal",
+                        "unit_price_eur": "1000.00",
+                        "tax_rate_percent": "0"
+                    },
+                    {
+                        "description": "Umsetzung & Rollout",
+                        "billing_mode": "fixed",
+                        "quantity": "2",
+                        "unit": "pauschal",
+                        "unit_price_eur": "500.00",
+                        "tax_rate_percent": "0"
+                    },
+                    {
+                        "description": "Optionale Zusatzstunden",
+                        "billing_mode": "time_and_materials",
+                        "quantity": "0",
+                        "unit": "Std.",
+                        "unit_price_eur": "120.00",
+                        "tax_rate_percent": "0"
+                    }
+                ],
+                "actor": actor,
+            }),
+        )
+        .expect("quote with note line and 0-qty T&M rate-card must succeed");
+        let qid = quote["quote"].as_str().unwrap().to_owned();
+        assert_eq!(quote["net_eur"], "2000.00 EUR");
+        assert_eq!(quote["tax_eur"], "0.00 EUR");
+        let l1 = quote["lines"][1]["id"].as_str().unwrap().to_owned();
+        let l2 = quote["lines"][2]["id"].as_str().unwrap().to_owned();
+
+        // Staged Draft 1: bill ONLY fixed line 1 with explicit 19% VAT override.
+        let draft1 = call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-15",
+                "draft_label": "Abschlag 1",
+                "quote": qid,
+                "fixed_quote_lines": [l1],
+                "time_entries": [],
+                "tax_rate_override_percent": "19",
+                "actor": actor,
+            }),
+        )
+        .expect("selective fixed_quote_lines + tax_rate_override_percent must succeed");
+        assert_eq!(draft1["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(draft1["net_eur"], "1000.00 EUR");
+        assert_eq!(draft1["tax_eur"], "190.00 EUR");
+        assert_eq!(draft1["gross_eur"], "1190.00 EUR");
+
+        // Re-billing line 1 without superseding draft1 must be refused.
+        assert!(call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-20",
+                "quote": qid,
+                "fixed_quote_lines": [l1],
+                "time_entries": [],
+                "actor": actor,
+            }),
+        )
+        .is_err());
+
+        // Staged Draft 2: bill ONLY fixed line 2 on the same quote (disjoint line -> allowed!).
+        let draft2 = call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-25",
+                "draft_label": "Schlussrechnung",
+                "quote": qid,
+                "fixed_quote_lines": [l2],
+                "time_entries": [],
+                "tax_rate_override_percent": "19",
+                "actor": actor,
+            }),
+        )
+        .expect("disjoint second fixed quote line on same quote must succeed");
+        assert_eq!(draft2["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(draft2["net_eur"], "1000.00 EUR");
+        assert_eq!(draft2["tax_eur"], "190.00 EUR");
+        assert_eq!(draft2["gross_eur"], "1190.00 EUR");
+    }
+
+    #[test]
+    fn billing_slice3_mcp_rollup_and_credit_note_storno_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("erp.pile");
+        let key = dir.path().join("erp.key");
+        std::fs::File::create(&pile).unwrap();
+        crate::access::initialize_signer(&pile, Some(&key)).unwrap();
+        let handle = crate::access::initialize_collection(&pile, Some(&key)).unwrap();
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert(crate::bookkeeping::DEFAULT_SCOPE_ID, handle);
+        let storage = Storage::shared_local(pile, Some(key)).with_collections(routes);
+        let adapter = Erp::with_storage(storage);
+        let actor = format!("{:X}", triblespace::prelude::genid().id);
+
+        let call_json = |tool: &str, args: serde_json::Value| -> Result<serde_json::Value> {
+            let mut captured = String::new();
+            let mut sink = |part: faculties::out::Part| -> Result<()> {
+                if let faculties::out::Part::Text { text } = part {
+                    captured.push_str(&text);
+                }
+                Ok(())
+            };
+            let mut out = Out::new(&mut sink);
+            adapter.call(tool, Bytes::from(serde_json::to_vec(&args)?), &mut out)?;
+            Ok(serde_json::from_str(&captured)?)
+        };
+
+        let proj = call_json(
+            "erp_project_add",
+            serde_json::json!({
+                "title": "Slice 3 Rollup & Storno Project",
+                "customer_label": "Weser Beispiel GmbH",
+                "actor": actor,
+            }),
+        )
+        .unwrap();
+        let pid = proj["project"].as_str().unwrap().to_owned();
+
+        // 3-line itemized net-only quote (mirrors Revolver proj_4E0819BE / proj_87087365)
+        let quote = call_json(
+            "erp_quote_add",
+            serde_json::json!({
+                "project": pid,
+                "quote_date": "2026-11-01",
+                "label": "AN-S3-1",
+                "lines": [
+                    {
+                        "description": "Konzeption",
+                        "billing_mode": "fixed",
+                        "quantity": "1",
+                        "unit": "pauschal",
+                        "unit_price_eur": "400.00",
+                        "tax_rate_percent": "0"
+                    },
+                    {
+                        "description": "Reinzeichnung",
+                        "billing_mode": "fixed",
+                        "quantity": "2",
+                        "unit": "Std.",
+                        "unit_price_eur": "150.00",
+                        "tax_rate_percent": "0"
+                    },
+                    {
+                        "description": "Zwischensumme (Note)",
+                        "billing_mode": "note",
+                        "quantity": "0",
+                        "unit": "",
+                        "unit_price_eur": "0.00",
+                        "tax_rate_percent": "0"
+                    }
+                ],
+                "actor": actor,
+            }),
+        )
+        .unwrap();
+        let qid = quote["quote"].as_str().unwrap().to_owned();
+
+        // 1. Roll up both fixed lines into 1 lump-sum invoice line at 19% VAT -> 700 net, 133 tax, 833 gross.
+        let draft1 = call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-10",
+                "draft_label": "RE-S3-1 (Draft)",
+                "quote": qid,
+                "include_fixed_quote_lines": true,
+                "fixed_rollup": {
+                    "description": "Leistungen gemäß Angebot AN-S3-1",
+                    "unit": "Stück"
+                },
+                "time_entries": [],
+                "tax_rate_override_percent": "19",
+                "actor": actor,
+            }),
+        )
+        .expect("lump-sum fixed_rollup draft must succeed");
+        let d1_id = draft1["draft"].as_str().unwrap().to_owned();
+        assert_eq!(draft1["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(draft1["lines"][0]["quantity"], "1");
+        assert_eq!(draft1["lines"][0]["unit"], "Stück");
+        assert_eq!(draft1["lines"][0]["source_quote_lines"].as_array().unwrap().len(), 2);
+        assert_eq!(draft1["net_eur"], "700.00 EUR");
+        assert_eq!(draft1["tax_eur"], "133.00 EUR");
+        assert_eq!(draft1["gross_eur"], "833.00 EUR");
+
+        // Re-billing either rolled-up quote line before Storno must still be refused!
+        assert!(call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-12",
+                "quote": qid,
+                "include_fixed_quote_lines": true,
+                "time_entries": [],
+                "actor": actor,
+            }),
+        )
+        .is_err());
+
+        // 2. Full Storno / Credit Note draft cancelling draft1 (mirrors Revolver proj_4736FD85).
+        let cn = call_json(
+            "erp_credit_note_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "source_draft": d1_id,
+                "credit_date": "2026-11-14",
+                "credit_label": "GS-S3-1 (Draft)",
+                "reason": "Rechnungsanschrift korrigieren — Vollstorno",
+                "actor": actor,
+            }),
+        )
+        .expect("full credit note draft must succeed");
+        assert_eq!(cn["draft_only"], true);
+        assert!(cn["official_credit_note_number"].is_null());
+        assert_eq!(cn["credited_net_eur"], "700.00 EUR");
+        assert_eq!(cn["credited_tax_eur"], "133.00 EUR");
+        assert_eq!(cn["credited_gross_eur"], "833.00 EUR");
+
+        // Double-crediting the same draft without superseding the credit note must be refused.
+        assert!(call_json(
+            "erp_credit_note_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "source_draft": d1_id,
+                "credit_date": "2026-11-15",
+                "reason": "Duplicate Storno attempt",
+                "actor": actor,
+            }),
+        )
+        .is_err());
+
+        // 3. After full Storno, re-billing the same quote on Invoice Draft 2 succeeds!
+        let draft2 = call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-16",
+                "draft_label": "RE-S3-2 (Draft)",
+                "quote": qid,
+                "include_fixed_quote_lines": true,
+                "fixed_rollup": {
+                    "description": "Leistungen gemäß Angebot AN-S3-1 (neu)",
+                    "unit": "Stück"
+                },
+                "time_entries": [],
+                "tax_rate_override_percent": "19",
+                "actor": actor,
+            }),
+        )
+        .expect("re-billing after full Storno must succeed");
+        assert_eq!(draft2["gross_eur"], "833.00 EUR");
+
+        // 4. Summary shows both drafts, the credit note, net_after_credits_eur = 700.00 EUR, and unbilled_fixed_scope.
+        let summary = call_json("erp_project_summary", serde_json::json!({ "project": pid })).unwrap();
+        assert_eq!(summary["credit_notes"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["net_after_credits_eur"], "700.00 EUR");
+        assert_eq!(summary["unbilled_fixed_net_eur"], "0.00 EUR");
+        let summary_scope = summary["unbilled_fixed_scope"].as_str().unwrap_or("");
+        assert!(
+            summary_scope.contains("approval") && summary_scope.contains("delivery") && summary_scope.contains("Storno"),
+            "erp_project_summary response must surface unbilled_fixed_scope: {summary_scope:?}"
+        );
+
+        // 5. Workspace project overview via erp_projects_list sees this project, respects only_with_unbilled, and surfaces scope.
+        let overview = call_json("erp_projects_list", serde_json::json!({})).unwrap();
+        assert_eq!(overview["total_projects_in_workspace"], 1);
+        assert_eq!(overview["matched_projects_count"], 1);
+        assert_eq!(overview["definite_projects_count"], 1);
+        assert_eq!(overview["definite_net_after_credits_eur"], "700.00 EUR");
+        assert_eq!(overview["definite_unbilled_fixed_net_eur"], "0.00 EUR");
+        let overview_scope = overview["unbilled_fixed_scope"].as_str().unwrap_or("");
+        assert!(
+            overview_scope.contains("approval") && overview_scope.contains("delivery") && overview_scope.contains("Storno"),
+            "erp_projects_list response must surface unbilled_fixed_scope: {overview_scope:?}"
+        );
+        for tool_name in ["erp_project_summary", "erp_projects_list"] {
+            let desc = TOOLS
+                .iter()
+                .find(|t| t.name == tool_name)
+                .unwrap()
+                .description;
+            assert!(
+                desc.contains("approval") && desc.contains("delivery") && desc.contains("separate evidence"),
+                "{tool_name} description must carry a7985b83 scope: {desc}"
+            );
+        }
+        let unbilled_only = call_json(
+            "erp_projects_list",
+            serde_json::json!({ "only_with_unbilled": true }),
+        )
+        .unwrap();
+        assert_eq!(unbilled_only["matched_projects_count"], 0);
+
+        // 6. Render draft invoice and credit note through erp_document_render (Markdown default + Typst)
+        let rendered_md = call_json(
+            "erp_document_render",
+            serde_json::json!({ "document": draft2["draft"] }),
+        )
+        .unwrap();
+        assert_eq!(rendered_md["kind"], "invoice_draft");
+        assert_eq!(rendered_md["format"], "markdown");
+        assert_eq!(rendered_md["draft_only"], true);
+        assert!(rendered_md["content"].as_str().unwrap().contains("833.00 EUR"));
+        let rendered_typ = call_json(
+            "erp_document_render",
+            serde_json::json!({ "document": cn["credit_note"], "format": "typst" }),
+        )
+        .unwrap();
+        assert_eq!(rendered_typ["kind"], "credit_note_draft");
+        assert_eq!(rendered_typ["format"], "typst");
+        assert!(rendered_typ["content"].as_str().unwrap().contains("833.00 EUR"));
     }
 }

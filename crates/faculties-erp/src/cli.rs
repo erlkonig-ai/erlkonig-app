@@ -232,6 +232,101 @@ enum RevolverCommand {
         /// Case-insensitive substring of the company name.
         needle: String,
     },
+    /// List historical Revolver projects from the ERP pile without Revolver running.
+    Projects {
+        /// Optional case-insensitive filter over project number, title, docid or customer.
+        needle: Option<String>,
+        /// Maximum number of rows to print (0 = unlimited).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Emit structured JSON instead of human-readable rows.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render a complete standalone historical dossier for one Revolver project
+    /// (steps, offers, invoices, booked time, external purchase costs and payments).
+    Project {
+        /// Project anchor ID/prefix, Revolver docid, or exact order number (`l_259.f_9`).
+        selector: String,
+        /// Emit structured JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render a standalone historical dossier for one Revolver sales or purchase document.
+    Document {
+        /// Document anchor ID/prefix, Revolver docid, or exact document number (`f_3`).
+        selector: String,
+        /// Emit structured JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only billing lists from one Revolver snapshot: invoices past due with a balance
+    /// recorded, offers with no invoice recorded, work recorded with no invoice recorded,
+    /// and Summe Verkauf above invoiced net. Forked or unknown records are listed apart.
+    Billing {
+        /// Day compared with due, booking and delivery dates only (YYYY-MM-DD, exclusive);
+        /// documents, balances, allocations and states are as recorded in the snapshot.
+        #[arg(long = "as-of", value_name = "DAY")]
+        as_of: String,
+        /// Rows printed per list in human output (0 = all). JSON always has all rows.
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Emit structured JSON instead of human-readable rows.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record an attributed human or agent decision on one billing lead
+    /// (`work`, `invoice`, or `offer`) keyed by its Revolver record anchor ID.
+    Decide {
+        /// Revolver record anchor ID (32 hex chars) this lead is about.
+        #[arg(long, value_name = "HEX_ID")]
+        subject: String,
+        /// Lead kind: `work`, `invoice`, or `offer`.
+        #[arg(long, value_name = "KIND")]
+        kind: String,
+        /// Verdict: `still-to-invoice` / `intentionally-unbilled` (work),
+        /// `balance-confirmed-outstanding` / `paid-elsewhere` (invoice),
+        /// `still-open` / `dropped` (offer).
+        #[arg(long, value_name = "VERDICT")]
+        verdict: String,
+        /// Optional confirmed outstanding EUR balance (strictly positive;
+        /// valid only with `--verdict balance-confirmed-outstanding`).
+        #[arg(long, value_name = "EUR")]
+        amount: Option<String>,
+        /// Person or zooid reaching/recording this decision.
+        #[arg(long, value_name = "NAME")]
+        author: String,
+        /// Optional Relations persona ID (32 hex chars) for the author.
+        #[arg(long, value_name = "HEX_ID")]
+        author_id: Option<String>,
+        /// Optional colleague who supplied context, distinct from `--author`.
+        #[arg(long, value_name = "NAME")]
+        informant: Option<String>,
+        /// What informed the decision (e.g. "asked Anna on Teams", "checked DATEV").
+        #[arg(long, value_name = "TEXT")]
+        basis: String,
+        /// Explicit decision timestamp (`YYYY-MM-DD HH:MM:SS`) instead of now.
+        #[arg(long, value_name = "TIMESTAMP")]
+        as_of: Option<String>,
+        /// Emit structured JSON receipt.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect recorded billing-lead decisions and any cross-author disagreements.
+    Decisions {
+        /// Filter to one Revolver record anchor ID (32 hex chars).
+        #[arg(long, value_name = "HEX_ID")]
+        subject: Option<String>,
+        /// Filter to one lead kind (`work`, `invoice`, or `offer`).
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Show only leads with cross-author or concurrent disagreement.
+        #[arg(long)]
+        conflicts_only: bool,
+        /// Emit structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_currency_codes(pairs: &[String]) -> Result<BTreeMap<String, String>> {
@@ -446,6 +541,233 @@ fn cmd_parties(pile: &Path, key: Option<&Path>, handle: CollectionHandle, needle
     Ok(())
 }
 
+fn cmd_projects(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    needle: Option<&str>,
+    limit: usize,
+    json: bool,
+) -> Result<()> {
+    let snapshot = crate::revolver::read_snapshot(pile, key, handle)?;
+    let rows = crate::revolver::dossier::list_projects(
+        &snapshot.facts,
+        &snapshot.reader,
+        needle,
+        limit,
+    );
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("no Revolver project matches");
+        return Ok(());
+    }
+    for row in &rows {
+        println!(
+            "{:<12} {:<10} {:<32} {:<24} offers={} inv={} time={}  ({})",
+            row.number.as_deref().unwrap_or("—"),
+            row.date.as_deref().unwrap_or("—"),
+            row.name.as_deref().unwrap_or("(unnamed)"),
+            row.customer.as_deref().unwrap_or("—"),
+            row.offers,
+            row.invoices,
+            row.time_entries,
+            row.anchor
+        );
+    }
+    println!("{} project(s)", rows.len());
+    Ok(())
+}
+
+fn cmd_billing(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    as_of: &str,
+    limit: usize,
+    json: bool,
+) -> Result<()> {
+    let day = crate::revolver::billing_list::parse_as_of(as_of)?;
+    let snapshot = crate::revolver::read_snapshot(pile, key, handle)?;
+    let lists =
+        crate::revolver::billing_list::billing_lists(&snapshot.facts, &snapshot.reader, &day)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&lists)?);
+    } else {
+        print!(
+            "{}",
+            crate::revolver::billing_list::format_billing_lists(&lists, limit)
+        );
+    }
+    Ok(())
+}
+
+fn cmd_project(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    selector: &str,
+    json: bool,
+) -> Result<()> {
+    let snapshot = crate::revolver::read_snapshot(pile, key, handle)?;
+    let anchor = crate::revolver::dossier::resolve_project(&snapshot.facts, selector)?;
+    let dossier = crate::revolver::dossier::project_dossier(
+        &snapshot.facts,
+        &snapshot.reader,
+        anchor,
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&dossier)?);
+    } else {
+        print!("{}", crate::revolver::dossier::format_project_dossier(&dossier));
+    }
+    Ok(())
+}
+
+fn cmd_document(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    selector: &str,
+    json: bool,
+) -> Result<()> {
+    let snapshot = crate::revolver::read_snapshot(pile, key, handle)?;
+    let anchor = crate::revolver::dossier::resolve_document(&snapshot.facts, selector)?;
+    let dossier = crate::revolver::dossier::document_dossier(
+        &snapshot.facts,
+        &snapshot.reader,
+        anchor,
+    )?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&dossier)?);
+    } else {
+        print!("{}", crate::revolver::dossier::format_document_dossier(&dossier));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_decide(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    subject: &str,
+    kind: &str,
+    verdict: &str,
+    amount: Option<&str>,
+    author: &str,
+    author_id: Option<&str>,
+    informant: Option<&str>,
+    basis: &str,
+    as_of: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    use crate::revolver::decisions::{
+        decide, parse_eur_amount, parse_lead_kind, parse_verdict, DecisionRequest,
+    };
+    let subject = crate::finance::cli::parse_id(subject)
+        .with_context(|| format!("--subject {subject:?}"))?;
+    let kind = parse_lead_kind(kind)?;
+    let verdict = parse_verdict(verdict)?;
+    let confirmed_outstanding = amount.map(parse_eur_amount).transpose()?;
+    let author_id = author_id
+        .map(|raw| crate::finance::cli::parse_id(raw).with_context(|| format!("--author-id {raw:?}")))
+        .transpose()?;
+    let decided_at = match as_of {
+        None => None,
+        Some(text) => Some(
+            parse_timestamp(text)
+                .with_context(|| format!("--as-of {text:?} is not a timestamp"))?
+                .with_context(|| format!("--as-of {text:?} is too early"))?,
+        ),
+    };
+    let request = DecisionRequest {
+        subject,
+        kind,
+        verdict,
+        confirmed_outstanding,
+        author: author.to_owned(),
+        author_id,
+        informant: informant.map(str::to_owned),
+        basis: basis.to_owned(),
+        decided_at,
+    };
+    let receipt = decide(pile, key, handle, &request)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+    } else {
+        let amt = receipt
+            .confirmed_outstanding_eur
+            .as_deref()
+            .map(|a| format!(" ({a})"))
+            .unwrap_or_default();
+        let status = if receipt.already_recorded {
+            "already recorded"
+        } else {
+            "recorded"
+        };
+        println!(
+            "{status} decision {} on {} [{}]: {}{} by {} — basis: {}",
+            receipt.decision_id,
+            receipt.subject,
+            receipt.kind.as_str(),
+            receipt.verdict.as_str(),
+            amt,
+            receipt.author,
+            receipt.basis
+        );
+    }
+    Ok(())
+}
+
+fn cmd_decisions(
+    pile: &Path,
+    key: Option<&Path>,
+    handle: CollectionHandle,
+    subject: Option<&str>,
+    kind: Option<&str>,
+    conflicts_only: bool,
+    json: bool,
+) -> Result<()> {
+    use crate::revolver::decisions::{
+        decisions_for_space, format_decisions_report, parse_lead_kind, LeadStatus,
+    };
+    let subject_filter = subject
+        .map(|raw| {
+            crate::finance::cli::parse_id(raw)
+                .with_context(|| format!("--subject {raw:?}"))
+                .map(|id| format!("{id:X}"))
+        })
+        .transpose()?;
+    let kind_filter = kind.map(parse_lead_kind).transpose()?;
+    let snapshot = crate::revolver::read_snapshot(pile, key, handle)?;
+    let mut report = decisions_for_space(&snapshot.facts, &snapshot.reader);
+    if let Some(hex) = &subject_filter {
+        report.leads.retain(|lead| &lead.subject == hex);
+    }
+    if let Some(k) = kind_filter {
+        report.leads.retain(|lead| lead.kind == k);
+    }
+    if conflicts_only {
+        report
+            .leads
+            .retain(|lead| lead.status == LeadStatus::Disagreement);
+    }
+    report.conflicts = report
+        .leads
+        .iter()
+        .filter(|lead| lead.status == LeadStatus::Disagreement)
+        .count();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", format_decisions_report(&report));
+    }
+    Ok(())
+}
+
 fn require_pile(pile: Option<&Path>) -> Result<&Path> {
     pile.context("this operation requires --pile PATH or the PILE environment variable")
 }
@@ -493,6 +815,82 @@ where
             RevolverCommand::Parties { needle } => {
                 cmd_parties(require_pile(pile.as_deref())?, key.as_deref(), require_collection(collection)?, &needle)
             }
+            RevolverCommand::Projects { needle, limit, json } => {
+                cmd_projects(
+                    require_pile(pile.as_deref())?,
+                    key.as_deref(),
+                    require_collection(collection)?,
+                    needle.as_deref(),
+                    limit,
+                    json,
+                )
+            }
+            RevolverCommand::Project { selector, json } => {
+                cmd_project(
+                    require_pile(pile.as_deref())?,
+                    key.as_deref(),
+                    require_collection(collection)?,
+                    &selector,
+                    json,
+                )
+            }
+            RevolverCommand::Billing { as_of, limit, json } => cmd_billing(
+                require_pile(pile.as_deref())?,
+                key.as_deref(),
+                require_collection(collection)?,
+                &as_of,
+                limit,
+                json,
+            ),
+            RevolverCommand::Document { selector, json } => {
+                cmd_document(
+                    require_pile(pile.as_deref())?,
+                    key.as_deref(),
+                    require_collection(collection)?,
+                    &selector,
+                    json,
+                )
+            }
+            RevolverCommand::Decide {
+                subject,
+                kind,
+                verdict,
+                amount,
+                author,
+                author_id,
+                informant,
+                basis,
+                as_of,
+                json,
+            } => cmd_decide(
+                require_pile(pile.as_deref())?,
+                key.as_deref(),
+                require_collection(collection)?,
+                &subject,
+                &kind,
+                &verdict,
+                amount.as_deref(),
+                &author,
+                author_id.as_deref(),
+                informant.as_deref(),
+                &basis,
+                as_of.as_deref(),
+                json,
+            ),
+            RevolverCommand::Decisions {
+                subject,
+                kind,
+                conflicts_only,
+                json,
+            } => cmd_decisions(
+                require_pile(pile.as_deref())?,
+                key.as_deref(),
+                require_collection(collection)?,
+                subject.as_deref(),
+                kind.as_deref(),
+                conflicts_only,
+                json,
+            ),
             RevolverCommand::Verify { source, selection } => cmd_verify(
                 require_pile(pile.as_deref())?,
                 key.as_deref(),
@@ -681,5 +1079,56 @@ mod tests {
     fn bare_invocation_reaches_the_usage_path() {
         let cli = Cli::try_parse_from(["erp"]).unwrap();
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn revolver_dossier_subcommands_parse() {
+        let projects = Cli::try_parse_from([
+            "erp",
+            "source",
+            "revolver",
+            "projects",
+            "nordlicht",
+            "--limit",
+            "10",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            projects.command,
+            Some(Command::Source {
+                system: SourceSystem::Revolver {
+                    command: RevolverCommand::Projects {
+                        needle: Some(_),
+                        limit: 10,
+                        json: true,
+                    }
+                }
+            })
+        ));
+
+        let project = Cli::try_parse_from([
+            "erp", "source", "revolver", "project", "P-2026-042", "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            project.command,
+            Some(Command::Source {
+                system: SourceSystem::Revolver {
+                    command: RevolverCommand::Project { json: true, .. }
+                }
+            })
+        ));
+
+        let document =
+            Cli::try_parse_from(["erp", "source", "revolver", "document", "RE-2026-088"]).unwrap();
+        assert!(matches!(
+            document.command,
+            Some(Command::Source {
+                system: SourceSystem::Revolver {
+                    command: RevolverCommand::Document { json: false, .. }
+                }
+            })
+        ));
     }
 }
