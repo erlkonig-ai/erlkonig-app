@@ -646,4 +646,55 @@ mod tests {
             "expected unclosed quote refusal, got: {err:#}"
         );
     }
+
+    #[test]
+    fn malformed_or_decimal_point_amounts_enter_rejected_for_umsatz_and_skonto() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("EXTF_amount_separators.csv");
+        let lines = [
+            header_line("13", "21"),
+            captions().to_string(),
+            // Line 3: valid German grouped Umsatz & Skonto
+            "1.234,56;S;EUR;;;;10000;8400;9;0512;\"OK-1\";\"\";\"1.000,05\";\"Grouped both\"".to_string(),
+            // Line 4: valid multi-group Umsatz & grouped integer Skonto
+            "12.345.678,90;H;EUR;;;;8400;10000;9;0512;\"OK-2\";\"\";\"1.000\";\"Multi-group\"".to_string(),
+            // Line 5: valid zero-leading decimal
+            "0,50;S;EUR;;;;10000;8400;9;0512;\"OK-3\";\"\";\"0,00\";\"Zero leading\"".to_string(),
+            // Line 6: decimal-point Umsatz (must NOT silently become 1234)
+            "12.34;S;EUR;;;;10000;8400;9;0512;\"BAD-6\";\"\";;\"Dot Umsatz\"".to_string(),
+            // Line 7: decimal-point Skonto (must NOT silently become 1234)
+            "100,00;S;EUR;;;;10000;8400;9;0512;\"BAD-7\";\"\";\"12.34\";\"Dot Skonto\"".to_string(),
+            // Line 8: leading zero with dot in Umsatz (looks like English 0.123)
+            "0.123;S;EUR;;;;10000;8400;9;0512;\"BAD-8\";\"\";;\"Leading zero dot\"".to_string(),
+            // Line 9: leading zero with dot in Skonto
+            "100,00;S;EUR;;;;10000;8400;9;0512;\"BAD-9\";\"\";\"0.500\";\"Leading zero Skonto\"".to_string(),
+            // Line 10: malformed thousands group (2 digits)
+            "1.23,45;S;EUR;;;;10000;8400;9;0512;\"BAD-10\";\"\";;\"Short group\"".to_string(),
+            // Line 11: malformed leading group (4 digits)
+            "1234.567,89;S;EUR;;;;10000;8400;9;0512;\"BAD-11\";\"\";;\"Long lead group\"".to_string(),
+            // Line 12: double dot
+            "1..234,56;S;EUR;;;;10000;8400;9;0512;\"BAD-12\";\"\";;\"Double dot\"".to_string(),
+            // Line 13: dot inside fraction
+            "12,3.4;S;EUR;;;;10000;8400;9;0512;\"BAD-13\";\"\";;\"Dot in fraction\"".to_string(),
+            // Line 14: trailing comma in Skonto
+            "100,00;S;EUR;;;;10000;8400;9;0512;\"BAD-14\";\"\";\"12,\";\"Trailing comma\"".to_string(),
+            // Line 15: leading dot
+            ".234,56;S;EUR;;;;10000;8400;9;0512;\"BAD-15\";\"\";;\"Leading dot\"".to_string(),
+            // Line 16: trailing dot before comma
+            "1.234.,56;S;EUR;;;;10000;8400;9;0512;\"BAD-16\";\"\";;\"Trailing dot\"".to_string(),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let stapel = read(&path).unwrap();
+        assert_eq!(stapel.rows.len(), 3, "only the 3 valid German decimal rows should parse: {:?}", stapel.rows);
+        assert_eq!((stapel.rows[0].amount_units, stapel.rows[0].amount_scale, stapel.rows[0].skonto), (123456, 2, Some((100005, 2))));
+        assert_eq!((stapel.rows[1].amount_units, stapel.rows[1].amount_scale, stapel.rows[1].skonto), (-1234567890, 2, Some((1000, 0))));
+        assert_eq!((stapel.rows[2].amount_units, stapel.rows[2].amount_scale, stapel.rows[2].skonto), (50, 2, Some((0, 2))));
+        let rejected_lines: Vec<usize> = stapel.rejected.iter().map(|(line, _)| *line).collect();
+        assert_eq!(
+            rejected_lines,
+            vec![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            "all malformed Umsatz and Skonto rows must be rejected with exact line numbers: {:?}",
+            stapel.rejected
+        );
+    }
 }
