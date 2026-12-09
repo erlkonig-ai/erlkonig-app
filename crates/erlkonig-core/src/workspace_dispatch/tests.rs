@@ -993,6 +993,13 @@ fn schema_registration_does_not_open_a_pile_key_or_configuration() {
             "erp_review",
             "erp_classify",
             "erp_match",
+            "erp_project_add",
+            "erp_quote_add",
+            "erp_time_add",
+            "erp_invoice_draft_create",
+            "erp_credit_note_draft_create",
+            "erp_project_summary",
+            "erp_projects_list",
         ])
     );
     let mut server = session(&dispatch);
@@ -2286,4 +2293,174 @@ fn foreground_message_budget_leaves_explicit_lag_then_reuses_durable_cover() {
         Ok(())
     }).unwrap();
     owner.catalog.close().unwrap();
+}
+
+#[test]
+fn erp_revolver_pilot_project_quote_time_to_invoice_draft_and_isolation() {
+    let f = Fixture::new();
+    let mut a = f.workspace_with_erp("Agency Workspace A");
+    let mut b = f.workspace_with_erp("Agency Workspace B");
+    f.configure(&mut a);
+    f.configure(&mut b);
+
+    let actor = format!("{:X}", genid().id);
+    let performer = format!("{:X}", genid().id);
+    let ws_a = format!("{:X}", a.id);
+    let ws_b = format!("{:X}", b.id);
+
+    let proj: Value = serde_json::from_str(
+        &f.call(
+            "erp_project_add",
+            json!({
+                "workspace": ws_a,
+                "title": "Synthetic Brand Refresh",
+                "customer_label": "Beispiel Kunde GmbH",
+                "project_ref": "PILOT-001",
+                "budget_eur": "5000.00",
+                "actor": actor,
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let project_id = proj["project"].as_str().unwrap().to_owned();
+
+    let quote: Value = serde_json::from_str(
+        &f.call(
+            "erp_quote_add",
+            json!({
+                "workspace": ws_a,
+                "project": project_id,
+                "quote_date": "2026-11-02",
+                "label": "Angebot PILOT-001",
+                "lines": [
+                    {
+                        "description": "Concept & Direction",
+                        "billing_mode": "fixed",
+                        "quantity": "1",
+                        "unit": "Pauschal",
+                        "unit_price_eur": "2400.00",
+                        "tax_rate_percent": "19"
+                    },
+                    {
+                        "description": "Production & Revisions",
+                        "billing_mode": "time_and_materials",
+                        "quantity": "20",
+                        "unit": "Std.",
+                        "unit_price_eur": "120.00",
+                        "tax_rate_percent": "19"
+                    }
+                ],
+                "actor": actor,
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let quote_id = quote["quote"].as_str().unwrap().to_owned();
+    let tm_line_id = quote["lines"][1]["id"].as_str().unwrap().to_owned();
+    assert_eq!(quote["gross_eur"], "5712.00 EUR");
+
+    for (day, hours, billable, note) in [
+        ("2026-11-10", "6.5", true, "Layouts"),
+        ("2026-11-14", "8.25", true, "Production"),
+        ("2026-11-18", "3.75", true, "Client revisions"),
+        ("2026-11-19", "2", false, "Internal QA"),
+    ] {
+        f.call(
+            "erp_time_add",
+            json!({
+                "workspace": ws_a,
+                "project": project_id,
+                "quote_line": tm_line_id,
+                "service_date": day,
+                "hours": hours,
+                "billable": billable,
+                "performer": performer,
+                "note": note,
+                "actor": actor,
+            }),
+        )
+        .unwrap();
+    }
+
+    let draft: Value = serde_json::from_str(
+        &f.call(
+            "erp_invoice_draft_create",
+            json!({
+                "workspace": ws_a,
+                "project": project_id,
+                "draft_date": "2026-11-28",
+                "draft_label": "Pilot Draft 1",
+                "quote": quote_id,
+                "include_fixed_quote_lines": true,
+                "actor": actor,
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(draft["draft_only"], true);
+    assert!(draft["official_invoice_number"].is_null());
+    assert_eq!(draft["net_eur"], "4620.00 EUR");
+    assert_eq!(draft["tax_eur"], "877.80 EUR");
+    assert_eq!(draft["gross_eur"], "5497.80 EUR");
+    assert_eq!(draft["quote_variances"][0]["variance_hours"], "-1.5");
+    assert_eq!(draft["excluded_non_billable_time_entries"].as_array().unwrap().len(), 1);
+
+    // Read-only summary leaves pile byte-identical and matches draft totals
+    let before = fs::read(&f.dispatch.node.pile).unwrap();
+    let summary: Value = serde_json::from_str(
+        &f.call(
+            "erp_project_summary",
+            json!({"workspace": ws_a, "project": project_id}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&f.dispatch.node.pile).unwrap(), before);
+    assert_eq!(summary["billable_hours_active"], "18.5");
+    assert_eq!(summary["non_billable_hours_active"], "2");
+    assert_eq!(summary["unbilled_billable_hours_active"], "0");
+    assert_eq!(summary["drafts"][0]["gross_eur"], "5497.80 EUR");
+    assert_eq!(summary["unbilled_fixed_net_eur"], "0.00 EUR");
+
+    // Workspace-wide erp_projects_list is read-only and strictly workspace-isolated
+    let list_a: Value = serde_json::from_str(
+        &f.call("erp_projects_list", json!({"workspace": ws_a}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&f.dispatch.node.pile).unwrap(), before);
+    assert_eq!(list_a["total_projects_in_workspace"], 1);
+    assert_eq!(list_a["matched_projects_count"], 1);
+    assert_eq!(list_a["definite_net_after_credits_eur"], "4620.00 EUR");
+    assert_eq!(list_a["projects"][0]["project"], project_id);
+
+    let list_b: Value = serde_json::from_str(
+        &f.call("erp_projects_list", json!({"workspace": ws_b}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_b["total_projects_in_workspace"], 0);
+    assert_eq!(list_b["matched_projects_count"], 0);
+
+    // Workspace B is strictly isolated: cannot read or draft against A's project
+    assert!(f
+        .call(
+            "erp_project_summary",
+            json!({"workspace": ws_b, "project": project_id}),
+        )
+        .is_err());
+    assert!(f
+        .call(
+            "erp_invoice_draft_create",
+            json!({
+                "workspace": ws_b,
+                "project": project_id,
+                "draft_date": "2026-11-28",
+                "actor": actor,
+            }),
+        )
+        .is_err());
 }
