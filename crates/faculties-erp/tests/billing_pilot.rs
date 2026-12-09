@@ -2509,3 +2509,368 @@ fn billing_slice3_fixed_rollup_mixed_vat_and_partial_storno_time_release_guards(
     assert_eq!(summary.net_after_credits_eur, "800.00 EUR");
     assert!(summary.diagnostics.is_empty(), "{:?}", summary.diagnostics);
 }
+
+#[test]
+fn credit_note_cumulative_per_rate_vat_rounding_prevents_overcredit_and_handles_revisions() {
+    let h = Harness::new();
+    let actor = genid().id;
+
+    let proj = h
+        .billing
+        .add_project(NewProject {
+            title: "Cumulative VAT Credit Rounding".into(),
+            customer_label: "Rounding Client GmbH".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let pid = id_from_hex(&proj.project);
+
+    // Astra 8e7d6aaa counterexample: two 0.03 EUR net lines at 19% VAT ->
+    // invoice net 0.06 EUR, VAT round(0.0114) = 0.01 EUR, gross 0.07 EUR.
+    let q = h
+        .billing
+        .add_quote(NewQuote {
+            project: pid,
+            quote_date: "2026-11-01".into(),
+            label: Some("AN-ROUND".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "Tiny line 1".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.03".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Tiny line 2".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "Stück".into(),
+                    unit_price_eur: "0.03".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let qid = id_from_hex(&q.quote);
+
+    let inv = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-05".into(),
+            draft_label: Some("RE-ROUND".into()),
+            quote: Some(qid),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(inv.net_eur, "0.06 EUR");
+    assert_eq!(inv.tax_eur, "0.01 EUR");
+    assert_eq!(inv.gross_eur, "0.07 EUR");
+    let inv_id = id_from_hex(&inv.draft);
+    let dl1 = id_from_hex(&inv.lines[0].id);
+    let dl2 = id_from_hex(&inv.lines[1].id);
+
+    // Partial credit 1 on line 1 (0.03 EUR @ 19% -> cumulative VAT 0.01 EUR).
+    let cn1 = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv_id,
+            credit_date: "2026-11-06".into(),
+            credit_label: Some("GS-1".into()),
+            reason: "Credit line 1".into(),
+            draft_lines: Some(vec![dl1]),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(cn1.credited_net_eur, "0.03 EUR");
+    assert_eq!(cn1.credited_tax_eur, "0.01 EUR");
+    assert_eq!(cn1.credited_gross_eur, "0.04 EUR");
+    let cn1_id = id_from_hex(&cn1.credit_note);
+
+    // Partial credit 2 on line 2 (cumulative net 0.06 EUR -> cumulative VAT 0.01 EUR -> delta VAT 0.00 EUR!).
+    let cn2 = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv_id,
+            credit_date: "2026-11-07".into(),
+            credit_label: Some("GS-2".into()),
+            reason: "Credit line 2".into(),
+            draft_lines: Some(vec![dl2]),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    assert_eq!(cn2.credited_net_eur, "0.03 EUR");
+    assert_eq!(
+        cn2.credited_tax_eur, "0.00 EUR",
+        "second partial credit must not overcredit cumulative VAT beyond original 0.01 EUR"
+    );
+    assert_eq!(cn2.credited_gross_eur, "0.03 EUR");
+
+    // Read-back via project_summary must preserve exact per-credit-note cumulative VAT.
+    let summary = h.billing.project_summary(pid).unwrap();
+    let s_cn1 = summary
+        .credit_notes
+        .iter()
+        .find(|c| c.credit_note == cn1.credit_note)
+        .unwrap();
+    let s_cn2 = summary
+        .credit_notes
+        .iter()
+        .find(|c| c.credit_note == cn2.credit_note)
+        .unwrap();
+    assert_eq!(s_cn1.credited_gross_eur, "0.04 EUR");
+    assert_eq!(s_cn2.credited_gross_eur, "0.03 EUR");
+    assert_eq!(summary.net_after_credits_eur, "0.00 EUR");
+
+    // Credit revision: CN3 supersedes CN1 (re-crediting line 1 while CN2 remains active with 0.00 VAT).
+    // Cumulative VAT for 0.06 EUR is 0.01 EUR; remaining CN2 holds 0.00 -> CN3 receives 0.01 EUR.
+    let cn3 = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: inv_id,
+            credit_date: "2026-11-08".into(),
+            credit_label: Some("GS-1-rev".into()),
+            reason: "Revised wording for line 1 credit".into(),
+            draft_lines: Some(vec![dl1]),
+            actor,
+            supersedes: vec![cn1_id],
+        })
+        .unwrap();
+    assert_eq!(cn3.credited_tax_eur, "0.01 EUR");
+    assert_eq!(cn3.credited_gross_eur, "0.04 EUR");
+}
+
+#[test]
+fn credit_note_revision_cannot_withdraw_coverage_under_active_rebill_or_switch_source_draft() {
+    let h = Harness::new();
+    let actor = genid().id;
+    let worker = genid().id;
+
+    let proj = h
+        .billing
+        .add_project(NewProject {
+            title: "Credit Coverage Withdrawal Guard".into(),
+            customer_label: "Coverage Client GmbH".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let pid = id_from_hex(&proj.project);
+
+    let q = h
+        .billing
+        .add_quote(NewQuote {
+            project: pid,
+            quote_date: "2026-11-01".into(),
+            label: Some("AN-COV".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "Fixed A".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "pauschal".into(),
+                    unit_price_eur: "400.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Fixed B".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "pauschal".into(),
+                    unit_price_eur: "200.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Hours T&M".into(),
+                    billing_mode: BillingMode::TimeAndMaterials,
+                    quantity: "5".into(),
+                    unit: "Std.".into(),
+                    unit_price_eur: "100.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let qid = id_from_hex(&q.quote);
+    let fixed_a = id_from_hex(&q.lines[0].id);
+    let tm_line = id_from_hex(&q.lines[2].id);
+
+    let t1 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: pid,
+            quote_line: Some(tm_line),
+            service_date: "2026-11-02".into(),
+            hours: "2".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Time A".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let t1_id = id_from_hex(&t1.time_entry);
+
+    // Draft 1 bills Fixed A + Fixed B + Time A.
+    let d1 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-05".into(),
+            draft_label: Some("RE-1".into()),
+            quote: Some(qid),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![t1_id]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let d1_id = id_from_hex(&d1.draft);
+    let dl_a = id_from_hex(&d1.lines[0].id);
+    let dl_b = id_from_hex(&d1.lines[1].id);
+    let dl_t = id_from_hex(&d1.lines[2].id);
+
+    // CN1 credits all three lines of Draft 1, releasing Fixed A, Fixed B, and Time A.
+    let cn1 = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: d1_id,
+            credit_date: "2026-11-06".into(),
+            credit_label: Some("GS-1".into()),
+            reason: "Full Storno before selective rebill".into(),
+            draft_lines: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let cn1_id = id_from_hex(&cn1.credit_note);
+
+    // Draft 2 re-bills Fixed A and Time A (leaving Fixed B un-rebilled).
+    let d2 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: pid,
+            draft_date: "2026-11-07".into(),
+            draft_label: Some("RE-2".into()),
+            quote: Some(qid),
+            include_fixed_quote_lines: false,
+            fixed_quote_lines: Some(vec![fixed_a]),
+            fixed_rollup: None,
+            time_entries: Some(vec![t1_id]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let d2_id = id_from_hex(&d2.draft);
+
+    // 1. Withdrawing dl_a (dropping Fixed A from CN1 while Draft 2 actively re-bills Fixed A) must FAIL.
+    let err_fixed = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: d1_id,
+            credit_date: "2026-11-08".into(),
+            credit_label: None,
+            reason: "Attempt to drop Fixed A credit under active rebill".into(),
+            draft_lines: Some(vec![dl_b, dl_t]),
+            actor,
+            supersedes: vec![cn1_id],
+        })
+        .unwrap_err();
+    assert!(
+        err_fixed.to_string().contains("cannot withdraw credit coverage"),
+        "expected fixed rebill withdrawal refusal, got: {err_fixed:#}"
+    );
+
+    // 2. Withdrawing dl_t (dropping Time A from CN1 while Draft 2 actively re-bills Time A) must FAIL.
+    let err_time = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: d1_id,
+            credit_date: "2026-11-08".into(),
+            credit_label: None,
+            reason: "Attempt to drop Time A credit under active rebill".into(),
+            draft_lines: Some(vec![dl_a, dl_b]),
+            actor,
+            supersedes: vec![cn1_id],
+        })
+        .unwrap_err();
+    assert!(
+        err_time.to_string().contains("cannot withdraw credit coverage"),
+        "expected time rebill withdrawal refusal, got: {err_time:#}"
+    );
+
+    // 3. Switching source_draft to d2 while superseding cn1 (which credited d1) must FAIL.
+    let err_switch = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: d2_id,
+            credit_date: "2026-11-08".into(),
+            credit_label: None,
+            reason: "Attempt to switch source_draft on supersede".into(),
+            draft_lines: None,
+            actor,
+            supersedes: vec![cn1_id],
+        })
+        .unwrap_err();
+    assert!(
+        err_switch.to_string().contains("source invoice draft"),
+        "expected source_draft mismatch refusal, got: {err_switch:#}"
+    );
+
+    // 4. Legitimate revision: dropping un-rebilled dl_b while keeping dl_a and dl_t covered SUCCEEDS!
+    let cn_narrow = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: pid,
+            source_draft: d1_id,
+            credit_date: "2026-11-09".into(),
+            credit_label: Some("GS-1-narrow".into()),
+            reason: "Keep Fixed A and Time A credited; keep Fixed B on RE-1".into(),
+            draft_lines: Some(vec![dl_a, dl_t]),
+            actor,
+            supersedes: vec![cn1_id],
+        })
+        .unwrap();
+    assert_eq!(cn_narrow.credited_net_eur, "600.00 EUR");
+}
