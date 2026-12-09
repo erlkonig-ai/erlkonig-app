@@ -359,6 +359,10 @@ pub struct TimeSummary {
     pub note: String,
 }
 
+/// Explicit scope statement surfaced in [`ProjectSummary`] and [`ProjectsOverview`]
+/// responses so readers know quoted-but-unbilled fixed lines are offered for review only.
+pub const UNBILLED_FIXED_SCOPE: &str = "Quoted fixed-price lines with no active uncredited invoice draft (including lines released by a credit note / Storno). Offered for review only: these facts alone do not establish client approval, delivery, an instruction to rebill, or an amount due; those require separate evidence.";
+
 #[derive(Debug, Serialize)]
 pub struct ProjectSummary {
     pub project: String,
@@ -373,6 +377,7 @@ pub struct ProjectSummary {
     pub unbilled_billable_hours_active: String,
     pub unbilled_fixed_quote_lines: Vec<String>,
     pub unbilled_fixed_net_eur: String,
+    pub unbilled_fixed_scope: &'static str,
     pub drafts: Vec<InvoiceDraftView>,
     pub credit_notes: Vec<CreditNoteDraftView>,
     pub active_drafts_net_eur: String,
@@ -420,6 +425,7 @@ pub struct ProjectsOverview {
     pub excluded_projects_with_diagnostics: Vec<String>,
     pub definite_unbilled_billable_hours: String,
     pub definite_unbilled_fixed_net_eur: String,
+    pub unbilled_fixed_scope: &'static str,
     pub definite_active_drafts_net_eur: String,
     pub definite_active_credits_net_eur: String,
     pub definite_net_after_credits_eur: String,
@@ -3225,6 +3231,7 @@ impl Billing {
                 excluded_projects_with_diagnostics,
                 definite_unbilled_billable_hours: format_ratio(def_unbilled_hours),
                 definite_unbilled_fixed_net_eur: format_eur_cents(def_unbilled_fixed)?,
+                unbilled_fixed_scope: UNBILLED_FIXED_SCOPE,
                 definite_active_drafts_net_eur: format_eur_cents(def_active_drafts)?,
                 definite_active_credits_net_eur: format_eur_cents(def_active_credits)?,
                 definite_net_after_credits_eur: format_eur_cents(def_net_after_credits)?,
@@ -3324,6 +3331,16 @@ fn project_summary_in(
 
     let (billed_fixed_lines, billed_fixed_quotes) =
         active_drafts_referencing_fixed_quotes(facts, project_id, &BTreeSet::new());
+    for (&ql, draft_ids) in &billed_fixed_lines {
+        if draft_ids.len() > 1 {
+            let ids_hex: Vec<String> = draft_ids.iter().copied().map(hex).collect();
+            diagnostics.push(format!(
+                "fixed quote line {ql:X} is billed in {} active uncredited invoice drafts [{}]; overlapping draft totals require review before counting project totals as definite",
+                draft_ids.len(),
+                ids_hex.join(", ")
+            ));
+        }
+    }
 
     let mut quotes = Vec::with_capacity(qids.len());
     let mut unbilled_fixed_quote_lines = Vec::new();
@@ -3486,6 +3503,22 @@ fn project_summary_in(
     let mut non_billable_hours = Ratio::from_integer(0);
     let mut unbilled_billable_hours = Ratio::from_integer(0);
 
+    for t in &all_time {
+        if t.active && !forked_active_ids.contains(&t.id) {
+            if let Some(draft_ids) = active_draft_map.get(&t.id) {
+                if draft_ids.len() > 1 {
+                    let ids_hex: Vec<String> = draft_ids.iter().copied().map(hex).collect();
+                    diagnostics.push(format!(
+                        "time entry {:X} is billed in {} active uncredited invoice drafts [{}]; overlapping draft totals require review before counting project totals as definite",
+                        t.id,
+                        draft_ids.len(),
+                        ids_hex.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+
     let time_entries: Vec<TimeSummary> = all_time
         .iter()
         .map(|t| {
@@ -3562,7 +3595,19 @@ fn project_summary_in(
         }
     }
 
-    // Credit notes (per-credit-note error isolation)
+    // Credit notes (per-credit-note error isolation + merged-peer overlap detection)
+    let credited_draft_lines =
+        active_credit_notes_by_draft_line(facts, project_id, &BTreeSet::new());
+    for (&dl, cn_ids) in &credited_draft_lines {
+        if cn_ids.len() > 1 {
+            let ids_hex: Vec<String> = cn_ids.iter().copied().map(hex).collect();
+            diagnostics.push(format!(
+                "invoice draft line {dl:X} is credited by {} active credit note drafts [{}]; overlapping credit totals require review before counting project totals as definite",
+                cn_ids.len(),
+                ids_hex.join(", ")
+            ));
+        }
+    }
     let mut cnids: Vec<Id> = find!(
         cn: Id,
         pattern!(facts, [{ ?cn @ metadata::tag: KIND_CREDIT_NOTE_DRAFT, sales::project: project_id }])
@@ -3620,6 +3665,7 @@ fn project_summary_in(
         unbilled_billable_hours_active: format_ratio(unbilled_billable_hours),
         unbilled_fixed_quote_lines,
         unbilled_fixed_net_eur: format_eur_cents(unbilled_fixed_net)?,
+        unbilled_fixed_scope: UNBILLED_FIXED_SCOPE,
         drafts,
         credit_notes,
         active_drafts_net_eur: format_eur_cents(active_drafts_net)?,
