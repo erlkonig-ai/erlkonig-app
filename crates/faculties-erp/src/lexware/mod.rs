@@ -556,7 +556,7 @@ mod tests {
         }])));
         assert_eq!(
             find!(
-                h: Value<inlineencodings::Handle<blobencodings::UTF8String>>,
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
                 pattern!(full_frag.facts(), [{ full_id @ schema::source_sha256: ?h }])
             )
             .count(),

@@ -429,7 +429,7 @@ impl Backup {
             "{}",
             json!({"directory":dir.path(), "members":outputs})
         )?;
-        dir.keep();
+        let _ = dir.keep();
         Ok(())
     }
 }
