@@ -1003,6 +1003,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
 name = "byteorder-lite"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1932,6 +1938,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
+name = "deflate64"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac6b926516df9c60bfa16e107b21086399f8285a44ca9711344b9e553c5146e2"
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2727,7 +2739,7 @@ dependencies = [
  "triblespace",
  "triblespace-net",
  "zeroize",
- "zip",
+ "zip 2.4.2",
 ]
 
 [[package]]
@@ -2778,7 +2790,7 @@ dependencies = [
  "triblespace",
  "winit",
  "zeroize",
- "zip",
+ "zip 2.4.2",
 ]
 
 [[package]]
@@ -2942,7 +2954,7 @@ dependencies = [
  "typst",
  "typst-syntax",
  "zeroize",
- "zip",
+ "zip 2.4.2",
  "zmij",
 ]
 
@@ -2954,15 +2966,20 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "clap",
+ "crc32fast",
+ "deflate64",
  "ed25519-dalek 2.2.0",
  "faculties",
  "hifitime",
  "num-rational",
  "rayon",
+ "sa-plaintext",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "triblespace",
+ "zip 0.6.6",
 ]
 
 [[package]]
@@ -7951,6 +7968,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "sa-plaintext"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "crc32fast",
+ "flate2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "salsa20"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11683,6 +11710,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "zip"
+version = "0.6.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "760394e246e4c28189f19d488c058bf16f564016aefac5d32bb1f3b51d5e9261"
+dependencies = [
+ "byteorder",
+ "crc32fast",
+ "crossbeam-utils",
+ "flate2",
 ]
 
 [[package]]

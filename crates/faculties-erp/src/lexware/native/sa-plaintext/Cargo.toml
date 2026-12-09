@@ -1,0 +1,16 @@
+[package]
+name = "sa-plaintext"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Read-only SQL Anywhere 3.201.12 plaintext reader"
+
+[lib]
+doctest = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+crc32fast = "1.5"
+flate2 = "1.1"
+thiserror = "2"

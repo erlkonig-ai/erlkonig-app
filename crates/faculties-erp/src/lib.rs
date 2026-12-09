@@ -7,4 +7,6 @@ pub mod bookkeeping;
 pub mod cli;
 pub mod datev;
 pub mod finance;
+pub mod lexware;
+pub mod lexware_backup;
 pub mod revolver;
