@@ -157,6 +157,19 @@ pub struct UncertainAllocation {
     pub observations: Vec<AllocationObservation>,
 }
 
+/// Recorded per-author billing-lead decisions and any conflict for one `(subject, kind)` lead.
+///
+/// Preserves per-subject attribution and disagreement without synthesizing an `Agreed` status
+/// or pooling distinct subjects (such as a project and its sibling offers).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SubjectDecisions {
+    pub subject: String,
+    pub subject_label: String,
+    pub kind: LeadKind,
+    pub recorded_decisions: Vec<LeadDecision>,
+    pub decision_disagreement: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PastDueRow {
     pub invoice: DocumentSignal,
@@ -177,10 +190,8 @@ pub struct PastDueRow {
     pub chaser: String,
     /// Why the row is not definite; empty on definite rows.
     pub uncertain: Vec<String>,
-    /// Recorded per-author billing-lead decisions for private scratch inspection (no Agreed label).
-    pub recorded_decisions: Vec<LeadDecision>,
-    /// Explicit conflict/malformed diagnostic on this lead's recorded decisions, if any.
-    pub decision_disagreement: Option<String>,
+    /// Recorded per-author billing-lead decisions per `(subject, kind)` for private scratch inspection (no Agreed label).
+    pub decision_subjects: Vec<SubjectDecisions>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -197,10 +208,8 @@ pub struct OfferRow {
     pub document_owner: Vec<String>,
     pub chaser: String,
     pub uncertain: Vec<String>,
-    /// Recorded per-author billing-lead decisions for private scratch inspection (no Agreed label).
-    pub recorded_decisions: Vec<LeadDecision>,
-    /// Explicit conflict/malformed diagnostic on this lead's recorded decisions, if any.
-    pub decision_disagreement: Option<String>,
+    /// Recorded per-author billing-lead decisions per `(subject, kind)` — kept distinct for the project and each offer.
+    pub decision_subjects: Vec<SubjectDecisions>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -229,10 +238,8 @@ pub struct WorkRow {
     pub document_owner: Vec<String>,
     pub chaser: String,
     pub uncertain: Vec<String>,
-    /// Recorded per-author billing-lead decisions for private scratch inspection (no Agreed label).
-    pub recorded_decisions: Vec<LeadDecision>,
-    /// Explicit conflict/malformed diagnostic on this lead's recorded decisions, if any.
-    pub decision_disagreement: Option<String>,
+    /// Recorded per-author billing-lead decisions per `(subject, kind)` for private scratch inspection (no Agreed label).
+    pub decision_subjects: Vec<SubjectDecisions>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -637,6 +644,25 @@ impl<'a> Ctx<'a> {
             n.join("|")
         }
     }
+
+    fn project_subject_label(&self, anchor: Id) -> String {
+        let n = shorts(self.space, self.all_heads(anchor), &project::number);
+        if n.is_empty() {
+            "project".to_owned()
+        } else {
+            format!("project {}", n.join("|"))
+        }
+    }
+
+    fn doc_subject_label(&self, doc: &Doc) -> String {
+        let snaps: Vec<Id> = doc.heads.iter().map(|h| h.snap).collect();
+        let n = shorts(self.space, &snaps, &sales::number);
+        if n.is_empty() {
+            "document".to_owned()
+        } else {
+            n.join("|")
+        }
+    }
 }
 
 /// One head snapshot of a sales document.
@@ -889,56 +915,30 @@ fn sum_single(docs: &[&Doc], amount: impl Fn(&DocHead) -> &Vec<Euros>) -> Option
     Some(s)
 }
 
-fn lead_decisions(
+fn subject_decisions(
     report: &DecisionsReport,
-    anchors: &[Id],
+    subjects: &[(Id, String)],
     kind: LeadKind,
-) -> (Vec<LeadDecision>, Option<String>) {
-    let mut seen_ids = HashSet::new();
-    let mut decisions = Vec::new();
-    let mut reasons = Vec::new();
-    for &anchor in anchors {
-        let review = report.review_for(anchor, kind);
-        for d in review.latest_by_author {
-            if seen_ids.insert(d.decision_id.clone()) {
-                decisions.push(d);
-            }
+) -> Vec<SubjectDecisions> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (anchor, label) in subjects {
+        if !seen.insert(*anchor) {
+            continue;
         }
-        if let Some(reason) = review.disagreement_reason {
-            if !reasons.contains(&reason) {
-                reasons.push(reason);
-            }
+        let review = report.review_for(*anchor, kind);
+        if review.latest_by_author.is_empty() && review.disagreement_reason.is_none() {
+            continue;
         }
+        out.push(SubjectDecisions {
+            subject: review.subject,
+            subject_label: label.clone(),
+            kind: review.kind,
+            recorded_decisions: review.latest_by_author,
+            decision_disagreement: review.disagreement_reason,
+        });
     }
-    if reasons.is_empty() && decisions.len() > 1 {
-        let verdicts: BTreeSet<_> = decisions.iter().map(|d| d.verdict).collect();
-        let amounts: BTreeSet<_> = decisions
-            .iter()
-            .map(|d| d.confirmed_outstanding_ratio)
-            .collect();
-        if verdicts.len() > 1 {
-            reasons.push("verdicts differ".to_owned());
-        } else if amounts.len() > 1 {
-            let v = decisions[0].verdict;
-            if amounts.contains(&None) {
-                reasons.push(format!(
-                    "verdict agrees ({}), but confirmed outstanding amount is specified in some decisions and unspecified in others",
-                    v.as_str()
-                ));
-            } else {
-                reasons.push(format!(
-                    "verdict agrees ({}), but confirmed outstanding amounts differ",
-                    v.as_str()
-                ));
-            }
-        }
-    }
-    let disagreement = if reasons.is_empty() {
-        None
-    } else {
-        Some(reasons.join("; "))
-    };
-    (decisions, disagreement)
+    out
 }
 
 /// Compute the billing lists for `as_of` (`YYYY-MM-DD`, exclusive).
@@ -1020,8 +1020,11 @@ pub fn billing_lists(
         for h in doc.live() {
             project_ids.extend(h.projects.iter().copied());
         }
-        let (recorded_decisions, decision_disagreement) =
-            lead_decisions(&decisions_report, &[doc.anchor], LeadKind::Invoice);
+        let decision_subjects = subject_decisions(
+            &decisions_report,
+            &[(doc.anchor, ctx.doc_subject_label(doc))],
+            LeadKind::Invoice,
+        );
         let row = PastDueRow {
             invoice: ctx.document_signal(doc),
             outstanding_eur: open.filter(|_| uncertain.is_empty()).map(format_eur),
@@ -1037,8 +1040,7 @@ pub fn billing_lists(
                 .collect(),
             chaser: UNASSIGNED.to_owned(),
             uncertain,
-            recorded_decisions,
-            decision_disagreement,
+            decision_subjects,
         };
         if row.uncertain.is_empty() {
             past_due.push((row, open));
@@ -1164,10 +1166,10 @@ pub fn billing_lists(
                     shown.push(d);
                 }
             }
-            let mut offer_anchors = vec![anchor];
-            offer_anchors.extend(shown.iter().map(|d| d.anchor));
-            let (recorded_decisions, decision_disagreement) =
-                lead_decisions(&decisions_report, &offer_anchors, LeadKind::Offer);
+            let mut offer_subjects = vec![(anchor, ctx.project_subject_label(anchor))];
+            offer_subjects.extend(shown.iter().map(|d| (d.anchor, ctx.doc_subject_label(d))));
+            let decision_subjects =
+                subject_decisions(&decisions_report, &offer_subjects, LeadKind::Offer);
             let row = OfferRow {
                 project: ctx.project_ref(anchor),
                 offers: shown.iter().map(|d| ctx.document_signal(d)).collect(),
@@ -1178,8 +1180,7 @@ pub fn billing_lists(
                 document_owner: owners(),
                 chaser: UNASSIGNED.to_owned(),
                 uncertain,
-                recorded_decisions,
-                decision_disagreement,
+                decision_subjects,
             };
             if offers_definite {
                 offers_rows.push((row, amount));
@@ -1211,8 +1212,11 @@ pub fn billing_lists(
         } else {
             None
         };
-        let (work_decisions, work_decision_disagreement) =
-            lead_decisions(&decisions_report, &[anchor], LeadKind::Work);
+        let work_decision_subjects = subject_decisions(
+            &decisions_report,
+            &[(anchor, ctx.project_subject_label(anchor))],
+            LeadKind::Work,
+        );
         let make_row = |uncertain: Vec<String>, remaining: Option<Euros>| WorkRow {
             project: ctx.project_ref(anchor),
             billable_bookings_before_as_of: work.billable,
@@ -1231,8 +1235,7 @@ pub fn billing_lists(
             document_owner: owners(),
             chaser: UNASSIGNED.to_owned(),
             uncertain,
-            recorded_decisions: work_decisions.clone(),
-            decision_disagreement: work_decision_disagreement.clone(),
+            decision_subjects: work_decision_subjects.clone(),
         };
 
         let no_invoice_definite = project_sure
@@ -1430,40 +1433,43 @@ fn write_uncertain(out: &mut String, reasons: &[String]) {
     }
 }
 
-fn write_decisions(out: &mut String, decisions: &[LeadDecision], disagreement: Option<&str>) {
-    if decisions.is_empty() && disagreement.is_none() {
+fn write_decisions(out: &mut String, subjects: &[SubjectDecisions]) {
+    if subjects.is_empty() {
         let _ = writeln!(out, "    decisions: unreviewed");
         return;
     }
-    for d in decisions {
-        let author_label = match d.author_id.as_deref() {
-            Some(id) => format!("{} [{id}]", d.author),
-            None => d.author.clone(),
-        };
-        let informant = if d.informants.is_empty() {
-            String::new()
-        } else {
-            format!(" (context from {})", d.informants.join(", "))
-        };
-        let amount = d
-            .confirmed_outstanding_eur
-            .as_deref()
-            .map(|a| format!(" ({a})"))
-            .unwrap_or_default();
-        let at = d.decided_at.as_deref().unwrap_or("—");
-        let _ = writeln!(
-            out,
-            "    decision: {}{} at {}: {}{} — basis: {}",
-            author_label,
-            informant,
-            at,
-            d.verdict.as_str(),
-            amount,
-            d.bases.join(" | ")
-        );
-    }
-    if let Some(reason) = disagreement {
-        let _ = writeln!(out, "    decision conflict: {reason}");
+    for s in subjects {
+        let target = format!("{} on {} [{}]", s.kind.as_str(), s.subject_label, s.subject);
+        for d in &s.recorded_decisions {
+            let author_label = match d.author_id.as_deref() {
+                Some(id) => format!("{} [{id}]", d.author),
+                None => d.author.clone(),
+            };
+            let informant = if d.informants.is_empty() {
+                String::new()
+            } else {
+                format!(" (context from {})", d.informants.join(", "))
+            };
+            let amount = d
+                .confirmed_outstanding_eur
+                .as_deref()
+                .map(|a| format!(" ({a})"))
+                .unwrap_or_default();
+            let at = d.decided_at.as_deref().unwrap_or("—");
+            let _ = writeln!(
+                out,
+                "    decision ({target}): {}{} at {}: {}{} — basis: {}",
+                author_label,
+                informant,
+                at,
+                d.verdict.as_str(),
+                amount,
+                d.bases.join(" | ")
+            );
+        }
+        if let Some(reason) = &s.decision_disagreement {
+            let _ = writeln!(out, "    decision conflict ({target}): {reason}");
+        }
     }
 }
 
@@ -1500,11 +1506,7 @@ fn write_past_due(out: &mut String, r: &PastDueRow) {
         let _ = writeln!(out, "    project {}", project_line(p));
     }
     let _ = writeln!(out, "    chaser {}", r.chaser);
-    write_decisions(
-        out,
-        &r.recorded_decisions,
-        r.decision_disagreement.as_deref(),
-    );
+    write_decisions(out, &r.decision_subjects);
     write_uncertain(out, &r.uncertain);
 }
 
@@ -1526,11 +1528,7 @@ fn write_offer(out: &mut String, r: &OfferRow) {
         or_dash(&r.document_owner),
         r.chaser
     );
-    write_decisions(
-        out,
-        &r.recorded_decisions,
-        r.decision_disagreement.as_deref(),
-    );
+    write_decisions(out, &r.decision_subjects);
     write_uncertain(out, &r.uncertain);
 }
 
@@ -1568,11 +1566,7 @@ fn write_work(out: &mut String, r: &WorkRow) {
         or_dash(&r.document_owner),
         r.chaser
     );
-    write_decisions(
-        out,
-        &r.recorded_decisions,
-        r.decision_disagreement.as_deref(),
-    );
+    write_decisions(out, &r.decision_subjects);
     write_uncertain(out, &r.uncertain);
 }
 
@@ -3205,9 +3199,9 @@ mod tests {
         // Initially all leads are unreviewed.
         let before = read(&f);
         assert_eq!(before.past_due_with_balance.len(), 1);
-        assert!(before.past_due_with_balance[0].recorded_decisions.is_empty());
-        assert!(before.offer_without_invoice[0].recorded_decisions.is_empty());
-        assert!(before.work_without_invoice[0].recorded_decisions.is_empty());
+        assert!(before.past_due_with_balance[0].decision_subjects.is_empty());
+        assert!(before.offer_without_invoice[0].decision_subjects.is_empty());
+        assert!(before.work_without_invoice[0].decision_subjects.is_empty());
         assert!(format_billing_lists(&before, 0).contains("decisions: unreviewed"));
 
         let inv_anchor = Id::from_hex(&before.past_due_with_balance[0].invoice.anchor).unwrap();
@@ -3290,31 +3284,46 @@ mod tests {
         let after = read(&f);
         // Leads stay visible; decisions never hide rows.
         assert_eq!(after.past_due_with_balance.len(), 1);
-        assert_eq!(after.past_due_with_balance[0].recorded_decisions.len(), 1);
-        assert_eq!(
-            after.past_due_with_balance[0].recorded_decisions[0].verdict,
-            Verdict::PaidElsewhere
-        );
-        assert_eq!(after.past_due_with_balance[0].decision_disagreement, None);
+        assert_eq!(after.past_due_with_balance[0].decision_subjects.len(), 1);
+        let inv_subj = &after.past_due_with_balance[0].decision_subjects[0];
+        assert_eq!(inv_subj.subject, before.past_due_with_balance[0].invoice.anchor);
+        assert_eq!(inv_subj.kind, LeadKind::Invoice);
+        assert_eq!(inv_subj.recorded_decisions.len(), 1);
+        assert_eq!(inv_subj.recorded_decisions[0].verdict, Verdict::PaidElsewhere);
+        assert_eq!(inv_subj.decision_disagreement, None);
 
         assert_eq!(after.offer_without_invoice.len(), 1);
-        assert_eq!(after.offer_without_invoice[0].recorded_decisions.len(), 1);
+        assert_eq!(after.offer_without_invoice[0].decision_subjects.len(), 1);
+        let offer_subj = &after.offer_without_invoice[0].decision_subjects[0];
+        assert_eq!(offer_subj.subject, before.offer_without_invoice[0].project.anchor);
+        assert_eq!(offer_subj.kind, LeadKind::Offer);
+        assert_eq!(offer_subj.recorded_decisions.len(), 1);
         assert_eq!(
-            after.offer_without_invoice[0].recorded_decisions[0].informants,
+            offer_subj.recorded_decisions[0].informants,
             vec!["Anna".to_owned()]
         );
 
         assert_eq!(after.work_without_invoice.len(), 1);
-        assert_eq!(after.work_without_invoice[0].recorded_decisions.len(), 2);
+        assert_eq!(after.work_without_invoice[0].decision_subjects.len(), 1);
+        let work_subj = &after.work_without_invoice[0].decision_subjects[0];
+        assert_eq!(work_subj.subject, before.work_without_invoice[0].project.anchor);
+        assert_eq!(work_subj.kind, LeadKind::Work);
+        assert_eq!(work_subj.recorded_decisions.len(), 2);
         assert_eq!(
-            after.work_without_invoice[0].decision_disagreement.as_deref(),
+            work_subj.decision_disagreement.as_deref(),
             Some("verdicts differ")
         );
 
         let text = format_billing_lists(&after, 0);
-        assert!(text.contains("paid-elsewhere"));
-        assert!(text.contains("asked Anna on Teams"));
-        assert!(text.contains("verdicts differ"));
+        assert!(text.contains(&inv_subj.subject) && text.contains("paid-elsewhere"));
+        assert!(text.contains(&offer_subj.subject) && text.contains("asked Anna on Teams"));
+        assert!(
+            text.contains(&format!(
+                "decision conflict (work on project P-742-WORK [{}]): verdicts differ",
+                work_subj.subject
+            )),
+            "expected subject-scoped work conflict in text:\n{text}"
+        );
         assert!(
             !text.to_ascii_lowercase().contains("agreed"),
             "private scratch billing list must not emit an Agreed label:\n{text}"
@@ -3441,6 +3450,24 @@ mod tests {
         let compatible = read(&f);
         assert_eq!(compatible.offer_without_invoice.len(), 1);
         assert_eq!(compatible.offer_total.total_eur, "297.50 EUR");
+        let compat_subjects = &compatible.offer_without_invoice[0].decision_subjects;
+        assert_eq!(
+            compat_subjects.len(),
+            3,
+            "project and each sibling offer must remain distinct subjects: {compat_subjects:?}"
+        );
+        assert!(
+            compat_subjects
+                .iter()
+                .all(|s| s.kind == LeadKind::Offer && s.decision_disagreement.is_none()),
+            "compatible verdicts on distinct subjects must have zero disagreement: {compat_subjects:?}"
+        );
+        let subj_a = compat_subjects.iter().find(|s| s.subject == offer_a_hex).unwrap();
+        let subj_b = compat_subjects.iter().find(|s| s.subject == offer_b_hex).unwrap();
+        let subj_p = compat_subjects.iter().find(|s| s.subject == proj_hex).unwrap();
+        assert_eq!(subj_a.recorded_decisions[0].verdict, Verdict::Dropped);
+        assert_eq!(subj_b.recorded_decisions[0].verdict, Verdict::StillOpen);
+        assert_eq!(subj_p.recorded_decisions[0].verdict, Verdict::StillOpen);
         let compat_text = format_billing_lists(&compatible, 0);
         assert!(
             !compat_text.contains("decision conflict"),
@@ -3473,6 +3500,14 @@ mod tests {
         .unwrap();
 
         let conflicted = read(&f);
+        let conf_subjects = &conflicted.offer_without_invoice[0].decision_subjects;
+        assert_eq!(conf_subjects.len(), 3);
+        let conf_a = conf_subjects.iter().find(|s| s.subject == offer_a_hex).unwrap();
+        let conf_b = conf_subjects.iter().find(|s| s.subject == offer_b_hex).unwrap();
+        let conf_p = conf_subjects.iter().find(|s| s.subject == proj_hex).unwrap();
+        assert_eq!(conf_a.decision_disagreement.as_deref(), Some("verdicts differ"));
+        assert_eq!(conf_b.decision_disagreement, None);
+        assert_eq!(conf_p.decision_disagreement, None);
         let conflict_text = format_billing_lists(&conflicted, 0);
         let conflict_lines: Vec<&str> = conflict_text
             .lines()
