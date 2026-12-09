@@ -139,6 +139,11 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SourceSystem {
+    /// Read source evidence from a Lexware desktop backup.
+    Lexware {
+        #[command(subcommand)]
+        command: crate::lexware::Command,
+    },
     /// Revolver Office/Server.
     Revolver {
         #[command(subcommand)]
@@ -787,6 +792,9 @@ where
     let key = cli.key;
     let collection = cli.collection;
     match cli.command {
+        Some(Command::Source { system: SourceSystem::Lexware { command } }) => {
+            crate::lexware::run(command, pile.as_deref(), key.as_deref(), collection)
+        }
         Some(Command::Bookkeeping(command)) => crate::bookkeeping::cli::run(
             command, require_pile(pile.as_deref())?.to_path_buf(), key, require_collection(collection)?,
         ),
