@@ -648,4 +648,149 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn billing_slice2_mcp_note_lines_selective_fixed_and_vat_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("erp.pile");
+        let key = dir.path().join("erp.key");
+        std::fs::File::create(&pile).unwrap();
+        crate::access::initialize_signer(&pile, Some(&key)).unwrap();
+        let handle = crate::access::initialize_collection(&pile, Some(&key)).unwrap();
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert(crate::bookkeeping::DEFAULT_SCOPE_ID, handle);
+        let storage = Storage::shared_local(pile, Some(key)).with_collections(routes);
+        let adapter = Erp::with_storage(storage);
+        let actor = format!("{:X}", triblespace::prelude::genid().id);
+
+        let call_json = |tool: &str, args: serde_json::Value| -> Result<serde_json::Value> {
+            let mut captured = String::new();
+            let mut sink = |part: faculties::out::Part| -> Result<()> {
+                if let faculties::out::Part::Text { text } = part {
+                    captured.push_str(&text);
+                }
+                Ok(())
+            };
+            let mut out = Out::new(&mut sink);
+            adapter.call(tool, Bytes::from(serde_json::to_vec(&args)?), &mut out)?;
+            Ok(serde_json::from_str(&captured)?)
+        };
+
+        let proj = call_json(
+            "erp_project_add",
+            serde_json::json!({
+                "title": "Slice 2 Real-Shape Project",
+                "customer_label": "Nordlicht GmbH",
+                "actor": actor,
+            }),
+        )
+        .unwrap();
+        let pid = proj["project"].as_str().unwrap().to_owned();
+
+        // Net-only quote with a descriptive Note line (qty 0, blank unit), two Fixed lines,
+        // and a 0-planned-hour T&M rate-card line.
+        let quote = call_json(
+            "erp_quote_add",
+            serde_json::json!({
+                "project": pid,
+                "quote_date": "2026-11-01",
+                "label": "AN-SLICE2-1",
+                "lines": [
+                    {
+                        "description": "Phase 1 — Konzeption (heading)",
+                        "billing_mode": "note",
+                        "quantity": "0",
+                        "unit": "",
+                        "unit_price_eur": "0.00",
+                        "tax_rate_percent": "0"
+                    },
+                    {
+                        "description": "Konzept & Gestaltung",
+                        "billing_mode": "fixed",
+                        "quantity": "1",
+                        "unit": "pauschal",
+                        "unit_price_eur": "1000.00",
+                        "tax_rate_percent": "0"
+                    },
+                    {
+                        "description": "Umsetzung & Rollout",
+                        "billing_mode": "fixed",
+                        "quantity": "2",
+                        "unit": "pauschal",
+                        "unit_price_eur": "500.00",
+                        "tax_rate_percent": "0"
+                    },
+                    {
+                        "description": "Optionale Zusatzstunden",
+                        "billing_mode": "time_and_materials",
+                        "quantity": "0",
+                        "unit": "Std.",
+                        "unit_price_eur": "120.00",
+                        "tax_rate_percent": "0"
+                    }
+                ],
+                "actor": actor,
+            }),
+        )
+        .expect("quote with note line and 0-qty T&M rate-card must succeed");
+        let qid = quote["quote"].as_str().unwrap().to_owned();
+        assert_eq!(quote["net_eur"], "2000.00 EUR");
+        assert_eq!(quote["tax_eur"], "0.00 EUR");
+        let l1 = quote["lines"][1]["id"].as_str().unwrap().to_owned();
+        let l2 = quote["lines"][2]["id"].as_str().unwrap().to_owned();
+
+        // Staged Draft 1: bill ONLY fixed line 1 with explicit 19% VAT override.
+        let draft1 = call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-15",
+                "draft_label": "Abschlag 1",
+                "quote": qid,
+                "fixed_quote_lines": [l1],
+                "time_entries": [],
+                "tax_rate_override_percent": "19",
+                "actor": actor,
+            }),
+        )
+        .expect("selective fixed_quote_lines + tax_rate_override_percent must succeed");
+        assert_eq!(draft1["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(draft1["net_eur"], "1000.00 EUR");
+        assert_eq!(draft1["tax_eur"], "190.00 EUR");
+        assert_eq!(draft1["gross_eur"], "1190.00 EUR");
+
+        // Re-billing line 1 without superseding draft1 must be refused.
+        assert!(call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-20",
+                "quote": qid,
+                "fixed_quote_lines": [l1],
+                "time_entries": [],
+                "actor": actor,
+            }),
+        )
+        .is_err());
+
+        // Staged Draft 2: bill ONLY fixed line 2 on the same quote (disjoint line -> allowed!).
+        let draft2 = call_json(
+            "erp_invoice_draft_create",
+            serde_json::json!({
+                "project": pid,
+                "draft_date": "2026-11-25",
+                "draft_label": "Schlussrechnung",
+                "quote": qid,
+                "fixed_quote_lines": [l2],
+                "time_entries": [],
+                "tax_rate_override_percent": "19",
+                "actor": actor,
+            }),
+        )
+        .expect("disjoint second fixed quote line on same quote must succeed");
+        assert_eq!(draft2["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(draft2["net_eur"], "1000.00 EUR");
+        assert_eq!(draft2["tax_eur"], "190.00 EUR");
+        assert_eq!(draft2["gross_eur"], "1190.00 EUR");
+    }
 }

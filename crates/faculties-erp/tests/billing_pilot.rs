@@ -1582,3 +1582,195 @@ fn astra_r4_followup_raw_fork_scalar_and_single_quote_line_lookup() {
     assert_eq!(draft_ok.lines[0].unit, "Std.");
     assert_eq!(draft_ok.net_eur, "360.00 EUR");
 }
+
+#[test]
+fn d51d5287_boundaries_unused_quote_line_blob_and_untagged_predecessor_fork() {
+    let h = Harness::new();
+    let actor = genid().id;
+    let worker = genid().id;
+    let tdate = CivilDate::parse("2026-11-12").unwrap();
+
+    // Boundary 1 (Astra 93f693fd): quote=Some with include_fixed_quote_lines=false must NOT
+    // fail on an unavailable description blob on an unused fixed sibling line.
+    let proj_q = h
+        .billing
+        .add_project(NewProject {
+            title: "Named Quote Time-Only Boundary".into(),
+            customer_label: "Boundary Client".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let proj_q_id = id_from_hex(&proj_q.project);
+
+    let q_mixed = genid();
+    let ql_tm = genid();
+    let ql_unused_fixed = genid();
+    let absent_desc: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        Inline::new([0x88; 32]);
+    let eur_120 = Amount::<Euro>::from_minor(12000)
+        .unwrap()
+        .try_to_inline()
+        .unwrap();
+    let eur_500 = Amount::<Euro>::from_minor(50000)
+        .unwrap()
+        .try_to_inline()
+        .unwrap();
+    h.storage
+        .with_store(|store, signer, _| {
+            let snap = store.snapshot()?;
+            let handle = h.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID];
+            let col = open_workspace_write_in(&snap, signer.verifying_key(), handle)?;
+            let mut change = entity! { &q_mixed @
+                metadata::tag: KIND_QUOTE,
+                sales::project: proj_q_id,
+                civil_date: &tdate,
+            };
+            change += entity! { &ql_tm @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_mixed.id,
+                revolver::position: 1i128,
+                line::description: "Engineering support (readable)",
+                billing_mode: BILLING_TIME_AND_MATERIALS,
+                line::quantity: Ratio::from_integer(10i128),
+                unit_label: "Std.",
+                line::unit_price: eur_120,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_120,
+            };
+            change += entity! { &ql_unused_fixed @
+                metadata::tag: KIND_QUOTE_LINE,
+                line::document: q_mixed.id,
+                revolver::position: 2i128,
+                line::description: absent_desc,
+                billing_mode: BILLING_FIXED,
+                line::quantity: Ratio::from_integer(1i128),
+                unit_label: "Pauschal",
+                line::unit_price: eur_500,
+                tax_rate: Ratio::new(19i128, 100i128),
+                line::total: eur_500,
+            };
+            store.commit(col, signer, change)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let t_linked = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: proj_q_id,
+            quote_line: Some(ql_tm.id),
+            service_date: "2026-11-12".into(),
+            hours: "3".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Time entry with explicit quote=Some and fixed lines off".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+
+    let draft_named_quote = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: proj_q_id,
+            draft_date: "2026-11-15".into(),
+            draft_label: Some("Named-quote time-only draft".into()),
+            quote: Some(q_mixed.id),
+            include_fixed_quote_lines: false,
+            time_entries: Some(vec![id_from_hex(&t_linked.time_entry)]),
+            default_tax_rate_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .expect("quote=Some with include_fixed_quote_lines=false must not fail on unused fixed line blob");
+    assert_eq!(draft_named_quote.net_eur, "360.00 EUR");
+    assert_eq!(draft_named_quote.lines.len(), 1);
+
+    // Boundary 2 (Astra 93f693fd): partial import where two active time-record tips
+    // both supersede the same predecessor whose own KIND_TIME_RECORD tag is absent
+    // must still be recognized as one forked lineage (excluded from scalar hours & auto-billing).
+    let proj_fork = h
+        .billing
+        .add_project(NewProject {
+            title: "Partial Import Untagged Predecessor".into(),
+            customer_label: "Boundary Client".into(),
+            customer: None,
+            project_ref: None,
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let proj_fork_id = id_from_hex(&proj_fork.project);
+
+    let untagged_pred = genid();
+    let tip_a = genid();
+    let tip_b = genid();
+    h.storage
+        .with_store(|store, signer, _| {
+            let snap = store.snapshot()?;
+            let handle = h.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID];
+            let col = open_workspace_write_in(&snap, signer.verifying_key(), handle)?;
+            let mut change = entity! { &tip_a @
+                metadata::tag: KIND_TIME_RECORD,
+                booking::project: proj_fork_id,
+                civil_date: &tdate,
+                booking::quantity: Ratio::from_integer(7i128),
+                booking::billable: true,
+                booking::unit_price: eur_120,
+                booking::note: "Correction A over untagged predecessor",
+                metadata::supersedes: untagged_pred.id,
+            };
+            change += entity! { &tip_b @
+                metadata::tag: KIND_TIME_RECORD,
+                booking::project: proj_fork_id,
+                civil_date: &tdate,
+                booking::quantity: Ratio::from_integer(6i128),
+                booking::billable: true,
+                booking::unit_price: eur_120,
+                booking::note: "Correction B over untagged predecessor",
+                metadata::supersedes: untagged_pred.id,
+            };
+            store.commit(col, signer, change)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let summary = h.billing.project_summary(proj_fork_id).unwrap();
+    assert_eq!(
+        summary.billable_hours_active, "0",
+        "two tips sharing an untagged predecessor must be excluded as forked: {:?}",
+        summary.diagnostics
+    );
+    assert!(
+        summary
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("forked active time-entry lineage")),
+        "expected forked lineage diagnostic: {:?}",
+        summary.diagnostics
+    );
+    let err = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: proj_fork_id,
+            draft_date: "2026-11-16".into(),
+            draft_label: None,
+            quote: None,
+            include_fixed_quote_lines: false,
+            time_entries: None,
+            default_tax_rate_percent: Some("19".into()),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("forked active revisions"),
+        "expected auto-select fork refusal, got: {err:#}"
+    );
+}
