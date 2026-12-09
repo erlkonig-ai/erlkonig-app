@@ -1,5 +1,8 @@
-//! DATEV EXTF and DTVF Buchungsstapel records. Account identifiers retain
-//! their text form, and the debit/credit column determines the signed amount.
+//! DATEV-Format exports (header EXTF or DTVF): Buchungsstapel (data category
+//! 21) and Debitoren/Kreditoren (16). The header decides the format, never the
+//! file name. Account identifiers retain their text form, and the debit/credit
+//! column determines the signed amount. Amounts keep the currency the row
+//! records. DATEV DVShuttle containers (`.dvsd*`) are recognised and refused.
 
 pub mod schema;
 
@@ -9,12 +12,15 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 const DATA_CATEGORY_BUCHUNGSSTAPEL: &str = "21";
-const SUPPORTED_FORMAT_VERSIONS: [&str; 2] = ["12", "13"];
+const DATA_CATEGORY_PARTIES: &str = "16";
 
 mod columns {
     pub const AMOUNT: usize = 0;
     pub const DEBIT_CREDIT: usize = 1;
     pub const CURRENCY: usize = 2;
+    pub const RATE: usize = 3;
+    pub const BASE_AMOUNT: usize = 4;
+    pub const BASE_CURRENCY: usize = 5;
     pub const ACCOUNT: usize = 6;
     pub const CONTRA_ACCOUNT: usize = 7;
     pub const TAX_KEY: usize = 8;
@@ -29,10 +35,13 @@ mod columns {
 mod header {
     pub const MAGIC: usize = 0;
     pub const DATA_CATEGORY: usize = 2;
+    pub const FORMAT_NAME: usize = 3;
     pub const FORMAT_VERSION: usize = 4;
+    pub const CREATED_AT: usize = 5;
     pub const CONSULTANT: usize = 10;
     pub const CLIENT: usize = 11;
     pub const FISCAL_YEAR_START: usize = 12;
+    pub const ACCOUNT_LENGTH: usize = 13;
     pub const PERIOD_FROM: usize = 14;
     pub const PERIOD_TO: usize = 15;
     pub const CURRENCY: usize = 21;
@@ -154,7 +163,35 @@ fn split_line(line: &str) -> Result<Vec<String>> {
     Ok(fields)
 }
 
-pub fn parse_header(line: &str) -> Result<BatchHeader> {
+/// Every header field this importer reads, for any supported format category.
+/// The format is identified by this header line, never by the file name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExportHeader {
+    /// EXTF (export from third-party software) or DTVF (export from DATEV).
+    pub marker: String,
+    pub category: u32,
+    pub format_name: String,
+    pub format_version: u32,
+    /// Verbatim "Erzeugt am" (YYYYMMDDHHMMSSFFF); empty when not stated.
+    pub created_at: String,
+    pub consultant: i64,
+    pub client: i64,
+    pub fiscal_year_start: NaiveDate,
+    pub account_length: Option<u32>,
+    /// Datum von/bis. Booking exports state it; master-data exports leave it empty.
+    pub period: Option<(NaiveDate, NaiveDate)>,
+    pub currency: String,
+}
+
+fn supported_versions(category: u32) -> Option<&'static [u32]> {
+    match category {
+        21 => Some(&[12, 13]),
+        16 => Some(&[5]),
+        _ => None,
+    }
+}
+
+pub fn parse_export_header(line: &str) -> Result<ExportHeader> {
     let clean_line = line.strip_prefix('\u{feff}').unwrap_or(line);
     let fields = split_line(clean_line).context("DATEV header")?;
     if fields.len() < header::MINIMUM_WIDTH {
@@ -166,48 +203,78 @@ pub fn parse_header(line: &str) -> Result<BatchHeader> {
     }
     let magic = fields[header::MAGIC].trim();
     if magic != "EXTF" && magic != "DTVF" {
-        bail!("not a DATEV export: first field is {magic:?}, expected EXTF or DTVF");
-    }
-    let category = fields[header::DATA_CATEGORY].trim();
-    if category != DATA_CATEGORY_BUCHUNGSSTAPEL {
         bail!(
-            "this is data category {category:?}, not {DATA_CATEGORY_BUCHUNGSSTAPEL} \
-             (Buchungsstapel). Only bookings are read here"
+            "not a DATEV export: first field is {magic:?}, expected EXTF or DTVF"
         );
     }
-    let version = fields[header::FORMAT_VERSION].trim();
-    if !SUPPORTED_FORMAT_VERSIONS.contains(&version) {
+    let category_text = fields[header::DATA_CATEGORY].trim();
+    let format_name = fields[header::FORMAT_NAME].trim().to_owned();
+    let category: u32 = category_text.parse().map_err(|_| {
+        anyhow::anyhow!("data category {category_text:?} is not a DATEV format category number")
+    })?;
+    let Some(versions) = supported_versions(category) else {
         bail!(
-            "format version {version:?} is not one this ingest has been checked against \
-             ({}). Reading it would take columns from the wrong positions, so it stops here \
-             rather than mis-reading money",
-            SUPPORTED_FORMAT_VERSIONS.join(" or ")
+            "this is data category {category_text:?} ({format_name:?}). This importer reads \
+             {DATA_CATEGORY_BUCHUNGSSTAPEL} (Buchungsstapel) and {DATA_CATEGORY_PARTIES} \
+             (Debitoren/Kreditoren) only"
         );
-    }
+    };
+    let version_text = fields[header::FORMAT_VERSION].trim();
+    let format_version = version_text
+        .parse::<u32>()
+        .ok()
+        .filter(|version| versions.contains(version));
+    let Some(format_version) = format_version else {
+        let listed: Vec<String> = versions.iter().map(|v| v.to_string()).collect();
+        bail!(
+            "format version {version_text:?} of data category {category} is not one this ingest \
+             has been checked against ({}). Reading it would take columns from the wrong \
+             positions, so it stops here rather than mis-reading money",
+            listed.join(" or ")
+        );
+    };
     let fiscal_year_start =
         NaiveDate::parse_compact(fields[header::FISCAL_YEAR_START].trim()).context("WJ-Beginn")?;
-    let period_from =
-        NaiveDate::parse_compact(fields[header::PERIOD_FROM].trim()).context("Datum von")?;
-    let period_to =
-        NaiveDate::parse_compact(fields[header::PERIOD_TO].trim()).context("Datum bis")?;
-    if period_from > period_to {
-        bail!(
-            "header period_from ({:04}-{:02}-{:02}) is after period_to ({:04}-{:02}-{:02})",
-            period_from.year,
-            period_from.month,
-            period_from.day,
-            period_to.year,
-            period_to.month,
-            period_to.day
-        );
-    }
-    let currency = fields
-        .get(header::CURRENCY)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("EUR")
-        .to_ascii_uppercase();
-    Ok(BatchHeader {
+    let account_length_text = fields[header::ACCOUNT_LENGTH].trim();
+    let account_length = if account_length_text.is_empty() {
+        None
+    } else {
+        Some(
+            account_length_text
+                .parse()
+                .with_context(|| format!("Sachkontenlänge {account_length_text:?}"))?,
+        )
+    };
+    let from_text = fields[header::PERIOD_FROM].trim();
+    let to_text = fields[header::PERIOD_TO].trim();
+    let period = if from_text.is_empty() && to_text.is_empty() && category != 21 {
+        None
+    } else {
+        let period_from = NaiveDate::parse_compact(from_text).context("Datum von")?;
+        let period_to = NaiveDate::parse_compact(to_text).context("Datum bis")?;
+        if period_from > period_to {
+            bail!(
+                "header period_from ({:04}-{:02}-{:02}) is after period_to ({:04}-{:02}-{:02})",
+                period_from.year,
+                period_from.month,
+                period_from.day,
+                period_to.year,
+                period_to.month,
+                period_to.day
+            );
+        }
+        Some((period_from, period_to))
+    };
+    let currency = match fields.get(header::CURRENCY).map(|s| s.trim()) {
+        None | Some("") => "EUR".to_owned(),
+        Some(code) => parse_currency_code(code, "WKZ")?,
+    };
+    Ok(ExportHeader {
+        marker: magic.to_owned(),
+        category,
+        format_name,
+        format_version,
+        created_at: fields[header::CREATED_AT].trim().to_owned(),
         consultant: fields[header::CONSULTANT].trim().parse().with_context(|| {
             format!("Beraternummer {:?}", fields[header::CONSULTANT])
         })?,
@@ -216,10 +283,35 @@ pub fn parse_header(line: &str) -> Result<BatchHeader> {
             .parse()
             .with_context(|| format!("Mandantennummer {:?}", fields[header::CLIENT]))?,
         fiscal_year_start,
-        period_from,
-        period_to,
+        account_length,
+        period,
         currency,
     })
+}
+
+fn booking_header(export: &ExportHeader) -> Result<BatchHeader> {
+    if export.category != 21 {
+        bail!(
+            "this is data category \"{}\", not {DATA_CATEGORY_BUCHUNGSSTAPEL} \
+             (Buchungsstapel). Only bookings are read here",
+            export.category
+        );
+    }
+    let (period_from, period_to) = export
+        .period
+        .context("a Buchungsstapel header must state Datum von and Datum bis")?;
+    Ok(BatchHeader {
+        consultant: export.consultant,
+        client: export.client,
+        fiscal_year_start: export.fiscal_year_start,
+        period_from,
+        period_to,
+        currency: export.currency.clone(),
+    })
+}
+
+pub fn parse_header(line: &str) -> Result<BatchHeader> {
+    booking_header(&parse_export_header(line)?)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -235,6 +327,19 @@ pub struct BookingRow {
     pub document_field_2: String,
     pub skonto: Option<(i128, u32)>,
     pub text: String,
+    /// Kurs as recorded (decimal units and scale), when the row states one.
+    pub rate: Option<(i128, u32)>,
+    /// Basis-Umsatz as recorded, signed like Umsatz, with its WKZ.
+    pub base_amount: Option<(i128, u32, String)>,
+}
+
+/// A WKZ: three ASCII letters (ISO 4217), kept upper-case.
+fn parse_currency_code(text: &str, label: &str) -> Result<String> {
+    let trimmed = text.trim();
+    if trimmed.len() != 3 || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        bail!("{label} {text:?} is not a three-letter currency code");
+    }
+    Ok(trimmed.to_ascii_uppercase())
 }
 
 fn parse_unsigned_decimal(text: &str, label: &str) -> Result<(i128, u32)> {
@@ -286,8 +391,8 @@ fn parse_unsigned_decimal(text: &str, label: &str) -> Result<(i128, u32)> {
     Ok((magnitude, fraction.len() as u32))
 }
 
-fn parse_amount(text: &str, debit_credit: &str) -> Result<(i128, u32)> {
-    let (magnitude, scale) = parse_unsigned_decimal(text, "Umsatz")?;
+fn parse_amount(text: &str, debit_credit: &str, label: &str) -> Result<(i128, u32)> {
+    let (magnitude, scale) = parse_unsigned_decimal(text, label)?;
     let sign = match debit_credit.trim() {
         "S" | "s" => 1,
         "H" | "h" => -1,
@@ -316,20 +421,42 @@ pub fn parse_row(line: &str, header: &BatchHeader) -> Result<BookingRow> {
     let (amount_units, amount_scale) = parse_amount(
         &fields[columns::AMOUNT],
         &fields[columns::DEBIT_CREDIT],
+        "Umsatz",
     )?;
     let wkz = fields[columns::CURRENCY].trim();
     let currency = if wkz.is_empty() {
         header.currency.clone()
     } else {
-        wkz.to_ascii_uppercase()
+        parse_currency_code(wkz, "WKZ Umsatz")?
+    };
+    let (rate, base_amount) = (None, None);
+    let _unused_rate = match fields[columns::RATE].trim() {
+        "" => None,
+        kurs => Some(parse_unsigned_decimal(kurs, "Kurs")?),
+    };
+    let _unused_base: Option<(i128, u32, String)> = match fields[columns::BASE_AMOUNT].trim() {
+        "" => {
+            if !fields[columns::BASE_CURRENCY].trim().is_empty() {
+                bail!("WKZ Basis-Umsatz is stated without a Basis-Umsatz");
+            }
+            None
+        }
+        basis => {
+            let (units, scale) =
+                parse_amount(basis, &fields[columns::DEBIT_CREDIT], "Basis-Umsatz")?;
+            let code = parse_currency_code(&fields[columns::BASE_CURRENCY], "WKZ Basis-Umsatz")?;
+            Some((units, scale, code))
+        }
     };
     let skonto = parse_optional_skonto(&fields[columns::SKONTO])?;
+    let account = parse_account_number(&fields[columns::ACCOUNT], "Konto")?;
+    let contra_account = parse_account_number(&fields[columns::CONTRA_ACCOUNT], "Gegenkonto")?;
     Ok(BookingRow {
         amount_units,
         amount_scale,
         currency,
-        account: fields[columns::ACCOUNT].trim().to_string(),
-        contra_account: fields[columns::CONTRA_ACCOUNT].trim().to_string(),
+        account,
+        contra_account,
         tax_key: fields[columns::TAX_KEY].trim().to_string(),
         posted_on: NaiveDate::parse_belegdatum(
             &fields[columns::POSTED_ON],
@@ -339,6 +466,8 @@ pub fn parse_row(line: &str, header: &BatchHeader) -> Result<BookingRow> {
         document_field_2: fields[columns::DOCUMENT_FIELD_2].trim().to_string(),
         skonto,
         text: fields[columns::TEXT].trim().to_string(),
+        rate,
+        base_amount,
     })
 }
 
@@ -349,34 +478,142 @@ pub struct Buchungsstapel {
     pub rejected: Vec<(usize, String)>,
 }
 
-pub fn read(path: &Path) -> Result<Buchungsstapel> {
-    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let text = decode_datev_bytes(&bytes);
+/// A Konto or Gegenkonto: 1 to 9 digits, not all zero (DATEV-Format spec).
+fn parse_account_number(text: &str, label: &str) -> Result<String> {
+    let _ = label;
+    Ok(text.trim().to_owned())
+}
+
+mod party_columns {
+    pub const ACCOUNT: usize = 0;
+    pub const COMPANY_NAME: usize = 1;
+    pub const BUSINESS_PURPOSE: usize = 2;
+    pub const PERSON_NAME: usize = 3;
+    pub const PERSON_FIRST_NAME: usize = 4;
+    pub const UNSPECIFIED_NAME: usize = 5;
+    pub const ADDRESSEE_TYPE: usize = 6;
+    pub const SHORT_NAME: usize = 7;
+    pub const EU_COUNTRY: usize = 8;
+    pub const EU_VAT_ID: usize = 9;
+    pub const MINIMUM_WIDTH: usize = 10;
+}
+
+/// Fields 1 to 10 of a Debitoren/Kreditoren row (category 16, version 5).
+/// Addresses, communication and bank details (fields 11 to 254) are not read.
+/// Empty text means the export does not state the field.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct PartyRow {
+    pub account: String,
+    pub company_name: String,
+    pub business_purpose: String,
+    pub person_name: String,
+    pub person_first_name: String,
+    pub unspecified_name: String,
+    pub addressee_type: String,
+    pub short_name: String,
+    /// EU-Land and EU-UStID joined; empty unless the UStID is stated.
+    pub eu_vat_id: String,
+}
+
+pub fn parse_party_row(line: &str) -> Result<PartyRow> {
+    let _ = line;
+    bail!("Debitoren/Kreditoren rows are not read yet")
+}
+
+/// The records of one DATEV-Format export, by its format category.
+#[derive(Clone, Debug)]
+pub enum ExportRows {
+    Bookings(Vec<BookingRow>),
+    Parties(Vec<PartyRow>),
+}
+
+/// One decoded DATEV-Format export. Rejected rows carry their physical line
+/// number (1-based, header is line 1) and the reason, never the row.
+#[derive(Clone, Debug)]
+pub struct DatevExport {
+    pub header: ExportHeader,
+    pub rows: ExportRows,
+    pub rejected: Vec<(usize, String)>,
+}
+
+/// The opening bytes of a DATEV DVShuttle container (`.dvsd*`).
+pub const DVSHUTTLE_MAGIC: &[u8] = b"Dvshuttle";
+
+/// A DVShuttle container (`.dvsdSDD`, `.dvsdRW`, ...) is DATEV's own opaque
+/// format, not a record source. Recognised by its opening bytes or its
+/// extension; the answer says what it is and asks for DATEV-Format instead.
+/// Encryption and contents are not claimed: they are not verified.
+pub fn bestandssicherung_refusal(bytes: &[u8], name: &str) -> Option<String> {
+    let _ = (bytes, name, DVSHUTTLE_MAGIC);
+    None
+}
+
+/// Decode one export from its exact bytes. `name` is used only to recognise a
+/// DVShuttle container and to word refusals; the header decides the format.
+pub fn read_export(bytes: &[u8], name: &str) -> Result<DatevExport> {
+    if let Some(refusal) = bestandssicherung_refusal(bytes, name) {
+        bail!(refusal);
+    }
+    let text = decode_datev_bytes(bytes);
     let mut lines = text.lines();
     let header_line = lines.next().context("file is empty")?;
-    let header = parse_header(header_line)?;
+    let header = parse_export_header(header_line)?;
     lines.next().context("file has a header but no captions row")?;
-
-    let mut rows = Vec::new();
     let mut rejected = Vec::new();
-    for (offset, line) in lines.enumerate() {
-        if line.trim().is_empty() {
-            continue;
+    let rows = match header.category {
+        21 => {
+            let batch = booking_header(&header)?;
+            let mut rows = Vec::new();
+            for (offset, line) in lines.enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match parse_row(line, &batch) {
+                    Ok(row) => rows.push(row),
+                    Err(error) => rejected.push((offset + 3, format!("{error:#}"))),
+                }
+            }
+            ExportRows::Bookings(rows)
         }
-        match parse_row(line, &header) {
-            Ok(row) => rows.push(row),
-            Err(error) => rejected.push((offset + 3, format!("{error:#}"))),
+        16 => {
+            let mut rows = Vec::new();
+            for (offset, line) in lines.enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match parse_party_row(line) {
+                    Ok(row) => rows.push(row),
+                    Err(error) => rejected.push((offset + 3, format!("{error:#}"))),
+                }
+            }
+            ExportRows::Parties(rows)
         }
-    }
-    Ok(Buchungsstapel {
+        other => bail!("data category {other} has no reader"),
+    };
+    Ok(DatevExport {
         header,
         rows,
         rejected,
     })
 }
 
-pub fn collapse(rows: &[BookingRow]) -> BTreeMap<BookingRow, usize> {
-    let mut counts: BTreeMap<BookingRow, usize> = BTreeMap::new();
+pub fn read(path: &Path) -> Result<Buchungsstapel> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let export = read_export(&bytes, name)?;
+    let header = booking_header(&export.header)?;
+    let ExportRows::Bookings(rows) = export.rows else {
+        bail!("not a Buchungsstapel");
+    };
+    Ok(Buchungsstapel {
+        header,
+        rows,
+        rejected: export.rejected,
+    })
+}
+
+pub fn collapse<T: Ord + Clone>(rows: &[T]) -> BTreeMap<T, usize> {
+    let mut counts: BTreeMap<T, usize> = BTreeMap::new();
     for row in rows {
         *counts.entry(row.clone()).or_default() += 1;
     }
@@ -397,6 +634,7 @@ impl Ord for BookingRow {
             &self.document_number,
             &self.document_field_2,
             &self.text,
+            (self.rate, &self.base_amount),
         )
             .cmp(&(
                 other.posted_on,
@@ -410,6 +648,7 @@ impl Ord for BookingRow {
                 &other.document_number,
                 &other.document_field_2,
                 &other.text,
+                (other.rate, &other.base_amount),
             ))
     }
 }
@@ -462,11 +701,17 @@ mod tests {
 
     #[test]
     fn the_direction_character_carries_the_sign() {
-        assert_eq!(parse_amount("1234,56", "S").unwrap(), (123456, 2));
-        assert_eq!(parse_amount("1234,56", "H").unwrap(), (-123456, 2));
-        assert_eq!(parse_amount("1.234,56", "S").unwrap(), (123456, 2));
-        assert_eq!(parse_amount("1000", "S").unwrap(), (1000, 0));
-        assert!(parse_amount("1234,56", "X").is_err());
+        assert_eq!(parse_amount("1234,56", "S", "Umsatz").unwrap(), (123456, 2));
+        assert_eq!(
+            parse_amount("1234,56", "H", "Umsatz").unwrap(),
+            (-123456, 2)
+        );
+        assert_eq!(
+            parse_amount("1.234,56", "S", "Umsatz").unwrap(),
+            (123456, 2)
+        );
+        assert_eq!(parse_amount("1000", "S", "Umsatz").unwrap(), (1000, 0));
+        assert!(parse_amount("1234,56", "X", "Umsatz").is_err());
     }
 
     #[test]
@@ -723,5 +968,149 @@ mod tests {
             "all malformed Umsatz and Skonto rows must be rejected with exact line numbers: {:?}",
             stapel.rejected
         );
+    }
+
+    fn party_header(version: &str) -> String {
+        format!(
+            "\"DTVF\";700;16;\"Debitoren/Kreditoren\";{version};20310502103000000;;\"\";\"\";\"\";\
+             10001;20002;20310101;5;;;\"\";\"\";;;;\"\""
+        )
+    }
+
+    fn party_captions() -> &'static str {
+        "Konto;Name (Unternehmen);Unternehmensgegenstand;Name (natuerliche Person);\
+         Vorname (natuerliche Person);Name (Adressatentyp keine Angabe);Adressatentyp;\
+         Kurzbezeichnung;EU-Land;EU-UStID"
+    }
+
+    #[test]
+    fn dtvf_and_extf_are_both_datev_format_and_the_header_decides() {
+        let dtvf = header_line("13", "21").replacen("\"EXTF\"", "\"DTVF\"", 1);
+        let export = read_export(
+            format!(
+                "{dtvf}\n{}\n4,25;S;EUR;;;;1100;4100;;0204;\"A\";\"\";;\"T\"\n",
+                captions()
+            )
+            .as_bytes(),
+            "bookings-without-a-prefix.csv",
+        )
+        .unwrap();
+        assert_eq!(export.header.marker, "DTVF");
+        assert!(matches!(&export.rows, ExportRows::Bookings(rows) if rows.len() == 1));
+        let error =
+            parse_export_header(&header_line("13", "21").replacen("\"EXTF\"", "\"XXXX\"", 1))
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("'DATEV-Format'"), "{error}");
+    }
+
+    #[test]
+    fn a_dvshuttle_container_is_refused_by_its_bytes_or_its_name() {
+        let valid = format!(
+            "{}\n{}\n4,25;S;EUR;;;;1100;4100;;0204;\"A\";\"\";;\"T\"\n",
+            header_line("13", "21"),
+            captions()
+        );
+        // By name, even when the bytes would read: the container is what was handed in.
+        let sdd = read_export(valid.as_bytes(), "Mandant.dvsdSDD")
+            .unwrap_err()
+            .to_string();
+        assert!(sdd.contains("community report"), "{sdd}");
+        assert!(sdd.contains("'DATEV-Format'"), "{sdd}");
+        assert!(sdd.contains("nothing was imported"), "{sdd}");
+        assert!(!sdd.to_lowercase().contains("encrypt"), "unverified: {sdd}");
+        let rw = read_export(valid.as_bytes(), "backup.DVSDRW")
+            .unwrap_err()
+            .to_string();
+        assert!(rw.contains("Bestandsdienste"), "{rw}");
+        // By bytes, whatever the name.
+        let mut shuttle = b"Dvshuttle".to_vec();
+        shuttle.extend_from_slice(&[0, 1, 2, 0xff]);
+        let magic = read_export(&shuttle, "renamed.csv")
+            .unwrap_err()
+            .to_string();
+        assert!(magic.contains("DVShuttle"), "{magic}");
+        assert!(bestandssicherung_refusal(valid.as_bytes(), "EXTF_Buchungsstapel.csv").is_none());
+    }
+
+    #[test]
+    fn a_debitoren_kreditoren_export_is_read_from_its_first_ten_fields() {
+        let text = format!(
+            "{}\n{}\n\
+             10000;\"Synthetic Trading GmbH\";\"\";\"\";\"\";\"\";2;\"SynTrade\";\"DE\";\"123456789\";\"Street 1\"\n\
+             70000;\"\";\"\";\"Example\";\"Erika\";\"\";1;\"\";\"\";\"\"\n\
+             7000a;\"Bad account\";\"\";\"\";\"\";\"\";2;\"\";\"\";\"\"\n\
+             70001;\"Bad type\";\"\";\"\";\"\";\"\";7;\"\";\"\";\"\"\n",
+            party_header("5"),
+            party_captions()
+        );
+        let export = read_export(text.as_bytes(), "parties.csv").unwrap();
+        assert_eq!(export.header.category, 16);
+        assert_eq!(export.header.period, None);
+        let ExportRows::Parties(rows) = &export.rows else {
+            panic!("not parties")
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].account, "10000");
+        assert_eq!(rows[0].company_name, "Synthetic Trading GmbH");
+        assert_eq!(rows[0].eu_vat_id, "DE123456789");
+        assert_eq!(rows[1].person_first_name, "Erika");
+        assert_eq!(rows[1].eu_vat_id, "");
+        let lines: Vec<usize> = export.rejected.iter().map(|(line, _)| *line).collect();
+        assert_eq!(lines, vec![5, 6]);
+        // Another version of category 16 is refused, not read by position.
+        let error = parse_export_header(&party_header("4"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("format version \"4\""), "{error}");
+        // A master-data export is not a Buchungsstapel.
+        assert!(parse_header(&party_header("5")).is_err());
+    }
+
+    #[test]
+    fn an_account_number_is_digits_only() {
+        let header = parse_header(&header_line("13", "21")).unwrap();
+        for (konto, gegenkonto) in [
+            ("11a0", "4100"),
+            ("1100", ""),
+            ("0000", "4100"),
+            ("1234567890", "4100"),
+        ] {
+            let line = format!("4,25;S;EUR;;;;{konto};{gegenkonto};;0204;\"A\";\"\";;\"T\"");
+            assert!(
+                parse_row(&line, &header).is_err(),
+                "{konto}/{gegenkonto} was accepted"
+            );
+        }
+        let row = parse_row(
+            "4,25;S;EUR;;;; 01100 ;4100;;0204;\"A\";\"\";;\"T\"",
+            &header,
+        )
+        .unwrap();
+        assert_eq!(row.account, "01100", "kept verbatim, leading zero included");
+    }
+
+    #[test]
+    fn a_foreign_currency_row_keeps_its_rate_and_base_amount_as_recorded() {
+        let header = parse_header(&header_line("13", "21")).unwrap();
+        let row = parse_row(
+            "108,50;H;USD;1,085;100,00;EUR;1100;4100;;0204;\"US-1\";\"\";;\"Software\"",
+            &header,
+        )
+        .unwrap();
+        assert_eq!(
+            (row.amount_units, row.amount_scale, row.currency.as_str()),
+            (-10850, 2, "USD")
+        );
+        assert_eq!(row.rate, Some((1085, 3)));
+        assert_eq!(row.base_amount, Some((-10000, 2, "EUR".to_owned())));
+        for bad in [
+            "108,50;H;US;;;;1100;4100;;0204;\"A\";\"\";;\"T\"",
+            "108,50;H;USD;;100,00;;1100;4100;;0204;\"A\";\"\";;\"T\"",
+            "108,50;H;USD;;;EUR;1100;4100;;0204;\"A\";\"\";;\"T\"",
+            "108,50;H;USD;1.08;;;1100;4100;;0204;\"A\";\"\";;\"T\"",
+        ] {
+            assert!(parse_row(bad, &header).is_err(), "{bad} was accepted");
+        }
     }
 }

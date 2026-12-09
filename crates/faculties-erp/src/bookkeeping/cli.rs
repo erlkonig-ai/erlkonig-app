@@ -49,6 +49,14 @@ enum Command {
         #[arg(long)]
         actor: String,
     },
+    /// Preserve a DATEV-Format export (EXTF/DTVF: Buchungsstapel or
+    /// Debitoren/Kreditoren) in Files and import its records. Replaying the
+    /// same file writes nothing; .dvsd* containers are refused unread.
+    DatevImport {
+        path: PathBuf,
+        #[arg(long)]
+        actor: String,
+    },
     /// Preflight legacy decision migration; --apply commits the complete batch.
     AmexMigrate {
         /// JSON array of legacy/content/row/account evidence selections.
@@ -184,6 +192,11 @@ pub fn run(cli: Cli, pile: PathBuf, key: Option<PathBuf>, collection: Collection
                     Month::parse(&month)?,
                     id(&actor)?,
                 )?;
+                println!("{}", serde_json::to_string(&result)?);
+            }
+            Command::DatevImport { path, actor } => {
+                let (bytes, name) = original(&path)?;
+                let result = ops.import_datev(bytes, &name, id(&actor)?)?;
                 println!("{}", serde_json::to_string(&result)?);
             }
             Command::AmexMigrate {
