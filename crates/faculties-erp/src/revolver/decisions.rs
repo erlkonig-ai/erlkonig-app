@@ -2207,4 +2207,232 @@ mod tests {
             report.diagnostics
         );
     }
+
+    #[test]
+    fn multi_stamp_malformed_record_is_not_cleared_by_earlier_decision() {
+        let f = Fixture::new();
+        let project = genid().id;
+
+        // A has two timestamps (t=20 and t=30) so it is malformed on created_at.
+        let a_id = {
+            let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut pile = open_pile_strict(&f.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+            let mut frag = Fragment::empty();
+            let author = frag.put("Marcel".to_owned());
+            let basis = frag.put("multi-stamp record".to_owned());
+            let e = entity! {
+                metadata::tag: &KIND_BILLING_DECISION,
+                attrs::subject: project,
+                attrs::lead_kind: LEAD_WORK,
+                attrs::verdict: VERDICT_INTENTIONALLY_UNBILLED,
+                attrs::author: author,
+                attrs::basis: basis,
+                metadata::created_at: at(20),
+            };
+            let id = e.root().unwrap();
+            frag += e;
+            frag += entity! {
+                ExclusiveId::force_ref(&id) @
+                metadata::created_at: at(30),
+            };
+            pile.commit(collection, &signer, frag).unwrap();
+            pile.close().unwrap();
+            id
+        };
+
+        // Same-author B at t=10 (< both t=20 and t=30) claims to supersede A.
+        {
+            let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut pile = open_pile_strict(&f.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+            let mut frag = Fragment::empty();
+            let author = frag.put("Marcel".to_owned());
+            let basis = frag.put("earlier decision claiming to supersede A".to_owned());
+            frag += entity! {
+                metadata::tag: &KIND_BILLING_DECISION,
+                attrs::subject: project,
+                attrs::lead_kind: LEAD_WORK,
+                attrs::verdict: VERDICT_STILL_TO_INVOICE,
+                attrs::author: author,
+                attrs::basis: basis,
+                metadata::created_at: at(10),
+                metadata::supersedes: a_id,
+            };
+            pile.commit(collection, &signer, frag).unwrap();
+            pile.close().unwrap();
+        }
+
+        let review = f.review(project, LeadKind::Work);
+        assert_eq!(
+            review.status,
+            LeadStatus::Disagreement,
+            "earlier B (t=10) must not clear malformed A whose timestamps are t=20 and t=30"
+        );
+        assert_eq!(review.agreed_verdict, None);
+    }
+
+    #[test]
+    fn two_node_equal_time_cycle_beside_earlier_decision_does_not_silently_agree_on_earlier() {
+        let f = Fixture::new();
+        let project = genid().id;
+
+        // Independent Monday decision at t=10.
+        f.decide(&req(
+            project,
+            LeadKind::Work,
+            Verdict::StillToInvoice,
+            "Marcel",
+            "Monday check",
+            10,
+        ))
+        .unwrap();
+
+        // Two equal-time Tuesday decisions (t=20) by the same author referencing each other in a cycle.
+        let (tue1_id, tue2_id) = {
+            let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut pile = open_pile_strict(&f.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+            let mut frag = Fragment::empty();
+            let author = frag.put("Marcel".to_owned());
+            let b1 = frag.put("Tuesday branch 1".to_owned());
+            let b2 = frag.put("Tuesday branch 2".to_owned());
+            let e1 = entity! {
+                metadata::tag: &KIND_BILLING_DECISION,
+                attrs::subject: project,
+                attrs::lead_kind: LEAD_WORK,
+                attrs::verdict: VERDICT_INTENTIONALLY_UNBILLED,
+                attrs::author: author,
+                attrs::basis: b1,
+                metadata::created_at: at(20),
+            };
+            let id1 = e1.root().unwrap();
+            let e2 = entity! {
+                metadata::tag: &KIND_BILLING_DECISION,
+                attrs::subject: project,
+                attrs::lead_kind: LEAD_WORK,
+                attrs::verdict: VERDICT_STILL_TO_INVOICE,
+                attrs::author: author,
+                attrs::basis: b2,
+                metadata::created_at: at(20),
+            };
+            let id2 = e2.root().unwrap();
+            frag += e1;
+            frag += e2;
+            frag += entity! { ExclusiveId::force_ref(&id1) @ metadata::supersedes: id2 };
+            frag += entity! { ExclusiveId::force_ref(&id2) @ metadata::supersedes: id1 };
+            pile.commit(collection, &signer, frag).unwrap();
+            pile.close().unwrap();
+            (id1, id2)
+        };
+
+        let report = f.report();
+        let review = report.review_for(project, LeadKind::Work);
+        assert_eq!(
+            review.status,
+            LeadStatus::Disagreement,
+            "a Tuesday cycle beside an independent Monday must not silently agree on Monday"
+        );
+        assert_eq!(review.latest_by_author.len(), 2);
+        let live_ids: BTreeSet<String> = review
+            .latest_by_author
+            .iter()
+            .map(|d| d.decision_id.clone())
+            .collect();
+        assert_eq!(
+            live_ids,
+            BTreeSet::from([format!("{tue1_id:X}"), format!("{tue2_id:X}")]),
+            "both cyclic Tuesday records must remain live, not Monday"
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| d.contains("cyclic")),
+            "cycle must emit a diagnostic even when Monday is also present: {:?}",
+            report.diagnostics
+        );
+
+        // Ordinary decide at Wednesday (t=30) supersedes both cyclic Tuesday heads cleanly.
+        let wed = f
+            .decide(&req(
+                project,
+                LeadKind::Work,
+                Verdict::IntentionallyUnbilled,
+                "Marcel",
+                "Wednesday resolution",
+                30,
+            ))
+            .unwrap();
+        assert_eq!(wed.superseded_same_author.len(), 2);
+        let resolved = f.review(project, LeadKind::Work);
+        assert_eq!(resolved.status, LeadStatus::Agreed);
+        assert_eq!(resolved.agreed_verdict, Some(Verdict::IntentionallyUnbilled));
+    }
+
+    #[test]
+    fn ordinary_decide_recovers_from_existing_malformed_same_author_record() {
+        let f = Fixture::new();
+        let project = genid().id;
+
+        // Pre-existing malformed record A at t=10 by Marcel (two conflicting verdicts).
+        let a_id = {
+            let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut pile = open_pile_strict(&f.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+            let mut frag = Fragment::empty();
+            let author = frag.put("Marcel".to_owned());
+            let basis = frag.put("corrupted Monday record".to_owned());
+            let e = entity! {
+                metadata::tag: &KIND_BILLING_DECISION,
+                attrs::subject: project,
+                attrs::lead_kind: LEAD_WORK,
+                attrs::verdict: VERDICT_STILL_TO_INVOICE,
+                attrs::author: author,
+                attrs::basis: basis,
+                metadata::created_at: at(10),
+            };
+            let id = e.root().unwrap();
+            frag += e;
+            frag += entity! {
+                ExclusiveId::force_ref(&id) @
+                attrs::verdict: VERDICT_INTENTIONALLY_UNBILLED,
+            };
+            pile.commit(collection, &signer, frag).unwrap();
+            pile.close().unwrap();
+            id
+        };
+
+        assert_eq!(f.review(project, LeadKind::Work).status, LeadStatus::Disagreement);
+
+        // Marcel runs ordinary decide() at t=20: must supersede A and recover Agreed!
+        let rec = f
+            .decide(&req(
+                project,
+                LeadKind::Work,
+                Verdict::IntentionallyUnbilled,
+                "Marcel",
+                "clean Tuesday correction",
+                20,
+            ))
+            .unwrap();
+        assert!(
+            rec.superseded_same_author.contains(&format!("{a_id:X}")),
+            "ordinary decide must supersede the author's own older malformed record: {:?}",
+            rec.superseded_same_author
+        );
+        let report = f.report();
+        assert!(
+            !report.diagnostics.is_empty(),
+            "historical malformed record still remains visible in diagnostics"
+        );
+        let review = report.review_for(project, LeadKind::Work);
+        assert_eq!(
+            review.status,
+            LeadStatus::Agreed,
+            "ordinary decide by the same author must recover Agreed over their older malformed record"
+        );
+        assert_eq!(review.agreed_verdict, Some(Verdict::IntentionallyUnbilled));
+    }
 }
