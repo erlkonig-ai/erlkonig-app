@@ -13,7 +13,7 @@ use faculties_erp::billing::schema::{
 };
 use faculties_erp::billing::{
     Billing, BillingMode, FixedRollup, NewCreditNoteDraft, NewInvoiceDraft, NewProject, NewQuote,
-    NewQuoteLine, NewTimeEntry,
+    NewQuoteLine, NewTimeEntry, ProjectsFilter,
 };
 use faculties_erp::bookkeeping::DEFAULT_SCOPE_ID;
 use faculties_erp::finance::civil_day::CivilDate;
@@ -3398,4 +3398,490 @@ fn credit_note_revision_removing_rate_refuses_undercredit_and_bucketless_credit_
     assert_eq!(leg_summary.credit_notes[0].credited_gross_eur, "119.00 EUR");
     assert_eq!(leg_summary.net_after_credits_eur, "0.00 EUR");
     assert!(leg_summary.diagnostics.is_empty(), "{:?}", leg_summary.diagnostics);
+}
+
+#[test]
+fn billing_slice4_workspace_projects_list_unbilled_fixed_storno_and_open_world_isolation() {
+    let h = Harness::new();
+    let actor = genid().id;
+    let worker = genid().id;
+
+    // Project 1: Alpha Brand (selective bill -> Storno -> full rebill)
+    let p1 = h
+        .billing
+        .add_project(NewProject {
+            title: "Alpha Brand".into(),
+            customer_label: "Kunde Alpha GmbH".into(),
+            customer: None,
+            project_ref: Some("P-2026-01".into()),
+            description: None,
+            budget_eur: Some("3000.00".into()),
+            actor,
+        })
+        .unwrap();
+    let p1_id = id_from_hex(&p1.project);
+    let q1 = h
+        .billing
+        .add_quote(NewQuote {
+            project: p1_id,
+            quote_date: "2026-11-01".into(),
+            label: Some("AN-ALPHA".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "Abschnitt Konzept".into(),
+                    billing_mode: BillingMode::Note,
+                    quantity: "0".into(),
+                    unit: "".into(),
+                    unit_price_eur: "0.00".into(),
+                    tax_rate_percent: "0".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Fixed A".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "pauschal".into(),
+                    unit_price_eur: "500.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Fixed B".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "pauschal".into(),
+                    unit_price_eur: "300.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Beratung".into(),
+                    billing_mode: BillingMode::TimeAndMaterials,
+                    quantity: "10".into(),
+                    unit: "Std.".into(),
+                    unit_price_eur: "100.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let q1_id = id_from_hex(&q1.quote);
+    let f1_id = id_from_hex(&q1.lines[1].id);
+    let f2_id = id_from_hex(&q1.lines[2].id);
+    let tm1_id = id_from_hex(&q1.lines[3].id);
+
+    let t1_bill = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: p1_id,
+            quote_line: Some(tm1_id),
+            service_date: "2026-11-03".into(),
+            hours: "2.5".into(),
+            billable: true,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Workshop".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let _t1_nonbill = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: p1_id,
+            quote_line: Some(tm1_id),
+            service_date: "2026-11-03".into(),
+            hours: "4".into(),
+            billable: false,
+            hourly_rate_eur: None,
+            performer: worker,
+            note: "Internal prep".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+
+    // Before drafting: both Fixed lines (500 + 300 = 800 EUR) are unbilled; Note & T&M excluded.
+    let s1_before = h.billing.project_summary(p1_id).unwrap();
+    assert_eq!(s1_before.unbilled_fixed_quote_lines.len(), 2);
+    assert!(s1_before.unbilled_fixed_quote_lines.contains(&q1.lines[1].id));
+    assert!(s1_before.unbilled_fixed_quote_lines.contains(&q1.lines[2].id));
+    assert_eq!(s1_before.unbilled_fixed_net_eur, "800.00 EUR");
+    assert_eq!(s1_before.unbilled_billable_hours_active, "2.5");
+
+    // Selectively bill Fixed A (500 EUR) -> only Fixed B (300 EUR) remains unbilled.
+    let d1 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: p1_id,
+            draft_date: "2026-11-05".into(),
+            draft_label: Some("RE-A-1".into()),
+            quote: Some(q1_id),
+            include_fixed_quote_lines: false,
+            fixed_quote_lines: Some(vec![f1_id]),
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let s1_mid = h.billing.project_summary(p1_id).unwrap();
+    assert_eq!(s1_mid.unbilled_fixed_quote_lines, vec![q1.lines[2].id.clone()]);
+    assert_eq!(s1_mid.unbilled_fixed_net_eur, "300.00 EUR");
+
+    // Full Storno on d1 -> Fixed A automatically reappears in unbilled_fixed_quote_lines!
+    let _cn1 = h
+        .billing
+        .create_credit_note_draft(NewCreditNoteDraft {
+            project: p1_id,
+            source_draft: id_from_hex(&d1.draft),
+            credit_date: "2026-11-06".into(),
+            credit_label: Some("GS-A-1".into()),
+            reason: "Full Storno".into(),
+            draft_lines: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let s1_after_storno = h.billing.project_summary(p1_id).unwrap();
+    assert_eq!(s1_after_storno.unbilled_fixed_quote_lines.len(), 2);
+    assert_eq!(s1_after_storno.unbilled_fixed_net_eur, "800.00 EUR");
+
+    // Rebill Fixed A + Fixed B + 2.5h billable time -> 0 unbilled fixed, 0 unbilled hours.
+    let _d2 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: p1_id,
+            draft_date: "2026-11-07".into(),
+            draft_label: Some("RE-A-2".into()),
+            quote: Some(q1_id),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![id_from_hex(&t1_bill.time_entry)]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let s1_done = h.billing.project_summary(p1_id).unwrap();
+    assert!(s1_done.unbilled_fixed_quote_lines.is_empty());
+    assert_eq!(s1_done.unbilled_fixed_net_eur, "0.00 EUR");
+    assert_eq!(s1_done.unbilled_billable_hours_active, "0");
+    // Draft 1 (500) + Draft 2 (1050) = 1550 active drafts; CN1 = 500 -> net_after_credits = 1050.
+    assert_eq!(s1_done.active_drafts_net_eur, "1550.00 EUR");
+    assert_eq!(s1_done.active_credits_net_eur, "500.00 EUR");
+    assert_eq!(s1_done.net_after_credits_eur, "1050.00 EUR");
+
+    // Project 2: Beta Campaign (1200 EUR unbilled fixed + 3h unbilled time)
+    let p2 = h
+        .billing
+        .add_project(NewProject {
+            title: "Beta Campaign".into(),
+            customer_label: "Kunde Beta AG".into(),
+            customer: None,
+            project_ref: Some("P-2026-02".into()),
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let p2_id = id_from_hex(&p2.project);
+    let _q2 = h
+        .billing
+        .add_quote(NewQuote {
+            project: p2_id,
+            quote_date: "2026-11-02".into(),
+            label: Some("AN-BETA".into()),
+            lines: vec![NewQuoteLine {
+                description: "Key Visual".into(),
+                billing_mode: BillingMode::Fixed,
+                quantity: "1".into(),
+                unit: "pauschal".into(),
+                unit_price_eur: "1200.00".into(),
+                tax_rate_percent: "19".into(),
+                discount_percent: None,
+            }],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let _t2 = h
+        .billing
+        .add_time(NewTimeEntry {
+            project: p2_id,
+            quote_line: None,
+            service_date: "2026-11-04".into(),
+            hours: "3".into(),
+            billable: true,
+            hourly_rate_eur: Some("110.00".into()),
+            performer: worker,
+            note: "Art Direction".into(),
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+
+    // Project 3: Gamma Forked (forked active quote lineage -> diagnostic, excluded from unbilled & definite totals)
+    let p3 = h
+        .billing
+        .add_project(NewProject {
+            title: "Gamma Forked".into(),
+            customer_label: "Kunde Gamma GmbH".into(),
+            customer: None,
+            project_ref: Some("P-2026-03".into()),
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let p3_id = id_from_hex(&p3.project);
+    let q3_root = h
+        .billing
+        .add_quote(NewQuote {
+            project: p3_id,
+            quote_date: "2026-11-01".into(),
+            label: Some("AN-G-0".into()),
+            lines: vec![NewQuoteLine {
+                description: "Base".into(),
+                billing_mode: BillingMode::Fixed,
+                quantity: "1".into(),
+                unit: "pauschal".into(),
+                unit_price_eur: "600.00".into(),
+                tax_rate_percent: "19".into(),
+                discount_percent: None,
+            }],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let q3_root_id = id_from_hex(&q3_root.quote);
+    let _q3_left = h
+        .billing
+        .add_quote(NewQuote {
+            project: p3_id,
+            quote_date: "2026-11-02".into(),
+            label: Some("AN-G-L".into()),
+            lines: vec![NewQuoteLine {
+                description: "Left rev".into(),
+                billing_mode: BillingMode::Fixed,
+                quantity: "1".into(),
+                unit: "pauschal".into(),
+                unit_price_eur: "650.00".into(),
+                tax_rate_percent: "19".into(),
+                discount_percent: None,
+            }],
+            actor,
+            supersedes: vec![q3_root_id],
+        })
+        .unwrap();
+    let _q3_right = h
+        .billing
+        .add_quote(NewQuote {
+            project: p3_id,
+            quote_date: "2026-11-02".into(),
+            label: Some("AN-G-R".into()),
+            lines: vec![NewQuoteLine {
+                description: "Right rev".into(),
+                billing_mode: BillingMode::Fixed,
+                quantity: "1".into(),
+                unit: "pauschal".into(),
+                unit_price_eur: "700.00".into(),
+                tax_rate_percent: "19".into(),
+                discount_percent: None,
+            }],
+            actor,
+            supersedes: vec![q3_root_id],
+        })
+        .unwrap();
+    let s3 = h.billing.project_summary(p3_id).unwrap();
+    assert!(s3.unbilled_fixed_quote_lines.is_empty());
+    assert_eq!(s3.unbilled_fixed_net_eur, "0.00 EUR");
+    assert!(
+        s3.diagnostics.iter().any(|d| d.contains("forked active quote lineage")),
+        "expected forked quote lineage diagnostic, got: {:?}",
+        s3.diagnostics
+    );
+
+    // Project 4: Delta Cross-Rev (Q1 billed in Draft 1, then Q2 supersedes Q1 -> diagnostic, no double-counting)
+    let p4 = h
+        .billing
+        .add_project(NewProject {
+            title: "Delta Cross-Rev".into(),
+            customer_label: "Kunde Delta GmbH".into(),
+            customer: None,
+            project_ref: Some("P-2026-04".into()),
+            description: None,
+            budget_eur: None,
+            actor,
+        })
+        .unwrap();
+    let p4_id = id_from_hex(&p4.project);
+    let q4_1 = h
+        .billing
+        .add_quote(NewQuote {
+            project: p4_id,
+            quote_date: "2026-11-01".into(),
+            label: Some("AN-D-1".into()),
+            lines: vec![NewQuoteLine {
+                description: "Phase 1".into(),
+                billing_mode: BillingMode::Fixed,
+                quantity: "1".into(),
+                unit: "pauschal".into(),
+                unit_price_eur: "400.00".into(),
+                tax_rate_percent: "19".into(),
+                discount_percent: None,
+            }],
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let q4_1_id = id_from_hex(&q4_1.quote);
+    let _d4_1 = h
+        .billing
+        .create_invoice_draft(NewInvoiceDraft {
+            project: p4_id,
+            draft_date: "2026-11-03".into(),
+            draft_label: Some("RE-D-1".into()),
+            quote: Some(q4_1_id),
+            include_fixed_quote_lines: true,
+            fixed_quote_lines: None,
+            fixed_rollup: None,
+            time_entries: Some(vec![]),
+            default_tax_rate_percent: None,
+            tax_rate_override_percent: None,
+            actor,
+            supersedes: vec![],
+        })
+        .unwrap();
+    let _q4_2 = h
+        .billing
+        .add_quote(NewQuote {
+            project: p4_id,
+            quote_date: "2026-11-05".into(),
+            label: Some("AN-D-2".into()),
+            lines: vec![
+                NewQuoteLine {
+                    description: "Phase 1".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "pauschal".into(),
+                    unit_price_eur: "400.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+                NewQuoteLine {
+                    description: "Phase 2".into(),
+                    billing_mode: BillingMode::Fixed,
+                    quantity: "1".into(),
+                    unit: "pauschal".into(),
+                    unit_price_eur: "200.00".into(),
+                    tax_rate_percent: "19".into(),
+                    discount_percent: None,
+                },
+            ],
+            actor,
+            supersedes: vec![q4_1_id],
+        })
+        .unwrap();
+    let s4 = h.billing.project_summary(p4_id).unwrap();
+    assert!(s4.unbilled_fixed_quote_lines.is_empty());
+    assert_eq!(s4.unbilled_fixed_net_eur, "0.00 EUR");
+    assert!(
+        s4.diagnostics.iter().any(|d| d.contains("supersedes lineage")),
+        "expected cross-revision billed quote lineage diagnostic, got: {:?}",
+        s4.diagnostics
+    );
+
+    // 1. Unfiltered workspace overview: strictly read-only, deterministic order, honest definite totals
+    let pile_before = fs::read(&h.pile).unwrap();
+    let all = h.billing.list_projects(ProjectsFilter::default()).unwrap();
+    assert_eq!(fs::read(&h.pile).unwrap(), pile_before);
+    assert_eq!(all.total_projects_in_workspace, 4);
+    assert_eq!(all.matched_projects_count, 4);
+    assert_eq!(all.definite_projects_count, 2);
+    assert_eq!(all.projects_with_diagnostics_count, 2);
+    assert!(all.excluded_projects_with_diagnostics.is_empty());
+    // Definite totals sum P1 + P2 only (P3 & P4 have diagnostics -> excluded from definite_*!)
+    assert_eq!(all.definite_unbilled_billable_hours, "3");
+    assert_eq!(all.definite_unbilled_fixed_net_eur, "1200.00 EUR");
+    assert_eq!(all.definite_active_drafts_net_eur, "1550.00 EUR");
+    assert_eq!(all.definite_active_credits_net_eur, "500.00 EUR");
+    assert_eq!(all.definite_net_after_credits_eur, "1050.00 EUR");
+    let ordered_ids: Vec<&str> = all.projects.iter().map(|r| r.project.as_str()).collect();
+    assert_eq!(
+        ordered_ids,
+        vec![
+            p1.project.as_str(),
+            p2.project.as_str(),
+            p3.project.as_str(),
+            p4.project.as_str()
+        ]
+    );
+
+    // 2. only_with_unbilled: true -> returns P2 only, and explicitly names P3 & P4 in excluded_projects_with_diagnostics!
+    let unbilled = h
+        .billing
+        .list_projects(ProjectsFilter {
+            only_with_unbilled: true,
+            customer_contains: None,
+            query: None,
+        })
+        .unwrap();
+    assert_eq!(unbilled.total_projects_in_workspace, 4);
+    assert_eq!(unbilled.matched_projects_count, 1);
+    assert_eq!(unbilled.projects[0].project, p2.project);
+    assert_eq!(unbilled.projects[0].unbilled_fixed_lines_count, 1);
+    assert_eq!(unbilled.projects[0].unbilled_fixed_net_eur, "1200.00 EUR");
+    assert_eq!(unbilled.projects[0].unbilled_billable_hours_active, "3");
+    assert!(unbilled.excluded_projects_with_diagnostics.contains(&p3.project));
+    assert!(unbilled.excluded_projects_with_diagnostics.contains(&p4.project));
+    assert_eq!(unbilled.excluded_projects_with_diagnostics.len(), 2);
+
+    // 3. Case-insensitive customer_contains & query filters
+    let by_cust = h
+        .billing
+        .list_projects(ProjectsFilter {
+            only_with_unbilled: false,
+            customer_contains: Some("beta".into()),
+            query: None,
+        })
+        .unwrap();
+    assert_eq!(by_cust.matched_projects_count, 1);
+    assert_eq!(by_cust.projects[0].project, p2.project);
+
+    let by_ref = h
+        .billing
+        .list_projects(ProjectsFilter {
+            only_with_unbilled: false,
+            customer_contains: None,
+            query: Some("p-2026-01".into()),
+        })
+        .unwrap();
+    assert_eq!(by_ref.matched_projects_count, 1);
+    assert_eq!(by_ref.projects[0].project, p1.project);
+
+    // 4. Empty/whitespace filter strings are refused loudly
+    assert!(h
+        .billing
+        .list_projects(ProjectsFilter {
+            only_with_unbilled: false,
+            customer_contains: Some("   ".into()),
+            query: None,
+        })
+        .is_err());
+    assert!(h
+        .billing
+        .list_projects(ProjectsFilter {
+            only_with_unbilled: false,
+            customer_contains: None,
+            query: Some("".into()),
+        })
+        .is_err());
 }
