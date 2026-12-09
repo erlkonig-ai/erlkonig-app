@@ -1383,15 +1383,22 @@ fn compute_totals_with_tax_overrides(
     })
 }
 
+struct PriorCreditRate {
+    net: Amount<Euro>,
+    tax: Amount<Euro>,
+    credit_notes: Vec<Id>,
+}
+
 /// Sum prior active non-superseded credit-note net and rounded tax per VAT rate
-/// for `source_draft`, excluding credit notes in `ignored_cns`.
+/// for `source_draft`, excluding credit notes in `ignored_cns`, and collect the
+/// VAT rates carried by active credit notes being superseded (`ignored_cns`).
 fn prior_credit_rate_totals(
     facts: &TribleSet,
     reader: &FacultySnapshot,
     project_id: Id,
     source_draft: Id,
     ignored_cns: &BTreeSet<Id>,
-) -> Result<BTreeMap<Ratio<i128>, (Amount<Euro>, Amount<Euro>)>> {
+) -> Result<(BTreeMap<Ratio<i128>, PriorCreditRate>, BTreeSet<Ratio<i128>>)> {
     let mut cn_ids: Vec<Id> = find!(
         cn: Id,
         pattern!(facts, [
@@ -1401,9 +1408,10 @@ fn prior_credit_rate_totals(
     .collect();
     cn_ids.sort();
     cn_ids.dedup();
-    let mut prior: BTreeMap<Ratio<i128>, (Amount<Euro>, Amount<Euro>)> = BTreeMap::new();
+    let mut prior: BTreeMap<Ratio<i128>, PriorCreditRate> = BTreeMap::new();
+    let mut superseded_rates: BTreeSet<Ratio<i128>> = BTreeSet::new();
     for cn in cn_ids {
-        if ignored_cns.contains(&cn) || is_superseded(facts, cn, KIND_CREDIT_NOTE_DRAFT) {
+        if is_superseded(facts, cn, KIND_CREDIT_NOTE_DRAFT) {
             continue;
         }
         let mut line_ids: Vec<Id> = find!(
@@ -1413,6 +1421,13 @@ fn prior_credit_rate_totals(
         .collect();
         line_ids.sort();
         line_ids.dedup();
+        if ignored_cns.contains(&cn) {
+            for lid in line_ids {
+                let stored = read_draft_line(facts, reader, lid, TextReadMode::Tolerant, None)?;
+                superseded_rates.insert(stored.tax_rate);
+            }
+            continue;
+        }
         let mut cn_net_by_rate: BTreeMap<Ratio<i128>, Amount<Euro>> = BTreeMap::new();
         for lid in line_ids {
             let stored = read_draft_line(facts, reader, lid, TextReadMode::Tolerant, None)?;
@@ -1433,31 +1448,32 @@ fn prior_credit_rate_totals(
                         .map_err(|e| anyhow::anyhow!("prior credit fallback tax overflow: {e:?}"))?,
                 )?,
             };
-            let entry = prior.entry(rate).or_insert_with(|| {
-                (
-                    Amount::<Euro>::from_minor(0).unwrap(),
-                    Amount::<Euro>::from_minor(0).unwrap(),
-                )
+            let entry = prior.entry(rate).or_insert_with(|| PriorCreditRate {
+                net: Amount::<Euro>::from_minor(0).unwrap(),
+                tax: Amount::<Euro>::from_minor(0).unwrap(),
+                credit_notes: Vec::new(),
             });
-            entry.0 = entry
-                .0
+            entry.net = entry
+                .net
                 .checked_add(net_r)
                 .map_err(|e| anyhow::anyhow!("prior cumulative credit net overflow: {e:?}"))?;
-            entry.1 = entry
-                .1
+            entry.tax = entry
+                .tax
                 .checked_add(tax_r)
                 .map_err(|e| anyhow::anyhow!("prior cumulative credit tax overflow: {e:?}"))?;
+            entry.credit_notes.push(cn);
         }
     }
-    Ok(prior)
+    Ok((prior, superseded_rates))
 }
 
 /// Compute cumulative-rounded per-VAT-rate tax for a new/revised credit note so
-/// splitting credits across partial credit notes or revisions never overcredits
-/// VAT past `round_eur_cents(cumulative_net * rate)`.
+/// splitting credits across partial credit notes or revisions preserves exact
+/// cumulative VAT (`round_eur_cents(cumulative_net * rate)`) across active credits.
 fn compute_cumulative_credit_totals(
     rate_nets: &[(Ratio<i128>, Amount<Euro>)],
-    prior_by_rate: &BTreeMap<Ratio<i128>, (Amount<Euro>, Amount<Euro>)>,
+    prior_by_rate: &BTreeMap<Ratio<i128>, PriorCreditRate>,
+    superseded_rates: &BTreeSet<Ratio<i128>>,
 ) -> Result<(ComputedTotals, BTreeMap<Ratio<i128>, Amount<Euro>>)> {
     let mut this_net_by_rate: BTreeMap<Ratio<i128>, Amount<Euro>> = BTreeMap::new();
     for &(rate, line_net_exact) in rate_nets {
@@ -1470,32 +1486,41 @@ fn compute_cumulative_credit_totals(
             .map_err(|e| anyhow::anyhow!("credit rounded net overflow: {e:?}"))?;
     }
 
-    // Verify rates carried only by remaining prior credit notes were not left overcredited by a revision.
-    for (&rate, &(prev_net, prev_tax)) in prior_by_rate {
-        if !this_net_by_rate.contains_key(&rate) {
+    // Verify rates removed by a credit revision leave remaining active credit notes
+    // at exact cumulative VAT (neither overcredited nor undercredited).
+    for (&rate, prior_rate) in prior_by_rate {
+        if !this_net_by_rate.contains_key(&rate) && superseded_rates.contains(&rate) {
             let expected_tax = round_eur_cents(
-                prev_net
+                prior_rate
+                    .net
                     .checked_mul_ratio(rate)
                     .map_err(|e| anyhow::anyhow!("prior rate cumulative VAT overflow: {e:?}"))?,
             )?;
-            ensure!(
-                prev_tax <= expected_tax,
-                "revising credit note would leave remaining active credit note(s) with more rounded VAT ({}) than cumulative VAT ({}) at {}%; supersede the affected prior credit note(s) together",
-                format_eur_cents(prev_tax)?,
-                format_eur_cents(expected_tax)?,
-                format_percent(rate)
-            );
+            if prior_rate.tax != expected_tax {
+                let affected_hex: Vec<String> =
+                    prior_rate.credit_notes.iter().copied().map(hex).collect();
+                bail!(
+                    "revising credit note would leave remaining active credit note(s) {} with rounded VAT ({}) instead of cumulative VAT ({}) at {}%; supersede those credit note(s) together",
+                    affected_hex.join(", "),
+                    format_eur_cents(prior_rate.tax)?,
+                    format_eur_cents(expected_tax)?,
+                    format_percent(rate)
+                );
+            }
         }
     }
 
     let mut tax_overrides: BTreeMap<Ratio<i128>, Amount<Euro>> = BTreeMap::new();
     for (&rate, &this_net) in &this_net_by_rate {
-        let (prev_net, prev_tax) = prior_by_rate.get(&rate).copied().unwrap_or_else(|| {
-            (
-                Amount::<Euro>::from_minor(0).unwrap(),
-                Amount::<Euro>::from_minor(0).unwrap(),
-            )
-        });
+        let (prev_net, prev_tax, affected_cns): (Amount<Euro>, Amount<Euro>, &[Id]) =
+            match prior_by_rate.get(&rate) {
+                Some(p) => (p.net, p.tax, &p.credit_notes),
+                None => (
+                    Amount::<Euro>::from_minor(0).unwrap(),
+                    Amount::<Euro>::from_minor(0).unwrap(),
+                    &[],
+                ),
+            };
         let cum_net = prev_net
             .checked_add(this_net)
             .map_err(|e| anyhow::anyhow!("cumulative credit net overflow: {e:?}"))?;
@@ -1504,13 +1529,16 @@ fn compute_cumulative_credit_totals(
                 .checked_mul_ratio(rate)
                 .map_err(|e| anyhow::anyhow!("cumulative credit VAT overflow: {e:?}"))?,
         )?;
-        ensure!(
-            cum_tax >= prev_tax,
-            "revising credit note would leave prior active credit note(s) with more rounded VAT ({}) than cumulative VAT ({}) at {}%; supersede the affected prior credit note(s) together",
-            format_eur_cents(prev_tax)?,
-            format_eur_cents(cum_tax)?,
-            format_percent(rate)
-        );
+        if cum_tax < prev_tax {
+            let affected_hex: Vec<String> = affected_cns.iter().copied().map(hex).collect();
+            bail!(
+                "revising credit note would leave prior active credit note(s) {} with more rounded VAT ({}) than cumulative VAT ({}) at {}%; supersede those credit note(s) together",
+                affected_hex.join(", "),
+                format_eur_cents(prev_tax)?,
+                format_eur_cents(cum_tax)?,
+                format_percent(rate)
+            );
+        }
         let delta_tax = cum_tax
             .checked_sub(prev_tax)
             .map_err(|e| anyhow::anyhow!("credit delta VAT overflow: {e:?}"))?;
@@ -2906,7 +2934,7 @@ impl Billing {
                 .iter()
                 .map(|l| (l.tax_rate, l.net_exact))
                 .collect();
-            let prior_by_rate = prior_credit_rate_totals(
+            let (prior_by_rate, superseded_rates) = prior_credit_rate_totals(
                 facts,
                 reader,
                 input.project,
@@ -2914,7 +2942,7 @@ impl Billing {
                 &superseded_cns,
             )?;
             let (totals, per_rate_tax_rounded) =
-                compute_cumulative_credit_totals(&rate_nets, &prior_by_rate)?;
+                compute_cumulative_credit_totals(&rate_nets, &prior_by_rate, &superseded_rates)?;
 
             let cn_id = genid();
             let mut change = entity! { &cn_id @
