@@ -48,6 +48,7 @@ use triblespace::core::metadata;
 use triblespace::core::repo::pile::PileSnapshot;
 use triblespace::prelude::*;
 
+use super::decisions::{decisions_for_space, LeadDecision, LeadKind};
 use super::dossier::format_eur;
 use super::schema::{
     allocation, booking, code, party, project, record, revolver, sales, time, user,
@@ -171,6 +172,10 @@ pub struct PastDueRow {
     pub chaser: String,
     /// Why the row is not definite; empty on definite rows.
     pub uncertain: Vec<String>,
+    /// Recorded per-author billing-lead decisions for private scratch inspection (no Agreed label).
+    pub recorded_decisions: Vec<LeadDecision>,
+    /// Explicit conflict/malformed diagnostic on this lead's recorded decisions, if any.
+    pub decision_disagreement: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -187,6 +192,10 @@ pub struct OfferRow {
     pub document_owner: Vec<String>,
     pub chaser: String,
     pub uncertain: Vec<String>,
+    /// Recorded per-author billing-lead decisions for private scratch inspection (no Agreed label).
+    pub recorded_decisions: Vec<LeadDecision>,
+    /// Explicit conflict/malformed diagnostic on this lead's recorded decisions, if any.
+    pub decision_disagreement: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -204,7 +213,9 @@ pub struct WorkRow {
     pub sales_total_eur: Vec<String>,
     pub invoices: usize,
     pub credit_notes: usize,
-    /// Invoices minus credit notes; absent when any amount is unknown.
+    /// Invoices or credit notes on this project that are forked or have ambiguous doctype/project.
+    pub uncertain_invoices: usize,
+    /// Invoices minus credit notes; absent when any amount is unknown or any invoice is forked.
     pub invoiced_gross_eur: Option<String>,
     pub invoiced_net_eur: Option<String>,
     /// Summe Verkauf minus invoiced net, on definite rows with a single f_23.
@@ -213,6 +224,10 @@ pub struct WorkRow {
     pub document_owner: Vec<String>,
     pub chaser: String,
     pub uncertain: Vec<String>,
+    /// Recorded per-author billing-lead decisions for private scratch inspection (no Agreed label).
+    pub recorded_decisions: Vec<LeadDecision>,
+    /// Explicit conflict/malformed diagnostic on this lead's recorded decisions, if any.
+    pub decision_disagreement: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -245,6 +260,8 @@ pub struct BillingLists {
     pub work_forked_or_unknown: Vec<WorkRow>,
     pub sales_total_above_invoiced_net: Vec<WorkRow>,
     pub above_net_forked_or_unknown: Vec<WorkRow>,
+    /// Diagnostics emitted while reading billing-lead decision records.
+    pub decision_diagnostics: Vec<String>,
 }
 
 /// Validate an `--as-of` day as a real calendar `YYYY-MM-DD`.
@@ -951,6 +968,8 @@ pub fn billing_lists(
                 .collect(),
             chaser: UNASSIGNED.to_owned(),
             uncertain,
+            recorded_decisions: Vec::new(),
+            decision_disagreement: None,
         };
         if row.uncertain.is_empty() {
             past_due.push((row, open));
@@ -1085,6 +1104,8 @@ pub fn billing_lists(
                 document_owner: owners(),
                 chaser: UNASSIGNED.to_owned(),
                 uncertain,
+                recorded_decisions: Vec::new(),
+                decision_disagreement: None,
             };
             if offers_definite {
                 offers_rows.push((row, amount));
@@ -1118,6 +1139,7 @@ pub fn billing_lists(
             sales_total_eur: fmt_all(&sales_total),
             invoices: sure_invoices.len(),
             credit_notes: sure_credits.len(),
+            uncertain_invoices: 0,
             invoiced_gross_eur: gross.map(format_eur),
             invoiced_net_eur: net.map(format_eur),
             remaining_eur: remaining.map(format_eur),
@@ -1125,6 +1147,8 @@ pub fn billing_lists(
             document_owner: owners(),
             chaser: UNASSIGNED.to_owned(),
             uncertain,
+            recorded_decisions: Vec::new(),
+            decision_disagreement: None,
         };
 
         let no_invoice_definite = project_sure
@@ -1223,6 +1247,7 @@ pub fn billing_lists(
         work_forked_or_unknown: work_unsure,
         sales_total_above_invoiced_net,
         above_net_forked_or_unknown: above_unsure,
+        decision_diagnostics: Vec::new(),
     })
 }
 
@@ -2242,8 +2267,8 @@ mod tests {
             "285",
             "RE-901",
             "900",
-            "0",
-            "0",
+            "\\N",
+            "\\N",
             "0",
             "2026-07-01",
             "2026-06-01",
@@ -2373,7 +2398,7 @@ mod tests {
             "l_264_9",
             &[
                 alloc("1000", "1", "20000", "920"),
-                alloc("1000", "2", "0", "921"),
+                alloc("1000", "2", "\\N", "921"),
                 alloc("1000", "3", "20000", "922"),
             ],
         );
@@ -2382,7 +2407,7 @@ mod tests {
             "l_264_9",
             &[
                 alloc("1000", "1", "40000", "920"),
-                alloc("1000", "2", "0", "921"),
+                alloc("1000", "2", "\\N", "921"),
                 alloc("1000", "3", "40000", "923"),
             ],
         );
@@ -2746,6 +2771,405 @@ mod tests {
             part,
             vec![("P-960".to_owned(), Some("300.00 EUR".to_owned()))],
             "credit notes reduce invoiced net"
+        );
+    }
+
+    #[test]
+    fn absent_f17_is_listed_as_unknown_while_recorded_zero_is_settled() {
+        let f = Fixture::new();
+        base(&f);
+        f.table(
+            "l_259",
+            &[project("700", "P-700", "2026-05-01", "", "", "1")],
+        );
+        f.table(
+            "l_261",
+            &[
+                // Settled past-due invoice with recorded f_17 = 0.00 EUR -> skipped.
+                doc_row(
+                    "701",
+                    "285",
+                    "RE-701-ZERO",
+                    "700",
+                    "100000",
+                    "119000",
+                    "0",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
+                // Past-due invoice with SQL NULL f_17 -> unknown, must be listed in past_due_forked_or_unknown.
+                doc_row(
+                    "702",
+                    "285",
+                    "RE-702-NULL",
+                    "700",
+                    "100000",
+                    "119000",
+                    "\\N",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
+                // Future-due invoice with SQL NULL f_17 -> not past due yet, skipped.
+                doc_row(
+                    "703",
+                    "285",
+                    "RE-703-FUTURE",
+                    "700",
+                    "100000",
+                    "119000",
+                    "\\N",
+                    "2026-09-01",
+                    "2026-08-01",
+                ),
+            ],
+        );
+        f.ingest();
+        let l = read(&f);
+        assert!(l.past_due_with_balance.is_empty());
+        assert_eq!(
+            l.past_due_forked_or_unknown.len(),
+            1,
+            "absent f_17 on past-due invoice must appear in past_due_forked_or_unknown"
+        );
+        assert_eq!(
+            l.past_due_forked_or_unknown[0].invoice.observations[0].number,
+            vec!["RE-702-NULL".to_owned()]
+        );
+        assert!(
+            l.past_due_forked_or_unknown[0]
+                .uncertain
+                .iter()
+                .any(|u| u.contains("f_17") || u.contains("outstanding")),
+            "uncertain reason must name missing outstanding balance: {:?}",
+            l.past_due_forked_or_unknown[0].uncertain
+        );
+    }
+
+    #[test]
+    fn credit_only_project_never_enters_sales_above_invoiced_net() {
+        let f = Fixture::new();
+        base(&f);
+        f.table(
+            "l_259",
+            &[project("710", "P-710-CREDIT-ONLY", "2026-05-01", "2026-07-01", "1000000", "1")],
+        );
+        f.table(
+            "l_261",
+            &[doc_row(
+                "711",
+                "286",
+                "GS-711",
+                "710",
+                "200000",
+                "238000",
+                "0",
+                "0002-11-30",
+                "2026-07-05",
+            )],
+        );
+        f.ingest();
+        let l = read(&f);
+        assert_eq!(
+            l.work_without_invoice.len(),
+            1,
+            "credit-only project with work/delivery stays in work_without_invoice"
+        );
+        assert!(
+            l.sales_total_above_invoiced_net.is_empty() && l.above_net_forked_or_unknown.is_empty(),
+            "credit-only project with zero invoices must never enter sales_total_above_invoiced_net"
+        );
+    }
+
+    #[test]
+    fn mixed_definite_and_forked_offers_stay_out_of_definite_subtotal() {
+        let f = Fixture::new();
+        base(&f);
+        f.table(
+            "l_259",
+            &[project("720", "P-720-MIXED-OFFER", "2026-05-01", "", "", "1")],
+        );
+        let offer_definite = doc_row(
+            "721",
+            "281",
+            "AN-721",
+            "720",
+            "1000000",
+            "1190000",
+            "0",
+            "0002-11-30",
+            "2026-06-01",
+        );
+        f.table(
+            "l_261",
+            &[
+                offer_definite.clone(),
+                doc_row(
+                    "722",
+                    "281",
+                    "AN-722",
+                    "720",
+                    "500000",
+                    "595000",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-10",
+                ),
+            ],
+        );
+        f.ingest();
+        f.table(
+            "l_261",
+            &[
+                offer_definite,
+                doc_row(
+                    "722",
+                    "281",
+                    "AN-722",
+                    "720",
+                    "750000",
+                    "892500",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-10",
+                ),
+            ],
+        );
+        f.ingest();
+        let l = read(&f);
+        assert!(
+            l.offer_without_invoice.is_empty(),
+            "project with one definite + one forked offer must not be reported as definite"
+        );
+        assert_eq!(l.offer_total.rows, 0);
+        assert_eq!(l.offer_total.total_eur, "0.00 EUR");
+        assert_eq!(l.offer_forked_or_unknown.len(), 1);
+        assert_eq!(l.offer_forked_or_unknown[0].offered_gross_eur, None);
+        assert!(
+            l.offer_forked_or_unknown[0]
+                .uncertain
+                .iter()
+                .any(|u| u.contains("AN-722")),
+            "forked offer must be named in uncertain reasons: {:?}",
+            l.offer_forked_or_unknown[0].uncertain
+        );
+    }
+
+    #[test]
+    fn sole_forked_invoice_does_not_report_zero_invoices_or_zero_eur() {
+        let f = Fixture::new();
+        base(&f);
+        f.table(
+            "l_259",
+            &[project("730", "P-730-SOLE-FORK", "2026-05-01", "2026-07-01", "1000000", "2")],
+        );
+        f.table(
+            "l_261",
+            &[doc_row(
+                "731",
+                "285",
+                "RE-731",
+                "730",
+                "400000",
+                "476000",
+                "0",
+                "2026-07-20",
+                "2026-07-05",
+            )],
+        );
+        f.ingest();
+        f.table(
+            "l_261",
+            &[doc_row(
+                "731",
+                "285",
+                "RE-731",
+                "730",
+                "800000",
+                "952000",
+                "0",
+                "2026-07-20",
+                "2026-07-05",
+            )],
+        );
+        f.ingest();
+        let l = read(&f);
+        assert_eq!(l.above_net_forked_or_unknown.len(), 1);
+        let row = &l.above_net_forked_or_unknown[0];
+        assert_eq!(
+            row.invoiced_net_eur, None,
+            "sole forked invoice must not display as 0.00 EUR invoiced net"
+        );
+        assert_eq!(
+            row.invoiced_gross_eur, None,
+            "sole forked invoice must not display as 0.00 EUR invoiced gross"
+        );
+        assert_eq!(
+            row.uncertain_invoices, 1,
+            "sole forked invoice must be counted in uncertain_invoices"
+        );
+        let text = format_billing_lists(&l, 0);
+        assert!(text.contains("unknown") && text.contains("1 forked/unknown"));
+    }
+
+    #[test]
+    fn billing_lists_surface_recorded_decisions_and_conflicts_without_agreed_label() {
+        use crate::revolver::decisions::{decide, DecisionRequest, Verdict};
+
+        let f = Fixture::new();
+        base(&f);
+        f.table(
+            "l_259",
+            &[
+                project("740", "P-740-INV", "2026-05-01", "", "", "1"),
+                project("741", "P-741-OFFER", "2026-05-01", "", "", "1"),
+                project("742", "P-742-WORK", "2026-05-01", "2026-07-01", "500000", "1"),
+            ],
+        );
+        f.table(
+            "l_261",
+            &[
+                doc_row(
+                    "745",
+                    "285",
+                    "RE-745",
+                    "740",
+                    "100000",
+                    "119000",
+                    "119000",
+                    "2026-07-01",
+                    "2026-06-01",
+                ),
+                doc_row(
+                    "746",
+                    "281",
+                    "AN-746",
+                    "741",
+                    "200000",
+                    "238000",
+                    "0",
+                    "0002-11-30",
+                    "2026-06-05",
+                ),
+            ],
+        );
+        f.ingest();
+
+        // Initially all leads are unreviewed.
+        let before = read(&f);
+        assert_eq!(before.past_due_with_balance.len(), 1);
+        assert!(before.past_due_with_balance[0].recorded_decisions.is_empty());
+        assert!(before.offer_without_invoice[0].recorded_decisions.is_empty());
+        assert!(before.work_without_invoice[0].recorded_decisions.is_empty());
+        assert!(format_billing_lists(&before, 0).contains("decisions: unreviewed"));
+
+        let inv_anchor = Id::from_hex(&before.past_due_with_balance[0].invoice.anchor).unwrap();
+        let offer_proj_anchor = Id::from_hex(&before.offer_without_invoice[0].project.anchor).unwrap();
+        let work_proj_anchor = Id::from_hex(&before.work_without_invoice[0].project.anchor).unwrap();
+
+        let ts = |s: &str| parse_timestamp(s).unwrap();
+        // Single-author decision on invoice.
+        decide(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &DecisionRequest {
+                subject: inv_anchor,
+                kind: LeadKind::Invoice,
+                verdict: Verdict::PaidElsewhere,
+                confirmed_outstanding: None,
+                author: "Marcel".to_owned(),
+                author_id: None,
+                informant: None,
+                basis: "checked DATEV".to_owned(),
+                decided_at: ts("2026-08-14 09:00:00"),
+            },
+        )
+        .unwrap();
+        // Offer decision with informant.
+        decide(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &DecisionRequest {
+                subject: offer_proj_anchor,
+                kind: LeadKind::Offer,
+                verdict: Verdict::Dropped,
+                confirmed_outstanding: None,
+                author: "liora-gpt".to_owned(),
+                author_id: None,
+                informant: Some("Anna".to_owned()),
+                basis: "asked Anna on Teams".to_owned(),
+                decided_at: ts("2026-08-14 09:05:00"),
+            },
+        )
+        .unwrap();
+        // Conflicting decisions on work project.
+        decide(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &DecisionRequest {
+                subject: work_proj_anchor,
+                kind: LeadKind::Work,
+                verdict: Verdict::StillToInvoice,
+                confirmed_outstanding: None,
+                author: "Marcel".to_owned(),
+                author_id: None,
+                informant: None,
+                basis: "hours still billable".to_owned(),
+                decided_at: ts("2026-08-14 09:10:00"),
+            },
+        )
+        .unwrap();
+        decide(
+            &f.pile,
+            Some(&f.key),
+            f.collection,
+            &DecisionRequest {
+                subject: work_proj_anchor,
+                kind: LeadKind::Work,
+                verdict: Verdict::IntentionallyUnbilled,
+                confirmed_outstanding: None,
+                author: "Michaela".to_owned(),
+                author_id: None,
+                informant: None,
+                basis: "goodwill waiver".to_owned(),
+                decided_at: ts("2026-08-14 09:15:00"),
+            },
+        )
+        .unwrap();
+
+        let after = read(&f);
+        // Leads stay visible; decisions never hide rows.
+        assert_eq!(after.past_due_with_balance.len(), 1);
+        assert_eq!(after.past_due_with_balance[0].recorded_decisions.len(), 1);
+        assert_eq!(
+            after.past_due_with_balance[0].recorded_decisions[0].verdict,
+            Verdict::PaidElsewhere
+        );
+        assert_eq!(after.past_due_with_balance[0].decision_disagreement, None);
+
+        assert_eq!(after.offer_without_invoice.len(), 1);
+        assert_eq!(after.offer_without_invoice[0].recorded_decisions.len(), 1);
+        assert_eq!(
+            after.offer_without_invoice[0].recorded_decisions[0].informants,
+            vec!["Anna".to_owned()]
+        );
+
+        assert_eq!(after.work_without_invoice.len(), 1);
+        assert_eq!(after.work_without_invoice[0].recorded_decisions.len(), 2);
+        assert_eq!(
+            after.work_without_invoice[0].decision_disagreement.as_deref(),
+            Some("verdicts differ")
+        );
+
+        let text = format_billing_lists(&after, 0);
+        assert!(text.contains("paid-elsewhere"));
+        assert!(text.contains("asked Anna on Teams"));
+        assert!(text.contains("decision conflict: verdicts differ"));
+        assert!(
+            !text.to_ascii_lowercase().contains("agreed"),
+            "private scratch billing list must not emit an Agreed label:\n{text}"
         );
     }
 }
