@@ -86,8 +86,76 @@ fn legacy(path: &Path, key: &Option<LoadedKey>) -> Result<()> {
 /// Read the layout of the node key directory holding `key` (`self.key`).
 /// Nothing is written, created or moved.
 pub fn classify(key: &Path) -> Result<KeyLayout> {
-    let _ = (load, legacy, sibling, SCHEME_ML_DSA_44, NEXT_NAME, RETIRED_NAME, key);
-    Ok(KeyLayout::Unswitched) // red stub
+    let retained_path = sibling(key, RETIRED_NAME);
+    let next_path = sibling(key, NEXT_NAME);
+    let active = load(key)?;
+    let retained = load(&retained_path)?;
+    let next = load(&next_path)?;
+    let interrupted = |content: &Path, state: &str| KeyLayout::Interrupted {
+        content: content.to_owned(),
+        state: state.to_owned(),
+    };
+    match (&active, &retained, &next) {
+        (Some(LoadedKey::Legacy(_)), None, None) => Ok(KeyLayout::Unswitched),
+        (Some(LoadedKey::Legacy(_)), _, _) => Ok(interrupted(
+            key,
+            &format!(
+                "{} is still the legacy Ed25519 key, beside {}",
+                key.display(),
+                if retained.is_some() {
+                    RETIRED_NAME
+                } else {
+                    NEXT_NAME
+                }
+            ),
+        )),
+        (None, Some(_), Some(_)) => {
+            legacy(&retained_path, &retained)?;
+            Ok(interrupted(
+                &retained_path,
+                &format!("{} is absent between the two moves", key.display()),
+            ))
+        }
+        (Some(LoadedKey::Typed(signer)), _, _) if signer.scheme() == SCHEME_ML_DSA_44 => {
+            match (&retained, &next) {
+                (Some(_), None) => {
+                    legacy(&retained_path, &retained)?;
+                    Ok(KeyLayout::Switched {
+                        retained: retained_path,
+                    })
+                }
+                (Some(_), Some(_)) => {
+                    legacy(&retained_path, &retained)?;
+                    Ok(interrupted(
+                        &retained_path,
+                        &format!("{} is still present", next_path.display()),
+                    ))
+                }
+                (None, _) => bail!(
+                    "{} is a typed ML-DSA-44 key, and no retained legacy Ed25519 key {} is beside \
+                     it: the app's legacy content path (node pile commits, workspace and \
+                     delivery writes) depends on that key until the keyed writer exists. \
+                     Nothing was generated or substituted; restore the retained key, or \
+                     provision the node through {SWITCH}",
+                    key.display(),
+                    retained_path.display()
+                ),
+            }
+        }
+        (Some(LoadedKey::Typed(_)), _, _) => bail!(
+            "{} is a typed key of a scheme a node does not run as; refused, nothing was changed",
+            key.display()
+        ),
+        (None, _, _) => bail!(
+            "node key {} is absent{}; refused, nothing was created",
+            key.display(),
+            if retained.is_some() || next.is_some() {
+                " and the switch's other names do not form a known state"
+            } else {
+                ""
+            }
+        ),
+    }
 }
 
 /// The legacy Ed25519 key file that signs the node's pile content, for any
@@ -97,9 +165,34 @@ pub fn content_key(key: &Path) -> Result<PathBuf> {
 }
 
 /// The /38 endpoint identity and keyed sync authority of a switched node.
+///
+/// An unswitched node is refused with the endpoint loader's own diagnostic,
+/// which names [`SWITCH`]; an interrupted switch is refused naming what is
+/// left to do. The retained Ed25519 key is never returned as an authority.
 pub fn sync_identity(key: &Path) -> Result<(iroh_base::MlDsa44SecretKey, SyncAuthority)> {
-    let _ = key;
-    bail!("red stub")
+    match classify(key)? {
+        KeyLayout::Switched { .. } => {}
+        KeyLayout::Unswitched => {
+            // The loader refuses the legacy key with the candidate's
+            // diagnostic naming the switch.
+            triblespace_net::identity::load_endpoint_identity(key)?;
+            unreachable!("an untyped legacy key is never an endpoint identity");
+        }
+        KeyLayout::Interrupted { state, .. } => bail!(
+            "the key switch beside {} is unfinished ({state}): /38 sync starts only once \
+             `{SWITCH} run` has finished it or it was rolled back. Resident work continues \
+             with the legacy Ed25519 key",
+            key.display()
+        ),
+    }
+    let LoadedKey::Typed(signer) = signing_key_file::load_any(key)? else {
+        bail!("{} changed while it was read", key.display());
+    };
+    let authority = SyncAuthority::keyed(&signer.public_key())
+        .map_err(|error| anyhow!("{}: no keyed sync authority: {error}", key.display()))?;
+    let identity =
+        triblespace_net::identity::endpoint_identity_of_loaded(key, LoadedKey::Typed(signer))?;
+    Ok((identity, authority))
 }
 
 #[cfg(test)]
