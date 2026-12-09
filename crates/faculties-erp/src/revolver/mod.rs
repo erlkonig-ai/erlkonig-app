@@ -7203,6 +7203,9 @@ mod tests {
         assert!(parse_timestamp("2026-12-08 10:00:00+25:00").is_err());
         assert!(parse_timestamp("2026-12-08 10:00:00Zextra").is_err());
         assert!(parse_timestamp("2026-12-08 10:00:00+01foo").is_err());
+        // Multi-byte UTF-8 in a 4-byte suffix must return Err rather than panicking on slice boundary.
+        assert!(parse_timestamp("2026-12-08 10:00:00+€1").is_err());
+        assert!(parse_timestamp("2026-12-08 10:00:00+0€").is_err());
     }
 
     fn content_digest(facts: &TribleSet, head: Id) -> Id {

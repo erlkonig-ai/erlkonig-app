@@ -1939,9 +1939,103 @@ mod tests {
             reason.contains("unspecified") && reason.contains("balance-confirmed-outstanding"),
             "unexpected disagreement_reason: {reason}"
         );
+        assert!(
+            !reason.contains("some authors"),
+            "reason phrasing should stay accurate for single-author forks too: {reason}"
+        );
         let rendered = format_decisions_report(&report);
         assert!(rendered.contains("balance-confirmed-outstanding"));
         assert!(rendered.contains("unspecified"));
+    }
+
+    #[test]
+    fn historical_superseded_malformed_decision_does_not_clear_valid_successor_and_namesakes_show_ids() {
+        let f = Fixture::new();
+        let project = genid().id;
+        let namesake_project = genid().id;
+
+        // 1. Monday A (t=10) is validly superseded by same-author Tuesday B (t=20).
+        let mon = f
+            .decide(&req(
+                project,
+                LeadKind::Work,
+                Verdict::StillToInvoice,
+                "Marcel",
+                "Monday check",
+                10,
+            ))
+            .unwrap();
+        let mon_id = Id::from_hex(&mon.decision_id).unwrap();
+        let tue = f
+            .decide(&req(
+                project,
+                LeadKind::Work,
+                Verdict::IntentionallyUnbilled,
+                "Marcel",
+                "Tuesday waiver",
+                20,
+            ))
+            .unwrap();
+        assert_eq!(tue.superseded_same_author, vec![mon.decision_id.clone()]);
+
+        // Later historical A acquires a conflicting verdict (preserving subject, kind, author).
+        {
+            let signer = load_signer(&f.pile, Some(&f.key)).unwrap();
+            let mut pile = open_pile_strict(&f.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, f.collection, &signer, true).unwrap();
+            let mut frag = Fragment::empty();
+            frag += entity! {
+                ExclusiveId::force_ref(&mon_id) @
+                attrs::verdict: VERDICT_INTENTIONALLY_UNBILLED,
+            };
+            pile.commit(collection, &signer, frag).unwrap();
+            pile.close().unwrap();
+        }
+
+        let report = f.report();
+        assert!(
+            !report.diagnostics.is_empty(),
+            "malformed historical A still surfaces in diagnostics"
+        );
+        let review = report.review_for(project, LeadKind::Work);
+        assert_eq!(
+            review.status,
+            LeadStatus::Agreed,
+            "malformed superseded historical A must not clear valid successor B's Agreed verdict"
+        );
+        assert_eq!(review.agreed_verdict, Some(Verdict::IntentionallyUnbilled));
+        assert_eq!(review.latest_by_author.len(), 1);
+        assert_eq!(review.latest_by_author[0].decision_id, tue.decision_id);
+
+        // 2. Namesakes with distinct author_ids show their author IDs in formatted text output.
+        let alex_a = genid().id;
+        let alex_b = genid().id;
+        let mut ra = req(
+            namesake_project,
+            LeadKind::Work,
+            Verdict::StillToInvoice,
+            "Alex",
+            "A",
+            10,
+        );
+        ra.author_id = Some(alex_a);
+        let mut rb = req(
+            namesake_project,
+            LeadKind::Work,
+            Verdict::IntentionallyUnbilled,
+            "Alex",
+            "B",
+            20,
+        );
+        rb.author_id = Some(alex_b);
+        f.decide(&ra).unwrap();
+        f.decide(&rb).unwrap();
+        let text = format_decisions_report(&f.report());
+        assert!(
+            text.contains(&format!("{alex_a:X}")) && text.contains(&format!("{alex_b:X}")),
+            "text report must include author IDs when present so namesakes are distinguishable:\n{text}"
+        );
     }
 
     #[test]
