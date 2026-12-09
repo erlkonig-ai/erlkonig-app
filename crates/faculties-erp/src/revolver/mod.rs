@@ -416,6 +416,9 @@ fn parse_utc_offset_seconds(tz: &str) -> Result<i64> {
         Some(b'-') => (-1i64, &tz[1..]),
         _ => bail!("invalid timezone offset {tz:?}"),
     };
+    if !rest.is_ascii() {
+        bail!("invalid timezone offset {tz:?}");
+    }
     let (hours_str, mins_str) = if let Some((h, m)) = rest.split_once(':') {
         if h.len() != 2 || m.len() != 2 {
             bail!("invalid timezone offset {tz:?}");
@@ -7202,6 +7205,8 @@ mod tests {
         assert!(parse_timestamp("2026-12-08 10:00:00+25:00").is_err());
         assert!(parse_timestamp("2026-12-08 10:00:00Zextra").is_err());
         assert!(parse_timestamp("2026-12-08 10:00:00+01foo").is_err());
+        assert!(parse_timestamp("2026-12-08 10:00:00+€1").is_err());
+        assert!(parse_timestamp("2026-12-08 10:00:00+0€").is_err());
     }
 
     fn content_digest(facts: &TribleSet, head: Id) -> Id {
