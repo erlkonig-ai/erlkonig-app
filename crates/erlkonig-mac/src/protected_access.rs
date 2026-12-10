@@ -88,6 +88,17 @@ pub(crate) fn bounded_label(text: &str) -> String {
 #[allow(dead_code)]
 mod enclave {
     use super::*;
+    use erlkonig_core::protected_access::{AccessResult, ProtectedPrompt, Purpose};
+
+    fn action(purpose: &Purpose) -> &'static str {
+        match purpose {
+            Purpose::Get => "Read secret",
+            Purpose::OpenFacts => "Open secret item",
+            Purpose::Inspect => "Inspect secret item",
+            Purpose::Totp { .. } => "Generate verification code",
+            Purpose::ExportText { .. } | Purpose::ExportBytes { .. } => "Export secret field",
+        }
+    }
     use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
     use objc2_local_authentication::{LAAccessControlOperation, LAContext, LAPolicy};
     use objc2_security::*;

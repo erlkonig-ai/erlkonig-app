@@ -94,7 +94,7 @@ def main():
         lines.append("source-provenance git-tracked-and-registry")
         for name in sorted(names):
             root = repo if name == "erlkonig-app" else repo.parent / name
-            if name == "soma":
+            if name == "soma" and not (root / ".git").exists():
                 item = next(item for item in json.loads((repo / "ci/source-inputs.json").read_text())["siblings"]
                             if item["path"] == name)
                 soma_input.verify(root, item)
