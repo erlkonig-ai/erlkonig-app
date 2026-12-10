@@ -678,6 +678,7 @@ fn local_entry_empty_save_returns_fixed_error_and_publishes_nothing() {
                     Zeroizing::new(value.into()),
                 ),
                 EntryKind::Secret => EntryValue::secret(Zeroizing::new(value.into())),
+                EntryKind::Request => unreachable!(),
             }));
         });
         let mut args = local_entry_args(&workspace);
@@ -2521,4 +2522,258 @@ fn erp_revolver_pilot_project_quote_time_to_invoice_draft_and_isolation() {
             }),
         )
         .is_err());
+}
+
+fn read_item_labeled_texts(
+    secrets: &faculties::secrets::Secrets,
+    id: Id,
+) -> BTreeSet<(String, String)> {
+    use faculties::secrets::item::PrivateText;
+    use faculties::secrets::schema::{field_text, private_name};
+    use triblespace::prelude::{View, blobencodings::UTF8String, find, pattern};
+
+    let bodies = secrets.open_item(id).unwrap();
+    assert_eq!(bodies.len(), 1);
+    let body = bodies[0];
+    let facts = secrets.open_item_body(id, body).unwrap();
+    find!(
+        (label_handle: PrivateText, value_handle: PrivateText),
+        pattern!(&facts, [{ _?field @ private_name: ?label_handle, field_text: ?value_handle }])
+    )
+    .map(|(label_h, value_h)| {
+        let label = secrets
+            .open_item_child::<UTF8String>(id, body, label_h)
+            .unwrap()
+            .try_from_blob::<View<str>>()
+            .unwrap()
+            .as_ref()
+            .to_owned();
+        let value = secrets
+            .open_item_child::<UTF8String>(id, body, value_h)
+            .unwrap()
+            .try_from_blob::<View<str>>()
+            .unwrap()
+            .as_ref()
+            .to_owned();
+        (label, value)
+    })
+    .collect()
+}
+
+#[test]
+fn local_entry_with_added_fields_saves_one_structured_item() {
+    use crate::secret_entry::{AddedEntryField, EntryValue};
+    use faculties::secrets::request::FieldKind;
+    use zeroize::Zeroizing;
+
+    let mut f = Fixture::new();
+    let workspace = f.workspace("Added fields fixture");
+    let bridge = SecretEntry::default();
+    f.dispatch.secret_entry = Some(bridge.clone());
+
+    let worker_bridge = bridge.clone();
+    let worker = std::thread::spawn(move || {
+        let prompt = take_local_prompt(&worker_bridge);
+        assert_eq!(prompt.request.kind, EntryKind::Secret);
+        prompt.answer(EntryAnswer::Submit(
+            EntryValue::secret(Zeroizing::new("tok_primary_999".into())).with_added_fields(vec![
+                AddedEntryField {
+                    name: "Region".into(),
+                    kind: FieldKind::CustomText,
+                    value: Zeroizing::new("fsn1".into()),
+                },
+                AddedEntryField {
+                    name: "Secondary key".into(),
+                    kind: FieldKind::CustomSecret,
+                    value: Zeroizing::new("sec_backup_777".into()),
+                },
+            ]),
+        ));
+    });
+
+    let mut args = local_entry_args(&workspace);
+    args["kind"] = json!("secret");
+    let response = f.call(ENTER_LOCAL.name, args).unwrap();
+    assert!(!response.contains("tok_primary_999"));
+    assert!(!response.contains("sec_backup_777"));
+    let response: Value = serde_json::from_str(&response).unwrap();
+    worker.join().unwrap();
+    assert_eq!(response["status"], "saved");
+
+    let id = Id::from_hex(response["secret"].as_str().unwrap()).unwrap();
+    let storage = f.dispatch.owners.borrow()[&workspace.id].storage.clone();
+    let secrets = faculties::secrets::Secrets::with_storage(storage);
+    let texts = read_item_labeled_texts(&secrets, id);
+    let expected: BTreeSet<(String, String)> = [
+        ("fixture login".to_owned(), "tok_primary_999".to_owned()),
+        ("Region".to_owned(), "fsn1".to_owned()),
+        ("Secondary key".to_owned(), "sec_backup_777".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(texts, expected);
+}
+
+#[test]
+fn local_fulfil_request_handles_cancel_save_idempotency_and_decline() {
+    use crate::secret_entry::{AddedEntryField, EntryValue, ProvidedEntryField};
+    use faculties::secrets::request::{FieldKind, RequestedField};
+    use zeroize::Zeroizing;
+
+    let mut f = Fixture::new();
+    let workspace = f.workspace("Typed request fixture");
+    let ws = format!("{:X}", workspace.id);
+    let bridge = SecretEntry::default();
+    f.dispatch.secret_entry = Some(bridge.clone());
+
+    let requester = triblespace::core::id::fucid().forget();
+    let recipient = triblespace::core::id::fucid().forget();
+
+    // Prime the workspace owner so we can declare two typed requests directly.
+    let _ = f.call("secrets_list", json!({"workspace": ws})).unwrap();
+    let storage = f.dispatch.owners.borrow()[&workspace.id].storage.clone();
+    let secrets = faculties::secrets::Secrets::with_storage(storage);
+    let req_save = secrets
+        .request_declare(
+            "Hetzner Cloud API",
+            "Create DNS records for relay.erlkonig.ai",
+            requester,
+            recipient,
+            &[
+                RequestedField {
+                    name: "API token",
+                    kind: FieldKind::CustomSecret,
+                    required: true,
+                },
+                RequestedField {
+                    name: "Project",
+                    kind: FieldKind::CustomText,
+                    required: false,
+                },
+            ],
+        )
+        .unwrap();
+    let req_decline = secrets
+        .request_declare(
+            "Unused service key",
+            "Should be declined cleanly",
+            requester,
+            recipient,
+            &[RequestedField {
+                name: "Key",
+                kind: FieldKind::CustomSecret,
+                required: true,
+            }],
+        )
+        .unwrap();
+
+    // 1. Cancel leaves the request pending.
+    {
+        let wb = bridge.clone();
+        let worker = std::thread::spawn(move || {
+            let prompt = take_local_prompt(&wb);
+            assert_eq!(prompt.request.kind, EntryKind::Request);
+            assert_eq!(prompt.request.name, "Hetzner Cloud API");
+            assert_eq!(
+                prompt.request.reason.as_deref(),
+                Some("Create DNS records for relay.erlkonig.ai")
+            );
+            assert_eq!(prompt.request.request_fields.len(), 2);
+            prompt.answer(EntryAnswer::Cancelled);
+        });
+        let resp: Value = serde_json::from_str(
+            &f.call(
+                FULFIL_REQUEST_LOCAL.name,
+                json!({"workspace": ws, "request": format!("{req_save:X}")}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        worker.join().unwrap();
+        assert_eq!(resp["status"], "cancelled");
+        assert_eq!(secrets.requests_pending(recipient).unwrap().len(), 2);
+    }
+
+    // 2. Save fulfils the request with requested + person-added fields.
+    {
+        let wb = bridge.clone();
+        let worker = std::thread::spawn(move || {
+            let prompt = take_local_prompt(&wb);
+            let token_field = prompt.request.request_fields[0].id;
+            prompt.answer(EntryAnswer::Submit(EntryValue::request(
+                vec![ProvidedEntryField {
+                    field: token_field,
+                    value: Zeroizing::new("hetzner_secret_abc".into()),
+                }],
+                vec![AddedEntryField {
+                    name: "Account email".into(),
+                    kind: FieldKind::CustomText,
+                    value: Zeroizing::new("ops@example.test".into()),
+                }],
+            )));
+        });
+        let raw = f
+            .call(
+                FULFIL_REQUEST_LOCAL.name,
+                json!({"workspace": ws, "request": format!("{req_save:X}")}),
+            )
+            .unwrap();
+        assert!(!raw.contains("hetzner_secret_abc"));
+        assert!(!raw.contains("ops@example.test"));
+        let resp: Value = serde_json::from_str(&raw).unwrap();
+        worker.join().unwrap();
+        assert_eq!(resp["status"], "saved");
+        assert_eq!(resp["reused"], false);
+        let item_id = Id::from_hex(resp["items"][0].as_str().unwrap()).unwrap();
+        let texts = read_item_labeled_texts(&secrets, item_id);
+        let expected: BTreeSet<(String, String)> = [
+            ("API token".to_owned(), "hetzner_secret_abc".to_owned()),
+            ("Account email".to_owned(), "ops@example.test".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(texts, expected);
+    }
+
+    // 3. Repeating on an already-fulfilled request returns already_fulfilled without prompting.
+    let already: Value = serde_json::from_str(
+        &f.call(
+            FULFIL_REQUEST_LOCAL.name,
+            json!({"workspace": ws, "request": format!("{req_save:X}")}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(already["status"], "already_fulfilled");
+    assert!(bridge.take_prompt().is_none());
+
+    // 4. Declining records a durable decline; repeat returns already_declined without prompting.
+    {
+        let wb = bridge.clone();
+        let worker = std::thread::spawn(move || {
+            let prompt = take_local_prompt(&wb);
+            assert_eq!(prompt.request.request_id, Some(req_decline));
+            prompt.answer(EntryAnswer::Declined);
+        });
+        let resp: Value = serde_json::from_str(
+            &f.call(
+                FULFIL_REQUEST_LOCAL.name,
+                json!({"workspace": ws, "request": format!("{req_decline:X}")}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        worker.join().unwrap();
+        assert_eq!(resp["status"], "declined");
+    }
+    let already_declined: Value = serde_json::from_str(
+        &f.call(
+            FULFIL_REQUEST_LOCAL.name,
+            json!({"workspace": ws, "request": format!("{req_decline:X}")}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(already_declined["status"], "already_declined");
+    assert!(secrets.requests_pending(recipient).unwrap().is_empty());
 }

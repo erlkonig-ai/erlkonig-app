@@ -1,0 +1,1112 @@
+//! Platform-neutral egui/Lissajous local Secrets entry window.
+//!
+//! Replaces platform-specific modal alerts with one shared Lissajous card
+//! running on the existing main-thread `winit` event loop on both macOS and
+//! Linux. Secret values stay in `Zeroizing<String>` buffers inside this UI
+//! state and cross only through `SecretPrompt::answer`, never through MCP.
+
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use GORBIE::themes::{
+    blend, button_light_on, industrial_dark, industrial_fonts, industrial_light,
+};
+use GORBIE::widgets::{Button, TextField, row_label};
+use egui::{Align, Key, Layout, Margin, RichText, ScrollArea, Stroke, Ui, ViewportId, vec2};
+use egui_wgpu::{RendererOptions, WgpuConfiguration, WgpuSetup, winit::Painter};
+use erlkonig_core::secret_entry::{
+    AddedEntryField, EntryAnswer, EntryKind, EntryRequest, EntryValue, FieldKind, Id,
+    ProvidedEntryField, SecretPrompt, Zeroizing,
+};
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::window::{Window, WindowId};
+
+const WINDOW_WIDTH: f32 = 720.0;
+const WINDOW_HEIGHT: f32 = 480.0;
+const GOLDEN_LABEL_RATIO: f32 = 0.382;
+const ROW_GUTTER: f32 = 12.0;
+
+fn bounded_line(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+fn kind_short_label(kind: FieldKind) -> &'static str {
+    match kind {
+        FieldKind::CustomSecret => "Secret",
+        FieldKind::CustomText => "Text",
+        FieldKind::Url => "URL",
+        FieldKind::Username => "User",
+        FieldKind::Password => "Pass",
+        FieldKind::Notes => "Notes",
+    }
+}
+
+fn next_added_kind(kind: FieldKind) -> FieldKind {
+    match kind {
+        FieldKind::CustomSecret => FieldKind::CustomText,
+        FieldKind::CustomText => FieldKind::Url,
+        FieldKind::Url => FieldKind::Username,
+        FieldKind::Username => FieldKind::Password,
+        FieldKind::Password => FieldKind::Notes,
+        FieldKind::Notes => FieldKind::CustomSecret,
+    }
+}
+
+struct PrimaryRow {
+    field_id: Option<Id>,
+    label: String,
+    hint: String,
+    kind: Option<FieldKind>,
+    required: bool,
+    concealed: bool,
+    value: Zeroizing<String>,
+    revealed: bool,
+}
+
+struct AddedRow {
+    id: u64,
+    name: String,
+    kind: FieldKind,
+    value: Zeroizing<String>,
+    revealed: bool,
+}
+
+/// Pure Lissajous/egui state for one local secret entry prompt.
+///
+/// Deliberately neither `Debug` nor `Clone`; all entered secret values live in
+/// `Zeroizing<String>` buffers that clear on submit, cancel, or drop.
+pub struct SecretFormState {
+    kind: EntryKind,
+    protected: bool,
+    title: String,
+    subtitle: String,
+    workspace_label: String,
+    primary: Vec<PrimaryRow>,
+    added: Vec<AddedRow>,
+    next_added_id: u64,
+    protection: Zeroizing<String>,
+    protection_confirm: Zeroizing<String>,
+    protection_revealed: bool,
+    error: Option<String>,
+    focus_first: bool,
+}
+
+impl SecretFormState {
+    pub fn new(request: &EntryRequest) -> Self {
+        let workspace_label = bounded_line(&request.workspace_label, 80);
+        let (title, subtitle, primary) = match request.kind {
+            EntryKind::Login => (
+                "Save login".to_owned(),
+                format!(
+                    "{} · {}",
+                    bounded_line(&request.service, 80),
+                    bounded_line(&request.name, 80)
+                ),
+                vec![
+                    PrimaryRow {
+                        field_id: None,
+                        label: "Username".to_owned(),
+                        hint: "Username or email".to_owned(),
+                        kind: Some(FieldKind::Username),
+                        required: true,
+                        concealed: false,
+                        value: Zeroizing::new(String::new()),
+                        revealed: false,
+                    },
+                    PrimaryRow {
+                        field_id: None,
+                        label: "Password".to_owned(),
+                        hint: "Password".to_owned(),
+                        kind: Some(FieldKind::Password),
+                        required: true,
+                        concealed: true,
+                        value: Zeroizing::new(String::new()),
+                        revealed: false,
+                    },
+                ],
+            ),
+            EntryKind::Secret => (
+                "Save secret".to_owned(),
+                format!(
+                    "{} · {}",
+                    bounded_line(&request.service, 80),
+                    bounded_line(&request.name, 80)
+                ),
+                vec![PrimaryRow {
+                    field_id: None,
+                    label: "Secret value".to_owned(),
+                    hint: "Paste or enter secret".to_owned(),
+                    kind: Some(FieldKind::CustomSecret),
+                    required: true,
+                    concealed: true,
+                    value: Zeroizing::new(String::new()),
+                    revealed: false,
+                }],
+            ),
+            EntryKind::Request => {
+                let title = bounded_line(&request.name, 100);
+                let subtitle = request
+                    .reason
+                    .as_deref()
+                    .map(|r| bounded_line(r, 160))
+                    .unwrap_or_default();
+                let primary = request
+                    .request_fields
+                    .iter()
+                    .map(|field| {
+                        let hint = match field.kind {
+                            Some(FieldKind::Url) => "https://…",
+                            Some(FieldKind::Notes) => "Optional note",
+                            Some(kind) if kind.concealed() => "Paste or enter secret",
+                            Some(_) => "Enter value",
+                            None => "Unsupported role",
+                        };
+                        PrimaryRow {
+                            field_id: Some(field.id),
+                            label: bounded_line(&field.name, 80),
+                            hint: hint.to_owned(),
+                            kind: field.kind,
+                            required: field.required,
+                            concealed: field.concealed,
+                            value: Zeroizing::new(String::new()),
+                            revealed: false,
+                        }
+                    })
+                    .collect();
+                (title, subtitle, primary)
+            }
+        };
+
+        Self {
+            kind: request.kind,
+            protected: request.protected,
+            title,
+            subtitle,
+            workspace_label,
+            primary,
+            added: Vec::new(),
+            next_added_id: 1,
+            protection: Zeroizing::new(String::new()),
+            protection_confirm: Zeroizing::new(String::new()),
+            protection_revealed: false,
+            error: None,
+            focus_first: true,
+        }
+    }
+
+    pub fn add_custom_field(&mut self) {
+        let id = self.next_added_id;
+        self.next_added_id += 1;
+        self.added.push(AddedRow {
+            id,
+            name: String::new(),
+            kind: FieldKind::CustomSecret,
+            value: Zeroizing::new(String::new()),
+            revealed: false,
+        });
+        self.error = None;
+    }
+
+    /// Render the form into `ctx`. Returns `Some(answer)` when the person
+    /// clicks Save (with valid input), Decline, or Cancel / Escape.
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<EntryAnswer> {
+        let mut outcome = None;
+        let escape_pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        let submit_shortcut =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
+
+        if escape_pressed {
+            return Some(EntryAnswer::Cancelled);
+        }
+
+        let panel_fill = ctx.global_style().visuals.panel_fill;
+        let hairline = ctx.global_style().visuals.widgets.noninteractive.bg_stroke.color;
+        let frame = egui::Frame::central_panel(&ctx.global_style())
+            .fill(panel_fill)
+            .inner_margin(Margin::same(18));
+
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            let text_color = ui.visuals().text_color();
+            let muted = blend(text_color, panel_fill, 0.45);
+
+            // Compact header: title + workspace badge, then one-line subtitle.
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&self.title)
+                        .heading()
+                        .strong()
+                        .color(text_color),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.workspace_label.is_empty() {
+                        ui.label(RichText::new(&self.workspace_label).small().color(muted));
+                    }
+                    if self.protected {
+                        ui.label(
+                            RichText::new("Passphrase protected")
+                                .small()
+                                .color(button_light_on()),
+                        );
+                    }
+                });
+            });
+            if !self.subtitle.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&self.subtitle).color(muted));
+            }
+            ui.add_space(10.0);
+            paint_divider(ui, hairline);
+            ui.add_space(10.0);
+
+            // Reserve space for error banner + bottom action bar so ScrollArea never hides them.
+            let footer_reserve = if self.error.is_some() { 82.0 } else { 54.0 };
+            let scroll_max_h = (ui.available_height() - footer_reserve).max(120.0);
+
+            let mut edited = false;
+            ScrollArea::vertical()
+                .max_height(scroll_max_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let row_w = ui.available_width();
+                    let label_w = ((row_w - ROW_GUTTER) * GOLDEN_LABEL_RATIO).max(120.0);
+                    let value_w = (row_w - ROW_GUTTER - label_w).max(160.0);
+
+                    for (idx, row) in self.primary.iter_mut().enumerate() {
+                        ui.push_id(("primary", idx), |ui| {
+                            if paint_primary_row(
+                                ui,
+                                row,
+                                label_w,
+                                value_w,
+                                muted,
+                                &mut self.focus_first,
+                            ) {
+                                edited = true;
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+
+                    if !self.added.is_empty() {
+                        ui.add_space(4.0);
+                        paint_divider(ui, hairline);
+                        ui.add_space(8.0);
+                        let mut remove_idx = None;
+                        for (idx, row) in self.added.iter_mut().enumerate() {
+                            ui.push_id(("added", row.id), |ui| {
+                                let (row_changed, remove) =
+                                    paint_added_row(ui, row, label_w, value_w);
+                                if row_changed {
+                                    edited = true;
+                                }
+                                if remove {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                            ui.add_space(8.0);
+                        }
+                        if let Some(idx) = remove_idx {
+                            self.added.remove(idx);
+                            edited = true;
+                        }
+                    }
+
+                    if self.protected {
+                        ui.add_space(4.0);
+                        paint_divider(ui, hairline);
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Local protection passphrase").small().color(muted));
+                        ui.add_space(6.0);
+                        let masked = !self.protection_revealed;
+                        ui.push_id("protection_pass", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(label_w, 36.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        row_label(ui, "Passphrase *");
+                                    },
+                                );
+                                ui.add_space(ROW_GUTTER);
+                                let toggle_w = 60.0;
+                                let field_w = (value_w - toggle_w - 6.0).max(100.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(field_w, 36.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        let resp = ui.add(
+                                            TextField::singleline(&mut *self.protection)
+                                                .password(masked)
+                                                .hint("Choose passphrase"),
+                                        );
+                                        if resp.changed() {
+                                            edited = true;
+                                        }
+                                    },
+                                );
+                                ui.add_space(6.0);
+                                let toggle_label = if self.protection_revealed { "Hide" } else { "Show" };
+                                if ui.add(Button::new(toggle_label).modules(5)).clicked() {
+                                    self.protection_revealed = !self.protection_revealed;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        ui.push_id("protection_confirm", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(label_w, 36.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        row_label(ui, "Confirm *");
+                                    },
+                                );
+                                ui.add_space(ROW_GUTTER);
+                                let field_w = (value_w - 66.0).max(100.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(field_w, 36.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        let resp = ui.add(
+                                            TextField::singleline(&mut *self.protection_confirm)
+                                                .password(masked)
+                                                .hint("Re-enter passphrase"),
+                                        );
+                                        if resp.changed() {
+                                            edited = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    }
+                });
+
+            if edited {
+                self.error = None;
+            }
+
+            if let Some(error) = &self.error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(error).color(button_light_on()));
+            }
+
+            ui.add_space(10.0);
+            paint_divider(ui, hairline);
+            ui.add_space(10.0);
+
+            // Bottom action bar.
+            let mut want_save = submit_shortcut;
+            ui.horizontal(|ui| {
+                if ui.add(Button::new("+ Add field")).clicked() {
+                    self.add_custom_field();
+                }
+                if self.kind == EntryKind::Request {
+                    ui.add_space(8.0);
+                    if ui.add(Button::new("Decline")).clicked() {
+                        outcome = Some(EntryAnswer::Declined);
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::new("Save").selected(true).modules(8)).clicked() {
+                        want_save = true;
+                    }
+                    ui.add_space(8.0);
+                    if ui.add(Button::new("Cancel").modules(8)).clicked() {
+                        outcome = Some(EntryAnswer::Cancelled);
+                    }
+                });
+            });
+
+            if outcome.is_none() && want_save {
+                outcome = self.try_build_submit();
+            }
+        });
+
+        outcome
+    }
+
+    fn try_build_submit(&mut self) -> Option<EntryAnswer> {
+        for row in &self.primary {
+            if row.required && row.kind.is_none() {
+                self.error = Some(format!(
+                    "\"{}\" uses an unsupported field role and cannot be saved.",
+                    row.label
+                ));
+                return None;
+            }
+            if row.required && row.value.is_empty() {
+                self.error = Some(format!("Enter {} before saving.", row.label));
+                return None;
+            }
+        }
+        for row in &self.added {
+            let trimmed = row.name.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 160 || trimmed.chars().any(char::is_control) {
+                self.error = Some("Give every added field a name, or remove it.".to_owned());
+                return None;
+            }
+            if row.value.is_empty() {
+                self.error = Some(format!("Enter a value for \"{}\", or remove it.", trimmed));
+                return None;
+            }
+        }
+        if self.protected {
+            if self.protection.is_empty() {
+                self.error = Some("Enter a protection passphrase before saving.".to_owned());
+                return None;
+            }
+            if *self.protection != *self.protection_confirm {
+                self.error = Some("Passphrase confirmation does not match.".to_owned());
+                return None;
+            }
+        }
+
+        let added: Vec<AddedEntryField> = self
+            .added
+            .drain(..)
+            .map(|row| AddedEntryField {
+                name: row.name.trim().to_owned(),
+                kind: row.kind,
+                value: row.value,
+            })
+            .collect();
+
+        let mut value = match self.kind {
+            EntryKind::Login => {
+                let mut iter = self.primary.drain(..);
+                let username = iter
+                    .next()
+                    .map(|r| r.value)
+                    .unwrap_or_else(|| Zeroizing::new(String::new()));
+                let password = iter
+                    .next()
+                    .map(|r| r.value)
+                    .unwrap_or_else(|| Zeroizing::new(String::new()));
+                EntryValue::login(username, password).with_added_fields(added)
+            }
+            EntryKind::Secret => {
+                let secret = self
+                    .primary
+                    .drain(..)
+                    .next()
+                    .map(|r| r.value)
+                    .unwrap_or_else(|| Zeroizing::new(String::new()));
+                EntryValue::secret(secret).with_added_fields(added)
+            }
+            EntryKind::Request => {
+                let provided: Vec<ProvidedEntryField> = self
+                    .primary
+                    .drain(..)
+                    .filter_map(|row| {
+                        let id = row.field_id?;
+                        if row.kind.is_none() || row.value.is_empty() {
+                            return None;
+                        }
+                        Some(ProvidedEntryField {
+                            field: id,
+                            value: row.value,
+                        })
+                    })
+                    .collect();
+                EntryValue::request(provided, added)
+            }
+        };
+
+        if self.protected {
+            let pass = std::mem::replace(&mut self.protection, Zeroizing::new(String::new()));
+            self.protection_confirm = Zeroizing::new(String::new());
+            value = value.with_protection(pass);
+        }
+
+        Some(EntryAnswer::Submit(value))
+    }
+}
+
+fn paint_divider(ui: &mut Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter()
+        .line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, color));
+}
+
+fn paint_primary_row(
+    ui: &mut Ui,
+    row: &mut PrimaryRow,
+    label_w: f32,
+    value_w: f32,
+    muted: egui::Color32,
+    focus_first: &mut bool,
+) -> bool {
+    let mut changed = false;
+    let multiline = row.kind == Some(FieldKind::Notes);
+    let row_h = if multiline { 76.0 } else { 36.0 };
+
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(label_w, row_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let label = if row.required {
+                    format!("{} *", row.label)
+                } else {
+                    row.label.clone()
+                };
+                row_label(ui, &label);
+            },
+        );
+        ui.add_space(ROW_GUTTER);
+
+        if row.kind.is_none() {
+            ui.allocate_ui_with_layout(
+                vec2(value_w, row_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new("Unsupported field role").color(muted));
+                },
+            );
+            return;
+        }
+
+        let toggle_w = if row.concealed { 66.0 } else { 0.0 };
+        let field_w = (value_w - toggle_w).max(100.0);
+        ui.allocate_ui_with_layout(
+            vec2(field_w, row_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let widget = if multiline {
+                    TextField::multiline(&mut *row.value)
+                        .rows(3)
+                        .max_rows(5)
+                        .hint(&row.hint)
+                } else {
+                    TextField::singleline(&mut *row.value)
+                        .password(row.concealed && !row.revealed)
+                        .hint(&row.hint)
+                };
+                let resp = ui.add(widget);
+                if *focus_first {
+                    resp.request_focus();
+                    *focus_first = false;
+                }
+                if resp.changed() {
+                    changed = true;
+                }
+            },
+        );
+        if row.concealed {
+            ui.add_space(6.0);
+            let toggle = if row.revealed { "Hide" } else { "Show" };
+            if ui.add(Button::new(toggle).modules(5)).clicked() {
+                row.revealed = !row.revealed;
+            }
+        }
+    });
+    changed
+}
+
+fn paint_added_row(
+    ui: &mut Ui,
+    row: &mut AddedRow,
+    label_w: f32,
+    value_w: f32,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut remove = false;
+    let concealed = row.kind.concealed();
+    let multiline = row.kind == FieldKind::Notes;
+    let row_h = if multiline { 76.0 } else { 36.0 };
+
+    ui.horizontal(|ui| {
+        // Left column: field name + compact role cycler.
+        let kind_w = 64.0;
+        let name_w = (label_w - kind_w - 6.0).max(72.0);
+        ui.allocate_ui_with_layout(
+            vec2(name_w, row_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                if ui
+                    .add(TextField::singleline(&mut row.name).hint("Field name"))
+                    .changed()
+                {
+                    changed = true;
+                }
+            },
+        );
+        ui.add_space(6.0);
+        if ui
+            .add(Button::new(kind_short_label(row.kind)).modules(5))
+            .clicked()
+        {
+            row.kind = next_added_kind(row.kind);
+            if !row.kind.concealed() {
+                row.revealed = false;
+            }
+            changed = true;
+        }
+        ui.add_space(ROW_GUTTER);
+
+        // Right column: value + optional Show/Hide + remove.
+        let remove_w = 36.0;
+        let toggle_w = if concealed { 66.0 } else { 0.0 };
+        let field_w = (value_w - toggle_w - remove_w - 6.0).max(90.0);
+        ui.allocate_ui_with_layout(
+            vec2(field_w, row_h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let widget = if multiline {
+                    TextField::multiline(&mut *row.value)
+                        .rows(3)
+                        .max_rows(5)
+                        .hint("Value")
+                } else {
+                    TextField::singleline(&mut *row.value)
+                        .password(concealed && !row.revealed)
+                        .hint(if concealed { "Secret value" } else { "Value" })
+                };
+                if ui.add(widget).changed() {
+                    changed = true;
+                }
+            },
+        );
+        if concealed {
+            ui.add_space(6.0);
+            let toggle = if row.revealed { "Hide" } else { "Show" };
+            if ui.add(Button::new(toggle).modules(5)).clicked() {
+                row.revealed = !row.revealed;
+            }
+        }
+        ui.add_space(6.0);
+        if ui.add(Button::new("×").modules(3)).clicked() {
+            remove = true;
+        }
+    });
+    (changed, remove)
+}
+
+/// One live egui/winit Secrets window owned by `App` on the main event loop.
+pub(crate) struct SecretEntryWindow {
+    window: Arc<Window>,
+    state: egui_winit::State,
+    painter: Painter,
+    repaint: Arc<Mutex<Option<Instant>>>,
+    prompt: Option<SecretPrompt>,
+    form: SecretFormState,
+}
+
+fn schedule_repaints(
+    context: &egui::Context,
+    wake: Box<dyn Fn() + Send + Sync>,
+) -> Arc<Mutex<Option<Instant>>> {
+    let repaint = Arc::new(Mutex::new(None::<Instant>));
+    let scheduled = repaint.clone();
+    context.set_request_repaint_callback(move |request| {
+        let Some(deadline) = Instant::now().checked_add(request.delay) else {
+            return;
+        };
+        let mut pending = scheduled.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_some_and(|old| old <= deadline) {
+            return;
+        }
+        *pending = Some(deadline);
+        drop(pending);
+        wake();
+    });
+    repaint
+}
+
+impl SecretEntryWindow {
+    pub(crate) fn open(
+        event_loop: &ActiveEventLoop,
+        prompt: SecretPrompt,
+        wake: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, (SecretPrompt, String)> {
+        if prompt.is_cancelled() {
+            return Err((prompt, "secret entry cancelled before opening".into()));
+        }
+        let attributes = Window::default_attributes()
+            .with_title("Erlkonig · Secrets")
+            .with_inner_size(winit::dpi::LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(540.0, 320.0));
+        #[cfg(target_os = "linux")]
+        let attributes = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            let attributes = WindowAttributesExtWayland::with_name(attributes, "ai.erlkonig.app", "");
+            WindowAttributesExtX11::with_name(attributes, "ai.erlkonig.app", "Erlkonig")
+        };
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                return Err((
+                    prompt,
+                    format!("Cannot create the Secrets window: {error}"),
+                ));
+            }
+        };
+        let context = egui::Context::default();
+        context.set_fonts(industrial_fonts());
+        context.set_style_of(egui::Theme::Light, industrial_light());
+        context.set_style_of(egui::Theme::Dark, industrial_dark());
+
+        let mut configuration = WgpuConfiguration::default();
+        if let WgpuSetup::CreateNew(setup) = &mut configuration.wgpu_setup {
+            setup.power_preference = egui_wgpu::wgpu::PowerPreference::LowPower;
+            setup.display_handle = Some(Box::new(event_loop.owned_display_handle()));
+        }
+        let mut painter = pollster::block_on(Painter::new(
+            context.clone(),
+            configuration,
+            false,
+            RendererOptions::default(),
+        ));
+        if let Err(error) =
+            pollster::block_on(painter.set_window(ViewportId::ROOT, Some(window.clone())))
+        {
+            return Err((
+                prompt,
+                format!("Cannot draw the Secrets window: {error}"),
+            ));
+        }
+        let repaint = schedule_repaints(&context, wake);
+        let form = SecretFormState::new(&prompt.request);
+        let state = egui_winit::State::new(
+            context,
+            ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            painter.max_texture_side(),
+        );
+        window.focus_window();
+        window.request_redraw();
+        Ok(Self {
+            window,
+            state,
+            painter,
+            repaint,
+            prompt: Some(prompt),
+            form,
+        })
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.prompt.is_none()
+    }
+
+    pub(crate) fn poll_cancelled(&mut self, terminate: bool) -> bool {
+        if let Some(prompt) = &self.prompt {
+            if terminate || prompt.is_cancelled() {
+                self.finish(EntryAnswer::Cancelled);
+            }
+        }
+        self.finished()
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.finish(EntryAnswer::Cancelled);
+    }
+
+    fn finish(&mut self, answer: EntryAnswer) {
+        if let Some(prompt) = self.prompt.take() {
+            prompt.answer(answer);
+        }
+    }
+
+    pub(crate) fn next_wake(&self, normal: Instant) -> Instant {
+        // Bound wake interval to 100 ms so prompt deadlines and SIGTERM are
+        // observed promptly even while the form sits idle.
+        let cap = Instant::now() + Duration::from_millis(100);
+        let mut due = normal.min(cap);
+        let mut pending = self.repaint.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(deadline) = *pending {
+            if deadline <= Instant::now() {
+                *pending = None;
+                self.window.request_redraw();
+            } else {
+                due = due.min(deadline);
+            }
+        }
+        due
+    }
+
+    pub(crate) fn on_event(&mut self, id: WindowId, event: &WindowEvent) -> bool {
+        if self.window.id() != id {
+            return false;
+        }
+        if self.prompt.is_none() {
+            return true;
+        }
+        let mut close = matches!(event, WindowEvent::CloseRequested);
+        let mut repaint = false;
+        if let WindowEvent::Resized(size) = event {
+            if let (Some(width), Some(height)) =
+                (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+            {
+                self.painter.on_window_resized(ViewportId::ROOT, width, height);
+            }
+            repaint = true;
+        }
+        if matches!(event, WindowEvent::RedrawRequested) {
+            if self.paint() {
+                close = true;
+            }
+        } else {
+            let response = self.state.on_window_event(&self.window, event);
+            repaint |= response.repaint;
+        }
+        if repaint && !close {
+            self.window.request_redraw();
+        }
+        if close {
+            self.finish(EntryAnswer::Cancelled);
+        }
+        true
+    }
+
+    fn paint(&mut self) -> bool {
+        self.repaint.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if self
+            .prompt
+            .as_ref()
+            .is_none_or(SecretPrompt::is_cancelled)
+        {
+            self.finish(EntryAnswer::Cancelled);
+            return true;
+        }
+        let input = self.state.take_egui_input(&self.window);
+        let context = self.state.egui_ctx().clone();
+        let mut answer = None;
+        let output = context.run(input, |ctx| {
+            answer = self.form.show(ctx);
+        });
+        self.state
+            .handle_platform_output(&self.window, output.platform_output);
+        let primitives = context.tessellate(output.shapes, output.pixels_per_point);
+        self.painter.paint_and_update_textures(
+            ViewportId::ROOT,
+            output.pixels_per_point,
+            egui::Rgba::from(context.global_style().visuals.panel_fill).to_array(),
+            &primitives,
+            &output.textures_delta,
+            Vec::new(),
+        );
+        if let Some(answer) = answer {
+            self.finish(answer);
+            return true;
+        }
+        output.viewport_output.get(&ViewportId::ROOT).is_some_and(|vp| {
+            vp.commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Close))
+        })
+    }
+}
+
+impl Drop for SecretEntryWindow {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erlkonig_core::secret_entry::RequestedEntryField;
+
+    fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(children) => {
+                    for c in children {
+                        walk(c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        form: &mut SecretFormState,
+        events: Vec<egui::Event>,
+    ) -> (Option<EntryAnswer>, egui::FullOutput) {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            vec2(WINDOW_WIDTH, WINDOW_HEIGHT),
+        ));
+        raw.events = events;
+        let mut answer = None;
+        let output = ctx.run(raw, |ctx| {
+            answer = form.show(ctx);
+        });
+        (answer, output)
+    }
+
+    fn setup_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(industrial_fonts());
+        ctx.set_style_of(egui::Theme::Light, industrial_light());
+        ctx.set_style_of(egui::Theme::Dark, industrial_dark());
+        ctx
+    }
+
+    #[test]
+    fn concealed_paste_added_field_validation_and_submit_work_headlessly() {
+        let ctx = setup_ctx();
+        let field_token = Id::from_hex("11111111111111111111111111111111").unwrap();
+        let field_project = Id::from_hex("22222222222222222222222222222222").unwrap();
+        let req = EntryRequest {
+            workspace: "TEST".into(),
+            workspace_label: "Personal".into(),
+            service: "Hetzner Cloud API".into(),
+            name: "Hetzner Cloud API".into(),
+            kind: EntryKind::Request,
+            protected: false,
+            reason: Some("Create DNS records for relay.erlkonig.ai".into()),
+            request_id: Some(Id::from_hex("33333333333333333333333333333333").unwrap()),
+            request_fields: vec![
+                RequestedEntryField {
+                    id: field_token,
+                    name: "API token".into(),
+                    kind: Some(FieldKind::CustomSecret),
+                    required: true,
+                    concealed: true,
+                },
+                RequestedEntryField {
+                    id: field_project,
+                    name: "Project".into(),
+                    kind: Some(FieldKind::CustomText),
+                    required: false,
+                    concealed: false,
+                },
+            ],
+        };
+        let mut form = SecretFormState::new(&req);
+
+        // Frame 1: focuses first field (API token) automatically.
+        let (ans0, out0) = run_frame(&ctx, &mut form, vec![]);
+        assert!(ans0.is_none());
+        let texts0 = painted_texts(&out0.shapes);
+        assert!(texts0.iter().any(|t| t == "Hetzner Cloud API"), "{texts0:?}");
+        assert!(
+            texts0
+                .iter()
+                .any(|t| t == "Create DNS records for relay.erlkonig.ai"),
+            "{texts0:?}"
+        );
+
+        // Submitting while required field is empty shows inline error, does not close.
+        let cmd_enter = egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let (ans_empty, _) = run_frame(&ctx, &mut form, vec![cmd_enter.clone()]);
+        assert!(ans_empty.is_none());
+        assert!(form.error.as_deref().is_some_and(|e| e.contains("API token")));
+
+        // Frame 2: Paste into focused concealed API token field; plaintext never painted.
+        let (ans1, out1) = run_frame(
+            &ctx,
+            &mut form,
+            vec![egui::Event::Paste("htz_live_secret_42\n".into())],
+        );
+        assert!(ans1.is_none());
+        assert_eq!(form.primary[0].value.as_str(), "htz_live_secret_42");
+        let texts1 = painted_texts(&out1.shapes);
+        assert!(
+            texts1.iter().all(|t| !t.contains("htz_live_secret_42")),
+            "concealed field leaked plaintext into shapes: {texts1:?}"
+        );
+        assert!(texts1.iter().any(|t| t == "••••••••••••••••••"), "{texts1:?}");
+
+        // Add a custom field, leave its name empty -> validation rejects cleanly.
+        form.add_custom_field();
+        form.added[0].value = Zeroizing::new("ops@example.test".into());
+        form.added[0].kind = FieldKind::CustomText;
+        let (ans_unnamed, _) = run_frame(&ctx, &mut form, vec![cmd_enter.clone()]);
+        assert!(ans_unnamed.is_none());
+        assert!(form.error.is_some());
+
+        // Name the added field and submit with Cmd+Enter.
+        form.added[0].name = "Account email".into();
+        let (ans_ok, _) = run_frame(&ctx, &mut form, vec![cmd_enter]);
+        assert!(matches!(ans_ok, Some(EntryAnswer::Submit(_))));
+        assert!(form.primary.is_empty());
+        assert!(form.added.is_empty());
+    }
+
+    #[test]
+    fn escape_cancels_and_protected_passphrase_mismatch_blocks_save() {
+        let ctx = setup_ctx();
+        let req = EntryRequest {
+            workspace: "TEST".into(),
+            workspace_label: "Personal".into(),
+            service: "Example".into(),
+            name: "Protected secret".into(),
+            kind: EntryKind::Secret,
+            protected: true,
+            reason: None,
+            request_id: None,
+            request_fields: Vec::new(),
+        };
+        let mut form = SecretFormState::new(&req);
+        let _ = run_frame(&ctx, &mut form, vec![]);
+        let _ = run_frame(
+            &ctx,
+            &mut form,
+            vec![egui::Event::Paste("secret_val".into())],
+        );
+        form.protection = Zeroizing::new("pass-one".into());
+        form.protection_confirm = Zeroizing::new("pass-two".into());
+
+        let cmd_enter = egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let (ans_bad, _) = run_frame(&ctx, &mut form, vec![cmd_enter.clone()]);
+        assert!(ans_bad.is_none());
+        assert!(
+            form.error
+                .as_deref()
+                .is_some_and(|e| e.contains("does not match")),
+            "{:?}",
+            form.error
+        );
+
+        // Matching passphrase succeeds.
+        form.protection_confirm = Zeroizing::new("pass-one".into());
+        let (ans_good, _) = run_frame(&ctx, &mut form, vec![cmd_enter]);
+        assert!(matches!(ans_good, Some(EntryAnswer::Submit(_))));
+
+        // Escape cancels cleanly.
+        let mut form2 = SecretFormState::new(&req);
+        let esc = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (ans_esc, _) = run_frame(&ctx, &mut form2, vec![esc]);
+        assert!(matches!(ans_esc, Some(EntryAnswer::Cancelled)));
+    }
+}

@@ -22,7 +22,9 @@ use triblespace::core::id::Id;
 use crate::config::NodeBinding;
 use crate::node_store::ConfigView;
 use crate::protected_access::ProtectedAccessBridge;
-use crate::secret_entry::{EntryAnswer, EntryInput, EntryKind, EntryRequest, SecretEntry};
+use crate::secret_entry::{
+    EntryAnswer, EntryInput, EntryKind, EntryRequest, RequestedEntryField, SecretEntry,
+};
 use crate::local_import::{ImportAnswer, ImportRequest, LocalImport};
 use crate::workspace::Workspace;
 
@@ -36,8 +38,14 @@ const LIST: Tool = Tool {
 
 const ENTER_LOCAL: Tool = Tool {
     name: "secrets_enter_local",
-    description: "Ask the running app to show one local secure-entry dialog for the exact workspace, service and secret name. Never put credentials or protection passphrases in these arguments. The person enters a login (native structured encrypted username/password fields) or a generic secret (unchanged raw UTF-8 bytes) locally. Set protected=true to create a new locally passphrase-protected version; the person enters and confirms the protection passphrase locally. This does not convert existing secrets. Protected access later prompts for this exact operation; approval may disclose plaintext to the calling integration when the requested tool exports values. Omitted protected=false preserves ordinary entry. Both login fields, or the generic value, must be nonempty; invalid Save publishes nothing and asks for a new local entry. Save returns only an immutable version ID; Cancel saves nothing. Only one prompt may be active. This synchronous call waits for the person; keep the connection open. Disconnect/cancellation does not undo an admitted Save; an unknown outcome must not be retried automatically. Inspect secrets_items metadata for login or secrets_list for generic entry before any new entry. Creates no grants; collection sharing and secret delivery authority are unchanged.",
+    description: "Ask the running app to show one local secure-entry dialog for the exact workspace, service and secret name. Never put credentials or protection passphrases in these arguments. The person enters a login (native structured encrypted username/password fields) or a generic secret (unchanged raw UTF-8 bytes, or one structured item if the person adds extra fields) locally. Set protected=true to create a new locally passphrase-protected version; the person enters and confirms the protection passphrase locally. This does not convert existing secrets. Protected access later prompts for this exact operation; approval may disclose plaintext to the calling integration when the requested tool exports values. Omitted protected=false preserves ordinary entry. Both login fields, or the generic value, must be nonempty; invalid Save publishes nothing and asks for a new local entry. Save returns only an immutable version ID; Cancel saves nothing. Only one prompt may be active. This synchronous call waits for the person; keep the connection open. Disconnect/cancellation does not undo an admitted Save; an unknown outcome must not be retried automatically. Inspect secrets_items metadata for login or secrets_list for generic entry before any new entry. Creates no grants; collection sharing and secret delivery authority are unchanged.",
     input_schema: r#"{"type":"object","properties":{"service":{"type":"string","minLength":1,"maxLength":160},"name":{"type":"string","minLength":1,"maxLength":160},"kind":{"type":"string","enum":["login","secret"],"default":"login"},"protected":{"type":"boolean","default":false}},"required":["service","name"],"additionalProperties":false}"#,
+};
+
+const FULFIL_REQUEST_LOCAL: Tool = Tool {
+    name: "secrets_fulfil_request_local",
+    description: "Ask the running app to show one local secure-entry form for an open Secret Request declared in the selected workspace's Secrets collection. Never put secret values in tool arguments. The person sees the request label, one-line reason, and requested typed fields, may add extra named fields, and may Save (encrypting one structured item and marking the request fulfilled in the same commit), Decline (recording a durable decline), or Cancel (writing nothing). Already-fulfilled or already-declined requests return their status without opening a form. Only one local prompt may be active; this synchronous call waits for the person.",
+    input_schema: r#"{"type":"object","properties":{"request":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"32-hex ID of the declared Secret Request in the selected workspace."},"by":{"type":"string","minLength":1,"maxLength":160,"description":"Optional Relations person label or 32-hex ID attributed on fulfilment/decline."}},"required":["request"],"additionalProperties":false}"#,
 };
 
 const IMPORT_LOCAL: Tool = Tool {
@@ -113,6 +121,12 @@ impl WorkspaceDispatch {
             &mut schemas,
             &ENTER_LOCAL,
             ENTER_LOCAL.input_schema,
+        )?;
+        register_tool(
+            &mut tools,
+            &mut schemas,
+            &FULFIL_REQUEST_LOCAL,
+            FULFIL_REQUEST_LOCAL.input_schema,
         )?;
         register_tool(&mut tools, &mut schemas, &IMPORT_LOCAL, IMPORT_LOCAL.input_schema)?;
         Ok(Self {
@@ -382,7 +396,9 @@ impl Faculty for WorkspaceDispatch {
             } else { error }
         })?;
         let workspace = self.resolve_workspace(selected.workspace)?;
-        if (name == ENTER_LOCAL.name || name == IMPORT_LOCAL.name)
+        if (name == ENTER_LOCAL.name
+            || name == FULFIL_REQUEST_LOCAL.name
+            || name == IMPORT_LOCAL.name)
             && !workspace
                 .routes
                 .contains_key(&faculties::secrets::DEFAULT_SCOPE_ID)
@@ -509,13 +525,16 @@ impl Faculty for WorkspaceDispatch {
                 name: args.name.clone(),
                 kind: args.kind,
                 protected: args.protected,
+                reason: None,
+                request_id: None,
+                request_fields: Vec::new(),
             })?;
             let response = match answer {
-                EntryAnswer::Cancelled => json!({"status": "cancelled"}),
+                EntryAnswer::Cancelled | EntryAnswer::Declined => json!({"status": "cancelled"}),
                 EntryAnswer::Unavailable => json!({"status": "unavailable"}),
                 EntryAnswer::Submit(value) => {
                     use faculties::secrets::item::{FieldInput, FieldValue, ItemInput};
-                    use faculties::secrets::schema::{ROLE_PASSWORD, ROLE_USERNAME};
+                    use faculties::secrets::schema::{ROLE_CUSTOM, ROLE_PASSWORD, ROLE_USERNAME};
                     let input = value.input(args.kind)?;
                     let protection = value.protection();
                     if args.protected != protection.is_some() {
@@ -525,19 +544,29 @@ impl Faculty for WorkspaceDispatch {
                     // Only this worker touches the request-bound storage. An
                     // error may follow commit, so never claim that it rolled back.
                     let saved = match input {
-                        EntryInput::Login { username, password } => {
-                            let fields = [
-                                FieldInput {
-                                    role: ROLE_USERNAME,
-                                    label: None,
-                                    value: FieldValue::Text(username),
-                                },
-                                FieldInput {
-                                    role: ROLE_PASSWORD,
-                                    label: None,
-                                    value: FieldValue::Text(password),
-                                },
-                            ];
+                        EntryInput::Login {
+                            username,
+                            password,
+                            added,
+                        } => {
+                            let mut fields = Vec::with_capacity(2 + added.len());
+                            fields.push(FieldInput {
+                                role: ROLE_USERNAME,
+                                label: None,
+                                value: FieldValue::Text(username),
+                            });
+                            fields.push(FieldInput {
+                                role: ROLE_PASSWORD,
+                                label: None,
+                                value: FieldValue::Text(password),
+                            });
+                            for extra in added {
+                                fields.push(FieldInput {
+                                    role: extra.kind.role(),
+                                    label: Some(extra.name.trim()),
+                                    value: FieldValue::Text(&extra.value),
+                                });
+                            }
                             let item = ItemInput {
                                 fields: &fields,
                                 attachments: &[],
@@ -549,18 +578,195 @@ impl Faculty for WorkspaceDispatch {
                                 None => secrets.add_item(&args.name, item),
                             }
                         }
-                        EntryInput::Secret(plaintext) => match protection {
-                            Some(protection) => {
-                                secrets.add_protected(&args.name, plaintext, protection)
+                        EntryInput::Secret { value, added } => {
+                            if added.is_empty() {
+                                match protection {
+                                    Some(protection) => secrets.add_protected(
+                                        &args.name,
+                                        value.as_bytes(),
+                                        protection,
+                                    ),
+                                    None => secrets.add(&args.name, value.as_bytes()),
+                                }
+                            } else {
+                                let mut fields = Vec::with_capacity(1 + added.len());
+                                fields.push(FieldInput {
+                                    role: ROLE_CUSTOM,
+                                    label: Some(args.name.trim()),
+                                    value: FieldValue::Text(value),
+                                });
+                                for extra in added {
+                                    fields.push(FieldInput {
+                                        role: extra.kind.role(),
+                                        label: Some(extra.name.trim()),
+                                        value: FieldValue::Text(&extra.value),
+                                    });
+                                }
+                                let item = ItemInput {
+                                    fields: &fields,
+                                    attachments: &[],
+                                };
+                                match protection {
+                                    Some(protection) => {
+                                        secrets.add_item_protected(&args.name, item, protection)
+                                    }
+                                    None => secrets.add_item(&args.name, item),
+                                }
                             }
-                            None => secrets.add(&args.name, plaintext),
-                        },
+                        }
+                        EntryInput::Request { .. } => {
+                            bail!("local entry kind mismatch; no secret was saved");
+                        }
                     };
                     match saved {
                         Ok(id) => json!({"status": "saved", "secret": format!("{id:X}")}),
                         Err(_) => {
                             json!({"status": "outcome_unknown", "message": "Saving did not report success; it may have committed. Inspect secret metadata before any new entry; nothing was retried."})
                         }
+                    }
+                }
+            };
+            return out.text(serde_json::to_string(&response)?);
+        }
+        if name == FULFIL_REQUEST_LOCAL.name {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct FulfilArgs {
+                request: String,
+                #[serde(default)]
+                by: Option<String>,
+            }
+            let args: FulfilArgs = mcp::decode_arguments(selected.arguments)?;
+            let request_id = Id::from_hex(args.request.trim()).ok_or_else(|| {
+                mcp::invalid_arguments("request must be a 32-character hexadecimal request ID")
+            })?;
+            let Some(bridge) = &self.secret_entry else {
+                return out.text(r#"{"status":"unavailable"}"#);
+            };
+            owner.storage.with_store(|store, signer, runtime| {
+                owner
+                    .storage
+                    .open_collection_write(
+                        store,
+                        faculties::secrets::DEFAULT_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )
+                    .map(|_| ())
+            })?;
+            let secrets = faculties::secrets::Secrets::with_storage(owner.storage.clone());
+            let by = match args.by.as_deref() {
+                Some(selector) => Some(secrets.resolve_person(selector)?),
+                None => None,
+            };
+            let form = secrets.request_form(request_id)?;
+            if !form.fulfilled_by.is_empty() {
+                let items: Vec<String> = form.fulfilled_by.iter().map(|id| format!("{id:X}")).collect();
+                let response = json!({
+                    "status": "already_fulfilled",
+                    "request": format!("{:X}", form.id),
+                    "items": items,
+                });
+                return out.text(serde_json::to_string(&response)?);
+            }
+            if form.declined {
+                let response = json!({
+                    "status": "already_declined",
+                    "request": format!("{:X}", form.id),
+                });
+                return out.text(serde_json::to_string(&response)?);
+            }
+            if form.fields.iter().any(|field| field.required && field.kind.is_none()) {
+                bail!("request {:X} has a required field with an unsupported role; refusing to open form", form.id);
+            }
+            let expected_fields: Vec<Id> = form.fields.iter().map(|field| field.id).collect();
+            let request_fields: Vec<RequestedEntryField> = form
+                .fields
+                .iter()
+                .map(|field| RequestedEntryField {
+                    id: field.id,
+                    name: field.name.clone(),
+                    kind: field.kind,
+                    required: field.required,
+                    concealed: field.concealed,
+                })
+                .collect();
+            let answer = bridge.request(EntryRequest {
+                workspace: format!("{:X}", owner.binding.id),
+                workspace_label: owner
+                    .binding
+                    .label
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(160)
+                    .collect(),
+                service: form.label.clone(),
+                name: form.label.clone(),
+                kind: EntryKind::Request,
+                protected: false,
+                reason: Some(form.reason.clone()),
+                request_id: Some(form.id),
+                request_fields,
+            })?;
+            let response = match answer {
+                EntryAnswer::Cancelled => json!({"status": "cancelled"}),
+                EntryAnswer::Unavailable => json!({"status": "unavailable"}),
+                EntryAnswer::Declined => match secrets.request_decline(form.id, by) {
+                    Ok(()) => json!({
+                        "status": "declined",
+                        "request": format!("{:X}", form.id),
+                    }),
+                    Err(_) => json!({
+                        "status": "outcome_unknown",
+                        "message": "Declining did not report success; it may have committed. Inspect secrets_request_show before retrying.",
+                    }),
+                },
+                EntryAnswer::Submit(value) => {
+                    use faculties::secrets::request::{AddedField, ProvidedValue};
+                    let EntryInput::Request { provided, added } = value.input(EntryKind::Request)?
+                    else {
+                        bail!("local request entry kind mismatch; no secret was saved");
+                    };
+                    let provided_refs: Vec<ProvidedValue<'_>> = provided
+                        .iter()
+                        .filter(|entry| !entry.value.is_empty())
+                        .map(|entry| ProvidedValue {
+                            field: entry.field,
+                            value: &entry.value,
+                        })
+                        .collect();
+                    let added_refs: Vec<AddedField<'_>> = added
+                        .iter()
+                        .map(|extra| AddedField {
+                            name: extra.name.trim(),
+                            kind: extra.kind,
+                            value: &extra.value,
+                        })
+                        .collect();
+                    match secrets.request_fulfil(
+                        form.id,
+                        &expected_fields,
+                        &provided_refs,
+                        &added_refs,
+                        by,
+                    ) {
+                        Ok(fulfilment) => {
+                            let items: Vec<String> = fulfilment
+                                .items
+                                .iter()
+                                .map(|id| format!("{id:X}"))
+                                .collect();
+                            json!({
+                                "status": "saved",
+                                "request": format!("{:X}", form.id),
+                                "items": items,
+                                "reused": fulfilment.reused,
+                            })
+                        }
+                        Err(_) => json!({
+                            "status": "outcome_unknown",
+                            "message": "Saving did not report success; it may have committed. Inspect secrets_request_show before any new entry; nothing was retried.",
+                        }),
                     }
                 }
             };

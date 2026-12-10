@@ -6,7 +6,6 @@ use crate::login_menu::LoginMenu;
 use erlkonig_app::app::{App, Login, Shell};
 use erlkonig_app::crown::WorkActivity;
 use erlkonig_core::paths::{self, Layout};
-use erlkonig_core::secret_entry::{EntryAnswer, EntryKind, EntryValue, SecretPrompt};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSScreen, NSWorkspace};
 use objc2_foundation::{NSBundle, NSSize, NSString, NSURL};
@@ -182,119 +181,6 @@ impl Shell for MacShell {
         terminate: &Arc<AtomicBool>,
     ) -> erlkonig_core::protected_access::AccessResult {
         crate::protected_access::unlock(self.mtm, prompt, terminate)
-    }
-
-    fn enter_secret(&mut self, prompt: &SecretPrompt, terminate: &Arc<AtomicBool>) -> EntryAnswer {
-        use block2::RcBlock;
-        use objc2_app_kit::{NSModalPanelRunLoopMode, NSSecureTextField, NSTextField, NSView};
-        use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize, NSTimer};
-        use zeroize::Zeroizing;
-
-        if prompt.is_cancelled() || terminate.load(Ordering::Relaxed) {
-            return EntryAnswer::Cancelled;
-        }
-        let app = NSApplication::sharedApplication(self.mtm);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-        let request = &prompt.request;
-        let alert = NSAlert::new(self.mtm);
-        alert.setMessageText(&NSString::from_str("Save a local secret"));
-        alert.setInformativeText(&NSString::from_str(&format!(
-            "Workspace: {}\nID: {}\nService: {}\nSecret name: {}\n\nEnter the credentials in the fields below, then choose Save. Never put them in chat. {} No sharing grants are created. Cancel saves nothing.",
-            crate::protected_access::bounded_label(&request.workspace_label), request.workspace,
-            crate::protected_access::bounded_label(&request.service), crate::protected_access::bounded_label(&request.name),
-            if request.protected { "Next, choose and confirm an independent app passphrase. The agent key cannot unlock this item." } else { "Saved encrypted in this workspace with ordinary agent-accessible protection." },
-        )));
-        alert.addButtonWithTitle(&NSString::from_str("Save"));
-        let cancel = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-        cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
-        let login = request.kind == EntryKind::Login;
-        let rect = |y, height| NSRect::new(NSPoint::new(0.0, y), NSSize::new(380.0, height));
-        let fields = NSView::initWithFrame(
-            NSView::alloc(self.mtm),
-            rect(0.0, if login { 120.0 } else { 60.0 }),
-        );
-        let password =
-            NSSecureTextField::initWithFrame(NSSecureTextField::alloc(self.mtm), rect(0.0, 24.0));
-        let password_label = NSTextField::labelWithString(
-            &NSString::from_str(if login { "Password" } else { "Secret value" }),
-            self.mtm,
-        );
-        password_label.setFrame(rect(28.0, 20.0));
-        fields.addSubview(&password_label);
-        fields.addSubview(&password);
-        let username = if login {
-            let label =
-                NSTextField::labelWithString(&NSString::from_str("Username or email"), self.mtm);
-            label.setFrame(rect(88.0, 20.0));
-            let field = NSTextField::initWithFrame(NSTextField::alloc(self.mtm), rect(60.0, 24.0));
-            fields.addSubview(&label);
-            fields.addSubview(&field);
-            // Both views are retained by the accessory throughout this modal.
-            unsafe {
-                field.setNextKeyView(Some(&password));
-            }
-            Some(field)
-        } else {
-            None
-        };
-        alert.setAccessoryView(Some(&fields));
-        let window = alert.window();
-        if let Some(username) = &username {
-            window.setInitialFirstResponder(Some(username));
-        } else {
-            window.setInitialFirstResponder(Some(&password));
-        }
-
-        // runModal has its own loop. A timer in its mode observes an already
-        // visible prompt's cancellation, including SIGTERM without a winit tick.
-        // Capture only Send Rust state; resolve AppKit objects on the main thread.
-        let cancelled = prompt.cancellation_check();
-        let stopping = terminate.clone();
-        let check = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
-            if cancelled() || stopping.load(Ordering::Relaxed) {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    NSApplication::sharedApplication(mtm).abortModal();
-                }
-            }
-        });
-        let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(0.1, true, &check) };
-        unsafe {
-            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSModalPanelRunLoopMode);
-        }
-        let result = alert.runModal();
-        timer.invalidate();
-        let answer = if result == NSAlertFirstButtonReturn
-            && !prompt.is_cancelled()
-            && !terminate.load(Ordering::Relaxed)
-        {
-            let value = Zeroizing::new(password.stringValue().to_string());
-            EntryAnswer::Submit(if let Some(username) = &username {
-                EntryValue::login(Zeroizing::new(username.stringValue().to_string()), value)
-            } else {
-                EntryValue::secret(value)
-            })
-        } else {
-            EntryAnswer::Cancelled
-        };
-        // Clear controls promptly; AppKit/editor copies are not guaranteed erased.
-        password.setStringValue(&NSString::from_str(""));
-        if let Some(username) = username {
-            username.setStringValue(&NSString::from_str(""));
-        }
-        window.orderOut(None);
-        if request.protected {
-            if let EntryAnswer::Submit(value) = answer {
-                let detail = format!(
-                    "Workspace: {}\nSecret: {}\n\nChoose a strong independent app passphrase, not your Mac login password. Enter it locally for each requested read.\n\nKeep it safely: losing it means losing access. Touch ID recovery is not configured. Cancel saves nothing.",
-                    crate::protected_access::bounded_label(&request.workspace_label), crate::protected_access::bounded_label(&request.name),
-                );
-                match crate::protected_access::passphrase(self.mtm, "Protect a local secret", &detail, true, prompt.cancellation_check(), terminate) {
-                    Ok(password) => EntryAnswer::Submit(value.with_protection(password)),
-                    Err(_) => EntryAnswer::Cancelled,
-                }
-            } else { answer }
-        } else { answer }
     }
 
     fn import_1password(

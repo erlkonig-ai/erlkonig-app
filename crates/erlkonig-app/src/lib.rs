@@ -13,6 +13,7 @@ mod native_menu;
 pub use erlkonig_crown as crown;
 pub mod faculties_browser;
 pub mod gui_startup;
+pub mod secret_entry_window;
 
 /// The command-line verbs: the node CLI and the `mcp-stdio` transport. Each
 /// binary calls this whenever it is started with arguments, before any shell.

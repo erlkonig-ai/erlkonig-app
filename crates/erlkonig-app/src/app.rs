@@ -61,15 +61,6 @@ pub trait Shell {
     fn stop_crown(&mut self);
     /// Ask for the status window to be shown (a no-op where none exists).
     fn show_window(&mut self);
-    /// Called only on the shell's event-loop thread. Unsupported platforms
-    /// return Unavailable, never collect credentials through an ordinary alert.
-    fn enter_secret(
-        &mut self,
-        _prompt: &erlkonig_core::secret_entry::SecretPrompt,
-        _terminate: &Arc<AtomicBool>,
-    ) -> erlkonig_core::secret_entry::EntryAnswer {
-        erlkonig_core::secret_entry::EntryAnswer::Unavailable
-    }
     /// One exact pending read, never an unlocked session. Unsupported shells
     /// deny without collecting a passphrase in an ordinary alert.
     fn unlock_secret(
@@ -255,6 +246,7 @@ pub struct App<S: Shell> {
     placement_executor: Option<erlkonig_core::runtime::PlacementExecutor>,
     runtime: Option<Runtime>,
     faculties_browser: Option<crate::faculties_browser::BrowserWindow>,
+    secret_entry: Option<crate::secret_entry_window::SecretEntryWindow>,
     open_faculties: bool,
     update_notice: Option<crate::update_notice::UpdateNotice>,
     startup_task: Option<StartupTask>,
@@ -341,6 +333,7 @@ impl<S: Shell> App<S> {
             placement_executor: None,
             runtime: None,
             faculties_browser: None,
+            secret_entry: None,
             open_faculties: false,
             update_notice: None,
             startup_task: None,
@@ -624,15 +617,44 @@ impl<S: Shell> App<S> {
                 }
             }
         }
+        if self.secret_entry.is_none() && self.quitting.is_none() {
+            if let Some(prompt) = self.runtime.as_ref().and_then(Runtime::take_secret_prompt) {
+                match crate::secret_entry_window::SecretEntryWindow::open(
+                    event_loop,
+                    prompt,
+                    self.shell.faculties_wake(),
+                ) {
+                    Ok(window) => self.secret_entry = Some(window),
+                    Err((prompt, _error)) => {
+                        prompt.answer(erlkonig_core::secret_entry::EntryAnswer::Unavailable);
+                    }
+                }
+            }
+        }
     }
 
-    /// Route only the Faculties window; platform status windows remain separate.
+    /// Route app-owned egui windows (Faculties browser and local Secrets form);
+    /// platform status windows remain separate.
     pub fn faculties_window_event(&mut self, id: winit::window::WindowId, event: &winit::event::WindowEvent) -> bool {
+        if let Some(window) = &mut self.secret_entry {
+            if window.on_event(id, event) {
+                if window.finished() {
+                    self.secret_entry = None;
+                }
+                return true;
+            }
+        }
         self.faculties_browser.as_mut().is_some_and(|window| window.on_event(id, event))
     }
 
     pub fn next_wake(&self) -> Instant {
-        self.faculties_browser.as_ref().map_or(self.next_refresh, |window| window.next_wake(self.next_refresh))
+        let due = self
+            .faculties_browser
+            .as_ref()
+            .map_or(self.next_refresh, |window| window.next_wake(self.next_refresh));
+        self.secret_entry
+            .as_ref()
+            .map_or(due, |window| window.next_wake(due))
     }
 
     /// One refresh step; true once the event loop should exit. The native
@@ -655,6 +677,13 @@ impl<S: Shell> App<S> {
         }
         if self.faculties_browser.as_mut().is_some_and(|child| child.finished()) {
             self.faculties_browser = None;
+        }
+        if self
+            .secret_entry
+            .as_mut()
+            .is_some_and(|child| child.poll_cancelled(self.terminate.load(Ordering::Relaxed)))
+        {
+            self.secret_entry = None;
         }
         self.items.browse_faculties.enabled = self.runtime.is_some() && self.quitting.is_none();
         if let Some(since) = self.quitting {
@@ -716,19 +745,6 @@ impl<S: Shell> App<S> {
         if let Some(prompt) = self.runtime.as_ref().and_then(Runtime::take_protected_prompt) {
             let answer = self.shell.unlock_secret(&prompt, &self.terminate);
             if self.terminate.load(Ordering::Relaxed) { self.quit(); }
-            prompt.answer(answer);
-            if self.quitting.is_some() {
-                self.next_refresh = Instant::now();
-                return false;
-            }
-        }
-        if let Some(prompt) = self.runtime.as_ref().and_then(Runtime::take_secret_prompt) {
-            let answer = self.shell.enter_secret(&prompt, &self.terminate);
-            // A signal may have arrived inside a native modal loop. Close the
-            // bridge before sending its answer, so even a stale Save is discarded.
-            if self.terminate.load(Ordering::Relaxed) {
-                self.quit();
-            }
             prompt.answer(answer);
             if self.quitting.is_some() {
                 self.next_refresh = Instant::now();
@@ -802,6 +818,7 @@ impl<S: Shell> App<S> {
         self.quitting.get_or_insert_with(Instant::now);
         self.open_faculties = false;
         if let Some(child) = &mut self.faculties_browser { child.stop(); }
+        if let Some(mut child) = self.secret_entry.take() { child.stop(); }
         if let Some(notice) = &self.update_notice { notice.cancel(); }
         self.shell.stop_crown(); // Invalidate display callbacks before service teardown.
         // Quit is final: unanswered prompts no longer lead anywhere.
@@ -845,6 +862,7 @@ impl<S: Shell> App<S> {
         self.update_notice = None;
         self.shell.stop_crown();
         if let Some(child) = &mut self.faculties_browser { child.stop(); }
+        if let Some(mut child) = self.secret_entry.take() { child.stop(); }
         if let Some(task) = &self.startup_task { task.control.cancel(); }
         self.startup_prompt = None;
         // A converter may be finishing one native blob/branch operation.
