@@ -517,8 +517,13 @@ It re-exports the `erlkonig-crown` geometry shared with iOS. `erlkonig-mac` (the
 `erlkonig-linux` (the Linux tray and status window) are the platform binaries;
 both are installed as the `erlkonig` command. `faculties`, `trible` and
 `triblespace-net` are linked libraries, not launched commands. The node's
-single sync owner provides its durable Peer and enabled maintenance. With
-sync paused, maintenance is local-only and starts no acquisition networking.
+single sync owner provides its durable Peer. Enabled maintenance runs on a
+session-owned thread with its own local pile handle, so a long encoding or
+catch-up pass cannot occupy the sync, health or telemetry loop. The sync owner
+supplies the latest discovered targets; it stops and joins the worker before
+closing the session. Maintenance does not start another endpoint: sync supplies
+missing source payloads, and local maintenance retries when its inputs change.
+With sync paused, maintenance is local-only and starts no acquisition networking.
 An explicit workspace Faculty operation may acquire exact missing payloads,
 independently of background sync and maintenance settings. Each used workspace
 retains one lazy, non-serving client: resident operations start no endpoint;
