@@ -1,9 +1,16 @@
 //! Workspace choice and the shared Faculties viewer over native observations.
+use GORBIE::widgets::{Column, TableBuilder};
 use GORBIE::{prelude::CardCtx, state::StateId};
-use erlkonig_core::{runtime::Runtime, faculties_browser::{ViewerInterest, ViewerNode, ViewerWorker}, workspace::Workspace};
-use faculties::widgets::storage::WorkspaceObservation;
+use erlkonig_core::{
+    faculties_browser::{ViewerInterest, ViewerNode, ViewerWorker, WorkspaceAccess},
+    runtime::Runtime,
+    secret_entry::Id,
+    workspace::Workspace,
+};
 use faculties::viewer::{self, Host, HostAction, Target};
+use faculties::widgets::storage::WorkspaceObservation;
 use faculties::widgets::{FilesViewer, GameWrite, KnowledgeViewer, SourceKey, WidgetContext};
+use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -16,6 +23,7 @@ struct Observation {
     generation: u64,
     ready: bool,
     choices: Vec<Workspace>, // transient choice labels/routes, never faculty rows
+    access: BTreeMap<Id, WorkspaceAccess>,
     unavailable: usize,
     requested: Option<Workspace>,
     data: Option<Arc<WorkspaceObservation>>,
@@ -186,6 +194,9 @@ fn observe(
             }
         }
         result.choices.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+        if let Ok(access) = node.workspace_access(&result.choices, &tracker, cancelled) {
+            result.access = access;
+        }
         let Some(choice) = selected.as_ref() else { return Ok(()); };
         let current = config.workspace(choice.id).ok().flatten();
         let Some(current) = current else {
@@ -506,6 +517,88 @@ impl Host for WorkspaceHost {
     }
 }
 
+pub(crate) fn format_workspace_access(access: Option<&WorkspaceAccess>) -> String {
+    let Some(access) = access else {
+        return "—".to_owned();
+    };
+    if access.collections == 0 {
+        return "0".to_owned();
+    }
+    if access.unknown > 0 {
+        format!(
+            "{} R / {} W · {} ?",
+            access.readable, access.writable, access.unknown
+        )
+    } else {
+        format!("{} R / {} W", access.readable, access.writable)
+    }
+}
+
+/// One-click Lissajous workspace selector table: shows name, configured
+/// collection count, and locally provable READ/WRITE/unknown access with no
+/// dropdown and no nested vertical scroll trap.
+pub(crate) fn workspace_picker_ui(
+    ui: &mut egui::Ui,
+    choices: &[Workspace],
+    access: &BTreeMap<Id, WorkspaceAccess>,
+    selected_id: Option<Id>,
+) -> Option<Workspace> {
+    let mut clicked = None;
+    TableBuilder::new(ui)
+        .id_salt("faculties-workspace-table")
+        .striped(true)
+        .vscroll(false)
+        .sense(egui::Sense::click())
+        .column(Column::remainder().at_least(180.0))
+        .column(Column::auto().at_least(84.0))
+        .column(Column::auto().at_least(140.0))
+        .header(24.0, |mut header| {
+            header.col(|ui| {
+                ui.strong("Workspace");
+            });
+            header.col(|ui| {
+                ui.strong("Collections");
+            });
+            header.col(|ui| {
+                ui.strong("Access");
+            });
+        })
+        .body(|mut body| {
+            for workspace in choices {
+                let is_selected = selected_id.is_some_and(|id| id == workspace.id);
+                let name = label(workspace, choices);
+                let count = workspace.routes.len().to_string();
+                let access_text = format_workspace_access(access.get(&workspace.id));
+                let mut row_clicked = false;
+                body.row(26.0, |mut row| {
+                    row.set_selected(is_selected);
+                    let (_, r0) = row.col(|ui| {
+                        let text = if is_selected {
+                            egui::RichText::new(&name).strong()
+                        } else {
+                            egui::RichText::new(&name)
+                        };
+                        ui.add(egui::Label::new(text).selectable(false));
+                    });
+                    let (_, r1) = row.col(|ui| {
+                        ui.add(egui::Label::new(&count).selectable(false));
+                    });
+                    let (_, r2) = row.col(|ui| {
+                        ui.add(egui::Label::new(&access_text).selectable(false));
+                    });
+                    row_clicked = row.response().clicked()
+                        || r0.clicked()
+                        || r1.clicked()
+                        || r2.clicked();
+                });
+                if row_clicked {
+                    clicked = Some(workspace.clone());
+                }
+            }
+        });
+    clicked
+}
+
 pub(super) fn notebook(
     runtime: &mut Runtime,
     context: &egui::Context,
@@ -518,27 +611,24 @@ pub(super) fn notebook(
         let source = nb.state("workspace", || source.take().expect("source initialized once"), move |ctx, source| {
             let observed = source.snapshot();
             source.reconcile(&observed);
-            ctx.heading("Faculties");
+            ctx.heading("Workspace");
             ctx.set_default_section_open(false);
-            ctx.label("Local views update as data arrives.");
-            ctx.horizontal(|ctx| {
-                let title = source.selected.as_ref().map(|workspace| label(workspace, &observed.choices))
-                    .unwrap_or_else(|| "Choose a workspace".into());
-                egui::ComboBox::from_id_salt("faculties-workspace")
-                    .selected_text(title)
-                    .show_ui(ctx, |ui| {
-                        for workspace in &observed.choices {
-                            let selected = source.selected.as_ref().is_some_and(|old| old.id == workspace.id);
-                            if ui.selectable_label(selected, label(workspace, &observed.choices)).clicked() {
-                                if source.selected.as_ref() != Some(workspace) { source.select(Some(workspace.clone())); }
-                            }
-                        }
-                    });
-                if ctx.button("Refresh").clicked() { source.select(source.selected.clone()); }
-            });
-            if !observed.ready { ctx.label("Loading workspaces…"); }
-            else if observed.choices.is_empty() && observed.error.is_none() {
+            if !observed.ready {
+                ctx.label("Loading workspaces…");
+            } else if observed.choices.is_empty() && observed.error.is_none() {
                 ctx.label("No workspaces are available. Create or enroll one through Erlkonig's connected tools.");
+            } else if !observed.choices.is_empty() {
+                let selected_id = source.selected.as_ref().map(|workspace| workspace.id);
+                if let Some(workspace) = workspace_picker_ui(
+                    ctx,
+                    &observed.choices,
+                    &observed.access,
+                    selected_id,
+                ) {
+                    if source.selected.as_ref() != Some(&workspace) {
+                        source.select(Some(workspace));
+                    }
+                }
             }
             if let Some(notice) = &source.notice { ctx.label(egui::RichText::new(notice).color(egui::Color32::LIGHT_RED)); }
             if observed.unavailable > 0 { ctx.label(format!("{} workspace revision(s) are unavailable.", observed.unavailable)); }
@@ -716,5 +806,92 @@ mod tests {
                 .contains("reader stopped")
         );
         assert!(source.snapshot().data.is_none());
+    }
+
+    #[test]
+    fn workspace_picker_table_selects_in_one_click_without_refresh_button() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(GORBIE::themes::industrial_fonts());
+        ctx.set_style_of(egui::Theme::Light, GORBIE::themes::industrial_light());
+
+        let ws_a = Workspace::new("Personal");
+        let ws_b = Workspace::new("DESIGN WORKS");
+        let choices = vec![ws_a.clone(), ws_b.clone()];
+        let mut access = BTreeMap::new();
+        access.insert(
+            ws_a.id,
+            WorkspaceAccess {
+                collections: 38,
+                readable: 38,
+                writable: 38,
+                unknown: 0,
+            },
+        );
+        access.insert(
+            ws_b.id,
+            WorkspaceAccess {
+                collections: 38,
+                readable: 37,
+                writable: 37,
+                unknown: 1,
+            },
+        );
+
+        let find_text_pos = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<egui::Pos2> {
+            fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    egui::Shape::Vec(children) => children.iter().find_map(|c| walk(c, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        };
+
+        let run = |events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(720.0, 320.0),
+            ));
+            raw.events = events;
+            let mut picked = None;
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    picked = workspace_picker_ui(ui, &choices, &access, Some(ws_a.id));
+                });
+            });
+            (picked, output)
+        };
+
+        let (picked0, out0) = run(vec![]);
+        assert!(picked0.is_none());
+        assert!(find_text_pos(&out0.shapes, "Refresh").is_none());
+        assert!(find_text_pos(&out0.shapes, "38 R / 38 W").is_some());
+        assert!(find_text_pos(&out0.shapes, "37 R / 37 W · 1 ?").is_some());
+        let target = find_text_pos(&out0.shapes, "DESIGN WORKS").expect("row rendered");
+
+        // Single click directly selects DESIGN WORKS (no dropdown step).
+        let _ = run(vec![
+            egui::Event::PointerMoved(target),
+            egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (picked1, _) = run(vec![
+            egui::Event::PointerMoved(target),
+            egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(picked1.map(|w| w.id), Some(ws_b.id));
     }
 }
