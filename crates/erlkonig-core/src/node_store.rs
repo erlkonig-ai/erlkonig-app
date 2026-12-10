@@ -544,9 +544,12 @@ impl NodeStore {
     pub fn initialize_workspace_sync(&mut self) -> Result<usize> {
         use triblespace::core::collection::selection::{self, Selection};
         let roots = self.enrolled_roots()?;
+        // One read of the config per call, not per root: this runs on every
+        // controller poll under the node lock, and writing one root's
+        // selection never changes another root's.
+        let facts = selection::config_facts(&self.pile.snapshot()?, self.signer.verifying_key())?;
         let mut written = 0;
         for root in roots {
-            let facts = selection::config_facts(&self.pile.snapshot()?, self.signer.verifying_key())?;
             if selection::sync_selection(&facts, root) == Selection::Unset {
                 selection::write_sync_selection(&mut self.pile, self.config, &self.signer, root, true)?;
                 written += 1;
