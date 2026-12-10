@@ -43,6 +43,7 @@ mod delivery_policy;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
+mod maintenance_worker;
 #[cfg(test)]
 mod maintenance_tests;
 pub(crate) use workspace_upkeep::register_workspace_targets;
@@ -1140,9 +1141,6 @@ fn node_session(
         .enable_all()
         .build()?;
     let metrics_root = with_node(&node, |node| Ok(node.metrics.handle()))?;
-    let mut metrics_targets = PATCH::new();
-    metrics_targets.insert(&Entry::new(&metrics_root.raw));
-    let mut observer = maintenance_observer(signer.verifying_key(), session, status, activity, metrics, diagnostics);
     let mut store = Pile::open_as(&binding.pile, signer.verifying_key())
         .with_context(|| format!("open service pile {}", binding.pile.display()))?;
     let mut hydration = None;
@@ -1176,7 +1174,7 @@ fn node_session(
         }
     };
     let result = if settings.sync_enabled {
-        let mut driver = maintenance_driver([])?;
+        let (maintenance_targets, targets) = watch::channel(Vec::new());
         let mut reporter = crate::swarm_health::Reporter::default();
         let mut publish_health = |health: Option<&triblespace_net::health::HealthSnapshot>| {
             let result = with_node(&node, |node| reporter.publish(node, health));
@@ -1226,12 +1224,23 @@ fn node_session(
                 .collect();
             s.node.sessions_started += 1;
         });
-        let driven: Result<()> = runtime.block_on(async {
+        let driven = maintenance_worker::alongside(
+            settings.maintenance_enabled.then_some(|cancelled| maintenance_worker::run(
+                binding, signer, targets, cancelled, metrics_root, session,
+                status, activity, metrics, diagnostics,
+            )),
+            |mut completed| runtime.block_on(async {
             let stopped = session_stopping(stop.clone()); tokio::pin!(stopped);
             loop {
                 tokio::select! {
                     biased;
                     _ = &mut stopped => break,
+                    _ = async {
+                        match completed.as_mut() {
+                            Some(done) => { let _ = done.await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => break,
                     result = async {
                         let bound = peer.bound_sockets();
                         if recorded_addresses.as_ref() != Some(&bound) {
@@ -1242,7 +1251,6 @@ fn node_session(
                         peer.try_refresh()?;
                         let snapshot = peer.snapshot()?;
                         if discovery_due(&snapshot, previous_snapshot.as_ref()) {
-                            metrics_targets = metrics_maintenance_targets(&snapshot, metrics_root)?;
                             let roots = with_node(&node, NodeStore::workspace_roots)?;
                             let mut next = AllAccessible::discover(&snapshot, signer.verifying_key(), roots)?;
                             // Maintenance remains independently all-accessible.
@@ -1259,7 +1267,7 @@ fn node_session(
                             if settings.maintenance_enabled {
                                 let routes = with_node(&node, NodeStore::maintenance_routes)?;
                                 register_workspace_targets(&mut peer, &mut next, routes)?;
-                                driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
+                                maintenance_targets.send_replace(next.maintenance.clone());
                             }
                             update(status, |s| {
                                 s.sync_collections = next.sync.len(); s.maintenance_targets = next.maintenance.len();
@@ -1296,15 +1304,13 @@ fn node_session(
                                 value.received_bytes = Some(received); value.sent_bytes = Some(sent as u128); let _ = metrics.send(value);
                             }
                         }
-                        if settings.maintenance_enabled { driver.tick(&mut peer, signer, &mut |event| observer(event, &metrics_targets)).await?; }
                         tokio::time::sleep(loop_delay).await;
                         Ok::<(), anyhow::Error>(())
                     } => result?,
                 }
             }
             Ok(())
-        });
-        drop(driver);
+        }));
         drop(previous_snapshot);
         let stopped = peer
             .shutdown_and_join()
@@ -1315,6 +1321,9 @@ fn node_session(
             (CleanupFailure::StoreCloseFailed, closed),
         ], status, &node, attempt, stop.borrow().as_ref())
     } else {
+        let mut metrics_targets = PATCH::new();
+        metrics_targets.insert(&Entry::new(&metrics_root.raw));
+        let mut observer = maintenance_observer(signer.verifying_key(), session, status, activity, metrics, diagnostics);
         let mut driver = maintenance_driver([])?;
         let mut previous_snapshot = None;
         *entered = true;
