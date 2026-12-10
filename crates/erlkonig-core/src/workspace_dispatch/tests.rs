@@ -1508,7 +1508,7 @@ fn search_uses_only_explicit_workspace_roots_and_reports_each_source() {
         (
             "knowledge",
             faculties::schemas::wiki::DEFAULT_SCOPE_ID,
-            "ascii_substring_current_title_and_body",
+            "bm25_word_title_and_body_current",
         ),
         (
             "memory",
