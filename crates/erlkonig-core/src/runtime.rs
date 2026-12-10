@@ -43,6 +43,8 @@ mod delivery_policy;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
+#[cfg(test)]
+mod maintenance_tests;
 pub(crate) use workspace_upkeep::register_workspace_targets;
 pub use placement::PlacementExecutor;
 #[cfg(feature = "embedded-drive")]
@@ -1001,6 +1003,8 @@ fn maintenance_observer<'a>(
     // when an in-flight tick is dropped. No-op ticks emit no HopStarted.
     let mut work = None;
     move |event, metrics_targets| {
+        #[cfg(test)]
+        maintenance_tests::on_event(endpoint, &event);
         // Upstream has already converted its error into a String and may have
         // released temporary FDs. Capture before this handler's own formatting,
         // activity/status locks, or unbounded ordinary sample channel.
@@ -1180,6 +1184,10 @@ fn node_session(
         };
         publish_health(None);
         let mut next_health = Instant::now();
+        let report_every = triblespace_net::health_record::REPORT_EVERY;
+        let loop_delay = Duration::from_secs(1);
+        #[cfg(test)]
+        let (report_every, loop_delay) = maintenance_tests::timing(signer.verifying_key(), report_every, loop_delay);
         let mut next_telemetry = Instant::now();
         let mut telemetry = crate::sync_telemetry::Reporter::default();
         let mut peer = Peer::new(
@@ -1264,7 +1272,7 @@ fn node_session(
                             let health = peer.health();
                             let result = with_node(&node, |node| telemetry.publish(node, &health));
                             update(status, |s| s.sync_telemetry_problem = result.err().map(|error| error.to_string()));
-                            next_telemetry = Instant::now() + triblespace_net::health_record::REPORT_EVERY;
+                            next_telemetry = Instant::now() + report_every;
                         }
                         let measured = telemetry.publisher().map(|_| Instant::now());
                         let progress = activity.during(peer.reconcile()).await;
@@ -1275,7 +1283,7 @@ fn node_session(
                         let health = peer.health();
                         if Instant::now() >= next_health {
                             publish_health(Some(&health));
-                            next_health = Instant::now() + triblespace_net::health_record::REPORT_EVERY;
+                            next_health = Instant::now() + report_every;
                         }
                         let sent = health.blob_serving.sent_bytes;
                         let waiting = health.named_unselected.iter().map(|root| format!("blake3:{}", hex::encode(root.raw))).collect::<Vec<_>>();
@@ -1289,7 +1297,7 @@ fn node_session(
                             }
                         }
                         if settings.maintenance_enabled { driver.tick(&mut peer, signer, &mut |event| observer(event, &metrics_targets)).await?; }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        tokio::time::sleep(loop_delay).await;
                         Ok::<(), anyhow::Error>(())
                     } => result?,
                 }
