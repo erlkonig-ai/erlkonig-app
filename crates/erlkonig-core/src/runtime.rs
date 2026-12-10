@@ -1030,7 +1030,7 @@ fn maintenance_observer<'a>(
                 publications
                     .merges
                     .saturating_add(publications.derives)
-                    .saturating_add(publications.maps),
+                    .saturating_add(publications.attaches),
                 error,
             ),
             Event::Failure { reference, error } => {
@@ -2140,7 +2140,7 @@ mod tests {
                 driver.retarget(selection.maintenance.iter().copied().map(Target::Handle));
                 let pass = driver.tick(&mut node.pile, &signer, &mut |event| {
                     if let Event::HopFinished { collection, publications, .. } = &event {
-                        if *collection == attached.handle() { metrics_maps += publications.maps; }
+                        if *collection == attached.handle() { metrics_maps += publications.attaches; }
                         if *collection == metrics_root { metrics_merges += publications.merges; }
                     }
                     observer(event, &family);

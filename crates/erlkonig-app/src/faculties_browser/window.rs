@@ -344,6 +344,7 @@ fn work(
                         }
                         HostAction::Prioritize { higher, lower } => GameWrite::Prioritize { higher, lower },
                         HostAction::MarkGoalUnclear { goal } => GameWrite::Unclear(goal),
+                        HostAction::MarkGoalRecheck { goal } => GameWrite::Recheck(goal),
                     };
                     before_export()?;
                     let cancelled = || stop.load(Ordering::Acquire)
@@ -370,6 +371,12 @@ fn work(
                                     pile, signer, *route, goal, None, before_commit,
                                 ))?;
                                 Ok(Some("Goal marked unclear."))
+                            }
+                            GameWrite::Recheck(goal) => {
+                                pollster::block_on(operations::mark_recheck_in(
+                                    pile, signer, *route, goal, None, before_commit,
+                                ))?;
+                                Ok(Some("Goal flagged for recheck."))
                             }
                         }
                     }).map_err(|e| format!("{e:#}"))
@@ -477,6 +484,7 @@ impl Host for WorkspaceHost {
             let status = match action {
                 HostAction::Prioritize { .. } => "Recording priority…",
                 HostAction::MarkGoalUnclear { .. } => "Marking goal unclear…",
+                HostAction::MarkGoalRecheck { .. } => "Flagging goal for recheck…",
                 HostAction::KnowledgeLink(_) | HostAction::Entity(_) => {
                     if !data.loaded_context().contains(SourceKey::Files) {
                         return Err("Files are unavailable in this workspace.".into());

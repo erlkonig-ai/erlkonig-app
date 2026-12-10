@@ -101,7 +101,7 @@ fn registered_archive_mapping_retargets_with_ordinary_app_targets() {
         assert_eq!(pass.failures, 0, "{events:?}");
         assert!(events.iter().any(|event| matches!(event,
             Event::HopFinished { collection, publications, .. }
-                if *collection == index.handle() && publications.maps > 0)));
+                if *collection == index.handle() && publications.attaches > 0)));
         assert!(store.snapshot().unwrap().attached(index).unwrap().residual().is_empty());
         assert!(store.snapshot().unwrap().attached(ordinary_index).unwrap().residual().is_empty());
 
@@ -264,7 +264,7 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
     assert_eq!(pass.failures, 0, "{events:?}");
     assert!(events.iter().any(|event| matches!(event,
         Event::HopFinished { collection, publications, .. }
-            if *collection == index.handle() && publications.maps > 0)));
+            if *collection == index.handle() && publications.attaches > 0)));
     assert!(
         store
             .snapshot()

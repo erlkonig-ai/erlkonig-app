@@ -1521,6 +1521,23 @@ fn search_uses_only_explicit_workspace_roots_and_reports_each_source() {
             "substring_name_media_type_and_tags_only",
         ),
     ];
+    let empty_sources = [
+        (
+            "mail",
+            faculties::schemas::mail::DEFAULT_SCOPE_ID,
+            "bm25_word_subject_and_body_per_projection",
+        ),
+        (
+            "teams",
+            faculties::schemas::teams::DEFAULT_SCOPE_ID,
+            "bm25_word_message_content_live",
+        ),
+        (
+            "discord",
+            faculties::schemas::discord::DEFAULT_SCOPE_ID,
+            "bm25_word_message_content_live",
+        ),
+    ];
     for (workspace, marker, other) in [
         (&a, "amberneedle", "blueneedle"),
         (&b, "blueneedle", "amberneedle"),
@@ -1530,7 +1547,10 @@ fn search_uses_only_explicit_workspace_roots_and_reports_each_source() {
         // workspace pin. Do not invent a pinned revision in the result.
         assert_eq!(report["workspace_revision"], Value::Null, "{report}");
         assert_eq!(report["limit_per_source"], 10, "{report}");
-        assert_eq!(report["sources"].as_array().unwrap().len(), methods.len());
+        assert_eq!(
+            report["sources"].as_array().unwrap().len(),
+            methods.len() + empty_sources.len()
+        );
         for (role, scope, method) in &methods {
             let source = report["sources"]
                 .as_array()
@@ -1575,6 +1595,22 @@ fn search_uses_only_explicit_workspace_roots_and_reports_each_source() {
                 }
                 _ => unreachable!(),
             }
+        }
+        for (role, scope, method) in &empty_sources {
+            let source = report["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|source| source["role"] == *role)
+                .unwrap();
+            assert_eq!(
+                source["collection"],
+                hex::encode(workspace.routes[scope].raw)
+            );
+            assert_eq!(source["method"], *method);
+            assert_eq!(source["status"], "answered", "{source}");
+            assert_eq!(source["total_matches"], 0, "{source}");
+            assert!(source["hits"].as_array().unwrap().is_empty(), "{source}");
         }
         let absent = query(workspace, other);
         for source in absent["sources"].as_array().unwrap() {
