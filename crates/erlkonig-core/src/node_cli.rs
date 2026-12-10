@@ -114,6 +114,7 @@ pub fn run(args: &[OsString]) -> Result<bool> {
             }
             let observed = snapshot(&path, signer)?;
             let mut seeds = Vec::new();
+            let mut routes = Vec::new();
             let config_handle = faculties::config::handle(signer);
             let mut config_report =
                 json!({"handle":hex::encode(config_handle.raw),"resident":false});
@@ -146,10 +147,12 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                     { _?route @ faculties::schemas::config::config::selects: ?root },
                 ])));
                 let workspaces = view.workspace_ids()?.into_iter().map(|id| match view.workspace(id) {
-                    Ok(Some(workspace)) => json!({"revision":format!("{id:X}"),"label":workspace.label,
+                    Ok(Some(workspace)) => {
+                        routes.extend(workspace.routes.iter().map(|(role, root)| (*role, *root)));
+                        json!({"revision":format!("{id:X}"),"label":workspace.label,
                         "routes":workspace.routes.into_iter().map(|(role,root)|
                             (crate::workspace::role_name(role).unwrap_or("unknown").to_owned(),hex::encode(root.raw)))
-                            .collect::<std::collections::BTreeMap<_,_>>() }),
+                            .collect::<std::collections::BTreeMap<_,_>>() }) },
                     Ok(None) => json!({"revision":format!("{id:X}"),"withdrawn":true}),
                     Err(error) => json!({"revision":format!("{id:X}"),"problem":format!("{error:#}")}),
                 }).collect::<Vec<_>>();
@@ -166,6 +169,7 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                 seeds.iter().copied(),
             )?;
             selection.sync = crate::workspace::selected_sync_roots(&observed, signer)?;
+            let cold = crate::runtime::discover_workspace_targets(&observed, signer, &mut selection, routes)?;
             let mut named = Vec::new();
             for handle in crate::workspace::candidates(&observed, seeds)? {
                 if let Ok(facts) = observed.get::<TribleSet, _>(handle) {
@@ -188,6 +192,7 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                 "{}",
                 serde_json::to_string_pretty(&json!({"named":named,"config":config_report,
                 "sync":handles(selection.sync),"maintenance":handles(selection.maintenance),
+                "maintenance_routes":cold.into_iter().map(|(role, root)| json!({"role":format!("{role:X}"),"root":hex::encode(root.raw)})).collect::<Vec<_>>(),
                 "denied":handles(selection.denied),"pending":selection.pending}))?
             );
         }
