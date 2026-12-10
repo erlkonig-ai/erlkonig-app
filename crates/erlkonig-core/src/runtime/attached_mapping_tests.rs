@@ -1,16 +1,19 @@
 //! CPU-only in-memory tests of the driver shared by both service modes.
 //! No Runtime startup, peer, filesystem, environment, credentials or keychain.
 
-use super::{maintenance_driver, AllAccessible, Event, Target, discovery_due};
+use super::{
+    AllAccessible, Event, Target, discovery_due, maintenance_driver, register_workspace_targets,
+};
 use ed25519_dalek::SigningKey;
 use faculties::archive_bm25::ArchiveTextBm25Mapping;
 use faculties::schemas::blockdag::content_fact;
 use triblespace::core::collection::succinctarchive_union::simple_to_succinct;
 use triblespace::core::collection::{
-    registered_targets, AdmissionPolicy, CollectionPolicy, CollectionSnapshotExt, CollectionStoreExt,
+    AdmissionPolicy, CollectionPolicy, CollectionSnapshotExt, CollectionStoreExt,
+    registered_targets,
 };
 use triblespace::core::metadata;
-use triblespace::core::repo::{memoryrepo::MemoryRepo, SnapshotSource};
+use triblespace::core::repo::{SnapshotSource, memoryrepo::MemoryRepo};
 use triblespace::macros::entity;
 
 #[test]
@@ -23,45 +26,102 @@ fn saved_workspace_targets_create_first_local_cover_without_source_write() {
     let host = SigningKey::from_bytes(&[91; 32]);
     let author = SigningKey::from_bytes(&[92; 32]);
     let mut store = MemoryRepo::for_host(host.verifying_key());
-    let source = store.collection("received Goals", CollectionPolicy::new(
-        AdmissionPolicy::direct(host.verifying_key()),
-        AdmissionPolicy::direct(author.verifying_key()),
-    )).unwrap();
-    let denied = store.collection("not admitted", CollectionPolicy::new(
-        AdmissionPolicy::direct(author.verifying_key()),
-        AdmissionPolicy::direct(author.verifying_key()),
-    )).unwrap();
-    store.commit(source, &author, entity! { metadata::name: "received evidence" }).unwrap();
+    let source = store
+        .collection(
+            "received Goals",
+            CollectionPolicy::new(
+                AdmissionPolicy::direct(host.verifying_key()),
+                AdmissionPolicy::direct(author.verifying_key()),
+            ),
+        )
+        .unwrap();
+    let denied = store
+        .collection(
+            "not admitted",
+            CollectionPolicy::new(
+                AdmissionPolicy::direct(author.verifying_key()),
+                AdmissionPolicy::direct(author.verifying_key()),
+            ),
+        )
+        .unwrap();
+    store
+        .commit(
+            source,
+            &author,
+            entity! { metadata::name: "received evidence" },
+        )
+        .unwrap();
     let before = store.snapshot().unwrap();
-    assert!(!source.writer_is_admitted(&before, host.verifying_key()).unwrap());
+    assert!(
+        !source
+            .writer_is_admitted(&before, host.verifying_key())
+            .unwrap()
+    );
     assert!(attached_to(&before, source.handle()).unwrap().is_empty());
-    let selectors = [CollectionRecordSelector::Foundations(source.handle())].into_iter().collect();
+    let selectors = [CollectionRecordSelector::Foundations(source.handle())]
+        .into_iter()
+        .collect();
     let originals = before.select_records(&selectors).unwrap();
-    let mut selected = AllAccessible::discover(&before, host.verifying_key(), [source.handle(), denied.handle()]).unwrap();
-    let routes = [(compass::DEFAULT_SCOPE_ID, source.handle()), (compass::DEFAULT_SCOPE_ID, denied.handle())];
-    register_workspace_targets(&mut store, &mut selected, routes).unwrap();
+    let mut selected = AllAccessible::discover(
+        &before,
+        host.verifying_key(),
+        [source.handle(), denied.handle()],
+    )
+    .unwrap();
+    let routes = [
+        (compass::DEFAULT_SCOPE_ID, source.handle()),
+        (compass::DEFAULT_SCOPE_ID, denied.handle()),
+    ];
+    register_workspace_targets(&mut store, host.verifying_key(), &mut selected, routes).unwrap();
     let (succinct, rank9) = faculties::storage::attach_fact_indexes(&mut store, source).unwrap();
     assert!(selected.maintenance.contains(&rank9.handle()));
     assert!(!selected.maintenance.contains(&denied.handle()));
-    assert!(attached_to(&store.snapshot().unwrap(), source.handle()).unwrap().is_empty(),
-        "registration alone publishes no image or source record");
-    assert_eq!(store.snapshot().unwrap().select_records(&selectors).unwrap(), originals);
+    assert!(
+        attached_to(&store.snapshot().unwrap(), source.handle())
+            .unwrap()
+            .is_empty(),
+        "registration alone publishes no image or source record"
+    );
+    assert_eq!(
+        store
+            .snapshot()
+            .unwrap()
+            .select_records(&selectors)
+            .unwrap(),
+        originals
+    );
 
-    let mut driver = maintenance_driver(selected.maintenance.into_iter().map(Target::Handle)).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut driver =
+        maintenance_driver(selected.maintenance.into_iter().map(Target::Handle)).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     runtime.block_on(async {
-        let pass = driver.tick(&mut store, &host, &mut |_| {}).await.unwrap().unwrap();
+        let pass = driver
+            .tick(&mut store, &host, &mut |_| {})
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(pass.failures, 0);
     });
     let after = store.snapshot().unwrap();
     assert!(after.attached(succinct).unwrap().residual().is_empty());
     assert!(after.attached(rank9).unwrap().residual().is_empty());
     let facts: faculties::storage::FactArchive = after.attached(rank9).unwrap().view().unwrap();
-    assert!(exists!(pattern!(&facts, [{ metadata::name: "received evidence" }])));
-    assert_eq!(after.select_records(&selectors).unwrap(), originals,
-        "local host upkeep does not republish the author's foundations");
+    assert!(exists!(
+        pattern!(&facts, [{ metadata::name: "received evidence" }])
+    ));
+    assert_eq!(
+        after.select_records(&selectors).unwrap(),
+        originals,
+        "local host upkeep does not republish the author's foundations"
+    );
     assert!(attached_to(&after, denied.handle()).unwrap().is_empty());
-    assert!(attached_to(&before, source.handle()).unwrap().is_empty(), "old snapshot stays frozen");
+    assert!(
+        attached_to(&before, source.handle()).unwrap().is_empty(),
+        "old snapshot stays frozen"
+    );
 }
 
 #[test]
@@ -69,58 +129,185 @@ fn registered_archive_mapping_retargets_with_ordinary_app_targets() {
     let host = SigningKey::from_bytes(&[81; 32]);
     let author = SigningKey::from_bytes(&[82; 32]);
     let mut store = MemoryRepo::for_host(host.verifying_key());
-    let archive = store.collection("readable Archive", CollectionPolicy::new(
-        AdmissionPolicy::Open, AdmissionPolicy::direct(author.verifying_key()),
-    )).unwrap();
-    let ordinary = store.collection("ordinary app root",
-        faculties::collection_names::private_policy(host.verifying_key())).unwrap();
+    let archive = store
+        .collection(
+            "readable Archive",
+            CollectionPolicy::new(
+                AdmissionPolicy::Open,
+                AdmissionPolicy::direct(author.verifying_key()),
+            ),
+        )
+        .unwrap();
+    let ordinary = store
+        .collection(
+            "ordinary app root",
+            faculties::collection_names::private_policy(host.verifying_key()),
+        )
+        .unwrap();
+    select(&mut store, &host, archive.handle());
     let index = store.attach(archive, ArchiveTextBm25Mapping).unwrap();
     let ordinary_index = store.attach(ordinary, simple_to_succinct()).unwrap();
-    store.commit(archive, &author, entity! { content_fact::payload: "first comet" }).unwrap();
-    store.commit(ordinary, &host, entity! { metadata::name: "first ordinary" }).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    store
+        .commit(
+            archive,
+            &author,
+            entity! { content_fact::payload: "first comet" },
+        )
+        .unwrap();
+    store
+        .commit(
+            ordinary,
+            &host,
+            entity! { metadata::name: "first ordinary" },
+        )
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     runtime.block_on(async {
         // Initial MAPs name the attachments. Registration supplies executable
         // mappings; the app's discovery does not invent index declarations.
-        store.maintain_attached_with::<ArchiveTextBm25Mapping>(index, &host).await.unwrap();
-        store.maintain_attached(ordinary_index, &host).await.unwrap();
-        store.commit(archive, &author, entity! { content_fact::payload: "second comet" }).unwrap();
-        store.commit(ordinary, &host, entity! { metadata::name: "second ordinary" }).unwrap();
+        store
+            .maintain_attached_with::<ArchiveTextBm25Mapping>(index, &host)
+            .await
+            .unwrap();
+        store
+            .maintain_attached(ordinary_index, &host)
+            .await
+            .unwrap();
+        store
+            .commit(
+                archive,
+                &author,
+                entity! { content_fact::payload: "second comet" },
+            )
+            .unwrap();
+        store
+            .commit(
+                ordinary,
+                &host,
+                entity! { metadata::name: "second ordinary" },
+            )
+            .unwrap();
         let snapshot = store.snapshot().unwrap();
         assert!(!snapshot.attached(index).unwrap().residual().is_empty());
-        assert!(!snapshot.attached(ordinary_index).unwrap().residual().is_empty());
-        let selected = AllAccessible::discover(&snapshot, host.verifying_key(), []).unwrap();
+        assert!(
+            !snapshot
+                .attached(ordinary_index)
+                .unwrap()
+                .residual()
+                .is_empty()
+        );
+        let mut selected = AllAccessible::discover(&snapshot, host.verifying_key(), []).unwrap();
+        register_workspace_targets(&mut store, host.verifying_key(), &mut selected, []).unwrap();
         assert!(selected.maintenance.contains(&index.handle()));
-        assert!(selected.maintenance.contains(&ordinary.handle()));
+        assert!(
+            !selected.maintenance.contains(&ordinary.handle()),
+            "roots enter only as driver dependencies"
+        );
         assert!(selected.maintenance.contains(&ordinary_index.handle()));
-        let mut driver = maintenance_driver(selected.maintenance.into_iter().map(Target::Handle)).unwrap();
-        assert_eq!(registered_targets(&snapshot, driver.registered()).unwrap().len(), 1);
+        let mut driver =
+            maintenance_driver(selected.maintenance.into_iter().map(Target::Handle)).unwrap();
+        assert_eq!(
+            registered_targets(&snapshot, driver.registered())
+                .unwrap()
+                .len(),
+            2
+        );
         drop(snapshot);
         let mut events = Vec::new();
-        let pass = driver.tick(&mut store, &host, &mut |event| events.push(event)).await.unwrap().unwrap();
+        let pass = driver
+            .tick(&mut store, &host, &mut |event| events.push(event))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(pass.failures, 0, "{events:?}");
         assert!(events.iter().any(|event| matches!(event,
             Event::HopFinished { collection, publications, .. }
                 if *collection == index.handle() && publications.attaches > 0)));
-        assert!(store.snapshot().unwrap().attached(index).unwrap().residual().is_empty());
-        assert!(store.snapshot().unwrap().attached(ordinary_index).unwrap().residual().is_empty());
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .attached(index)
+                .unwrap()
+                .residual()
+                .is_empty()
+        );
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .attached(ordinary_index)
+                .unwrap()
+                .residual()
+                .is_empty()
+        );
 
         // A newly saved root changes the target set. Retarget keeps the
         // original ordinary root and attachment alongside the Faculty index.
-        let saved = store.collection("new saved app root",
-            faculties::collection_names::private_policy(host.verifying_key())).unwrap();
-        store.commit(archive, &author, entity! { content_fact::payload: "third comet" }).unwrap();
-        store.commit(ordinary, &host, entity! { metadata::name: "third ordinary" }).unwrap();
-        let selected = AllAccessible::discover(&store.snapshot().unwrap(), host.verifying_key(), [saved.handle()]).unwrap();
-        assert!(selected.maintenance.contains(&saved.handle()));
-        assert!(selected.maintenance.contains(&ordinary.handle()));
+        let saved = store
+            .collection(
+                "new saved app root",
+                faculties::collection_names::private_policy(host.verifying_key()),
+            )
+            .unwrap();
+        store
+            .commit(
+                archive,
+                &author,
+                entity! { content_fact::payload: "third comet" },
+            )
+            .unwrap();
+        store
+            .commit(
+                ordinary,
+                &host,
+                entity! { metadata::name: "third ordinary" },
+            )
+            .unwrap();
+        let mut selected = AllAccessible::discover(
+            &store.snapshot().unwrap(),
+            host.verifying_key(),
+            [saved.handle()],
+        )
+        .unwrap();
+        register_workspace_targets(&mut store, host.verifying_key(), &mut selected, []).unwrap();
+        assert!(
+            !selected.maintenance.contains(&saved.handle()),
+            "unindexed roots are not maintenance requests"
+        );
+        assert!(
+            !selected.maintenance.contains(&ordinary.handle()),
+            "roots enter only as driver dependencies"
+        );
         assert!(selected.maintenance.contains(&ordinary_index.handle()));
         assert!(selected.maintenance.contains(&index.handle()));
         driver.retarget(selected.maintenance.into_iter().map(Target::Handle));
-        let pass = driver.tick(&mut store, &host, &mut |_| {}).await.unwrap().unwrap();
+        let pass = driver
+            .tick(&mut store, &host, &mut |_| {})
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(pass.failures, 0);
-        assert!(store.snapshot().unwrap().attached(index).unwrap().residual().is_empty());
-        assert!(store.snapshot().unwrap().attached(ordinary_index).unwrap().residual().is_empty());
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .attached(index)
+                .unwrap()
+                .residual()
+                .is_empty()
+        );
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .attached(ordinary_index)
+                .unwrap()
+                .residual()
+                .is_empty()
+        );
     });
 }
 
@@ -129,16 +316,34 @@ fn registered_archive_mapping_does_not_bypass_parent_read_admission() {
     let owner = SigningKey::from_bytes(&[83; 32]);
     let stranger = SigningKey::from_bytes(&[84; 32]);
     let mut store = MemoryRepo::for_host(owner.verifying_key());
-    let archive = store.collection("private Archive",
-        faculties::collection_names::private_policy(owner.verifying_key())).unwrap();
+    let archive = store
+        .collection(
+            "private Archive",
+            faculties::collection_names::private_policy(owner.verifying_key()),
+        )
+        .unwrap();
     let index = store.attach(archive, ArchiveTextBm25Mapping).unwrap();
-    store.commit(archive, &owner, entity! { content_fact::payload: "private comet" }).unwrap();
-    tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(
-        store.maintain_attached_with::<ArchiveTextBm25Mapping>(index, &owner),
-    ).unwrap();
+    store
+        .commit(
+            archive,
+            &owner,
+            entity! { content_fact::payload: "private comet" },
+        )
+        .unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(store.maintain_attached_with::<ArchiveTextBm25Mapping>(index, &owner))
+        .unwrap();
     let snapshot = store.snapshot().unwrap();
-    assert_eq!(registered_targets(&snapshot, &faculties::maintenance::mappings()).unwrap().len(), 1);
-    let selected = AllAccessible::discover(&snapshot, stranger.verifying_key(), []).unwrap();
+    assert_eq!(
+        registered_targets(&snapshot, &faculties::maintenance::mappings())
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut selected = AllAccessible::discover(&snapshot, stranger.verifying_key(), []).unwrap();
+    register_workspace_targets(&mut store, stranger.verifying_key(), &mut selected, []).unwrap();
     assert!(selected.denied.contains(&archive.handle()));
     assert!(!selected.maintenance.contains(&archive.handle()));
     assert!(!selected.maintenance.contains(&index.handle()));
@@ -146,7 +351,7 @@ fn registered_archive_mapping_does_not_bypass_parent_read_admission() {
 
 #[test]
 fn attachment_discovery_retargets_maintenance_on_store_changes() {
-    use triblespace::core::collection::{CollectionRead, attached_to, grant_collection_read};
+    use triblespace::core::collection::{CollectionRead, grant_collection_read};
     use triblespace::core::repo::{BlobStoreGet, BlobStorePut, CapabilityProofStore};
     use triblespace::prelude::{TribleSet, blobencodings::SimpleArchive};
 
@@ -168,6 +373,7 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
     store
         .commit(visible, &host, entity! { metadata::name: "initial" })
         .unwrap();
+    select(&mut store, &host, visible.handle());
     let index = store.attach(visible, simple_to_succinct()).unwrap();
 
     let mut remote = MemoryRepo::for_host(owner.verifying_key());
@@ -190,19 +396,9 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
     let mut poll = |store: &mut MemoryRepo| {
         let snapshot = store.snapshot().unwrap();
         let selected = discovery_due(&snapshot, previous.as_ref()).then(|| {
-            let selected = AllAccessible::discover(&snapshot, host.verifying_key(), []).unwrap();
-            let mut expected = selected.sync.clone();
-            for root in &selected.sync {
-                expected.extend(
-                    attached_to(&snapshot, *root)
-                        .unwrap()
-                        .into_iter()
-                        .map(|a| a.handle),
-                );
-            }
-            expected.sort_unstable();
-            expected.dedup();
-            assert_eq!(selected.maintenance, expected);
+            let mut selected =
+                AllAccessible::discover(&snapshot, host.verifying_key(), []).unwrap();
+            register_workspace_targets(store, host.verifying_key(), &mut selected, []).unwrap();
             driver.retarget(selected.maintenance.iter().copied().map(Target::Handle));
             selected
         });
@@ -211,13 +407,10 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
     };
 
     let initial = poll(&mut store).unwrap();
-    assert_eq!(initial.sync, [visible.handle()]);
-    assert_eq!(initial.maintenance, [visible.handle()]);
+    assert!(initial.sync.contains(&visible.handle()));
+    assert!(initial.maintenance.is_empty());
     assert_eq!(initial.pending.len(), 1);
-    assert_eq!(
-        store.snapshot().unwrap().collections().unwrap(),
-        [visible.handle()]
-    );
+    assert_eq!(store.snapshot().unwrap().collections().unwrap().len(), 2);
     assert!(poll(&mut store).is_none());
 
     assert_eq!(
@@ -225,14 +418,11 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
         invited.handle()
     );
     let descriptor_arrival = poll(&mut store).unwrap();
-    assert_eq!(descriptor_arrival.sync.len(), 2);
+    assert_eq!(descriptor_arrival.sync.len(), 3);
     assert!(descriptor_arrival.sync.contains(&invited.handle()));
-    assert_eq!(descriptor_arrival.maintenance, descriptor_arrival.sync);
+    assert!(descriptor_arrival.maintenance.is_empty());
     assert!(descriptor_arrival.pending.is_empty());
-    assert_eq!(
-        store.snapshot().unwrap().collections().unwrap(),
-        [visible.handle()]
-    );
+    assert_eq!(store.snapshot().unwrap().collections().unwrap().len(), 2);
 
     store
         .commit(denied, &owner, entity! { metadata::name: "unrelated" })
@@ -241,7 +431,7 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
     assert_eq!(unrelated.sync, descriptor_arrival.sync);
     assert_eq!(unrelated.maintenance, descriptor_arrival.maintenance);
     assert_eq!(unrelated.denied, [denied.handle()]);
-    assert_eq!(store.snapshot().unwrap().collections().unwrap().len(), 2);
+    assert_eq!(store.snapshot().unwrap().collections().unwrap().len(), 3);
     assert!(poll(&mut store).is_none());
 
     runtime
@@ -249,9 +439,9 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
         .unwrap();
     let first_map = poll(&mut store).unwrap();
     assert_eq!(first_map.sync, unrelated.sync);
-    assert_eq!(first_map.maintenance.len(), 3);
+    assert_eq!(first_map.maintenance, [index.handle()]);
     assert!(first_map.maintenance.contains(&index.handle()));
-    assert_eq!(store.snapshot().unwrap().collections().unwrap().len(), 3);
+    assert_eq!(store.snapshot().unwrap().collections().unwrap().len(), 4);
     store
         .commit(visible, &host, entity! { metadata::name: "second" })
         .unwrap();
@@ -274,4 +464,21 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
             .residual()
             .is_empty()
     );
+}
+
+fn select(
+    store: &mut MemoryRepo,
+    signer: &SigningKey,
+    root: triblespace::core::collection::CollectionHandle,
+) {
+    let config = store
+        .collection(
+            "config",
+            faculties::collection_names::private_policy(signer.verifying_key()),
+        )
+        .unwrap();
+    triblespace::core::collection::selection::write_sync_selection(
+        store, config, signer, root, true,
+    )
+    .unwrap();
 }

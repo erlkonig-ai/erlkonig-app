@@ -43,7 +43,7 @@ mod delivery_policy;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
-pub(crate) use workspace_upkeep::register_workspace_targets;
+pub(crate) use workspace_upkeep::{register_workspace_targets, discover_workspace_targets};
 pub use placement::PlacementExecutor;
 #[cfg(feature = "embedded-drive")]
 pub use placement::embedded::{ResidentModel, ResidentSessions, ResidentStop};
@@ -955,12 +955,12 @@ fn sample(
 }
 
 // Both service modes use the same executable Faculty mappings. Discovery
-// still chooses the full admitted app target set, including ordinary roots.
+// selects requested indexes; their sources are driver dependencies.
 pub(crate) fn maintenance_driver<R: StoreSnapshot>(
     targets: impl IntoIterator<Item = Target>,
-) -> Result<Driver<R, ((), faculties::maintenance::Mappings)>> {
+) -> Result<Driver<R, ((), faculties::maintenance::CpuMappings)>> {
     Ok(Driver::new(targets, true, SuccinctBackend::Cpu)?
-        .with_registered(faculties::maintenance::mappings()))
+        .with_registered(faculties::maintenance::cpu_mappings()))
 }
 
 fn discovery_due<R: StoreSnapshot>(snapshot: &R, previous: Option<&R>) -> bool {
@@ -1237,7 +1237,7 @@ fn node_session(
                             metrics_targets = metrics_maintenance_targets(&snapshot, metrics_root)?;
                             let roots = with_node(&node, NodeStore::workspace_roots)?;
                             let mut next = AllAccessible::discover(&snapshot, signer.verifying_key(), roots)?;
-                            // Maintenance remains independently all-accessible.
+                            // Maintenance follows workspace demand and installed indexes.
                             // Only the pile's native Selected relation peers and
                             // hydrates in Full mode; grants alone select nothing.
                             next.sync = crate::workspace::selected_sync_roots(&snapshot, signer.verifying_key())?;
@@ -1250,7 +1250,7 @@ fn node_session(
                             }
                             if settings.maintenance_enabled {
                                 let routes = with_node(&node, NodeStore::maintenance_routes)?;
-                                register_workspace_targets(&mut peer, &mut next, routes)?;
+                                register_workspace_targets(&mut peer, signer.verifying_key(), &mut next, routes)?;
                                 driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
                             }
                             update(status, |s| {
@@ -1337,7 +1337,7 @@ fn node_session(
                             let mut next = AllAccessible::discover(&snapshot, signer.verifying_key(),
                                 with_node(&node, NodeStore::workspace_roots)?)?;
                             let routes = with_node(&node, NodeStore::maintenance_routes)?;
-                            register_workspace_targets(&mut store, &mut next, routes)?;
+                            register_workspace_targets(&mut store, signer.verifying_key(), &mut next, routes)?;
                             driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
                             update(status, |s| { s.maintenance_targets = next.maintenance.len(); s.warnings = next.pending.clone(); });
                         }
@@ -2131,9 +2131,11 @@ mod tests {
             // one controller batch. No clocks, sleeps, endpoints or live data.
             for _ in 0..32 {
                 let snapshot = node.pile.snapshot().unwrap();
-                let selection = AllAccessible::discover(&snapshot, signer.verifying_key(), []).unwrap();
+                let mut selection = AllAccessible::discover(&snapshot, signer.verifying_key(), []).unwrap();
+                register_workspace_targets(&mut node.pile, signer.verifying_key(), &mut selection,
+                    [(faculties::schemas::message::DEFAULT_SCOPE_ID, ordinary.handle())]).unwrap();
                 let family = metrics_maintenance_targets(&snapshot, node.metrics.handle()).unwrap();
-                assert!(selection.maintenance.contains(&node.metrics.handle()));
+                assert!(!selection.maintenance.contains(&node.metrics.handle()), "root is an upstream dependency");
                 assert!(selection.maintenance.contains(&attached.handle()));
                 assert!(family.get(&attached.handle().raw).is_some());
                 assert!(family.get(&ordinary.handle().raw).is_none());
@@ -2338,3 +2340,6 @@ mod tests {
 
 #[cfg(test)]
 mod attached_mapping_tests;
+
+#[cfg(test)]
+mod maintenance_scope_tests;

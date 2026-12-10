@@ -336,7 +336,7 @@ impl Fixture {
             &node.pile.snapshot().unwrap(), signer.verifying_key(), roots,
         ).unwrap();
         let routes = node.maintenance_routes().unwrap();
-        register_workspace_targets(&mut node.pile, &mut selected, routes).unwrap();
+        register_workspace_targets(&mut node.pile, node.signer.verifying_key(), &mut selected, routes).unwrap();
         let mut driver = maintenance_driver(selected.maintenance.into_iter().map(Target::Handle)).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
@@ -2301,4 +2301,56 @@ fn erp_reenable_uses_new_authority_even_when_a_previous_root_was_shared() {
     assert_ne!(original.handle(), fresh.handle());
     assert!(original.reader_is_admitted(&snap, key).unwrap());
     assert!(!fresh.reader_is_admitted(&snap, key).unwrap());
+}
+
+#[test]
+fn newly_enrolled_workspace_cold_indexes_survive_remote_writes_and_reopen() {
+    use triblespace::core::collection::{Collection, CollectionSnapshotExt};
+    let owner = Fixture::new();
+    let recipient = Fixture::new();
+    let id = owner.create("DESIGN WORKS / Geschäftsführung");
+    let workspace = owner.workspace(&id);
+    // These roles were missing from the former four-role declaration. Exercise
+    // real enrollment and native evidence transfer, not manually supplied routes.
+    let roles = [
+        faculties::schemas::wiki::DEFAULT_SCOPE_ID,
+        faculties::schemas::mail::DEFAULT_SCOPE_ID,
+        faculties::schemas::memory::DEFAULT_SCOPE_ID,
+        faculties::schemas::memory::DEFAULT_COMB_SCOPE_ID,
+        faculties::schemas::planner::DEFAULT_SCOPE_ID,
+        faculties::schemas::alarm::DEFAULT_SCOPE_ID,
+        faculties::schemas::spawn::DEFAULT_SCOPE_ID,
+    ];
+    owner.share(&id, &recipient, "read_only", None).unwrap();
+    let accepted = recipient.enroll_native(&owner, &workspace).unwrap();
+    let enrolled = recipient.workspace(&accepted["workspace"]["workspace"]);
+    assert_eq!(enrolled.routes, workspace.routes);
+    for round in 0..2 {
+        {
+            let mut guard = owner.config.node.lock().unwrap();
+            let node = guard.as_mut().unwrap();
+            let snapshot = node.pile.snapshot().unwrap();
+            for role in roles {
+                let root = Collection::<blobencodings::SimpleArchive>::open(&snapshot, workspace.routes[&role]).unwrap();
+                // Raw native remote write: no foreground faculty derives images.
+                node.pile.commit(root, &node.signer, entity! { metadata::name: format!("remote round {round}") }).unwrap();
+            }
+            node.pile.flush().unwrap();
+        }
+        owner.replicate_to(&recipient, &workspace);
+        recipient.reopen_node();
+        assert!(recipient.run_node_maintenance());
+        let mut guard = recipient.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let snapshot = node.pile.snapshot().unwrap();
+        for role in roles {
+            let root = Collection::<blobencodings::SimpleArchive>::open(&snapshot, enrolled.routes[&role]).unwrap();
+            let (_, target) = faculties::storage::attach_fact_indexes(&mut node.pile, root).unwrap();
+            let after = node.pile.snapshot().unwrap();
+            let attached = after.attached(target).unwrap();
+            assert!(attached.residual().is_empty(), "{role:X} at round {round}");
+            let facts: faculties::storage::FactArchive = attached.view().unwrap();
+            assert!(exists!(pattern!(&facts, [{metadata::name: format!("remote round {round}")}])));
+        }
+    }
 }
