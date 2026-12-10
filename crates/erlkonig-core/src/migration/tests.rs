@@ -102,9 +102,9 @@ fn key_handoff_preserves_conflicts_and_out_of_store_data_without_changing_source
         pattern!(&facts, [{ ?state @ config::anchor: attrs::NODE_SETTINGS }]),
         maximal(state, &order),
     )) {
-        assert!(!exists!(pattern!(&facts, [{ revision @ triblespace_net::health_record::attrs::peer: _?peer }])));
+        assert!(!exists!(pattern!(&facts, [{ revision @ v5::peer: _?peer }])));
     }
-    assert!(exists!(pattern!(&facts, [{ _?old @ triblespace_net::health_record::attrs::peer: _?peer }])));
+    assert!(exists!(pattern!(&facts, [{ _?old @ v5::peer: _?peer }])));
     assert!(view.workspace(good.id).unwrap().is_none());
     assert!(
         view.workspace(bad.id).is_err(),

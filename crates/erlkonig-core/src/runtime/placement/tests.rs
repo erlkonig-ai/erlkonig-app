@@ -392,6 +392,7 @@ fn scratch_identity(root: &Path) -> Result<(Layout, SigningKey)> {
     std::fs::create_dir(root)?;
     let layout = Layout::new(root);
     let signer = init::prepare(&layout.bootstrap()).map_err(anyhow::Error::msg)?;
+    crate::node_keys::switched_fixture(&layout.default_key());
     Ok((layout, signer))
 }
 

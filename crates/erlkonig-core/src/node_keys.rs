@@ -195,6 +195,15 @@ pub fn sync_identity(key: &Path) -> Result<(iroh_base::MlDsa44SecretKey, SyncAut
     Ok((identity, authority))
 }
 
+/// Test fixtures only: give a freshly prepared node the finished switch
+/// layout (state 5), the retained Ed25519 key beside a new typed
+/// ML-DSA-44 `self.key`. Never used to provision a real node.
+#[cfg(test)]
+pub(crate) fn switched_fixture(key: &Path) {
+    std::fs::rename(key, sibling(key, RETIRED_NAME)).unwrap();
+    signing_key_file::init_typed(key, SCHEME_ML_DSA_44).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

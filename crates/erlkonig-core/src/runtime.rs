@@ -1629,6 +1629,7 @@ mod tests {
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
         let key = init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
         let signer = key.verifying_key();
         let mut node = NodeStore::open(&layout.default_pile(), key).unwrap();
         let view = node.config().unwrap();
@@ -1674,6 +1675,7 @@ mod tests {
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
         let signer = init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open(&layout.default_pile(), signer.clone()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
@@ -1724,6 +1726,7 @@ mod tests {
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
         let signer = init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
@@ -1778,6 +1781,7 @@ mod tests {
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
         let signer = init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,

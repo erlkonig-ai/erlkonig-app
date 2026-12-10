@@ -14,6 +14,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The finished signing-key switch layout (state 5): a /38 node syncs only as
+/// its typed ML-DSA-44 `self.key`; the retained Ed25519 key signs content.
+fn switched(key: &std::path::Path) {
+    use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+    fs::rename(
+        key,
+        key.with_file_name(signing_key_file::switch::RETIRED_NAME),
+    )
+    .unwrap();
+    signing_key_file::init_typed(key, SCHEME_ML_DSA_44).unwrap();
+}
+
 fn fixture() -> (tempfile::TempDir, Layout) {
     let dir = tempfile::tempdir().unwrap();
     let layout = Layout::new(dir.path().join("data"));
@@ -31,6 +43,14 @@ fn fixture() -> (tempfile::TempDir, Layout) {
     )
     .unwrap();
     node.close().unwrap();
+    (dir, layout)
+}
+
+/// A node already through the signing-key switch, for tests that need the /38
+/// sync owner running.
+fn switched_fixture() -> (tempfile::TempDir, Layout) {
+    let (dir, layout) = fixture();
+    switched(&layout.default_key());
     (dir, layout)
 }
 
@@ -288,7 +308,7 @@ fn wait_for(app: &Runtime, predicate: impl Fn(&erlkonig_core::status::Status) ->
 fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_own_only() {
     use triblespace::core::{collection::CollectionStoreExt, metadata, signing_key_file};
     use triblespace::prelude::*;
-    let (_dir, layout) = fixture();
+    let (_dir, layout) = switched_fixture();
     let mut app = Runtime::start(&layout).unwrap();
     let expected = app.config().unwrap();
     app.put_settings(
@@ -328,7 +348,13 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
         1,
         "bundle is not a subscription or service owner"
     );
-    let signer = signing_key_file::load_existing(&layout.default_key()).unwrap();
+    // Content is signed by the retained Ed25519 key, explicitly as legacy.
+    let signer = signing_key_file::load_existing(
+        &layout
+            .default_key()
+            .with_file_name(signing_key_file::switch::RETIRED_NAME),
+    )
+    .unwrap();
     let mut external =
         faculties::storage::open_pile_strict_as(&layout.default_pile(), signer.verifying_key())
             .unwrap();
@@ -433,7 +459,7 @@ fn pause_changes_do_not_change_identity_or_store_and_restart_preserves_settings(
 
 #[test]
 fn two_app_directories_cannot_start_two_endpoints_for_one_identity() {
-    let (dir, layout) = fixture();
+    let (dir, layout) = switched_fixture();
     let mut first = Runtime::start(&layout).unwrap();
     first
         .put_settings(
