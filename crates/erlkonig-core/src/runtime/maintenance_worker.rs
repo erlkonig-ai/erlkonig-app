@@ -52,6 +52,7 @@ pub(super) fn run(
     binding: &NodeBinding,
     signer: &ed25519_dalek::SigningKey,
     mut targets: watch::Receiver<Vec<CollectionHandle>>,
+    wake: Arc<tokio::sync::Notify>,
     mut stop: watch::Receiver<bool>,
     metrics_root: CollectionHandle,
     session: Id,
@@ -87,9 +88,10 @@ pub(super) fn run(
                     let family = metrics_maintenance_targets(&snapshot, metrics_root)?;
                     drop(snapshot);
                     driver.tick(&mut store, signer, &mut |event| observer(event, &family)).await?;
-                    // A changed target set wakes an idle worker immediately.
+                    // A changed target set or incoming sync bytes wake an idle worker immediately.
                     tokio::select! {
                         _ = targets.changed() => {},
+                        _ = wake.notified() => {},
                         _ = tokio::time::sleep(Duration::from_secs(1)) => {},
                     }
                     Ok::<(), anyhow::Error>(())

@@ -1175,6 +1175,7 @@ fn node_session(
     };
     let result = if settings.sync_enabled {
         let (maintenance_targets, targets) = watch::channel(Vec::new());
+        let maintenance_wake = Arc::new(tokio::sync::Notify::new());
         let mut reporter = crate::swarm_health::Reporter::default();
         let mut publish_health = |health: Option<&triblespace_net::health::HealthSnapshot>| {
             let result = with_node(&node, |node| reporter.publish(node, health));
@@ -1224,9 +1225,10 @@ fn node_session(
                 .collect();
             s.node.sessions_started += 1;
         });
+        let worker_wake = maintenance_wake.clone();
         let driven = maintenance_worker::alongside(
             settings.maintenance_enabled.then_some(|cancelled| maintenance_worker::run(
-                binding, signer, targets, cancelled, metrics_root, session,
+                binding, signer, targets, worker_wake, cancelled, metrics_root, session,
                 status, activity, metrics, diagnostics,
             )),
             |mut completed| runtime.block_on(async {
@@ -1288,6 +1290,9 @@ fn node_session(
                             publisher.reconciled(&progress, measured.elapsed());
                         }
                         received += progress.received_bytes as u128;
+                        if progress.received_bytes > 0 {
+                            maintenance_wake.notify_one();
+                        }
                         let health = peer.health();
                         if Instant::now() >= next_health {
                             publish_health(Some(&health));

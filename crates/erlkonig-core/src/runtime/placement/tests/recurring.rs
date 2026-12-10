@@ -49,25 +49,37 @@ fn submit(
     slot: &str,
     local: Option<PathBuf>,
 ) -> Result<Spawned> {
-    spawn.spawn(&SpawnRequest {
-        name: Some(NAME.into()),
-        brief: Some("Non-model recurring receiver fixture".into()),
-        spawner: PUBLISHER.into(),
-        place: PlaceWish::At(Place::Host(host.to_inline())),
-        declare: DeclareWish {
-            launch: LaunchWish {
-                provider: Some(Provider::Local),
-                effort: Some("medium".into()),
-                relative_workdir: Some("portable/lane".into()),
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match spawn.spawn(&SpawnRequest {
+            name: Some(NAME.into()),
+            brief: Some("Non-model recurring receiver fixture".into()),
+            spawner: PUBLISHER.into(),
+            place: PlaceWish::At(Place::Host(host.to_inline())),
+            declare: DeclareWish {
+                launch: LaunchWish {
+                    provider: Some(Provider::Local),
+                    effort: Some("medium".into()),
+                    relative_workdir: Some("portable/lane".into()),
+                },
+                ..Default::default()
             },
-            ..Default::default()
-        },
-        occurrence: Some(OccurrenceWish {
-            slot: slot.into(),
-            workdir: local,
-            reason: None,
-        }),
-    })
+            occurrence: Some(OccurrenceWish {
+                slot: slot.into(),
+                workdir: local.clone(),
+                reason: None,
+            }),
+        }) {
+            Ok(spawned) => return Ok(spawned),
+            Err(error)
+                if Instant::now() < deadline
+                    && format!("{error:#}").contains("pending before this call wrote anything") =>
+            {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn view_when(spawn: &Spawn, accept: impl Fn(&SpawnView) -> bool) -> Result<SpawnView> {
