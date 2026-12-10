@@ -175,14 +175,6 @@ impl Shell for MacShell {
 
     fn show_window(&mut self) {}
 
-    fn unlock_secret(
-        &mut self,
-        prompt: &erlkonig_core::protected_access::ProtectedPrompt,
-        terminate: &Arc<AtomicBool>,
-    ) -> erlkonig_core::protected_access::AccessResult {
-        crate::protected_access::unlock(self.mtm, prompt, terminate)
-    }
-
     fn import_1password(
         &mut self,
         prompt: &erlkonig_core::local_import::ImportPrompt,

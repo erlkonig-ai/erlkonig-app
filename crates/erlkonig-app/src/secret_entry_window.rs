@@ -15,6 +15,7 @@ use GORBIE::themes::{
 use GORBIE::widgets::{Button, TextField, row_label};
 use egui::{Align, Key, Layout, Margin, RichText, ScrollArea, Stroke, Ui, ViewportId, vec2};
 use egui_wgpu::{RendererOptions, WgpuConfiguration, WgpuSetup, winit::Painter};
+use erlkonig_core::protected_access::{ProtectedPrompt, Purpose};
 use erlkonig_core::secret_entry::{
     AddedEntryField, EntryAnswer, EntryKind, EntryRequest, EntryValue, FieldKind, Id,
     ProvidedEntryField, SecretPrompt, Zeroizing,
@@ -25,14 +26,39 @@ use winit::window::{Window, WindowId};
 
 const WINDOW_WIDTH: f32 = 720.0;
 const WINDOW_HEIGHT: f32 = 480.0;
+const UNLOCK_WIDTH: f32 = 560.0;
+const UNLOCK_HEIGHT: f32 = 290.0;
 const GOLDEN_LABEL_RATIO: f32 = 0.382;
 const ROW_GUTTER: f32 = 12.0;
 
 fn bounded_line(raw: &str, max_chars: usize) -> String {
     raw.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(*c, '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
         .take(max_chars)
         .collect()
+}
+
+fn hex_prefix_6(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(12);
+    for b in bytes.iter().take(6) {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn purpose_summary(purpose: &Purpose) -> String {
+    match purpose {
+        Purpose::Get => "Reveal raw plaintext".to_owned(),
+        Purpose::OpenFacts => "Reveal private item facts".to_owned(),
+        Purpose::Inspect => "Inspect private metadata".to_owned(),
+        Purpose::ExportText { child } => format!("Export text field {}…", hex_prefix_6(child)),
+        Purpose::ExportBytes { child } => format!("Export binary field {}…", hex_prefix_6(child)),
+        Purpose::Totp { child } => format!("Generate TOTP code ({}…)", hex_prefix_6(child)),
+    }
 }
 
 fn kind_short_label(kind: FieldKind) -> &'static str {
@@ -531,7 +557,7 @@ impl SecretFormState {
 fn paint_divider(ui: &mut Ui, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter()
-        .line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, color));
+        .line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0_f32, color));
 }
 
 fn paint_primary_row(
@@ -913,6 +939,409 @@ impl Drop for SecretEntryWindow {
     }
 }
 
+/// Outcome of one frame of [`UnlockFormState`].
+pub enum UnlockAction {
+    Attempt(Zeroizing<String>),
+    Cancel,
+}
+
+/// Pure Lissajous/egui state for one request-scoped protected secret unlock.
+/// Deliberately neither `Debug` nor `Clone`; passphrase clears on submit/drop.
+pub struct UnlockFormState {
+    workspace_label: String,
+    item_label: String,
+    action_summary: String,
+    secret_prefix: String,
+    passphrase: Zeroizing<String>,
+    revealed: bool,
+    error: Option<String>,
+    focus_input: bool,
+}
+
+impl UnlockFormState {
+    pub fn from_prompt(prompt: &ProtectedPrompt) -> Self {
+        Self::new(
+            &prompt.workspace_label,
+            prompt.request.label(),
+            &purpose_summary(prompt.request.purpose()),
+            &format!("{}", prompt.request.secret())
+                .chars()
+                .take(12)
+                .collect::<String>(),
+        )
+    }
+
+    pub fn new(
+        workspace_label: &str,
+        item_label: &str,
+        action_summary: &str,
+        secret_prefix: &str,
+    ) -> Self {
+        Self {
+            workspace_label: bounded_line(workspace_label, 64),
+            item_label: bounded_line(item_label, 80),
+            action_summary: bounded_line(action_summary, 96),
+            secret_prefix: bounded_line(secret_prefix, 16),
+            passphrase: Zeroizing::new(String::new()),
+            revealed: false,
+            error: None,
+            focus_input: true,
+        }
+    }
+
+    pub fn reject_attempt(&mut self, message: impl Into<String>) {
+        self.passphrase = Zeroizing::new(String::new());
+        self.error = Some(message.into());
+        self.focus_input = true;
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<UnlockAction> {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            return Some(UnlockAction::Cancel);
+        }
+        let submit_shortcut = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND, Key::Enter)
+                || i.consume_key(egui::Modifiers::NONE, Key::Enter)
+        });
+
+        let panel_fill = ctx.global_style().visuals.panel_fill;
+        let hairline = ctx.global_style().visuals.widgets.noninteractive.bg_stroke.color;
+        let frame = egui::Frame::central_panel(&ctx.global_style())
+            .fill(panel_fill)
+            .inner_margin(Margin::same(18));
+
+        let mut outcome = None;
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            let text_color = ui.visuals().text_color();
+            let muted = blend(text_color, panel_fill, 0.45);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Unlock protected secret")
+                        .heading()
+                        .strong()
+                        .color(text_color),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.workspace_label.is_empty() {
+                        ui.label(RichText::new(&self.workspace_label).small().color(muted));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("{} · {}", self.item_label, self.action_summary))
+                    .color(text_color),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Secret {}… · one-time read; vault stays locked.",
+                    self.secret_prefix
+                ))
+                .small()
+                .color(muted),
+            );
+            ui.add_space(12.0);
+            paint_divider(ui, hairline);
+            ui.add_space(12.0);
+
+            let row_w = ui.available_width();
+            let label_w = ((row_w - ROW_GUTTER) * GOLDEN_LABEL_RATIO).max(110.0);
+            let value_w = (row_w - ROW_GUTTER - label_w).max(160.0);
+            let toggle_w = 66.0;
+            let field_w = (value_w - toggle_w).max(100.0);
+
+            let mut edited = false;
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(label_w, 36.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        row_label(ui, "Passphrase *");
+                    },
+                );
+                ui.add_space(ROW_GUTTER);
+                ui.allocate_ui_with_layout(
+                    vec2(field_w, 36.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let resp = ui.add(
+                            TextField::singleline(&mut *self.passphrase)
+                                .password(!self.revealed)
+                                .hint("Enter app passphrase"),
+                        );
+                        if self.focus_input {
+                            resp.request_focus();
+                            self.focus_input = false;
+                        }
+                        if resp.changed() {
+                            edited = true;
+                        }
+                    },
+                );
+                ui.add_space(6.0);
+                let toggle = if self.revealed { "Hide" } else { "Show" };
+                if ui.add(Button::new(toggle).modules(5)).clicked() {
+                    self.revealed = !self.revealed;
+                }
+            });
+
+            if edited {
+                self.error = None;
+            }
+            if let Some(error) = &self.error {
+                ui.add_space(8.0);
+                ui.label(RichText::new(error).color(button_light_on()));
+            }
+
+            ui.add_space(14.0);
+            paint_divider(ui, hairline);
+            ui.add_space(10.0);
+
+            let mut want_unlock = submit_shortcut;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(Button::new("Unlock").selected(true).modules(8)).clicked() {
+                    want_unlock = true;
+                }
+                ui.add_space(8.0);
+                if ui.add(Button::new("Cancel").modules(8)).clicked() {
+                    outcome = Some(UnlockAction::Cancel);
+                }
+            });
+
+            if outcome.is_none() && want_unlock {
+                if self.passphrase.is_empty() || self.passphrase.len() > 1024 {
+                    self.error = Some("Enter a passphrase (1–1024 bytes).".to_owned());
+                } else {
+                    let pass = std::mem::replace(&mut self.passphrase, Zeroizing::new(String::new()));
+                    outcome = Some(UnlockAction::Attempt(pass));
+                }
+            }
+        });
+
+        outcome
+    }
+}
+
+/// One live egui/winit window for one pending [`ProtectedPrompt`].
+pub(crate) struct UnlockSecretWindow {
+    window: Arc<Window>,
+    state: egui_winit::State,
+    painter: Painter,
+    repaint: Arc<Mutex<Option<Instant>>>,
+    prompt: Option<ProtectedPrompt>,
+    form: UnlockFormState,
+}
+
+impl UnlockSecretWindow {
+    pub(crate) fn open(
+        event_loop: &ActiveEventLoop,
+        prompt: ProtectedPrompt,
+        wake: Box<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, (ProtectedPrompt, String)> {
+        if prompt.cancellation.is_cancelled() {
+            return Err((prompt, "protected access cancelled before opening".into()));
+        }
+        let attributes = Window::default_attributes()
+            .with_title("Erlkonig · Unlock secret")
+            .with_inner_size(winit::dpi::LogicalSize::new(UNLOCK_WIDTH, UNLOCK_HEIGHT))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(460.0, 240.0));
+        #[cfg(target_os = "linux")]
+        let attributes = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            let attributes = WindowAttributesExtWayland::with_name(attributes, "ai.erlkonig.app", "");
+            WindowAttributesExtX11::with_name(attributes, "ai.erlkonig.app", "Erlkonig")
+        };
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                return Err((prompt, format!("Cannot create the Unlock window: {error}")));
+            }
+        };
+        let context = egui::Context::default();
+        context.set_fonts(industrial_fonts());
+        context.set_style_of(egui::Theme::Light, industrial_light());
+        context.set_style_of(egui::Theme::Dark, industrial_dark());
+
+        let mut configuration = WgpuConfiguration::default();
+        if let WgpuSetup::CreateNew(setup) = &mut configuration.wgpu_setup {
+            setup.power_preference = egui_wgpu::wgpu::PowerPreference::LowPower;
+            setup.display_handle = Some(Box::new(event_loop.owned_display_handle()));
+        }
+        let mut painter = pollster::block_on(Painter::new(
+            context.clone(),
+            configuration,
+            false,
+            RendererOptions::default(),
+        ));
+        if let Err(error) =
+            pollster::block_on(painter.set_window(ViewportId::ROOT, Some(window.clone())))
+        {
+            return Err((prompt, format!("Cannot draw the Unlock window: {error}")));
+        }
+        let repaint = schedule_repaints(&context, wake);
+        let form = UnlockFormState::from_prompt(&prompt);
+        let state = egui_winit::State::new(
+            context,
+            ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            painter.max_texture_side(),
+        );
+        window.focus_window();
+        window.request_redraw();
+        Ok(Self {
+            window,
+            state,
+            painter,
+            repaint,
+            prompt: Some(prompt),
+            form,
+        })
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.prompt.is_none()
+    }
+
+    pub(crate) fn poll_cancelled(&mut self, terminate: bool) -> bool {
+        if let Some(prompt) = &self.prompt {
+            if terminate || prompt.cancellation.is_cancelled() {
+                self.cancel();
+            }
+        }
+        self.finished()
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.cancel();
+    }
+
+    fn cancel(&mut self) {
+        // Dropping ProtectedPrompt cancels its token and replies Cancelled.
+        let _ = self.prompt.take();
+    }
+
+    pub(crate) fn next_wake(&self, normal: Instant) -> Instant {
+        let cap = Instant::now() + Duration::from_millis(100);
+        let mut due = normal.min(cap);
+        let mut pending = self.repaint.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(deadline) = *pending {
+            if deadline <= Instant::now() {
+                *pending = None;
+                self.window.request_redraw();
+            } else {
+                due = due.min(deadline);
+            }
+        }
+        due
+    }
+
+    pub(crate) fn on_event(&mut self, id: WindowId, event: &WindowEvent) -> bool {
+        if self.window.id() != id {
+            return false;
+        }
+        if self.prompt.is_none() {
+            return true;
+        }
+        let mut close = matches!(event, WindowEvent::CloseRequested);
+        let mut repaint = false;
+        if let WindowEvent::Resized(size) = event {
+            if let (Some(width), Some(height)) =
+                (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+            {
+                self.painter.on_window_resized(ViewportId::ROOT, width, height);
+            }
+            repaint = true;
+        }
+        if matches!(event, WindowEvent::RedrawRequested) {
+            if self.paint() {
+                close = true;
+            }
+        } else {
+            let response = self.state.on_window_event(&self.window, event);
+            repaint |= response.repaint;
+        }
+        if repaint && !close {
+            self.window.request_redraw();
+        }
+        if close {
+            self.cancel();
+        }
+        true
+    }
+
+    fn paint(&mut self) -> bool {
+        self.repaint.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if self
+            .prompt
+            .as_ref()
+            .is_none_or(|p| p.cancellation.is_cancelled())
+        {
+            self.cancel();
+            return true;
+        }
+        let input = self.state.take_egui_input(&self.window);
+        let context = self.state.egui_ctx().clone();
+        let mut action = None;
+        let output = context.run(input, |ctx| {
+            action = self.form.show(ctx);
+        });
+        self.state
+            .handle_platform_output(&self.window, output.platform_output);
+        let primitives = context.tessellate(output.shapes, output.pixels_per_point);
+        self.painter.paint_and_update_textures(
+            ViewportId::ROOT,
+            output.pixels_per_point,
+            egui::Rgba::from(context.global_style().visuals.panel_fill).to_array(),
+            &primitives,
+            &output.textures_delta,
+            Vec::new(),
+        );
+        match action {
+            Some(UnlockAction::Cancel) => {
+                self.cancel();
+                return true;
+            }
+            Some(UnlockAction::Attempt(passphrase)) => {
+                if let Some(prompt) = self.prompt.as_ref() {
+                    if prompt.cancellation.is_cancelled() {
+                        self.cancel();
+                        return true;
+                    }
+                    match prompt.request.unlock_password(passphrase.as_bytes()) {
+                        Ok(unlocked) => {
+                            if let Some(prompt) = self.prompt.take() {
+                                prompt.answer(Ok(unlocked));
+                            }
+                            return true;
+                        }
+                        Err(_) => {
+                            self.form
+                                .reject_attempt("Incorrect passphrase — try again.");
+                            self.window.request_redraw();
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        output.viewport_output.get(&ViewportId::ROOT).is_some_and(|vp| {
+            vp.commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Close))
+        })
+    }
+}
+
+impl Drop for UnlockSecretWindow {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1108,5 +1537,83 @@ mod tests {
         };
         let (ans_esc, _) = run_frame(&ctx, &mut form2, vec![esc]);
         assert!(matches!(ans_esc, Some(EntryAnswer::Cancelled)));
+    }
+
+    #[test]
+    fn unlock_form_masks_passphrase_retries_on_failure_and_cancels_on_escape() {
+        let ctx = setup_ctx();
+        let mut form = UnlockFormState::new(
+            "Personal",
+            "Hetzner token",
+            "Reveal raw plaintext",
+            "AABBCCDDEEFF",
+        );
+
+        let run_unlock = |form: &mut UnlockFormState, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(UNLOCK_WIDTH, UNLOCK_HEIGHT),
+            ));
+            raw.events = events;
+            let mut action = None;
+            let output = ctx.run(raw, |ctx| {
+                action = form.show(ctx);
+            });
+            (action, output)
+        };
+
+        // Frame 1 focuses passphrase field.
+        let (a0, _) = run_unlock(&mut form, vec![]);
+        assert!(a0.is_none());
+
+        // Frame 2 pastes secret passphrase; painted shapes must contain bullets only.
+        let (a1, out1) = run_unlock(
+            &mut form,
+            vec![egui::Event::Paste("wrong-pass\n".into())],
+        );
+        assert!(a1.is_none());
+        let texts1 = painted_texts(&out1.shapes);
+        assert!(
+            texts1.iter().all(|t| !t.contains("wrong-pass")),
+            "unlock passphrase leaked into shapes: {texts1:?}"
+        );
+        assert!(texts1.iter().any(|t| t == "••••••••••"), "{texts1:?}");
+
+        // Enter submits Attempt and clears internal buffer.
+        let enter = egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (a2, _) = run_unlock(&mut form, vec![enter]);
+        match a2 {
+            Some(UnlockAction::Attempt(pass)) => assert_eq!(pass.as_str(), "wrong-pass"),
+            _ => panic!("expected Attempt"),
+        }
+        assert!(form.passphrase.is_empty());
+
+        // Rejecting the attempt sets inline error and keeps form usable for retry.
+        form.reject_attempt("Incorrect passphrase — try again.");
+        let (_, out3) = run_unlock(&mut form, vec![]);
+        assert!(
+            painted_texts(&out3.shapes)
+                .iter()
+                .any(|t| t.contains("Incorrect passphrase")),
+            "expected inline retry error"
+        );
+
+        // Escape cancels cleanly.
+        let esc = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (a4, _) = run_unlock(&mut form, vec![esc]);
+        assert!(matches!(a4, Some(UnlockAction::Cancel)));
     }
 }
