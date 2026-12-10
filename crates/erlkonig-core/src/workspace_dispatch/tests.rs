@@ -2777,3 +2777,165 @@ fn local_fulfil_request_handles_cancel_save_idempotency_and_decline() {
     assert_eq!(already_declined["status"], "already_declined");
     assert!(secrets.requests_pending(recipient).unwrap().is_empty());
 }
+
+#[test]
+fn fulfil_request_local_protected_requires_unlock_and_refuses_mismatch() {
+    use crate::secret_entry::{AddedEntryField, EntryValue, ProvidedEntryField};
+    use faculties::secrets::protected::Purpose;
+    use faculties::secrets::request::{FieldKind, RequestedField};
+    use zeroize::Zeroizing;
+
+    let mut f = Fixture::new();
+    let workspace = f.workspace("Protected typed request fixture");
+    let ws = format!("{:X}", workspace.id);
+    let bridge = SecretEntry::default();
+    let unlock = ProtectedAccessBridge::default();
+    f.dispatch.secret_entry = Some(bridge.clone());
+    f.dispatch.protected_access = Some(unlock.clone());
+
+    // Schema advertises optional protected defaulting to false.
+    let schema: Value = serde_json::from_str(FULFIL_REQUEST_LOCAL.input_schema).unwrap();
+    assert_eq!(schema["properties"]["protected"]["default"], false);
+    assert!(
+        !schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("protected"))
+    );
+
+    let requester = triblespace::core::id::fucid().forget();
+    let recipient = triblespace::core::id::fucid().forget();
+    let _ = f.call("secrets_list", json!({"workspace": ws})).unwrap();
+    let storage = f.dispatch.owners.borrow()[&workspace.id].storage.clone();
+    let secrets = faculties::secrets::Secrets::with_storage(storage);
+    let req_id = secrets
+        .request_declare(
+            "Protected Cloud API",
+            "Store a user-passphrase-protected token.",
+            requester,
+            recipient,
+            &[RequestedField {
+                name: "API token",
+                kind: FieldKind::CustomSecret,
+                required: true,
+            }],
+        )
+        .unwrap();
+
+    // 1. Mismatch never downgrades protected=true or upgrades protected=false.
+    for protected in [true, false] {
+        let wb = bridge.clone();
+        let worker = std::thread::spawn(move || {
+            let prompt = take_local_prompt(&wb);
+            assert_eq!(prompt.request.protected, protected);
+            let token_field = prompt.request.request_fields[0].id;
+            let mut val = EntryValue::request(
+                vec![ProvidedEntryField {
+                    field: token_field,
+                    value: Zeroizing::new("synthetic_protected_token".into()),
+                }],
+                Vec::new(),
+            );
+            if !protected {
+                val = val.with_protection(Zeroizing::new("unexpected_passphrase".into()));
+            }
+            prompt.answer(EntryAnswer::Submit(val));
+        });
+        let err = f
+            .call(
+                FULFIL_REQUEST_LOCAL.name,
+                json!({"workspace": ws, "request": format!("{req_id:X}"), "protected": protected}),
+            )
+            .unwrap_err();
+        worker.join().unwrap();
+        assert!(format!("{err:#}").contains("protection mismatch"), "{err:#}");
+        assert_eq!(secrets.requests_pending(recipient).unwrap().len(), 1);
+    }
+
+    // 2. Protected save succeeds, stores no node-key wrap, and requires passphrase unlock.
+    let wb = bridge.clone();
+    let worker = std::thread::spawn(move || {
+        let prompt = take_local_prompt(&wb);
+        assert!(prompt.request.protected);
+        let token_field = prompt.request.request_fields[0].id;
+        prompt.answer(EntryAnswer::Submit(
+            EntryValue::request(
+                vec![ProvidedEntryField {
+                    field: token_field,
+                    value: Zeroizing::new("synthetic_protected_token".into()),
+                }],
+                vec![AddedEntryField {
+                    name: "Region".into(),
+                    kind: FieldKind::CustomText,
+                    value: Zeroizing::new("eu-central".into()),
+                }],
+            )
+            .with_protection(Zeroizing::new("synthetic_request_passphrase".into())),
+        ));
+    });
+    let raw = f
+        .call(
+            FULFIL_REQUEST_LOCAL.name,
+            json!({"workspace": ws, "request": format!("{req_id:X}"), "protected": true}),
+        )
+        .unwrap();
+    worker.join().unwrap();
+    assert!(!raw.contains("synthetic_protected_token"));
+    assert!(!raw.contains("synthetic_request_passphrase"));
+    assert!(!raw.contains("eu-central"));
+    let resp: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(resp["status"], "saved");
+    assert_eq!(resp["reused"], false);
+    assert_eq!(resp["protected"], true);
+    let item_id = Id::from_hex(resp["items"][0].as_str().unwrap()).unwrap();
+    assert!(secrets.requests_pending(recipient).unwrap().is_empty());
+
+    // Listing selectors works without unlock; opening body requires passphrase unlock.
+    let bodies = secrets.open_item(item_id).unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(unlock.take_prompt().is_none());
+
+    // Declined unlock fails cleanly.
+    {
+        let ub = unlock.clone();
+        let denier = std::thread::spawn(move || {
+            let prompt = take_protected_prompt(&ub);
+            assert_eq!(prompt.request.secret(), item_id);
+            assert!(matches!(prompt.request.purpose(), Purpose::OpenFacts));
+            prompt.answer(Err(anyhow::anyhow!("cancelled")));
+        });
+        assert!(secrets.open_item_body(item_id, bodies[0]).is_err());
+        denier.join().unwrap();
+    }
+
+    // Exact passphrase unlocks the body and recovers both requested and added fields.
+    {
+        let ub = unlock.clone();
+        let unlocker = std::thread::spawn(move || {
+            let prompt = take_protected_prompt(&ub);
+            assert_eq!(prompt.request.secret(), item_id);
+            assert!(matches!(prompt.request.purpose(), Purpose::OpenFacts));
+            let unlocked = prompt
+                .request
+                .unlock_password(b"synthetic_request_passphrase");
+            prompt.answer(unlocked);
+        });
+        let facts = secrets.open_item_body(item_id, bodies[0]).unwrap();
+        unlocker.join().unwrap();
+        let pairs: Vec<(
+            faculties::secrets::item::PrivateText,
+            faculties::secrets::item::PrivateText,
+        )> = triblespace::prelude::find!(
+            (
+                name: faculties::secrets::item::PrivateText,
+                value: faculties::secrets::item::PrivateText
+            ),
+            triblespace::prelude::pattern!(&facts, [{
+                faculties::secrets::schema::private_name: ?name,
+                faculties::secrets::schema::field_text: ?value
+            }])
+        )
+        .collect();
+        assert_eq!(pairs.len(), 2);
+    }
+}

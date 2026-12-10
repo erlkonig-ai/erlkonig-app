@@ -44,8 +44,8 @@ const ENTER_LOCAL: Tool = Tool {
 
 const FULFIL_REQUEST_LOCAL: Tool = Tool {
     name: "secrets_fulfil_request_local",
-    description: "Ask the running app to show one local secure-entry form for an open Secret Request declared in the selected workspace's Secrets collection. Never put secret values in tool arguments. The person sees the request label, one-line reason, and requested typed fields, may add extra named fields, and may Save (encrypting one structured item and marking the request fulfilled in the same commit), Decline (recording a durable decline), or Cancel (writing nothing). Already-fulfilled or already-declined requests return their status without opening a form. Only one local prompt may be active; this synchronous call waits for the person.",
-    input_schema: r#"{"type":"object","properties":{"request":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"32-hex ID of the declared Secret Request in the selected workspace."},"by":{"type":"string","minLength":1,"maxLength":160,"description":"Optional Relations person label or 32-hex ID attributed on fulfilment/decline."}},"required":["request"],"additionalProperties":false}"#,
+    description: "Ask the running app to show one local secure-entry form for an open Secret Request declared in the selected workspace's Secrets collection. Never put secret values or protection passphrases in tool arguments. The person sees the request label, one-line reason, and requested typed fields, may add extra named fields, and may Save (encrypting one structured item and marking the request fulfilled in the same commit), Decline (recording a durable decline), or Cancel (writing nothing). Set protected=true to store the fulfilling item with a locally entered passphrase (no node wrap; later reads prompt for local unlock). Omitted protected=false preserves colony vault fulfilment. Already-fulfilled or already-declined requests return their status without opening a form. Only one local prompt may be active; this synchronous call waits for the person.",
+    input_schema: r#"{"type":"object","properties":{"request":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"32-hex ID of the declared Secret Request in the selected workspace."},"by":{"type":"string","minLength":1,"maxLength":160,"description":"Optional Relations person label or 32-hex ID attributed on fulfilment/decline."},"protected":{"type":"boolean","default":false,"description":"Set protected=true to store the fulfilling item with a locally entered passphrase (no node wrap)."}},"required":["request"],"additionalProperties":false}"#,
 };
 
 const IMPORT_LOCAL: Tool = Tool {
@@ -635,6 +635,8 @@ impl Faculty for WorkspaceDispatch {
                 request: String,
                 #[serde(default)]
                 by: Option<String>,
+                #[serde(default)]
+                protected: bool,
             }
             let args: FulfilArgs = mcp::decode_arguments(selected.arguments)?;
             let request_id = Id::from_hex(args.request.trim()).ok_or_else(|| {
@@ -703,7 +705,7 @@ impl Faculty for WorkspaceDispatch {
                 service: form.label.clone(),
                 name: form.label.clone(),
                 kind: EntryKind::Request,
-                protected: false,
+                protected: args.protected,
                 reason: Some(form.reason.clone()),
                 request_id: Some(form.id),
                 request_fields,
@@ -727,6 +729,10 @@ impl Faculty for WorkspaceDispatch {
                     else {
                         bail!("local request entry kind mismatch; no secret was saved");
                     };
+                    let protection = value.protection();
+                    if args.protected != protection.is_some() {
+                        bail!("local request entry protection mismatch; no secret was saved");
+                    }
                     let provided_refs: Vec<ProvidedValue<'_>> = provided
                         .iter()
                         .filter(|entry| !entry.value.is_empty())
@@ -743,13 +749,24 @@ impl Faculty for WorkspaceDispatch {
                             value: &extra.value,
                         })
                         .collect();
-                    match secrets.request_fulfil(
-                        form.id,
-                        &expected_fields,
-                        &provided_refs,
-                        &added_refs,
-                        by,
-                    ) {
+                    let saved = match protection {
+                        Some(protection) => secrets.request_fulfil_protected(
+                            form.id,
+                            &expected_fields,
+                            &provided_refs,
+                            &added_refs,
+                            by,
+                            protection,
+                        ),
+                        None => secrets.request_fulfil(
+                            form.id,
+                            &expected_fields,
+                            &provided_refs,
+                            &added_refs,
+                            by,
+                        ),
+                    };
+                    match saved {
                         Ok(fulfilment) => {
                             let items: Vec<String> = fulfilment
                                 .items
@@ -761,6 +778,7 @@ impl Faculty for WorkspaceDispatch {
                                 "request": format!("{:X}", form.id),
                                 "items": items,
                                 "reused": fulfilment.reused,
+                                "protected": args.protected,
                             })
                         }
                         Err(_) => json!({
