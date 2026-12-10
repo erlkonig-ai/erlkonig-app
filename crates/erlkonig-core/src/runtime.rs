@@ -2338,3 +2338,6 @@ mod tests {
 
 #[cfg(test)]
 mod attached_mapping_tests;
+
+#[cfg(test)]
+mod maintenance_scope_tests;
