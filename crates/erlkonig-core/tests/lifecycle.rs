@@ -270,6 +270,14 @@ fn quit_stops_accepting_and_bounds_a_stalled_http_body() {
 }
 
 fn wait_for(app: &Runtime, predicate: impl Fn(&erlkonig_core::status::Status) -> bool) {
+    wait_for_stage(app, "runtime condition", predicate);
+}
+
+fn wait_for_stage(
+    app: &Runtime,
+    stage: &str,
+    predicate: impl Fn(&erlkonig_core::status::Status) -> bool,
+) {
     let began = Instant::now();
     loop {
         let status = app.status();
@@ -278,7 +286,7 @@ fn wait_for(app: &Runtime, predicate: impl Fn(&erlkonig_core::status::Status) ->
         }
         assert!(
             began.elapsed() < Duration::from_secs(15),
-            "timed out: {status:?}"
+            "timed out waiting for {stage}: {status:?}"
         );
         thread::sleep(Duration::from_millis(25));
     }
@@ -299,7 +307,9 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
         },
     )
     .unwrap();
-    wait_for(&app, |s| s.node.sync_running && s.node.maintenance_running);
+    wait_for_stage(&app, "idle services to start", |s| {
+        s.node.sync_running && s.node.maintenance_running
+    });
     let before = app.status();
     assert_eq!(
         before.maintenance_targets, 0,
@@ -324,9 +334,11 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
     let revision = app.create_workspace(&view, "First bundle").unwrap();
     let workspace = app.config().unwrap().workspace(revision).unwrap().unwrap();
     let expected_selections = before.sync_collections + workspace.routes.len();
-    wait_for(&app, |s| {
-        s.sync_collections == expected_selections && s.maintenance_targets > 0
-    });
+    wait_for_stage(
+        &app,
+        &format!("workspace selection = {expected_selections} with maintenance targets > 0"),
+        |s| s.sync_collections == expected_selections && s.maintenance_targets > 0,
+    );
     assert_eq!(
         app.status().node.sessions_started,
         1,
@@ -360,7 +372,11 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
         )
         .unwrap();
     external.flush().unwrap();
-    wait_for(&app, |s| s.maintenance_targets > maintenance_before);
+    wait_for_stage(
+        &app,
+        &format!("external attachment discovery: maintenance targets > {maintenance_before}"),
+        |s| s.maintenance_targets > maintenance_before,
+    );
     assert_eq!(app.status().sync_collections, prior, "new admitted records do not auto-select peering");
     // An explicit native selection outside any bundle is respected.
     use triblespace::core::collection::selection;
@@ -368,7 +384,11 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
         faculties::collection_names::private_policy(signer.verifying_key())).unwrap();
     selection::write_sync_selection(&mut external, config, &signer, root.handle(), true).unwrap();
     external.flush().unwrap();
-    wait_for(&app, |s| s.sync_collections > prior);
+    wait_for_stage(
+        &app,
+        &format!("external native selection: sync collections > {prior}"),
+        |s| s.sync_collections > prior,
+    );
     // Explicit bundle consent additionally selects known C before recipient-
     // local evidence arrives; native authority still excludes it from upkeep.
     let stranger = ed25519_dalek::SigningKey::from_bytes(&[79; 32]);
@@ -379,7 +399,14 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
     enrolled.routes.insert(erlkonig_core::workspace::roles()[0].0, pending.handle());
     let view = app.config().unwrap();
     app.put_workspace(&view, &enrolled).unwrap();
-    wait_for(&app, |s| s.sync_collections > before_pending.sync_collections);
+    wait_for_stage(
+        &app,
+        &format!(
+            "pending bundle enrollment: sync collections > {}",
+            before_pending.sync_collections
+        ),
+        |s| s.sync_collections > before_pending.sync_collections,
+    );
     external.refresh().unwrap();
     let upkeep = erlkonig_core::workspace::AllAccessible::discover(
         &external.snapshot().unwrap(), signer.verifying_key(), [pending.handle()],
