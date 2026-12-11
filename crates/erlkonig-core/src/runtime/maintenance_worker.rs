@@ -1,5 +1,6 @@
 //! Maintenance belongs to the session, but cannot occupy its network thread.
-//! Each side has its own Pile handle. No store or node mutex spans a tick.
+//! Both sides share one opened [`SharedPile`]; no mutex spans CPU index builds or `.await`.
+use super::shared_pile::SharedPile;
 use super::*;
 use tokio::sync::oneshot;
 
@@ -49,7 +50,7 @@ where
 }
 
 pub(super) fn run(
-    binding: &NodeBinding,
+    mut store: SharedPile,
     signer: &ed25519_dalek::SigningKey,
     mut targets: watch::Receiver<Vec<CollectionHandle>>,
     wake: Arc<tokio::sync::Notify>,
@@ -70,43 +71,44 @@ pub(super) fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let mut store =
-        Pile::open_as(&binding.pile, signer.verifying_key()).context("open maintenance pile")?;
-    let result = pool.install(|| runtime.block_on(async {
-        let mut driver = maintenance_driver([])?;
-        let mut observer = maintenance_observer(signer.verifying_key(), session,
-            status, activity, metrics, diagnostics);
-        loop {
-            if *stop.borrow() { break; }
-            tokio::select! {
-                biased;
-                _ = stop.changed() => break,
-                result = async {
-                    driver.retarget(targets.borrow_and_update().iter().copied().map(Target::Handle));
-                    store.refresh()?;
-                    let snapshot = store.snapshot()?;
-                    let family = metrics_maintenance_targets(&snapshot, metrics_root)?;
-                    drop(snapshot);
-                    driver.tick(&mut store, signer, &mut |event| observer(event, &family)).await?;
-                    // A changed target set or incoming sync bytes wake an idle worker immediately.
-                    tokio::select! {
-                        _ = targets.changed() => {},
-                        _ = wake.notified() => {},
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-                    }
-                    Ok::<(), anyhow::Error>(())
-                } => result?,
+    pool.install(|| {
+        runtime.block_on(async {
+            let mut driver = maintenance_driver([])?;
+            let mut observer = maintenance_observer(
+                signer.verifying_key(),
+                session,
+                status,
+                activity,
+                metrics,
+                diagnostics,
+            );
+            loop {
+                if *stop.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    result = async {
+                        driver.retarget(targets.borrow_and_update().iter().copied().map(Target::Handle));
+                        store.refresh()?;
+                        let snapshot = store.snapshot()?;
+                        let family = metrics_maintenance_targets(&snapshot, metrics_root)?;
+                        drop(snapshot);
+                        driver.tick(&mut store, signer, &mut |event| observer(event, &family)).await?;
+                        // A changed target set or incoming sync bytes wake an idle worker immediately.
+                        tokio::select! {
+                            _ = targets.changed() => {},
+                            _ = wake.notified() => {},
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    } => result?,
+                }
             }
-        }
-        Ok(())
-    }));
-    // Driver snapshots and an in-flight future are gone before closing. A tick
-    // failure never skips close, and a close failure never erases the tick error.
-    let closed = store.close().context("close maintenance pile");
-    match (result, closed) {
-        (Ok(()), result) | (result, Ok(())) => result,
-        (Err(error), Err(close)) => Err(crate::node_store::with_close_error(error, Err(close))),
-    }
+            Ok(())
+        })
+    })
 }
 
 #[cfg(test)]

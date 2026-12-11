@@ -184,7 +184,10 @@ fn slow_session(stop_early: bool) {
     }
     let before_health = commits(&node, health.handle());
     let before_telemetry = commits(&node, telemetry.handle());
-    thread::sleep(Duration::from_millis(180));
+    // One unoptimized debug foreground iteration takes ~180-200 ms while 3 slow
+    // hops take 1,200 ms; 350 ms stays inside the slow-hop window (complete < 3)
+    // and guarantees at least one full reporting cycle after before_telemetry.
+    thread::sleep(Duration::from_millis(350));
     let during_health = commits(&node, health.handle());
     let during_telemetry = commits(&node, telemetry.handle());
     let during_complete = completed.load(Ordering::SeqCst);

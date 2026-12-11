@@ -43,6 +43,7 @@ mod delivery_policy;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
+mod shared_pile;
 mod maintenance_worker;
 #[cfg(test)]
 mod maintenance_tests;
@@ -1189,8 +1190,10 @@ fn node_session(
         let (report_every, loop_delay) = maintenance_tests::timing(signer.verifying_key(), report_every, loop_delay);
         let mut next_telemetry = Instant::now();
         let mut telemetry = crate::sync_telemetry::Reporter::default();
+        let shared_store = shared_pile::SharedPile::new(store);
+        let worker_store = settings.maintenance_enabled.then(|| shared_store.clone());
         let mut peer = Peer::new(
-            store,
+            shared_store,
             signer.clone(),
             PeerConfig {
                 // This app owns the daemon, rather than dialing another one.
@@ -1227,10 +1230,12 @@ fn node_session(
         });
         let worker_wake = maintenance_wake.clone();
         let driven = maintenance_worker::alongside(
-            settings.maintenance_enabled.then_some(|cancelled| maintenance_worker::run(
-                binding, signer, targets, worker_wake, cancelled, metrics_root, session,
-                status, activity, metrics, diagnostics,
-            )),
+            worker_store.map(|worker_store| move |cancelled| {
+                maintenance_worker::run(
+                    worker_store, signer, targets, worker_wake, cancelled, metrics_root, session,
+                    status, activity, metrics, diagnostics,
+                )
+            }),
             |mut completed| runtime.block_on(async {
             let stopped = session_stopping(stop.clone()); tokio::pin!(stopped);
             loop {
