@@ -602,3 +602,242 @@ fn force_quit_releases_listener_and_owner_lock() {
     let mut restarted = Runtime::start(&layout).unwrap();
     restarted.finish().unwrap();
 }
+
+mod rules {
+    //! The node evaluates rules routed by its workspaces, model-free, over a
+    //! temporary pile. Rules and inputs use fresh opaque test ids.
+    use super::*;
+    use triblespace::core::collection::{
+        Collection, CollectionHandle, CollectionSnapshotExt, CollectionStoreExt,
+    };
+    use triblespace::core::reactive::{collection::schema as reading, schema as rule};
+    use triblespace::core::repo::pile::Pile;
+    use triblespace::core::repo::{SnapshotSource, StorageFlush};
+    use triblespace::core::trible::Trible;
+    use triblespace::core::{metadata, signing_key_file};
+    use triblespace::prelude::*;
+
+    type Root = Collection<blobencodings::SimpleArchive>;
+
+    fn link(facts: &mut TribleSet, e: Id, a: Id, v: Id) {
+        let v: Inline<inlineencodings::GenId> = v.to_inline();
+        facts.insert(&Trible::force(&e, &a, &v));
+    }
+
+    fn clause(facts: &mut TribleSet, revision: Id, relation: Id, s: Id, p: Id, o: Id) {
+        let c = *genid();
+        link(facts, revision, relation, c);
+        link(facts, c, rule::subject.id(), s);
+        link(facts, c, rule::predicate.id(), p);
+        link(facts, c, rule::object.id(), o);
+    }
+
+    fn program(
+        revision: Id,
+        matches: (Id, Id, Id),
+        core: Option<(Id, Id, Id)>,
+        emits: (Id, Id, Id),
+    ) -> TribleSet {
+        let mut facts = TribleSet::new();
+        link(&mut facts, revision, rule::operation.id(), rule::POSITIVE);
+        clause(
+            &mut facts,
+            revision,
+            rule::matches.id(),
+            matches.0,
+            matches.1,
+            matches.2,
+        );
+        if let Some((s, p, o)) = core {
+            clause(&mut facts, revision, rule::core.id(), s, p, o);
+        }
+        clause(
+            &mut facts,
+            revision,
+            rule::emits.id(),
+            emits.0,
+            emits.1,
+            emits.2,
+        );
+        facts
+    }
+
+    fn select(revisions: &[Id], supersedes: &[Id]) -> Fragment {
+        entity! { _ @
+            reading::reading_of: faculties::schemas::rules::ENVIRONMENT_ANCHOR,
+            reading::selects*: revisions.iter().copied(),
+            metadata::supersedes*: supersedes.iter().copied(),
+        }
+    }
+
+    fn has(external: &mut Pile, root: Root, e: Id, a: Id, v: Id) -> bool {
+        external.refresh().unwrap();
+        let facts: TribleSet = external
+            .snapshot()
+            .unwrap()
+            .collection(root)
+            .unwrap()
+            .view()
+            .unwrap();
+        let mut probe = TribleSet::new();
+        link(&mut probe, e, a, v);
+        probe.difference(&facts).is_empty()
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool) {
+        let began = Instant::now();
+        while !predicate() {
+            assert!(began.elapsed() < Duration::from_secs(15), "timed out");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn start(layout: &Layout, sync_enabled: bool, maintenance_enabled: bool) -> Runtime {
+        let app = Runtime::start(layout).unwrap();
+        app.put_settings(
+            &app.config().unwrap(),
+            &NodeSettings {
+                mcp_port: 0,
+                sync_enabled,
+                maintenance_enabled,
+            },
+        )
+        .unwrap();
+        app
+    }
+
+    fn rules_root(app: &Runtime) -> CollectionHandle {
+        let view = app.config().unwrap();
+        let revision = view.workspace_ids().unwrap()[0];
+        view.workspace(revision).unwrap().unwrap().routes
+            [&faculties::schemas::rules::DEFAULT_SCOPE_ID]
+    }
+
+    #[test]
+    fn workspace_rules_run_in_the_node_session_catch_up_after_restart_and_stop_promptly() {
+        let (_dir, layout) = fixture();
+        // Maintenance off: routed rules are not evaluated.
+        let mut app = start(&layout, false, false);
+        app.create_workspace(&app.config().unwrap(), "Rules").unwrap();
+        let handle = rules_root(&app);
+        let signer = signing_key_file::load_existing(&layout.default_key()).unwrap();
+        let mut external =
+            faculties::storage::open_pile_strict_as(&layout.default_pile(), signer.verifying_key())
+                .unwrap();
+        let root: Root = Collection::open(&external.snapshot().unwrap(), handle).unwrap();
+        let (input, output) = (*genid(), *genid());
+        let (revision, x, y) = (*genid(), *genid(), *genid());
+        external
+            .commit(
+                root,
+                &signer,
+                program(revision, (x, input, y), None, (x, output, y)).into(),
+            )
+            .unwrap();
+        let first = select(&[revision], &[]);
+        let first_id = first.root().unwrap();
+        external.commit(root, &signer, first).unwrap();
+        let (x1, x2, y1) = (*genid(), *genid(), *genid());
+        let mut fact = TribleSet::new();
+        link(&mut fact, x1, input, y1);
+        external.commit(root, &signer, fact.into()).unwrap();
+        external.flush().unwrap();
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(
+            (app.status().rule_roots, app.status().rule_publications),
+            (0, 0)
+        );
+        assert!(!has(&mut external, root, x1, output, y1));
+        app.finish().unwrap();
+
+        // Maintenance on: new input concludes, through the ordinary session.
+        let mut app = start(&layout, false, true);
+        wait_for(&app, |s| s.rule_roots == 1 && s.rule_publications >= 1);
+        assert!(has(&mut external, root, x1, output, y1));
+        let status = app.status();
+        assert!(status.rules_problem.is_none(), "{status:?}");
+        // Quiet input: several session rounds publish nothing more.
+        let published = status.rule_publications;
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(app.status().rule_publications, published);
+        app.finish().unwrap();
+
+        // Input arriving while stopped is evaluated by the next session.
+        let mut fact = TribleSet::new();
+        link(&mut fact, x2, input, y1);
+        external.commit(root, &signer, fact.into()).unwrap();
+        external.flush().unwrap();
+        let mut app = start(&layout, false, true);
+        wait_until(|| has(&mut external, root, x2, output, y1));
+        wait_for(&app, |s| s.rule_publications >= 1);
+
+        // A self-producing rule keeps publishing in bounded rounds, and the
+        // owned evaluator settles with the session: finish joins promptly and
+        // releases the data directory to the next owner.
+        let (next, prev, chained) = (*genid(), *genid(), *genid());
+        let (a, b, c) = (*genid(), *genid(), *genid());
+        external
+            .commit(
+                root,
+                &signer,
+                program(chained, (a, next, b), Some((c, prev, b)), (b, next, c)).into(),
+            )
+            .unwrap();
+        external
+            .commit(root, &signer, select(&[revision, chained], &[first_id]))
+            .unwrap();
+        let mut seed = TribleSet::new();
+        link(&mut seed, *genid(), next, *genid());
+        external.commit(root, &signer, seed.into()).unwrap();
+        external.flush().unwrap();
+        let before = app.status().rule_publications;
+        wait_for(&app, |s| s.rule_publications >= before + 3);
+        assert!(app.status().rules_problem.is_none());
+        let began = Instant::now();
+        app.finish().unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
+        Runtime::start(&layout).unwrap().finish().unwrap();
+        external.close().unwrap();
+    }
+
+    #[test]
+    fn workspace_rules_run_on_shared_pile_worker_when_sync_and_maintenance_are_enabled() {
+        let (_dir, layout) = fixture();
+        let mut app = start(&layout, true, true);
+        app.create_workspace(&app.config().unwrap(), "Sync Rules")
+            .unwrap();
+        let handle = rules_root(&app);
+        let signer = signing_key_file::load_existing(&layout.default_key()).unwrap();
+        let mut external =
+            faculties::storage::open_pile_strict_as(&layout.default_pile(), signer.verifying_key())
+                .unwrap();
+        let root: Root = Collection::open(&external.snapshot().unwrap(), handle).unwrap();
+        let (input, output) = (*genid(), *genid());
+        let (revision, x, y) = (*genid(), *genid(), *genid());
+        external
+            .commit(
+                root,
+                &signer,
+                program(revision, (x, input, y), None, (x, output, y)).into(),
+            )
+            .unwrap();
+        external
+            .commit(root, &signer, select(&[revision], &[]))
+            .unwrap();
+        let (x1, y1) = (*genid(), *genid());
+        let mut fact = TribleSet::new();
+        link(&mut fact, x1, input, y1);
+        external.commit(root, &signer, fact.into()).unwrap();
+        external.flush().unwrap();
+
+        wait_for(&app, |s| s.rule_roots == 1 && s.rule_publications >= 1);
+        assert!(has(&mut external, root, x1, output, y1));
+        assert!(app.status().rules_problem.is_none(), "{:?}", app.status());
+        app.finish().unwrap();
+        external.close().unwrap();
+    }
+}

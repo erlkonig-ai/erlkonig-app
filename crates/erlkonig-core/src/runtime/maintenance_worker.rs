@@ -1,8 +1,25 @@
-//! Maintenance belongs to the session, but cannot occupy its network thread.
-//! Both sides share one opened [`SharedPile`]; no mutex spans CPU index builds or `.await`.
+//! Maintenance and routed Avalanche rule evaluation belong to the session,
+//! but cannot occupy its network thread. Both sides share one opened
+//! [`SharedPile`]; no mutex spans CPU index builds, rule polls, or `.await`.
 use super::shared_pile::SharedPile;
 use super::*;
 use tokio::sync::oneshot;
+
+/// Latest-value selection handed from `node_session` to the worker thread.
+#[derive(Clone)]
+pub(super) struct WorkerDemand {
+    pub(super) maintenance: Vec<CollectionHandle>,
+    pub(super) rule_roots: Result<Vec<CollectionHandle>, String>,
+}
+
+impl Default for WorkerDemand {
+    fn default() -> Self {
+        Self {
+            maintenance: Vec::new(),
+            rule_roots: Ok(Vec::new()),
+        }
+    }
+}
 
 /// The session stops and joins this worker on success, error and unwind. Its
 /// completion wakes the foreground so a failed worker cannot leave sync running
@@ -52,7 +69,7 @@ where
 pub(super) fn run(
     mut store: SharedPile,
     signer: &ed25519_dalek::SigningKey,
-    mut targets: watch::Receiver<Vec<CollectionHandle>>,
+    mut targets: watch::Receiver<WorkerDemand>,
     wake: Arc<tokio::sync::Notify>,
     mut stop: watch::Receiver<bool>,
     metrics_root: CollectionHandle,
@@ -74,6 +91,7 @@ pub(super) fn run(
     pool.install(|| {
         runtime.block_on(async {
             let mut driver = maintenance_driver([])?;
+            let mut rules = crate::rule_evaluation::Evaluators::new(signer.clone());
             let mut observer = maintenance_observer(
                 signer.verifying_key(),
                 session,
@@ -82,20 +100,27 @@ pub(super) fn run(
                 metrics,
                 diagnostics,
             );
+            let stop_check = stop.clone();
             loop {
-                if *stop.borrow() {
+                if *stop_check.borrow() {
                     break;
                 }
                 tokio::select! {
                     biased;
                     _ = stop.changed() => break,
                     result = async {
-                        driver.retarget(targets.borrow_and_update().iter().copied().map(Target::Handle));
+                        let demand = targets.borrow_and_update().clone();
+                        driver.retarget(demand.maintenance.iter().copied().map(Target::Handle));
                         store.refresh()?;
                         let snapshot = store.snapshot()?;
                         let family = metrics_maintenance_targets(&snapshot, metrics_root)?;
+                        apply_rule_roots(&mut rules, &snapshot, demand.rule_roots, status);
                         drop(snapshot);
                         driver.tick(&mut store, signer, &mut |event| observer(event, &family)).await?;
+                        if !*stop_check.borrow() {
+                            let round = rules.poll(&mut store);
+                            report_rules(&rules, round, status);
+                        }
                         // A changed target set or incoming sync bytes wake an idle worker immediately.
                         tokio::select! {
                             _ = targets.changed() => {},
@@ -106,6 +131,8 @@ pub(super) fn run(
                     } => result?,
                 }
             }
+            drop(rules);
+            drop(driver);
             Ok(())
         })
     })
