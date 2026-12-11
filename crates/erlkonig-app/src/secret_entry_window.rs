@@ -10,10 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use GORBIE::themes::{
-    blend, button_light_on, industrial_dark, industrial_fonts, industrial_light,
+    GorbieButtonStyle, blend, button_light_on, industrial_dark, industrial_fonts, industrial_light,
 };
 use GORBIE::widgets::{Button, TextField, row_label};
-use egui::{Align, Key, Layout, Margin, RichText, ScrollArea, Stroke, Ui, ViewportId, vec2};
+use egui::{
+    Align, Align2, Area, CornerRadius, Key, Layout, Margin, Order, RichText, ScrollArea, Sense,
+    Stroke, Ui, ViewportId, pos2, vec2,
+};
 use egui_wgpu::{RendererOptions, WgpuConfiguration, WgpuSetup, winit::Painter};
 use erlkonig_core::protected_access::{ProtectedPrompt, Purpose};
 use erlkonig_core::secret_entry::{
@@ -34,9 +37,17 @@ const UNLOCK_MIN_WIDTH: f32 = 460.0;
 const UNLOCK_MIN_HEIGHT: f32 = 236.0;
 const PANEL_MARGIN_X: i8 = 20;
 const TOGGLE_MODULES: u32 = 6;
-const KIND_MODULES: u32 = 8;
 const REMOVE_MODULES: u32 = 3;
 const ACTION_MODULES: u32 = 8;
+const ADD_FIELD_MENU_ID: &str = "secret_entry_add_field_menu";
+const ADDED_FIELD_KINDS: &[(FieldKind, &str)] = &[
+    (FieldKind::CustomSecret, "Secret"),
+    (FieldKind::CustomText, "Text"),
+    (FieldKind::Url, "URL"),
+    (FieldKind::Username, "Username"),
+    (FieldKind::Password, "Password"),
+    (FieldKind::Notes, "Notes"),
+];
 
 fn bounded_line(raw: &str, max_chars: usize) -> String {
     raw.chars()
@@ -68,25 +79,14 @@ fn purpose_summary(purpose: &Purpose) -> String {
     }
 }
 
-fn kind_short_label(kind: FieldKind) -> &'static str {
+fn field_hint(kind: FieldKind) -> &'static str {
     match kind {
-        FieldKind::CustomSecret => "Secret",
-        FieldKind::CustomText => "Text",
-        FieldKind::Url => "URL",
-        FieldKind::Username => "User",
-        FieldKind::Password => "Pass",
-        FieldKind::Notes => "Notes",
-    }
-}
-
-fn next_added_kind(kind: FieldKind) -> FieldKind {
-    match kind {
-        FieldKind::CustomSecret => FieldKind::CustomText,
-        FieldKind::CustomText => FieldKind::Url,
-        FieldKind::Url => FieldKind::Username,
-        FieldKind::Username => FieldKind::Password,
-        FieldKind::Password => FieldKind::Notes,
-        FieldKind::Notes => FieldKind::CustomSecret,
+        FieldKind::CustomSecret => "Paste or enter secret",
+        FieldKind::CustomText => "Enter value",
+        FieldKind::Url => "https://…",
+        FieldKind::Username => "Username or email",
+        FieldKind::Password => "Password",
+        FieldKind::Notes => "Optional note",
     }
 }
 
@@ -122,6 +122,8 @@ pub struct SecretFormState {
     primary: Vec<PrimaryRow>,
     added: Vec<AddedRow>,
     next_added_id: u64,
+    focus_added_id: Option<u64>,
+    add_field_menu_open: bool,
     protection: Zeroizing<String>,
     protection_confirm: Zeroizing<String>,
     protection_revealed: bool,
@@ -192,13 +194,7 @@ impl SecretFormState {
                     .request_fields
                     .iter()
                     .map(|field| {
-                        let hint = match field.kind {
-                            Some(FieldKind::Url) => "https://…",
-                            Some(FieldKind::Notes) => "Optional note",
-                            Some(kind) if kind.concealed() => "Paste or enter secret",
-                            Some(_) => "Enter value",
-                            None => "Unsupported role",
-                        };
+                        let hint = field.kind.map(field_hint).unwrap_or("Unsupported role");
                         PrimaryRow {
                             field_id: Some(field.id),
                             label: bounded_line(&field.name, 80),
@@ -224,6 +220,8 @@ impl SecretFormState {
             primary,
             added: Vec::new(),
             next_added_id: 1,
+            focus_added_id: None,
+            add_field_menu_open: false,
             protection: Zeroizing::new(String::new()),
             protection_confirm: Zeroizing::new(String::new()),
             protection_revealed: false,
@@ -232,16 +230,17 @@ impl SecretFormState {
         }
     }
 
-    pub fn add_custom_field(&mut self) {
+    pub fn add_custom_field(&mut self, kind: FieldKind) {
         let id = self.next_added_id;
         self.next_added_id += 1;
         self.added.push(AddedRow {
             id,
             name: String::new(),
-            kind: FieldKind::CustomSecret,
+            kind,
             value: Zeroizing::new(String::new()),
             revealed: false,
         });
+        self.focus_added_id = Some(id);
         self.error = None;
     }
 
@@ -277,11 +276,16 @@ impl SecretFormState {
     /// clicks Save (with valid input), Decline, or Cancel / Escape.
     pub fn show(&mut self, ctx: &egui::Context) -> Option<EntryAnswer> {
         let mut outcome = None;
+        let add_menu_id = egui::Id::new(ADD_FIELD_MENU_ID);
         let escape_pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let cmd_enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
 
         if escape_pressed {
-            return Some(EntryAnswer::Cancelled);
+            if self.add_field_menu_open {
+                self.add_field_menu_open = false;
+            } else {
+                return Some(EntryAnswer::Cancelled);
+            }
         }
 
         let panel_fill = ctx.global_style().visuals.panel_fill;
@@ -309,8 +313,88 @@ impl SecretFormState {
                     ui.label(RichText::new(error).color(button_light_on()));
                 }
                 ui.horizontal(|ui| {
-                    if ui.add(Button::new("+ Add field")).clicked() {
-                        self.add_custom_field();
+                    let add_label = if self.add_field_menu_open {
+                        "+ Add field ▴"
+                    } else {
+                        "+ Add field ▾"
+                    };
+                    let add_resp = ui.add(
+                        Button::new(add_label).selected(self.add_field_menu_open),
+                    );
+                    let toggled_this_frame = add_resp.clicked();
+                    if toggled_this_frame {
+                        self.add_field_menu_open = !self.add_field_menu_open;
+                    }
+                    if self.add_field_menu_open {
+                        let gstyle = GorbieButtonStyle::from(ui.style().as_ref());
+                        let menu_width = add_resp.rect.width().max(152.0);
+                        let mut chosen_kind = None;
+                        let area_resp = Area::new(add_menu_id)
+                            .fade_in(false)
+                            .order(Order::Foreground)
+                            .pivot(Align2::LEFT_BOTTOM)
+                            .fixed_pos(pos2(add_resp.rect.left(), add_resp.rect.top() - 4.0))
+                            .show(ctx, |ui| {
+                                let pad = 4.0_f32;
+                                let row_h = 28.0_f32;
+                                let gap = 2.0_f32;
+                                let n = ADDED_FIELD_KINDS.len() as f32;
+                                let body_h =
+                                    pad * 2.0 + n * row_h + (n - 1.0).max(0.0) * gap;
+                                let body_w = menu_width + pad * 2.0;
+                                let (body_rect, _) = ui.allocate_exact_size(
+                                    vec2(body_w, body_h),
+                                    Sense::hover(),
+                                );
+                                // Paint crisp opaque floating-paper drop-block shadow + face,
+                                // matching GORBIE::widgets::Button exactly.
+                                let shadow_rect = body_rect.translate(gstyle.shadow_offset);
+                                ui.painter().rect_filled(
+                                    shadow_rect,
+                                    CornerRadius::ZERO,
+                                    gstyle.shadow,
+                                );
+                                ui.painter().rect_filled(
+                                    body_rect,
+                                    CornerRadius::ZERO,
+                                    gstyle.fill,
+                                );
+                                ui.painter().rect_stroke(
+                                    body_rect,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(1.0, gstyle.outline),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let inner_rect = body_rect.shrink(pad);
+                                let mut child = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(inner_rect)
+                                        .layout(Layout::top_down(Align::Min)),
+                                );
+                                child.spacing_mut().item_spacing = vec2(0.0, gap);
+                                for &(kind, label) in ADDED_FIELD_KINDS {
+                                    if paint_add_field_option(&mut child, label, menu_width, &gstyle)
+                                        .clicked()
+                                    {
+                                        chosen_kind = Some(kind);
+                                    }
+                                }
+                                body_rect
+                            });
+                        if let Some(kind) = chosen_kind {
+                            self.add_custom_field(kind);
+                            self.add_field_menu_open = false;
+                        } else if !toggled_this_frame {
+                            let clicked_outside = ctx.input(|i| {
+                                i.pointer.any_pressed()
+                                    && i.pointer.interact_pos().is_some_and(|p| {
+                                        !area_resp.inner.contains(p) && !add_resp.rect.contains(p)
+                                    })
+                            });
+                            if clicked_outside {
+                                self.add_field_menu_open = false;
+                            }
+                        }
                     }
                     if self.kind == EntryKind::Request && ui.add(Button::new("Decline")).clicked() {
                         outcome = Some(EntryAnswer::Declined);
@@ -409,7 +493,7 @@ impl SecretFormState {
                             for (idx, row) in self.added.iter_mut().enumerate() {
                                 ui.push_id(("added", row.id), |ui| {
                                     let (row_changed, remove, row_multiline_focus) =
-                                        paint_added_row(ui, row, label_w);
+                                        paint_added_row(ui, row, label_w, &mut self.focus_added_id);
                                     edited |= row_changed;
                                     multiline_focused |= row_multiline_focus;
                                     if remove {
@@ -479,6 +563,7 @@ impl SecretFormState {
             self.error = None;
         }
         if !multiline_focused
+            && !self.add_field_menu_open
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
         {
             want_save = true;
@@ -616,7 +701,7 @@ fn measure_label_column_width<'a>(
     });
     let base = (widest + 16.0).clamp(116.0, 188.0);
     if has_added {
-        base.max(236.0).min((row_w * 0.44).max(192.0))
+        base.max(208.0).min((row_w * 0.38).max(200.0))
     } else {
         base.min((row_w * 0.36).max(116.0))
     }
@@ -713,10 +798,41 @@ fn paint_primary_row(
     (changed, multiline_focused)
 }
 
+fn paint_add_field_option(
+    ui: &mut Ui,
+    label: &str,
+    width: f32,
+    gstyle: &GorbieButtonStyle,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let highlighted = response.hovered() || response.has_focus();
+        if highlighted {
+            let hover_fill = blend(gstyle.fill, gstyle.accent, 0.14);
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, hover_fill);
+            let bar = egui::Rect::from_min_size(rect.min, vec2(3.0, rect.height()));
+            ui.painter()
+                .rect_filled(bar, CornerRadius::ZERO, gstyle.accent);
+        }
+        let font_id = egui::TextStyle::Button.resolve(ui.style());
+        let text_color = ui.visuals().text_color();
+        ui.painter().text(
+            pos2(rect.left() + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font_id,
+            text_color,
+        );
+    }
+    response
+}
+
 fn paint_added_row(
     ui: &mut Ui,
     row: &mut AddedRow,
     label_w: f32,
+    focus_added_id: &mut Option<u64>,
 ) -> (bool, bool, bool) {
     let mut changed = false;
     let mut remove = false;
@@ -724,40 +840,33 @@ fn paint_added_row(
     let concealed = row.kind.concealed();
     let multiline = row.kind == FieldKind::Notes;
     let row_h = if multiline { 76.0 } else { 36.0 };
+    let value_hint = field_hint(row.kind);
 
     ui.horizontal(|ui| {
-        // Left column: field name + role cycler, matching the primary label column width.
+        // Left column: remove (`×`) and field name, matching the primary label
+        // column width so `Show`/`Hide` align cleanly on the right.
         ui.allocate_ui_with_layout(
             vec2(label_w, row_h),
-            Layout::right_to_left(Align::Center),
+            Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_min_size(vec2(label_w, row_h));
-                if ui
-                    .add(Button::new(kind_short_label(row.kind)).modules(KIND_MODULES))
-                    .clicked()
-                {
-                    row.kind = next_added_kind(row.kind);
-                    if !row.kind.concealed() {
-                        row.revealed = false;
-                    }
+                if ui.add(Button::new("×").modules(REMOVE_MODULES)).clicked() {
+                    remove = true;
+                }
+                let name_resp = ui.add(TextField::singleline(&mut row.name).hint("Field name"));
+                if *focus_added_id == Some(row.id) {
+                    name_resp.request_focus();
+                    *focus_added_id = None;
+                }
+                if name_resp.changed() {
                     changed = true;
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if ui
-                        .add(TextField::singleline(&mut row.name).hint("Field name"))
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
             },
         );
 
-        // Right column: value + optional Show/Hide + remove, flush to the right margin.
+        // Right column: value + optional Show/Hide, flush to the right margin and aligned
+        // with primary concealed rows.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add(Button::new("×").modules(REMOVE_MODULES)).clicked() {
-                remove = true;
-            }
             if concealed {
                 let toggle = if row.revealed { "Hide" } else { "Show" };
                 ui.add(
@@ -771,11 +880,11 @@ fn paint_added_row(
                     TextField::multiline(&mut *row.value)
                         .rows(3)
                         .max_rows(5)
-                        .hint("Value")
+                        .hint(value_hint)
                 } else {
                     TextField::singleline(&mut *row.value)
                         .password(concealed && !row.revealed)
-                        .hint(if concealed { "Secret value" } else { "Value" })
+                        .hint(value_hint)
                 };
                 let resp = ui.add(widget);
                 if multiline && resp.has_focus() {
@@ -1613,9 +1722,8 @@ mod tests {
         assert!(texts1.iter().any(|t| t == "••••••••••••••••••"), "{texts1:?}");
 
         // Add a custom field, leave its name empty -> validation rejects cleanly.
-        form.add_custom_field();
+        form.add_custom_field(FieldKind::CustomText);
         form.added[0].value = Zeroizing::new("ops@example.test".into());
-        form.added[0].kind = FieldKind::CustomText;
         let (ans_unnamed, _) = run_frame(&ctx, &mut form, vec![cmd_enter.clone()]);
         assert!(ans_unnamed.is_none());
         assert!(form.error.is_some());
@@ -1794,7 +1902,7 @@ mod tests {
         let all_strings: Vec<&str> = texts.iter().map(|(s, _, _)| s.as_str()).collect();
 
         // 1. Every control label renders verbatim — zero ellipsis truncation ("Sh...").
-        for expected in ["Show", "+ Add field", "Cancel", "Save", "Username *", "Password *"] {
+        for expected in ["Show", "+ Add field ▾", "Cancel", "Save", "Username *", "Password *"] {
             assert!(
                 all_strings.contains(&expected),
                 "expected untruncated label {expected:?} in {all_strings:?}"
@@ -1879,20 +1987,25 @@ mod tests {
             "Save button too close to bottom edge: {save_text:?} in height {h}"
         );
 
-        // 4. Added custom field also renders its role button ("Secret"), "Hide" when revealed,
-        // and "×" cleanly INSIDE the right margin (never clipped off-window).
-        form.add_custom_field();
+        // 4. Added custom field places "×" on the far left (no per-row type cycler button)
+        // so its "Hide"/"Show" button aligns cleanly with Password's "Show" button on the right,
+        // with zero truncation.
+        form.add_custom_field(FieldKind::CustomSecret);
         form.added[0].revealed = true;
         let _ = run_frame(&ctx, &mut form, vec![]);
         let (_, out_added) = run_frame(&ctx, &mut form, vec![]);
         let added_text_rects = painted_text_rects(&out_added.shapes);
         let added_texts: Vec<&str> = added_text_rects.iter().map(|(s, _, _)| s.as_str()).collect();
-        for expected in ["Secret", "Hide", "×"] {
+        for expected in ["Hide", "×", "Paste or enter secret"] {
             assert!(
                 added_texts.contains(&expected),
                 "added field control {expected:?} missing: {added_texts:?}"
             );
         }
+        assert!(
+            !added_texts.contains(&"Secret"),
+            "per-row Secret type button should no longer exist: {added_texts:?}"
+        );
         for (text, _, elided) in &added_text_rects {
             assert!(
                 !*elided,
@@ -1904,9 +2017,28 @@ mod tests {
             .find(|(s, _, _)| s == "×")
             .expect("remove button")
             .1;
+        let field_name_hint = added_text_rects
+            .iter()
+            .find(|(s, _, _)| s == "Field name")
+            .expect("Field name hint")
+            .1;
         assert!(
-            remove_rect.right() <= right_edge_target + 2.5,
-            "remove button overflowed right margin: {remove_rect:?} vs {right_edge_target}"
+            remove_rect.right() < field_name_hint.left(),
+            "remove button should sit to the left of Field name: remove={remove_rect:?} field_name={field_name_hint:?}"
+        );
+        let show_rect_added = added_text_rects
+            .iter()
+            .find(|(s, _, _)| s == "Show")
+            .expect("Password Show button")
+            .1;
+        let hide_rect_added = added_text_rects
+            .iter()
+            .find(|(s, _, _)| s == "Hide")
+            .expect("Added Hide button")
+            .1;
+        assert!(
+            (show_rect_added.center().x - hide_rect_added.center().x).abs() <= 2.0,
+            "Show and Hide buttons misaligned horizontally: show={show_rect_added:?} hide={hide_rect_added:?}"
         );
         let added_rects = painted_filled_rects(&out_added.shapes);
         let max_added_right = added_rects
@@ -1932,5 +2064,130 @@ mod tests {
         };
         let (ans, _) = run_frame(&ctx, &mut form, vec![enter]);
         assert!(matches!(ans, Some(EntryAnswer::Submit(_))));
+    }
+
+    #[test]
+    fn add_field_dropdown_picks_kind_opens_above_and_escape_closes_menu_first() {
+        let ctx = setup_ctx();
+        let req = EntryRequest {
+            workspace: "PERSONAL".into(),
+            workspace_label: "Personal".into(),
+            service: "mail".into(),
+            name: "Alice – Mail-Login".into(),
+            kind: EntryKind::Login,
+            protected: false,
+            reason: None,
+            request_id: None,
+            request_fields: Vec::new(),
+        };
+        let mut form = SecretFormState::new(&req);
+
+        let click_at = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Settle initial layout and locate `+ Add field ▾`.
+        let _ = run_frame(&ctx, &mut form, vec![]);
+        let (_, out0) = run_frame(&ctx, &mut form, vec![]);
+        let texts0 = painted_text_rects(&out0.shapes);
+        let add_btn_rect = texts0
+            .iter()
+            .find(|(s, _, _)| s == "+ Add field ▾")
+            .expect("+ Add field ▾ button")
+            .1;
+
+        // Click `+ Add field ▾` to open dropdown menu above the button.
+        let (ans1, _) = run_frame(&ctx, &mut form, click_at(add_btn_rect.center()));
+        assert!(ans1.is_none());
+        let (_, out_open) = run_frame(&ctx, &mut form, vec![]);
+        let open_texts = painted_text_rects(&out_open.shapes);
+        let open_labels: Vec<&str> = open_texts.iter().map(|(s, _, _)| s.as_str()).collect();
+        assert!(
+            open_labels.contains(&"+ Add field ▴"),
+            "expected open chevron label in {open_labels:?}"
+        );
+        for &(_, label) in ADDED_FIELD_KINDS {
+            let opt_rect = open_texts
+                .iter()
+                .find(|(s, _, _)| s == label)
+                .unwrap_or_else(|| panic!("menu option {label:?} missing from {open_labels:?}"))
+                .1;
+            assert!(
+                opt_rect.bottom() < add_btn_rect.top(),
+                "menu option {label:?} should open above + Add field button: opt={opt_rect:?} btn={add_btn_rect:?}"
+            );
+        }
+
+        // Check menu background rect is painted 100% opaque (no translucent fade-in bleed).
+        let opaque_menu_bg = out_open.shapes.iter().any(|cs| {
+            fn has_opaque_tall_rect(shape: &egui::Shape) -> bool {
+                match shape {
+                    egui::Shape::Rect(r) => {
+                        r.fill.a() == 255 && r.rect.height() >= 150.0 && r.rect.width() >= 140.0
+                    }
+                    egui::Shape::Vec(children) => children.iter().any(has_opaque_tall_rect),
+                    _ => false,
+                }
+            }
+            has_opaque_tall_rect(&cs.shape)
+        });
+        assert!(
+            opaque_menu_bg,
+            "dropdown menu face should be painted 100% opaque on open"
+        );
+
+        // Escape closes only the open dropdown menu, not the entire form.
+        let esc = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (ans_esc, _) = run_frame(&ctx, &mut form, vec![esc]);
+        assert!(ans_esc.is_none(), "Escape should close dropdown, not cancel form");
+        let (_, out_closed) = run_frame(&ctx, &mut form, vec![]);
+        let closed_labels = painted_texts(&out_closed.shapes);
+        assert!(
+            closed_labels.iter().any(|s| s == "+ Add field ▾"),
+            "dropdown should be closed after Escape: {closed_labels:?}"
+        );
+
+        // Re-open menu and pick "URL" -> adds a non-concealed URL row with no type button.
+        let _ = run_frame(&ctx, &mut form, click_at(add_btn_rect.center()));
+        let (_, out_open2) = run_frame(&ctx, &mut form, vec![]);
+        let url_opt_rect = painted_text_rects(&out_open2.shapes)
+            .into_iter()
+            .find(|(s, _, _)| s == "URL")
+            .expect("URL menu option")
+            .1;
+        let (ans_pick, _) = run_frame(&ctx, &mut form, click_at(url_opt_rect.center()));
+        assert!(ans_pick.is_none());
+        let (_, out_after_pick) = run_frame(&ctx, &mut form, vec![]);
+        assert_eq!(form.added.len(), 1);
+        assert_eq!(form.added[0].kind, FieldKind::Url);
+        let after_labels = painted_texts(&out_after_pick.shapes);
+        assert!(
+            after_labels.iter().any(|s| s == "https://…"),
+            "URL row should show URL hint: {after_labels:?}"
+        );
+        assert!(
+            !after_labels.iter().any(|s| s == "URL"),
+            "dropdown should close and row should not paint a URL button: {after_labels:?}"
+        );
     }
 }
