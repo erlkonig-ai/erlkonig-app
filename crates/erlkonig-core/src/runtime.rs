@@ -1078,6 +1078,51 @@ fn maintenance_observer<'a>(
     }
 }
 
+// Rule evaluation follows maintenance: derived upkeep of routed collections.
+// Routing or admission failures are reported, never a reason to stop sync.
+fn apply_rule_roots<R: triblespace::core::repo::StoreRead>(
+    rules: &mut crate::rule_evaluation::Evaluators<impl StoreSnapshot>,
+    snapshot: &R,
+    routed: std::result::Result<Vec<CollectionHandle>, String>,
+    status: &Arc<Mutex<Status>>,
+) {
+    match routed {
+        Ok(routed) => {
+            rules.retarget(snapshot, &routed);
+            update(status, |s| {
+                s.rule_roots = rules.len();
+                s.rule_roots_skipped = rules.skipped().to_vec();
+            });
+        }
+        Err(error) => {
+            rules.routing_failed(error);
+            update(status, |s| s.rules_problem = rules.problem());
+        }
+    }
+}
+
+fn retarget_rules<R: triblespace::core::repo::StoreRead>(
+    rules: &mut crate::rule_evaluation::Evaluators<impl StoreSnapshot>,
+    snapshot: &R,
+    node: &SharedNode,
+    status: &Arc<Mutex<Status>>,
+) {
+    let routed = with_node(node, |node| crate::rule_evaluation::routed_roots(&node.config()?))
+        .map_err(|error| format!("{error:#}"));
+    apply_rule_roots(rules, snapshot, routed, status);
+}
+
+fn report_rules(
+    rules: &crate::rule_evaluation::Evaluators<impl StoreSnapshot>,
+    round: crate::rule_evaluation::Round,
+    status: &Arc<Mutex<Status>>,
+) {
+    update(status, |s| {
+        s.rule_publications = s.rule_publications.saturating_add(round.publications);
+        s.rules_problem = rules.problem();
+    });
+}
+
 // A local-only handle needs the file index, without a hydration observation.
 fn replay_local(
     pile: &mut Pile,
@@ -1176,7 +1221,7 @@ fn node_session(
         }
     };
     let result = if settings.sync_enabled {
-        let (maintenance_targets, targets) = watch::channel(Vec::new());
+        let (maintenance_targets, targets) = watch::channel(maintenance_worker::WorkerDemand::default());
         let maintenance_wake = Arc::new(tokio::sync::Notify::new());
         let mut reporter = crate::swarm_health::Reporter::default();
         let mut publish_health = |health: Option<&triblespace_net::health::HealthSnapshot>| {
@@ -1222,6 +1267,11 @@ fn node_session(
             };
             s.node.sync_running = true;
             s.node.maintenance_running = settings.maintenance_enabled;
+            if !settings.maintenance_enabled {
+                s.rule_roots = 0;
+                s.rule_roots_skipped.clear();
+                s.rules_problem = None;
+            }
             s.node.bound_sockets = peer
                 .bound_sockets()
                 .iter()
@@ -1275,7 +1325,14 @@ fn node_session(
                             if settings.maintenance_enabled {
                                 let routes = with_node(&node, NodeStore::maintenance_routes)?;
                                 register_workspace_targets(&mut peer, signer.verifying_key(), &mut next, routes)?;
-                                maintenance_targets.send_replace(next.maintenance.clone());
+                                let rule_roots = with_node(&node, |node| {
+                                    crate::rule_evaluation::routed_roots(&node.config()?)
+                                })
+                                .map_err(|error| format!("{error:#}"));
+                                maintenance_targets.send_replace(maintenance_worker::WorkerDemand {
+                                    maintenance: next.maintenance.clone(),
+                                    rule_roots,
+                                });
                             }
                             update(status, |s| {
                                 s.sync_collections = next.sync.len(); s.maintenance_targets = next.maintenance.len();
@@ -1336,6 +1393,7 @@ fn node_session(
         metrics_targets.insert(&Entry::new(&metrics_root.raw));
         let mut observer = maintenance_observer(signer.verifying_key(), session, status, activity, metrics, diagnostics);
         let mut driver = maintenance_driver([])?;
+        let mut rules = crate::rule_evaluation::Evaluators::new(signer.clone());
         let mut previous_snapshot = None;
         *entered = true;
         update(status, |s| {
@@ -1351,6 +1409,7 @@ fn node_session(
             s.node.maintenance_running = true;
             s.node.sessions_started += 1;
         });
+        let stop_check = stop.clone();
         let driven: Result<()> = runtime.block_on(async {
             let stopped = session_stopping(stop.clone()); tokio::pin!(stopped);
             loop {
@@ -1367,10 +1426,15 @@ fn node_session(
                             let routes = with_node(&node, NodeStore::maintenance_routes)?;
                             register_workspace_targets(&mut store, signer.verifying_key(), &mut next, routes)?;
                             driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
+                            retarget_rules(&mut rules, &snapshot, &node, status);
                             update(status, |s| { s.maintenance_targets = next.maintenance.len(); s.warnings = next.pending.clone(); });
                         }
                         previous_snapshot = Some(snapshot);
                         driver.tick(&mut store, signer, &mut |event| observer(event, &metrics_targets)).await?;
+                        if stop_check.borrow().is_none() {
+                            let round = rules.poll(&mut store);
+                            report_rules(&rules, round, status);
+                        }
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         Ok::<(), anyhow::Error>(())
                     } => result?,
@@ -1378,6 +1442,7 @@ fn node_session(
             }
             Ok(())
         });
+        drop(rules);
         drop(driver);
         drop(previous_snapshot);
         session_result(driven, [(CleanupFailure::StoreCloseFailed,

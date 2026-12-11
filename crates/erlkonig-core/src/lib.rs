@@ -15,6 +15,7 @@ pub mod node_store;
 pub mod paths;
 pub mod pile_upgrade;
 mod resource_guard;
+mod rule_evaluation;
 pub mod runtime;
 pub mod secret_entry;
 pub mod local_import;
