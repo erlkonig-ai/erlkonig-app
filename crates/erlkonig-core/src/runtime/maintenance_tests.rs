@@ -1,5 +1,5 @@
 //! Real session regression with a slow synchronous maintenance hop. Only the
-//! clock cadence and hop latency are injected; publication and Driver are real.
+//! clock cadence and first-hop release are injected; publication and Driver are real.
 use super::*;
 use std::sync::{
     OnceLock,
@@ -128,12 +128,23 @@ fn slow_session(stop_early: bool) {
     let completed = Arc::new(AtomicUsize::new(0));
     let publications = Arc::new(AtomicUsize::new(0));
     let (a, b, c) = (started.clone(), completed.clone(), publications.clone());
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    // Dropping the sender also releases the hop, including after a failed read.
+    let mut release = Some(release);
     hooks().lock().unwrap().insert(
         signer.verifying_key().to_bytes(),
         Arc::new(move |event| match event {
             Event::HopStarted { collection } if roots.contains(collection) => {
-                a.fetch_add(1, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(400));
+                if a.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert!(
+                        !matches!(
+                            held.lock().unwrap().recv_timeout(Duration::from_secs(30)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ),
+                        "test did not release the first maintenance hop"
+                    );
+                }
             }
             Event::HopFinished {
                 collection,
@@ -178,43 +189,78 @@ fn slow_session(stop_early: bool) {
             &mut false,
         )
     });
-    let limit = Instant::now() + Duration::from_secs(20);
-    while started.load(Ordering::SeqCst) == 0 && !worker.is_finished() && Instant::now() < limit {
-        thread::sleep(Duration::from_millis(5));
-    }
-    let before_health = commits(&node, health.handle());
-    let before_telemetry = commits(&node, telemetry.handle());
-    // One unoptimized debug foreground iteration takes ~180-200 ms while 3 slow
-    // hops take 1,200 ms; 350 ms stays inside the slow-hop window (complete < 3)
-    // and guarantees at least one full reporting cycle after before_telemetry.
-    thread::sleep(Duration::from_millis(350));
-    let during_health = commits(&node, health.handle());
-    let during_telemetry = commits(&node, telemetry.handle());
-    let during_complete = completed.load(Ordering::SeqCst);
-    let reconcile_reports = with_node(&node, |node| {
-        let snapshot = node.pile.snapshot()?;
-        let facts: TribleSet = snapshot.collection(telemetry)?.view()?;
-        Ok(triblespace_net::telemetry::observe(
-            &facts,
-            &snapshot,
-            crate::node_metrics::now_tai_ns()?,
-            Duration::from_secs(60),
-        ))
-    })
-    .unwrap();
-    while !stop_early
-        && completed.load(Ordering::SeqCst) < 3
-        && !worker.is_finished()
-        && Instant::now() < limit
-    {
-        thread::sleep(Duration::from_millis(5));
-    }
-    stop.send(Some(StopCause::new(
+    // Keep cleanup outside the observation closure so a failed read or assertion
+    // still stops the session, releases the synchronous hop, and joins its worker.
+    let observation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let limit = Instant::now() + Duration::from_secs(20);
+        while started.load(Ordering::SeqCst) == 0 && !worker.is_finished() && Instant::now() < limit
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            started.load(Ordering::SeqCst) >= 1,
+            "maintenance did not start"
+        );
+        let before_health = commits(&node, health.handle());
+        let before_telemetry = commits(&node, telemetry.handle());
+        // Observe actual foreground progress while the first hop remains held.
+        // No machine-speed assumption decides whether the sample is early enough.
+        let sample = loop {
+            let during_health = commits(&node, health.handle());
+            let during_telemetry = commits(&node, telemetry.handle());
+            let during_complete = completed.load(Ordering::SeqCst);
+            let reconcile_reports = with_node(&node, |node| {
+                let snapshot = node.pile.snapshot()?;
+                let facts: TribleSet = snapshot.collection(telemetry)?.view()?;
+                Ok(triblespace_net::telemetry::observe(
+                    &facts,
+                    &snapshot,
+                    crate::node_metrics::now_tai_ns()?,
+                    Duration::from_secs(60),
+                ))
+            })
+            .unwrap();
+            let reconciled = reconcile_reports.iter().any(|r| {
+                r.role == "hydration"
+                    && r.previous_created_ns.is_some()
+                    && r.metrics.iter().any(|m| {
+                        m.metric == triblespace_net::telemetry::Metric::WorkNs
+                            && matches!(m.value, triblespace_net::dashboard::CountMetric::Value(ns) if ns > 0)
+                    })
+            });
+            if (during_health > before_health && during_telemetry > before_telemetry && reconciled)
+                || worker.is_finished()
+                || Instant::now() >= limit
+            {
+                break (
+                    during_health,
+                    during_telemetry,
+                    during_complete,
+                    reconcile_reports,
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        if !stop_early {
+            drop(release.take());
+            let limit = Instant::now() + Duration::from_secs(20);
+            while completed.load(Ordering::SeqCst) < 3
+                && !worker.is_finished()
+                && Instant::now() < limit
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        (before_health, before_telemetry, sample)
+    }));
+    let stopped = stop.send(Some(StopCause::new(
         "fixture done",
         ServiceCode::ApplicationShutdown,
-    )))
-    .unwrap();
-    let result = worker.join().unwrap();
+    )));
+    // In the stop-early case cancellation precedes release: shutdown must join
+    // the in-flight synchronous hop before it can release the shared pile.
+    drop(release.take());
+    let result = worker.join();
     hooks()
         .lock()
         .unwrap()
@@ -225,7 +271,14 @@ fn slow_session(stop_early: bool) {
         .unwrap()
         .close()
         .unwrap();
-    result.unwrap();
+    let (before_health, before_telemetry, sample) = match observation {
+        Ok(sample) => sample,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    stopped.unwrap();
+    result.unwrap().unwrap();
+    let (during_health, during_telemetry, during_complete, reconcile_reports) = sample;
+    assert_eq!(during_complete, 0, "first maintenance hop must remain held");
     assert!(started.load(Ordering::SeqCst) >= 1);
     assert!(
         during_complete < 3,
