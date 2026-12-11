@@ -299,10 +299,12 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
         },
     )
     .unwrap();
-    wait_for(&app, |s| {
-        s.node.sync_running && s.node.maintenance_running && s.maintenance_targets > 0
-    });
+    wait_for(&app, |s| s.node.sync_running && s.node.maintenance_running);
     let before = app.status();
+    assert_eq!(
+        before.maintenance_targets, 0,
+        "local control roots alone do not declare maintenance demand"
+    );
     assert_eq!(before.sync_collections, 0, "local control roots do not require remote selection");
     assert!(!before.node.bound_sockets.is_empty());
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -322,7 +324,9 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
     let revision = app.create_workspace(&view, "First bundle").unwrap();
     let workspace = app.config().unwrap().workspace(revision).unwrap().unwrap();
     let expected_selections = before.sync_collections + workspace.routes.len();
-    wait_for(&app, |s| s.sync_collections == expected_selections);
+    wait_for(&app, |s| {
+        s.sync_collections == expected_selections && s.maintenance_targets > 0
+    });
     assert_eq!(
         app.status().node.sessions_started,
         1,
@@ -347,6 +351,15 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
             entity! {metadata::name:"concurrent external writer"},
         )
         .unwrap();
+    // Read admission alone does not request maintenance. An independent writer
+    // declares the index it needs; the running node discovers that demand.
+    external
+        .attach(
+            root,
+            triblespace::core::collection::succinctarchive_union::simple_to_succinct(),
+        )
+        .unwrap();
+    external.flush().unwrap();
     wait_for(&app, |s| s.maintenance_targets > maintenance_before);
     assert_eq!(app.status().sync_collections, prior, "new admitted records do not auto-select peering");
     // An explicit native selection outside any bundle is respected.
