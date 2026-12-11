@@ -616,7 +616,7 @@ fn measure_label_column_width<'a>(
     });
     let base = (widest + 16.0).clamp(116.0, 188.0);
     if has_added {
-        base.max(236.0).min((row_w * 0.44).max(192.0))
+        base.max(264.0).min((row_w * 0.46).max(220.0))
     } else {
         base.min((row_w * 0.36).max(116.0))
     }
@@ -726,38 +726,42 @@ fn paint_added_row(
     let row_h = if multiline { 76.0 } else { 36.0 };
 
     ui.horizontal(|ui| {
-        // Left column: field name + role cycler, matching the primary label column width.
+        // Left column: remove (`×`), field name, and role cycler, matching the primary
+        // label column width so `Show`/`Hide` align on the right.
         ui.allocate_ui_with_layout(
             vec2(label_w, row_h),
-            Layout::right_to_left(Align::Center),
+            Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_min_size(vec2(label_w, row_h));
-                if ui
-                    .add(Button::new(kind_short_label(row.kind)).modules(KIND_MODULES))
-                    .clicked()
-                {
-                    row.kind = next_added_kind(row.kind);
-                    if !row.kind.concealed() {
-                        row.revealed = false;
-                    }
-                    changed = true;
+                if ui.add(Button::new("×").modules(REMOVE_MODULES)).clicked() {
+                    remove = true;
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add(TextField::singleline(&mut row.name).hint("Field name"))
-                        .changed()
+                        .add(Button::new(kind_short_label(row.kind)).modules(KIND_MODULES))
+                        .clicked()
                     {
+                        row.kind = next_added_kind(row.kind);
+                        if !row.kind.concealed() {
+                            row.revealed = false;
+                        }
                         changed = true;
                     }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if ui
+                            .add(TextField::singleline(&mut row.name).hint("Field name"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
                 });
             },
         );
 
-        // Right column: value + optional Show/Hide + remove, flush to the right margin.
+        // Right column: value + optional Show/Hide, flush to the right margin and aligned
+        // with primary concealed rows.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add(Button::new("×").modules(REMOVE_MODULES)).clicked() {
-                remove = true;
-            }
             if concealed {
                 let toggle = if row.revealed { "Hide" } else { "Show" };
                 ui.add(
@@ -1879,8 +1883,8 @@ mod tests {
             "Save button too close to bottom edge: {save_text:?} in height {h}"
         );
 
-        // 4. Added custom field also renders its role button ("Secret"), "Hide" when revealed,
-        // and "×" cleanly INSIDE the right margin (never clipped off-window).
+        // 4. Added custom field places "×" on the far left so its "Hide"/"Show" button
+        // aligns cleanly with Password's "Show" button on the right, with zero truncation.
         form.add_custom_field();
         form.added[0].revealed = true;
         let _ = run_frame(&ctx, &mut form, vec![]);
@@ -1904,9 +1908,28 @@ mod tests {
             .find(|(s, _, _)| s == "×")
             .expect("remove button")
             .1;
+        let field_name_hint = added_text_rects
+            .iter()
+            .find(|(s, _, _)| s == "Field name")
+            .expect("Field name hint")
+            .1;
         assert!(
-            remove_rect.right() <= right_edge_target + 2.5,
-            "remove button overflowed right margin: {remove_rect:?} vs {right_edge_target}"
+            remove_rect.right() < field_name_hint.left(),
+            "remove button should sit to the left of Field name: remove={remove_rect:?} field_name={field_name_hint:?}"
+        );
+        let show_rect_added = added_text_rects
+            .iter()
+            .find(|(s, _, _)| s == "Show")
+            .expect("Password Show button")
+            .1;
+        let hide_rect_added = added_text_rects
+            .iter()
+            .find(|(s, _, _)| s == "Hide")
+            .expect("Added Hide button")
+            .1;
+        assert!(
+            (show_rect_added.center().x - hide_rect_added.center().x).abs() <= 2.0,
+            "Show and Hide buttons misaligned horizontally: show={show_rect_added:?} hide={hide_rect_added:?}"
         );
         let added_rects = painted_filled_rects(&out_added.shapes);
         let max_added_right = added_rects
