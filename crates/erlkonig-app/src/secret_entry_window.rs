@@ -14,8 +14,8 @@ use GORBIE::themes::{
 };
 use GORBIE::widgets::{Button, TextField, row_label};
 use egui::{
-    Align, Align2, CornerRadius, Key, Layout, Margin, Popup, PopupCloseBehavior, PopupKind,
-    RectAlign, RichText, ScrollArea, Sense, Shadow, Stroke, Ui, ViewportId, pos2, vec2,
+    Align, Align2, Area, CornerRadius, Key, Layout, Margin, Order, RichText, ScrollArea, Sense,
+    Stroke, Ui, ViewportId, pos2, vec2,
 };
 use egui_wgpu::{RendererOptions, WgpuConfiguration, WgpuSetup, winit::Painter};
 use erlkonig_core::protected_access::{ProtectedPrompt, Purpose};
@@ -123,6 +123,7 @@ pub struct SecretFormState {
     added: Vec<AddedRow>,
     next_added_id: u64,
     focus_added_id: Option<u64>,
+    add_field_menu_open: bool,
     protection: Zeroizing<String>,
     protection_confirm: Zeroizing<String>,
     protection_revealed: bool,
@@ -220,6 +221,7 @@ impl SecretFormState {
             added: Vec::new(),
             next_added_id: 1,
             focus_added_id: None,
+            add_field_menu_open: false,
             protection: Zeroizing::new(String::new()),
             protection_confirm: Zeroizing::new(String::new()),
             protection_revealed: false,
@@ -275,13 +277,12 @@ impl SecretFormState {
     pub fn show(&mut self, ctx: &egui::Context) -> Option<EntryAnswer> {
         let mut outcome = None;
         let add_menu_id = egui::Id::new(ADD_FIELD_MENU_ID);
-        let add_menu_was_open = Popup::is_id_open(ctx, add_menu_id);
         let escape_pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         let cmd_enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
 
         if escape_pressed {
-            if add_menu_was_open {
-                Popup::close_id(ctx, add_menu_id);
+            if self.add_field_menu_open {
+                self.add_field_menu_open = false;
             } else {
                 return Some(EntryAnswer::Cancelled);
             }
@@ -312,50 +313,88 @@ impl SecretFormState {
                     ui.label(RichText::new(error).color(button_light_on()));
                 }
                 ui.horizontal(|ui| {
-                    let add_label = if add_menu_was_open {
+                    let add_label = if self.add_field_menu_open {
                         "+ Add field ▴"
                     } else {
                         "+ Add field ▾"
                     };
-                    let add_resp = ui.add(Button::new(add_label).selected(add_menu_was_open));
-                    let gstyle = GorbieButtonStyle::from(ui.style().as_ref());
-                    let menu_width = add_resp.rect.width().max(152.0);
-                    let popup_frame = egui::Frame::NONE
-                        .fill(gstyle.fill)
-                        .stroke(Stroke::new(1.0, gstyle.outline))
-                        .corner_radius(CornerRadius::ZERO)
-                        .inner_margin(Margin::same(4))
-                        .shadow(Shadow {
-                            offset: [
-                                gstyle.shadow_offset.x.round() as i8,
-                                gstyle.shadow_offset.y.round() as i8,
-                            ],
-                            blur: 0,
-                            spread: 0,
-                            color: gstyle.shadow,
-                        });
-                    let mut chosen_kind = None;
-                    Popup::from_toggle_button_response(&add_resp)
-                        .id(add_menu_id)
-                        .kind(PopupKind::Menu)
-                        .align(RectAlign::TOP_START)
-                        .gap(4.0)
-                        .width(menu_width)
-                        .frame(popup_frame)
-                        .close_behavior(PopupCloseBehavior::CloseOnClick)
-                        .show(|ui| {
-                            ui.set_min_width(menu_width);
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                            for &(kind, label) in ADDED_FIELD_KINDS {
-                                if paint_add_field_option(ui, label, menu_width, &gstyle).clicked()
-                                {
-                                    chosen_kind = Some(kind);
+                    let add_resp = ui.add(
+                        Button::new(add_label).selected(self.add_field_menu_open),
+                    );
+                    let toggled_this_frame = add_resp.clicked();
+                    if toggled_this_frame {
+                        self.add_field_menu_open = !self.add_field_menu_open;
+                    }
+                    if self.add_field_menu_open {
+                        let gstyle = GorbieButtonStyle::from(ui.style().as_ref());
+                        let menu_width = add_resp.rect.width().max(152.0);
+                        let mut chosen_kind = None;
+                        let area_resp = Area::new(add_menu_id)
+                            .fade_in(false)
+                            .order(Order::Foreground)
+                            .pivot(Align2::LEFT_BOTTOM)
+                            .fixed_pos(pos2(add_resp.rect.left(), add_resp.rect.top() - 4.0))
+                            .show(ctx, |ui| {
+                                let pad = 4.0_f32;
+                                let row_h = 28.0_f32;
+                                let gap = 2.0_f32;
+                                let n = ADDED_FIELD_KINDS.len() as f32;
+                                let body_h =
+                                    pad * 2.0 + n * row_h + (n - 1.0).max(0.0) * gap;
+                                let body_w = menu_width + pad * 2.0;
+                                let (body_rect, _) = ui.allocate_exact_size(
+                                    vec2(body_w, body_h),
+                                    Sense::hover(),
+                                );
+                                // Paint crisp opaque floating-paper drop-block shadow + face,
+                                // matching GORBIE::widgets::Button exactly.
+                                let shadow_rect = body_rect.translate(gstyle.shadow_offset);
+                                ui.painter().rect_filled(
+                                    shadow_rect,
+                                    CornerRadius::ZERO,
+                                    gstyle.shadow,
+                                );
+                                ui.painter().rect_filled(
+                                    body_rect,
+                                    CornerRadius::ZERO,
+                                    gstyle.fill,
+                                );
+                                ui.painter().rect_stroke(
+                                    body_rect,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(1.0, gstyle.outline),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let inner_rect = body_rect.shrink(pad);
+                                let mut child = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(inner_rect)
+                                        .layout(Layout::top_down(Align::Min)),
+                                );
+                                child.spacing_mut().item_spacing = vec2(0.0, gap);
+                                for &(kind, label) in ADDED_FIELD_KINDS {
+                                    if paint_add_field_option(&mut child, label, menu_width, &gstyle)
+                                        .clicked()
+                                    {
+                                        chosen_kind = Some(kind);
+                                    }
                                 }
+                                body_rect
+                            });
+                        if let Some(kind) = chosen_kind {
+                            self.add_custom_field(kind);
+                            self.add_field_menu_open = false;
+                        } else if !toggled_this_frame {
+                            let clicked_outside = ctx.input(|i| {
+                                i.pointer.any_pressed()
+                                    && i.pointer.interact_pos().is_some_and(|p| {
+                                        !area_resp.inner.contains(p) && !add_resp.rect.contains(p)
+                                    })
+                            });
+                            if clicked_outside {
+                                self.add_field_menu_open = false;
                             }
-                        });
-                    if let Some(kind) = chosen_kind {
-                        self.add_custom_field(kind);
-                        Popup::close_id(ctx, add_menu_id);
+                        }
                     }
                     if self.kind == EntryKind::Request && ui.add(Button::new("Decline")).clicked() {
                         outcome = Some(EntryAnswer::Declined);
@@ -523,9 +562,8 @@ impl SecretFormState {
         if edited {
             self.error = None;
         }
-        let add_menu_open = Popup::is_id_open(ctx, add_menu_id);
         if !multiline_focused
-            && !add_menu_open
+            && !self.add_field_menu_open
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
         {
             want_save = true;
@@ -663,7 +701,7 @@ fn measure_label_column_width<'a>(
     });
     let base = (widest + 16.0).clamp(116.0, 188.0);
     if has_added {
-        base.max(188.0).min((row_w * 0.36).max(176.0))
+        base.max(208.0).min((row_w * 0.38).max(200.0))
     } else {
         base.min((row_w * 0.36).max(116.0))
     }
@@ -2093,6 +2131,24 @@ mod tests {
                 "menu option {label:?} should open above + Add field button: opt={opt_rect:?} btn={add_btn_rect:?}"
             );
         }
+
+        // Check menu background rect is painted 100% opaque (no translucent fade-in bleed).
+        let opaque_menu_bg = out_open.shapes.iter().any(|cs| {
+            fn has_opaque_tall_rect(shape: &egui::Shape) -> bool {
+                match shape {
+                    egui::Shape::Rect(r) => {
+                        r.fill.a() == 255 && r.rect.height() >= 150.0 && r.rect.width() >= 140.0
+                    }
+                    egui::Shape::Vec(children) => children.iter().any(has_opaque_tall_rect),
+                    _ => false,
+                }
+            }
+            has_opaque_tall_rect(&cs.shape)
+        });
+        assert!(
+            opaque_menu_bg,
+            "dropdown menu face should be painted 100% opaque on open"
+        );
 
         // Escape closes only the open dropdown menu, not the entire form.
         let esc = egui::Event::Key {
