@@ -46,6 +46,12 @@ pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliver
 mod workspace_upkeep;
 mod shared_pile;
 mod maintenance_worker;
+mod discovery;
+mod reporting;
+mod worker_stop;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod heap;
+use discovery::Discovery;
 #[cfg(test)]
 mod maintenance_tests;
 pub(crate) use workspace_upkeep::{register_workspace_targets, discover_workspace_targets};
@@ -662,7 +668,10 @@ impl Task {
 }
 
 fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) {
-    let error = match task.worker.join() {
+    let joined = task.worker.join();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    heap::reclaim();
+    let error = match joined {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(format!("{error:#}")),
         Err(_) => {
@@ -710,7 +719,14 @@ fn controller(
     let mut failures = Vec::new();
     let mut last_metrics = Instant::now();
     let mut last_guard = Instant::now() - Duration::from_secs(1);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let mut last_heap_reclaim = Instant::now();
     while !*stop.borrow() {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if task.is_some() && last_heap_reclaim.elapsed() >= heap::RECLAIM_EVERY {
+            heap::reclaim();
+            last_heap_reclaim = Instant::now();
+        }
         // Best-effort sampling, outside every node lock. A delayed controller
         // leaves gaps; this is sampled high-water evidence, not an exact peak.
         if last_fd_sample.elapsed() >= Duration::from_secs(1) {
@@ -968,8 +984,11 @@ pub(crate) fn maintenance_driver<R: StoreSnapshot>(
         .with_registered(faculties::maintenance::cpu_mappings()))
 }
 
-fn discovery_due<R: StoreSnapshot>(snapshot: &R, previous: Option<&R>) -> bool {
-    previous.is_none_or(|previous| snapshot.changes_since(previous) != StoreChanges::NONE)
+fn discovery_due<R: triblespace::core::repo::StoreRead>(
+    snapshot: &R,
+    previous: Option<&Discovery<R>>,
+) -> Result<bool> {
+    previous.map_or(Ok(true), |previous| previous.due(snapshot))
 }
 
 // A key-only projection of native descriptor relationships, retained between
@@ -1221,25 +1240,34 @@ fn node_session(
         }
     };
     let result = if settings.sync_enabled {
-        let (maintenance_targets, targets) = watch::channel(maintenance_worker::WorkerDemand::default());
+        let (maintenance_targets, targets) =
+            watch::channel(maintenance_worker::WorkerDemand::default());
         let maintenance_wake = Arc::new(tokio::sync::Notify::new());
         let mut reporter = crate::swarm_health::Reporter::default();
-        let mut publish_health = |health: Option<&triblespace_net::health::HealthSnapshot>| {
-            let result = with_node(&node, |node| reporter.publish(node, health));
-            update(status, |s| s.health_reporting_problem = result.err().map(|error| format!("{error:#}")));
-        };
-        publish_health(None);
-        let mut next_health = Instant::now();
         let report_every = triblespace_net::health_record::REPORT_EVERY;
         let loop_delay = Duration::from_secs(1);
         #[cfg(test)]
-        let (report_every, loop_delay) = maintenance_tests::timing(signer.verifying_key(), report_every, loop_delay);
+        let (report_every, loop_delay) =
+            maintenance_tests::timing(signer.verifying_key(), report_every, loop_delay);
+        let mut next_health = Instant::now();
+        let mut publish_health = |health: Option<&triblespace_net::health::HealthSnapshot>| {
+            if health.is_some() && Instant::now() < next_health {
+                return next_health;
+            }
+            let result = with_node(&node, |node| reporter.publish(node, health));
+            next_health = Instant::now() + report_every;
+            update(status, |s| {
+                s.health_reporting_problem = result.err().map(|error| format!("{error:#}"))
+            });
+            next_health
+        };
+        publish_health(None);
         let mut next_telemetry = Instant::now();
         let mut telemetry = crate::sync_telemetry::Reporter::default();
         let shared_store = shared_pile::SharedPile::new(store);
         let worker_store = settings.maintenance_enabled.then(|| shared_store.clone());
         let mut peer = Peer::new(
-            shared_store,
+            shared_store.clone(),
             signer.clone(),
             PeerConfig {
                 // This app owns the daemon, rather than dialing another one.
@@ -1279,15 +1307,30 @@ fn node_session(
                 .collect();
             s.node.sessions_started += 1;
         });
+        let health_observer = peer.health_observer();
         let worker_wake = maintenance_wake.clone();
+        let mut discovery_job = None;
         let driven = maintenance_worker::alongside(
-            worker_store.map(|worker_store| move |cancelled| {
-                maintenance_worker::run(
-                    worker_store, signer, targets, worker_wake, cancelled, metrics_root, session,
-                    status, activity, metrics, diagnostics,
-                )
+            stop.clone(),
+            worker_store.map(|worker_store| {
+                move |cancelled| {
+                    maintenance_worker::run(
+                        worker_store,
+                        signer,
+                        targets,
+                        worker_wake,
+                        cancelled,
+                        metrics_root,
+                        session,
+                        status,
+                        activity,
+                        metrics,
+                        diagnostics,
+                    )
+                }
             }),
-            |mut completed| runtime.block_on(async {
+            |mut completed| {
+                runtime.block_on(async {
             let stopped = session_stopping(stop.clone()); tokio::pin!(stopped);
             loop {
                 tokio::select! {
@@ -1307,40 +1350,34 @@ fn node_session(
                             recorded_addresses = Some(bound);
                         }
                         peer.try_refresh()?;
-                        let snapshot = peer.snapshot()?;
-                        if discovery_due(&snapshot, previous_snapshot.as_ref()) {
-                            let roots = with_node(&node, NodeStore::workspace_roots)?;
-                            let mut next = AllAccessible::discover(&snapshot, signer.verifying_key(), roots)?;
-                            // Maintenance follows workspace demand and installed indexes.
-                            // Only the pile's native Selected relation peers and
-                            // hydrates in Full mode; grants alone select nothing.
-                            next.sync = crate::workspace::selected_sync_roots(&snapshot, signer.verifying_key())?;
+                        let snapshot = (*peer.snapshot()?).clone();
+                        if discovery_due(&snapshot, previous_snapshot.as_ref())? {
+                            let scope_store = shared_store.clone();
+                            let scope_signer = signer.verifying_key();
+                            let maintenance = settings.maintenance_enabled;
+                            // Discovery is synchronous CPU work. Await its owned job
+                            // while the network thread continues to publish health.
+                            // Always join it, including on stop, before closing the pile.
+                            discovery_job = Some(discovery::Job::start(move || {
+                                discovery::prepare(scope_store, snapshot, scope_signer, maintenance)
+                            })?);
+                            let (next, observed, demand) = reporting::during(discovery_job.as_mut().unwrap().finish(),
+                                || publish_health(Some(&health_observer.snapshot()))).await
+                                .context("scope discovery")?;
+                            discovery_job = None;
                             if previous_snapshot.is_none() || selection.sync != next.sync {
                                 peer.set_replication(ReplicationMode::Full, next.sync.iter().copied());
                                 peer.activate_collections(next.sync.iter().copied());
-                                if let Some(climbed) = hydration.take() {
-                                    peer.adopt_hydration(climbed);
-                                }
+                                if let Some(climbed) = hydration.take() { peer.adopt_hydration(climbed); }
                             }
-                            if settings.maintenance_enabled {
-                                let routes = with_node(&node, NodeStore::maintenance_routes)?;
-                                register_workspace_targets(&mut peer, signer.verifying_key(), &mut next, routes)?;
-                                let rule_roots = with_node(&node, |node| {
-                                    crate::rule_evaluation::routed_roots(&node.config()?)
-                                })
-                                .map_err(|error| format!("{error:#}"));
-                                maintenance_targets.send_replace(maintenance_worker::WorkerDemand {
-                                    maintenance: next.maintenance.clone(),
-                                    rule_roots,
-                                });
-                            }
+                            if settings.maintenance_enabled { maintenance_targets.send_replace(demand); }
                             update(status, |s| {
                                 s.sync_collections = next.sync.len(); s.maintenance_targets = next.maintenance.len();
                                 s.warnings = next.pending.clone();
                             });
                             selection = next;
+                            previous_snapshot = Some(observed);
                         }
-                        previous_snapshot = Some(snapshot);
                         if Instant::now() >= next_telemetry {
                             let health = peer.health();
                             let result = with_node(&node, |node| telemetry.publish(node, &health));
@@ -1348,7 +1385,10 @@ fn node_session(
                             next_telemetry = Instant::now() + report_every;
                         }
                         let measured = telemetry.publisher().map(|_| Instant::now());
-                        let progress = activity.during(peer.reconcile()).await;
+                        // Keep reconciliation intact while sampling the network
+                        // host's current observations through its read-only handle.
+                        let progress = reporting::during(activity.during(peer.reconcile()),
+                            || publish_health(Some(&health_observer.snapshot()))).await;
                         if let (Some(publisher), Some(measured)) = (telemetry.publisher(), measured) {
                             publisher.reconciled(&progress, measured.elapsed());
                         }
@@ -1357,10 +1397,7 @@ fn node_session(
                             maintenance_wake.notify_one();
                         }
                         let health = peer.health();
-                        if Instant::now() >= next_health {
-                            publish_health(Some(&health));
-                            next_health = Instant::now() + report_every;
-                        }
+                        publish_health(Some(&health));
                         let sent = health.blob_serving.sent_bytes;
                         let waiting = health.named_unselected.iter().map(|root| format!("blake3:{}", hex::encode(root.raw))).collect::<Vec<_>>();
                         update(status, |s| if s.node.grants_waiting != waiting { s.node.grants_waiting = waiting; });
@@ -1378,20 +1415,48 @@ fn node_session(
                 }
             }
             Ok(())
-        }));
+        })
+            },
+        );
+        let discovery_joined = discovery_job
+            .as_mut()
+            .map(|job| job.join())
+            .transpose()
+            .map(|_| ())
+            .context("join pending scope discovery");
+        let driven = match driven {
+            Ok(()) => discovery_joined,
+            Err(error) => Err(crate::node_store::with_close_error(error, discovery_joined)),
+        };
+        drop(discovery_job);
         drop(previous_snapshot);
+        drop(shared_store);
         let stopped = peer
             .shutdown_and_join()
             .context("stop owned native endpoint");
         let closed = peer.close().context("close owned node handle");
-        session_result(driven, [
-            (CleanupFailure::EndpointShutdownFailed, stopped),
-            (CleanupFailure::StoreCloseFailed, closed),
-        ], status, &node, attempt, stop.borrow().as_ref())
+        session_result(
+            driven,
+            [
+                (CleanupFailure::EndpointShutdownFailed, stopped),
+                (CleanupFailure::StoreCloseFailed, closed),
+            ],
+            status,
+            &node,
+            attempt,
+            stop.borrow().as_ref(),
+        )
     } else {
         let mut metrics_targets = PATCH::new();
         metrics_targets.insert(&Entry::new(&metrics_root.raw));
-        let mut observer = maintenance_observer(signer.verifying_key(), session, status, activity, metrics, diagnostics);
+        let mut observer = maintenance_observer(
+            signer.verifying_key(),
+            session,
+            status,
+            activity,
+            metrics,
+            diagnostics,
+        );
         let mut driver = maintenance_driver([])?;
         let mut rules = crate::rule_evaluation::Evaluators::new(signer.clone());
         let mut previous_snapshot = None;
@@ -1419,17 +1484,27 @@ fn node_session(
                     result = async {
                         store.refresh()?;
                         let snapshot = store.snapshot()?;
-                        if discovery_due(&snapshot, previous_snapshot.as_ref()) {
+                        if discovery_due(&snapshot, previous_snapshot.as_ref())? {
                             metrics_targets = metrics_maintenance_targets(&snapshot, metrics_root)?;
-                            let mut next = AllAccessible::discover(&snapshot, signer.verifying_key(),
-                                with_node(&node, NodeStore::workspace_roots)?)?;
-                            let routes = with_node(&node, NodeStore::maintenance_routes)?;
-                            register_workspace_targets(&mut store, signer.verifying_key(), &mut next, routes)?;
+                            let observed = triblespace::core::collection::observed_store::ObservedStore::new(snapshot);
+                            let view = ConfigView::from_snapshot(observed.clone().into_inner(),
+                                triblespace::core::collection::Collection::open(&observed, faculties::config::handle(signer.verifying_key()))?)?;
+                            // Track the exact config payloads consulted by the view as well.
+                            triblespace::core::collection::selection::config_facts(&observed, signer.verifying_key())?;
+                            let mut next = AllAccessible::discover(&observed, signer.verifying_key(), view.workspace_roots()?)?;
+                            let routes = view.maintenance_routes()?;
+                            {
+                                let mut tracked = triblespace::core::collection::observed_store::ObservedStore::with_tracker(
+                                    &mut store, observed.tracker());
+                                register_workspace_targets(&mut tracked, signer.verifying_key(), &mut next, routes)?;
+                            }
                             driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
-                            retarget_rules(&mut rules, &snapshot, &node, status);
+                            retarget_rules(&mut rules, &observed, &node, status);
                             update(status, |s| { s.maintenance_targets = next.maintenance.len(); s.warnings = next.pending.clone(); });
+                            let mut discovery = Discovery::observed(observed, signer.verifying_key());
+                            discovery.add_dependencies(view.text_dependencies());
+                            previous_snapshot = Some(discovery);
                         }
-                        previous_snapshot = Some(snapshot);
                         driver.tick(&mut store, signer, &mut |event| observer(event, &metrics_targets)).await?;
                         if stop_check.borrow().is_none() {
                             let round = rules.poll(&mut store);

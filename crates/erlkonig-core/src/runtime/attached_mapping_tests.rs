@@ -1,5 +1,5 @@
-//! CPU-only in-memory tests of the driver shared by both service modes.
-//! No Runtime startup, peer, filesystem, environment, credentials or keychain.
+//! CPU-only driver and scope tests shared by both service modes.
+//! Scope invalidation uses scratch native piles for precise dependency comparison.
 
 use super::{
     AllAccessible, Event, Target, discovery_due, maintenance_driver, register_workspace_targets,
@@ -357,7 +357,13 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
 
     let host = SigningKey::from_bytes(&[85; 32]);
     let owner = SigningKey::from_bytes(&[86; 32]);
-    let mut store = MemoryRepo::for_host(host.verifying_key());
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::File::create(directory.path().join("scope.pile")).unwrap();
+    let mut store = triblespace::core::repo::pile::Pile::open_as(
+        &directory.path().join("scope.pile"),
+        host.verifying_key(),
+    )
+    .unwrap();
     let visible = store
         .collection(
             "public fixture",
@@ -393,16 +399,22 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
         .unwrap();
     let mut driver = maintenance_driver([]).unwrap();
     let mut previous = None;
-    let mut poll = |store: &mut MemoryRepo| {
+    let mut poll = |store: &mut triblespace::core::repo::pile::Pile| {
         let snapshot = store.snapshot().unwrap();
-        let selected = discovery_due(&snapshot, previous.as_ref()).then(|| {
-            let mut selected =
-                AllAccessible::discover(&snapshot, host.verifying_key(), []).unwrap();
-            register_workspace_targets(store, host.verifying_key(), &mut selected, []).unwrap();
-            driver.retarget(selected.maintenance.iter().copied().map(Target::Handle));
-            selected
-        });
-        previous = Some(snapshot);
+        let observed =
+            triblespace::core::collection::observed_store::ObservedStore::new(snapshot.clone());
+        let selected = discovery_due(&snapshot, previous.as_ref())
+            .unwrap()
+            .then(|| {
+                let mut selected =
+                    AllAccessible::discover(&observed, host.verifying_key(), []).unwrap();
+                register_workspace_targets(store, host.verifying_key(), &mut selected, []).unwrap();
+                driver.retarget(selected.maintenance.iter().copied().map(Target::Handle));
+                selected
+            });
+        if selected.is_some() {
+            previous = Some(super::Discovery::observed(observed, host.verifying_key()));
+        }
         selected
     };
 
@@ -445,7 +457,7 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
     store
         .commit(visible, &host, entity! { metadata::name: "second" })
         .unwrap();
-    assert_eq!(poll(&mut store).unwrap(), first_map);
+    assert!(poll(&mut store).is_none());
     let mut events = Vec::new();
     let pass = runtime
         .block_on(driver.tick(&mut store, &host, &mut |event| events.push(event)))
@@ -466,8 +478,8 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
     );
 }
 
-fn select(
-    store: &mut MemoryRepo,
+fn select<S: triblespace::core::repo::Store>(
+    store: &mut S,
     signer: &SigningKey,
     root: triblespace::core::collection::CollectionHandle,
 ) {
@@ -481,4 +493,39 @@ fn select(
         store, config, signer, root, true,
     )
     .unwrap();
+}
+
+#[test]
+fn existing_collection_data_does_not_repeat_scope_discovery() {
+    let host = SigningKey::from_bytes(&[79; 32]);
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::File::create(directory.path().join("scope.pile")).unwrap();
+    let mut store = triblespace::core::repo::pile::Pile::open_as(
+        &directory.path().join("scope.pile"),
+        host.verifying_key(),
+    )
+    .unwrap();
+    let root = store
+        .collection(
+            "data",
+            faculties::collection_names::private_policy(host.verifying_key()),
+        )
+        .unwrap();
+    store
+        .commit(root, &host, entity! { metadata::name: "first" })
+        .unwrap();
+    let before = store.snapshot().unwrap();
+    store
+        .commit(root, &host, entity! { metadata::name: "second" })
+        .unwrap();
+    let observed = triblespace::core::collection::observed_store::ObservedStore::new(before);
+    AllAccessible::discover(&observed, host.verifying_key(), []).unwrap();
+    let discovery = super::Discovery::observed(observed, host.verifying_key());
+    assert!(
+        !discovery_due(&store.snapshot().unwrap(), Some(&discovery)).unwrap(),
+        "ordinary data repeated scope discovery"
+    );
+    // Selection is stored in config, and must still re-run discovery.
+    select(&mut store, &host, root.handle());
+    assert!(discovery_due(&store.snapshot().unwrap(), Some(&discovery)).unwrap());
 }

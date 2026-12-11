@@ -17,6 +17,21 @@ fn hooks() -> &'static Mutex<HashMap<[u8; 32], Hook>> {
     static HOOKS: OnceLock<Mutex<HashMap<[u8; 32], Hook>>> = OnceLock::new();
     HOOKS.get_or_init(Mutex::default)
 }
+type DiscoveryHook = Arc<dyn Fn() + Send + Sync>;
+fn discovery_hooks() -> &'static Mutex<HashMap<[u8; 32], DiscoveryHook>> {
+    static HOOKS: OnceLock<Mutex<HashMap<[u8; 32], DiscoveryHook>>> = OnceLock::new();
+    HOOKS.get_or_init(Mutex::default)
+}
+pub(super) fn on_discovery(key: ed25519_dalek::VerifyingKey) {
+    let hook = discovery_hooks()
+        .lock()
+        .unwrap()
+        .get(&key.to_bytes())
+        .cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
 pub(super) fn on_event(key: ed25519_dalek::VerifyingKey, event: &Event) {
     let hook = hooks().lock().unwrap().get(&key.to_bytes()).cloned();
     if let Some(hook) = hook {
@@ -50,15 +65,20 @@ fn commits(node: &SharedNode, root: CollectionHandle) -> usize {
 
 #[test]
 fn slow_maintenance_keeps_health_telemetry_and_sync_live_and_completes() {
-    slow_session(false);
+    slow_session(false, false);
 }
 
 #[test]
 fn stop_during_slow_maintenance_joins_and_releases_the_pile() {
-    slow_session(true);
+    slow_session(true, false);
 }
 
-fn slow_session(stop_early: bool) {
+#[test]
+fn slow_discovery_keeps_publishing_health_before_it_completes() {
+    slow_session(true, true);
+}
+
+fn slow_session(stop_early: bool, slow_discovery: bool) {
     let dir = tempfile::tempdir().unwrap();
     let bootstrap = crate::config::Bootstrap::new(dir.path());
     let signer = init::prepare(&bootstrap).unwrap();
@@ -129,14 +149,32 @@ fn slow_session(stop_early: bool) {
     let publications = Arc::new(AtomicUsize::new(0));
     let (a, b, c) = (started.clone(), completed.clone(), publications.clone());
     let (release, held) = mpsc::channel::<()>();
-    let held = Mutex::new(held);
+    let held = Arc::new(Mutex::new(held));
     // Dropping the sender also releases the hop, including after a failed read.
     let mut release = Some(release);
+    if slow_discovery {
+        let held = held.clone();
+        let started = started.clone();
+        discovery_hooks().lock().unwrap().insert(
+            signer.verifying_key().to_bytes(),
+            Arc::new(move || {
+                if started.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert!(
+                        !matches!(
+                            held.lock().unwrap().recv_timeout(Duration::from_secs(30)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ),
+                        "test did not release discovery"
+                    );
+                }
+            }),
+        );
+    }
     hooks().lock().unwrap().insert(
         signer.verifying_key().to_bytes(),
         Arc::new(move |event| match event {
             Event::HopStarted { collection } if roots.contains(collection) => {
-                if a.fetch_add(1, Ordering::SeqCst) == 0 {
+                if !slow_discovery && a.fetch_add(1, Ordering::SeqCst) == 0 {
                     assert!(
                         !matches!(
                             held.lock().unwrap().recv_timeout(Duration::from_secs(30)),
@@ -228,7 +266,8 @@ fn slow_session(stop_early: bool) {
                             && matches!(m.value, triblespace_net::dashboard::CountMetric::Value(ns) if ns > 0)
                     })
             });
-            if (during_health > before_health && during_telemetry > before_telemetry && reconciled)
+            if (during_health > before_health
+                && (slow_discovery || (during_telemetry > before_telemetry && reconciled)))
                 || worker.is_finished()
                 || Instant::now() >= limit
             {
@@ -265,6 +304,10 @@ fn slow_session(stop_early: bool) {
         .lock()
         .unwrap()
         .remove(&signer.verifying_key().to_bytes());
+    discovery_hooks()
+        .lock()
+        .unwrap()
+        .remove(&signer.verifying_key().to_bytes());
     node.lock().unwrap().take().unwrap().close().unwrap();
     // Reopen after both handles closed; the persisted merge records remain usable.
     NodeStore::open(&bootstrap.pile, signer.clone())
@@ -288,19 +331,20 @@ fn slow_session(stop_early: bool) {
         during_health > before_health,
         "health starved during maintenance: {before_health} -> {during_health}"
     );
-    assert!(
-        during_telemetry > before_telemetry,
-        "telemetry starved during maintenance"
-    );
-    let hydration = reconcile_reports
-        .iter()
-        .find(|r| r.role == "hydration")
-        .unwrap();
-    assert!(
-        hydration.previous_created_ns.is_some(),
-        "reconcile must be measured between reports"
-    );
-    assert!(
+    if !slow_discovery {
+        assert!(
+            during_telemetry > before_telemetry,
+            "telemetry starved during maintenance"
+        );
+        let hydration = reconcile_reports
+            .iter()
+            .find(|r| r.role == "hydration")
+            .unwrap();
+        assert!(
+            hydration.previous_created_ns.is_some(),
+            "reconcile must be measured between reports"
+        );
+        assert!(
         hydration
             .metrics
             .iter()
@@ -308,6 +352,7 @@ fn slow_session(stop_early: bool) {
                 && matches!(m.value, triblespace_net::dashboard::CountMetric::Value(ns) if ns > 0)),
         "real peer reconciliation must complete while maintenance is slow"
     );
+    }
     if !stop_early {
         assert!(completed.load(Ordering::SeqCst) >= 3);
         assert!(

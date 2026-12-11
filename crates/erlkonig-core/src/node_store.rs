@@ -98,6 +98,39 @@ pub struct ConfigView {
 }
 
 impl ConfigView {
+    /// Descriptor-only bundle members are discovery seeds, not permissions.
+    pub fn workspace_roots(&self) -> Result<Vec<CollectionHandle>> {
+        let facts = self.facts()?;
+        Ok(find!(root: CollectionHandle, pattern!(&facts, [
+            { _?workspace @ metadata::tag: attrs::WORKSPACE, attrs::workspace_route: _?route },
+            { _?route @ config::selects: ?root },
+        ]))
+        .collect())
+    }
+
+    /// Current understood role bindings for the node's maintenance owner.
+    /// Recomputed from persisted workspace revisions, not a separate registry.
+    pub(crate) fn maintenance_routes(&self) -> Result<Vec<(Id, CollectionHandle)>> {
+        let mut routes = Vec::new();
+        for revision in self.workspace_ids()? {
+            // Match enrolled_roots: an unsupported/conflicting binding is
+            // reported by Config inspection, not guessed by maintenance.
+            if let Ok(Some(workspace)) = self.workspace(revision) {
+                routes.extend(workspace.routes);
+            }
+        }
+        routes.sort_unstable();
+        routes.dedup();
+        Ok(routes)
+    }
+
+    pub(crate) fn text_dependencies(&self) -> StoreDependencies {
+        self.text_reads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     pub(crate) fn from_snapshot(
         snapshot: PileSnapshot,
         collection: Collection<blobencodings::SimpleArchive>,
@@ -499,14 +532,9 @@ impl NodeStore {
         Ok(id)
     }
 
-    /// Descriptor-only bundle members are discovery seeds, not permissions.
+    /// Descriptor-only discovery seeds from the current configuration.
     pub fn workspace_roots(&mut self) -> Result<Vec<CollectionHandle>> {
-        let facts = self.config()?.facts()?;
-        Ok(find!(root: CollectionHandle, pattern!(&facts, [
-            { _?workspace @ metadata::tag: attrs::WORKSPACE, attrs::workspace_route: _?route },
-            { _?route @ config::selects: ?root },
-        ]))
-        .collect())
+        self.config()?.workspace_roots()
     }
 
     /// Current understood saved bundles, including accepted enrollments.
@@ -522,21 +550,8 @@ impl NodeStore {
         Ok(roots.into_iter().collect())
     }
 
-    /// Current understood role bindings for the node's maintenance owner.
-    /// Recomputed from persisted workspace revisions, not a separate registry.
     pub(crate) fn maintenance_routes(&mut self) -> Result<Vec<(Id, CollectionHandle)>> {
-        let view = self.config()?;
-        let mut routes = Vec::new();
-        for revision in view.workspace_ids()? {
-            // Match enrolled_roots: an unsupported/conflicting binding is
-            // reported by Config inspection, not guessed by maintenance.
-            if let Ok(Some(workspace)) = view.workspace(revision) {
-                routes.extend(workspace.routes);
-            }
-        }
-        routes.sort_unstable();
-        routes.dedup();
-        Ok(routes)
+        self.config()?.maintenance_routes()
     }
 
     /// Bootstrap legacy bundles only where no native choice exists. A manual
