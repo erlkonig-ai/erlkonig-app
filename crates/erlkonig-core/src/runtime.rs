@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use trible::maintenance::{Driver, Event, SuccinctBackend, Target};
 use triblespace::core::{
+    budget::Budget,
     collection::CollectionHandle,
     id::{Id, genid},
     patch::{Entry, IdentitySchema, PATCH},
@@ -34,7 +35,7 @@ use triblespace::core::{
     signing_key_file,
 };
 use triblespace_net::peer::{Peer, PeerConfig};
-use triblespace_net::reconcile::{CLIMB_STEP_BYTES, Hydration, ReplicationMode, climb};
+use triblespace_net::reconcile::{CLIMB_STEP, Hydration, ReplicationMode, climb};
 
 mod placement;
 mod delivery_authority;
@@ -177,7 +178,7 @@ impl Runtime {
         control.progress("Opening local services…")?;
         let mut pile = Pile::open_as(&binding.pile, signer.verifying_key())
             .with_context(|| format!("open node pile {}", binding.pile.display()))?;
-        let replay = replay_local(&mut pile, CLIMB_STEP_BYTES, || !control.is_cancelled())
+        let replay = replay_local(&mut pile, CLIMB_STEP, || !control.is_cancelled())
             .map_err(|error| faculties::storage::pile_read_error(&binding.pile, error))
             .and_then(|_| control.check());
         if let Err(error) = replay {
@@ -1125,11 +1126,11 @@ fn report_rules(
 // A local-only handle needs the file index, without a hydration observation.
 fn replay_local(
     pile: &mut Pile,
-    step_bytes: u64,
+    budget: Budget,
     mut running: impl FnMut() -> bool,
 ) -> Result<bool, ReadError> {
     while running() {
-        if pile.refresh_step(step_bytes)? {
+        if pile.refresh_step(budget)?.is_complete() {
             return Ok(true);
         }
     }
@@ -1140,13 +1141,13 @@ async fn climb_until_stopped(
     store: &mut Pile,
     signer: ed25519_dalek::VerifyingKey,
     stop: watch::Receiver<Option<StopCause>>,
-    step_bytes: u64,
+    budget: Budget,
 ) -> Result<Option<Hydration<PileSnapshot>>> {
     tokio::select! {
         biased;
         _ = session_stopping(stop) => Ok(None),
         result = climb(
-            store, step_bytes,
+            store, budget,
             |snapshot| crate::workspace::selected_sync_roots(snapshot, signer),
             |_, _| {},
         ) => result.map(Some),
@@ -1192,13 +1193,13 @@ fn node_session(
     let mut hydration = None;
     let replay = if settings.sync_enabled {
         runtime.block_on(climb_until_stopped(
-            &mut store, signer.verifying_key(), stop.clone(), CLIMB_STEP_BYTES,
+            &mut store, signer.verifying_key(), stop.clone(), CLIMB_STEP,
         )).map(|climbed| {
             hydration = climbed;
             hydration.is_some()
         })
     } else {
-        replay_local(&mut store, CLIMB_STEP_BYTES, || stop.borrow().is_none())
+        replay_local(&mut store, CLIMB_STEP, || stop.borrow().is_none())
             .map_err(anyhow::Error::from)
     };
     match replay {
@@ -2348,7 +2349,7 @@ mod tests {
 
         let mut local = Pile::open_as(&bootstrap.pile, authority).unwrap();
         let mut turns = 0;
-        assert!(!replay_local(&mut local, 1, || {
+        assert!(!replay_local(&mut local, Budget::SourceBytes(1), || {
             turns += 1;
             turns == 1
         }).unwrap());
@@ -2358,7 +2359,7 @@ mod tests {
         let mut sync = Pile::open_as(&bootstrap.pile, authority).unwrap();
         let (cancel, stop) = watch::channel(None);
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-            let mut climb = std::pin::pin!(climb_until_stopped(&mut sync, authority, stop, 1));
+            let mut climb = std::pin::pin!(climb_until_stopped(&mut sync, authority, stop, Budget::SourceBytes(1)));
             assert!(climb.as_mut().poll(&mut TaskContext::from_waker(Waker::noop())).is_pending());
             cancel.send_replace(Some(StopCause::new("quit", ServiceCode::ApplicationShutdown)));
             assert!(climb.await.unwrap().is_none());
