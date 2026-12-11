@@ -1611,8 +1611,11 @@ pub fn project_dossier(
             .map(|u| resolve_user(space, reader, &order, u));
         let activity = one_id(space, bsnap, &booking::activity)
             .map(|a| resolve_article_name(space, reader, &order, a));
-        let hours = one_ratio(space, bsnap, &booking::duration)
-            .or_else(|| one_ratio(space, bsnap, &booking::quantity));
+        // Revolver stores booked hours in `l_263_3.f_6` (`booking::quantity`, "Menge");
+        // `f_11` (`booking::duration`, "Dauer (Eingabe)") is 0 on most production rows
+        // and must not shadow `booking::quantity`.
+        let hours = one_ratio(space, bsnap, &booking::quantity)
+            .or_else(|| one_ratio(space, bsnap, &booking::duration));
         let billable = one_bool(space, bsnap, &booking::billable);
         let cost = one_euros(space, bsnap, &booking::cost);
         let emp_key = employee
@@ -3833,5 +3836,140 @@ mod tests {
         .unwrap();
         assert_eq!(report_null.changed(), 1);
         assert_intact_fork(&f, None);
+    }
+
+    #[test]
+    fn dossier_reads_booking_quantity_when_duration_is_zero() {
+        let f = DossierFixture::new();
+        f.table(
+            "userlist",
+            &row_for(
+                "userlist",
+                &[
+                    ("userid", "7"),
+                    ("name", "m.mueller"),
+                    ("initials", "MM"),
+                    ("first_name", "Maja"),
+                    ("last_name", "Müller"),
+                ],
+            ),
+        );
+        f.table(
+            "l_256",
+            &row_for(
+                "l_256",
+                &[
+                    ("company", "1"),
+                    ("docid", "100"),
+                    ("doctype", "257"),
+                    ("f_1", "Nordlicht GmbH"),
+                    ("f_3", "Nordlicht GmbH"),
+                    ("f_62", "K-100"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        f.table(
+            "l_259",
+            &row_for(
+                "l_259",
+                &[
+                    ("company", "1"),
+                    ("docid", "500"),
+                    ("f_1", "Real-shape hours project"),
+                    ("f_3", "100"),
+                    ("f_9", "P-500"),
+                    ("f_12", "2026-06-01"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        f.table(
+            "l_262",
+            &row_for(
+                "l_262",
+                &[
+                    ("company", "1"),
+                    ("docid", "50"),
+                    ("f_1", "Design"),
+                    ("f_2", "DES"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        f.table(
+            "l_263",
+            &row_for(
+                "l_263",
+                &[
+                    ("company", "1"),
+                    ("docid", "800"),
+                    ("f_1", "7"),
+                    ("f_2", "2026-06-05"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        // Real Revolver l_263_3 rows store booked hours in f_6 (Menge) while f_11
+        // (Dauer Eingabe) is 0 on 97% of production rows.
+        f.table(
+            "l_263_3",
+            &[
+                row_for(
+                    "l_263_3",
+                    &[
+                        ("parent", "800"),
+                        ("itemid", "1"),
+                        ("f_3", "500"),
+                        ("f_4", "50"),
+                        ("f_5", "Konzept"),
+                        ("f_6", "18.5"),
+                        ("f_7", "t"),
+                        ("f_8", "2220000"),
+                        ("f_8_c", "64"),
+                        ("f_11", "0"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+                row_for(
+                    "l_263_3",
+                    &[
+                        ("parent", "800"),
+                        ("itemid", "2"),
+                        ("f_3", "500"),
+                        ("f_4", "50"),
+                        ("f_5", "Intern"),
+                        ("f_6", "1.5"),
+                        ("f_7", "f"),
+                        ("f_8", "180000"),
+                        ("f_8_c", "64"),
+                        ("f_11", "0"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            ]
+            .concat(),
+        );
+        f.ingest_at("2026-08-20 10:00:00");
+
+        let snap = read_snapshot(&f.pile, Some(&f.key), f.collection).unwrap();
+        let anchor = resolve_project(&snap.facts, "500").unwrap();
+        let dossier = project_dossier(&snap.facts, &snap.reader, anchor).unwrap();
+        assert_eq!(dossier.reconciliation.bookings_count, 2);
+        assert_eq!(
+            dossier.reconciliation.total_booked_hours, "20",
+            "f_11 = 0 must not shadow booked hours in f_6 (booking::quantity)"
+        );
+        assert_eq!(
+            dossier.reconciliation.billable_booked_hours, "18.5",
+            "billable booked hours must come from f_6 when f_11 is 0"
+        );
+        assert_eq!(dossier.time_by_employee.len(), 1);
+        assert_eq!(dossier.time_by_employee[0].total_hours, "20");
+        assert_eq!(dossier.time_by_employee[0].billable_hours, "18.5");
     }
 }
