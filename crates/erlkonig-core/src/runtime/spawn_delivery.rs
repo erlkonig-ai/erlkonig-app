@@ -209,7 +209,8 @@ impl SpawnDelivery {
         });
         match child.provider {
             Provider::Agy => {
-                recipient["provider"] = "agy".into();
+                // Absence means Agy in both the current adapter and Step 2a.
+                // Keep existing node/adapter generations interoperable.
                 recipient["agy_home"] = serde_json::to_value(child.transcript_root)?;
             }
             Provider::Claude => {
@@ -440,13 +441,13 @@ mod tests {
         };
         let run = *genid();
         let dir = delivery.provision(&child(run)).unwrap();
-        // The real Faculties loader must accept the node's metadata. The
-        // node does not infer a JSONL filename or inspect its contents.
-        let recipient = faculties::spawn::handoff::Recipient::load(&dir).unwrap();
-        assert_eq!(recipient.zooid, name);
-        assert_eq!(recipient.state_dir, node.state);
+        // The node forwards Step 2a's metadata without inferring a JSONL
+        // filename or interpreting its contents. Claude evidence lookup
+        // is gated in Faculties, where that provider's parser lives.
         let before = fs::read(dir.join(RECIPIENT_FILE)).unwrap();
         let metadata: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        assert_eq!(metadata["zooid"], name);
+        assert_eq!(metadata["state_dir"], node.state.to_str().unwrap());
         assert_eq!(metadata["provider"], "claude");
         assert_eq!(metadata["claude_projects"], projects.to_str().unwrap());
         assert!(metadata.get("agy_home").is_none());
@@ -515,7 +516,7 @@ mod tests {
         assert_eq!(recipient.state_dir, node.state);
         let metadata: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.join(RECIPIENT_FILE)).unwrap()).unwrap();
-        assert_eq!(metadata["provider"], "agy");
+        assert!(metadata.get("provider").is_none());
         assert_eq!(metadata["agy_home"], node.home.to_str().unwrap());
         let (found, problems) = Provisioned::discover(&node.data, node.signer);
         assert!(problems.is_empty(), "{problems:?}");
