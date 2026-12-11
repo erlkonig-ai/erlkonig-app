@@ -294,7 +294,13 @@ fn wait_for_stage(
 
 #[test]
 fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_own_only() {
-    use triblespace::core::{collection::CollectionStoreExt, metadata, signing_key_file};
+    use triblespace::core::{
+        collection::{
+            CollectionSnapshotExt, CollectionStoreExt,
+            succinctarchive_union::{read_attached, simple_to_succinct},
+        },
+        metadata, signing_key_file,
+    };
     use triblespace::prelude::*;
     let (_dir, layout) = fixture();
     let mut app = Runtime::start(&layout).unwrap();
@@ -363,12 +369,24 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
             entity! {metadata::name:"concurrent external writer"},
         )
         .unwrap();
-    // Read admission alone does not request maintenance. An independent writer
-    // declares the index it needs; the running node discovers that demand.
+    // Discovery lists durable ATTACH records, not descriptor-only declarations.
+    // Bootstrap the first attachment, then leave the next leaf to the node.
+    let index = external.attach(root, simple_to_succinct()).unwrap();
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(external.ensure_attached(index, &signer))
+            .unwrap();
+    }
+    let new_leaf = genid();
     external
-        .attach(
+        .commit(
             root,
-            triblespace::core::collection::succinctarchive_union::simple_to_succinct(),
+            &signer,
+            entity! { &new_leaf @ metadata::name: "leaf for the running node to index" },
         )
         .unwrap();
     external.flush().unwrap();
@@ -377,6 +395,27 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
         &format!("external attachment discovery: maintenance targets > {maintenance_before}"),
         |s| s.maintenance_targets > maintenance_before,
     );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        // snapshot() refreshes the independent reader. These stored-only reads
+        // cannot build or publish the attachment whose progress we observe.
+        let snapshot = external.snapshot().unwrap();
+        let attached = snapshot.attached(index).unwrap();
+        let read = read_attached(&attached).unwrap();
+        let new_leaf_visible = exists!(pattern!(read.value(), [
+            { new_leaf.id @ metadata::name: _?name }
+        ]));
+        if read.unread().is_empty() && new_leaf_visible {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node did not cover the new external leaf: unread={}, visible={new_leaf_visible}, status={:?}",
+            read.unread().len(),
+            app.status()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     assert_eq!(app.status().sync_collections, prior, "new admitted records do not auto-select peering");
     // An explicit native selection outside any bundle is respected.
     use triblespace::core::collection::selection;
