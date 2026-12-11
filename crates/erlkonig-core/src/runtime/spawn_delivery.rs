@@ -1,14 +1,14 @@
-//! The node's own delivery for the agy children it parents (contract v0,
+//! The node's own delivery for the fed children it parents (contract v0,
 //! goal fd6af1f2). The node owns each child's process and notifications, so
 //! no launch script provisions or binds for it.
 //!
-//! At commit the node provisions the child's `spawn-agy` profile from what it
+//! At commit the node provisions the child's `spawn` profile from what it
 //! holds itself: its own signer, the zooid workspace it serves, that
 //! workspace's Orient receipt route, the persona the committed run speaks
 //! as, an adapter that runs the `zooid` of the tool generation the node
 //! launches from, and the node's pause. Nothing a declaration or a child
 //! writes grants any of it. The run's claimed feeder tells the node the
-//! conversation the run's own agy named, and the node binds it: only the
+//! conversation the run's own provider named, and the node binds it: only the
 //! run it committed, replacing only the binding saved at that commit, and
 //! publishing the grant under the run's custody, so before its fence or not
 //! at all. At the run's end, before its fence, the node retires the
@@ -18,6 +18,7 @@ use super::delivery_policy::{GRANT_LOCK, POLICY, PROFILES, Provisioned};
 use super::parented_runs::{Issued, ParentedRuns};
 use crate::{paths::ensure_private_dir, status::write_atomic};
 use anyhow::{Context, Result, bail, ensure};
+use faculties::spawn::Provider;
 use faculties::spawn::handoff::{Handoff, RECIPIENT_FILE};
 use sha2::{Digest, Sha256};
 use std::{
@@ -123,7 +124,10 @@ pub(super) struct Child<'a> {
     /// when it was committed.
     pub(super) run: Id,
     pub(super) persona: Id,
-    pub(super) agy_home: &'a Path,
+    pub(super) provider: Provider,
+    /// Stable provider root, so a successor can also look up its predecessor.
+    /// Faculties alone locates and interprets the conversation's transcript.
+    pub(super) transcript_root: &'a Path,
 }
 
 impl SpawnDelivery {
@@ -196,9 +200,25 @@ impl SpawnDelivery {
     pub(super) fn provision(&self, child: &Child) -> Result<PathBuf> {
         faculties::spawn::given_name(child.name)?;
         ensure!(
-            child.agy_home.is_absolute(),
-            "the agy home must be absolute"
+            child.transcript_root.is_absolute(),
+            "the provider transcript root must be absolute"
         );
+        let mut recipient = serde_json::json!({
+            "zooid": child.name,
+            "state_dir": self.state_dir,
+        });
+        match child.provider {
+            Provider::Agy => {
+                recipient["provider"] = "agy".into();
+                recipient["agy_home"] = serde_json::to_value(child.transcript_root)?;
+            }
+            Provider::Claude => {
+                recipient["provider"] = "claude".into();
+                recipient["claude_projects"] = serde_json::to_value(child.transcript_root)?;
+            }
+            provider => bail!("claimed delivery has no recipient locator for {provider:?}"),
+        }
+        let recipient = serde_json::to_vec(&recipient)?;
         let receipt_root = (self.receipt_root)()?;
         ensure_private_dir(&self.data.join(PROFILES))?;
         let dir = self.profile(child.name);
@@ -206,7 +226,7 @@ impl SpawnDelivery {
         let owner = self.data.join("orient");
         ensure_private_dir(&owner)?;
         let policy = serde_json::to_vec(&serde_json::json!({
-            "provider": "spawn-agy",
+            "provider": "spawn",
             "expected_signer": hex::encode(self.signer),
             "workspace": format!("{:x}", self.workspace),
             "persona": format!("{:x}", child.persona),
@@ -215,11 +235,6 @@ impl SpawnDelivery {
             "pause_files": [self.data.join(PAUSED), dir.join(RETIRED)],
             "adapter": self.adapter()?,
             "parented": true,
-        }))?;
-        let recipient = serde_json::to_vec(&serde_json::json!({
-            "zooid": child.name,
-            "state_dir": self.state_dir,
-            "agy_home": child.agy_home,
         }))?;
         for (file, bytes) in [(POLICY, policy), (RECIPIENT_FILE, recipient)] {
             let path = dir.join(file);
@@ -400,13 +415,72 @@ mod tests {
             name,
             run,
             persona: node.persona,
-            agy_home: &node.home,
+            provider: Provider::Agy,
+            transcript_root: &node.home,
         }
     }
 
     fn profile(node: &Node, name: &str) -> Provisioned {
         let dir = node.data.join(PROFILES).join(name);
         Provisioned::load(&dir, Some(node.signer)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_claude_successor_keeps_the_provider_root_and_binds_its_own_session() {
+        let node = node();
+        let delivery = delivery(&node);
+        let projects = node.home.parent().unwrap().join("claude-projects");
+        let name = "fed-claude";
+        let child = |run| Child {
+            name,
+            run,
+            persona: node.persona,
+            provider: Provider::Claude,
+            transcript_root: &projects,
+        };
+        let run = *genid();
+        let dir = delivery.provision(&child(run)).unwrap();
+        // The real Faculties loader must accept the node's metadata. The
+        // node does not infer a JSONL filename or inspect its contents.
+        let recipient = faculties::spawn::handoff::Recipient::load(&dir).unwrap();
+        assert_eq!(recipient.zooid, name);
+        assert_eq!(recipient.state_dir, node.state);
+        let before = fs::read(dir.join(RECIPIENT_FILE)).unwrap();
+        let metadata: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        assert_eq!(metadata["provider"], "claude");
+        assert_eq!(metadata["claude_projects"], projects.to_str().unwrap());
+        assert!(metadata.get("agy_home").is_none());
+        let handoff = Handoff::new(&node.state, name);
+        handoff.open(run, 0).unwrap();
+        let old = delivery
+            .bind(name, run, "00000000-0000-4000-8000-000000000001")
+            .unwrap();
+        delivery.end(name, run).unwrap();
+        handoff.close(run).unwrap();
+        let next = *genid();
+        delivery.provision(&child(next)).unwrap();
+        assert_eq!(fs::read(dir.join(RECIPIENT_FILE)).unwrap(), before);
+        handoff.open(next, 0).unwrap();
+        let new = delivery
+            .bind(name, next, "00000000-0000-4000-8000-000000000002")
+            .unwrap();
+        let policy = profile(&node, name);
+        let current = node.runs.selects(&policy).unwrap().unwrap();
+        assert_eq!(current.binding, new);
+        assert_eq!(current.run, Some(next));
+        let (_, predecessor) = policy.adapter_authority(&current.into()).unwrap();
+        assert_eq!(predecessor.unwrap().id, old);
+    }
+
+    #[test]
+    fn an_unsupported_provider_is_never_provisioned_as_agy() {
+        let node = node();
+        let delivery = delivery(&node);
+        let mut child = child(&node, "unsupported", *genid());
+        child.provider = Provider::Codex;
+        let error = delivery.provision(&child).unwrap_err();
+        assert!(format!("{error:#}").contains("no recipient locator"));
+        assert!(!node.data.join(PROFILES).join(child.name).exists());
     }
 
     /// The profile is the node's: its signer, workspace, the workspace's
@@ -424,7 +498,7 @@ mod tests {
         let policy = profile(&node, "fed-one");
         assert_eq!(
             policy.provider,
-            super::super::delivery_policy::Provider::SpawnAgy
+            super::super::delivery_policy::Provider::Spawn
         );
         assert_eq!(policy.workspace, node.workspace);
         assert_eq!(policy.persona, node.persona);
@@ -439,7 +513,10 @@ mod tests {
         let recipient = faculties::spawn::handoff::Recipient::load(&dir).unwrap();
         assert_eq!(recipient.zooid, "fed-one");
         assert_eq!(recipient.state_dir, node.state);
-        assert_eq!(recipient.agy_home, node.home);
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(RECIPIENT_FILE)).unwrap()).unwrap();
+        assert_eq!(metadata["provider"], "agy");
+        assert_eq!(metadata["agy_home"], node.home.to_str().unwrap());
         let (found, problems) = Provisioned::discover(&node.data, node.signer);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(found, [policy]);
@@ -1383,7 +1460,8 @@ print(json.dumps(answer))
             name: NAME,
             run,
             persona,
-            agy_home: &home,
+            provider: Provider::Agy,
+            transcript_root: &home,
         };
         let load = || {
             Provisioned::load(&layout.dir.join(PROFILES).join(NAME), Some(binding.signer))

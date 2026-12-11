@@ -159,6 +159,16 @@ original claim held. Changing the signing identity, workspace, receipt
 collection, provider, or other local policy requires an explicit new grant
 against the predecessor ID after the owner reopens its policy.
 
+For fed children hosted by the Linux node, the node provisions a `spawn`
+delivery profile at commit and binds the conversation reported by Spawn's
+claimed feeder. The old `spawn-agy` policy spelling remains an alias. The
+profile carries the provider and its transcript root to Faculties, which
+owns all provider evidence lookup. Agy uses `agy_home`; Claude uses
+`claude_projects`. The root stays stable across contexts so a successor can
+resolve predecessor offers. The node only calls `deliver` and `lookup`.
+Only a committed run that still holds custody can select its profile. An
+ended run's profile stays retired until its successor binds.
+
 The optional `trusted_habit_root` authorizes evaluation of the existing
 Habit collection by its exact 64-character lowercase hex handle. Only set it
 when the operator grants this node process authority to execute conditions

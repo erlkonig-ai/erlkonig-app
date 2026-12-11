@@ -28,7 +28,9 @@ const MAX_FILE: usize = 32768;
 pub(super) enum Provider {
     ClaudeChannel,
     CodexAppServer,
-    SpawnAgy,
+    /// Spawn owns provider evidence; this node only speaks deliver/lookup.
+    #[serde(alias = "spawn-agy")]
+    Spawn,
 }
 
 #[derive(Deserialize)]
@@ -223,7 +225,7 @@ impl Provisioned {
             matches!(
                 (p.provider, &p.adapter),
                 (Provider::ClaudeChannel, None)
-                    | (Provider::CodexAppServer | Provider::SpawnAgy, Some(_))
+                    | (Provider::CodexAppServer | Provider::Spawn, Some(_))
             ) && p.adapter.as_ref().is_none_or(|p| p.is_absolute()),
             "delivery provider and its local adapter must agree"
         );
@@ -239,7 +241,7 @@ impl Provisioned {
             "pause paths must be absolute"
         );
         ensure!(
-            !p.parented || p.provider == Provider::SpawnAgy,
+            !p.parented || p.provider == Provider::Spawn,
             "only a Spawn Agy profile is parented by the node"
         );
         let mut receipt_root = [0; 32];
@@ -316,7 +318,7 @@ impl Provisioned {
             && id(&grant.workspace)? == self.workspace
             && id(&grant.persona)? == self.persona
             && match self.provider {
-                Provider::SpawnAgy => grant.run.is_some() && grant.spawn.is_some(),
+                Provider::Spawn => grant.run.is_some() && grant.spawn.is_some(),
                 _ => grant.spawn.is_none(),
             })
     }
@@ -363,7 +365,7 @@ impl Provisioned {
         &self,
         binding: &Binding,
     ) -> Result<(Option<String>, Option<Binding>)> {
-        if self.provider != Provider::SpawnAgy {
+        if self.provider != Provider::Spawn {
             return Ok((None, None));
         }
         let grant = self
@@ -477,7 +479,7 @@ impl Provisioned {
             "Claude needs a new credential file; Codex uses node-owned dispatch"
         );
         ensure!(
-            self.provider != Provider::SpawnAgy || run.is_some(),
+            self.provider != Provider::Spawn || run.is_some(),
             "Spawn Agy delivery requires an exact run"
         );
         if let Some(output) = output {
@@ -523,7 +525,7 @@ impl Provisioned {
             }
             _ => *genid(),
         };
-        let spawn = if self.provider != Provider::SpawnAgy {
+        let spawn = if self.provider != Provider::Spawn {
             None
         } else if replaces == Some(binding) {
             // A reauthorization of the same tuple cannot change what was
@@ -601,7 +603,7 @@ impl Provisioned {
 
 /// Trusted local launch hook. Prints only the stable binding id for fencing.
 pub fn bind_command(args: &[OsString]) -> Result<()> {
-    let usage = "delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING] (claude-channel requires --credential-file; both adapters omit it; spawn-agy requires --run)";
+    let usage = "delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING] (claude-channel requires --credential-file; both adapters omit it; spawn requires --run)";
     let mut args = args.iter();
     let mut dir = None;
     let mut profile = None;

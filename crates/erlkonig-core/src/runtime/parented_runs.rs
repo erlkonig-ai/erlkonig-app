@@ -1,4 +1,4 @@
-//! The runs a node process committed for the agy children it parents, and
+//! The runs a node process committed for the hosted children it parents, and
 //! what selects a parented delivery profile (contract v0, goal fd6af1f2).
 //! Made before the node's delivery starts and shared by its selection and
 //! its placement: a parented profile is selected only for a run committed
@@ -88,7 +88,7 @@ fn custody(state_dir: &Path, name: &str) -> Result<Option<Id>> {
     faculties::spawn::handoff::Handoff::new(state_dir, name).custody()
 }
 
-/// No node parents an agy child here, so no run holds custody.
+/// No node parents a hosted child here, so no run holds custody.
 #[cfg(not(target_os = "linux"))]
 fn custody(_state_dir: &Path, _name: &str) -> Result<Option<Id>> {
     Ok(None)

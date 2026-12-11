@@ -138,7 +138,7 @@ pub(super) fn run(
         problems.extend(workers.values().filter_map(|worker| {
             let failure = worker.failure.as_ref()?;
             let provider = match worker.policy.provider {
-                Provider::SpawnAgy => "Spawn Agy",
+                Provider::Spawn => "Spawn",
                 _ => "Codex",
             };
             Some(format!(

@@ -332,11 +332,11 @@ fn admissible(
     action: Action,
     predecessor: bool,
 ) -> Result<()> {
-    let spawn_agy = provider == Provider::SpawnAgy && !predecessor;
+    let spawn = provider == Provider::Spawn && !predecessor;
     ensure!(
         match result {
-            Acknowledgement::Pending => spawn_agy,
-            Acknowledgement::RefusedBeforePrepare => spawn_agy && action == Action::Deliver,
+            Acknowledgement::Pending => spawn,
+            Acknowledgement::RefusedBeforePrepare => spawn && action == Action::Deliver,
             _ => true,
         },
         "unrecognized adapter acknowledgement; delivery remains held"
@@ -509,7 +509,7 @@ impl Session<'_> {
     ) -> Result<Acknowledgement> {
         // The legacy adapter takes this lock itself. The Spawn adapter owns
         // its per-offer lock, so the node fences grant rotation at dispatch.
-        let _grant = (self.policy.provider == Provider::SpawnAgy)
+        let _grant = (self.policy.provider == Provider::Spawn)
             .then(|| self.grant_lock(deadline))
             .transpose()?;
         self.authorized()?;

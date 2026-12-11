@@ -211,12 +211,16 @@ impl Runtime {
                     profiles.into_iter().map(Arc::new).collect(),
                 )),
             };
-            // The runs this process commits for the agy children it parents:
+            // The runs this process commits for the hosted children it parents:
             // empty until placement commits one, so a grant a previous process
             // left selects nothing before its recovery.
             let parented = Arc::new(parented_runs::ParentedRuns::default());
-            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(source, binding.clone(), node.clone(), parented.clone()));
-            let channel = faculties::mcp::delivery::Delivery::new(authority.clone(), layout.dir.join("delivery-ledger"));
+            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(
+                source, binding.clone(), node.clone(), parented.clone(),
+            ));
+            let channel = faculties::mcp::delivery::Delivery::new(
+                authority.clone(), layout.dir.join("delivery-ledger"),
+            );
             config = config.with_delivery(channel.clone());
             config.body_timeout = Duration::from_secs(5);
             let endpoint = http::Endpoint::bind(config)
@@ -325,7 +329,7 @@ impl Runtime {
             let (refresh, observe) = watch::channel(());
             #[cfg(feature = "embedded-drive")]
             let resident_stops = app.resident_stops.clone();
-            // The node provisions and binds its agy children's delivery only
+            // The node provisions and binds its hosted children's delivery only
             // where its delivery profiles are its own.
             let delivery = provisioned.then(|| (layout.dir.clone(), parented.clone()));
             app.workers.push(

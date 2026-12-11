@@ -482,7 +482,7 @@ fn predecessor_recovery_requires_full_binding_and_original_observer() {
 }
 
 #[test]
-fn a_refusal_before_preparing_is_an_answer_only_to_a_spawn_agy_deliver() {
+fn a_refusal_before_preparing_is_an_answer_only_to_a_spawn_deliver() {
     let b = binding();
     let id = *genid();
     let refused = response(&b, id, "refused_before_prepare");
@@ -497,11 +497,11 @@ fn a_refusal_before_preparing_is_an_answer_only_to_a_spawn_agy_deliver() {
     foreign["delivery"] = json!(format!("{:x}", *genid()));
     assert!(acknowledgement(&serde_json::to_vec(&foreign).unwrap(), &b, id).is_err());
     let refusal = Acknowledgement::RefusedBeforePrepare;
-    admissible(refusal, Provider::SpawnAgy, Action::Deliver, false).unwrap();
+    admissible(refusal, Provider::Spawn, Action::Deliver, false).unwrap();
     for (provider, action, predecessor) in [
-        (Provider::SpawnAgy, Action::Lookup, false),
-        (Provider::SpawnAgy, Action::Lookup, true),
-        (Provider::SpawnAgy, Action::Deliver, true),
+        (Provider::Spawn, Action::Lookup, false),
+        (Provider::Spawn, Action::Lookup, true),
+        (Provider::Spawn, Action::Deliver, true),
         (Provider::CodexAppServer, Action::Deliver, false),
         (Provider::ClaudeChannel, Action::Deliver, false),
     ] {
@@ -606,7 +606,7 @@ fn owner_loss_after_a_refusal_leaves_the_claim_held_for_lookup() {
     assert!(
         admissible(
             Acknowledgement::RefusedBeforePrepare,
-            Provider::SpawnAgy,
+            Provider::Spawn,
             Action::Lookup,
             true
         )
@@ -619,7 +619,7 @@ fn a_refusal_before_preparing_stands_after_its_binding_lost_its_grant() {
     let lost = || -> Result<()> { bail!("Codex delivery binding is no longer authorized") };
     let fine = || -> Result<()> { Ok(()) };
     let refusal = Acknowledgement::RefusedBeforePrepare;
-    let deliver = (Provider::SpawnAgy, Action::Deliver, false);
+    let deliver = (Provider::Spawn, Action::Deliver, false);
     assert_eq!(
         answered(refusal, deliver.0, deliver.1, deliver.2, lost, fine).unwrap(),
         refusal
@@ -645,17 +645,7 @@ fn a_refusal_before_preparing_stands_after_its_binding_lost_its_grant() {
         );
     }
     // Nor does a lost grant admit a refusal anywhere but a first Deliver.
-    assert!(
-        answered(
-            refusal,
-            Provider::SpawnAgy,
-            Action::Lookup,
-            false,
-            lost,
-            fine
-        )
-        .is_err()
-    );
+    assert!(answered(refusal, Provider::Spawn, Action::Lookup, false, lost, fine).is_err());
 }
 
 /// Control: the refusal's withdrawal never hides an independent failure
@@ -677,6 +667,9 @@ fn a_refusal_ends_with_any_independent_owner_failure() {
     refusal_outcome(id, Ok(()), Ok(())).unwrap();
     refusal_outcome(id, Ok(()), Err::<(), _>(dropped())).unwrap();
     let independent = [
+        anyhow::anyhow!("Orient complete report was not accepted for publication"),
+        anyhow::anyhow!("disk unavailable")
+            .context("Orient complete report was not accepted for publication"),
         anyhow::anyhow!(
             "Orient operation failed: complete Orient report was not accepted; \
              settling its selection also failed: frozen selection join failed"

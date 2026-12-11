@@ -50,7 +50,7 @@ fn vacant(spawn: &Spawn, name: &str) -> Result<bool> {
 pub(super) struct Children {
     live: Vec<Active>,
     recovered: bool,
-    /// The node's own delivery for the agy children it parents.
+    /// The node's own delivery for the fed children it parents.
     delivery: Option<Arc<SpawnDelivery>>,
 }
 
@@ -301,18 +301,30 @@ impl Children {
             }
         };
         let run = launched.run;
-        // A fed agy child the node delivers to: its profile is provisioned
+        // A fed child the node delivers to: its profile is provisioned
         // before any process exists. One that cannot be provisioned still
         // runs, undelivered, and says why.
         let delivery = match (&self.delivery, launched.provider, &launched.child) {
-            (Some(delivery), Provider::Agy, Some(spec)) if spec.fed => {
-                let home = launch.agy_home(&launched.name);
-                match delivery.provision(&spawn_delivery::Child {
-                    name: &launched.name,
-                    run,
-                    persona: launched.persona,
-                    agy_home: &home,
-                }) {
+            (Some(delivery), provider, Some(spec)) if spec.fed => {
+                let provisioned = (|| {
+                    let root = match provider {
+                        Provider::Agy => launch.agy_home(&launched.name),
+                        Provider::Claude => launch.claude_projects.clone().context(
+                            "claimed Claude delivery needs its transcript projects root",
+                        )?,
+                        provider => anyhow::bail!(
+                            "claimed delivery has no recipient locator for {provider:?}"
+                        ),
+                    };
+                    delivery.provision(&spawn_delivery::Child {
+                        name: &launched.name,
+                        run,
+                        persona: launched.persona,
+                        provider,
+                        transcript_root: &root,
+                    })
+                })();
+                match provisioned {
                     Ok(_) => Some(delivery.clone()),
                     Err(error) => {
                         eprintln!(
@@ -427,7 +439,7 @@ fn start_provider(
                 |pipe, fence| {
                     let request = spec.feed_request(Duration::from_secs(1));
                     let end = match &delivery {
-                        // The run's own agy names its conversation; the
+                        // The run's own provider names its conversation; the
                         // node binds it while the run holds custody.
                         Some(delivery) => spawn.feed_until_observed(
                             &request,

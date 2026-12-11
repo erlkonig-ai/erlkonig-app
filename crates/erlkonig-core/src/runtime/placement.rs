@@ -223,7 +223,7 @@ pub(super) fn run(
                 // is delivered to them, and the node says why.
                 made.map_err(|error| {
                     eprintln!(
-                        "Zooid placement: the node does not deliver to its agy children: {error:#}"
+                        "Zooid placement: the node does not deliver to its hosted children: {error:#}"
                     )
                 })
                 .ok()
