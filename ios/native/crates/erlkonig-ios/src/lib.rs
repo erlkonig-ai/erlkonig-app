@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use triblespace_core::{
+    budget::Budget,
     collection::{
         CollectionHandle, CollectionRead, HeldRead,
         record_counts::RecordCountStatus,
@@ -673,7 +674,11 @@ fn worker_with_cleanup(
             }
             if !paused && opening.is_some() && (!replay_complete || snapshot_requested) {
                 let progress = (|| -> Result<bool> {
-                    let (snapshot, complete) = opening.as_mut().unwrap().snapshot_step(replay_budget)?;
+                    let (snapshot, progress) = opening
+                        .as_mut()
+                        .unwrap()
+                        .snapshot_step(Budget::SourceBytes(replay_budget))?;
+                    let complete = progress.is_complete();
                     if complete || snapshot_requested || opening_published.elapsed() >= Duration::from_millis(250) {
                         let pile = opening.as_ref().unwrap();
                         let mut progress = ReplayProgress::observe(&snapshot, pile.observed_length()?, requested_activity);

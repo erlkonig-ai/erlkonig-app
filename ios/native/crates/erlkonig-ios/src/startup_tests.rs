@@ -102,11 +102,22 @@ fn local_replay_meter_measures_complete_physical_records() {
     let expected = PileRecords::open(&path).unwrap().count() as u64;
     let mut pile = Pile::open_as(&path, key.verifying_key()).unwrap();
     assert_eq!(pile.replayed_records(), 0);
-    assert!(!pile.snapshot_step(1).unwrap().1);
+    assert!(
+        !pile
+            .snapshot_step(Budget::SourceBytes(1))
+            .unwrap()
+            .1
+            .is_complete()
+    );
     assert_eq!(pile.replayed_records(), 1);
-    assert!(pile.snapshot_step(u64::MAX).unwrap().1);
+    assert!(pile.snapshot_step(Budget::Full).unwrap().1.is_complete());
     assert_eq!(pile.replayed_records(), expected);
-    assert!(pile.snapshot_step(1).unwrap().1);
+    assert!(
+        pile.snapshot_step(Budget::SourceBytes(1))
+            .unwrap()
+            .1
+            .is_complete()
+    );
     assert_eq!(pile.replayed_records(), expected);
     pile.close().unwrap();
 }
