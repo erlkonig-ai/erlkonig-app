@@ -4,7 +4,7 @@
 //! per-delivery provider evidence. A held claim is looked up, never submitted
 //! again here, including when a previous process died after turn/start.
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{Read, Write},
     os::{
         fd::AsRawFd,
@@ -15,11 +15,7 @@ use std::{
     },
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender},
-    },
+    sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::{Duration, Instant},
 };
@@ -29,20 +25,24 @@ use faculties::{
     mcp::delivery::{Binding, DeliveryAuthority},
     orient::{
         delivery::{self, ClaimedReport, ClaimedTransport, OwnerCancel, OwnerLock},
-        ledger::DeliveryLedger,
+        ledger::{DeliveryEntry, DeliveryLedger},
     },
 };
 use serde::{Deserialize, Serialize};
 use triblespace::core::id::Id;
 use zeroize::Zeroizing;
 
-use super::delivery_policy::Provisioned;
+use super::{
+    delivery_authority::NodeDeliveryAuthority,
+    delivery_policy::{Provider, Provisioned, adapter_digest},
+};
 
 const MAX_REPORT: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024;
 const ADAPTER_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(25);
-const AUTHORITY_POLL: Duration = Duration::from_millis(250);
+const FIRST_LOOKUP_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_LOOKUP_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
@@ -50,11 +50,25 @@ enum Action {
     Lookup,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Acknowledgement {
     Accepted,
     NotSubmitted,
+    Pending,
     Held,
+    /// The adapter refused this Deliver before preparing an offer: the call
+    /// wrote nothing and nothing it did can be handed off. It does not say
+    /// the delivery was never handed off before; only its first dispatch
+    /// can show that.
+    RefusedBeforePrepare,
+}
+
+/// What the first dispatch of a fresh offer came to: its initial Deliver
+/// refused before preparing, or what the Deliver and its lookups resolved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Dispatched {
+    RefusedBeforePrepare,
+    Resolved(Acknowledgement),
 }
 
 #[derive(Serialize)]
@@ -66,10 +80,17 @@ struct Request<'a> {
     run: Option<String>,
     conversation: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    predecessor: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     report: Option<&'a str>,
 }
 
-fn request(binding: &Binding, delivery: Id, report: Option<&str>) -> Result<Zeroizing<Vec<u8>>> {
+fn request(
+    binding: &Binding,
+    delivery: Id,
+    report: Option<&str>,
+    predecessor: bool,
+) -> Result<Zeroizing<Vec<u8>>> {
     ensure!(
         !binding.conversation.is_empty()
             && binding.conversation.len() <= 4096
@@ -89,6 +110,7 @@ fn request(binding: &Binding, delivery: Id, report: Option<&str>) -> Result<Zero
         persona: format!("{:x}", binding.persona),
         run: binding.run.map(|id| format!("{id:x}")),
         conversation: &binding.conversation,
+        predecessor: predecessor.then_some(true),
         report,
     })?))
 }
@@ -121,7 +143,9 @@ fn acknowledgement(bytes: &[u8], binding: &Binding, delivery: Id) -> Result<Ackn
             Ok(Acknowledgement::Accepted)
         }
         ("not_submitted", None) => Ok(Acknowledgement::NotSubmitted),
+        ("pending", None) => Ok(Acknowledgement::Pending),
         ("held" | "refused", None) => Ok(Acknowledgement::Held),
+        ("refused_before_prepare", None) => Ok(Acknowledgement::RefusedBeforePrepare),
         _ => bail!("unrecognized Codex acknowledgement; delivery remains held"),
     }
 }
@@ -154,14 +178,20 @@ struct Adapter {
     cancel: OwnerCancel,
 }
 impl Adapter {
-    fn call(
+    fn call_before(
         &self,
         action: Action,
         binding: &Binding,
         delivery: Id,
         report: Option<&str>,
+        deadline: Instant,
+        predecessor: bool,
     ) -> Result<Acknowledgement> {
-        let input = request(binding, delivery, report)?;
+        ensure!(
+            Instant::now() < deadline,
+            "Codex adapter deadline expired; claim remains held"
+        );
+        let input = request(binding, delivery, report, predecessor)?;
         ensure!(!self.cancel.is_cancelled(), "Codex delivery cancelled");
         ensure!(
             self.path.is_absolute() && self.path.is_file() && self.data_dir.is_absolute(),
@@ -190,7 +220,6 @@ impl Adapter {
             .context("Codex adapter stdout unavailable")?;
         nonblocking(stdin.as_ref().context("Codex adapter stdin unavailable")?)?;
         nonblocking(&stdout)?;
-        let deadline = Instant::now() + ADAPTER_TIMEOUT;
         let mut written = 0;
         let mut output = Zeroizing::new(Vec::new());
         let mut eof = false;
@@ -247,19 +276,173 @@ impl Adapter {
     }
 }
 
-fn dispatch_and_confirm(
+fn resolve_pending(
+    initial: Acknowledgement,
+    cancel: &OwnerCancel,
+    mut lookup: impl FnMut(Instant) -> Result<Acknowledgement>,
+) -> Result<Acknowledgement> {
+    let mut status = initial;
+    let mut interval = FIRST_LOOKUP_INTERVAL;
+    while status == Acknowledgement::Pending {
+        let next = Instant::now() + interval;
+        loop {
+            ensure!(
+                !cancel.is_cancelled(),
+                "Codex delivery cancelled; claim remains held"
+            );
+            let remaining = next.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(POLL));
+        }
+        // The adapter gets a deadline per call. A timely pending reply
+        // does not predict when the provider's turn will finish.
+        status = lookup(Instant::now() + ADAPTER_TIMEOUT)?;
+        interval = (interval * 2).min(MAX_LOOKUP_INTERVAL);
+    }
+    Ok(status)
+}
+
+/// The first dispatch of a fresh offer: `initial` is its one Deliver's
+/// answer, tagged here before any lookup, so no lookup's answer can stand
+/// for a refusal before preparing.
+fn first_dispatch(
+    initial: Acknowledgement,
+    cancel: &OwnerCancel,
+    lookup: impl FnMut(Instant) -> Result<Acknowledgement>,
+) -> Result<Dispatched> {
+    if initial == Acknowledgement::RefusedBeforePrepare {
+        return Ok(Dispatched::RefusedBeforePrepare);
+    }
+    let resolved = resolve_pending(initial, cancel, lookup)?;
+    ensure!(
+        resolved != Acknowledgement::RefusedBeforePrepare,
+        "a lookup cannot refuse before preparing; original claim remains held"
+    );
+    Ok(Dispatched::Resolved(resolved))
+}
+
+/// Which answers an adapter call may give: pending only to a Spawn Agy
+/// call for the current binding, and a refusal before preparing only to
+/// its Deliver.
+fn admissible(
+    result: Acknowledgement,
+    provider: Provider,
     action: Action,
-    binding: &Binding,
-    delivery: Id,
-    report: Option<&str>,
-    invoke: &mut impl FnMut(Action, &Binding, Id, Option<&str>) -> Result<Acknowledgement>,
-    confirm: &mut impl FnMut(Id) -> Result<()>,
+    predecessor: bool,
 ) -> Result<()> {
-    match invoke(action, binding, delivery, report)? {
-        Acknowledgement::Accepted => confirm(delivery),
+    let spawn = provider == Provider::Spawn && !predecessor;
+    ensure!(
+        match result {
+            Acknowledgement::Pending => spawn,
+            Acknowledgement::RefusedBeforePrepare => spawn && action == Action::Deliver,
+            _ => true,
+        },
+        "unrecognized adapter acknowledgement; delivery remains held"
+    );
+    Ok(())
+}
+
+/// What an adapter call answered, once checked again after it: an
+/// admissible answer from an adapter whose identity is unchanged, for a
+/// binding still authorized. A refusal before preparing stands though the
+/// binding lost its grant during the call: a run's fence meets a dispatch
+/// that way.
+fn answered(
+    result: Acknowledgement,
+    provider: Provider,
+    action: Action,
+    predecessor: bool,
+    authorized: impl FnOnce() -> Result<()>,
+    adapter: impl FnOnce() -> Result<()>,
+) -> Result<Acknowledgement> {
+    admissible(result, provider, action, predecessor)?;
+    if result != Acknowledgement::RefusedBeforePrepare {
+        authorized()?;
+    }
+    adapter()?;
+    Ok(result)
+}
+
+/// Withdraws the offer whose first dispatch the adapter refused before
+/// preparing. That Deliver was the only one this offer ever had: the owner
+/// gives a fresh delivery one Deliver, and pending and recovery look up.
+/// Losing the owner before this leaves the claim held for lookup; a refusal
+/// is never inferred.
+fn withdraw_refused(
+    ledger: &DeliveryLedger,
+    owner: &OwnerLock,
+    binding: &Binding,
+    id: Id,
+    adapter_sha256: Option<&str>,
+) -> Result<()> {
+    let hash = adapter_sha256.context(
+        "a refusal before preparing is recorded only from an attested adapter; claim remains held",
+    )?;
+    ledger.withdraw(
+        owner,
+        binding,
+        id,
+        &format!(
+            "first dispatch refused before preparing (refused_before_prepare) for binding {:x}, \
+             delivery {id:x}, adapter sha256 {hash}",
+            binding.id
+        ),
+    )
+}
+
+/// How a binding whose first dispatch was refused ends: the withdrawal,
+/// and the native owner's own end, which must be only the acceptance the
+/// dispatcher dropped. Any other owner failure is independent of the
+/// refusal and is returned beside it, never discarded.
+fn refusal_outcome<T>(id: Id, withdrawn: Result<()>, owner: Result<T>) -> Result<()> {
+    let owner = match owner {
+        Ok(_) => Ok(()),
+        Err(error) if dropped_acceptance(&error) => Ok(()),
+        Err(error) => Err(error),
+    };
+    match (withdrawn, owner) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(owner)) => Err(owner.context(format!(
+            "the refused first dispatch of {id:x} was withdrawn; the native owner failed \
+             independently"
+        ))),
+        (Err(withdrawn), Ok(())) => Err(withdrawn),
+        (Err(withdrawn), Err(owner)) => Err(anyhow::anyhow!(
+            "withdraw the refused first dispatch of {id:x}: {withdrawn:#}; the native owner \
+             also failed: {owner:#}"
+        )),
+    }
+}
+
+/// Exactly the native owner's failed wait for the acceptance the
+/// dispatcher dropped: that context directly over the closed channel and
+/// nothing else, so no context naming another failure passes as it.
+fn dropped_acceptance(error: &anyhow::Error) -> bool {
+    let mut chain = error.chain();
+    matches!(
+        (chain.next(), chain.next(), chain.next()),
+        (Some(context), Some(cause), None)
+            if context.to_string() == "Orient complete report was not accepted for publication"
+                && cause.is::<tokio::sync::oneshot::error::RecvError>()
+    )
+}
+
+fn require_accepted(result: Acknowledgement) -> Result<()> {
+    match result {
+        Acknowledgement::Accepted => Ok(()),
         Acknowledgement::NotSubmitted => Err(delivery::KnownNotSubmitted.into()),
         Acknowledgement::Held => {
             bail!("Codex did not accept this delivery; original claim remains held")
+        }
+        Acknowledgement::Pending => {
+            bail!("Codex delivery still pending; original claim remains held")
+        }
+        Acknowledgement::RefusedBeforePrepare => {
+            bail!(
+                "a refusal before preparing outside a first dispatch; original claim remains held"
+            )
         }
     }
 }
@@ -267,33 +450,31 @@ fn dispatch_and_confirm(
 fn recover(
     ledger: &DeliveryLedger,
     binding: &Binding,
-    invoke: &mut impl FnMut(Action, &Binding, Id, Option<&str>) -> Result<Acknowledgement>,
-    confirm: &mut impl FnMut(Id) -> Result<()>,
+    predecessor: Option<&Binding>,
+    mut reconcile: impl FnMut(&DeliveryEntry) -> Result<()>,
 ) -> Result<()> {
     let unresolved = ledger.unresolved()?;
     ensure!(
-        unresolved.iter().all(|entry| entry.binding == *binding),
+        unresolved.iter().all(|entry| {
+            (entry.binding == *binding || predecessor == Some(&entry.binding))
+                && entry.claim.observer == binding.persona
+        }),
         "another binding has held deliveries; operator reconciliation required"
     );
     for entry in unresolved {
-        dispatch_and_confirm(
-            Action::Lookup,
-            binding,
-            entry.delivery,
-            None,
-            invoke,
-            confirm,
-        )?;
+        reconcile(&entry)?;
     }
     Ok(())
 }
 
 struct Session<'a> {
-    authority: &'a dyn DeliveryAuthority,
+    authority: &'a NodeDeliveryAuthority,
     policy: &'a Provisioned,
     binding: &'a Binding,
     ledger: &'a DeliveryLedger,
     adapter: &'a Adapter,
+    adapter_sha256: Option<String>,
+    predecessor: Option<Binding>,
 }
 impl Session<'_> {
     fn authorized(&self) -> Result<()> {
@@ -302,15 +483,93 @@ impl Session<'_> {
             "Codex delivery cancelled"
         );
         ensure!(
-            self.policy.current()?.map(Binding::from).as_ref() == Some(self.binding),
+            self.authority.authorizes(self.policy, self.binding)?,
             "Codex delivery binding is no longer authorized"
         );
         Ok(())
     }
 
-    fn confirm(&self, id: Id) -> Result<()> {
-        // Never hold this lock while calling Python: Python owns its final
-        // grant recheck/dispatch lock. Here it serializes rebind with receipt.
+    fn check_adapter(&self) -> Result<()> {
+        if let Some(expected) = &self.adapter_sha256 {
+            ensure!(
+                adapter_digest(&self.adapter.path)? == *expected,
+                "Codex adapter identity changed; original claim remains held"
+            );
+        }
+        Ok(())
+    }
+
+    fn call(
+        &self,
+        action: Action,
+        binding: &Binding,
+        id: Id,
+        report: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Acknowledgement> {
+        // The legacy adapter takes this lock itself. The Spawn adapter owns
+        // its per-offer lock, so the node fences grant rotation at dispatch.
+        let _grant = (self.policy.provider == Provider::Spawn)
+            .then(|| self.grant_lock(deadline))
+            .transpose()?;
+        self.authorized()?;
+        self.check_adapter()?;
+        let predecessor = binding != self.binding;
+        ensure!(
+            !predecessor
+                || (action == Action::Lookup
+                    && report.is_none()
+                    && self.predecessor.as_ref() == Some(binding)),
+            "Codex adapter request does not match the authorized predecessor"
+        );
+        let result =
+            self.adapter
+                .call_before(action, binding, id, report, deadline, predecessor)?;
+        answered(
+            result,
+            self.policy.provider,
+            action,
+            predecessor,
+            || self.authorized(),
+            || self.check_adapter(),
+        )
+    }
+
+    fn resolve(
+        &self,
+        action: Action,
+        binding: &Binding,
+        id: Id,
+        report: Option<&str>,
+    ) -> Result<Acknowledgement> {
+        let initial = self.call(
+            action,
+            binding,
+            id,
+            report,
+            Instant::now() + ADAPTER_TIMEOUT,
+        )?;
+        resolve_pending(initial, &self.adapter.cancel, |deadline| {
+            self.call(Action::Lookup, binding, id, None, deadline)
+        })
+    }
+
+    /// The first dispatch of a fresh offer to this binding: one Deliver,
+    /// then lookups while it is pending.
+    fn deliver(&self, id: Id, report: &str) -> Result<Dispatched> {
+        let initial = self.call(
+            Action::Deliver,
+            self.binding,
+            id,
+            Some(report),
+            Instant::now() + ADAPTER_TIMEOUT,
+        )?;
+        first_dispatch(initial, &self.adapter.cancel, |deadline| {
+            self.call(Action::Lookup, self.binding, id, None, deadline)
+        })
+    }
+
+    fn grant_lock(&self, deadline: Instant) -> Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -324,22 +583,43 @@ impl Session<'_> {
                 && metadata.nlink() == 1,
             "Codex grant lock is not a private regular file"
         );
-        let deadline = Instant::now() + ADAPTER_TIMEOUT;
         loop {
             ensure!(
                 !self.adapter.cancel.is_cancelled() && Instant::now() < deadline,
-                "Codex confirmation cancelled or timed out; claim remains held"
+                "delivery grant lock cancelled or timed out; claim remains held"
             );
             match file.try_lock_shared() {
-                Ok(()) => break,
+                Ok(()) => return Ok(file),
                 Err(std::fs::TryLockError::WouldBlock) => thread::sleep(POLL),
                 Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
             }
         }
+    }
+
+    fn confirm(&self, offered: &Binding, id: Id, withdrawal: Option<&OwnerLock>) -> Result<()> {
+        let _grant = self.grant_lock(Instant::now() + ADAPTER_TIMEOUT)?;
         self.authorized()?;
+        self.check_adapter()?;
+        let (adapter, predecessor) = self.policy.adapter_authority(self.binding)?;
+        ensure!(
+            adapter == self.adapter_sha256
+                && ((offered == self.binding && withdrawal.is_none())
+                    || predecessor.as_ref() == Some(offered)),
+            "Codex reconciliation no longer authorized; original claim remains held"
+        );
         let orient = self.authority.open(self.binding)?;
-        self.ledger
-            .settle(self.binding, id, |claim| orient.present(claim))?;
+        if let Some(owner) = withdrawal {
+            let hash = adapter.context("withdrawal requires an attested Codex adapter")?;
+            self.ledger.withdraw(owner, offered, id, &format!(
+                "predecessor lookup acknowledged not_submitted for binding {:x}, delivery {id:x}, adapter sha256 {hash}",
+                offered.id
+            ))?;
+        } else {
+            // The ledger uses the predecessor tuple and the original claim.
+            // Orient independently verifies the selected receipt collection.
+            self.ledger
+                .settle(offered, id, |claim| orient.present(claim))?;
+        }
         Ok(())
     }
 }
@@ -357,7 +637,7 @@ struct Transport<'a> {
 impl ClaimedTransport for Transport<'_> {
     fn admit(&mut self, report: &ClaimedReport) -> Result<()> {
         (self.authorized)()?;
-        request(self.binding, report.delivery, Some(&report.report))?;
+        request(self.binding, report.delivery, Some(&report.report), false)?;
         Ok(())
     }
     fn send(&mut self, report: ClaimedReport) -> Result<tokio::sync::oneshot::Receiver<()>> {
@@ -369,31 +649,32 @@ impl ClaimedTransport for Transport<'_> {
     }
 }
 
-fn dispatch_pending(pending: Receiver<Pending>, session: &Session<'_>) -> Result<()> {
+/// Dispatches each fresh offer once. Stops with the offer whose first
+/// dispatch was refused before preparing, for its owner to withdraw.
+fn dispatch_pending(pending: Receiver<Pending>, session: &Session<'_>) -> Result<Option<Id>> {
     while !session.adapter.cancel.is_cancelled() {
         let (report, accepted) = match pending.recv_timeout(POLL) {
             Ok(report) => report,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
         };
         session.authorized()?;
-        dispatch_and_confirm(
-            Action::Deliver,
-            session.binding,
-            report.delivery,
-            Some(&report.report),
-            &mut |a, b, d, r| session.adapter.call(a, b, d, r),
-            &mut |d| session.confirm(d),
-        )?;
+        match session.deliver(report.delivery, &report.report)? {
+            // Acceptance is dropped: the native owner stops and its claim
+            // waits for the withdrawal.
+            Dispatched::RefusedBeforePrepare => return Ok(Some(report.delivery)),
+            Dispatched::Resolved(ack) => require_accepted(ack)?,
+        }
+        session.confirm(session.binding, report.delivery, None)?;
         // Only a checked adapter acknowledgement AND the original native
         // receipt settlement can release the owner to select another report.
         let _ = accepted.send(());
     }
-    Ok(())
+    Ok(None)
 }
 
-fn run_binding(
-    authority: &dyn DeliveryAuthority,
+pub(super) fn run_binding(
+    authority: &NodeDeliveryAuthority,
     policy: &Provisioned,
     binding: &Binding,
     cancel: OwnerCancel,
@@ -408,22 +689,35 @@ fn run_binding(
         data_dir: policy.dir.clone(),
         cancel: cancel.clone(),
     };
+    let (adapter_sha256, predecessor) = policy.adapter_authority(binding)?;
     let session = Session {
         authority,
         policy,
         binding,
         ledger: &ledger,
         adapter: &adapter,
+        adapter_sha256,
+        predecessor,
     };
     {
-        let _owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
+        let owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
         session.authorized()?;
-        recover(
-            &ledger,
-            binding,
-            &mut |a, b, d, r| adapter.call(a, b, d, r),
-            &mut |d| session.confirm(d),
-        )?;
+        recover(&ledger, binding, session.predecessor.as_ref(), |entry| {
+            ensure!(
+                entry.claim.collection.raw == policy.receipt_root,
+                "held Codex delivery belongs to another receipt collection"
+            );
+            let ack = session.resolve(Action::Lookup, &entry.binding, entry.delivery, None)?;
+            let withdrawal = if session.predecessor.as_ref() == Some(&entry.binding)
+                && ack == Acknowledgement::NotSubmitted
+            {
+                Some(&owner)
+            } else {
+                require_accepted(ack)?;
+                None
+            };
+            session.confirm(&entry.binding, entry.delivery, withdrawal)
+        })?;
     }
     // The native API acquires the same owner lock itself. A competing owner
     // winning this handoff only causes OwnerBusy, never parallel dispatch.
@@ -474,72 +768,26 @@ fn run_binding(
         drop(stop);
         // Keep the specific adapter failure (including KnownNotSubmitted)
         // rather than replacing it with the owner's dropped-acceptance error.
-        dispatcher
+        let refused = dispatcher
             .join()
             .map_err(|_| anyhow::anyhow!("Codex dispatch worker panicked"))??;
+        if let Some(id) = refused {
+            // The native owner has returned and released the owner lock.
+            let withdrawn =
+                OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)
+                    .and_then(|owner| {
+                        withdraw_refused(
+                            &ledger,
+                            &owner,
+                            binding,
+                            id,
+                            session.adapter_sha256.as_deref(),
+                        )
+                    });
+            return refusal_outcome(id, withdrawn, outcome);
+        }
         outcome.map(|_| ())
     })
-}
-
-/// Runtime starts this once and must cancel/join it before closing storage.
-/// An absent grant is idle, so its first binding needs no node restart.
-pub(super) fn run(
-    authority: Arc<dyn DeliveryAuthority>,
-    policy: Arc<Provisioned>,
-    cancel: OwnerCancel,
-) -> Result<()> {
-    while !cancel.is_cancelled() {
-        let Some(identity) = policy.current()? else {
-            thread::sleep(AUTHORITY_POLL);
-            continue;
-        };
-        let binding = Binding::from(identity.clone());
-        let inner = OwnerCancel::new();
-        let finished = AtomicBool::new(false);
-        let changed = AtomicBool::new(false);
-        let (outcome, watched) = thread::scope(|scope| {
-            let watcher = scope.spawn(|| -> Result<()> {
-                while !finished.load(Ordering::Acquire) {
-                    let current = match policy.current() {
-                        Ok(current) => current,
-                        Err(error) => {
-                            inner.cancel();
-                            return Err(error);
-                        }
-                    };
-                    if cancel.is_cancelled() || current.as_ref() != Some(&identity) {
-                        changed.store(true, Ordering::Release);
-                        inner.cancel();
-                        break;
-                    }
-                    thread::sleep(AUTHORITY_POLL);
-                }
-                Ok(())
-            });
-            struct Finish<'a>(&'a AtomicBool);
-            impl Drop for Finish<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
-                }
-            }
-            let finish = Finish(&finished);
-            let outcome = run_binding(authority.as_ref(), &policy, &binding, inner.clone());
-            drop(finish);
-            let watched = watcher
-                .join()
-                .map_err(|_| anyhow::anyhow!("Codex authority monitor panicked"))?;
-            Ok::<_, anyhow::Error>((outcome, watched))
-        })?;
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        watched?;
-        if changed.load(Ordering::Acquire) {
-            continue;
-        }
-        outcome?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

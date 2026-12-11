@@ -59,6 +59,10 @@ pub struct Status {
     pub mcp_url: Option<String>,
     pub problem: Option<String>,
     pub warnings: Vec<String>,
+    /// Profile and delivery worker errors, independently of configuration
+    /// warnings and the health of other recipients or services. The serialized
+    /// field name is retained for existing status readers.
+    pub codex_delivery_problems: Vec<String>,
     pub sync_collections: usize,
     pub maintenance_targets: usize,
     /// Rules roots this node evaluates: routed by a current workspace and
@@ -123,6 +127,7 @@ impl Status {
             || self.health_reporting_problem.is_some() || self.sync_telemetry_problem.is_some()
             || self.rules_problem.is_some()
             || self.node.problem.is_some() || self.zooid_placement_problem.is_some()
+            || !self.codex_delivery_problems.is_empty()
         {
             Some("Attention needed")
         } else {
@@ -182,6 +187,9 @@ impl Status {
         }
         if let Some(problem) = &self.rules_problem {
             text.push_str(&format!(" · rules: {problem}"));
+        }
+        for problem in &self.codex_delivery_problems {
+            text.push_str(&format!(" · {problem}"));
         }
         text
     }

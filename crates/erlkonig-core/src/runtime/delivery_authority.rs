@@ -10,7 +10,9 @@
 use anyhow::{Context, Result, ensure};
 use faculties::mcp::delivery::{Binding, DeliveryAuthority, DeliveryRefused};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use super::delivery_policy::Provisioned;
 use triblespace::core::id::Id;
 use zeroize::Zeroizing;
 
@@ -35,11 +37,13 @@ pub(super) struct NodeDeliveryAuthority {
     launch: Source,
     binding: crate::config::NodeBinding,
     node: super::SharedNode,
+    /// What selects a profile the node parents.
+    parented: Arc<super::parented_runs::ParentedRuns>,
 }
 
 pub(super) enum Source {
     Injected(std::sync::Arc<LaunchDeliveryAuthority>),
-    Provisioned(Vec<std::sync::Arc<super::delivery_policy::Provisioned>>),
+    Provisioned(Mutex<Vec<Arc<Provisioned>>>),
 }
 
 impl NodeDeliveryAuthority {
@@ -47,12 +51,46 @@ impl NodeDeliveryAuthority {
         launch: Source,
         binding: crate::config::NodeBinding,
         node: super::SharedNode,
+        parented: Arc<super::parented_runs::ParentedRuns>,
     ) -> Self {
         Self {
             launch,
             binding,
             node,
+            parented,
         }
+    }
+
+    /// The binding `policy` selects for dispatch, if any: its current
+    /// grant, and for a profile the node parents only while the run it
+    /// names is committed in this process and holds custody.
+    pub(super) fn selected(&self, policy: &Provisioned) -> Result<Option<DeliveryIdentity>> {
+        self.parented.selects(policy)
+    }
+
+    pub(super) fn refresh_profiles(&self, policies: Vec<Arc<Provisioned>>) {
+        if let Source::Provisioned(snapshot) = &self.launch {
+            *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = policies;
+        }
+    }
+
+    fn profile(&self, binding: &Binding) -> Option<Arc<Provisioned>> {
+        let Source::Provisioned(snapshot) = &self.launch else {
+            return None;
+        };
+        snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|p| p.persona == binding.persona && p.workspace == binding.workspace)
+            .cloned()
+    }
+
+    pub(super) fn authorizes(&self, policy: &Provisioned, binding: &Binding) -> Result<bool> {
+        Ok(self.profile(binding).as_deref() == Some(policy)
+            && self
+                .selected(policy)?
+                .is_some_and(|identity| Binding::from(identity) == *binding))
     }
 }
 
@@ -65,7 +103,8 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
             Source::Provisioned(policies) => {
                 // A missing or unreadable local grant revokes that recipient.
                 // A corrupt peer policy must not revoke a healthy credential.
-                let mut matching = policies
+                let snapshot = policies.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut matching = snapshot
                     .iter()
                     .filter(|p| p.adapter.is_none())
                     .filter_map(|p| p.resolve(credential).ok().flatten());
@@ -80,12 +119,7 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
     }
 
     fn scope(&self, binding: &Binding) -> Option<faculties::mcp::delivery::DeliveryScope> {
-        let Source::Provisioned(policies) = &self.launch else {
-            return None;
-        };
-        let p = policies
-            .iter()
-            .find(|p| p.persona == binding.persona && p.workspace == binding.workspace)?;
+        let p = self.profile(binding)?;
         Some(faculties::mcp::delivery::DeliveryScope {
             owner_dir: p.owner_dir.clone(),
             habit_root: p
@@ -96,14 +130,10 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
 
     fn open(&self, binding: &Binding) -> Result<faculties::orient::Orient> {
         let policy = match &self.launch {
-            Source::Provisioned(policies) => {
-                let p = policies
-                    .iter()
-                    .find(|p| p.persona == binding.persona && p.workspace == binding.workspace)
-                    .context("unknown delivery profile")?;
+            Source::Provisioned(_) => {
+                let p = self.profile(binding).context("unknown delivery profile")?;
                 ensure!(
-                    p.current()?
-                        .is_some_and(|identity| Binding::from(identity) == *binding),
+                    self.authorizes(&p, binding)?,
                     "delivery binding is no longer authorized"
                 );
                 Some(p)
