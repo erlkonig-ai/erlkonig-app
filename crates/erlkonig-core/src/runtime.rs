@@ -41,6 +41,10 @@ mod placement;
 mod delivery_authority;
 mod codex_delivery;
 mod delivery_policy;
+mod delivery_profiles;
+mod parented_runs;
+#[cfg(target_os = "linux")]
+mod spawn_delivery;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
@@ -62,7 +66,6 @@ pub struct Runtime {
     activity: ActiveWork,
     node: SharedNode,
     stop: watch::Sender<bool>,
-    codex_stop: Option<faculties::orient::delivery::OwnerCancel>,
     #[cfg(feature = "embedded-drive")]
     resident_stops: placement::embedded::Stops,
     services: ServiceControl,
@@ -195,43 +198,33 @@ impl Runtime {
                 SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
                 http::BearerToken::new(&token)?,
             );
-            let source = if let Some(authority) = control.delivery_authority() {
-                delivery_authority::Source::Injected(authority)
+            let injected = control.delivery_authority();
+            let provisioned = injected.is_none();
+            let (profiles, profile_problems) = if provisioned {
+                delivery_policy::Provisioned::discover(&layout.dir, binding.signer)
             } else {
-                delivery_authority::Source::Provisioned(
-                    delivery_policy::Provisioned::load_all(&layout.dir, binding.signer)?
-                        .into_iter()
-                        .map(Arc::new)
-                        .collect(),
-                )
+                (Vec::new(), Vec::new())
             };
-            let (has_channel, codex): (_, Vec<_>) = match &source {
-                delivery_authority::Source::Injected(_) => (true, Vec::new()),
-                delivery_authority::Source::Provisioned(policies) => (
-                    policies.iter().any(|p| p.adapter.is_none()),
-                    policies.iter().filter(|p| p.adapter.is_some()).cloned().collect(),
-                ),
+            let source = match injected {
+                Some(authority) => delivery_authority::Source::Injected(authority),
+                None => delivery_authority::Source::Provisioned(Mutex::new(
+                    profiles.into_iter().map(Arc::new).collect(),
+                )),
             };
-            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(
-                source,
-                binding.clone(),
-                node.clone(),
-            ));
-            let channel = has_channel.then(|| {
-                faculties::mcp::delivery::Delivery::new(
-                    authority.clone(),
-                    layout.dir.join("delivery-ledger"),
-                )
-            });
-            if let Some(delivery) = &channel {
-                config = config.with_delivery(delivery.clone());
-            }
+            // The runs this process commits for the agy children it parents:
+            // empty until placement commits one, so a grant a previous process
+            // left selects nothing before its recovery.
+            let parented = Arc::new(parented_runs::ParentedRuns::default());
+            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(source, binding.clone(), node.clone(), parented.clone()));
+            let channel = faculties::mcp::delivery::Delivery::new(authority.clone(), layout.dir.join("delivery-ledger"));
+            config = config.with_delivery(channel.clone());
             config.body_timeout = Duration::from_secs(5);
             let endpoint = http::Endpoint::bind(config)
                 .context("cannot open the local authenticated MCP service")?;
             let fd_diagnostics = Arc::new(Diagnostics::new().with_http(endpoint.connection_metrics()));
             let status = Arc::new(Mutex::new(Status {
                 running: true,
+                codex_delivery_problems: profile_problems,
                 node_id: Some(hex::encode(signer.verifying_key().as_bytes())),
                 mcp_url: Some(format!("http://{}/", endpoint.local_addr()?)),
                 node: NodeStatus {
@@ -242,9 +235,9 @@ impl Runtime {
                 },
                 ..Status::default()
             }));
-            Ok((codex, authority, channel, endpoint, fd_diagnostics, status))
+            Ok((provisioned, parented, authority, channel, endpoint, fd_diagnostics, status))
         })();
-        let (codex, authority, channel, endpoint, fd_diagnostics, status) = match prepared {
+        let (provisioned, parented, authority, channel, endpoint, fd_diagnostics, status) = match prepared {
             Ok(parts) => parts,
             Err(error) => {
                 let closed = node
@@ -263,7 +256,6 @@ impl Runtime {
             activity: ActiveWork::default(),
             node,
             stop,
-            codex_stop: None,
             #[cfg(feature = "embedded-drive")]
             resident_stops: Default::default(),
             services,
@@ -276,33 +268,13 @@ impl Runtime {
             lock: Some(lock),
             startup_notice: control.notice(),
         };
-        for policy in codex {
-            let cancel = app.codex_stop.get_or_insert_with(faculties::orient::delivery::OwnerCancel::new).clone();
-            let authority = authority.clone();
-            let state = app.status.clone();
-            app.workers.push(thread::Builder::new().name("erlkonig-codex-delivery".into()).spawn(move || {
-                let result = codex_delivery::run(authority, policy, cancel);
-                if let Err(error) = &result {
-                    update(&state, |s| s.warnings.push(format!("Codex delivery stopped: {error:#}")));
-                }
-                result
-            })?);
-        }
-        if let Some(channel) = channel {
-            // Grants and pause files belong to other processes. Recheck even
-            // when an idle channel has no reports or client requests.
-            let stop = app.stop.subscribe();
-            let status = app.status.clone();
-            app.workers.push(thread::Builder::new().name("erlkonig-delivery-grants".into()).spawn(move || {
-                while !*stop.borrow() {
-                    if let Err(error) = channel.revalidate(Duration::from_secs(2)) {
-                        update(&status, |s| s.warnings.push(format!("Delivery grant refresh: {error:#}")));
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-                Ok(())
-            })?);
-        }
+        let profile_dir = provisioned.then(|| layout.dir.clone());
+        let profile_signer = app.binding.signer;
+        let profile_stop = app.stop.subscribe();
+        let profile_status = app.status.clone();
+        app.workers.push(thread::Builder::new().name("erlkonig-delivery-grants".into()).spawn(move || {
+            delivery_profiles::run(authority, channel, profile_dir, profile_signer, profile_stop, profile_status)
+        })?);
         let http_stop = app.stop.subscribe();
         let state = app.status.clone();
         let activity = app.activity.clone();
@@ -353,10 +325,13 @@ impl Runtime {
             let (refresh, observe) = watch::channel(());
             #[cfg(feature = "embedded-drive")]
             let resident_stops = app.resident_stops.clone();
+            // The node provisions and binds its agy children's delivery only
+            // where its delivery profiles are its own.
+            let delivery = provisioned.then(|| (layout.dir.clone(), parented.clone()));
             app.workers.push(
                 thread::Builder::new()
                     .name("erlkonig-zooids".into())
-                    .spawn(move || placement::run(executor, binding, node, state, stop, observe,
+                    .spawn(move || placement::run(executor, binding, node, state, stop, observe, delivery,
                         #[cfg(feature = "embedded-drive")] resident_stops))?,
             );
             Some(refresh)
@@ -508,7 +483,6 @@ impl Runtime {
         self.services.retry()
     }
     pub fn begin_shutdown(&self) {
-        if let Some(cancel) = &self.codex_stop { cancel.cancel(); }
         #[cfg(feature = "embedded-drive")]
         self.resident_stops.close();
         // Release a queued/visible local-entry waiter before the HTTP drain.
@@ -1937,7 +1911,6 @@ mod tests {
         // No endpoint/controller, credentials or device: one synthetic owner.
         let mut runtime = Runtime {
             binding, status, activity: ActiveWork::default(), node: node.clone(), stop, services,
-            codex_stop: None,
             #[cfg(feature = "embedded-drive")]
             resident_stops: Default::default(),
             secret_entry: crate::secret_entry::SecretEntry::default(),
@@ -2215,7 +2188,7 @@ mod tests {
             &status, &work, &metrics, None);
         let mut driver = maintenance_driver([]).unwrap();
         let mut ordinary_samples = 0;
-        let mut metrics_maps = 0;
+        let mut metrics_attaches = 0;
         let mut metrics_merges = 0;
         let metrics_root = node.metrics.handle();
         let mut settled = false;
@@ -2235,7 +2208,7 @@ mod tests {
                 driver.retarget(selection.maintenance.iter().copied().map(Target::Handle));
                 let pass = driver.tick(&mut node.pile, &signer, &mut |event| {
                     if let Event::HopFinished { collection, publications, .. } = &event {
-                        if *collection == attached.handle() { metrics_maps += publications.attaches; }
+                        if *collection == attached.handle() { metrics_attaches += publications.attaches; }
                         if *collection == metrics_root { metrics_merges += publications.merges; }
                     }
                     observer(event, &family);
@@ -2261,7 +2234,7 @@ mod tests {
             assert_eq!(std::fs::metadata(&bootstrap.pile).unwrap().len(), size);
         });
         assert!(ordinary_samples > 0, "ordinary maintenance still produces persisted observations");
-        assert!(metrics_maps > 0, "fixture exercised real metrics MAP publication");
+        assert!(metrics_attaches > 0, "fixture exercised real metrics ATTACH publication");
         assert!(metrics_merges > 0, "fixture exercised real metrics MERGE publication");
         assert!(!node.metrics(crate::node_metrics::now_tai_ns().unwrap(), Duration::from_secs(60)).unwrap().is_empty());
         drop(driver);

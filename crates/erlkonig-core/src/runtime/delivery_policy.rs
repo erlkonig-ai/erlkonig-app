@@ -3,9 +3,11 @@
 use super::delivery_authority::{DeliveryCredential, DeliveryIdentity};
 use crate::{local_files::LocalFile, status::write_atomic};
 use anyhow::{Context, Result, bail, ensure};
+use faculties::mcp::delivery::Binding;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     io::Write,
@@ -14,15 +16,25 @@ use std::{
 };
 use triblespace::core::id::{Id, genid};
 
-const POLICY: &str = "delivery-policy.json";
-const GRANT: &str = "delivery-grant.json";
-const PROFILES: &str = "delivery-profiles";
+pub(super) const POLICY: &str = "delivery-policy.json";
+pub(super) const GRANT: &str = "delivery-grant.json";
+/// The grant's lock: its writers hold it exclusively, dispatch shared.
+pub(super) const GRANT_LOCK: &str = "delivery-grant.lock";
+pub(super) const PROFILES: &str = "delivery-profiles";
 const MAX_FILE: usize = 32768;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Provider {
+    ClaudeChannel,
+    CodexAppServer,
+    SpawnAgy,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
-    provider: String,
+    provider: Provider,
     expected_signer: String,
     workspace: String,
     persona: String,
@@ -33,13 +45,17 @@ struct Policy {
     pause_files: Vec<PathBuf>,
     #[serde(default)]
     adapter: Option<PathBuf>,
+    /// A Spawn Agy profile the node provisioned for a child it parents:
+    /// selected only for a run this node process committed.
+    #[serde(default)]
+    parented: bool,
 }
 
 fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
     policy_sha256: String,
@@ -50,6 +66,32 @@ struct Grant {
     run: Option<String>,
     conversation: String,
     credential_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spawn: Option<SpawnGrant>,
+}
+
+/// Spawn-only proof issued atomically with the current grant. Legacy grant
+/// JSON retains its exact fields.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpawnGrant {
+    profile_dir: PathBuf,
+    adapter_sha256: String,
+    predecessor: Option<Predecessor>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Predecessor {
+    binding: String,
+    run: String,
+    conversation: String,
+}
+
+pub(super) fn adapter_digest(path: &Path) -> Result<String> {
+    let path = fs::canonicalize(path)?;
+    let bytes = LocalFile::open(&path)?.read(2 * 1024 * 1024)?;
+    Ok(hex::encode(Sha256::digest(&*bytes)))
 }
 
 fn id(s: &str) -> Result<Id> {
@@ -94,7 +136,18 @@ fn profile_dir(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(profile)
 }
 
+/// What a bind replaces.
+enum Replaces {
+    /// The trusted launch hook's `--replaces`: exactly this one is saved.
+    Exactly(Option<Id>),
+    /// A node-owned run: the binding saved when it was committed, or the
+    /// run's own.
+    Issued(Option<Id>),
+}
+
+#[derive(Debug, Eq, PartialEq)]
 pub(super) struct Provisioned {
+    pub(super) provider: Provider,
     pub(super) dir: PathBuf,
     digest: [u8; 32],
     pub(super) workspace: Id,
@@ -103,31 +156,58 @@ pub(super) struct Provisioned {
     pub(super) trusted_habit_root: Option<[u8; 32]>,
     pub(super) owner_dir: PathBuf,
     pub(super) adapter: Option<PathBuf>,
+    /// Provisioned by the node for an agy child it parents.
+    pub(super) parented: bool,
     pause_files: Vec<PathBuf>,
 }
 
 impl Provisioned {
-    pub(super) fn load_all(dir: &Path, signer: [u8; 32]) -> Result<Vec<Self>> {
-        let mut policies: Vec<_> = Self::load(dir, Some(signer))?.into_iter().collect();
-        let profiles = dir.join(PROFILES);
-        if present(&profiles)? {
-            private_dir(&profiles)?;
-            for entry in fs::read_dir(profiles)? {
-                let name = entry?.file_name();
-                let path =
-                    profile_dir(dir, name.to_str().context("invalid delivery profile name")?)?;
-                let policy =
-                    Self::load(&path, Some(signer))?.context("missing local profile policy")?;
-                ensure!(
-                    !policies
-                        .iter()
-                        .any(|existing| existing.persona == policy.persona),
-                    "multiple local delivery profiles for the same recipient"
-                );
-                policies.push(policy);
+    pub(super) fn discover(dir: &Path, signer: [u8; 32]) -> (Vec<Self>, Vec<String>) {
+        let mut policies = BTreeMap::new();
+        let mut duplicates = BTreeSet::new();
+        let mut problems = Vec::new();
+        let mut add = |policy: Result<Option<Self>>| match policy {
+            Ok(Some(policy)) => {
+                let persona = policy.persona;
+                if policies.insert(persona, policy).is_some() {
+                    duplicates.insert(persona);
+                }
             }
+            Ok(None) => {}
+            Err(error) => problems.push(format!("Delivery profile refresh: {error:#}")),
+        };
+        add(Self::load(dir, Some(signer)));
+        let profiles = dir.join(PROFILES);
+        let entries = (|| {
+            if !present(&profiles)? {
+                return Ok(None);
+            }
+            private_dir(&profiles)?;
+            Ok(Some(fs::read_dir(&profiles)?))
+        })();
+        match entries {
+            Ok(Some(entries)) => {
+                for entry in entries {
+                    add((|| {
+                        let name = entry?.file_name();
+                        let name = name.to_str().context("invalid delivery profile name")?;
+                        let path = profile_dir(dir, name)?;
+                        Self::load(&path, Some(signer))
+                    })());
+                }
+            }
+            Ok(None) => {}
+            Err(error) => add(Err(error)),
         }
-        Ok(policies)
+        for persona in duplicates {
+            policies.remove(&persona);
+            problems.push(format!(
+                "Multiple local delivery profiles for recipient {persona:x}"
+            ));
+        }
+        problems.sort();
+        problems.dedup();
+        (policies.into_values().collect(), problems)
     }
 
     pub(super) fn load(dir: &Path, signer: Option<[u8; 32]>) -> Result<Option<Self>> {
@@ -141,8 +221,9 @@ impl Provisioned {
         let p: Policy = serde_json::from_slice(&bytes).context("invalid local delivery policy")?;
         ensure!(
             matches!(
-                (p.provider.as_str(), &p.adapter),
-                ("claude-channel", None) | ("codex-app-server", Some(_))
+                (p.provider, &p.adapter),
+                (Provider::ClaudeChannel, None)
+                    | (Provider::CodexAppServer | Provider::SpawnAgy, Some(_))
             ) && p.adapter.as_ref().is_none_or(|p| p.is_absolute()),
             "delivery provider and its local adapter must agree"
         );
@@ -156,6 +237,10 @@ impl Provisioned {
         ensure!(
             p.pause_files.iter().all(|p| p.is_absolute()),
             "pause paths must be absolute"
+        );
+        ensure!(
+            !p.parented || p.provider == Provider::SpawnAgy,
+            "only a Spawn Agy profile is parented by the node"
         );
         let mut receipt_root = [0; 32];
         hex::decode_to_slice(&p.receipt_root, &mut receipt_root)?;
@@ -178,7 +263,8 @@ impl Provisioned {
             "delivery policy workspace and persona must be 32 lowercase hexadecimal digits"
         );
         Ok(Some(Self {
-            dir: dir.to_owned(),
+            provider: p.provider,
+            dir: fs::canonicalize(dir)?,
             digest: Sha256::digest(&*bytes).into(),
             workspace,
             persona,
@@ -186,11 +272,18 @@ impl Provisioned {
             trusted_habit_root,
             owner_dir: p.owner_dir,
             adapter: p.adapter,
+            parented: p.parented,
             pause_files: p.pause_files,
         }))
     }
 
     fn active(&self) -> Result<bool> {
+        self.active_but(None)
+    }
+
+    /// Whether nothing pauses the profile but `lifted`, which the caller
+    /// lifts itself.
+    fn active_but(&self, lifted: Option<&Path>) -> Result<bool> {
         private_dir(&self.dir)?;
         let bytes = LocalFile::open(&self.dir.join(POLICY))?
             .require_private()?
@@ -200,7 +293,7 @@ impl Provisioned {
             "delivery policy changed"
         );
         for path in &self.pause_files {
-            if present(path)? {
+            if Some(path.as_path()) != lifted && present(path)? {
                 return Ok(false);
             }
         }
@@ -221,7 +314,11 @@ impl Provisioned {
     fn authorized(&self, grant: &Grant) -> Result<bool> {
         Ok(grant.policy_sha256 == hex::encode(self.digest)
             && id(&grant.workspace)? == self.workspace
-            && id(&grant.persona)? == self.persona)
+            && id(&grant.persona)? == self.persona
+            && match self.provider {
+                Provider::SpawnAgy => grant.run.is_some() && grant.spawn.is_some(),
+                _ => grant.spawn.is_none(),
+            })
     }
 
     fn grant(&self) -> Result<Option<Grant>> {
@@ -262,12 +359,112 @@ impl Provisioned {
         Ok(Some(self.identity(g)?))
     }
 
+    pub(super) fn adapter_authority(
+        &self,
+        binding: &Binding,
+    ) -> Result<(Option<String>, Option<Binding>)> {
+        if self.provider != Provider::SpawnAgy {
+            return Ok((None, None));
+        }
+        let grant = self
+            .grant()?
+            .context("Spawn Agy grant is no longer authorized")?;
+        ensure!(
+            Binding::from(self.identity(grant.clone())?) == *binding,
+            "Spawn Agy grant no longer names this binding"
+        );
+        let spawn = grant
+            .spawn
+            .context("Spawn Agy binding has no adapter attestation")?;
+        ensure!(
+            spawn.profile_dir == self.dir,
+            "Spawn Agy grant belongs to another profile"
+        );
+        let predecessor = spawn
+            .predecessor
+            .map(|previous| -> Result<_> {
+                let previous = Binding {
+                    id: id(&previous.binding)?,
+                    workspace: self.workspace,
+                    persona: self.persona,
+                    run: Some(id(&previous.run)?),
+                    conversation: previous.conversation,
+                };
+                ensure!(
+                    previous.id != binding.id,
+                    "Spawn Agy predecessor repeats the active binding"
+                );
+                Ok(previous)
+            })
+            .transpose()?;
+        Ok((Some(spawn.adapter_sha256), predecessor))
+    }
+
     fn bind(
         &self,
         conversation: &str,
         run: Option<Id>,
         replaces: Option<Id>,
         output: Option<&Path>,
+    ) -> Result<Id> {
+        self.bind_with(
+            conversation,
+            run,
+            Replaces::Exactly(replaces),
+            output,
+            None,
+            |publish| publish(),
+        )
+    }
+
+    /// The node's own bind of the Spawn Agy child `run` it parents, told
+    /// the conversation by the run's claimed feeder. `predecessor` is the
+    /// binding saved when the run was committed: only that is replaced, or
+    /// the run's own binding renewed; a grant issued meanwhile is never
+    /// adopted. `resumes`, one of the profile's pause files, is lifted with
+    /// the grant's publication: the node pauses a profile at its run's end
+    /// and only the successor's bind resumes it. `publish` is handed the
+    /// publication, under the grant's lock, to run it under the run's
+    /// custody.
+    pub(super) fn bind_run(
+        &self,
+        conversation: &str,
+        run: Id,
+        predecessor: Option<Id>,
+        resumes: &Path,
+        publish: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<Id> {
+        ensure!(
+            self.pause_files.iter().any(|path| path == resumes),
+            "{} is not a pause file of this profile",
+            resumes.display()
+        );
+        self.bind_with(
+            conversation,
+            Some(run),
+            Replaces::Issued(predecessor),
+            None,
+            Some(resumes),
+            publish,
+        )
+    }
+
+    /// The binding of the grant saved, paused or not: what a run committed
+    /// now replaces. The caller holds [`GRANT_LOCK`].
+    pub(super) fn saved_binding(&self) -> Result<Option<Id>> {
+        self.saved_grant()?
+            .map(|grant| id(&grant.binding))
+            .transpose()
+    }
+
+    fn bind_with(
+        &self,
+        conversation: &str,
+        run: Option<Id>,
+        replaces: Replaces,
+        output: Option<&Path>,
+        resumes: Option<&Path>,
+        publish: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<Id> {
         ensure!(
             !conversation.is_empty()
@@ -279,6 +476,10 @@ impl Provisioned {
             output.is_some() == self.adapter.is_none(),
             "Claude needs a new credential file; Codex uses node-owned dispatch"
         );
+        ensure!(
+            self.provider != Provider::SpawnAgy || run.is_some(),
+            "Spawn Agy delivery requires an exact run"
+        );
         if let Some(output) = output {
             let parent = output.parent().context("missing credential parent")?;
             private_dir(parent)?;
@@ -287,14 +488,32 @@ impl Provisioned {
                 "use a separate private child directory for its credential"
             );
         }
-        let _lock = super::lease(&self.dir.join("delivery-grant.lock"))?;
-        ensure!(self.active()?, "delivery is paused");
+        let _lock = super::lease(&self.dir.join(GRANT_LOCK))?;
+        ensure!(self.active_but(resumes)?, "delivery is paused");
         let old = self.saved_grant()?;
-        ensure!(
-            old.as_ref().map(|g| id(&g.binding)).transpose()? == replaces,
-            "delivery binding predecessor mismatch"
-        );
-        let binding = match old {
+        let current = old.as_ref().map(|g| id(&g.binding)).transpose()?;
+        match replaces {
+            Replaces::Exactly(replaces) => {
+                ensure!(current == replaces, "delivery binding predecessor mismatch")
+            }
+            Replaces::Issued(predecessor) => {
+                let own = match &old {
+                    Some(grant) => {
+                        self.authorized(grant)?
+                            && grant.run.as_deref().map(id).transpose()? == run
+                            && grant.conversation == conversation
+                    }
+                    None => false,
+                };
+                ensure!(
+                    current == predecessor || own,
+                    "the saved delivery binding was issued after this run was committed; \
+                     nothing is bound"
+                );
+            }
+        }
+        let replaces = current;
+        let binding = match &old {
             Some(grant)
                 if self.authorized(&grant)?
                     && grant.run.as_deref().map(id).transpose()? == run
@@ -303,6 +522,39 @@ impl Provisioned {
                 id(&grant.binding)?
             }
             _ => *genid(),
+        };
+        let spawn = if self.provider != Provider::SpawnAgy {
+            None
+        } else if replaces == Some(binding) {
+            // A reauthorization of the same tuple cannot change what was
+            // attested when its outstanding offer was first sent.
+            old.as_ref().and_then(|grant| grant.spawn.clone())
+        } else {
+            let adapter = self
+                .adapter
+                .as_deref()
+                .context("missing Spawn Agy adapter")?;
+            let adapter_sha256 = adapter_digest(adapter)?;
+            let predecessor = match old {
+                Some(old)
+                    if self.authorized(&old)?
+                        && old.spawn.as_ref().is_some_and(|proof| {
+                            proof.profile_dir == self.dir && proof.adapter_sha256 == adapter_sha256
+                        }) =>
+                {
+                    Some(Predecessor {
+                        binding: old.binding,
+                        run: old.run.context("missing Spawn Agy predecessor run")?,
+                        conversation: old.conversation,
+                    })
+                }
+                _ => None,
+            };
+            Some(SpawnGrant {
+                profile_dir: self.dir.clone(),
+                adapter_sha256,
+                predecessor,
+            })
         };
         let token = output.map(|_| DeliveryCredential::fresh()).transpose()?;
         let grant = Grant {
@@ -315,6 +567,7 @@ impl Provisioned {
             credential_digest: token
                 .as_ref()
                 .map(|t| blake3::hash(t.secret().as_bytes()).to_hex().to_string()),
+            spawn,
         };
         let bytes = serde_json::to_vec(&grant)?;
         // Never overwrite another child's credential, a ledger file or the policy.
@@ -328,16 +581,27 @@ impl Provisioned {
             f.sync_all()?;
             fs::File::open(output.parent().context("missing credential parent")?)?.sync_all()?;
         }
-        ensure!(self.active()?, "delivery is paused");
-        write_atomic(&self.dir.join(GRANT), &bytes)?;
-        fs::File::open(&self.dir)?.sync_all()?;
+        publish(&mut || {
+            ensure!(self.active_but(resumes)?, "delivery is paused");
+            write_atomic(&self.dir.join(GRANT), &bytes)?;
+            if let Some(resumes) = resumes {
+                match fs::remove_file(resumes) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(error).context("resume the profile");
+                    }
+                    _ => {}
+                }
+            }
+            fs::File::open(&self.dir)?.sync_all()?;
+            Ok(())
+        })?;
         Ok(binding)
     }
 }
 
 /// Trusted local launch hook. Prints only the stable binding id for fencing.
 pub fn bind_command(args: &[OsString]) -> Result<()> {
-    let usage = "delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING] (claude-channel requires --credential-file; codex-app-server omits it)";
+    let usage = "delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING] (claude-channel requires --credential-file; both adapters omit it; spawn-agy requires --run)";
     let mut args = args.iter();
     let mut dir = None;
     let mut profile = None;
@@ -375,6 +639,7 @@ pub fn bind_command(args: &[OsString]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
@@ -470,5 +735,64 @@ mod tests {
         );
         fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(p.current().is_err());
+    }
+
+    #[test]
+    fn predecessor_authority_requires_same_profile_and_adapter_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("adapter.py");
+        fs::write(&path, "original adapter").unwrap();
+        let workspace = *genid();
+        let persona = *genid();
+        let signer = [5; 32];
+        let policy = serde_json::to_vec(&json!({
+            "provider": "spawn-agy",
+            "expected_signer": hex::encode(signer),
+            "workspace": format!("{workspace:x}"),
+            "persona": format!("{persona:x}"),
+            "receipt_root": hex::encode([1; 32]),
+            "owner_dir": dir,
+            "pause_files": [],
+            "adapter": path,
+        }))
+        .unwrap();
+        write_atomic(&dir.join(POLICY), &policy).unwrap();
+        let provisioned = Provisioned::load(dir, Some(signer)).unwrap().unwrap();
+        let old = provisioned
+            .bind("original", Some(*genid()), None, None)
+            .unwrap();
+        let original = Binding::from(provisioned.current().unwrap().unwrap());
+        let next = provisioned
+            .bind("successor", Some(*genid()), Some(old), None)
+            .unwrap();
+        let current = Binding::from(provisioned.current().unwrap().unwrap());
+        let (adapter, predecessor) = provisioned.adapter_authority(&current).unwrap();
+        assert_eq!(adapter, Some(adapter_digest(&path).unwrap()));
+        assert_eq!(predecessor, Some(original));
+
+        let moved = tempfile::tempdir().unwrap();
+        fs::set_permissions(moved.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        for name in [dir.join(POLICY), dir.join(GRANT)] {
+            write_atomic(
+                &moved.path().join(name.file_name().unwrap()),
+                &fs::read(name).unwrap(),
+            )
+            .unwrap();
+        }
+        let alternate = Provisioned::load(moved.path(), Some(signer))
+            .unwrap()
+            .unwrap();
+        assert!(alternate.adapter_authority(&current).is_err());
+
+        fs::write(&path, "different adapter at the original path").unwrap();
+        provisioned
+            .bind("third", Some(*genid()), Some(next), None)
+            .unwrap();
+        let third = Binding::from(provisioned.current().unwrap().unwrap());
+        let (adapter, predecessor) = provisioned.adapter_authority(&third).unwrap();
+        assert_eq!(adapter, Some(adapter_digest(&path).unwrap()));
+        assert!(predecessor.is_none());
     }
 }
