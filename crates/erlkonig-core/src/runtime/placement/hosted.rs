@@ -14,7 +14,7 @@ use std::{
     path::Path,
     process::{ExitStatus, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
@@ -22,7 +22,7 @@ use std::{
 };
 use triblespace::core::id::Id;
 
-use self::process::{Process, Reaped, claim, scope_idle, supervise};
+use self::process::{Process, Reaped, Stop, claim, scope_idle, supervise};
 
 fn scope(name: &str) -> Result<String> {
     given_name(name)?;
@@ -67,7 +67,7 @@ struct Active {
     name: String,
     run: Id,
     declaration: Id,
-    stop: Arc<AtomicBool>,
+    stop: Arc<OnceLock<Stop>>,
     child: Child,
     _owner: File,
 }
@@ -81,7 +81,7 @@ enum Child {
 
 impl Active {
     fn cancel(&self) {
-        self.stop.store(true, Ordering::Release);
+        let _ = self.stop.set(Stop::Cancelled);
     }
 
     fn ready(&mut self, wait: bool) -> bool {
@@ -149,27 +149,12 @@ impl Children {
         }
     }
 
-    /// The node is going down. Every child still running that nothing has
-    /// fenced yet (a declaration's fence or a placement fault sets its stop
-    /// first) is recorded as stopped by its node before it is asked to end,
-    /// so its context comes back when the node does: the zooid did not
-    /// choose that end. The record comes before the stop, so an owner killed
-    /// mid-shutdown still leaves it. A child whose record fails is stopped
-    /// all the same, and the node says why.
-    pub(super) fn stop_for_shutdown(&self, spawn: &Spawn) {
+    /// First request wins. A declaration or placement fault may have
+    /// already fenced this run. The supervisor decides whether the
+    /// provider is still running when it observes the request.
+    pub(super) fn stop_for_shutdown(&self) {
         for child in &self.live {
-            let running =
-                matches!(&child.child, Child::Running(worker) if !worker.is_finished());
-            if running && !child.stop.load(Ordering::Acquire) {
-                if let Err(error) = spawn.parent_stopped(&child.name, child.run) {
-                    eprintln!(
-                        "Zooid {} run {:x}: recording that its node stopped it failed, so it \
-                         will not come back by itself: {error:#}",
-                        child.name, child.run
-                    );
-                }
-            }
-            child.cancel();
+            let _ = child.stop.set(Stop::Shutdown);
         }
     }
 
@@ -406,7 +391,7 @@ impl Children {
                         name: placement.name.clone(),
                         run,
                         declaration: placement.declaration,
-                        stop: Arc::new(AtomicBool::new(true)),
+                        stop: Arc::new(OnceLock::from(Stop::Cancelled)),
                         child: Child::NotStarted(why),
                         _owner: owner,
                     });
@@ -424,7 +409,7 @@ fn start_provider(
     spec: ChildSpec,
     unit: &str,
     delivery: Option<Arc<SpawnDelivery>>,
-) -> Result<(Arc<AtomicBool>, JoinHandle<Result<Reaped>>)> {
+) -> Result<(Arc<OnceLock<Stop>>, JoinHandle<Result<Reaped>>)> {
     ensure!(
         spec.unit == unit,
         "the committed child uses {} instead of {unit}",
@@ -455,7 +440,7 @@ fn start_provider(
     // write authority before we allow the command to cross that boundary.
     super::require_placement_write(spawn)?;
     let pid = process.id();
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(OnceLock::new());
     let stop_worker = stop.clone();
     let spawn = spawn.clone();
     let name = spec.name.clone();
@@ -501,8 +486,16 @@ fn start_provider(
                     Ok(())
                 },
                 || {
-                    if context_over.load(Ordering::Acquire) && !stop_worker.load(Ordering::Acquire)
-                    {
+                    if let Err(error) = spawn.parent_stopped(&spec.name, spec.run) {
+                        eprintln!(
+                            "Zooid {} run {:x}: recording shutdown failed, so it may not \
+                             come back by itself: {error:#}",
+                            spec.name, spec.run
+                        );
+                    }
+                },
+                || {
+                    if context_over.load(Ordering::Acquire) && stop_worker.get().is_none() {
                         spawn.outlived_input(&spec.name, spec.run)?;
                     }
                     Ok(())

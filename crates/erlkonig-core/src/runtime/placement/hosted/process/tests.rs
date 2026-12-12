@@ -37,6 +37,69 @@ fn recovery_cannot_take_a_run_between_commit_and_scope_admission() -> Result<()>
     Ok(())
 }
 
+// Exercise the real child and stdin, substituting only the scope's
+// counters and kill file so the exit ordering is deterministic in CI.
+#[test]
+fn shutdown_records_only_a_live_child_before_closing_its_input() -> Result<()> {
+    for (already_exited, first) in [
+        (true, Stop::Shutdown),
+        (false, Stop::Cancelled),
+        (false, Stop::Shutdown),
+    ] {
+        let mut child = Command::new(if already_exited {
+            "/bin/false"
+        } else {
+            "/bin/cat"
+        })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+        if already_exited {
+            // The thread still has scope cleanup and a feeder join ahead.
+            assert!(!child.wait()?.success());
+        }
+        let (lease, _peer) = UnixStream::pair()?;
+        let mut events = tempfile::tempfile()?;
+        events.write_all(b"populated 0\n")?;
+        let mut memory_events = tempfile::tempfile()?;
+        memory_events.write_all(b"oom_kill 0\n")?;
+        let process = Process {
+            child,
+            lease,
+            kill: tempfile::tempfile()?,
+            events,
+            memory_events,
+        };
+        let stop = OnceLock::from(first);
+        // Neither the shutdown request nor finish's final cancellation
+        // may replace the first reason.
+        let _ = stop.set(Stop::Shutdown);
+        let _ = stop.set(Stop::Cancelled);
+        let expected = !already_exited && first == Stop::Shutdown;
+        let recorded = AtomicBool::new(false);
+        let reaped = supervise(
+            process,
+            &stop,
+            Duration::from_secs(2),
+            |_, fence| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !fence.load(Ordering::Acquire) {
+                    ensure!(Instant::now() < deadline, "input never fenced");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(recorded.load(Ordering::Acquire), expected);
+                Ok(())
+            },
+            || assert!(!recorded.swap(true, Ordering::Release)),
+            || panic!("child should exit without a signal"),
+        )?;
+        assert!(reaped.input_problem.is_none());
+        assert_eq!(reaped.status.success(), !already_exited);
+        assert_eq!(recorded.load(Ordering::Acquire), expected);
+    }
+    Ok(())
+}
+
 fn fixture(root: &Path) -> Result<Process> {
     static SERIAL: AtomicU32 = AtomicU32::new(0);
     let scope = format!(
@@ -190,7 +253,7 @@ fn producer_closes_input_before_orderly_wait() -> Result<()> {
         Ok(())
     })?;
     process.start()?;
-    let stop = AtomicBool::new(false);
+    let stop = OnceLock::new();
     let reaped = supervise(
         process,
         &stop,
@@ -199,6 +262,7 @@ fn producer_closes_input_before_orderly_wait() -> Result<()> {
             pipe.write_all(b"prompt\n")?;
             Ok(())
         },
+        || panic!("no shutdown requested"),
         || panic!("the provider closed at EOF"),
     )?;
     assert!(reaped.status.success());
@@ -377,7 +441,7 @@ fn owner_stop_joins_an_idle_producer_before_settlement() -> Result<()> {
         Ok(())
     })?;
     process.start()?;
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(OnceLock::new());
     let gave_up_input = Arc::new(AtomicBool::new(false));
     let stop_worker = stop.clone();
     let closed = gave_up_input.clone();
@@ -395,11 +459,12 @@ fn owner_stop_joins_an_idle_producer_before_settlement() -> Result<()> {
                 closed.store(true, Ordering::Release);
                 Ok(())
             },
+            || panic!("ordinary cancellation"),
             || panic!("the provider accepted EOF"),
         )
     });
     let ready = waiting.recv_timeout(Duration::from_secs(5));
-    stop.store(true, Ordering::Release);
+    let _ = stop.set(Stop::Cancelled);
     let end = worker
         .join()
         .map_err(|_| anyhow::anyhow!("scope worker panicked"))??;
@@ -430,9 +495,10 @@ fn outlived_input_is_recorded_before_terminating_the_child() -> Result<()> {
     process.start()?;
     let reaped = supervise(
         process,
-        &AtomicBool::new(false),
+        &OnceLock::new(),
         Duration::from_millis(300),
         |_, _| Ok(()),
+        || panic!("input ended without a shutdown request"),
         || Ok(fs::write(&note, b"input closed")?),
     )?;
     assert_eq!(reaped.status.code(), Some(42));

@@ -10,7 +10,10 @@ use std::{
     },
     path::Path,
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -245,13 +248,20 @@ pub(super) struct Reaped {
     pub input_problem: Option<anyhow::Error>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stop {
+    Cancelled,
+    Shutdown,
+}
+
 /// The producer owns its presentation state. This loop only drives its pipe
 /// and closes that pipe before waiting for a successor or settling the run.
 pub(super) fn supervise(
     mut process: Process,
-    stop: &AtomicBool,
+    stop: &OnceLock<Stop>,
     grace: Duration,
     feed: impl FnOnce(&mut dyn Write, &AtomicBool) -> Result<()> + Send,
+    record_shutdown: impl Fn(),
     before_terminate: impl Fn() -> Result<()>,
 ) -> Result<Reaped> {
     let fence = AtomicBool::new(false);
@@ -269,15 +279,21 @@ pub(super) fn supervise(
         let mut termination_note_error = None;
         let observed = (|| {
             loop {
+                // Sample the request first. A shutdown arriving during
+                // cleanup must never turn an observed exit into a restart.
+                let request = stop.get().copied();
                 if process.try_wait()?.is_some()
                     || force_at.is_some_and(|deadline| Instant::now() >= deadline)
                 {
                     return Ok::<_, anyhow::Error>(());
                 }
-                if interrupt_at.is_none()
-                    && (stop.load(Ordering::Acquire)
-                        || feeder.as_ref().is_some_and(|task| task.is_finished()))
-                {
+                let input_ended = feeder.as_ref().is_some_and(|task| task.is_finished());
+                if interrupt_at.is_none() && (request.is_some() || input_ended) {
+                    // A finished feeder already closed stdin. Only record
+                    // a host stop when we initiate the interruption.
+                    if request == Some(Stop::Shutdown) && !input_ended {
+                        record_shutdown();
+                    }
                     fence.store(true, Ordering::Release);
                     interrupt_at = Some(
                         Instant::now()
