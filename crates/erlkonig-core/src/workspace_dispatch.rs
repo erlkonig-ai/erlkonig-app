@@ -26,6 +26,7 @@ use crate::secret_entry::{
     EntryAnswer, EntryInput, EntryKind, EntryRequest, RequestedEntryField, SecretEntry,
 };
 use crate::local_import::{ImportAnswer, ImportRequest, LocalImport};
+use crate::tool_gate::ToolBoundaryGate;
 use crate::workspace::Workspace;
 
 mod message_preparation;
@@ -64,6 +65,7 @@ pub struct WorkspaceDispatch {
     secret_entry: Option<SecretEntry>,
     protected_access: Option<ProtectedAccessBridge>,
     local_import: Option<LocalImport>,
+    tool_gate: Option<ToolBoundaryGate>,
 }
 
 struct Owner {
@@ -138,6 +140,7 @@ impl WorkspaceDispatch {
             secret_entry: None,
             protected_access: None,
             local_import: None,
+            tool_gate: None,
         })
     }
 
@@ -201,6 +204,11 @@ impl WorkspaceDispatch {
 
     pub fn with_local_import(mut self, local_import: LocalImport) -> Self {
         self.local_import = Some(local_import);
+        self
+    }
+
+    pub fn with_tool_gate(mut self, tool_gate: ToolBoundaryGate) -> Self {
+        self.tool_gate = Some(tool_gate);
         self
     }
 
@@ -318,10 +326,22 @@ impl Faculty for WorkspaceDispatch {
     fn prepare_host_input(&self, name: &str, arguments: Bytes) -> Result<Option<mcp::HostInput<'_>>> {
         if name != "habit_add" { return Ok(None); }
         let selected: SelectedArguments = mcp::decode_arguments(arguments)?;
-        let Some(add) = faculties::habits::mcp::ScriptPath::from_arguments(selected.arguments)? else {
+        let Some(add) =
+            faculties::habits::mcp::ScriptPath::from_arguments(selected.arguments.clone())?
+        else {
             return Ok(None);
         };
         let workspace = self.resolve_workspace(selected.workspace)?;
+        if let Some(gate) = &self.tool_gate {
+            // Checked before taking any workspace owner/store lease so a paused
+            // effectful call never holds the pile lock while awaiting Tier-2 review.
+            gate.check_boundary(
+                workspace.id,
+                &workspace.label,
+                name,
+                selected.arguments.as_ref(),
+            )?;
+        }
         self.verify_signer()?;
         if !workspace.routes.contains_key(&faculties::schemas::habit::DEFAULT_SCOPE_ID) {
             return Err(mcp::invalid_arguments("workspace collection role habit is unconfigured"));
@@ -396,6 +416,16 @@ impl Faculty for WorkspaceDispatch {
             } else { error }
         })?;
         let workspace = self.resolve_workspace(selected.workspace)?;
+        if let Some(gate) = &self.tool_gate {
+            // Checked before taking any workspace owner/store lease so a paused
+            // effectful call never holds the pile lock while awaiting Tier-2 review.
+            gate.check_boundary(
+                workspace.id,
+                &workspace.label,
+                name,
+                selected.arguments.as_ref(),
+            )?;
+        }
         if (name == ENTER_LOCAL.name
             || name == FULFIL_REQUEST_LOCAL.name
             || name == IMPORT_LOCAL.name)
