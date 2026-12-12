@@ -14,7 +14,7 @@
 //! at all. At the run's end, before its fence, the node retires the
 //! profile; only a successor's own bind resumes it, so a dead run's grant
 //! is never active.
-use super::delivery_policy::{GRANT_LOCK, POLICY, PROFILES, Provisioned};
+use super::delivery_policy::{ADAPTER_SWITCH, GRANT_LOCK, POLICY, PROFILES, Provisioned};
 use super::parented_runs::{Issued, ParentedRuns, Rotation};
 use crate::{paths::ensure_private_dir, status::write_atomic};
 use anyhow::{Context, Result, bail, ensure};
@@ -282,10 +282,13 @@ impl SpawnDelivery {
             return Ok(None);
         };
         let policy: [u8; 32] = Sha256::digest(bytes).into();
-        if old.digest == policy || fs::read(dir.join(RECIPIENT_FILE))? != recipient {
-            return Ok(None);
+        match fs::read(dir.join(RECIPIENT_FILE)) {
+            Ok(saved) if saved == recipient => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
         }
-        let Some((binding, digest)) = old.prior_adapter()? else {
+        let Some((binding, digest, transition)) = old.prior_adapter(policy, recipient)? else {
             return Ok(None);
         };
         let mut hash = [0; 32];
@@ -298,9 +301,15 @@ impl SpawnDelivery {
             .data
             .join(ADAPTERS)
             .join(format!("{}.py", &digest[..32]));
-        next["adapter"] = serde_json::to_value(&adapter)?;
-        if Sha256::digest(serde_json::to_vec(next)?)[..] != old.digest {
-            return Ok(None);
+        if policy != old.digest {
+            next["adapter"] = serde_json::to_value(&adapter)?;
+            if Sha256::digest(serde_json::to_vec(next)?)[..] != old.digest {
+                return Ok(None);
+            }
+            // Persist the check before replacing the policy. Binding a
+            // successor changes the grant and invalidates this digest.
+            write_atomic(&dir.join(ADAPTER_SWITCH), &transition)?;
+            fs::File::open(dir)?.sync_all()?;
         }
         Ok(Some(Rotation {
             policy,
@@ -733,9 +742,6 @@ mod tests {
         assert_eq!(profile(&node, "fed-out").current().unwrap(), None);
     }
 
-    /// The successor's binding replaces its predecessor's and names it, so
-    /// the predecessor's unresolved deliveries are looked up; the
-    /// predecessor, fenced, binds nothing afterwards.
     #[test]
     fn only_a_tool_change_with_the_same_profile_and_recipient_carries_evidence() {
         for change in ["release", "recipient", "persona", "receipts"] {
@@ -772,9 +778,44 @@ mod tests {
             }
             delivery.end(name, next).unwrap();
             assert!(!delivery.issued().unwrap().contains_key(name));
+
+            // The owner stopped after provisioning, before publishing a grant.
+            // Its replacement knows only the profile on disk.
+            let retry = delivery_in(&node, Arc::default());
+            successor.run = *genid();
+            retry.provision(&successor).unwrap();
+            let proof = retry.issued().unwrap()[name].rotation.clone();
+            assert_eq!(
+                proof.map(|p| p.binding.id),
+                (change == "release").then_some(binding),
+                "{change}"
+            );
+            if change == "release" {
+                let dir = retry.profile(name);
+                let marker = dir.join(ADAPTER_SWITCH);
+                let original = fs::read(&marker).unwrap();
+                write_atomic(&marker, &[0; 32]).unwrap();
+                successor.run = *genid();
+                retry.provision(&successor).unwrap();
+                assert!(retry.issued().unwrap()[name].rotation.is_none());
+
+                write_atomic(&marker, &original).unwrap();
+                successor.run = *genid();
+                retry.provision(&successor).unwrap();
+                handoff.open(successor.run, 0).unwrap();
+                retry.bind(name, successor.run, "second").unwrap();
+                retry.end(name, successor.run).unwrap();
+                handoff.close(successor.run).unwrap();
+                successor.run = *genid();
+                retry.provision(&successor).unwrap();
+                assert!(retry.issued().unwrap()[name].rotation.is_none());
+            }
         }
     }
 
+    /// The successor's binding replaces its predecessor's and names it, so
+    /// the predecessor's unresolved deliveries are looked up; the
+    /// predecessor, fenced, binds nothing afterwards.
     #[test]
     fn a_successor_replaces_its_fenced_predecessor() {
         let node = node();
@@ -1742,6 +1783,15 @@ print(json.dumps(answer))
             assert!(ledger.unresolved().unwrap().is_empty());
         }
 
+        if rotate {
+            // A failed launch wrote the new policy but never bound. The
+            // next attempt must still use the original adapter for lookup.
+            let abandoned = *genid();
+            successor.run = abandoned;
+            delivery.provision(&successor).unwrap();
+            delivery.end(NAME, abandoned).unwrap();
+            successor.run = next;
+        }
         // The successor binds; its owner is offered the same news anew.
         delivery.provision(&successor).unwrap();
         handoff.open(next, 0).unwrap();

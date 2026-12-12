@@ -176,8 +176,12 @@ remain pinned. Keep both releases installed through handover. When only
 the generated adapter path changes, the successor can look up the prior
 binding's held offer through the original adapter. The node checks its
 digest before and after the call and at settlement. A missing or changed
-adapter leaves the claim held. This permission ends with the successor
-run and does not change the stored grant format.
+adapter leaves the claim held. Before replacing the policy the node saves
+a digest of the old grant, new policy and unchanged recipient in the
+private profile. If the owner stops before binding, an identical retry
+can verify the switch. Publishing the next grant invalidates the digest.
+Lookup permission ends with the bound successor run. The stored grant
+format stays unchanged.
 
 The optional `trusted_habit_root` authorizes evaluation of the existing
 Habit collection by its exact 64-character lowercase hex handle. Only set it

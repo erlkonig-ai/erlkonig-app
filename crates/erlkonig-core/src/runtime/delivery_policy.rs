@@ -18,6 +18,8 @@ use triblespace::core::id::{Id, genid};
 
 pub(super) const POLICY: &str = "delivery-policy.json";
 pub(super) const GRANT: &str = "delivery-grant.json";
+#[cfg(target_os = "linux")]
+pub(super) const ADAPTER_SWITCH: &str = "pending-adapter.sha256";
 /// The grant's lock: its writers hold it exclusively, dispatch shared.
 pub(super) const GRANT_LOCK: &str = "delivery-grant.lock";
 pub(super) const PROFILES: &str = "delivery-profiles";
@@ -361,15 +363,20 @@ impl Provisioned {
         Ok(Some(self.identity(g)?))
     }
 
-    /// The last grant, including when retired. This may authorize only
-    /// lookup against its own immutable shim. The caller checks that the
-    /// replacement policy differs only in its generated shim path.
+    /// The grant can outlast the policy that authorized it if the owner
+    /// stops between provisioning a new adapter and binding the child.
+    /// A retry must match the exact transition the first attempt checked.
+    /// The grant itself is unchanged, so a rollback can still read it.
     #[cfg(target_os = "linux")]
-    pub(super) fn prior_adapter(&self) -> Result<Option<(Binding, String)>> {
+    pub(super) fn prior_adapter(
+        &self,
+        next: [u8; 32],
+        recipient: &[u8],
+    ) -> Result<Option<(Binding, String, [u8; 32])>> {
         let Some(old) = self.saved_grant()? else {
             return Ok(None);
         };
-        if !self.parented || !self.authorized(&old)? {
+        if !self.parented {
             return Ok(None);
         }
         let Some(proof) = &old.spawn else {
@@ -378,8 +385,34 @@ impl Provisioned {
         if proof.profile_dir != self.dir {
             return Ok(None);
         }
+        let retry = self.digest == next;
+        if self.authorized(&old)? {
+            if retry {
+                return Ok(None); // Ordinary launch with unchanged policy.
+            }
+        } else if !retry {
+            return Ok(None);
+        }
+        let transition: [u8; 32] = Sha256::new()
+            .chain_update(next)
+            .chain_update(Sha256::digest(serde_json::to_vec(&old)?))
+            .chain_update(recipient)
+            .finalize()
+            .into();
+        if retry {
+            let path = self.dir.join(ADAPTER_SWITCH);
+            if !present(&path)?
+                || LocalFile::open(&path)?
+                    .require_private()?
+                    .read(32)?
+                    .as_slice()
+                    != transition
+            {
+                return Ok(None);
+            }
+        }
         let digest = proof.adapter_sha256.clone();
-        Ok(Some((self.identity(old)?.into(), digest)))
+        Ok(Some((self.identity(old)?.into(), digest, transition)))
     }
 
     pub(super) fn adapter_authority(
