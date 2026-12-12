@@ -292,7 +292,7 @@ pub(super) fn run(
             }
         }
         #[cfg(target_os = "linux")]
-        hosted_children.cancel();
+        hosted_children.stop_for_shutdown(&hosted_spawn);
         #[cfg(feature = "embedded-drive")]
         let residents_result = residents.finish();
         #[cfg(target_os = "linux")]
