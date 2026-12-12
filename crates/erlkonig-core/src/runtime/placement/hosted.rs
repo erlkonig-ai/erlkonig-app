@@ -458,7 +458,7 @@ fn start_provider(
                         )?,
                         None => spawn.feed_until(&request, pipe, fence)?,
                     };
-                    context_over.store(matches!(end, FeedEnd::ContextOver), Ordering::Release);
+                    context_over.store(records_outlived_input(end), Ordering::Release);
                     Ok(())
                 },
                 || {
@@ -486,6 +486,24 @@ fn start_provider(
             let _ = worker.join();
             Err(error).context("provider owner stopped before reporting startup")
         }
+    }
+}
+
+fn records_outlived_input(end: FeedEnd) -> bool {
+    matches!(end, FeedEnd::ContextOver | FeedEnd::TurnFailed)
+}
+
+#[cfg(test)]
+mod outlived_tests {
+    use super::*;
+
+    #[test]
+    fn turn_failed_and_context_over_record_outlived_input() {
+        assert!(records_outlived_input(FeedEnd::ContextOver));
+        assert!(records_outlived_input(FeedEnd::TurnFailed));
+        assert!(!records_outlived_input(FeedEnd::Stopped));
+        assert!(!records_outlived_input(FeedEnd::Despawned));
+        assert!(!records_outlived_input(FeedEnd::AgentGone));
     }
 }
 
