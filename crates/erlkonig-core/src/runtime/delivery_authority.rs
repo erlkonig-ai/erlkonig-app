@@ -68,6 +68,36 @@ impl NodeDeliveryAuthority {
         self.parented.selects(policy)
     }
 
+    /// Only the run that replaced this exact grant may look up its offers.
+    pub(super) fn rotation(
+        &self,
+        policy: &Provisioned,
+        binding: &Binding,
+    ) -> Result<Option<super::parented_runs::Rotation>> {
+        if !policy.parented {
+            return Ok(None);
+        }
+        let name = policy
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("missing parented profile name")?;
+        let issued = self.parented.issued()?;
+        let Some(issued) = issued.get(name) else {
+            return Ok(None);
+        };
+        Ok(issued
+            .rotation
+            .as_ref()
+            .filter(|old| {
+                old.policy == policy.digest
+                    && Some(issued.run) == binding.run
+                    && Some(old.binding.id) == issued.predecessor
+                    && old.binding.id != binding.id
+            })
+            .cloned())
+    }
+
     pub(super) fn refresh_profiles(&self, policies: Vec<Arc<Provisioned>>) {
         if let Source::Provisioned(snapshot) = &self.launch {
             *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = policies;

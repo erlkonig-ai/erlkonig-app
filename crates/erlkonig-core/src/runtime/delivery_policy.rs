@@ -151,7 +151,7 @@ enum Replaces {
 pub(super) struct Provisioned {
     pub(super) provider: Provider,
     pub(super) dir: PathBuf,
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
     pub(super) workspace: Id,
     pub(super) persona: Id,
     pub(super) receipt_root: [u8; 32],
@@ -359,6 +359,27 @@ impl Provisioned {
             return Ok(None);
         }
         Ok(Some(self.identity(g)?))
+    }
+
+    /// The last grant, including when retired. This may authorize only
+    /// lookup against its own immutable shim. The caller checks that the
+    /// replacement policy differs only in its generated shim path.
+    #[cfg(target_os = "linux")]
+    pub(super) fn prior_adapter(&self) -> Result<Option<(Binding, String)>> {
+        let Some(old) = self.saved_grant()? else {
+            return Ok(None);
+        };
+        if !self.parented || !self.authorized(&old)? {
+            return Ok(None);
+        }
+        let Some(proof) = &old.spawn else {
+            return Ok(None);
+        };
+        if proof.profile_dir != self.dir {
+            return Ok(None);
+        }
+        let digest = proof.adapter_sha256.clone();
+        Ok(Some((self.identity(old)?.into(), digest)))
     }
 
     pub(super) fn adapter_authority(

@@ -169,6 +169,16 @@ resolve predecessor offers. The node only calls `deliver` and `lookup`.
 Only a committed run that still holds custody can select its profile. An
 ended run's profile stays retired until its successor binds.
 
+Each node-hosted launch resolves `zooid` once for both the inbox hook and
+the delivery adapter. With the default search path, switching the active
+release affects the next launch. Explicitly provisioned tool directories
+remain pinned. Keep both releases installed through handover. When only
+the generated adapter path changes, the successor can look up the prior
+binding's held offer through the original adapter. The node checks its
+digest before and after the call and at settlement. A missing or changed
+adapter leaves the claim held. This permission ends with the successor
+run and does not change the stored grant format.
+
 The optional `trusted_habit_root` authorizes evaluation of the existing
 Habit collection by its exact 64-character lowercase hex handle. Only set it
 when the operator grants this node process authority to execute conditions

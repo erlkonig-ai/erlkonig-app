@@ -133,6 +133,29 @@ impl PlacementExecutor {
         })
     }
 
+    fn spawn(&self, storage: Storage, launch: LaunchConfig) -> Spawn {
+        let spawn = Spawn::new(storage, launch).with_launcher(self.launcher.clone());
+        #[cfg(test)]
+        let spawn = match &self.renderer {
+            Some(renderer) => spawn.with_renderer(renderer.clone()),
+            None => spawn,
+        };
+        spawn
+    }
+
+    /// Take one snapshot for the launch script (including its inbox hook)
+    /// and the adapter. An explicit with_tools selection is already absolute.
+    #[cfg(target_os = "linux")]
+    fn hosted_launch(&self) -> Result<LaunchConfig> {
+        let mut launch = self.launch.clone();
+        launch.parent_owned = true;
+        launch.spawn = super::spawn_delivery::resolve_tool(&launch.spawn, &launch.path)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("the zooid path is not UTF-8"))?;
+        Ok(launch)
+    }
+
     fn open(&self, node: &SharedNode, binding: &NodeBinding) -> Result<Storage> {
         let signer = VerifyingKey::from_bytes(&binding.signer)?;
         let workspace = with_node(node, |node| {
@@ -168,22 +191,15 @@ pub(super) fn run(
     let result = (|| {
         let signer = VerifyingKey::from_bytes(&binding.signer)?;
         let storage = provision.open(&node, &binding)?;
-        let make_spawn = |launch| {
-            let spawn =
-                Spawn::new(storage.clone(), launch).with_launcher(provision.launcher.clone());
-            #[cfg(test)]
-            let spawn = match &provision.renderer {
-                Some(renderer) => spawn.with_renderer(renderer.clone()),
-                None => spawn,
-            };
-            spawn
-        };
-        let spawn = make_spawn(provision.launch.clone());
+        let spawn = provision.spawn(storage.clone(), provision.launch.clone());
         #[cfg(target_os = "linux")]
-        let hosted_spawn = make_spawn(LaunchConfig {
-            parent_owned: true,
-            ..provision.launch.clone()
-        });
+        let hosted_spawn = provision.spawn(
+            storage,
+            LaunchConfig {
+                parent_owned: true,
+                ..provision.launch.clone()
+            },
+        );
         let mut last_problem = None;
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops);
@@ -192,16 +208,11 @@ pub(super) fn run(
             hosted::Children::with_delivery(delivery.and_then(|(data, parented)| {
                 let made = (|| -> Result<_> {
                     let (node, workspace) = (node.clone(), provision.workspace);
-                    let zooid = super::spawn_delivery::resolve_tool(
-                        &provision.launch.spawn,
-                        &provision.launch.path,
-                    )?;
                     Ok(std::sync::Arc::new(
                         super::spawn_delivery::SpawnDelivery::new(
                             &data,
                             binding.signer,
                             workspace,
-                            &zooid,
                             &provision.launch.state_dir,
                             Box::new(move || {
                                 let workspace =
@@ -434,7 +445,7 @@ fn observe(
         let result = if placement.launch.provider.unwrap_or(provision.provider) == Provider::Local {
             spawn.realise(&request)
         } else {
-            children.realise(parent, &provision.launch, host, placement, request)
+            children.realise(parent, provision, host, placement, request)
         };
         #[cfg(not(target_os = "linux"))]
         let result = spawn.realise(&request);

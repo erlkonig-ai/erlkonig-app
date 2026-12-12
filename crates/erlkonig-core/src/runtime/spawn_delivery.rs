@@ -15,7 +15,7 @@
 //! profile; only a successor's own bind resumes it, so a dead run's grant
 //! is never active.
 use super::delivery_policy::{GRANT_LOCK, POLICY, PROFILES, Provisioned};
-use super::parented_runs::{Issued, ParentedRuns};
+use super::parented_runs::{Issued, ParentedRuns, Rotation};
 use crate::{paths::ensure_private_dir, status::write_atomic};
 use anyhow::{Context, Result, bail, ensure};
 use faculties::spawn::Provider;
@@ -31,7 +31,6 @@ use std::{
 };
 use triblespace::core::id::Id;
 
-/// Where the node keeps the adapter shims it wrote, by content.
 const ADAPTERS: &str = "spawn-agy-adapters";
 /// A profile's own pause: its bound run ended. Only a successor's bind
 /// lifts it.
@@ -51,7 +50,6 @@ pub(super) struct SpawnDelivery {
     data: PathBuf,
     signer: [u8; 32],
     workspace: Id,
-    zooid: PathBuf,
     state_dir: PathBuf,
     receipt_root: ReceiptRoot,
 }
@@ -119,6 +117,8 @@ fn grant_lock(dir: &Path) -> Result<fs::File> {
 
 /// A committed child the node provisions for.
 pub(super) struct Child<'a> {
+    /// Absolute executable already selected for this run’s inbox hook.
+    pub(super) zooid: &'a Path,
     pub(super) name: &'a str,
     /// The committed run: its bind compares against the binding current
     /// when it was committed.
@@ -135,13 +135,12 @@ impl SpawnDelivery {
         data: &Path,
         signer: [u8; 32],
         workspace: Id,
-        zooid: &Path,
         state_dir: &Path,
         receipt_root: ReceiptRoot,
         runs: Arc<ParentedRuns>,
     ) -> Result<Self> {
         ensure!(
-            data.is_absolute() && zooid.is_absolute() && state_dir.is_absolute(),
+            data.is_absolute() && state_dir.is_absolute(),
             "node-owned delivery needs absolute paths"
         );
         runs.serve(state_dir)?;
@@ -150,8 +149,6 @@ impl SpawnDelivery {
             data: data.to_owned(),
             signer,
             workspace,
-            zooid: fs::canonicalize(zooid)
-                .with_context(|| format!("resolve {}", zooid.display()))?,
             state_dir: state_dir.to_owned(),
             receipt_root,
         })
@@ -168,8 +165,12 @@ impl SpawnDelivery {
     /// The adapter shim: it execs this node's own `zooid delivery-adapter`,
     /// passing arguments, input and output unchanged. Kept by content and
     /// written once, so its SHA-256, recorded on each grant, names it.
-    fn adapter(&self) -> Result<PathBuf> {
-        let zooid = self.zooid.to_str().context("the zooid path is not UTF-8")?;
+    fn adapter(&self, zooid: &Path) -> Result<PathBuf> {
+        ensure!(
+            zooid.is_absolute(),
+            "the launch needs an absolute zooid path"
+        );
+        let zooid = zooid.to_str().context("the zooid path is not UTF-8")?;
         let text = format!(
             "# Trusted adapter for the node's spawn-agy delivery profiles: the\n\
              # node's own zooid's delivery-adapter, arguments and streams unchanged.\n\
@@ -229,7 +230,7 @@ impl SpawnDelivery {
         ensure_private_dir(&dir)?;
         let owner = self.data.join("orient");
         ensure_private_dir(&owner)?;
-        let policy = serde_json::to_vec(&serde_json::json!({
+        let mut policy = serde_json::json!({
             "provider": "spawn",
             "expected_signer": hex::encode(self.signer),
             "workspace": format!("{:x}", self.workspace),
@@ -237,10 +238,13 @@ impl SpawnDelivery {
             "receipt_root": hex::encode(receipt_root),
             "owner_dir": owner,
             "pause_files": [self.data.join(PAUSED), dir.join(RETIRED)],
-            "adapter": self.adapter()?,
+            "adapter": self.adapter(child.zooid)?,
             "parented": true,
-        }))?;
-        for (file, bytes) in [(POLICY, policy), (RECIPIENT_FILE, recipient)] {
+        });
+        let _lock = grant_lock(&dir)?;
+        let bytes = serde_json::to_vec(&policy)?;
+        let rotation = self.rotation(&dir, &mut policy, &bytes, &recipient)?;
+        for (file, bytes) in [(POLICY, bytes), (RECIPIENT_FILE, recipient)] {
             let path = dir.join(file);
             // The same policy keeps its digest, so its grant stays authorized.
             match fs::read(&path) {
@@ -253,16 +257,57 @@ impl SpawnDelivery {
         }
         let policy = Provisioned::load(&dir, Some(self.signer))?
             .context("the provisioned delivery profile does not load")?;
-        let _lock = grant_lock(&dir)?;
         let predecessor = policy.saved_binding()?;
         self.issued()?.insert(
             child.name.to_owned(),
             Issued {
                 run: child.run,
                 predecessor,
+                rotation,
             },
         );
         Ok(dir)
+    }
+
+    /// Under the grant lock, before replacing the old policy. Neither a
+    /// provider change nor an unrelated policy edit grants this exception.
+    fn rotation(
+        &self,
+        dir: &Path,
+        next: &mut serde_json::Value,
+        bytes: &[u8],
+        recipient: &[u8],
+    ) -> Result<Option<Rotation>> {
+        let Some(old) = Provisioned::load(dir, None)? else {
+            return Ok(None);
+        };
+        let policy: [u8; 32] = Sha256::digest(bytes).into();
+        if old.digest == policy || fs::read(dir.join(RECIPIENT_FILE))? != recipient {
+            return Ok(None);
+        }
+        let Some((binding, digest)) = old.prior_adapter()? else {
+            return Ok(None);
+        };
+        let mut hash = [0; 32];
+        hex::decode_to_slice(&digest, &mut hash)?;
+        ensure!(
+            hex::encode(hash) == digest,
+            "invalid previous adapter digest"
+        );
+        let adapter = self
+            .data
+            .join(ADAPTERS)
+            .join(format!("{}.py", &digest[..32]));
+        next["adapter"] = serde_json::to_value(&adapter)?;
+        if Sha256::digest(serde_json::to_vec(next)?)[..] != old.digest {
+            return Ok(None);
+        }
+        Ok(Some(Rotation {
+            policy,
+            binding,
+            adapter,
+            digest,
+        }))
     }
 
     /// Bind run `run` of `name` to `conversation`, as its claimed feeder
@@ -287,10 +332,11 @@ impl SpawnDelivery {
         let Issued {
             run: committed,
             predecessor,
+            ..
         } = self
             .issued()?
             .get(name)
-            .copied()
+            .cloned()
             .with_context(|| format!("no run of {name} is committed here; nothing is bound"))?;
         ensure!(
             committed == run,
@@ -399,7 +445,6 @@ mod tests {
             &node.data,
             node.signer,
             node.workspace,
-            &node.zooid,
             &node.state,
             Box::new(|| Ok([7; 32])),
             runs,
@@ -416,6 +461,7 @@ mod tests {
 
     fn child<'a>(node: &'a Node, name: &'a str, run: Id) -> Child<'a> {
         Child {
+            zooid: &node.zooid,
             name,
             run,
             persona: node.persona,
@@ -436,6 +482,7 @@ mod tests {
         let projects = node.home.parent().unwrap().join("claude-projects");
         let name = "fed-claude";
         let child = |run| Child {
+            zooid: &node.zooid,
             name,
             run,
             persona: node.persona,
@@ -487,6 +534,7 @@ mod tests {
         let conversation = "11111111-2222-4333-8444-555555555555";
         let dir = delivery
             .provision(&Child {
+                zooid: &node.zooid,
                 name,
                 run,
                 persona: node.persona,
@@ -688,6 +736,45 @@ mod tests {
     /// The successor's binding replaces its predecessor's and names it, so
     /// the predecessor's unresolved deliveries are looked up; the
     /// predecessor, fenced, binds nothing afterwards.
+    #[test]
+    fn only_a_tool_change_with_the_same_profile_and_recipient_carries_evidence() {
+        for change in ["release", "recipient", "persona", "receipts"] {
+            let node = node();
+            let mut delivery = delivery(&node);
+            let name = "fed-switch";
+            let (first, next) = (*genid(), *genid());
+            let handoff = Handoff::new(&node.state, name);
+            delivery.provision(&child(&node, name, first)).unwrap();
+            handoff.open(first, 0).unwrap();
+            let binding = delivery.bind(name, first, "first").unwrap();
+            let prior = profile(&node, name).adapter.unwrap();
+            delivery.end(name, first).unwrap();
+            handoff.close(first).unwrap();
+
+            let tool = node.zooid.with_file_name("new-zooid");
+            let home = node.home.with_file_name("other");
+            let mut successor = child(&node, name, next);
+            successor.zooid = &tool;
+            match change {
+                "recipient" => successor.transcript_root = &home,
+                "persona" => successor.persona = *genid(),
+                "receipts" => delivery.receipt_root = Box::new(|| Ok([8; 32])),
+                _ => {}
+            }
+            delivery.provision(&successor).unwrap();
+            let issued = delivery.issued().unwrap()[name].clone();
+            assert_eq!(issued.rotation.is_some(), change == "release", "{change}");
+            if let Some(old) = issued.rotation {
+                assert_eq!(old.binding.id, binding);
+                assert_eq!(old.binding.run, Some(first));
+                assert_eq!(old.adapter, prior);
+                assert_ne!(profile(&node, name).adapter.unwrap(), prior);
+            }
+            delivery.end(name, next).unwrap();
+            assert!(!delivery.issued().unwrap().contains_key(name));
+        }
+    }
+
     #[test]
     fn a_successor_replaces_its_fenced_predecessor() {
         let node = node();
@@ -1428,6 +1515,15 @@ mod tests {
     /// new delivery ID, presented once and settled as usual.
     #[test]
     fn a_refused_first_dispatch_is_withdrawn_and_its_news_reaches_the_successor_once() {
+        exercise_successor(false);
+    }
+
+    #[test]
+    fn only_the_original_adapter_can_withdraw_a_held_offer_after_a_release_switch() {
+        exercise_successor(true);
+    }
+
+    fn exercise_successor(rotate: bool) {
         use super::super::{
             codex_delivery,
             delivery_authority::{NodeDeliveryAuthority, Source},
@@ -1529,7 +1625,7 @@ action, request = sys.argv[2], json.load(sys.stdin)
 calls = control / "calls"
 before = calls.read_text().splitlines() if calls.exists() else []
 with calls.open("a") as log:
-    log.write(json.dumps(dict(action=action, delivery=request["delivery"],
+    log.write(json.dumps(dict(executable=sys.argv[0], action=action, delivery=request["delivery"],
         binding=request["binding"], report=request.get("report"),
         predecessor=request.get("predecessor"))) + "\n")
 answer = dict(delivery=request["delivery"], binding=request["binding"])
@@ -1541,7 +1637,9 @@ if action == "deliver" and not delivers:
         if time.time() > end:
             sys.exit(3)
         time.sleep(0.02)
-    answer.update(status="refused_before_prepare", turn=None)
+    answer.update(status="held" if (control / "rotate").exists() else "refused_before_prepare", turn=None)
+elif action == "lookup" and request.get("predecessor"):
+    answer.update(status="not_submitted", turn=None)
 elif action == "deliver":
     answer.update(status="accepted", turn="c-next:1")
 else:
@@ -1561,7 +1659,6 @@ print(json.dumps(answer))
             &layout.dir,
             binding.signer,
             workspace.id,
-            &zooid,
             &state,
             Box::new(move || Ok(receipts)),
             runs.clone(),
@@ -1575,6 +1672,7 @@ print(json.dumps(answer))
         );
         let home = root.join("home").join("agy");
         let child = |run| Child {
+            zooid: &zooid,
             name: NAME,
             run,
             persona,
@@ -1601,6 +1699,9 @@ print(json.dumps(answer))
             }
         };
 
+        if rotate {
+            fs::write(control.join("rotate"), []).unwrap();
+        }
         // The run binds, and its binding's owner offers the news.
         let handoff = Handoff::new(&state, NAME);
         let (run, next) = (*genid(), *genid());
@@ -1622,31 +1723,47 @@ print(json.dumps(answer))
             fs::write(control.join("fenced"), []).unwrap();
             owner.join().unwrap()
         });
-        ended.expect("the owner stopped only on the acceptance it dropped");
+        if rotate {
+            assert!(ended.is_err(), "the original claim is held");
+        } else {
+            ended.expect("the owner stopped only on the acceptance it dropped");
+        }
         delivery.end(NAME, run).unwrap();
         let refused = Id::from_hex(&fs::read_to_string(control.join("in-call")).unwrap()).unwrap();
         let ledger =
             DeliveryLedger::open(&policy.owner_dir, &layout.default_pile(), persona).unwrap();
-        let withdrawn = ledger.get(refused).unwrap().unwrap();
-        assert_eq!(withdrawn.state, DeliveryState::Withdrawn);
-        assert_eq!(withdrawn.binding, first, "under its own binding");
-        assert!(
-            withdrawn
-                .withdrawal
-                .as_deref()
-                .is_some_and(|why| why.contains("refused_before_prepare")),
-            "{withdrawn:?}"
-        );
-        assert!(ledger.unresolved().unwrap().is_empty());
+        let next_tool = tools.join("next-zooid");
+        let mut successor = child(next);
+        if rotate {
+            assert_eq!(ledger.unresolved().unwrap().len(), 1);
+            fs::copy(&zooid, &next_tool).unwrap();
+            successor.zooid = &next_tool;
+        } else {
+            assert!(ledger.unresolved().unwrap().is_empty());
+        }
 
         // The successor binds; its owner is offered the same news anew.
-        delivery.provision(&child(next)).unwrap();
+        delivery.provision(&successor).unwrap();
         handoff.open(next, 0).unwrap();
         let new = delivery.bind(NAME, next, "c-next").unwrap();
         let policy = Arc::new(load());
         authority.refresh_profiles(vec![policy.clone()]);
         let second = Binding::from(policy.current().unwrap().unwrap());
         assert_eq!(second.id, new);
+        if rotate {
+            // A changed original shim cannot settle the old offer. No
+            // substitute adapter gets to try it, and there is no redelivery.
+            let previous = authority.rotation(&policy, &second).unwrap().unwrap();
+            let original = fs::read(&previous.adapter).unwrap();
+            fs::write(&previous.adapter, b"# changed").unwrap();
+            let error =
+                codex_delivery::run_binding(&authority, &policy, &second, OwnerCancel::new())
+                    .unwrap_err();
+            assert!(format!("{error:#}").contains("predecessor adapter changed"));
+            assert_eq!(calls().len(), 1);
+            assert_eq!(ledger.unresolved().unwrap().len(), 1);
+            fs::write(&previous.adapter, original).unwrap();
+        }
         let cancel = OwnerCancel::new();
         let settled = |ledger: &DeliveryLedger| {
             ledger
@@ -1670,12 +1787,29 @@ print(json.dumps(answer))
         });
         ended.expect("the successor's owner stops cleanly");
 
+        let withdrawn = ledger.get(refused).unwrap().unwrap();
+        assert_eq!(withdrawn.state, DeliveryState::Withdrawn);
+        assert_eq!(withdrawn.binding, first, "under its own binding");
+        let reason = withdrawn.withdrawal.as_deref().unwrap();
         let calls = calls();
+        if rotate {
+            let previous = authority.rotation(&policy, &second).unwrap().unwrap();
+            assert!(reason.contains(&previous.digest), "{reason}");
+            let lookups: Vec<_> = calls.iter().filter(|c| c["action"] == "lookup").collect();
+            assert_eq!(lookups.len(), 1);
+            assert_eq!(lookups[0]["executable"], zooid.to_str().unwrap());
+            assert_eq!(lookups[0]["predecessor"], true);
+            assert_eq!(lookups[0]["binding"], format!("{old:x}"));
+            assert_eq!(lookups[0]["delivery"], format!("{refused:x}"));
+        } else {
+            assert!(reason.contains("refused_before_prepare"), "{reason}");
+        }
         let delivers: Vec<_> = calls.iter().filter(|c| c["action"] == "deliver").collect();
         assert_eq!(delivers.len(), 2, "one Deliver per offer: {calls:#?}");
         assert_eq!(delivers[0]["delivery"], format!("{refused:x}"));
         assert_eq!(delivers[0]["binding"], format!("{old:x}"));
         assert_eq!(delivers[1]["binding"], format!("{new:x}"));
+        assert_eq!(delivers[1]["executable"], successor.zooid.to_str().unwrap());
         assert_ne!(
             delivers[1]["delivery"], delivers[0]["delivery"],
             "a new delivery ID"

@@ -18,10 +18,22 @@ use triblespace::core::id::Id;
 use super::{delivery_authority::DeliveryIdentity, delivery_policy::Provisioned};
 
 /// A run the node committed, and the binding saved at its commit.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Issued {
     pub(super) run: Id,
     pub(super) predecessor: Option<Id>,
+    pub(super) rotation: Option<Rotation>,
+}
+
+/// A lookup-only proof for the lifetime of a single committed successor.
+/// Kept with the run that may use it, never in the persistent grant (older
+/// owners must still be able to read a grant after a rollback).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Rotation {
+    pub(super) policy: [u8; 32],
+    pub(super) binding: faculties::mcp::delivery::Binding,
+    pub(super) adapter: PathBuf,
+    pub(super) digest: String,
 }
 
 /// Each parented child's committed run, until it ends: at most one per

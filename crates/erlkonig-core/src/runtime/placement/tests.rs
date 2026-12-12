@@ -57,12 +57,44 @@ fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() ->
     std::fs::remove_file(&alias)?;
     symlink(temp.path().join("different-generation"), &alias)?;
     assert_eq!(Path::new(&provision.launch.spawn), generation.join("zooid"));
+    #[cfg(target_os = "linux")]
+    assert_eq!(provision.hosted_launch()?.spawn, provision.launch.spawn);
     assert_eq!(provision.launch.faculties, generation.join("faculties"));
     assert_eq!(
         Path::new(&provision.launch.secrets),
         generation.join("secrets")
     );
     assert_eq!(provision.launch.path.split(':').next(), generation.to_str());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn each_hosted_launch_pins_the_current_zooid_for_its_hook_and_shim() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let alias = root.join("current");
+    let mut launch = LaunchConfig::under_home(&root);
+    launch.spawn = "zooid".into();
+    launch.path = alias.display().to_string();
+    let provision = PlacementExecutor::new(*genid(), root.clone(), Provider::Agy, launch)?;
+    for release in ["first", "second"] {
+        let dir = root.join(release);
+        std::fs::create_dir(&dir)?;
+        let tool = dir.join("zooid");
+        std::fs::write(&tool, "#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o700))?;
+    }
+    symlink(root.join("first"), &alias)?;
+    let first = provision.hosted_launch()?;
+    std::fs::remove_file(&alias)?;
+    symlink(root.join("second"), &alias)?;
+    let second = provision.hosted_launch()?;
+    assert_eq!(Path::new(&first.spawn), root.join("first/zooid"));
+    assert_eq!(Path::new(&second.spawn), root.join("second/zooid"));
+    assert!(first.parent_owned && second.parent_owned);
+    assert_eq!(provision.launch.spawn, "zooid");
     Ok(())
 }
 

@@ -250,11 +250,12 @@ impl Children {
     pub(super) fn realise(
         &mut self,
         spawn: &Spawn,
-        launch: &LaunchConfig,
+        provision: &super::PlacementExecutor,
         host: HostKey,
         placement: &Placement,
         request: RealiseRequest,
     ) -> Result<Realised> {
+        let launch = &provision.launch;
         let unit = scope(&request.name)?;
         let in_use = || {
             Ok(Realised::Refused(Refusal::AlreadyRunning {
@@ -272,6 +273,19 @@ impl Children {
         if !vacant(spawn, &request.name)? {
             return in_use();
         }
+        // A busy child keeps the binary selected at its commit. Resolve only
+        // after acquiring the launch lock and before rendering any scripts.
+        let pinned;
+        let (spawn, launch) = if self.delivery.is_some() {
+            let config = provision.hosted_launch()?;
+            pinned = (
+                provision.spawn(spawn.storage().clone(), config.clone()),
+                config,
+            );
+            (&pinned.0, &pinned.1)
+        } else {
+            (spawn, launch)
+        };
         let committed = match spawn.commit(&LaunchRequest::Realise(request))? {
             Commit::Refused(refusal @ Refusal::AlreadyRealised { .. }) => {
                 let view = spawn.show(&placement.name)?;
@@ -318,6 +332,7 @@ impl Children {
                         ),
                     };
                     delivery.provision(&spawn_delivery::Child {
+                        zooid: Path::new(&launch.spawn),
                         name: &launched.name,
                         run,
                         persona: launched.persona,

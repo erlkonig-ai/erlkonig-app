@@ -467,14 +467,42 @@ fn recover(
     Ok(())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct AdapterAuthority {
+    current: Option<String>,
+    predecessor: Option<Binding>,
+    previous: Option<(PathBuf, String)>,
+}
+
+impl AdapterAuthority {
+    fn load(
+        authority: &NodeDeliveryAuthority,
+        policy: &Provisioned,
+        binding: &Binding,
+    ) -> Result<Self> {
+        let (current, mut predecessor) = policy.adapter_authority(binding)?;
+        let previous = if let Some(old) = authority.rotation(policy, binding)? {
+            ensure!(predecessor.is_none(), "conflicting predecessor proofs");
+            predecessor = Some(old.binding);
+            Some((old.adapter, old.digest))
+        } else {
+            None
+        };
+        Ok(Self {
+            current,
+            predecessor,
+            previous,
+        })
+    }
+}
+
 struct Session<'a> {
     authority: &'a NodeDeliveryAuthority,
     policy: &'a Provisioned,
     binding: &'a Binding,
     ledger: &'a DeliveryLedger,
     adapter: &'a Adapter,
-    adapter_sha256: Option<String>,
-    predecessor: Option<Binding>,
+    proof: AdapterAuthority,
 }
 impl Session<'_> {
     fn authorized(&self) -> Result<()> {
@@ -489,14 +517,30 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn check_adapter(&self) -> Result<()> {
-        if let Some(expected) = &self.adapter_sha256 {
+    /// Only an old offer may consult its original generation. The adapter
+    /// receives the original IDs and cannot be selected for a fresh deliver.
+    fn checked_adapter(&self, binding: &Binding) -> Result<Adapter> {
+        let mut path = &self.adapter.path;
+        if let Some(expected) = &self.proof.current {
             ensure!(
                 adapter_digest(&self.adapter.path)? == *expected,
                 "Codex adapter identity changed; original claim remains held"
             );
         }
-        Ok(())
+        if self.proof.predecessor.as_ref() == Some(binding)
+            && let Some((original, digest)) = &self.proof.previous
+        {
+            ensure!(
+                adapter_digest(original)? == *digest,
+                "predecessor adapter changed; original claim remains held"
+            );
+            path = original;
+        }
+        Ok(Adapter {
+            path: path.clone(),
+            data_dir: self.adapter.data_dir.clone(),
+            cancel: self.adapter.cancel.clone(),
+        })
     }
 
     fn call(
@@ -513,25 +557,23 @@ impl Session<'_> {
             .then(|| self.grant_lock(deadline))
             .transpose()?;
         self.authorized()?;
-        self.check_adapter()?;
+        let adapter = self.checked_adapter(binding)?;
         let predecessor = binding != self.binding;
         ensure!(
             !predecessor
                 || (action == Action::Lookup
                     && report.is_none()
-                    && self.predecessor.as_ref() == Some(binding)),
+                    && self.proof.predecessor.as_ref() == Some(binding)),
             "Codex adapter request does not match the authorized predecessor"
         );
-        let result =
-            self.adapter
-                .call_before(action, binding, id, report, deadline, predecessor)?;
+        let result = adapter.call_before(action, binding, id, report, deadline, predecessor)?;
         answered(
             result,
             self.policy.provider,
             action,
             predecessor,
             || self.authorized(),
-            || self.check_adapter(),
+            || self.checked_adapter(binding).map(|_| ()),
         )
     }
 
@@ -599,17 +641,21 @@ impl Session<'_> {
     fn confirm(&self, offered: &Binding, id: Id, withdrawal: Option<&OwnerLock>) -> Result<()> {
         let _grant = self.grant_lock(Instant::now() + ADAPTER_TIMEOUT)?;
         self.authorized()?;
-        self.check_adapter()?;
-        let (adapter, predecessor) = self.policy.adapter_authority(self.binding)?;
+        self.checked_adapter(offered)?;
+        let proof = AdapterAuthority::load(self.authority, self.policy, self.binding)?;
         ensure!(
-            adapter == self.adapter_sha256
+            proof == self.proof
                 && ((offered == self.binding && withdrawal.is_none())
-                    || predecessor.as_ref() == Some(offered)),
+                    || proof.predecessor.as_ref() == Some(offered)),
             "Codex reconciliation no longer authorized; original claim remains held"
         );
         let orient = self.authority.open(self.binding)?;
         if let Some(owner) = withdrawal {
-            let hash = adapter.context("withdrawal requires an attested Codex adapter")?;
+            let hash = proof
+                .previous
+                .map(|(_, digest)| digest)
+                .or(proof.current)
+                .context("withdrawal requires an attested Codex adapter")?;
             self.ledger.withdraw(owner, offered, id, &format!(
                 "predecessor lookup acknowledged not_submitted for binding {:x}, delivery {id:x}, adapter sha256 {hash}",
                 offered.id
@@ -689,35 +735,39 @@ pub(super) fn run_binding(
         data_dir: policy.dir.clone(),
         cancel: cancel.clone(),
     };
-    let (adapter_sha256, predecessor) = policy.adapter_authority(binding)?;
+    let proof = AdapterAuthority::load(authority, policy, binding)?;
     let session = Session {
         authority,
         policy,
         binding,
         ledger: &ledger,
         adapter: &adapter,
-        adapter_sha256,
-        predecessor,
+        proof,
     };
     {
         let owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
         session.authorized()?;
-        recover(&ledger, binding, session.predecessor.as_ref(), |entry| {
-            ensure!(
-                entry.claim.collection.raw == policy.receipt_root,
-                "held Codex delivery belongs to another receipt collection"
-            );
-            let ack = session.resolve(Action::Lookup, &entry.binding, entry.delivery, None)?;
-            let withdrawal = if session.predecessor.as_ref() == Some(&entry.binding)
-                && ack == Acknowledgement::NotSubmitted
-            {
-                Some(&owner)
-            } else {
-                require_accepted(ack)?;
-                None
-            };
-            session.confirm(&entry.binding, entry.delivery, withdrawal)
-        })?;
+        recover(
+            &ledger,
+            binding,
+            session.proof.predecessor.as_ref(),
+            |entry| {
+                ensure!(
+                    entry.claim.collection.raw == policy.receipt_root,
+                    "held Codex delivery belongs to another receipt collection"
+                );
+                let ack = session.resolve(Action::Lookup, &entry.binding, entry.delivery, None)?;
+                let withdrawal = if session.proof.predecessor.as_ref() == Some(&entry.binding)
+                    && ack == Acknowledgement::NotSubmitted
+                {
+                    Some(&owner)
+                } else {
+                    require_accepted(ack)?;
+                    None
+                };
+                session.confirm(&entry.binding, entry.delivery, withdrawal)
+            },
+        )?;
     }
     // The native API acquires the same owner lock itself. A competing owner
     // winning this handoff only causes OwnerBusy, never parallel dispatch.
@@ -781,7 +831,7 @@ pub(super) fn run_binding(
                             &owner,
                             binding,
                             id,
-                            session.adapter_sha256.as_deref(),
+                            session.proof.current.as_deref(),
                         )
                     });
             return refusal_outcome(id, withdrawn, outcome);
