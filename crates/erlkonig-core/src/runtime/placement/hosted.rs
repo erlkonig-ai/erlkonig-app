@@ -309,6 +309,7 @@ impl Children {
                 let provisioned = (|| {
                     let root = match provider {
                         Provider::Agy => launch.agy_home(&launched.name),
+                        Provider::Codex => launch.state_dir.clone(),
                         Provider::Claude => launch.claude_projects.clone().context(
                             "claimed Claude delivery needs its transcript projects root",
                         )?,

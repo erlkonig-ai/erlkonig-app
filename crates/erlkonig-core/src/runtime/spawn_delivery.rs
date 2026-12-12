@@ -217,6 +217,9 @@ impl SpawnDelivery {
                 recipient["provider"] = "claude".into();
                 recipient["claude_projects"] = serde_json::to_value(child.transcript_root)?;
             }
+            Provider::Codex => {
+                recipient["provider"] = "codex".into();
+            }
             provider => bail!("claimed delivery has no recipient locator for {provider:?}"),
         }
         let recipient = serde_json::to_vec(&recipient)?;
@@ -474,11 +477,125 @@ mod tests {
     }
 
     #[test]
+    fn codex_provision_and_adapter_share_one_rollout_evidence_contract() {
+        use faculties::spawn::handoff::{self, Call, Recipient, Transcripts};
+        use std::io::Write;
+        let node = node();
+        let delivery = delivery(&node);
+        let name = "fed-codex";
+        let run = *genid();
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let dir = delivery
+            .provision(&Child {
+                name,
+                run,
+                persona: node.persona,
+                provider: Provider::Codex,
+                transcript_root: &node.state,
+            })
+            .unwrap();
+        let recipient = Recipient::load(&dir).unwrap();
+        assert_eq!(recipient.transcripts, Transcripts::Codex);
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join(RECIPIENT_FILE)).unwrap()).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 3);
+        assert!(value.get("agy_home").is_none());
+        assert!(value.get("claude_projects").is_none());
+        let handoff = Handoff::new(&node.state, name);
+        handoff.open(run, 0).unwrap();
+        let binding = delivery.bind(name, run, conversation).unwrap();
+        let offer = *genid();
+        let mut wire = serde_json::json!({"delivery":format!("{offer:x}"),
+            "binding":format!("{binding:x}"), "workspace":format!("{:x}",node.workspace),
+            "persona":format!("{:x}",node.persona), "run":format!("{run:x}"),
+            "conversation":conversation, "report":"scripted news"});
+        assert_eq!(
+            handoff::answer(
+                &recipient,
+                Call::Deliver,
+                &serde_json::to_vec(&wire).unwrap()
+            )
+            .unwrap()["status"],
+            "pending"
+        );
+        wire.as_object_mut().unwrap().remove("report");
+        let lookup = || {
+            handoff::answer(
+                &recipient,
+                Call::Lookup,
+                &serde_json::to_vec(&wire).unwrap(),
+            )
+            .unwrap()
+        };
+        let roll = node.state.join(format!(
+            "{name}.{run:x}.codex/sessions/2026/12/12/rollout-test-{conversation}.jsonl"
+        ));
+        fs::create_dir_all(roll.parent().unwrap()).unwrap();
+        let user = |text: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":[{"type":"input_text","text":text}]}})
+            )
+        };
+        let assistant = format!(
+            "{}\n",
+            serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}})
+        );
+        // An older occurrence cannot settle this handoff.
+        fs::write(
+            &roll,
+            format!("{}{assistant}", user(&handoff::delivery_line(offer))),
+        )
+        .unwrap();
+        let from = fs::metadata(&roll).unwrap().len();
+        handoff.stopped(run, true).unwrap();
+        let mut sent = String::new();
+        assert!(handoff
+            .hand_off_from(run, from, |text| {
+                sent = text.to_owned();
+                Ok(())
+            })
+            .unwrap());
+        assert_eq!(lookup()["status"], "pending");
+        let mut file = fs::OpenOptions::new().append(true).open(&roll).unwrap();
+        file.write_all(user(&sent).as_bytes()).unwrap();
+        assert_eq!(
+            lookup()["status"],
+            "pending",
+            "an unanswered input is not delivered"
+        );
+        file.write_all(assistant.as_bytes()).unwrap();
+        let accepted = lookup();
+        assert_eq!(accepted["status"], "accepted");
+        assert_eq!(accepted["turn"], format!("{conversation}:{from}"));
+        delivery.end(name, run).unwrap();
+        handoff.close(run).unwrap();
+        assert_eq!(lookup(), accepted, "acceptance survives the run's fence");
+        for stray in ["agy_home", "claude_projects"] {
+            let mut invalid = value.clone();
+            invalid[stray] = serde_json::to_value(&node.home).unwrap();
+            fs::write(
+                dir.join(RECIPIENT_FILE),
+                serde_json::to_vec(&invalid).unwrap(),
+            )
+            .unwrap();
+            assert!(Recipient::load(&dir).is_err(), "Codex must refuse {stray}");
+        }
+        fs::write(
+            dir.join(RECIPIENT_FILE),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn an_unsupported_provider_is_never_provisioned_as_agy() {
         let node = node();
         let delivery = delivery(&node);
         let mut child = child(&node, "unsupported", *genid());
-        child.provider = Provider::Codex;
+        child.provider = Provider::Mistral;
         let error = delivery.provision(&child).unwrap_err();
         assert!(format!("{error:#}").contains("no recipient locator"));
         assert!(!node.data.join(PROFILES).join(child.name).exists());
