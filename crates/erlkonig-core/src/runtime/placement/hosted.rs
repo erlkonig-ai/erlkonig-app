@@ -149,6 +149,30 @@ impl Children {
         }
     }
 
+    /// The node is going down. Every child still running that nothing has
+    /// fenced yet (a declaration's fence or a placement fault sets its stop
+    /// first) is recorded as stopped by its node before it is asked to end,
+    /// so its context comes back when the node does: the zooid did not
+    /// choose that end. The record comes before the stop, so an owner killed
+    /// mid-shutdown still leaves it. A child whose record fails is stopped
+    /// all the same, and the node says why.
+    pub(super) fn stop_for_shutdown(&self, spawn: &Spawn) {
+        for child in &self.live {
+            let running =
+                matches!(&child.child, Child::Running(worker) if !worker.is_finished());
+            if running && !child.stop.load(Ordering::Acquire) {
+                if let Err(error) = spawn.parent_stopped(&child.name, child.run) {
+                    eprintln!(
+                        "Zooid {} run {:x}: recording that its node stopped it failed, so it \
+                         will not come back by itself: {error:#}",
+                        child.name, child.run
+                    );
+                }
+            }
+            child.cancel();
+        }
+    }
+
     fn fence_unplaced(&self, placements: &[&Placement]) {
         for child in &self.live {
             if !placements
