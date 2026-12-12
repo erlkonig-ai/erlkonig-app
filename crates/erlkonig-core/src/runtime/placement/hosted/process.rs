@@ -254,8 +254,11 @@ pub(super) fn supervise(
     feed: impl FnOnce(&mut dyn Write, &AtomicBool) -> Result<()> + Send,
     before_terminate: impl Fn() -> Result<()>,
 ) -> Result<Reaped> {
-    let input = process.stdin().map(Input::new).transpose()?;
     let fence = AtomicBool::new(false);
+    let input = process
+        .stdin()
+        .map(|pipe| Input::new(pipe, &fence))
+        .transpose()?;
     thread::scope(|tasks| {
         let feeder = input.map(|mut input| {
             let fence = &fence;
@@ -314,43 +317,109 @@ pub(super) fn supervise(
     })
 }
 
-struct Input(ChildStdin);
+struct Input<'a> {
+    pipe: ChildStdin,
+    fence: &'a AtomicBool,
+}
 
-impl Input {
-    fn new(pipe: ChildStdin) -> Result<Self> {
+impl<'a> Input<'a> {
+    fn new(pipe: ChildStdin, fence: &'a AtomicBool) -> Result<Self> {
         let fd = pipe.as_raw_fd();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
         {
             return Err(std::io::Error::last_os_error()).context("set hosted input nonblocking");
         }
-        Ok(Self(pipe))
+        Ok(Self { pipe, fence })
     }
 }
 
-impl Write for Input {
+impl Write for Input<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let result = self.0.write(bytes);
-        if !matches!(&result, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock) {
-            return result;
-        }
-        let mut poll = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        match unsafe { libc::poll(&mut poll, 1, 200) } {
-            -1 => Err(std::io::Error::last_os_error()),
-            0 => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "hosted child stopped reading stdin",
-            )),
-            _ => self.0.write(bytes),
+        loop {
+            if self.fence.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "hosted input fenced",
+                ));
+            }
+            match self.pipe.write(bytes) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let mut poll = libc::pollfd {
+                        fd: self.pipe.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    match unsafe { libc::poll(&mut poll, 1, 50) } {
+                        -1 => {
+                            let error = std::io::Error::last_os_error();
+                            if error.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                        0 | _ => continue,
+                    }
+                }
+                result => return result,
+            }
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        self.pipe.flush()
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn input_waits_for_slow_child_past_200ms_and_delivers_full_payload() -> Result<()> {
+        let mut child = Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import sys, time; time.sleep(0.35); data = sys.stdin.buffer.read(); print(len(data))",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let fence = AtomicBool::new(false);
+        let payload = vec![b'a'; 256 * 1024];
+        {
+            let mut input = Input::new(child.stdin.take().unwrap(), &fence)?;
+            input.write_all(&payload)?;
+        }
+        let output = child.wait_with_output()?;
+        assert!(output.status.success(), "{:?}", output.status);
+        let count: usize = std::str::from_utf8(&output.stdout)?.trim().parse()?;
+        assert_eq!(count, payload.len());
+        Ok(())
+    }
+
+    #[test]
+    fn input_unblocks_promptly_when_fenced_on_full_pipe() -> Result<()> {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let fence = AtomicBool::new(false);
+        let payload = vec![b'b'; 512 * 1024];
+        let mut input = Input::new(child.stdin.take().unwrap(), &fence)?;
+        let started = Instant::now();
+        let error = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                fence.store(true, Ordering::Release);
+            });
+            input.write_all(&payload).unwrap_err()
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        Ok(())
     }
 }
 
