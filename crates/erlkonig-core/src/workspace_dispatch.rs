@@ -826,6 +826,7 @@ impl Faculty for WorkspaceDispatch {
             .into_iter()
             .find(|faculty| faculty.tools().iter().any(|tool| tool.name == name))
             .context("registered workspace tool has no native adapter")?;
+        let mut prep_note = None;
         if name == "message_list" {
             // This explicitly routed foreground operation owns a bounded
             // preparation step. The ordinary Faculty reader below still
@@ -834,10 +835,53 @@ impl Faculty for WorkspaceDispatch {
             let prepared = message_preparation::prepare(&owner.storage)?;
             if let Some(note) = prepared.note() {
                 out.note(note.clone())?;
-                return faculty.call(name, selected.arguments, out).context(note);
+                prep_note = Some(note);
             }
         }
-        faculty.call(name, selected.arguments, out)
+        let watch_output = self
+            .tool_gate
+            .as_ref()
+            .is_some_and(|gate| gate.has_watcher())
+            && crate::tool_gate::is_untrusted_content_tool(name);
+        let result = if watch_output {
+            let mut captured = String::new();
+            let call_res = {
+                let mut emit = |part: faculties::out::Part| -> Result<()> {
+                    if let faculties::out::Part::Text { text } = &part {
+                        let remaining = crate::tool_gate::MAX_UNTRUSTED_INSPECT_BYTES
+                            .saturating_sub(captured.len());
+                        if remaining > 0 {
+                            if text.len() <= remaining {
+                                captured.push_str(text);
+                            } else {
+                                let mut end = remaining;
+                                while end > 0 && !text.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                captured.push_str(&text[..end]);
+                            }
+                        }
+                    }
+                    out.emit(part)
+                };
+                let mut tee = Out::new(&mut emit);
+                faculty.call(name, selected.arguments, &mut tee)
+            };
+            drop(owner);
+            if call_res.is_ok() {
+                if let Some(gate) = &self.tool_gate {
+                    gate.inspect_untrusted_output(workspace.id, name, &captured);
+                }
+            }
+            call_res
+        } else {
+            faculty.call(name, selected.arguments, out)
+        };
+        if let Some(note) = prep_note {
+            result.context(note)
+        } else {
+            result
+        }
     }
 }
 
