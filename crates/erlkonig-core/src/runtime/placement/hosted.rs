@@ -640,6 +640,7 @@ impl Children {
             run,
             declaration,
             stop: Arc::new(OnceLock::new()),
+            hosted_mcp: None,
             child: Child::Running(worker),
             _owner: owner,
         });
