@@ -575,16 +575,18 @@ at the store snapshot boundary; there is no separate held-walker worker.
 The daemon records its actual local bound addresses on startup/rebinding,
 normalizing wildcard sockets to loopback and superseding stale hints. As in the
 native CLI, its last addresses remain soft hints after shutdown, not a liveness
-promise. The in-process resource
-guard pauses services at 48 GiB process physical footprint on macOS (RSS elsewhere)
-or below 20% kernel memory headroom
-(`kern.memorystatus_level` on macOS, not the separate `memory_pressure`
-estimate). The UI remains responsive; service threads use Darwin background
-priority. Stopped services retain their initiating stop reason separately from
-session/cleanup errors; the local MCP stays available. After recovery, choose
-**Retry services** in the crown or call `config_retry_services`. This requests
-one fresh resource-guarded attempt with unchanged settings, after the previous
-owner has fully joined; it does not restart a live owner or retry automatically.
+promise. The in-process guard pauses sync and maintenance at a 48 GiB
+process footprint. Linux counts anonymous, shared and swapped pages. It ignores
+host-wide memory headroom and automatically retries a footprint stop after the
+worker has joined cleanly and the footprint falls below the limit. A failed
+cleanup still needs explicit recovery. On macOS, the guard checks physical
+footprint and also pauses below 20% kernel memory headroom
+(`kern.memorystatus_level`). Service threads use Darwin background priority.
+
+The local MCP stays available. Stopped services retain their initiating reason
+separately from session and cleanup errors. After recovery, choose **Retry
+services** in the crown or call `config_retry_services` for one guarded
+attempt with unchanged settings. A retry never replaces a live owner.
 `config_inspect.runtime` reports starting/running/stopping/stopped/disabled,
 the stop reason and whether a session failed, not raw errors that can contain
 paths or capability handles. A queued retry is not a running

@@ -616,6 +616,9 @@ impl StopCause {
         };
         Self { reason: format!("{error:#}"), code }
     }
+    fn resume_after_pressure(&self) -> bool {
+        cfg!(target_os = "linux") && self.code == ServiceCode::ResourceLimit
+    }
     fn expected(&self) -> bool {
         matches!(self.code, ServiceCode::SettingsChanged | ServiceCode::ApplicationShutdown)
     }
@@ -650,8 +653,17 @@ impl Task {
     }
 }
 
-fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) {
+// Only a footprint stop with a clean join (or the worker's own footprint
+// check before opening services) is eligible for automatic recovery.
+fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) -> bool {
     let joined = task.worker.join();
+    let recoverable = task.stop.borrow().as_ref().is_some_and(StopCause::resume_after_pressure)
+        && match &joined {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => matches!(error.downcast_ref::<crate::resource_guard::Failure>(),
+                Some(crate::resource_guard::Failure::FootprintLimit)),
+            Err(_) => false,
+        };
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     heap::reclaim();
     let error = match joined {
@@ -674,6 +686,7 @@ fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) {
             s.node.problem = error;
         }
     });
+    recoverable
 }
 
 fn controller(
@@ -701,6 +714,7 @@ fn controller(
     let mut pending: HashMap<(Id, String), Sample> = HashMap::new();
     let mut failures = Vec::new();
     let mut last_metrics = Instant::now();
+    let mut waiting_for_footprint = false;
     let mut last_guard = Instant::now() - Duration::from_secs(1);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let mut last_heap_reclaim = Instant::now();
@@ -717,21 +731,25 @@ fn controller(
             last_fd_sample = Instant::now();
         }
         if task.as_ref().is_some_and(|task| task.worker.is_finished()) {
-            join_task(task.take().unwrap(), &status, &node);
+            waiting_for_footprint = join_task(task.take().unwrap(), &status, &node);
         }
+        let mut start = false;
         if last_guard.elapsed() >= Duration::from_secs(1) {
             if let Err(error) = guard() {
                 if let Some(task) = &task {
                     task.cancel(StopCause::guard(&error), &status, &node);
                 }
-            } else if let Some(placements) = &placements {
-                // Observation and launcher calls run off the service controller.
-                // Coalesce refreshes while the workspace executor is busy.
-                placements.send_replace(());
+            } else {
+                // Retry a paused session on the first healthy sample, via the
+                // same settings, shutdown and admission checks as a manual retry.
+                start = waiting_for_footprint;
+                if let Some(placements) = &placements {
+                    // Coalesce refreshes while the workspace executor is busy.
+                    placements.send_replace(());
+                }
             }
             last_guard = Instant::now();
         }
-        let mut start = false;
         match with_node(&node, |node| {
             let config = node.poll_config();
             let interest = viewer_interests.lock().unwrap_or_else(|e| e.into_inner())
@@ -795,12 +813,14 @@ fn controller(
         // coalesced, and every attempted start samples the guard again.
         start |= retry && task.is_none();
         if start && !*stop.borrow() {
+            waiting_for_footprint = false;
             if let Some(settings) = settings.as_ref() {
                 let attempt = Attempt::new(signer.verifying_key());
                 if !settings.sync_enabled && !settings.maintenance_enabled {
                     update(&status, |s| s.node.services = ServiceState::Disabled);
                 } else if let Err(error) = guard() {
                     let cause = StopCause::guard(&error);
+                    waiting_for_footprint = cause.resume_after_pressure();
                     attempt.event(&node, &status, ServicePhase::Stop, cause.code);
                     update(&status, |s| {
                         s.node.services = ServiceState::Stopped;
@@ -1571,7 +1591,7 @@ mod tests {
 
     #[test]
     fn guard_stop_uses_the_platform_memory_vocabulary() {
-        let cause = StopCause::guard(&crate::resource_guard::check(48 * 1024 * 1024 * 1024, 100)
+        let cause = StopCause::guard(&crate::resource_guard::check(48 << 30, None)
             .unwrap_err());
         // Neither platform samples RSS: Darwin reports the physical footprint,
         // Linux anonymous, shared and swapped pages. The vocabulary must not
@@ -1580,9 +1600,9 @@ mod tests {
         assert!(cause.reason.contains("footprint reached 48 GiB"));
         assert!(!cause.reason.contains("RSS"));
         assert!(!cause.code.description().contains("RSS"));
-        let headroom = StopCause::guard(&crate::resource_guard::check(1024, 19).unwrap_err());
+        let headroom = StopCause::guard(&crate::resource_guard::check(1024, Some(19)).unwrap_err());
         assert_eq!(headroom.code, ServiceCode::ResourceHeadroomLimit);
-        let invalid = StopCause::guard(&crate::resource_guard::check(1024, 101).unwrap_err());
+        let invalid = StopCause::guard(&crate::resource_guard::check(1024, Some(101)).unwrap_err());
         assert_eq!(invalid.code, ServiceCode::ResourceObservationFailed);
     }
 
@@ -1625,12 +1645,12 @@ mod tests {
             result
         });
         let task = Task { stop, worker, attempt };
-        let cause = StopCause::guard(&crate::resource_guard::check(48 * 1024 * 1024 * 1024, 100)
+        let cause = StopCause::guard(&crate::resource_guard::check(48 << 30, None)
             .unwrap_err());
         let reason = cause.reason.clone();
         task.cancel(cause, &status, &node);
         task.cancel(StopCause::new("application is shutting down", ServiceCode::ApplicationShutdown), &status, &node);
-        join_task(task, &status, &node);
+        assert!(!join_task(task, &status, &node), "cleanup failures require explicit recovery");
         let state = status.lock().unwrap();
         assert_eq!(state.node.services, ServiceState::Stopped);
         assert_eq!(state.node.stop_reason.as_deref(), Some(reason.as_str()));
@@ -1845,9 +1865,9 @@ mod tests {
         let guard = {
             let mode = mode.clone();
             Arc::new(move || match mode.load(Ordering::SeqCst) {
-                0 => crate::resource_guard::check(48 * 1024 * 1024 * 1024, 100),
+                0 => crate::resource_guard::check(48 << 30, None),
                 1 if thread::current().name() == Some("erlkonig-node") => {
-                    crate::resource_guard::check(0, 19)
+                    crate::resource_guard::check(0, Some(19))
                 }
                 3 => bail!("service resource guard cannot sample process memory"),
                 _ => Ok(()),
@@ -1902,7 +1922,7 @@ mod tests {
         let check = pressure.clone();
         let mut app = Runtime::start_with_guard(&layout, Arc::new(move || {
             let bytes = if check.load(Ordering::SeqCst) { 48 << 30 } else { 1024 };
-            crate::resource_guard::check(bytes, 100)
+            crate::resource_guard::check(bytes, None)
         })).unwrap();
         for previous in 0..2 {
             let stopped = wait_for(&app, |s| s.node.services == ServiceState::Stopped
@@ -1938,7 +1958,7 @@ mod tests {
             let samples = samples.clone();
             Arc::new(move || {
                 samples.fetch_add(1, Ordering::SeqCst);
-                crate::resource_guard::check(0, if pressure.load(Ordering::SeqCst) { 19 } else { 100 })
+                crate::resource_guard::check(0, pressure.load(Ordering::SeqCst).then_some(19))
             })
         };
         let mut app = Runtime::start_with_guard(&layout, guard).unwrap();
@@ -2491,7 +2511,7 @@ mod tests {
             // The controller deliberately started this task, then its guard
             // fired before synchronous setup published startup status. No
             // timing or actual memory pressure is needed to force this order.
-            let cause = StopCause::guard(&crate::resource_guard::check(48 * 1024 * 1024 * 1024, 100)
+            let cause = StopCause::guard(&crate::resource_guard::check(48 << 30, None)
                 .unwrap_err());
             let reason = cause.reason.clone();
             cancel.send_replace(Some(cause));
