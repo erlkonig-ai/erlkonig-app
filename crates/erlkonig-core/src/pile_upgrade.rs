@@ -57,6 +57,7 @@ pub struct StartupControl {
     interactive: bool,
     placement_executor: Option<crate::runtime::PlacementExecutor>,
     delivery_authority: Option<Arc<crate::runtime::LaunchDeliveryAuthority>>,
+    wemm_upkeep: Option<crate::runtime::WemmUpkeepConfig>,
 }
 
 impl StartupControl {
@@ -72,6 +73,7 @@ impl StartupControl {
             interactive,
             placement_executor: None,
             delivery_authority: None,
+            wemm_upkeep: None,
         }
     }
 
@@ -82,6 +84,15 @@ impl StartupControl {
 
     pub(crate) fn placement_executor(&self) -> Option<crate::runtime::PlacementExecutor> {
         self.placement_executor.clone()
+    }
+
+    pub fn with_wemm_upkeep(mut self, config: crate::runtime::WemmUpkeepConfig) -> Self {
+        self.wemm_upkeep = Some(config);
+        self
+    }
+
+    pub(crate) fn wemm_upkeep(&self) -> Option<crate::runtime::WemmUpkeepConfig> {
+        self.wemm_upkeep.clone()
     }
 
     /// Opt in after a trusted local launcher has authorized an exact run and
