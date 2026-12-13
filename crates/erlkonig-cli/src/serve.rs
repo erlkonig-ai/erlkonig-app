@@ -7,6 +7,7 @@ use erlkonig_core::{
     runtime::{PlacementExecutor, Runtime},
     secret_entry::EntryAnswer,
 };
+#[cfg(not(target_os = "linux"))]
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     iterator::Signals,
@@ -45,6 +46,68 @@ pub fn run(
         anyhow::ensure!(zooids.local_mind.is_none(), "this build has no embedded-mini support");
         control = control.with_placement_executor(executor);
     }
+    // Install cancellation before startup, including storage inspection.
+    serve_until_signal(layout, control)
+}
+
+#[cfg(target_os = "linux")]
+mod linux_stop {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn request(_: libc::c_int) {
+        REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn requested() -> bool {
+        REQUESTED.load(Ordering::Relaxed)
+    }
+
+    // CUDA 13 NVRTC temporarily owns INT and TERM during compilation and
+    // restores the saved pointers via signal(2), dropping SA_SIGINFO. A
+    // three-argument handler can then abort on ordinary shutdown. USR1
+    // stays available to the service manager even inside compilation.
+    pub(super) fn install() -> std::io::Result<()> {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGUSR1] {
+            // SAFETY: this foreground CLI owns these dispositions until exit.
+            // The one-argument handler only stores to a static lock-free flag.
+            let previous =
+                unsafe { libc::signal(signal, request as *const () as libc::sighandler_t) };
+            if previous == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn serve_until_signal(layout: &Layout, control: StartupControl) -> Result<()> {
+    linux_stop::install()?;
+    let cancellation = control.clone();
+    let listener = thread::Builder::new()
+        .name("erlkonig-cli-signals".into())
+        .spawn(move || {
+            while !cancellation.is_cancelled() {
+                if linux_stop::requested() {
+                    cancellation.cancel();
+                    break;
+                }
+                thread::park_timeout(Duration::from_millis(50));
+            }
+        })?;
+    let result = own(layout, &control);
+    control.cancel();
+    listener.thread().unpark();
+    let joined = listener
+        .join()
+        .map_err(|_| anyhow!("signal listener panicked"));
+    result.and(joined)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn serve_until_signal(layout: &Layout, control: StartupControl) -> Result<()> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     let handle = signals.handle();
     let cancellation = control.clone();

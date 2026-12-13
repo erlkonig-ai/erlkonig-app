@@ -28,7 +28,9 @@ Client commands require an already-running owner and its explicit URL.
 --workspace resolves one current label or revision; selection lasts one call.
 Without --workspace, an explicit JSON workspace argument is passed unchanged.
 Tools and schemas come from the owner; `tools list --output json` shows both.
-serve stays in the foreground until Ctrl-C or SIGTERM. It uses the same node,
+serve stays in the foreground until Ctrl-C or SIGTERM. On Linux, SIGUSR1
+also requests a clean stop, including during CUDA compilation when NVRTC
+can temporarily take over SIGINT and SIGTERM. serve uses the same node,
 workspaces and locks as the desktop app. GUI prompts are unavailable; storage
 upgrades needing approval are refused. No command installs a daemon.
 The three --zooid-* options provision one Linux node to realise declarations

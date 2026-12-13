@@ -3155,6 +3155,7 @@ dependencies = [
  "anyhow",
  "erlkonig-core",
  "faculties-erp",
+ "libc",
  "serde",
  "serde_json",
  "signal-hook",
