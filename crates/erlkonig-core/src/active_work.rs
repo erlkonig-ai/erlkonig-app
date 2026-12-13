@@ -86,6 +86,16 @@ impl Faculty for WorkingFaculty<'_> {
         });
         Ok(Some(prepared))
     }
+    fn prepare_pending(&self, name: &str, arguments: Bytes) -> Result<Option<faculties::mcp::PendingWork<'_>>> {
+        let Some(mut prepared) = self.inner.prepare_pending(name, arguments)? else { return Ok(None) };
+        let work = self.activity.enter();
+        let finish = prepared.finish;
+        prepared.finish = Box::new(move |out| {
+            let _work = work;
+            finish(out)
+        });
+        Ok(Some(prepared))
+    }
 }
 
 pub(crate) struct WorkingScopedFaculty<'a> {
@@ -116,6 +126,24 @@ impl ScopedFaculty for WorkingScopedFaculty<'_> {
         prepared.finish = Box::new(move |bytes, out| {
             let _work = work;
             finish(bytes, out)
+        });
+        Ok(Some(prepared))
+    }
+
+    fn prepare_pending(
+        &self,
+        grant: Id,
+        name: &str,
+        arguments: Bytes,
+    ) -> Result<Option<faculties::mcp::PendingWork<'_>>> {
+        let Some(mut prepared) = self.inner.prepare_pending(grant, name, arguments)? else {
+            return Ok(None);
+        };
+        let work = self.activity.enter();
+        let finish = prepared.finish;
+        prepared.finish = Box::new(move |out| {
+            let _work = work;
+            finish(out)
         });
         Ok(Some(prepared))
     }

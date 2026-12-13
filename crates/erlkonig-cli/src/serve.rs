@@ -12,14 +12,31 @@ use signal_hook::{
     consts::{SIGINT, SIGTERM},
     iterator::Signals,
 };
-use std::{thread, time::Duration};
+use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
 pub fn run(
     layout: &Layout,
     zooids: Option<crate::command::Zooids>,
     wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
+    tier1_watcher_socket: Option<PathBuf>,
 ) -> Result<()> {
     let mut control = StartupControl::new(false);
+    if let Some(socket_path) = tier1_watcher_socket {
+        #[cfg(not(unix))]
+        {
+            let _ = socket_path;
+            anyhow::bail!("--tier1-watcher-socket is only supported on Unix platforms");
+        }
+        #[cfg(unix)]
+        {
+            let watcher = Arc::new(erlkonig_core::tool_gate::UnixSocketTier1Watcher::new(
+                socket_path,
+            ));
+            control = control.with_tool_gate(erlkonig_core::tool_gate::ToolBoundaryGate::with_watcher(
+                watcher,
+            ));
+        }
+    }
     if let Some(wemm) = wemm {
         #[cfg(not(feature = "wemm"))]
         {

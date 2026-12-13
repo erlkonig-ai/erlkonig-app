@@ -17,6 +17,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
        [--local-mind ABSOLUTE_JSON_PATH]]
       [--wemm-models SPEC[,SPEC...] [--wemm-copy-weights 0|1]
        [--wemm-poll SECS] [--wemm-max-bound N] [--wemm-copy-min-free BYTES]]
+      [--tier1-watcher-socket ABSOLUTE_PATH]
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig tools list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig call TOOL --url http://127.0.0.1:PORT/ [--workspace LABEL_OR_ID]
@@ -55,6 +56,7 @@ pub struct Args {
     pub output_json: bool,
     pub zooids: Option<Zooids>,
     pub wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
+    pub tier1_watcher_socket: Option<PathBuf>,
 }
 
 pub struct Zooids {
@@ -84,6 +86,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                 output_json: false,
                 zooids: None,
                 wemm: None,
+                tier1_watcher_socket: None,
             });
         }
         if word.starts_with('-') {
@@ -93,6 +96,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                     | "--zooid-workspace" | "--zooid-provider" | "--zooid-workdir" | "--local-mind"
                     | "--wemm-models" | "--wemm-copy-weights" | "--wemm-poll"
                     | "--wemm-max-bound" | "--wemm-copy-min-free"
+                    | "--tier1-watcher-socket"
             ) {
                 bail!("unknown option; use --help");
             }
@@ -195,6 +199,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         }
         _ => bail!("--wemm-* options require --wemm-models on serve"),
     };
+    let tier1_watcher_socket = options.remove("--tier1-watcher-socket").map(PathBuf::from);
+    if let Some(path) = &tier1_watcher_socket {
+        if command != Command::Serve {
+            bail!("--tier1-watcher-socket applies only to serve");
+        }
+        if !path.is_absolute() {
+            bail!("--tier1-watcher-socket must be an absolute path");
+        }
+    }
     if command == Command::Serve && (url.is_some() || output_json) {
         bail!("serve uses the configured endpoint and prints its actual URL");
     }
@@ -207,6 +220,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         output_json,
         zooids,
         wemm,
+        tier1_watcher_socket,
     })
 }
 
@@ -384,6 +398,14 @@ mod tests {
         assert_eq!(wemm.max_bound, 1);
         assert!(args(&["serve", "--wemm-copy-weights", "1"]).is_err());
         assert!(args(&["tools", "list", "--wemm-models", "root/profile"]).is_err());
+
+        let parsed = args(&["serve", "--tier1-watcher-socket", "/run/user/1000/tier1.sock"]).unwrap();
+        assert_eq!(
+            parsed.tier1_watcher_socket,
+            Some(PathBuf::from("/run/user/1000/tier1.sock"))
+        );
+        assert!(args(&["serve", "--tier1-watcher-socket", "relative.sock"]).is_err());
+        assert!(args(&["tools", "list", "--tier1-watcher-socket", "/run/tier1.sock"]).is_err());
     }
     #[test]
     fn ambiguous_labels_and_id_label_collisions_refuse_selection() {

@@ -365,6 +365,36 @@ impl Faculty for WorkspaceDispatch {
         }))
     }
 
+    fn prepare_pending(&self, name: &str, arguments: Bytes) -> Result<Option<mcp::PendingWork<'_>>> {
+        let Some(gate) = &self.tool_gate else {
+            return Ok(None);
+        };
+        if name == LIST.name || !self.schemas.contains_key(name) {
+            return Ok(None);
+        }
+        let selected: SelectedArguments = mcp::decode_arguments(arguments.clone()).map_err(|error| {
+            if name == IMPORT_LOCAL.name {
+                mcp::invalid_arguments("local import requires one exact workspace ID and optional previous_import receipt ID; invalid arguments")
+            } else {
+                error
+            }
+        })?;
+        let workspace = self.resolve_workspace(selected.workspace)?;
+        let Some(pause) = gate.prepare_boundary(
+            workspace.id,
+            &workspace.label,
+            name,
+            selected.arguments.as_ref(),
+        )? else {
+            return Ok(None);
+        };
+        let tool_name = name.to_owned();
+        Ok(Some(mcp::PendingWork {
+            wait: Box::new(move |cancelled| pause.wait(cancelled)),
+            finish: Box::new(move |out| self.call(&tool_name, arguments, out)),
+        }))
+    }
+
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         if name == LIST.name {
             #[derive(Deserialize)]
