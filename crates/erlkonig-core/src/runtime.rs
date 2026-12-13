@@ -1883,6 +1883,42 @@ mod tests {
         assert!(!app.status().node.retry_pending);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_footprint_recovery_starts_and_resumes_only_after_pressure_clears() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(&view, &NodeSettings {
+            mcp_port: 0, sync_enabled: true, maintenance_enabled: false,
+        }).unwrap();
+        node.close().unwrap();
+
+        let pressure = Arc::new(AtomicBool::new(true));
+        let check = pressure.clone();
+        let mut app = Runtime::start_with_guard(&layout, Arc::new(move || {
+            let bytes = if check.load(Ordering::SeqCst) { 48 << 30 } else { 1024 };
+            crate::resource_guard::check(bytes, 100)
+        })).unwrap();
+        for previous in 0..2 {
+            let stopped = wait_for(&app, |s| s.node.services == ServiceState::Stopped
+                && s.node.stop_reason.as_deref().is_some_and(|r| r.contains("48 GiB")));
+            assert_eq!(stopped.node.sessions_started, previous);
+            assert!(!stopped.node.sync_running);
+            assert!(stopped.mcp_url.is_some());
+            pressure.store(false, Ordering::SeqCst);
+            let resumed = wait_for(&app, |s| s.node.services == ServiceState::Running);
+            assert_eq!(resumed.node.sessions_started, previous + 1);
+            assert!(resumed.node.stop_reason.is_none());
+            pressure.store(true, Ordering::SeqCst);
+        }
+        app.finish().unwrap();
+    }
+
     #[test]
     fn guarded_retry_reaps_owners_and_never_changes_settings_or_retries_itself() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
