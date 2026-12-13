@@ -13,8 +13,23 @@ use signal_hook::{
 };
 use std::{thread, time::Duration};
 
-pub fn run(layout: &Layout, zooids: Option<crate::command::Zooids>) -> Result<()> {
+pub fn run(
+    layout: &Layout,
+    zooids: Option<crate::command::Zooids>,
+    wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
+) -> Result<()> {
     let mut control = StartupControl::new(false);
+    if let Some(wemm) = wemm {
+        #[cfg(not(feature = "wemm"))]
+        {
+            let _ = wemm;
+            anyhow::bail!("this build has no wemm support");
+        }
+        #[cfg(feature = "wemm")]
+        {
+            control = control.with_wemm_upkeep(wemm);
+        }
+    }
     if let Some(zooids) = zooids {
         let executor = PlacementExecutor::from_local_account(
             &zooids.workspace,

@@ -15,6 +15,8 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
   erlkonig serve [--data-dir ABSOLUTE_PATH]
       [--zooid-workspace ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
        [--local-mind ABSOLUTE_JSON_PATH]]
+      [--wemm-models SPEC[,SPEC...] [--wemm-copy-weights 0|1]
+       [--wemm-poll SECS] [--wemm-max-bound N] [--wemm-copy-min-free BYTES]]
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig tools list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig call TOOL --url http://127.0.0.1:PORT/ [--workspace LABEL_OR_ID]
@@ -50,6 +52,7 @@ pub struct Args {
     pub json: Option<String>,
     pub output_json: bool,
     pub zooids: Option<Zooids>,
+    pub wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
 }
 
 pub struct Zooids {
@@ -78,6 +81,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                 json: None,
                 output_json: false,
                 zooids: None,
+                wemm: None,
             });
         }
         if word.starts_with('-') {
@@ -85,6 +89,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                 word,
                 "--data-dir" | "--url" | "--workspace" | "--json" | "--output"
                     | "--zooid-workspace" | "--zooid-provider" | "--zooid-workdir" | "--local-mind"
+                    | "--wemm-models" | "--wemm-copy-weights" | "--wemm-poll"
+                    | "--wemm-max-bound" | "--wemm-copy-min-free"
             ) {
                 bail!("unknown option; use --help");
             }
@@ -128,9 +134,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         Some("json") => true,
         _ => bail!("--output supports json"),
     };
+    let wemm_raw = (
+        text("--wemm-models")?,
+        text("--wemm-copy-weights")?,
+        text("--wemm-poll")?,
+        text("--wemm-max-bound")?,
+        text("--wemm-copy-min-free")?,
+    );
+    let zooid_workspace = text("--zooid-workspace")?;
+    let zooid_provider = text("--zooid-provider")?;
     let zooids = match (
-        text("--zooid-workspace")?,
-        text("--zooid-provider")?,
+        zooid_workspace,
+        zooid_provider,
         options.remove("--zooid-workdir"),
         options.remove("--local-mind"),
     ) {
@@ -146,6 +161,38 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
     if !matches!(command, Command::Call(_)) && (workspace.is_some() || json.is_some()) {
         bail!("--workspace and --json apply only to call");
     }
+    let wemm = match wemm_raw {
+        (None, None, None, None, None) => None,
+        (Some(models), copy_weights, poll, max_bound, copy_min_free) if command == Command::Serve => {
+            let copy_weights = match copy_weights.as_deref() {
+                None | Some("0") | Some("false") => false,
+                Some("1") | Some("true") => true,
+                Some(other) => bail!("--wemm-copy-weights must be 0, 1, false, or true; got {other:?}"),
+            };
+            let poll_secs = match poll {
+                None => 60u64,
+                Some(v) => v.parse::<u64>().context("--wemm-poll must be a positive integer number of seconds")?,
+            };
+            let max_bound = match max_bound {
+                None => 1usize,
+                Some(v) => v.parse::<usize>().context("--wemm-max-bound must be a positive integer")?,
+            };
+            let copy_min_free_bytes = match copy_min_free {
+                None => None,
+                Some(v) => Some(v.parse::<u64>().context("--wemm-copy-min-free must be a decimal byte count")?),
+            };
+            let cfg = erlkonig_core::runtime::WemmUpkeepConfig {
+                models,
+                copy_weights,
+                copy_min_free_bytes,
+                poll_interval: std::time::Duration::from_secs(poll_secs),
+                max_bound,
+            };
+            cfg.validate_basic()?;
+            Some(cfg)
+        }
+        _ => bail!("--wemm-* options require --wemm-models on serve"),
+    };
     if command == Command::Serve && (url.is_some() || output_json) {
         bail!("serve uses the configured endpoint and prints its actual URL");
     }
@@ -157,6 +204,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         json,
         output_json,
         zooids,
+        wemm,
     })
 }
 
@@ -317,6 +365,23 @@ mod tests {
         assert_eq!(args(&with_mind).unwrap().zooids.unwrap().local_mind, Some(PathBuf::from("/provision/mini.json")));
         assert!(args(&["serve", "--local-mind", "/provision/mini.json"]).is_err());
         assert!(args(&[&["tools", "list"][..], &options].concat()).is_err());
+
+        let parsed = args(&[
+            "serve",
+            "--wemm-models",
+            "a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7/25A3305015AC1B827E7856DE37DBF723/w4a4-vw4a16",
+            "--wemm-copy-weights",
+            "1",
+            "--wemm-poll",
+            "45",
+        ])
+        .unwrap();
+        let wemm = parsed.wemm.unwrap();
+        assert!(wemm.copy_weights);
+        assert_eq!(wemm.poll_interval, std::time::Duration::from_secs(45));
+        assert_eq!(wemm.max_bound, 1);
+        assert!(args(&["serve", "--wemm-copy-weights", "1"]).is_err());
+        assert!(args(&["tools", "list", "--wemm-models", "root/profile"]).is_err());
     }
     #[test]
     fn ambiguous_labels_and_id_label_collisions_refuse_selection() {

@@ -49,6 +49,8 @@ mod spawn_delivery;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
+mod wemm_upkeep;
+pub use wemm_upkeep::WemmUpkeepConfig;
 mod shared_pile;
 mod maintenance_worker;
 mod discovery;
@@ -292,6 +294,35 @@ impl Runtime {
                 return Err(crate::node_store::with_close_error(error, closed));
             }
         };
+        #[cfg(feature = "wemm")]
+        let prepared_wemm = match control.wemm_upkeep() {
+            Some(config) => match wemm_upkeep::PreparedWemmUpkeep::prepare(&binding.pile, &config) {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    let closed = node
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .map_or(Ok(()), NodeStore::close);
+                    let shared_closed = shared_storage.close();
+                    let error = crate::node_store::with_close_error(error, closed);
+                    return Err(crate::node_store::with_close_error(error, shared_closed));
+                }
+            },
+            None => None,
+        };
+        #[cfg(not(feature = "wemm"))]
+        if control.wemm_upkeep().is_some() {
+            let closed = node
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .map_or(Ok(()), NodeStore::close);
+            let shared_closed = shared_storage.close();
+            let error = anyhow::anyhow!("this build has no wemm support");
+            let error = crate::node_store::with_close_error(error, closed);
+            return Err(crate::node_store::with_close_error(error, shared_closed));
+        }
         let (stop, _) = watch::channel(false);
         let (services, retries) = ServiceControl::new(status.clone(), stop.clone());
         let mut app = Self {
@@ -315,6 +346,12 @@ impl Runtime {
             lock: Some(lock),
             startup_notice: control.notice(),
         };
+        #[cfg(feature = "wemm")]
+        if let Some(prepared_wemm) = prepared_wemm {
+            let wemm_stop = app.stop.subscribe();
+            app.workers
+                .push(prepared_wemm.start(shared_storage.clone(), wemm_stop)?);
+        }
         let profile_dir = provisioned.then(|| layout.dir.clone());
         let profile_signer = app.binding.signer;
         let profile_stop = app.stop.subscribe();
