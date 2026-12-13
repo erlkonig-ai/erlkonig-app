@@ -3,6 +3,8 @@
 //! the node is running stay as they are. A known loss of authority still
 //! fences them.
 use super::*;
+#[cfg(feature = "embedded-drive")]
+use crate::runtime::placement::embedded;
 use crate::runtime::placement::{hosted::Children, observe};
 use faculties::relations::ProfileInput;
 use faculties::storage::IncompleteAttachedRead;
@@ -106,6 +108,31 @@ fn owner(fixture: &Scratch) -> Result<std::fs::File> {
     )?)
 }
 
+/// One pass of the placement loop over `children`, with what `run` hands
+/// `observe`: this node's key as the host, an unset stop, and, where the
+/// node embeds Drive, its (here empty) residents.
+fn one_pass(
+    fixture: &Scratch,
+    spawn: &Spawn,
+    parent: &Spawn,
+    children: &mut Children,
+) -> Result<()> {
+    let (_stop_sender, stop) = watch::channel(false);
+    let state = Arc::new(Mutex::new(Status::default()));
+    #[cfg(feature = "embedded-drive")]
+    let mut residents = embedded::Residents::new(Default::default());
+    observe(
+        spawn,
+        &fixture.provision,
+        fixture.signer.verifying_key().to_inline(),
+        &stop,
+        &state,
+        (parent, children),
+        #[cfg(feature = "embedded-drive")]
+        &mut residents,
+    )
+}
+
 fn incomplete(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -118,10 +145,7 @@ fn an_unreadable_spawn_foundation_leaves_running_children_running() -> Result<()
     let fixture = hosted_scratch(directory.path())?;
     let spawn = fixture.fixture_spawn()?;
     let parent = parent_of(&fixture, &spawn);
-    let host = fixture.signer.verifying_key().to_inline();
     let declared = publish(&spawn, NAME, PlaceWish::Here)?;
-    let (_stop_sender, stop) = watch::channel(false);
-    let state = Arc::new(Mutex::new(Status::default()));
     let mut children = Children::default();
     let release = children.fixture_live(
         &declared.name,
@@ -131,28 +155,14 @@ fn an_unreadable_spawn_foundation_leaves_running_children_running() -> Result<()
     )?;
 
     // A complete read: the zooid is placed here and its child runs on.
-    observe(
-        &spawn,
-        &fixture.provision,
-        host,
-        &stop,
-        &state,
-        (&parent, &mut children),
-    )?;
+    one_pass(&fixture, &spawn, &parent, &mut children)?;
     assert_eq!(children.fixture_stopping(&declared.name), Some(false));
 
     // An incomplete read: unknown, not "nobody is placed here".
     let late = stranded_facts()?;
     strand(spawn.storage(), &late)?;
-    let error = observe(
-        &spawn,
-        &fixture.provision,
-        host,
-        &stop,
-        &state,
-        (&parent, &mut children),
-    )
-    .expect_err("a stranded Spawn foundation must make the placement read fail");
+    let error = one_pass(&fixture, &spawn, &parent, &mut children)
+        .expect_err("a stranded Spawn foundation must make the placement read fail");
     assert!(incomplete(&error), "{error:#}");
     assert_eq!(
         children.fixture_stopping(&declared.name),
@@ -163,14 +173,7 @@ fn an_unreadable_spawn_foundation_leaves_running_children_running() -> Result<()
     // Once the read is complete again it reconciles as usual: the zooid,
     // now at rest, is no longer placed here, and its child is fenced.
     bytes_arrive(spawn.storage(), &late)?;
-    observe(
-        &spawn,
-        &fixture.provision,
-        host,
-        &stop,
-        &state,
-        (&parent, &mut children),
-    )?;
+    one_pass(&fixture, &spawn, &parent, &mut children)?;
     assert_eq!(children.fixture_stopping(&declared.name), Some(false));
     spawn.despawn(&DespawnRequest {
         name: declared.name.clone(),
@@ -178,14 +181,7 @@ fn an_unreadable_spawn_foundation_leaves_running_children_running() -> Result<()
         report: None,
         reason: None,
     })?;
-    observe(
-        &spawn,
-        &fixture.provision,
-        host,
-        &stop,
-        &state,
-        (&parent, &mut children),
-    )?;
+    one_pass(&fixture, &spawn, &parent, &mut children)?;
     assert_eq!(children.fixture_stopping(&declared.name), Some(true));
 
     drop(release);
@@ -216,10 +212,7 @@ fn losing_write_authority_still_fences_running_children() -> Result<()> {
 
     let spawn = fixture.fixture_spawn()?;
     let parent = parent_of(&fixture, &spawn);
-    let host = fixture.signer.verifying_key().to_inline();
     let declared = publish(&spawn, NAME, PlaceWish::Here)?;
-    let (_stop_sender, stop) = watch::channel(false);
-    let state = Arc::new(Mutex::new(Status::default()));
     let mut children = Children::default();
     let release = children.fixture_live(
         &declared.name,
@@ -228,15 +221,8 @@ fn losing_write_authority_still_fences_running_children() -> Result<()> {
         owner(&fixture)?,
     )?;
 
-    let error = observe(
-        &spawn,
-        &fixture.provision,
-        host,
-        &stop,
-        &state,
-        (&parent, &mut children),
-    )
-    .expect_err("a workspace without Archive WRITE must refuse placement");
+    let error = one_pass(&fixture, &spawn, &parent, &mut children)
+        .expect_err("a workspace without Archive WRITE must refuse placement");
     assert!(format!("{error:#}").contains("Archive WRITE"), "{error:#}");
     assert_eq!(children.fixture_stopping(&declared.name), Some(true));
 
