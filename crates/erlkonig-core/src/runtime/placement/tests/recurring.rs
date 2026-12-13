@@ -11,10 +11,27 @@ fn pair() -> Result<(tempfile::TempDir, Scratch, Scratch)> {
     let (b_layout, b_key) = scratch_identity(&directory.path().join("receiver"))?;
     let keys = AdmissionPolicy::quorum([a_key.verifying_key(), b_key.verifying_key()], 1, None)?;
     let policy = CollectionPolicy::new(keys.clone(), keys);
+    let successor = spawn_successor(&[typed_key(&a_layout)?, typed_key(&b_layout)?])?;
     let person = genid().id;
     let (history, _) = archived_tail(NAME)?;
-    let mut a = Scratch::configure(a_layout, a_key, policy.clone(), person, &history, true)?;
-    let mut b = Scratch::configure(b_layout, b_key, policy, person, &history, true)?;
+    let mut a = Scratch::configure_with(
+        a_layout,
+        a_key,
+        policy.clone(),
+        Some(successor.clone()),
+        person,
+        &history,
+        true,
+    )?;
+    let mut b = Scratch::configure_with(
+        b_layout,
+        b_key,
+        policy,
+        Some(successor),
+        person,
+        &history,
+        true,
+    )?;
     for node in [&mut a, &mut b] {
         // A wrong provider fallback must actually fail instead of merely
         // producing a mismatched property in an otherwise successful fake.
@@ -199,7 +216,7 @@ fn recurring_slots_cross_nodes_and_settlement_wakes_latest_without_resubmission(
     assert_eq!(run.occurrence, [one]);
     assert_eq!(run.provider, ["local"]);
     assert_eq!(run.effort, ["medium"]);
-    assert_run_signer(&receiver, first_run, b.signer.verifying_key())?;
+    assert_run_signer(&receiver, first_run, &b.typed_key()?)?;
 
     let second = submit(
         &publisher,
@@ -254,7 +271,7 @@ fn recurring_slots_cross_nodes_and_settlement_wakes_latest_without_resubmission(
         view.runs.iter().all(|r| !r.occurrence.is_empty()),
         "no unlinked run"
     );
-    assert_run_signer(&receiver, second_run, b.signer.verifying_key())?;
+    assert_run_signer(&receiver, second_run, &b.typed_key()?)?;
     finish_child(&b, &receiver, second_run, 2)?;
     receiver.storage().close()?;
     target.finish()?;
@@ -309,7 +326,7 @@ fn unplaced_zooid_gets_its_first_context_when_first_placed() -> Result<()> {
         view.runs[0].occurrence.is_empty(),
         "a genuinely initial context needs no due slot"
     );
-    assert_run_signer(&publisher, run, b.signer.verifying_key())?;
+    assert_run_signer(&publisher, run, &b.typed_key()?)?;
     finish_child(&b, &publisher, run, 1)?;
     runtime.finish()?;
     runtime = b.start()?;
@@ -334,7 +351,7 @@ fn unplaced_zooid_gets_its_first_context_when_first_placed() -> Result<()> {
         fresh.occurrence.is_empty(),
         "placement after rest is a fresh initial context"
     );
-    assert_run_signer(&publisher, next, b.signer.verifying_key())?;
+    assert_run_signer(&publisher, next, &b.typed_key()?)?;
     finish_child(&b, &publisher, next, 2)?;
     runtime.finish()?;
     runtime = b.start()?;
@@ -364,7 +381,7 @@ fn host_local_occurrence_directory_reaches_the_actual_child() -> Result<()> {
     let observed = view.runs.iter().find(|r| r.id == run).unwrap();
     assert_eq!(observed.occurrence, [occurrence]);
     assert_eq!(observed.provider, ["local"]);
-    assert_run_signer(&publisher, run, b.signer.verifying_key())?;
+    assert_run_signer(&publisher, run, &b.typed_key()?)?;
     finish_child(&b, &publisher, run, 1)?;
     publisher.storage().close()?;
     runtime.finish()?;
@@ -537,7 +554,7 @@ fn moved_slot(start_before_move: bool, host_local: bool) -> Result<()> {
             .find(|r| r.realises == [moved.declaring.declaration])
             .unwrap();
         assert_child(&b, 1, &b.layout.dir.join("portable/lane"))?;
-        assert_run_signer(&receiver, run.id, b.signer.verifying_key())?;
+        assert_run_signer(&receiver, run.id, &b.typed_key()?)?;
         finish_child(&b, &receiver, run.id, 1)?;
     }
     receiver.storage().close()?;

@@ -26,6 +26,7 @@ use triblespace::core::collection::{
     CollectionStoreExt,
 };
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+use triblespace::core::signing::SigningPublicKey;
 use triblespace::prelude::*;
 
 const PUBLISHER: &str = "Fixture publisher";
@@ -221,6 +222,44 @@ struct Scratch {
     signer: SigningKey,
     provision: PlacementExecutor,
     launcher: Arc<FixtureLauncher>,
+    /// Whether this node's Spawn route is a keyed successor, so that its
+    /// Storage runs as the node's typed `self.key`.
+    typed: bool,
+}
+
+/// The typed ML-DSA-44 public key blob of a switched scratch node, read
+/// from its own key file: independent of anything the app reports.
+fn typed_key(layout: &Layout) -> Result<triblespace::core::blob::Blob<SigningPublicKey>> {
+    match triblespace::core::signing_key_file::load_any(&layout.default_key())? {
+        triblespace::core::signing_key_file::LoadedKey::Typed(signer) => Ok(signer.public_key()),
+        triblespace::core::signing_key_file::LoadedKey::Legacy(_) => {
+            bail!("{} is not a typed key", layout.default_key().display())
+        }
+    }
+}
+
+/// A keyed Spawn successor whose READ and WRITE are each one ML-DSA-44
+/// quorum binding over `roots` at threshold 1: the keyed form of the
+/// one-of-two policy the pair's legacy collections keep.
+fn spawn_successor(
+    roots: &[triblespace::core::blob::Blob<SigningPublicKey>],
+) -> Result<Fragment> {
+    use triblespace::core::capability::capability_action;
+    use triblespace::core::collection::successor::quorum_binding;
+    use triblespace::core::collection::{ACTION_READ, ACTION_WRITE};
+    let read = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        roots.iter().cloned(),
+        1,
+    )?;
+    let write = quorum_binding(
+        entity! { capability_action: ACTION_WRITE },
+        roots.iter().cloned(),
+        1,
+    )?;
+    Ok(triblespace::core::collection::descriptor::named_with_policies::<
+        blobencodings::SimpleArchive,
+    >("spawn", read + write))
 }
 
 impl Scratch {
@@ -232,6 +271,23 @@ impl Scratch {
         history: &Fragment,
         sync_enabled: bool,
     ) -> Result<Self> {
+        Self::configure_with(layout, signer, policy, None, person, history, sync_enabled)
+    }
+
+    /// [`Self::configure`] with the Spawn route on the keyed successor
+    /// `spawn` when given. Archive, Relations and Message stay `policy`:
+    /// their faculties are not on the keyed writer yet, and sign with the
+    /// retained key through the compatibility path.
+    fn configure_with(
+        layout: Layout,
+        signer: SigningKey,
+        policy: CollectionPolicy,
+        spawn_descriptor: Option<Fragment>,
+        person: Id,
+        history: &Fragment,
+        sync_enabled: bool,
+    ) -> Result<Self> {
+        let typed = spawn_descriptor.is_some();
         let mut node = NodeStore::open(&layout.default_pile(), signer.clone())?;
         let view = node.config()?;
         node.put_settings(
@@ -243,7 +299,12 @@ impl Scratch {
             },
         )?;
         let mut workspace = crate::workspace::Workspace::new("Placement fixture");
-        let spawn = node.pile.collection("spawn", policy.clone())?;
+        let spawn = match spawn_descriptor {
+            Some(descriptor) => node
+                .pile
+                .register_collection::<blobencodings::SimpleArchive>(descriptor)?,
+            None => node.pile.collection("spawn", policy.clone())?,
+        };
         let archive = node.pile.collection("archive", policy.clone())?;
         let relations = node.pile.collection("relations", policy.clone())?;
         let messages = node.pile.collection("message", policy)?;
@@ -302,7 +363,13 @@ impl Scratch {
             signer,
             provision,
             launcher,
+            typed,
         })
+    }
+
+    /// This node's typed key, from its own key file.
+    fn typed_key(&self) -> Result<triblespace::core::blob::Blob<SigningPublicKey>> {
+        typed_key(&self.layout)
     }
 
     fn fixture_spawn(&self) -> Result<Spawn> {
@@ -317,20 +384,31 @@ impl Scratch {
                 )
             })?;
         node.close()?;
-        // Content is signed by the retained legacy key (the /38 key layout).
-        let storage = Storage::shared_local(
-            self.layout.default_pile(),
-            Some(crate::node_keys::content_key(&self.layout.default_key())?),
-        )
-        .with_workspace(
-            faculties::workspace::Workspace {
-                id: workspace.id,
-                anchor: workspace.anchor,
-                label: workspace.label,
-                routes: workspace.routes,
-            },
-            self.signer.verifying_key(),
-        );
+        let workspace = faculties::workspace::Workspace {
+            id: workspace.id,
+            anchor: workspace.anchor,
+            label: workspace.label,
+            routes: workspace.routes,
+        };
+        let storage = if self.typed {
+            // A switched node's Storage runs as its typed self.key; the
+            // retained key's public half is its placement name only.
+            Storage::shared_local(self.layout.default_pile(), Some(self.layout.default_key()))
+                .with_workspace(
+                    workspace,
+                    faculties::storage::NodeId::Keyed {
+                        public: self.typed_key()?,
+                        place: Some(self.signer.verifying_key()),
+                    },
+                )
+        } else {
+            // Content is signed by the retained legacy key (the /38 key layout).
+            Storage::shared_local(
+                self.layout.default_pile(),
+                Some(crate::node_keys::content_key(&self.layout.default_key())?),
+            )
+            .with_workspace(workspace, self.signer.verifying_key())
+        };
         Ok(
             Spawn::new(storage, self.provision.launch.clone())
                 .with_launcher(self.launcher.clone()),
@@ -506,11 +584,28 @@ fn synced_declaration_starts_once_on_the_receiving_node() -> Result<()> {
     let other_key = SigningKey::from_bytes(&[23; 32]);
     let roots = AdmissionPolicy::quorum([a_key.verifying_key(), b_key.verifying_key()], 1, None)?;
     let policy = CollectionPolicy::new(roots.clone(), roots);
+    let successor = spawn_successor(&[typed_key(&a_layout)?, typed_key(&b_layout)?])?;
     let person = genid().id;
     let name = "fixture-remote";
     let (history, tail) = archived_tail(name)?;
-    let a = Scratch::configure(a_layout, a_key, policy.clone(), person, &history, true)?;
-    let b = Scratch::configure(b_layout, b_key, policy, person, &history, true)?;
+    let a = Scratch::configure_with(
+        a_layout,
+        a_key,
+        policy.clone(),
+        Some(successor.clone()),
+        person,
+        &history,
+        true,
+    )?;
+    let b = Scratch::configure_with(
+        b_layout,
+        b_key,
+        policy,
+        Some(successor),
+        person,
+        &history,
+        true,
+    )?;
     let publisher = a.fixture_spawn()?;
     let b_host = b.signer.verifying_key().to_inline();
     let expected = publish(&publisher, name, PlaceWish::At(Place::Host(b_host)))?;
@@ -577,7 +672,7 @@ fn synced_declaration_starts_once_on_the_receiving_node() -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     let run = Id::from_hex(&start.run).unwrap();
-    assert_run_signer(&publisher, run, b.signer.verifying_key())?;
+    assert_run_signer(&publisher, run, &b.typed_key()?)?;
     publisher.storage().close()?;
 
     let receiver = b.fixture_spawn()?;
@@ -595,33 +690,67 @@ fn synced_declaration_starts_once_on_the_receiving_node() -> Result<()> {
     Ok(())
 }
 
-fn assert_run_signer(spawn: &Spawn, run: Id, signer: VerifyingKey) -> Result<()> {
+/// The run's realisation, as the Spawn successor holds it: exactly one
+/// keyed COMMIT whose facts say `run` realises a declaration, verified,
+/// admitted to WRITE on that exact successor, and authored by `signer`'s
+/// handle. Any legacy COMMIT of that realisation fails, as does a second
+/// author occurrence.
+fn assert_run_signer(
+    spawn: &Spawn,
+    run: Id,
+    signer: &triblespace::core::blob::Blob<SigningPublicKey>,
+) -> Result<()> {
     use faculties::schemas::spawn::spawn as attrs;
+    use triblespace::core::capability::{CapabilityResource, QuorumOutcome};
+    use triblespace::core::collection::successor::decide_write;
+    use triblespace::core::repo::{KeyedCommitRead, KeyedProofRead};
     use triblespace::prelude::blobencodings::SimpleArchive;
 
-    spawn.storage().with_store(|store, _, _| {
-        let root = spawn.storage().collection_routes().unwrap()[&schema::DEFAULT_SCOPE_ID];
-        let selection = [CollectionRecordSelector::Collection(root)]
-            .into_iter()
-            .collect();
-        let snapshot = store.snapshot()?;
-        let mut signers = Vec::new();
-        for record in snapshot.select_records(&selection)? {
-            let CollectionRecord::Commit(commit) = record else {
-                continue;
-            };
-            let facts: TribleSet = BlobStoreGet::get(
-                &snapshot,
-                inlineencodings::Handle::<SimpleArchive>::from_hash(commit.data()),
-            )?;
-            if exists!(pattern!(&facts, [{ run @ attrs::realises: _?declaration }])) {
-                commit.verify_strict()?;
-                signers.push(commit.public_key());
+    let root = spawn.storage().collection_routes().unwrap()[&schema::DEFAULT_SCOPE_ID];
+    // A fresh read-only observation of the pile: every claim stored for the
+    // successor, admitted or not, so this check decides admission itself.
+    let snapshot = crate::node_store::read_only_snapshot(
+        spawn.storage().path(),
+        SigningKey::from_bytes(&[0; 32]).verifying_key(),
+    )?;
+    let realises = |data| -> Result<bool> {
+        let facts: TribleSet = BlobStoreGet::get(
+            &snapshot,
+            inlineencodings::Handle::<SimpleArchive>::from_hash(data),
+        )?;
+        Ok(exists!(pattern!(&facts, [{ run @ attrs::realises: _?declaration }])))
+    };
+    let selection = [CollectionRecordSelector::Collection(root)]
+        .into_iter()
+        .collect();
+    let mut legacy = Vec::new();
+    for record in snapshot.select_records(&selection)? {
+        if let CollectionRecord::Commit(commit) = record {
+            if realises(commit.data())? {
+                legacy.push(commit.public_key());
             }
         }
-        assert_eq!(signers, [signer.to_inline()]);
-        Ok(())
-    })
+    }
+    assert!(
+        legacy.is_empty(),
+        "run {run:x} has a legacy copy signed by {legacy:?}"
+    );
+    let proofs = snapshot.keyed_proofs(CapabilityResource::from(root))?;
+    let mut authors = Vec::new();
+    for commit in snapshot.keyed_commits(root)? {
+        if !realises(commit.data())? {
+            continue;
+        }
+        commit.verify(&snapshot)?;
+        assert_eq!(
+            decide_write(&snapshot, root, &commit, &proofs),
+            QuorumOutcome::Met,
+            "the realisation's keyed COMMIT is not admitted to WRITE the Spawn successor"
+        );
+        authors.push(commit.public_key());
+    }
+    assert_eq!(authors, [signer.get_handle()]);
+    Ok(())
 }
 
 #[test]
