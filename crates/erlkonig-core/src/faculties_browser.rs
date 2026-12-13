@@ -235,7 +235,8 @@ impl ViewerNode {
             let current = node.config()?.workspace(selected.id)?;
             if current.as_ref() != Some(selected) { bail!("Workspace changed; choose it again."); }
             if self.is_stopping() || cancelled() { bail!("The viewer request was cancelled."); }
-            operation(&mut node.pile, &node.signer)
+            let shared = node.pile.clone();
+            shared.with_pile(|pile| operation(pile, &node.signer))
         })
     }
 

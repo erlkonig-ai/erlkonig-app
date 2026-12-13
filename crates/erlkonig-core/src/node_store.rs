@@ -19,7 +19,8 @@ use triblespace::core::metadata::{self, MetaDescribe};
 use triblespace::core::query::register::{ObservationOrder, maximal};
 use triblespace::core::repo::pile::{Pile, PileFile, PileSnapshot};
 use triblespace::core::repo::{
-    BlobStoreGet, SnapshotSource, StorageFlush, StoreChanges, StoreDependencies, StoreSnapshot,
+    BlobStoreGet, SnapshotSource, StorageClose, StorageFlush, StoreChanges, StoreDependencies,
+    StoreSnapshot,
 };
 use triblespace::prelude::*;
 
@@ -361,7 +362,8 @@ impl ConfigView {
 }
 
 pub struct NodeStore {
-    pub(crate) pile: Pile,
+    pub(crate) pile: faculties::storage::SharedPile,
+    owns_pile: bool,
     pub(crate) signer: SigningKey,
     pub(crate) config: Collection<blobencodings::SimpleArchive>,
     pub(crate) metrics: Collection<blobencodings::SimpleArchive>,
@@ -376,7 +378,22 @@ impl NodeStore {
         Self::from_pile(pile, signer)
     }
 
-    pub(crate) fn from_pile(mut pile: Pile, signer: SigningKey) -> Result<Self> {
+    pub(crate) fn from_pile(pile: Pile, signer: SigningKey) -> Result<Self> {
+        Self::from_pile_owned(faculties::storage::SharedPile::new(pile), true, signer)
+    }
+
+    pub(crate) fn from_shared_pile(
+        pile: faculties::storage::SharedPile,
+        signer: SigningKey,
+    ) -> Result<Self> {
+        Self::from_pile_owned(pile, false, signer)
+    }
+
+    fn from_pile_owned(
+        mut pile: faculties::storage::SharedPile,
+        owns_pile: bool,
+        signer: SigningKey,
+    ) -> Result<Self> {
         let opened = (|| -> Result<_> {
             let config = faculties::collection_names::open(
                 &mut pile,
@@ -396,14 +413,17 @@ impl NodeStore {
         let (config, metrics) = match opened {
             Ok(collections) => collections,
             Err(error) => {
-                return Err(with_close_error(
-                    error,
-                    pile.close().context("close node pile"),
-                ));
+                let closed = if owns_pile {
+                    pile.close().context("close node pile")
+                } else {
+                    Ok(())
+                };
+                return Err(with_close_error(error, closed));
             }
         };
         Ok(Self {
             pile,
+            owns_pile,
             signer,
             config,
             metrics,
@@ -744,8 +764,12 @@ impl NodeStore {
         Ok(id)
     }
 
-    pub fn close(self) -> Result<()> {
-        self.pile.close().context("close node pile")
+    pub fn close(mut self) -> Result<()> {
+        if self.owns_pile {
+            self.pile.close().context("close node pile")
+        } else {
+            self.pile.flush().context("flush node pile")
+        }
     }
 }
 
