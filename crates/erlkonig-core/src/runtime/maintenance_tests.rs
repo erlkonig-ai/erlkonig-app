@@ -82,6 +82,9 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
     let dir = tempfile::tempdir().unwrap();
     let bootstrap = crate::config::Bootstrap::new(dir.path());
     let signer = init::prepare(&bootstrap).unwrap();
+    // Maintenance runs inside the /38 sync session, which starts only on a
+    // switched key layout; the retained key keeps signing content.
+    crate::node_keys::switched_fixture(&bootstrap.key);
     let binding = NodeBinding {
         pile: bootstrap.pile.clone(),
         key: bootstrap.key.clone(),

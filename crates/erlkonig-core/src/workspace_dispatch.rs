@@ -57,8 +57,7 @@ const IMPORT_LOCAL: Tool = Tool {
 
 pub struct WorkspaceDispatch {
     node: NodeBinding,
-    storage: Storage,
-    owns_storage: bool,
+    backing: Backing,
     config: Box<dyn Fn() -> Result<ConfigView>>,
     tools: Vec<Tool>,
     schemas: BTreeMap<&'static str, String>,
@@ -68,6 +67,19 @@ pub struct WorkspaceDispatch {
     protected_access: Option<ProtectedAccessBridge>,
     local_import: Option<LocalImport>,
     tool_gate: Option<ToolBoundaryGate>,
+}
+
+/// The Storage every workspace this dispatch opens clones.
+enum Backing {
+    /// The node runtime's single Storage. The runtime closes it.
+    Shared(Storage),
+    /// This dispatch's own Storage, built at the first open: which key signs
+    /// content is read from the node's key layout then, never at
+    /// construction. Closed by this dispatch if it was built.
+    Owned {
+        storage: std::cell::OnceCell<Storage>,
+        owner_socket: Option<PathBuf>,
+    },
 }
 
 struct Owner {
@@ -103,8 +115,11 @@ impl WorkspaceDispatch {
         node: NodeBinding,
         config: impl Fn() -> Result<ConfigView> + 'static,
     ) -> Result<Self> {
-        let storage = Storage::shared(node.pile.clone(), Some(node.content_key()?));
-        Self::build(node, storage, true, config)
+        let backing = Backing::Owned {
+            storage: std::cell::OnceCell::new(),
+            owner_socket: None,
+        };
+        Self::build(node, backing, config)
     }
 
     /// Share the node runtime's single backing `Storage`. Workspace retirement
@@ -115,13 +130,12 @@ impl WorkspaceDispatch {
         storage: Storage,
         config: impl Fn() -> Result<ConfigView> + 'static,
     ) -> Result<Self> {
-        Self::build(node, storage, false, config)
+        Self::build(node, Backing::Shared(storage), config)
     }
 
     fn build(
         node: NodeBinding,
-        storage: Storage,
-        owns_storage: bool,
+        backing: Backing,
         config: impl Fn() -> Result<ConfigView> + 'static,
     ) -> Result<Self> {
         // Catalog construction is I/O-free. The schema-only catalog has no
@@ -153,8 +167,7 @@ impl WorkspaceDispatch {
         register_tool(&mut tools, &mut schemas, &IMPORT_LOCAL, IMPORT_LOCAL.input_schema)?;
         Ok(Self {
             node,
-            storage,
-            owns_storage,
+            backing,
             config: Box::new(config),
             tools,
             schemas,
@@ -229,9 +242,33 @@ impl WorkspaceDispatch {
     /// owner socket: for an owner serving a scratch pile at a scratch socket.
     /// Set on the backing Storage, so every workspace this dispatch opens
     /// shares it.
-    pub fn with_owner_socket(mut self, socket: std::path::PathBuf) -> Self {
-        self.storage = self.storage.clone().with_owner_socket(socket);
+    pub fn with_owner_socket(mut self, socket: PathBuf) -> Self {
+        match &mut self.backing {
+            Backing::Shared(storage) => *storage = storage.clone().with_owner_socket(socket),
+            Backing::Owned { owner_socket, .. } => *owner_socket = Some(socket),
+        }
         self
+    }
+
+    /// The backing Storage, building an owned one at its first use.
+    fn storage(&self) -> Result<Storage> {
+        match &self.backing {
+            Backing::Shared(storage) => Ok(storage.clone()),
+            Backing::Owned {
+                storage,
+                owner_socket,
+            } => {
+                if let Some(storage) = storage.get() {
+                    return Ok(storage.clone());
+                }
+                let mut built =
+                    Storage::shared(self.node.pile.clone(), Some(self.node.content_key()?));
+                if let Some(socket) = owner_socket {
+                    built = built.with_owner_socket(socket.clone());
+                }
+                Ok(storage.get_or_init(|| built).clone())
+            }
+        }
     }
 
     pub fn with_tool_gate(mut self, tool_gate: ToolBoundaryGate) -> Self {
@@ -268,8 +305,7 @@ impl WorkspaceDispatch {
         // A miss asks the pile's owner -- this app's sync owner, when it
         // runs -- and mints no endpoint of its own.
         let mut storage = self
-            .storage
-            .clone()
+            .storage()?
             .with_collections(workspace.routes.clone())
             .with_expected_signer(signer);
         if let Some(bridge) = &self.protected_access {
@@ -301,8 +337,10 @@ impl WorkspaceDispatch {
     /// and close the backing store only when this dispatch owns it directly.
     pub fn close(&self) -> Result<()> {
         let _owners = std::mem::take(&mut *self.owners.borrow_mut());
-        if self.owns_storage {
-            self.storage.close()?;
+        if let Backing::Owned { storage, .. } = &self.backing
+            && let Some(storage) = storage.get()
+        {
+            storage.close()?;
         }
         Ok(())
     }

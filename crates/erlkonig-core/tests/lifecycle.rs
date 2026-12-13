@@ -911,12 +911,17 @@ mod rules {
 
     #[test]
     fn workspace_rules_run_on_shared_pile_worker_when_sync_and_maintenance_are_enabled() {
-        let (_dir, layout) = fixture();
+        let (_dir, layout) = switched_fixture();
         let mut app = start(&layout, true, true);
         app.create_workspace(&app.config().unwrap(), "Sync Rules")
             .unwrap();
         let handle = rules_root(&app);
-        let signer = signing_key_file::load_existing(&layout.default_key()).unwrap();
+        let signer = signing_key_file::load_existing(
+            &layout
+                .default_key()
+                .with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )
+        .unwrap();
         let mut external =
             faculties::storage::open_pile_strict_as(&layout.default_pile(), signer.verifying_key())
                 .unwrap();
