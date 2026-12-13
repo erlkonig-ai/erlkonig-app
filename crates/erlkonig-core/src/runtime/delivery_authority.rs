@@ -58,10 +58,21 @@ impl NodeDeliveryAuthority {
     ) -> Result<Self> {
         let signer = ed25519_dalek::VerifyingKey::from_bytes(&binding.signer)?;
         let storage = faculties::storage::Storage::shared_with_daemon(
-            binding.pile,
-            Some(binding.key),
+            binding.pile.clone(),
+            Some(binding.key.clone()),
             Some(signer),
         );
+        Self::with_storage(launch, binding, storage, node, parented)
+    }
+
+    pub(super) fn with_storage(
+        launch: Source,
+        binding: crate::config::NodeBinding,
+        storage: faculties::storage::Storage,
+        node: super::SharedNode,
+        parented: Arc<super::parented_runs::ParentedRuns>,
+    ) -> Result<Self> {
+        let signer = ed25519_dalek::VerifyingKey::from_bytes(&binding.signer)?;
         Ok(Self {
             launch,
             storage,

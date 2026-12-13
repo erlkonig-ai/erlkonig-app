@@ -57,6 +57,8 @@ const IMPORT_LOCAL: Tool = Tool {
 
 pub struct WorkspaceDispatch {
     node: NodeBinding,
+    storage: Storage,
+    owns_storage: bool,
     config: Box<dyn Fn() -> Result<ConfigView>>,
     tools: Vec<Tool>,
     schemas: BTreeMap<&'static str, String>,
@@ -94,14 +96,34 @@ impl NativeFaculties {
         registrations
     }
 
-    fn close(&self) -> Result<()> {
-        self.catalog.close()
-    }
 }
 
 impl WorkspaceDispatch {
     pub fn new(
         node: NodeBinding,
+        config: impl Fn() -> Result<ConfigView> + 'static,
+    ) -> Result<Self> {
+        let signer = VerifyingKey::from_bytes(&node.signer).ok();
+        let storage =
+            Storage::shared_with_daemon(node.pile.clone(), Some(node.key.clone()), signer);
+        Self::build(node, storage, true, config)
+    }
+
+    /// Share the node runtime's single backing `Storage`. Workspace retirement
+    /// and shutdown drop adapters without closing the shared store; the runtime
+    /// closes it once after all workers join.
+    pub fn with_shared_storage(
+        node: NodeBinding,
+        storage: Storage,
+        config: impl Fn() -> Result<ConfigView> + 'static,
+    ) -> Result<Self> {
+        Self::build(node, storage, false, config)
+    }
+
+    fn build(
+        node: NodeBinding,
+        storage: Storage,
+        owns_storage: bool,
         config: impl Fn() -> Result<ConfigView> + 'static,
     ) -> Result<Self> {
         // Catalog construction is I/O-free. The schema-only catalog has no
@@ -133,6 +155,8 @@ impl WorkspaceDispatch {
         register_tool(&mut tools, &mut schemas, &IMPORT_LOCAL, IMPORT_LOCAL.input_schema)?;
         Ok(Self {
             node,
+            storage,
+            owns_storage,
             config: Box::new(config),
             tools,
             schemas,
@@ -157,12 +181,8 @@ impl WorkspaceDispatch {
         let unchanged = matches!(&resolved, Ok(Some(binding))
             if self.owners.borrow().get(&id).is_some_and(|owner| owner.binding == *binding));
         if !unchanged {
-            if let Some(owner) = self.owners.borrow_mut().remove(&id) {
-                owner
-                    .catalog
-                    .close()
-                    .context("close replaced workspace owner")?;
-            }
+            // Drop the stale workspace adapter without closing the shared Storage.
+            self.owners.borrow_mut().remove(&id);
         }
         self.retire(&view, Some(id))?;
         resolved?.ok_or_else(|| {
@@ -216,7 +236,6 @@ impl WorkspaceDispatch {
     /// sequential: an already admitted native call drains before this runs.
     fn retire(&self, view: &ConfigView, selected: Option<Id>) -> Result<()> {
         let ids: Vec<_> = self.owners.borrow().keys().copied().collect();
-        let mut failures = Vec::new();
         for id in ids {
             // The selected value is resolved exactly once by its caller.
             if selected == Some(id) {
@@ -226,15 +245,9 @@ impl WorkspaceDispatch {
             let unchanged = matches!(&current, Ok(Some(binding))
                 if self.owners.borrow().get(&id).is_some_and(|owner| owner.binding == *binding));
             if !unchanged {
-                if let Some(owner) = self.owners.borrow_mut().remove(&id) {
-                    if let Err(error) = owner.catalog.close() {
-                        failures.push(format!("close workspace {id:X}: {error:#}"));
-                    }
-                }
+                // Drop the retired adapter without closing the shared Storage.
+                self.owners.borrow_mut().remove(&id);
             }
-        }
-        if !failures.is_empty() {
-            bail!(failures.join("; "));
         }
         Ok(())
     }
@@ -242,14 +255,17 @@ impl WorkspaceDispatch {
     fn open(&self, workspace: Workspace) -> Result<Owner> {
         let signer = VerifyingKey::from_bytes(&self.node.signer)
             .context("workspace has an invalid configured signing identity")?;
-        // An explicit Faculty operation may acquire its exact missing bytes.
-        // This lazy, non-serving client contacts the bound node first; it does
-        // not activate background replication or change the selected workspace.
-        let mut storage = Storage::shared_with_daemon(
-            self.node.pile.clone(), Some(self.node.key.clone()), Some(signer),
-        )
-            .with_collections(workspace.routes.clone())
-            .with_expected_signer(signer);
+        // Clone the shared Storage and pin this exact resolved workspace and
+        // signer (with_workspace keeps the workspace pin intact).
+        let mut storage = self.storage.clone().with_workspace(
+            faculties::workspace::Workspace {
+                id: workspace.id,
+                anchor: workspace.anchor,
+                label: workspace.label.clone(),
+                routes: workspace.routes.clone(),
+            },
+            signer,
+        );
         if let Some(bridge) = &self.protected_access {
             let bridge = bridge.clone();
             let workspace_id = format!("{:X}", workspace.id);
@@ -275,21 +291,14 @@ impl WorkspaceDispatch {
         })
     }
 
-    /// Transport shutdown first drains requests; then close every native owner,
-    /// reporting all close failures rather than relying on best-effort Drop.
+    /// Transport shutdown first drains requests; drop every native adapter,
+    /// and close the backing store only when this dispatch owns it directly.
     pub fn close(&self) -> Result<()> {
-        let owners = std::mem::take(&mut *self.owners.borrow_mut());
-        let mut failures = Vec::new();
-        for (id, owner) in owners {
-            if let Err(error) = owner.catalog.close() {
-                failures.push(format!("close workspace {id:X}: {error:#}"));
-            }
+        let _owners = std::mem::take(&mut *self.owners.borrow_mut());
+        if self.owns_storage {
+            self.storage.close()?;
         }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            bail!(failures.join("; "))
-        }
+        Ok(())
     }
 
     pub fn finish<T>(&self, result: Result<T>) -> Result<T> {

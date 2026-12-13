@@ -39,6 +39,7 @@ use triblespace_net::reconcile::{CLIMB_STEP, Hydration, ReplicationMode, climb};
 
 mod placement;
 mod delivery_authority;
+mod hosted_mcp;
 mod codex_delivery;
 mod delivery_policy;
 mod delivery_profiles;
@@ -71,6 +72,8 @@ pub struct Runtime {
     status: Arc<Mutex<Status>>,
     activity: ActiveWork,
     node: SharedNode,
+    shared_storage: faculties::storage::Storage,
+    hosted_mcp: Arc<hosted_mcp::HostedMcpAuthority>,
     delivery: Arc<delivery_authority::NodeDeliveryAuthority>,
     stop: watch::Sender<bool>,
     #[cfg(feature = "embedded-drive")]
@@ -222,13 +225,23 @@ impl Runtime {
             // empty until placement commits one, so a grant a previous process
             // left selects nothing before its recovery.
             let parented = Arc::new(parented_runs::ParentedRuns::default());
-            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(
-                source, binding.clone(), node.clone(), parented.clone(),
+            let shared_storage = faculties::storage::Storage::shared_with_daemon(
+                binding.pile.clone(),
+                Some(binding.key.clone()),
+                Some(signer.verifying_key()),
+            );
+            let hosted_mcp = Arc::new(hosted_mcp::HostedMcpAuthority::new(
+                layout.dir.join("hosted-mcp"),
+            ));
+            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::with_storage(
+                source, binding.clone(), shared_storage.clone(), node.clone(), parented.clone(),
             )?);
             let channel = faculties::mcp::delivery::Delivery::new(
                 authority.clone(), layout.dir.join("delivery-ledger"),
             );
-            config = config.with_delivery(channel.clone());
+            config = config
+                .with_delivery(channel.clone())
+                .with_scoped_auth(hosted_mcp.clone());
             config.body_timeout = Duration::from_secs(5);
             let endpoint = http::Endpoint::bind(config)
                 .context("cannot open the local authenticated MCP service")?;
@@ -246,9 +259,29 @@ impl Runtime {
                 },
                 ..Status::default()
             }));
-            Ok((provisioned, parented, authority, channel, endpoint, fd_diagnostics, status))
+            Ok((
+                provisioned,
+                parented,
+                shared_storage,
+                hosted_mcp,
+                authority,
+                channel,
+                endpoint,
+                fd_diagnostics,
+                status,
+            ))
         })();
-        let (provisioned, parented, authority, channel, endpoint, fd_diagnostics, status) = match prepared {
+        let (
+            provisioned,
+            parented,
+            shared_storage,
+            hosted_mcp,
+            authority,
+            channel,
+            endpoint,
+            fd_diagnostics,
+            status,
+        ) = match prepared {
             Ok(parts) => parts,
             Err(error) => {
                 let closed = node
@@ -266,6 +299,8 @@ impl Runtime {
             status,
             activity: ActiveWork::default(),
             node,
+            shared_storage: shared_storage.clone(),
+            hosted_mcp: hosted_mcp.clone(),
             delivery: authority.clone(),
             stop,
             #[cfg(feature = "embedded-drive")]
@@ -297,17 +332,33 @@ impl Runtime {
         let protected_access = app.protected_access.clone();
         let local_import = app.local_import.clone();
         let mcp_url = app.status().mcp_url.context("local MCP address")?;
+        let hosted_mcp_url = mcp_url.clone();
+        let hosted_storage = shared_storage.clone();
+        let hosted_authority = hosted_mcp.clone();
         app.workers.push(
             thread::Builder::new()
                 .name("erlkonig-faculties".into())
                 .spawn(move || {
                     let result = (|| {
                         let config = ConfigMcp::new(binding.clone(), node.clone(), mcp_url, port, services);
-                        let dispatch = WorkspaceDispatch::new(binding, move || {
-                            with_node(&node, NodeStore::config)
-                        })?.with_secret_entry(secret_entry).with_protected_access(protected_access).with_local_import(local_import);
-                        dispatch.finish(endpoint.serve_until(
+                        let node_dispatch = node.clone();
+                        let dispatch = WorkspaceDispatch::with_shared_storage(
+                            binding.clone(),
+                            hosted_storage.clone(),
+                            move || with_node(&node_dispatch, NodeStore::config),
+                        )?
+                        .with_secret_entry(secret_entry)
+                        .with_protected_access(protected_access)
+                        .with_local_import(local_import);
+                        let hosted = hosted_mcp::HostedDispatch::new(
+                            binding,
+                            hosted_storage,
+                            hosted_authority,
+                            move || with_node(&node, NodeStore::config),
+                        );
+                        dispatch.finish(endpoint.serve_until_scoped(
                             &[&activity.faculty(&dispatch), &activity.faculty(&config)],
+                            &activity.scoped_faculty(&hosted),
                             stopping(http_stop),
                         ))
                     })();
@@ -340,11 +391,21 @@ impl Runtime {
             // The node provisions and binds its hosted children's delivery only
             // where its delivery profiles are its own.
             let delivery = provisioned.then(|| (layout.dir.clone(), parented.clone()));
+            let placement_hosted_mcp = Some((hosted_mcp_url, hosted_mcp.clone()));
             app.workers.push(
                 thread::Builder::new()
                     .name("erlkonig-zooids".into())
-                    .spawn(move || placement::run(executor, binding, node, state, stop, observe, delivery,
-                        #[cfg(feature = "embedded-drive")] resident_stops))?,
+                    .spawn(move || placement::run(
+                        executor,
+                        binding,
+                        node,
+                        state,
+                        stop,
+                        observe,
+                        delivery,
+                        placement_hosted_mcp,
+                        #[cfg(feature = "embedded-drive")] resident_stops,
+                    ))?,
             );
             Some(refresh)
         } else {
@@ -498,6 +559,7 @@ impl Runtime {
         #[cfg(feature = "embedded-drive")]
         self.resident_stops.close();
         // Release a queued/visible local-entry waiter before the HTTP drain.
+        self.hosted_mcp.revoke_all();
         self.secret_entry.close();
         self.protected_access.close();
         self.local_import.close();
@@ -527,8 +589,9 @@ impl Runtime {
                 Err(_) => failures.push("native worker panicked".into()),
             }
         }
-        if let Err(e) = self.delivery.close() {
-            failures.push(format!("close delivery store: {e:#}"));
+        self.hosted_mcp.revoke_all();
+        if let Err(e) = self.shared_storage.close() {
+            failures.push(format!("close shared storage: {e:#}"));
         }
         if let Some(node) = self.node.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if let Err(e) = node.close() {
@@ -1993,11 +2056,20 @@ mod tests {
         let (stop, _) = watch::channel(false);
         let (services, _retries) = ServiceControl::new(status.clone(), stop.clone());
         // No endpoint/controller, credentials or device: one synthetic owner.
+        let shared_storage = faculties::storage::Storage::shared_with_daemon(
+            binding.pile.clone(),
+            Some(binding.key.clone()),
+            Some(ed25519_dalek::VerifyingKey::from_bytes(&binding.signer).unwrap()),
+        );
+        let hosted_mcp = Arc::new(hosted_mcp::HostedMcpAuthority::new(
+            directory.path().join("hosted-mcp"),
+        ));
         let mut runtime = Runtime {
-            delivery: Arc::new(delivery_authority::NodeDeliveryAuthority::new(
+            delivery: Arc::new(delivery_authority::NodeDeliveryAuthority::with_storage(
                 delivery_authority::Source::Provisioned(Mutex::new(Vec::new())),
-                binding.clone(), node.clone(), Arc::new(parented_runs::ParentedRuns::default()),
+                binding.clone(), shared_storage.clone(), node.clone(), Arc::new(parented_runs::ParentedRuns::default()),
             ).unwrap()),
+            shared_storage, hosted_mcp,
             binding, status, activity: ActiveWork::default(), node: node.clone(), stop, services,
             #[cfg(feature = "embedded-drive")]
             resident_stops: Default::default(),

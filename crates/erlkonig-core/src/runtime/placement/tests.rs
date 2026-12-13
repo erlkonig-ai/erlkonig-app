@@ -58,7 +58,7 @@ fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() ->
     symlink(temp.path().join("different-generation"), &alias)?;
     assert_eq!(Path::new(&provision.launch.spawn), generation.join("zooid"));
     #[cfg(target_os = "linux")]
-    assert_eq!(provision.hosted_launch()?.spawn, provision.launch.spawn);
+    assert_eq!(provision.hosted_launch(None)?.spawn, provision.launch.spawn);
     assert_eq!(provision.launch.faculties, generation.join("faculties"));
     assert_eq!(
         Path::new(&provision.launch.secrets),
@@ -87,10 +87,10 @@ fn each_hosted_launch_pins_the_current_zooid_for_its_hook_and_shim() -> Result<(
         std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o700))?;
     }
     symlink(root.join("first"), &alias)?;
-    let first = provision.hosted_launch()?;
+    let first = provision.hosted_launch(None)?;
     std::fs::remove_file(&alias)?;
     symlink(root.join("second"), &alias)?;
-    let second = provision.hosted_launch()?;
+    let second = provision.hosted_launch(None)?;
     assert_eq!(Path::new(&first.spawn), root.join("first/zooid"));
     assert_eq!(Path::new(&second.spawn), root.join("second/zooid"));
     assert!(first.parent_owned && second.parent_owned);

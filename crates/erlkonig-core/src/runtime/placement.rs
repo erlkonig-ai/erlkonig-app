@@ -34,6 +34,7 @@ pub struct PlacementExecutor {
     provider: Provider,
     launch: LaunchConfig,
     launcher: Arc<dyn Launcher>,
+    mcp_bridge: Option<PathBuf>,
     #[cfg(feature = "embedded-drive")]
     model: Option<Arc<dyn embedded::ResidentModel>>,
     #[cfg(test)]
@@ -126,11 +127,50 @@ impl PlacementExecutor {
             provider,
             launch,
             launcher: Arc::new(SystemdLauncher),
+            mcp_bridge: None,
             #[cfg(feature = "embedded-drive")]
             model: None,
             #[cfg(test)]
             renderer: None,
         })
+    }
+
+    /// Pin an explicit executable as the hosted `erlkonig mcp-stdio` bridge.
+    /// When unset, the node resolves its own running executable.
+    pub fn with_mcp_bridge(mut self, program: PathBuf) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(program.is_absolute(), "hosted MCP bridge path must be absolute");
+        let canonical = program
+            .canonicalize()
+            .with_context(|| format!("resolve hosted MCP bridge {}", program.display()))?;
+        let metadata = std::fs::metadata(&canonical)?;
+        ensure!(
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            "hosted MCP bridge {} is not an executable file",
+            canonical.display()
+        );
+        self.mcp_bridge = Some(canonical);
+        Ok(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn resolve_mcp_bridge(&self) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = match &self.mcp_bridge {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()
+                .context("resolve running erlkonig executable for hosted MCP bridge")?,
+        };
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("canonicalize hosted MCP bridge {}", path.display()))?;
+        let metadata = std::fs::metadata(&canonical)?;
+        ensure!(
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            "hosted MCP bridge {} is not an executable file",
+            canonical.display()
+        );
+        Ok(canonical)
     }
 
     fn spawn(&self, storage: Storage, launch: LaunchConfig) -> Spawn {
@@ -146,9 +186,13 @@ impl PlacementExecutor {
     /// Take one snapshot for the launch script (including its inbox hook)
     /// and the adapter. An explicit with_tools selection is already absolute.
     #[cfg(target_os = "linux")]
-    fn hosted_launch(&self) -> Result<LaunchConfig> {
+    fn hosted_launch(
+        &self,
+        hosted_mcp: Option<faculties::spawn::HostedMcp>,
+    ) -> Result<LaunchConfig> {
         let mut launch = self.launch.clone();
         launch.parent_owned = true;
+        launch.hosted_mcp = hosted_mcp;
         launch.spawn = super::spawn_delivery::resolve_tool(&launch.spawn, &launch.path)?
             .into_os_string()
             .into_string()
@@ -185,6 +229,7 @@ pub(super) fn run(
     mut stop: watch::Receiver<bool>,
     mut refresh: watch::Receiver<()>,
     delivery: Option<(PathBuf, Arc<super::parented_runs::ParentedRuns>)>,
+    hosted_mcp: Option<(String, Arc<super::hosted_mcp::HostedMcpAuthority>)>,
     #[cfg(feature = "embedded-drive")] resident_stops: embedded::Stops,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
@@ -204,8 +249,21 @@ pub(super) fn run(
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops);
         #[cfg(target_os = "linux")]
-        let mut hosted_children =
-            hosted::Children::with_delivery(delivery.and_then(|(data, parented)| {
+        let hosted_mcp_session = hosted_mcp.map(|(url, authority)| {
+            let (node, workspace) = (node.clone(), provision.workspace);
+            hosted::HostedMcpSession {
+                url,
+                authority,
+                workspace: Arc::new(move || {
+                    with_node(&node, |node| node.config()?.workspace(workspace))?.with_context(
+                        || format!("zooid workspace {workspace:x} is unavailable"),
+                    )
+                }),
+            }
+        });
+        #[cfg(target_os = "linux")]
+        let mut hosted_children = hosted::Children::with_services(
+            delivery.and_then(|(data, parented)| {
                 let made = (|| -> Result<_> {
                     let (node, workspace) = (node.clone(), provision.workspace);
                     Ok(std::sync::Arc::new(
@@ -238,7 +296,9 @@ pub(super) fn run(
                     )
                 })
                 .ok()
-            }));
+            }),
+            hosted_mcp_session,
+        );
         while runtime.block_on(async {
             if *stop.borrow() {
                 return false;

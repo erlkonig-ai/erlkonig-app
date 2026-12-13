@@ -2178,7 +2178,7 @@ fn cold_message_fixture(provider_has_foundation: bool, test_fetch_budget: bool) 
                 "one bounded preparation acquires one input, not the whole cold backlog");
             Ok(())
         }).unwrap();
-        owner.catalog.close().unwrap();
+        drop(owner);
     }
     // Keep advisory notes separate from answer text, as native frontends do.
     // Fixture::call intentionally collects only Text for its other callers.
@@ -2331,7 +2331,7 @@ fn foreground_message_budget_leaves_explicit_lag_then_reuses_durable_cover() {
         assert_eq!(snapshot.select_records(&selectors)?, original);
         Ok(())
     }).unwrap();
-    owner.catalog.close().unwrap();
+    drop(owner);
 }
 
 #[test]

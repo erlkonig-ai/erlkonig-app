@@ -2,11 +2,14 @@
 
 mod process;
 
+use super::super::hosted_mcp::HostedMcpAuthority;
 use super::super::spawn_delivery::{self, SpawnDelivery};
+use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use faculties::spawn::{
-    ChildExit, ChildSpec, Commit, FeedEnd, HostKey, LaunchConfig, LaunchRequest, Placement,
-    Provider, RealiseRequest, Realised, Refusal, Spawn, given_name, next_context_due, unit_for,
+    ChildExit, ChildSpec, Commit, FeedEnd, HostKey, HostedMcp, LaunchConfig, LaunchRequest,
+    Placement, Provider, RealiseRequest, Realised, Refusal, Spawn, given_name, next_context_due,
+    unit_for,
 };
 use std::{
     fs::{File, OpenOptions},
@@ -46,17 +49,28 @@ fn vacant(spawn: &Spawn, name: &str) -> Result<bool> {
 
 /// Only process handles, cancellation and pending end observations live
 /// here. Run and conversation identity stay in Spawn's native collection.
+pub(super) struct HostedMcpSession {
+    pub(super) url: String,
+    pub(super) authority: Arc<HostedMcpAuthority>,
+    pub(super) workspace: Arc<dyn Fn() -> Result<Workspace> + Send + Sync>,
+}
+
 #[derive(Default)]
 pub(super) struct Children {
     live: Vec<Active>,
     recovered: bool,
     /// The node's own delivery for the fed children it parents.
     delivery: Option<Arc<SpawnDelivery>>,
+    /// The node's own hosted MCP endpoint and per-run grant authority.
+    hosted_mcp: Option<HostedMcpSession>,
 }
 
 impl Drop for Children {
     fn drop(&mut self) {
         self.cancel();
+        if let Some(session) = &self.hosted_mcp {
+            session.authority.revoke_all();
+        }
         for child in &mut self.live {
             child.ready(true);
         }
@@ -68,6 +82,7 @@ struct Active {
     run: Id,
     declaration: Id,
     stop: Arc<OnceLock<Stop>>,
+    hosted_mcp: Option<Arc<HostedMcpAuthority>>,
     child: Child,
     _owner: File,
 }
@@ -80,7 +95,15 @@ enum Child {
 }
 
 impl Active {
+    fn revoke_mcp(&self) {
+        if let Some(authority) = &self.hosted_mcp {
+            authority.revoke(self.run);
+        }
+    }
+
     fn cancel(&self) {
+        // Revoke at the run fence immediately, before waiting for reap or settlement.
+        self.revoke_mcp();
         let _ = self.stop.set(Stop::Cancelled);
     }
 
@@ -89,7 +112,11 @@ impl Active {
             let Child::Running(worker) = std::mem::replace(&mut self.child, Child::Lost) else {
                 unreachable!("worker just matched");
             };
-            match worker.join() {
+            let joined = worker.join();
+            // Revoke immediately upon exit/reap, even if settlement later fails
+            // and retains this child in `live`.
+            self.revoke_mcp();
+            match joined {
                 Ok(Ok(reaped)) => {
                     if let Some(error) = &reaped.input_problem {
                         eprintln!("Zooid {} run {:x} input: {error:#}", self.name, self.run);
@@ -121,10 +148,16 @@ impl Active {
 }
 
 impl Children {
-    pub(super) fn with_delivery(delivery: Option<Arc<SpawnDelivery>>) -> Self {
-        let mut children = Self::default();
-        children.delivery = delivery;
-        children
+    pub(super) fn with_services(
+        delivery: Option<Arc<SpawnDelivery>>,
+        hosted_mcp: Option<HostedMcpSession>,
+    ) -> Self {
+        Self {
+            live: Vec::new(),
+            recovered: false,
+            delivery,
+            hosted_mcp,
+        }
     }
 
     /// Run `run` of `name` ends, before its fence: its delivery profile
@@ -154,6 +187,7 @@ impl Children {
     /// provider is still running when it observes the request.
     pub(super) fn stop_for_shutdown(&self) {
         for child in &self.live {
+            child.revoke_mcp();
             let _ = child.stop.set(Stop::Shutdown);
         }
     }
@@ -185,6 +219,9 @@ impl Children {
             if !vacant(spawn, &ended.name)? {
                 waiting = true;
                 continue;
+            }
+            if let Some(session) = &self.hosted_mcp {
+                session.authority.cleanup_stale_credential(&ended.name, ended.run);
             }
             self.end(&ended.name, ended.run)?;
             let finished = spawn.finish(&ended.name, ended.run, ChildExit::Lost)?;
@@ -284,9 +321,26 @@ impl Children {
         }
         // A busy child keeps the binary selected at its commit. Resolve only
         // after acquiring the launch lock and before rendering any scripts.
+        // Hosted MCP failures fail closed before commit; never fall back to
+        // standalone `faculties mcp` or a node bearer.
+        let (hosted_mcp_spec, hosted_workspace) = match &self.hosted_mcp {
+            Some(session) => {
+                let bridge = provision.resolve_mcp_bridge()?;
+                let workspace = (session.workspace)()?;
+                (
+                    Some(HostedMcp {
+                        program: bridge,
+                        url: session.url.clone(),
+                        credential_dir: session.authority.credential_dir().to_path_buf(),
+                    }),
+                    Some(workspace),
+                )
+            }
+            None => (None, None),
+        };
         let pinned;
-        let (spawn, launch) = if self.delivery.is_some() {
-            let config = provision.hosted_launch()?;
+        let (spawn, launch) = if self.delivery.is_some() || hosted_mcp_spec.is_some() {
+            let config = provision.hosted_launch(hosted_mcp_spec)?;
             pinned = (
                 provision.spawn(spawn.storage().clone(), config.clone()),
                 config,
@@ -363,11 +417,26 @@ impl Children {
             }
             _ => None,
         };
-        let started = launched
-            .child
-            .take()
-            .context("committed hosted run has no child")
-            .and_then(|spec| start_provider(spawn, launch, spec, &unit, delivery));
+        let mcp_authority = self.hosted_mcp.as_ref().map(|s| s.authority.clone());
+        let provisioned_mcp = match (&self.hosted_mcp, hosted_workspace) {
+            (Some(session), Some(workspace)) => session
+                .authority
+                .provision(&launched.name, run, workspace)
+                .map(|_| ()),
+            (Some(_), None) => Err(anyhow::anyhow!(
+                "hosted MCP session had no resolved workspace binding"
+            )),
+            (None, _) => Ok(()),
+        };
+        let started = provisioned_mcp.and_then(|()| {
+            launched
+                .child
+                .take()
+                .context("committed hosted run has no child")
+                .and_then(|spec| {
+                    start_provider(spawn, launch, spec, &unit, delivery, mcp_authority.clone())
+                })
+        });
         match started {
             Ok((stop, worker)) => {
                 self.live.push(Active {
@@ -375,12 +444,18 @@ impl Children {
                     run,
                     declaration: placement.declaration,
                     stop,
+                    hosted_mcp: mcp_authority,
                     child: Child::Running(worker),
                     _owner: owner,
                 });
                 Ok(Realised::Started(launched))
             }
             Err(error) => {
+                // Guard the commit-to-start gap: revoke before recording NotStarted
+                // or pushing into `live` on settlement failure.
+                if let Some(authority) = &mcp_authority {
+                    authority.revoke(run);
+                }
                 let why = format!("{error:#}");
                 if let Err(failure) = spawn.finish(
                     &placement.name,
@@ -392,6 +467,7 @@ impl Children {
                         run,
                         declaration: placement.declaration,
                         stop: Arc::new(OnceLock::from(Stop::Cancelled)),
+                        hosted_mcp: mcp_authority,
                         child: Child::NotStarted(why),
                         _owner: owner,
                     });
@@ -409,6 +485,7 @@ fn start_provider(
     spec: ChildSpec,
     unit: &str,
     delivery: Option<Arc<SpawnDelivery>>,
+    hosted_mcp: Option<Arc<HostedMcpAuthority>>,
 ) -> Result<(Arc<OnceLock<Stop>>, JoinHandle<Result<Reaped>>)> {
     ensure!(
         spec.unit == unit,
@@ -456,6 +533,15 @@ fn start_provider(
                     .map_err(|error| format!("{error:#}")),
             )?;
             started?;
+            struct RevokeOnExit(Option<Arc<HostedMcpAuthority>>, Id);
+            impl Drop for RevokeOnExit {
+                fn drop(&mut self) {
+                    if let Some(authority) = &self.0 {
+                        authority.revoke(self.1);
+                    }
+                }
+            }
+            let _revoke_on_exit = RevokeOnExit(hosted_mcp, spec.run);
             let context_over = AtomicBool::new(false);
             supervise(
                 process,
@@ -536,6 +622,155 @@ mod outlived_tests {
         assert!(!records_outlived_input(FeedEnd::Stopped));
         assert!(!records_outlived_input(FeedEnd::Despawned));
         assert!(!records_outlived_input(FeedEnd::AgentGone));
+    }
+}
+
+#[cfg(test)]
+mod hosted_mcp_fence_tests {
+    use super::*;
+    use crate::node_store::NodeStore;
+    use faculties::mcp::http::ScopedAuth;
+    use std::sync::mpsc;
+    use triblespace::core::{id::genid, signing_key_file};
+
+    fn test_workspace(dir: &Path) -> Workspace {
+        let pile = dir.join("node.pile");
+        std::fs::File::create(&pile).unwrap();
+        let key = dir.join("node.key");
+        let signer = signing_key_file::init(&key).unwrap();
+        let mut store = NodeStore::open(&pile, signer).unwrap();
+        let view = store.config().unwrap();
+        let id = store.create_workspace(&view, "FenceWS").unwrap();
+        let view = store.config().unwrap();
+        let ws = view.workspace(id).unwrap().unwrap();
+        store.close().unwrap();
+        ws
+    }
+
+    #[test]
+    fn fence_unplaced_and_shutdown_revoke_still_running_child_before_reap_or_settlement() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+        let authority = Arc::new(HostedMcpAuthority::new(dir.path().join("hosted-mcp")));
+        let run = *genid();
+        let cred = authority.provision("still-running", run, ws).unwrap();
+        let token = std::fs::read_to_string(&cred).unwrap();
+        assert_eq!(authority.authenticate(&token), Some(run));
+        assert!(cred.exists());
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+            Ok(Reaped {
+                status: std::process::Command::new("/bin/true").status().unwrap(),
+                input_problem: None,
+                oom_killed: Ok(None),
+            })
+        });
+        let owner_lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(dir.path().join("owner.lock"))
+            .unwrap();
+        let mut children = Children::with_services(
+            None,
+            Some(HostedMcpSession {
+                url: "http://127.0.0.1:41234/".into(),
+                authority: authority.clone(),
+                workspace: Arc::new(|| anyhow::bail!("unused")),
+            }),
+        );
+        children.live.push(Active {
+            name: "still-running".into(),
+            run,
+            declaration: *genid(),
+            stop: Arc::new(OnceLock::new()),
+            hosted_mcp: Some(authority.clone()),
+            child: Child::Running(worker),
+            _owner: owner_lock,
+        });
+
+        // Fence while the child worker is STILL running (neither reaped nor settled).
+        children.fence_unplaced(&[]);
+        assert_eq!(children.live.len(), 1, "child has not been reaped or settled yet");
+        assert!(!authority.is_active(run), "grant must be revoked immediately at cancel fence");
+        assert_eq!(authority.authenticate(&token), None, "bearer must fail immediately");
+        assert!(!cred.exists(), "per-run credential file must be unlinked at cancel fence");
+
+        release_tx.send(()).unwrap();
+        assert!(children.live[0].ready(true));
+        children.live.clear();
+    }
+
+    #[test]
+    fn ready_revokes_on_exit_even_before_settlement_and_drop_revokes_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = test_workspace(dir.path());
+        let authority = Arc::new(HostedMcpAuthority::new(dir.path().join("hosted-mcp")));
+        let run_exit = *genid();
+        let cred_exit = authority.provision("exit-child", run_exit, ws.clone()).unwrap();
+        let run_shut = *genid();
+        let cred_shut = authority.provision("shut-child", run_shut, ws).unwrap();
+
+        let worker_exit = std::thread::spawn(|| {
+            Ok(Reaped {
+                status: std::process::Command::new("/bin/true").status().unwrap(),
+                input_problem: None,
+                oom_killed: Ok(None),
+            })
+        });
+        let (tx, rx) = mpsc::channel::<()>();
+        let worker_shut = std::thread::spawn(move || {
+            let _ = rx.recv();
+            Ok(Reaped {
+                status: std::process::Command::new("/bin/true").status().unwrap(),
+                input_problem: None,
+                oom_killed: Ok(None),
+            })
+        });
+        let lock1 = OpenOptions::new().create(true).write(true).open(dir.path().join("l1")).unwrap();
+        let lock2 = OpenOptions::new().create(true).write(true).open(dir.path().join("l2")).unwrap();
+        let mut children = Children::with_services(
+            None,
+            Some(HostedMcpSession {
+                url: "http://127.0.0.1:41234/".into(),
+                authority: authority.clone(),
+                workspace: Arc::new(|| anyhow::bail!("unused")),
+            }),
+        );
+        children.live.push(Active {
+            name: "exit-child".into(),
+            run: run_exit,
+            declaration: *genid(),
+            stop: Arc::new(OnceLock::new()),
+            hosted_mcp: Some(authority.clone()),
+            child: Child::Running(worker_exit),
+            _owner: lock1,
+        });
+        children.live.push(Active {
+            name: "shut-child".into(),
+            run: run_shut,
+            declaration: *genid(),
+            stop: Arc::new(OnceLock::new()),
+            hosted_mcp: Some(authority.clone()),
+            child: Child::Running(worker_shut),
+            _owner: lock2,
+        });
+
+        // Reaping exit-child revokes its grant immediately, before any settlement runs.
+        assert!(children.live[0].ready(true));
+        assert!(!authority.is_active(run_exit));
+        assert!(!cred_exit.exists());
+        // shut-child is still active until stop_for_shutdown!
+        assert!(authority.is_active(run_shut));
+        assert!(cred_shut.exists());
+
+        children.stop_for_shutdown();
+        assert!(!authority.is_active(run_shut), "stop_for_shutdown must revoke before reap");
+        assert!(!cred_shut.exists());
+
+        tx.send(()).unwrap();
+        drop(children);
     }
 }
 

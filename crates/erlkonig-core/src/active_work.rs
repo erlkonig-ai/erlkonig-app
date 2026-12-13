@@ -1,8 +1,9 @@
 //! Ephemeral work owned by this app, not telemetry or network throughput.
 
 use anyhow::Result;
-use faculties::mcp::{Bytes, Faculty, Tool};
+use faculties::mcp::{Bytes, Faculty, Tool, http::ScopedFaculty};
 use faculties::out::Out;
+use triblespace::core::id::Id;
 use std::future::Future;
 use std::sync::{
     Arc,
@@ -31,6 +32,16 @@ impl ActiveWork {
 
     pub(crate) fn faculty<'a>(&'a self, inner: &'a dyn Faculty) -> WorkingFaculty<'a> {
         WorkingFaculty {
+            inner,
+            activity: self,
+        }
+    }
+
+    pub(crate) fn scoped_faculty<'a>(
+        &'a self,
+        inner: &'a dyn ScopedFaculty,
+    ) -> WorkingScopedFaculty<'a> {
+        WorkingScopedFaculty {
             inner,
             activity: self,
         }
@@ -74,6 +85,44 @@ impl Faculty for WorkingFaculty<'_> {
             finish(bytes, out)
         });
         Ok(Some(prepared))
+    }
+}
+
+pub(crate) struct WorkingScopedFaculty<'a> {
+    inner: &'a dyn ScopedFaculty,
+    activity: &'a ActiveWork,
+}
+
+impl ScopedFaculty for WorkingScopedFaculty<'_> {
+    fn catalog(&self) -> &dyn Faculty {
+        self.inner.catalog()
+    }
+
+    fn check(&self, grant: Id) -> Result<()> {
+        self.inner.check(grant)
+    }
+
+    fn prepare_host_input(
+        &self,
+        grant: Id,
+        name: &str,
+        arguments: Bytes,
+    ) -> Result<Option<faculties::mcp::HostInput<'_>>> {
+        let Some(mut prepared) = self.inner.prepare_host_input(grant, name, arguments)? else {
+            return Ok(None);
+        };
+        let work = self.activity.enter();
+        let finish = prepared.finish;
+        prepared.finish = Box::new(move |bytes, out| {
+            let _work = work;
+            finish(bytes, out)
+        });
+        Ok(Some(prepared))
+    }
+
+    fn call(&self, grant: Id, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
+        let _work = self.activity.enter();
+        self.inner.call(grant, name, arguments, out)
     }
 }
 
