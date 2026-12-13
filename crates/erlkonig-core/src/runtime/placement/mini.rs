@@ -147,6 +147,7 @@ impl ResidentModel for Mini {
             .check(&previous, false, None)
             .map_err(|why| anyhow::anyhow!("{why}"))?;
         let observed = stop.clone();
+        let mut stalls = [false; 2];
         let monitor = thread::Builder::new()
             .name("mini-resource-observer".into())
             .spawn(move || {
@@ -162,8 +163,19 @@ impl ResidentModel for Mini {
                         Ok(now)
                     });
                     match reading {
-                        Ok(now) => previous = now,
+                        Ok(now) => {
+                            let next = policy.stalls(&now);
+                            if policy.stall_telemetry_only && next != stalls {
+                                eprintln!(
+                                    "Mini PSI telemetry: above thresholds (owner, host)={next:?}, full avg10={:?}/{:?}, available bytes={:?}",
+                                    now.owner_full_avg10, now.host_full_avg10, now.available
+                                );
+                            }
+                            stalls = next;
+                            previous = now;
+                        }
                         Err(error) => {
+                            eprintln!("Mini resource observer cancelling model: {error:#}");
                             observed.cancel();
                             return Err(error);
                         }
@@ -213,6 +225,9 @@ impl Sessions {
                             })
                         }))
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("Mini owner panicked")));
+                        if let Err(error) = &result {
+                            eprintln!("Mini model owner failed: {error:#}");
+                        }
                         let reason = result
                             .as_ref()
                             .err()
@@ -296,6 +311,7 @@ impl ResidentSessions for Sessions {
                 .is_some_and(|n| n <= self.mini.provision.initial_token_price_limit.get()),
             "initial prompt plus floor exceeds operator price"
         );
+        eprintln!("Mini initial tokens: prompt={prompt} floor={floor}");
         let sessions = self.owner(&stop)?;
         stop.reads().check()?;
         admitted.attach_in_process(&sessions, move || stop.flag().load(Ordering::Acquire))
@@ -353,6 +369,7 @@ mod tests {
             "tensor_pool_bytes": 1024
         });
         let omitted: Provision = serde_json::from_value(base.clone()).unwrap();
+        assert!(!omitted.resource_policy.stall_telemetry_only);
         assert_eq!(KvFormat::from(omitted.global_kv_format), KvFormat::Nvfp4);
         for (raw, expected) in [
             ("nvfp4", KvFormat::Nvfp4),
