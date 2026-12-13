@@ -726,6 +726,8 @@ mod hosted_mcp_fence_tests {
                 workspace: Arc::new(|| anyhow::bail!("unused")),
             }),
         );
+        // Bind sender after `children` so unwind disconnects the channel before `Children::drop` joins.
+        let release_tx = release_tx;
         children.live.push(Active {
             name: "still-running".into(),
             run,
@@ -784,6 +786,8 @@ mod hosted_mcp_fence_tests {
                 workspace: Arc::new(|| anyhow::bail!("unused")),
             }),
         );
+        // Bind sender after `children` so unwind disconnects the channel before `Children::drop` joins.
+        let tx = tx;
         children.live.push(Active {
             name: "exit-child".into(),
             run: run_exit,
