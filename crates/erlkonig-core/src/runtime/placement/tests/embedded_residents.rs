@@ -22,6 +22,7 @@ struct Measurements {
     resumed: Mutex<Vec<(usize, Id, Vec<String>)>>,
     hold_first: std::sync::atomic::AtomicBool,
     preparing: std::sync::atomic::AtomicBool,
+    opening: Mutex<Vec<drive::world::Event>>,
 }
 #[derive(Clone, Default)]
 struct Model(Arc<Measurements>);
@@ -59,6 +60,7 @@ impl ResidentSessions for Model {
             .unwrap();
         let tail = native.resumes();
         if index == 0 && self.0.hold_first.load(Ordering::Acquire) {
+            *self.0.opening.lock().unwrap() = prepared.wake_events(0);
             self.0.preparing.store(true, Ordering::Release);
             tokio::runtime::Builder::new_current_thread()
                 .build()?
@@ -290,6 +292,17 @@ fn local_mind_provisioning_checks_workspace_without_opening_the_model() -> Resul
     std::fs::write(&path, serde_json::to_vec(&provision)?)?;
     assert!(fixture.provision.clone().with_local_mind(&path).is_err());
     provision["host_upload_bytes"] = 4096.into();
+    // Explicit global_kv_format values are accepted without opening the model;
+    // unknown formats fail closed.
+    for fmt in ["nvfp4", "fp8", "fp8_e4m3", "bf16"] {
+        provision["global_kv_format"] = fmt.into();
+        std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+        fixture.provision.clone().with_local_mind(&path)?;
+    }
+    provision["global_kv_format"] = "int2".into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    assert!(fixture.provision.clone().with_local_mind(&path).is_err());
+    provision["global_kv_format"] = "nvfp4".into();
     provision["workspace"] = format!("{:x}", genid().id).into();
     std::fs::write(&path, serde_json::to_vec(&provision)?)?;
     let refused = fixture.provision.with_local_mind(&path).err().unwrap();
@@ -334,6 +347,30 @@ fn workspace_wake_uses_its_life_control_and_a_fresh_life_can_retry() -> Result<(
     assert!(resumed.wake().system_prompt.contains("scratch"));
     drop(resumed);
     storage.close()
+}
+
+#[test]
+fn first_embedded_wake_uses_the_revised_brief() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let model = Model::default();
+    model.0.hold_first.store(true, Ordering::Release);
+    let (fixture, publisher) = declared(&temp, &model, &NAMES[..1])?;
+    publisher.rebrief(&faculties::spawn::BriefRequest {
+        name: NAMES[0].into(),
+        brief: "Updated before launch".into(),
+        persona: PUBLISHER.into(),
+        reason: None,
+    })?;
+    let mut runtime = fixture.start()?;
+    wait(&runtime, || model.0.preparing.load(Ordering::Acquire));
+    runtime.finish()?;
+    let expected = drive::world::Event::text_result(
+        0,
+        drive::context::brief_command("declaration")?,
+        "Updated before launch",
+    );
+    assert_eq!(model.0.opening.lock().unwrap().last(), Some(&expected));
+    publisher.storage().close()
 }
 
 #[test]

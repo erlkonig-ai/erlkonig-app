@@ -44,4 +44,4 @@ tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("embedded-drive", "embedded-mini"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("embedded-drive", "embedded-mini", "wemm"))'] }

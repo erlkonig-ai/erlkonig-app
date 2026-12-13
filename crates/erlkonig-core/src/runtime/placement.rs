@@ -202,13 +202,21 @@ impl PlacementExecutor {
 
     fn open(&self, node: &SharedNode, binding: &NodeBinding) -> Result<Storage> {
         let signer = VerifyingKey::from_bytes(&binding.signer)?;
-        let workspace = with_node(node, |node| {
-            node.config()?
+        let (workspace, shared_pile) = with_node(node, |node| {
+            let workspace = node
+                .config()?
                 .workspace(self.workspace)?
-                .with_context(|| format!("zooid workspace {:X} is unavailable", self.workspace))
+                .with_context(|| format!("zooid workspace {:X} is unavailable", self.workspace))?;
+            Ok((workspace, node.pile.clone()))
         })?;
         Ok(
-            Storage::shared_local(binding.pile.clone(), Some(binding.content_key()?)).with_workspace(
+            Storage::shared_local_from_pile(
+                binding.pile.clone(),
+                Some(binding.content_key()?),
+                shared_pile,
+                signer,
+            )
+            .with_workspace(
                 faculties::workspace::Workspace {
                     id: workspace.id,
                     anchor: workspace.anchor,

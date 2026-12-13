@@ -8,7 +8,7 @@ use drive::{
     mind::Mind,
     mini::{
         host::{self, LocalSessions},
-        startup::{self, ModelOptions},
+        startup::{self, KvFormat, ModelOptions},
     },
     shell::PreparedShell,
 };
@@ -21,6 +21,26 @@ use std::{
     time::Duration,
 };
 use triblespace::prelude::Id;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GlobalKvFormat {
+    #[default]
+    Nvfp4,
+    #[serde(alias = "fp8")]
+    Fp8E4m3,
+    Bf16,
+}
+
+impl From<GlobalKvFormat> for KvFormat {
+    fn from(fmt: GlobalKvFormat) -> Self {
+        match fmt {
+            GlobalKvFormat::Nvfp4 => KvFormat::Nvfp4,
+            GlobalKvFormat::Fp8E4m3 => KvFormat::Fp8E4m3,
+            GlobalKvFormat::Bf16 => KvFormat::Bf16,
+        }
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +66,10 @@ struct Provision {
     host_upload_bytes: Option<NonZeroUsize>,
     #[serde(default)]
     vision: bool,
+    /// Storage format for global (full-attention) KV cache segments.
+    /// Defaults to `nvfp4` (token-block-16 V^T NVFP4 SageAttention3).
+    #[serde(default)]
+    global_kv_format: GlobalKvFormat,
 }
 
 #[derive(Clone)]
@@ -89,6 +113,7 @@ impl super::PlacementExecutor {
                 root: Id::from_hex(&p.model_root).context("invalid model root")?,
                 collection: p.model_collection.clone(),
                 vision: p.vision,
+                global_kv_format: p.global_kv_format.into(),
             },
             provision: Arc::new(p),
         };
@@ -122,6 +147,7 @@ impl ResidentModel for Mini {
             .check(&previous, false, None)
             .map_err(|why| anyhow::anyhow!("{why}"))?;
         let observed = stop.clone();
+        let mut stalls = [false; 2];
         let monitor = thread::Builder::new()
             .name("mini-resource-observer".into())
             .spawn(move || {
@@ -137,8 +163,19 @@ impl ResidentModel for Mini {
                         Ok(now)
                     });
                     match reading {
-                        Ok(now) => previous = now,
+                        Ok(now) => {
+                            let next = policy.stalls(&now);
+                            if policy.stall_telemetry_only && next != stalls {
+                                eprintln!(
+                                    "Mini PSI telemetry: above thresholds (owner, host)={next:?}, full avg10={:?}/{:?}, available bytes={:?}",
+                                    now.owner_full_avg10, now.host_full_avg10, now.available
+                                );
+                            }
+                            stalls = next;
+                            previous = now;
+                        }
                         Err(error) => {
+                            eprintln!("Mini resource observer cancelling model: {error:#}");
                             observed.cancel();
                             return Err(error);
                         }
@@ -188,6 +225,9 @@ impl Sessions {
                             })
                         }))
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("Mini owner panicked")));
+                        if let Err(error) = &result {
+                            eprintln!("Mini model owner failed: {error:#}");
+                        }
                         let reason = result
                             .as_ref()
                             .err()
@@ -271,6 +311,7 @@ impl ResidentSessions for Sessions {
                 .is_some_and(|n| n <= self.mini.provision.initial_token_price_limit.get()),
             "initial prompt plus floor exceeds operator price"
         );
+        eprintln!("Mini initial tokens: prompt={prompt} floor={floor}");
         let sessions = self.owner(&stop)?;
         stop.reads().check()?;
         admitted.attach_in_process(&sessions, move || stop.flag().load(Ordering::Acquire))
@@ -292,5 +333,57 @@ impl ResidentSessions for Sessions {
         }
         ensure!(failures.is_empty(), "{}", failures.join("; "));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provision_global_kv_format_defaults_to_nvfp4_and_maps_all_variants() {
+        let base = serde_json::json!({
+            "workspace": "00000000000000000000000000000001",
+            "model_spec": "00000000000000000000000000000002",
+            "model_pile": "/tmp/model.pile",
+            "model_collection": "00000000000000000000000000000003",
+            "model_root": "00000000000000000000000000000004",
+            "system_prompt": "scratch",
+            "context_window_tokens": 1024,
+            "memory_chars": 256,
+            "initial_token_price_limit": 1024,
+            "required_available_bytes": 1,
+            "resource_policy": {
+                "evidence": "unit",
+                "bind_host_bytes": 1,
+                "bind_charged_bytes": 1,
+                "reserve_host_bytes": 1,
+                "reserve_charged_bytes": 1,
+                "reclaim_credit_cap_bytes": 0,
+                "full_stall_avg10_limit_percent": 10,
+                "host_full_stall_avg10_limit_percent": 10
+            },
+            "max_sessions": 2,
+            "total_context_tokens": 2048,
+            "resident_kv_tokens": 256,
+            "tensor_pool_bytes": 1024
+        });
+        let omitted: Provision = serde_json::from_value(base.clone()).unwrap();
+        assert!(!omitted.resource_policy.stall_telemetry_only);
+        assert_eq!(KvFormat::from(omitted.global_kv_format), KvFormat::Nvfp4);
+        for (raw, expected) in [
+            ("nvfp4", KvFormat::Nvfp4),
+            ("fp8", KvFormat::Fp8E4m3),
+            ("fp8_e4m3", KvFormat::Fp8E4m3),
+            ("bf16", KvFormat::Bf16),
+        ] {
+            let mut v = base.clone();
+            v["global_kv_format"] = raw.into();
+            let parsed: Provision = serde_json::from_value(v).unwrap();
+            assert_eq!(KvFormat::from(parsed.global_kv_format), expected);
+        }
+        let mut bad = base;
+        bad["global_kv_format"] = "int2".into();
+        assert!(serde_json::from_value::<Provision>(bad).is_err());
     }
 }

@@ -30,12 +30,12 @@ use triblespace::core::{
     collection::CollectionHandle,
     id::{Id, genid},
     patch::{Entry, IdentitySchema, PATCH},
-    repo::{SnapshotSource, StorageClose, StoreChanges, StoreSnapshot},
+    repo::{SnapshotSource, StorageClose, StorageFlush, StoreChanges, StoreSnapshot},
     repo::pile::{Pile, PileSnapshot, ReadError},
     signing_key_file,
 };
 use triblespace_net::peer::{Peer, PeerConfig};
-use triblespace_net::reconcile::{CLIMB_STEP, Hydration, ReplicationMode, climb};
+use triblespace_net::reconcile::{CLIMB_STEP, Hydration, ReplicationMode};
 
 mod placement;
 mod delivery_authority;
@@ -49,6 +49,8 @@ mod spawn_delivery;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
+mod wemm_upkeep;
+pub use wemm_upkeep::WemmUpkeepConfig;
 mod shared_pile;
 mod maintenance_worker;
 mod discovery;
@@ -72,6 +74,7 @@ pub struct Runtime {
     status: Arc<Mutex<Status>>,
     activity: ActiveWork,
     node: SharedNode,
+    shared_pile: Option<shared_pile::SharedPile>,
     shared_storage: faculties::storage::Storage,
     hosted_mcp: Arc<hosted_mcp::HostedMcpAuthority>,
     delivery: Arc<delivery_authority::NodeDeliveryAuthority>,
@@ -200,7 +203,16 @@ impl Runtime {
         if let Err(error) = replay {
             return Err(crate::node_store::with_close_error(error, pile.close().context("close node pile")));
         }
-        let mut node = NodeStore::from_pile(pile, signer.clone())?;
+        let shared_pile = shared_pile::SharedPile::new(pile);
+        let mut node = match NodeStore::from_shared_pile(shared_pile.clone(), signer.clone()) {
+            Ok(node) => node,
+            Err(error) => {
+                return Err(crate::node_store::with_close_error(
+                    error,
+                    shared_pile.close().context("close node pile"),
+                ));
+            }
+        };
         let port = node.config().and_then(|view| view.mcp_port())
             .unwrap_or_else(|_| NodeSettings::default().mcp_port);
         let node = Arc::new(Mutex::new(Some(node)));
@@ -228,11 +240,14 @@ impl Runtime {
             // empty until placement commits one, so a grant a previous process
             // left selects nothing before its recovery.
             let parented = Arc::new(parented_runs::ParentedRuns::default());
-            // Content is signed by the retained legacy key; a miss asks this
-            // pile's owner (this process's sync owner, when it runs).
-            let shared_storage = faculties::storage::Storage::shared(
+            // Content is signed by the retained legacy key, and the store is
+            // this node's one opened pile; a miss asks this pile's owner (this
+            // process's sync owner, when it runs), never an endpoint of its own.
+            let shared_storage = faculties::storage::Storage::shared_from_pile(
                 binding.pile.clone(),
                 Some(binding.content_key()?),
+                shared_pile.clone(),
+                signer.verifying_key(),
             );
             let hosted_mcp = Arc::new(hosted_mcp::HostedMcpAuthority::new(
                 layout.dir.join("hosted-mcp"),
@@ -243,9 +258,37 @@ impl Runtime {
             let channel = faculties::mcp::delivery::Delivery::new(
                 authority.clone(), layout.dir.join("delivery-ledger"),
             );
+            let discord_node = node.clone();
+            let discord_storage = shared_storage.clone();
+            let discord_signer = signer.verifying_key();
             config = config
                 .with_delivery(channel.clone())
-                .with_scoped_auth(hosted_mcp.clone());
+                .with_scoped_auth(hosted_mcp.clone())
+                .with_discord_live(Arc::new(move |frame| {
+                    faculties::discord::live_bridge::handle_frame(
+                        |workspace_hex| {
+                            let ws_id = Id::from_hex(workspace_hex).with_context(|| {
+                                format!("invalid workspace revision ID {workspace_hex:?}")
+                            })?;
+                            let workspace = with_node(&discord_node, |node| {
+                                node.config()?
+                                    .workspace(ws_id)?
+                                    .with_context(|| format!("workspace {ws_id:X} is unavailable"))
+                            })?;
+                            let pinned = discord_storage.clone().with_workspace(
+                                faculties::workspace::Workspace {
+                                    id: workspace.id,
+                                    anchor: workspace.anchor,
+                                    label: workspace.label,
+                                    routes: workspace.routes,
+                                },
+                                discord_signer,
+                            );
+                            Ok(faculties::discord::Discord::with_storage(pinned))
+                        },
+                        frame,
+                    )
+                }));
             config.body_timeout = Duration::from_secs(5);
             let endpoint = http::Endpoint::bind(config)
                 .context("cannot open the local authenticated MCP service")?;
@@ -293,9 +336,46 @@ impl Runtime {
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                     .map_or(Ok(()), NodeStore::close);
-                return Err(crate::node_store::with_close_error(error, closed));
+                let pile_closed = shared_pile.close().context("close node pile");
+                let error = crate::node_store::with_close_error(error, closed);
+                return Err(crate::node_store::with_close_error(error, pile_closed));
             }
         };
+        #[cfg(feature = "wemm")]
+        let prepared_wemm = match control.wemm_upkeep() {
+            Some(config) => match wemm_upkeep::PreparedWemmUpkeep::prepare(&binding.pile, &config) {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    let closed = node
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .map_or(Ok(()), NodeStore::close);
+                    let shared_closed = shared_storage.close();
+                    drop((authority, channel, hosted_mcp, endpoint));
+                    let pile_closed = shared_pile.close().context("close node pile");
+                    let error = crate::node_store::with_close_error(error, closed);
+                    let error = crate::node_store::with_close_error(error, shared_closed);
+                    return Err(crate::node_store::with_close_error(error, pile_closed));
+                }
+            },
+            None => None,
+        };
+        #[cfg(not(feature = "wemm"))]
+        if control.wemm_upkeep().is_some() {
+            let closed = node
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .map_or(Ok(()), NodeStore::close);
+            let shared_closed = shared_storage.close();
+            drop((authority, channel, hosted_mcp, endpoint));
+            let pile_closed = shared_pile.close().context("close node pile");
+            let error = anyhow::anyhow!("this build has no wemm support");
+            let error = crate::node_store::with_close_error(error, closed);
+            let error = crate::node_store::with_close_error(error, shared_closed);
+            return Err(crate::node_store::with_close_error(error, pile_closed));
+        }
         let (stop, _) = watch::channel(false);
         let (services, retries) = ServiceControl::new(status.clone(), stop.clone());
         let mut app = Self {
@@ -303,6 +383,7 @@ impl Runtime {
             status,
             activity: ActiveWork::default(),
             node,
+            shared_pile: Some(shared_pile),
             shared_storage: shared_storage.clone(),
             hosted_mcp: hosted_mcp.clone(),
             delivery: authority.clone(),
@@ -319,6 +400,12 @@ impl Runtime {
             lock: Some(lock),
             startup_notice: control.notice(),
         };
+        #[cfg(feature = "wemm")]
+        if let Some(prepared_wemm) = prepared_wemm {
+            let wemm_stop = app.stop.subscribe();
+            app.workers
+                .push(prepared_wemm.start(shared_storage.clone(), wemm_stop)?);
+        }
         let profile_dir = provisioned.then(|| layout.dir.clone());
         let profile_signer = app.binding.signer;
         let profile_stop = app.stop.subscribe();
@@ -600,6 +687,11 @@ impl Runtime {
         if let Some(node) = self.node.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if let Err(e) = node.close() {
                 failures.push(format!("close node pile: {e:#}"));
+            }
+        }
+        if let Some(pile) = self.shared_pile.take() {
+            if let Err(e) = pile.close() {
+                failures.push(format!("close shared pile: {e:#}"));
             }
         }
         self.lock.take();
@@ -1226,8 +1318,21 @@ fn replay_local(
     Ok(false)
 }
 
+fn refresh_until_stopped(
+    pile: &shared_pile::SharedPile,
+    budget: Budget,
+    mut running: impl FnMut() -> bool,
+) -> Result<bool, ReadError> {
+    while running() {
+        if pile.refresh_step(budget)?.is_complete() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn climb_until_stopped(
-    store: &mut Pile,
+    store: &shared_pile::SharedPile,
     signer: ed25519_dalek::VerifyingKey,
     stop: watch::Receiver<Option<StopCause>>,
     budget: Budget,
@@ -1235,11 +1340,18 @@ async fn climb_until_stopped(
     tokio::select! {
         biased;
         _ = session_stopping(stop) => Ok(None),
-        result = climb(
-            store, budget,
-            |snapshot| crate::workspace::selected_sync_roots(snapshot, signer),
-            |_, _| {},
-        ) => result.map(Some),
+        result = async {
+            let mut hydration = Hydration::new();
+            loop {
+                let (snapshot, progress) = store.snapshot_step(budget)?;
+                let collections = crate::workspace::selected_sync_roots(&snapshot, signer)?;
+                hydration = hydration.advance(&snapshot, &collections).await?;
+                if progress.is_complete() {
+                    return Ok::<_, anyhow::Error>(hydration);
+                }
+                tokio::task::yield_now().await;
+            }
+        } => result.map(Some),
     }
 }
 
@@ -1276,26 +1388,24 @@ fn node_session(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let metrics_root = with_node(&node, |node| Ok(node.metrics.handle()))?;
-    let mut store = Pile::open_as(&binding.pile, signer.verifying_key())
-        .with_context(|| format!("open service pile {}", binding.pile.display()))?;
+    let (metrics_root, mut store) = with_node(&node, |node| Ok((node.metrics.handle(), node.pile.clone())))?;
     let mut hydration = None;
     let replay = if settings.sync_enabled {
         runtime.block_on(climb_until_stopped(
-            &mut store, signer.verifying_key(), stop.clone(), CLIMB_STEP,
+            &store, signer.verifying_key(), stop.clone(), CLIMB_STEP,
         )).map(|climbed| {
             hydration = climbed;
             hydration.is_some()
         })
     } else {
-        replay_local(&mut store, CLIMB_STEP, || stop.borrow().is_none())
+        refresh_until_stopped(&store, CLIMB_STEP, || stop.borrow().is_none())
             .map_err(anyhow::Error::from)
     };
     match replay {
         Ok(true) if stop.borrow().is_none() => {}
         result => {
             let closed = session_result(Ok(()), [(CleanupFailure::StoreCloseFailed,
-                store.close().context("close service pile during startup"))],
+                store.flush().context("flush service pile during startup"))],
                 status, &node, attempt, stop.borrow().as_ref());
             return match result {
                 Ok(_) => closed,
@@ -1341,14 +1451,15 @@ fn node_session(
         let (identity, authority) = match crate::node_keys::sync_identity(&binding.key) {
             Ok(keys) => keys,
             Err(error) => {
-                let closed = store.close().context("close service pile");
+                // The node's shared pile stays open for NodeStore and MCP.
+                let flushed = store.flush().context("flush service pile");
                 return Err(crate::node_store::with_close_error(
                     error.context("/38 sync owner not started"),
-                    closed,
+                    flushed,
                 ));
             }
         };
-        let shared_store = shared_pile::SharedPile::new(store);
+        let shared_store = store;
         let worker_store = settings.maintenance_enabled.then(|| shared_store.clone());
         let mut peer = Peer::new(
             shared_store.clone(),
@@ -1540,7 +1651,10 @@ fn node_session(
         let stopped = peer
             .shutdown_and_join()
             .context("stop owned native endpoint");
-        let closed = peer.close().context("close owned node handle");
+        let closed = peer
+            .into_store()
+            .flush()
+            .context("flush owned node handle");
         session_result(
             driven,
             [
@@ -1627,7 +1741,7 @@ fn node_session(
         drop(driver);
         drop(previous_snapshot);
         session_result(driven, [(CleanupFailure::StoreCloseFailed,
-            store.close().context("close local maintenance handle"))], status, &node, attempt, stop.borrow().as_ref())
+            store.flush().context("flush local maintenance handle"))], status, &node, attempt, stop.borrow().as_ref())
     };
     if let Some(mut value) = sample(
         signer.verifying_key(),
@@ -2169,6 +2283,7 @@ mod tests {
                 delivery_authority::Source::Provisioned(Mutex::new(Vec::new())),
                 binding.clone(), shared_storage.clone(), node.clone(), Arc::new(parented_runs::ParentedRuns::default()),
             ).unwrap()),
+            shared_pile: None,
             shared_storage, hosted_mcp,
             binding, status, activity: ActiveWork::default(), node: node.clone(), stop, services,
             #[cfg(feature = "embedded-drive")]
@@ -2589,10 +2704,10 @@ mod tests {
         assert!((1..length).contains(&local.replayed_length()));
         local.close().unwrap();
 
-        let mut sync = Pile::open_as(&bootstrap.pile, authority).unwrap();
+        let sync = shared_pile::SharedPile::new(Pile::open_as(&bootstrap.pile, authority).unwrap());
         let (cancel, stop) = watch::channel(None);
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-            let mut climb = std::pin::pin!(climb_until_stopped(&mut sync, authority, stop, Budget::SourceBytes(1)));
+            let mut climb = std::pin::pin!(climb_until_stopped(&sync, authority, stop, Budget::SourceBytes(1)));
             assert!(climb.as_mut().poll(&mut TaskContext::from_waker(Waker::noop())).is_pending());
             cancel.send_replace(Some(StopCause::new("quit", ServiceCode::ApplicationShutdown)));
             assert!(climb.await.unwrap().is_none());
@@ -2661,6 +2776,206 @@ mod tests {
             drop(state);
             node.lock().unwrap().take().unwrap().close().unwrap();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_opens_exactly_one_pile_fd_across_node_sync_mcp_and_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(&view, &NodeSettings {
+            mcp_port: 0,
+            sync_enabled: true,
+            maintenance_enabled: true,
+        })
+        .unwrap();
+        let view = node.config().unwrap();
+        let ws = node.create_workspace(&view, "Single FD").unwrap();
+        node.close().unwrap();
+
+        let executor = PlacementExecutor::from_local_account(
+            &format!("{ws:X}"),
+            dir.path().to_path_buf(),
+            "claude",
+        )
+        .unwrap();
+        let control = crate::pile_upgrade::StartupControl::new(false)
+            .with_placement_executor(executor);
+        let mut app =
+            Runtime::start_controlled_with_guard(&layout, &control, Arc::new(|| Ok(()))).unwrap();
+        wait_for(&app, |s| s.node.services == ServiceState::Running && s.node.sync_running);
+
+        // Exercise shared_storage (MCP/workspace path) and NodeStore simultaneously
+        // while sync, maintenance, and placement workers are all live.
+        let _ = app.config().unwrap();
+        app.shared_storage
+            .with_store(|store, _signer, _rt| {
+                let _snap = store.snapshot()?;
+                Ok(())
+            })
+            .unwrap();
+        // Give placement worker a beat to open its local borrowed Storage.
+        thread::sleep(Duration::from_millis(250));
+
+        let canonical_pile = std::fs::canonicalize(&layout.default_pile()).unwrap();
+        let open_fds: Vec<String> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let target = std::fs::read_link(entry.path()).ok()?;
+                let resolved = std::fs::canonicalize(&target).unwrap_or(target);
+                (resolved == canonical_pile)
+                    .then(|| entry.file_name().to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(
+            open_fds.len(),
+            1,
+            "expected exactly 1 open FD to {} across NodeStore, Peer/maintenance, shared_storage, and PlacementExecutor; got {open_fds:?}",
+            canonical_pile.display()
+        );
+
+        // finish() must join all workers, drop all borrowed SharedPile clones,
+        // and close the sole underlying Pile cleanly (no StillShared error).
+        app.finish().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_discord_live_bridge_shares_single_pile_fd_and_serves_intake_and_say() {
+        use faculties::discord::{
+            live_bridge::{LiveDiscord, OwnerDiscordClient},
+            say::SayQueue,
+            Presence, PresenceChange, SayOutcome, Sentence, Utterance,
+        };
+        use faculties::voice::options::SpeechOptions;
+        use std::num::NonZeroU64;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(&view, &NodeSettings {
+            mcp_port: 0,
+            sync_enabled: true,
+            maintenance_enabled: true,
+        })
+        .unwrap();
+        let view = node.config().unwrap();
+        let ws = node.create_workspace(&view, "Discord Bridge").unwrap();
+        node.close().unwrap();
+
+        let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
+        wait_for(&app, |s| s.node.services == ServiceState::Running && s.mcp_url.is_some());
+        let url = app.status().mcp_url.unwrap();
+
+        let client = OwnerDiscordClient::connect(&url, &layout.dir, format!("{ws:X}")).unwrap();
+        client.preflight_write().unwrap();
+        client.record_bot_account("100000000000000001").unwrap();
+        client
+            .observe_utterance(
+                &Utterance {
+                    channel: 200000000000000201,
+                    user: 300000000000000301,
+                    start_ms: 1_765_000_000_000,
+                    transcript: "hello through owner".into(),
+                    wav: vec![0x52, 0x49, 0x46, 0x46, 9, 8, 7, 6],
+                    attachment: None,
+                },
+                10,
+            )
+            .unwrap();
+        client
+            .observe_sentence(
+                &Sentence {
+                    channel: 200000000000000201,
+                    user: 300000000000000301,
+                    start_ms: 1_765_000_000_000,
+                    heard_ms: 1_765_000_001_000,
+                    text: "hello".into(),
+                },
+                10,
+            )
+            .unwrap();
+        client
+            .observe_presence(
+                &PresenceChange {
+                    channel: 200000000000000201,
+                    user: 300000000000000301,
+                    name: Some("JP".into()),
+                    presence: Presence::Joined,
+                    seen_ms: 1_765_000_002_000,
+                },
+                10,
+            )
+            .unwrap();
+
+        let channel_id = NonZeroU64::new(200000000000000201).unwrap();
+        let mut queue = SayQueue::new(
+            LiveDiscord::Owner(client.clone()),
+            channel_id,
+            faculties::discord::moment(faculties::clock::now().unwrap()),
+        );
+        assert!(queue.next().unwrap().is_none());
+        assert!(queue.next().unwrap().is_none());
+
+        // Publish a say request via the owner's own workspace storage and watch
+        // the remote SayQueue pick it up and settle it.
+        let workspace = app.config().unwrap().workspace(ws).unwrap().unwrap();
+        let signer_pk = ed25519_dalek::VerifyingKey::from_bytes(&app.binding.signer).unwrap();
+        let owner_discord = faculties::discord::Discord::with_storage(
+            app.shared_storage.clone().with_workspace(
+                faculties::workspace::Workspace {
+                    id: workspace.id,
+                    anchor: workspace.anchor,
+                    label: workspace.label,
+                    routes: workspace.routes,
+                },
+                signer_pk,
+            ),
+        );
+        let say_id = owner_discord
+            .request_speech(
+                Some("200000000000000300"),
+                &channel_id.to_string(),
+                "bridge speech",
+                &SpeechOptions::default(),
+                Some("sol"),
+            )
+            .unwrap();
+        let next = queue.next().unwrap().expect("expected queued say request");
+        assert_eq!(next.request, say_id);
+        assert_eq!(next.text, "bridge speech");
+        queue.record(next.request, SayOutcome::Started).unwrap();
+        queue.record(next.request, SayOutcome::Played).unwrap();
+        assert!(queue.next().unwrap().is_none());
+
+        let canonical_pile = std::fs::canonicalize(&layout.default_pile()).unwrap();
+        let open_fds: Vec<String> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let target = std::fs::read_link(entry.path()).ok()?;
+                let resolved = std::fs::canonicalize(&target).unwrap_or(target);
+                (resolved == canonical_pile)
+                    .then(|| entry.file_name().to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(
+            open_fds.len(),
+            1,
+            "expected exactly 1 open FD to {} with live Discord bridge active; got {open_fds:?}",
+            canonical_pile.display()
+        );
+
+        app.finish().unwrap();
     }
 }
 

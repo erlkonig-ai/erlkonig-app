@@ -306,17 +306,33 @@ impl Scratch {
     }
 
     fn fixture_spawn(&self) -> Result<Spawn> {
-        let node = NodeStore::open(&self.layout.default_pile(), self.signer.clone())?;
-        let binding = NodeBinding {
-            pile: self.layout.default_pile(),
-            key: self.layout.default_key(),
-            signer: self.signer.verifying_key().to_bytes(),
-        };
-        let shared = Arc::new(Mutex::new(Some(node)));
-        let storage = self.provision.open(&shared, &binding);
-        shared.lock().unwrap().take().unwrap().close()?;
+        let mut node = NodeStore::open(&self.layout.default_pile(), self.signer.clone())?;
+        let workspace = node
+            .config()?
+            .workspace(self.provision.workspace)?
+            .with_context(|| {
+                format!(
+                    "zooid workspace {:X} is unavailable",
+                    self.provision.workspace
+                )
+            })?;
+        node.close()?;
+        // Content is signed by the retained legacy key (the /38 key layout).
+        let storage = Storage::shared_local(
+            self.layout.default_pile(),
+            Some(crate::node_keys::content_key(&self.layout.default_key())?),
+        )
+        .with_workspace(
+            faculties::workspace::Workspace {
+                id: workspace.id,
+                anchor: workspace.anchor,
+                label: workspace.label,
+                routes: workspace.routes,
+            },
+            self.signer.verifying_key(),
+        );
         Ok(
-            Spawn::new(storage?, self.provision.launch.clone())
+            Spawn::new(storage, self.provision.launch.clone())
                 .with_launcher(self.launcher.clone()),
         )
     }

@@ -17,6 +17,10 @@ pub struct ResourcePolicy {
     pub reserve_charged_bytes: u64,
     /// Maximum credit qualified by this profile; zero requests strict accounting.
     pub reclaim_credit_cap_bytes: u64,
+    /// When enabled, report PSI threshold crossings without cancelling the
+    /// model. Byte reserves, file accounting and local OOM events still apply.
+    #[serde(default)]
+    pub stall_telemetry_only: bool,
     /// Actual process cgroup's full-stall avg10 threshold (percentage).
     /// PSI includes that group's descendants; it is not Mini-thread-only.
     pub full_stall_avg10_limit_percent: f64,
@@ -108,6 +112,11 @@ impl ResourcePolicy {
         Ok(())
     }
 
+    pub(super) fn stalls(&self, sample: &Reading) -> [bool; 2] {
+        [sample.owner_full_avg10.is_some_and(|v| v >= self.full_stall_avg10_limit_percent),
+         sample.host_full_avg10.is_some_and(|v| v >= self.host_full_stall_avg10_limit_percent)]
+    }
+
     pub(super) fn check(&self, sample: &Reading, binding: bool, previous: Option<&Reading>)
         -> std::result::Result<String, Failure> {
         self.validate().map_err(|e| Failure::Incomplete(format!("invalid resource policy: {e:#}")))?;
@@ -126,6 +135,7 @@ impl ResourcePolicy {
             ("process cgroup subtree", sample.owner_full_avg10, self.full_stall_avg10_limit_percent),
             ("whole host", sample.host_full_avg10, self.host_full_stall_avg10_limit_percent),
         ] {
+            if self.stall_telemetry_only { continue; }
             match full {
                 Some(full) if full.is_finite() && (0.0..=100.0).contains(&full) => {
                     if full >= limit {
@@ -298,15 +308,15 @@ fn sample_from(read: impl Fn(&Path) -> Result<String>) -> Reading {
         ensure!(fields.len() == 2 && fields[1] == "kB", "invalid MemAvailable units");
         unsigned(fields[0])?.checked_mul(1024).context("MemAvailable overflow")
     });
-    reading.host_full_avg10 = observed(&mut reading.errors, "whole-host pressure", ||
-        pressure(&read(Path::new("/proc/pressure/memory"))?));
+    // check() requires both PSI values unless the operator chose telemetry only.
+    let read_pressure = |path: &Path| read(path).and_then(|text| pressure(&text)).ok();
+    reading.host_full_avg10 = read_pressure(Path::new("/proc/pressure/memory"));
     let paths = observed(&mut reading.errors, "cgroup ancestry", || ancestry(
         &read(Path::new("/proc/self/cgroup"))?, &read(Path::new("/proc/self/mountinfo"))?));
     let Some(paths) = paths else { return reading };
     // ancestry returns the actual process owner first. Its PSI is a subtree
     // metric, not a local-only or Mini-thread observation. No slice PSI is read.
-    reading.owner_full_avg10 = observed(&mut reading.errors, "process cgroup subtree pressure", ||
-        pressure(&read(&paths[0].join("memory.pressure"))?));
+    reading.owner_full_avg10 = read_pressure(&paths[0].join("memory.pressure"));
     for path in paths {
         let label = path.display().to_string();
         let read_file = |name: &str| read(&path.join(name)).with_context(|| format!("read {name}"));
@@ -332,7 +342,7 @@ mod tests {
     use super::*;
     fn policy() -> ResourcePolicy { ResourcePolicy { evidence: "scripted arithmetic, not a launch profile".into(),
         bind_host_bytes: 40, bind_charged_bytes: 30, reserve_host_bytes: 20, reserve_charged_bytes: 10,
-        reclaim_credit_cap_bytes: 0, full_stall_avg10_limit_percent: 2.0,
+        reclaim_credit_cap_bytes: 0, stall_telemetry_only: false, full_stall_avg10_limit_percent: 2.0,
         host_full_stall_avg10_limit_percent: 4.0 } }
     fn reading(available: u64, limits: &[(u64, Option<u64>)]) -> Reading {
         Reading { available: Some(available), owner_full_avg10: Some(0.0), host_full_avg10: Some(0.0), errors: vec![],
@@ -554,6 +564,27 @@ mod tests {
             Ok("8\n".into())
         } else { kernel_text(path) });
         assert!(matches!(p.check(&ancestor_limit, false, Some(&healthy)), Err(Failure::Pressure(_))));
+    }
+
+    #[test]
+    fn stall_telemetry_keeps_byte_and_oom_checks() {
+        let mut p = policy();
+        let healthy = sample_from(kernel_text);
+        let mut now = sample_from(|path| match path.to_str().unwrap() {
+            "/proc/pressure/memory" => Ok("full avg10=42.81\n".into()),
+            "/cg/parent/node/memory.pressure" => anyhow::bail!("no owner PSI"),
+            _ => kernel_text(path),
+        });
+        assert_eq!(p.stalls(&now), [false, true]);
+        assert!(matches!(p.check(&now, false, Some(&healthy)), Err(Failure::Pressure(_))));
+        p.stall_telemetry_only = true;
+        assert!(p.check(&now, false, Some(&healthy)).is_ok());
+        let available = now.available;
+        now.available = Some(p.reserve_host_bytes - 1);
+        assert!(matches!(p.check(&now, false, Some(&healthy)), Err(Failure::Pressure(_))));
+        now.available = available;
+        now.charges[0].local_events.as_mut().unwrap().oom_kill += 1;
+        assert!(matches!(p.check(&now, false, Some(&healthy)), Err(Failure::Pressure(_))));
     }
 
     #[test]

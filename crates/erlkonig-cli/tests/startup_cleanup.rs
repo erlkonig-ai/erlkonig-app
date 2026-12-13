@@ -72,6 +72,15 @@ fn prepare_synthetic_node(
 }
 
 fn run_serve(root: &Path, home: &Path, data: &Path) -> (ExitStatus, String) {
+    run_serve_until(root, home, data, None)
+}
+
+fn run_serve_until(
+    root: &Path,
+    home: &Path,
+    data: &Path,
+    mut stop: Option<i32>,
+) -> (ExitStatus, String) {
     let log = root.join("serve.stderr");
     let mut child = Command::new(env!("CARGO_BIN_EXE_erlkonig"))
         .args(["serve", "--data-dir"])
@@ -89,6 +98,17 @@ fn run_serve(root: &Path, home: &Path, data: &Path) -> (ExitStatus, String) {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
+        if stop.is_some()
+            && fs::read_to_string(&log)
+                .unwrap()
+                .contains("Local endpoint:")
+        {
+            // SAFETY: this is our own unreaped child. Send just once.
+            assert_eq!(
+                unsafe { libc::kill(child.id() as i32, stop.take().unwrap()) },
+                0
+            );
+        }
         if Instant::now() > limit {
             let _ = child.kill();
             let _ = child.wait();
@@ -99,8 +119,27 @@ fn run_serve(root: &Path, home: &Path, data: &Path) -> (ExitStatus, String) {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    assert!(stop.is_none(), "serve exited before the requested stop");
     let stderr = fs::read_to_string(&log).unwrap();
     (status, stderr)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn foreground_stop_signals_drain_the_node() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGUSR1] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (scratch, home, data, _, _, _) = prepare_synthetic_node("clean-stop", port);
+        drop(listener);
+        let (status, stderr) = run_serve_until(&scratch.0, &home, &data, Some(signal));
+        assert!(stderr.contains("Local endpoint:"), "{stderr}");
+        assert!(status.success(), "signal {signal}: {status}, {stderr}");
+        assert!(
+            !stderr.contains("dropped without calling close()"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
