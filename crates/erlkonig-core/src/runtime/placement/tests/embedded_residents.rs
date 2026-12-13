@@ -290,6 +290,17 @@ fn local_mind_provisioning_checks_workspace_without_opening_the_model() -> Resul
     std::fs::write(&path, serde_json::to_vec(&provision)?)?;
     assert!(fixture.provision.clone().with_local_mind(&path).is_err());
     provision["host_upload_bytes"] = 4096.into();
+    // Explicit global_kv_format values are accepted without opening the model;
+    // unknown formats fail closed.
+    for fmt in ["nvfp4", "fp8", "fp8_e4m3", "bf16"] {
+        provision["global_kv_format"] = fmt.into();
+        std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+        fixture.provision.clone().with_local_mind(&path)?;
+    }
+    provision["global_kv_format"] = "int2".into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    assert!(fixture.provision.clone().with_local_mind(&path).is_err());
+    provision["global_kv_format"] = "nvfp4".into();
     provision["workspace"] = format!("{:x}", genid().id).into();
     std::fs::write(&path, serde_json::to_vec(&provision)?)?;
     let refused = fixture.provision.with_local_mind(&path).err().unwrap();
