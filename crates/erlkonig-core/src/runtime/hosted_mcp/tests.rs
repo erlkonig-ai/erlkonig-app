@@ -204,7 +204,7 @@ impl Drop for Harness {
             let _ = worker.join().unwrap();
         }
         let _ = self.storage.close();
-        if let Some(node) = self.node.lock().unwrap().take() {
+        if let Some(node) = self.node.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = node.close();
         }
     }
@@ -469,7 +469,7 @@ fn shared_storage_serves_delivery_workspace_dispatch_and_hosted_across_workspace
         let mut guard = h.node.lock().unwrap();
         let store = guard.as_mut().unwrap();
         let view = store.config().unwrap();
-        store.remove_workspace(&view, ws_b.id).unwrap();
+        store.remove_workspace(&view, ws_b.anchor).unwrap();
     }
     // Trigger retire() via list_workspaces on WorkspaceDispatch.
     let (st, body) = h.post(
