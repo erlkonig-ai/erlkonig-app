@@ -303,7 +303,7 @@ fn live(
         let mut config = MemoryConfig::new(storage.path());
         config.budget = budget;
         config.recall_budget_chars = Some(chars);
-        config.wake_selection.about = view.brief_text.clone();
+        config.wake_selection.about = view.briefed.current_text.clone();
         config.wake_selection.preferred_author = existing.as_ref().map(|state| state.person);
         config
     });
@@ -352,7 +352,8 @@ fn live(
         PreparedShell::workspace(native, model.system(&placement.name), memory, model.folds())?;
     if placement.tip.is_none() {
         let brief = view
-            .brief_text
+            .briefed
+            .current_text
             .clone()
             .context("the declaration's brief cannot be read")?;
         prepared = prepared.with_brief("declaration", brief)?;
