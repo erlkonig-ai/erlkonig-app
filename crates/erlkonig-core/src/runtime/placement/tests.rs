@@ -30,9 +30,11 @@ use triblespace::prelude::*;
 
 const PUBLISHER: &str = "Fixture publisher";
 
-mod recurring;
 #[cfg(feature = "embedded-drive")]
 mod embedded_residents;
+#[cfg(target_os = "linux")]
+mod incomplete_read;
+mod recurring;
 
 #[test]
 fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() -> Result<()> {
