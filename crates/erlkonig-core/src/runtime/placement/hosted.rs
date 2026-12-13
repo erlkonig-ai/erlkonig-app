@@ -611,6 +611,51 @@ fn records_outlived_input(end: FeedEnd) -> bool {
     matches!(end, FeedEnd::ContextOver | FeedEnd::TurnFailed)
 }
 
+/// A live child with no provider process or scope behind it, for the
+/// placement loop's decisions about running children. Its worker runs until
+/// the returned sender is dropped; drop the sender before the `Children`.
+#[cfg(test)]
+impl Children {
+    pub(super) fn fixture_live(
+        &mut self,
+        name: &str,
+        run: Id,
+        declaration: Id,
+        owner: File,
+    ) -> Result<std::sync::mpsc::Sender<()>> {
+        use std::os::unix::process::ExitStatusExt;
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::Builder::new()
+            .name(format!("fixture-{run:x}"))
+            .spawn(move || {
+                let _ = released.recv();
+                Ok(Reaped {
+                    status: ExitStatus::from_raw(0),
+                    oom_killed: Ok(None),
+                    input_problem: None,
+                })
+            })?;
+        self.live.push(Active {
+            name: name.to_owned(),
+            run,
+            declaration,
+            stop: Arc::new(OnceLock::new()),
+            child: Child::Running(worker),
+            _owner: owner,
+        });
+        Ok(release)
+    }
+
+    /// `None` if no child named `name` is live; otherwise whether the node
+    /// has asked it to stop (fenced, or stopped for shutdown).
+    pub(super) fn fixture_stopping(&self, name: &str) -> Option<bool> {
+        self.live
+            .iter()
+            .find(|child| child.name == name)
+            .map(|child| child.stop.get().is_some())
+    }
+}
+
 #[cfg(test)]
 mod outlived_tests {
     use super::*;

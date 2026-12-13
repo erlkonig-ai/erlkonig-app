@@ -404,6 +404,18 @@ fn require_placement_write(spawn: &Spawn) -> Result<()> {
     })
 }
 
+/// Whether `error` is an observation that selected a foundation it could not
+/// read, rather than a failure of what this executor is allowed to do.
+#[cfg(target_os = "linux")]
+fn incomplete_read(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<faculties::storage::IncompleteAttachedRead>())
+}
+
+/// A loss of authority (the workspace is no longer enrolled or its binding
+/// changed, or this node can no longer write its placement routes): fence
+/// every hosted child.
 #[cfg(target_os = "linux")]
 fn placement_fault(
     spawn: &Spawn,
@@ -430,8 +442,19 @@ fn observe(
     #[cfg(target_os = "linux")]
     let (parent, children) = hosted;
     let placed = spawn.placed(host);
+    // A read that selects a foundation it cannot read is an incomplete
+    // observation: it says nothing about who is placed here, so the running
+    // children stay as they are, nothing starts on it, and the next complete
+    // read reconciles. Any other failure (a changed workspace binding among
+    // them) drains as a loss of authority.
     #[cfg(target_os = "linux")]
-    let placed = placed.map_err(|error| placement_fault(parent, children, error));
+    let placed = placed.map_err(|error| {
+        if incomplete_read(&error) {
+            error
+        } else {
+            placement_fault(parent, children, error)
+        }
+    });
     let placed = placed?;
     #[cfg(feature = "embedded-drive")]
     residents.reconcile(&placed)?;

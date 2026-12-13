@@ -13,7 +13,9 @@ impl std::fmt::Display for Failure {
         f.write_str(match self {
             #[cfg(target_os = "macos")]
             Self::FootprintLimit => "service resource guard: process physical footprint reached 48 GiB; services stopped. After recovery, use Retry services.",
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            Self::FootprintLimit => "service resource guard: process memory footprint reached 48 GiB (anonymous, shared and swapped pages); services paused until footprint recovers.",
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             Self::FootprintLimit => "service resource guard: process memory footprint reached 48 GiB (anonymous, shared and swapped pages); services stopped. After recovery, use Retry services.",
             Self::HeadroomLimit => "service resource guard: kernel memory headroom below 20%; services stopped. After recovery, use Retry services.",
         })
@@ -24,10 +26,11 @@ impl std::error::Error for Failure {}
 // The platform sampler supplies the process's own footprint: Darwin's
 // physical footprint, or anonymous, shared and swapped pages on Linux. Clean
 // file-backed pages (a memory-mapped pile) are reclaimable and count on neither.
-pub fn check(process_memory: u64, headroom: u32) -> Result<()> {
+pub fn check(process_memory: u64, headroom: Option<u32>) -> Result<()> {
     if process_memory >= 48 * 1024 * 1024 * 1024 {
         return Err(Failure::FootprintLimit.into());
     }
+    let Some(headroom) = headroom else { return Ok(()) };
     if headroom > 100 {
         bail!("service resource guard: kernel memory headroom is outside its expected 0–100 range");
     }
@@ -63,7 +66,7 @@ fn check_usage(usage: &libc::rusage_info_v0, headroom: u32) -> Result<()> {
     if usage.ri_phys_footprint == 0 {
         bail!("service resource guard obtained an invalid process physical footprint");
     }
-    check(usage.ri_phys_footprint, headroom)
+    check(usage.ri_phys_footprint, Some(headroom))
 }
 
 #[cfg(target_os = "macos")]
@@ -109,20 +112,25 @@ pub fn sample() -> Result<()> {
     let status = std::fs::read_to_string("/proc/self/status")?;
     let footprint = process_footprint(&status)
         .ok_or_else(|| anyhow::anyhow!("resource guard cannot sample process memory footprint"))?;
-    let mem = std::fs::read_to_string("/proc/meminfo")?;
-    let value = |key: &str| {
-        mem.lines()
-            .find_map(|line| line.strip_prefix(key))
-            .and_then(|line| line.split_whitespace().next())
-            .and_then(|v| v.parse::<u64>().ok())
+    // Linux MemAvailable covers unrelated jobs too. Stopping this node
+    // for a build's temporary allocations used to leave sync offline.
+    #[cfg(target_os = "linux")]
+    let headroom = None;
+    #[cfg(not(target_os = "linux"))]
+    let headroom = {
+        let mem = std::fs::read_to_string("/proc/meminfo")?;
+        let value = |key: &str| {
+            mem.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .and_then(|line| line.split_whitespace().next())
+                .and_then(|v| v.parse::<u64>().ok())
+        };
+        let (Some(total), Some(available)) = (value("MemTotal:"), value("MemAvailable:")) else {
+            bail!("resource guard cannot sample host headroom");
+        };
+        Some((available.saturating_mul(100) / total.max(1)) as u32)
     };
-    let (Some(total), Some(available)) = (value("MemTotal:"), value("MemAvailable:")) else {
-        bail!("resource guard cannot sample host headroom");
-    };
-    check(
-        footprint,
-        (available.saturating_mul(100) / total.max(1)) as u32,
-    )
+    check(footprint, headroom)
 }
 
 /// Thread-only background scheduling leaves the native UI alone. On Darwin
@@ -144,11 +152,13 @@ pub fn background() {
 mod tests {
     #[test]
     fn thresholds_fail_closed_without_latching_success() {
-        assert!(super::check(47 * 1024 * 1024 * 1024, 20).is_ok());
-        assert!(super::check(48 * 1024 * 1024 * 1024, 80).is_err());
-        assert!(super::check(1024, 19).is_err());
-        assert!(super::check(1024, 101).is_err());
-        assert!(super::check(1024, u32::MAX).is_err());
+        assert!(super::check(1024, None).is_ok());
+        assert!(super::check(48 << 30, None).is_err());
+        assert!(super::check(47 * 1024 * 1024 * 1024, Some(20)).is_ok());
+        assert!(super::check(48 * 1024 * 1024 * 1024, Some(80)).is_err());
+        assert!(super::check(1024, Some(19)).is_err());
+        assert!(super::check(1024, Some(101)).is_err());
+        assert!(super::check(1024, Some(u32::MAX)).is_err());
     }
     #[test]
     fn native_sampler_is_available() {
