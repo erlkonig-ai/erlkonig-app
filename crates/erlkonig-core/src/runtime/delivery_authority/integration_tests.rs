@@ -42,6 +42,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(enabled: bool) -> Self {
+        Self::configured(enabled, |_, _, _, _| {})
+    }
+
+    fn configured(
+        enabled: bool,
+        before_start: impl FnOnce(&Layout, &mut NodeStore, &ed25519_dalek::SigningKey, &[Workspace; 2]),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path().join("node"));
         std::fs::create_dir(&layout.dir).unwrap();
@@ -111,6 +118,7 @@ impl Fixture {
             let view = node.config().unwrap();
             workspace.id = node.put_workspace(&view, workspace).unwrap();
         }
+        before_start(&layout, &mut node, &signer, &workspaces);
         node.close().unwrap();
         let launch = Arc::new(LaunchDeliveryAuthority::new(persona));
         let a = DeliveryIdentity {
@@ -437,4 +445,144 @@ fn runtime_delivery_actual_stdio_bridge_offers_idle_news_then_confirms_its_flush
         let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(bridge, client) }).await.unwrap();
         result.unwrap();
     });
+}
+
+/// Keep four independent offers open. A confirmed last reader must not wait
+/// for the first reader, or publish any of its neighbours' receipts.
+#[test]
+fn runtime_delivery_four_profiles_share_one_store_while_waiting_for_confirmation() {
+    use crate::runtime::delivery_policy::{POLICY, PROFILES, bind_command};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let mut recipients = Vec::new();
+    let mut f = Fixture::configured(false, |layout, node, signer, workspaces| {
+        let profiles = layout.dir.join(PROFILES);
+        let owner = layout.dir.join("orient");
+        for dir in [&profiles, &owner] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::set_permissions(&layout.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let snapshot = node.pile.snapshot().unwrap();
+        let people = Collection::<blobencodings::SimpleArchive>::open(
+            &snapshot,
+            workspaces[0].routes[&schemas::relations::DEFAULT_SCOPE_ID],
+        )
+        .unwrap();
+        let messages = Collection::<blobencodings::SimpleArchive>::open(
+            &snapshot,
+            workspaces[0].routes[&schemas::message::DEFAULT_SCOPE_ID],
+        )
+        .unwrap();
+        for index in 0..4 {
+            let name = format!("recipient-{index}");
+            let persona = *genid();
+            let workspace = &workspaces[index % 2];
+            let (facts, _, _) = faculties::relations::person_fragment(
+                persona,
+                faculties::relations::ProfileInput {
+                    label: name.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            node.pile.commit(people, signer, facts).unwrap();
+            let (facts, event) = faculties::message::message_fragment(
+                *genid(),
+                &faculties::message::Recipient::Person(persona),
+                &name,
+                faculties::clock::point_now().unwrap(),
+            );
+            node.pile.commit(messages, signer, facts).unwrap();
+            let dir = profiles.join(&name);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let policy = json!({
+                "provider":"claude-channel", "expected_signer":hex::encode(signer.verifying_key().to_bytes()),
+                "workspace":format!("{:x}",workspace.id), "persona":format!("{persona:x}"),
+                "receipt_root":hex::encode(workspace.routes[&schemas::orient::RECEIPTS_SCOPE_ID].raw),
+                "owner_dir":owner, "pause_files":[]
+            });
+            crate::status::write_atomic(&dir.join(POLICY), &serde_json::to_vec(&policy).unwrap())
+                .unwrap();
+            let child = layout.dir.parent().unwrap().join(&name);
+            fs::create_dir(&child).unwrap();
+            fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).unwrap();
+            let file = child.join("token");
+            bind_command(&[
+                "--data-dir".into(),
+                layout.dir.clone().into_os_string(),
+                "--profile".into(),
+                name.clone().into(),
+                "--conversation".into(),
+                name.clone().into(),
+                "--credential-file".into(),
+                file.clone().into_os_string(),
+            ])
+            .unwrap();
+            recipients.push((crate::credentials::load(&file).unwrap(), event, name));
+        }
+    });
+    #[cfg(target_os = "linux")]
+    let descriptors = {
+        let path = f.layout.default_pile().canonicalize().unwrap();
+        move || {
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| fs::read_link(entry.path()).ok())
+                .filter(|target| target == &path)
+                .count()
+        }
+    };
+    let mut pending = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut counts = Vec::new();
+    for (token, _, name) in &recipients {
+        let session = f.initialize(token, true);
+        let mut stream = f.stream(token, &session);
+        let news = next(&mut stream);
+        assert!(news["params"]["report"].as_str().unwrap().contains(name));
+        let id = Id::from_hex(news["params"]["delivery"].as_str().unwrap()).unwrap();
+        pending.push((session, stream, id));
+        // A pending acceptance must release the store needed to confirm it.
+        // Check before starting the next stream so a lifetime lock fails fast.
+        assert!(
+            f.runtime
+                .delivery
+                .storage
+                .try_with_store(|_, _, _| Ok(()))
+                .unwrap()
+                .is_some()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let count = descriptors();
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let anon = status
+                .lines()
+                .find(|line| line.starts_with("RssAnon:"))
+                .unwrap();
+            eprintln!("profiles={} pile_fds={count} {anon}", pending.len());
+            counts.push(count);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(counts, [counts[0]; 4]);
+    for i in [3, 0] {
+        let (token, event, _) = &recipients[i];
+        let (session, _, id) = &pending[i];
+        f.event = *event;
+        assert_eq!(f.receipts(i % 2), 0);
+        assert_eq!(f.confirm(token, session, *id).1["result"]["already"], false);
+        assert_eq!(f.receipts(i % 2), 1);
+        assert_eq!(f.receipts(1 - i % 2), 0);
+    }
+    f.event = recipients[1].1;
+    assert_eq!(f.receipts(1), 0);
+    f.runtime.begin_shutdown();
+    drop(pending);
+    f.runtime.finish().unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(descriptors(), 0);
 }

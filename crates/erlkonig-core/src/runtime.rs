@@ -71,6 +71,7 @@ pub struct Runtime {
     status: Arc<Mutex<Status>>,
     activity: ActiveWork,
     node: SharedNode,
+    delivery: Arc<delivery_authority::NodeDeliveryAuthority>,
     stop: watch::Sender<bool>,
     #[cfg(feature = "embedded-drive")]
     resident_stops: placement::embedded::Stops,
@@ -223,7 +224,7 @@ impl Runtime {
             let parented = Arc::new(parented_runs::ParentedRuns::default());
             let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(
                 source, binding.clone(), node.clone(), parented.clone(),
-            ));
+            )?);
             let channel = faculties::mcp::delivery::Delivery::new(
                 authority.clone(), layout.dir.join("delivery-ledger"),
             );
@@ -265,6 +266,7 @@ impl Runtime {
             status,
             activity: ActiveWork::default(),
             node,
+            delivery: authority.clone(),
             stop,
             #[cfg(feature = "embedded-drive")]
             resident_stops: Default::default(),
@@ -524,6 +526,9 @@ impl Runtime {
                 Ok(Err(e)) => failures.push(format!("{e:#}")),
                 Err(_) => failures.push("native worker panicked".into()),
             }
+        }
+        if let Err(e) = self.delivery.close() {
+            failures.push(format!("close delivery store: {e:#}"));
         }
         if let Some(node) = self.node.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if let Err(e) = node.close() {
@@ -1989,6 +1994,10 @@ mod tests {
         let (services, _retries) = ServiceControl::new(status.clone(), stop.clone());
         // No endpoint/controller, credentials or device: one synthetic owner.
         let mut runtime = Runtime {
+            delivery: Arc::new(delivery_authority::NodeDeliveryAuthority::new(
+                delivery_authority::Source::Provisioned(Mutex::new(Vec::new())),
+                binding.clone(), node.clone(), Arc::new(parented_runs::ParentedRuns::default()),
+            ).unwrap()),
             binding, status, activity: ActiveWork::default(), node: node.clone(), stop, services,
             #[cfg(feature = "embedded-drive")]
             resident_stops: Default::default(),

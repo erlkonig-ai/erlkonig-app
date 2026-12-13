@@ -35,7 +35,10 @@ impl From<DeliveryIdentity> for Binding {
 /// workspace route table or substitute the currently selected workspace.
 pub(super) struct NodeDeliveryAuthority {
     launch: Source,
-    binding: crate::config::NodeBinding,
+    // Only the backing session is shared. Each open pins its own current
+    // workspace after checking that binding's grant and receipt root.
+    storage: faculties::storage::Storage,
+    signer: ed25519_dalek::VerifyingKey,
     node: super::SharedNode,
     /// What selects a profile the node parents.
     parented: Arc<super::parented_runs::ParentedRuns>,
@@ -52,13 +55,25 @@ impl NodeDeliveryAuthority {
         binding: crate::config::NodeBinding,
         node: super::SharedNode,
         parented: Arc<super::parented_runs::ParentedRuns>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let signer = ed25519_dalek::VerifyingKey::from_bytes(&binding.signer)?;
+        let storage = faculties::storage::Storage::shared_with_daemon(
+            binding.pile,
+            Some(binding.key),
+            Some(signer),
+        );
+        Ok(Self {
             launch,
-            binding,
+            storage,
+            signer,
             node,
             parented,
-        }
+        })
+    }
+
+    /// The profile and HTTP workers must both have joined before this call.
+    pub(super) fn close(&self) -> Result<()> {
+        self.storage.close()
     }
 
     /// The binding `policy` selects for dispatch, if any: its current
@@ -206,20 +221,14 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
                 );
             }
         }
-        let signer = ed25519_dalek::VerifyingKey::from_bytes(&self.binding.signer)?;
-        let storage = faculties::storage::Storage::shared_with_daemon(
-            self.binding.pile.clone(),
-            Some(self.binding.key.clone()),
-            Some(signer),
-        )
-        .with_workspace(
+        let storage = self.storage.clone().with_workspace(
             faculties::workspace::Workspace {
                 id: workspace.id,
                 anchor: workspace.anchor,
                 label: workspace.label,
                 routes: workspace.routes,
             },
-            signer,
+            self.signer,
         );
         Ok(faculties::orient::Orient::with_storage(storage))
     }

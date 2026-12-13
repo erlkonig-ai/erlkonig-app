@@ -1710,7 +1710,7 @@ print(json.dumps(answer))
             binding.clone(),
             shared.clone(),
             runs.clone(),
-        );
+        ).unwrap();
         let home = root.join("home").join("agy");
         let child = |run| Child {
             zooid: &zooid,
@@ -1884,6 +1884,7 @@ print(json.dumps(answer))
         assert!(settled[0].claim.events.contains(&event));
         assert_eq!(ledger.entries().unwrap().len(), 2);
         assert!(ledger.unresolved().unwrap().is_empty());
+        authority.close().unwrap();
         drop(authority);
         let store = shared.lock().unwrap().take().unwrap();
         store.close().unwrap();
