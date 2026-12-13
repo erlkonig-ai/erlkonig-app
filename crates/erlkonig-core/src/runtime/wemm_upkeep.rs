@@ -107,6 +107,15 @@ mod enabled {
             storage: Storage,
             stop: watch::Receiver<bool>,
         ) -> Result<JoinHandle<Result<()>>> {
+            self.start_with_serve_poll(storage, SERVE_POLL, stop)
+        }
+
+        pub(crate) fn start_with_serve_poll(
+            self,
+            storage: Storage,
+            serve_poll: Duration,
+            stop: watch::Receiver<bool>,
+        ) -> Result<JoinHandle<Result<()>>> {
             let registration =
                 Registration::checked(self.declared, self.binder, self.sink.clone())?;
             let upkeep = Upkeep::alone(registration, self.sink);
@@ -116,7 +125,7 @@ mod enabled {
                 .name("erlkonig-wemm".into())
                 .spawn(move || {
                     crate::resource_guard::background();
-                    run_loop(&pile, storage, upkeep, poll_interval, SERVE_POLL, stop)
+                    run_loop(&pile, storage, upkeep, poll_interval, serve_poll, stop)
                 })
                 .context("start in-node WeMM upkeep worker")
         }
@@ -262,14 +271,16 @@ mod tests {
         };
         let prepared = PreparedWemmUpkeep::prepare(&pile, &config).unwrap();
         let (stop_tx, stop_rx) = watch::channel(false);
-        let handle = prepared.start(storage.clone(), stop_rx).unwrap();
+        let handle = prepared
+            .start_with_serve_poll(storage.clone(), Duration::from_secs(5), stop_rx)
+            .unwrap();
         std::thread::sleep(Duration::from_millis(150));
         let t0 = Instant::now();
         stop_tx.send_replace(true);
         handle.join().unwrap().unwrap();
         assert!(
             t0.elapsed() < Duration::from_secs(2),
-            "wemm worker must stop immediately on shutdown signal, not wait 60s poll_interval"
+            "wemm worker must stop immediately on shutdown signal, not wait 5s serve_poll or 60s poll_interval"
         );
         // Shared storage must still be open and usable after worker exits.
         storage
