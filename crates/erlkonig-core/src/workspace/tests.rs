@@ -313,10 +313,12 @@ fn local_attachments_follow_readable_parent_without_policy_or_write_gate() {
     runtime
         .block_on(store.maintain_attached(attached, &host))
         .unwrap();
-    let selection =
+    let mut selection =
         AllAccessible::discover(&store.snapshot().unwrap(), host.verifying_key(), []).unwrap();
+    crate::runtime::register_workspace_targets(&mut store, host.verifying_key(), &mut selection,
+        [(faculties::schemas::message::DEFAULT_SCOPE_ID, root.handle())]).unwrap();
     assert_eq!(selection.sync, vec![root.handle()]);
-    assert!(selection.maintenance.contains(&root.handle()));
+    assert!(!selection.maintenance.contains(&root.handle()));
     assert!(selection.maintenance.contains(&attached.handle()));
 }
 

@@ -8,7 +8,8 @@ use faculties::mcp::{Bytes, decode_arguments, invalid_arguments};
 use faculties::schemas::{message, relations};
 use faculties::storage::Storage;
 use serde::Deserialize;
-use triblespace::core::collection::{AttachmentLimit, CollectionSnapshotExt, prepare_attached};
+use triblespace::core::budget::Budget;
+use triblespace::core::collection::{CollectionSnapshotExt, prepare_attached};
 use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
 use triblespace::core::repo::{BlobStoreList, SnapshotSource};
 
@@ -112,11 +113,11 @@ pub(super) fn prepare_with_limits(
             // Resident-only preparation cannot fetch every missing input as a
             // side effect. Existing mappings and publication are reused; no
             // queryable ephemeral image escapes this explicit owner step.
-            let limit = AttachmentLimit::SourceBytes(source_bytes);
+            let budget = Budget::SourceBytes(source_bytes);
             let snapshot = store.snapshot()?;
-            prepare_attached(&snapshot, succinct, signer, limit)?.publish(store, signer)?;
+            prepare_attached(&snapshot, succinct, signer, budget)?.publish(store, signer)?;
             let snapshot = store.snapshot()?;
-            prepare_attached(&snapshot, rank9, signer, limit)?.publish(store, signer)?;
+            prepare_attached(&snapshot, rank9, signer, budget)?.publish(store, signer)?;
             pending[i] = store.snapshot()?.attached(rank9)?.residual().len();
         }
         Ok(Pending {

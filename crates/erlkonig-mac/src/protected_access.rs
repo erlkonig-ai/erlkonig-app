@@ -3,7 +3,6 @@
 
 use anyhow::{Context, Result, bail};
 use block2::RcBlock;
-use erlkonig_core::protected_access::{AccessResult, ProtectedPrompt, Purpose};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSModalPanelRunLoopMode, NSSecureTextField, NSTextField, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSTimer};
@@ -83,38 +82,23 @@ pub(crate) fn bounded_label(text: &str) -> String {
     label
 }
 
-fn action(purpose: &Purpose) -> String {
-    match purpose {
-        Purpose::Get => "Reveal raw plaintext".into(),
-        Purpose::OpenFacts => "Reveal private item facts (including inline values)".into(),
-        Purpose::Inspect => "Inspect private structural metadata".into(),
-        Purpose::ExportText { child } => format!("Export text field {}…", &hex::encode(child)[..12]),
-        Purpose::ExportBytes { child } => format!("Export binary field {}…", &hex::encode(child)[..12]),
-        Purpose::Totp { child } => format!("Generate one TOTP code from field {}…", &hex::encode(child)[..12]),
-    }
-}
-
-pub fn unlock(mtm: MainThreadMarker, prompt: &ProtectedPrompt, terminate: &Arc<AtomicBool>) -> AccessResult {
-    if prompt.cancellation.is_cancelled() || terminate.load(Ordering::Relaxed) { bail!("protected access cancelled"); }
-    let request = &prompt.request;
-    let detail = format!(
-        "Workspace: {} ({}…)\nItem: {}\nAction: {}\nSecret: {}… · version: {}…\n\nOutput goes to this pending local MCP caller, not an authenticated named agent. Allow this request only; the vault stays locked.\n\nTouch ID is not configured. Enter this item's app passphrase. Cancel reveals nothing.",
-        bounded_label(&prompt.workspace_label), prompt.workspace.chars().take(12).collect::<String>(), bounded_label(request.label()), action(request.purpose()),
-        format!("{}", request.secret()).chars().take(12).collect::<String>(), &hex::encode(request.body().raw)[..12],
-    );
-    let cancellation = prompt.cancellation.clone();
-    let password = passphrase(mtm, "Allow one protected secret request", &detail, false, move || cancellation.is_cancelled(), terminate)?;
-    let answer = request.unlock_password(password.as_bytes());
-    if prompt.cancellation.is_cancelled() || terminate.load(Ordering::Relaxed) { bail!("protected access cancelled or expired"); }
-    answer
-}
-
 /// Concrete backend retained as source until a properly signed/provisioned
 /// bundle has passed synthetic hardware acceptance. UI enrollment is NOT wired
 /// to this backend in the current ad-hoc build. No silent software-key fallback.
 #[allow(dead_code)]
 mod enclave {
     use super::*;
+    use erlkonig_core::protected_access::{AccessResult, ProtectedPrompt, Purpose};
+
+    fn action(purpose: &Purpose) -> &'static str {
+        match purpose {
+            Purpose::Get => "Read secret",
+            Purpose::OpenFacts => "Open secret item",
+            Purpose::Inspect => "Inspect secret item",
+            Purpose::Totp { .. } => "Generate verification code",
+            Purpose::ExportText { .. } | Purpose::ExportBytes { .. } => "Export secret field",
+        }
+    }
     use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
     use objc2_local_authentication::{LAAccessControlOperation, LAContext, LAPolicy};
     use objc2_security::*;

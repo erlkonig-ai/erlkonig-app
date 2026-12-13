@@ -1,0 +1,276 @@
+//! Maintenance and routed Avalanche rule evaluation belong to the session,
+//! but cannot occupy its network thread. Both sides share one opened
+//! [`SharedPile`]; no mutex spans CPU index builds, rule polls, or `.await`.
+use super::shared_pile::SharedPile;
+use super::worker_stop::WorkerStop;
+use super::*;
+use tokio::sync::oneshot;
+
+/// Latest-value selection handed from `node_session` to the worker thread.
+#[derive(Clone)]
+pub(super) struct WorkerDemand {
+    pub(super) maintenance: Vec<CollectionHandle>,
+    pub(super) rule_roots: Result<Vec<CollectionHandle>, String>,
+}
+
+impl Default for WorkerDemand {
+    fn default() -> Self {
+        Self {
+            maintenance: Vec::new(),
+            rule_roots: Ok(Vec::new()),
+        }
+    }
+}
+
+/// The session stops and joins this worker on success, error and unwind. Its
+/// completion wakes the foreground so a failed worker cannot leave sync running
+/// with maintenance silently dead. Selection is a latest-value watch, not a queue.
+pub(super) fn alongside<W, F>(
+    session: watch::Receiver<Option<StopCause>>,
+    maintenance: Option<W>,
+    foreground: F,
+) -> Result<()>
+where
+    W: FnOnce(WorkerStop) -> Result<()> + Send,
+    F: FnOnce(Option<oneshot::Receiver<()>>) -> Result<()>,
+{
+    let Some(maintenance) = maintenance else {
+        return foreground(None);
+    };
+    struct Cancel(watch::Sender<bool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.send_replace(true);
+        }
+    }
+    thread::scope(|scope| {
+        let (stop, cancelled) = watch::channel(false);
+        let (done, completion) = oneshot::channel();
+        let worker = thread::Builder::new()
+            .name("erlkonig-maintenance".into())
+            .spawn_scoped(scope, move || {
+                crate::resource_guard::background();
+                let result = maintenance(WorkerStop {
+                    session,
+                    foreground: cancelled,
+                });
+                let _ = done.send(());
+                result
+            })
+            .context("start session maintenance worker")?;
+        let cancel = Cancel(stop);
+        let result = foreground(Some(completion));
+        drop(cancel);
+        let joined = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("session maintenance worker panicked"))
+            .and_then(|result| result);
+        match (result, joined) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(error), Err(worker)) => {
+                Err(error.context(format!("maintenance also failed: {worker:#}")))
+            }
+        }
+    })
+}
+
+pub(super) fn run(
+    mut store: SharedPile,
+    signer: &ed25519_dalek::SigningKey,
+    mut targets: watch::Receiver<WorkerDemand>,
+    wake: Arc<tokio::sync::Notify>,
+    mut stop: WorkerStop,
+    metrics_root: CollectionHandle,
+    session: Id,
+    status: &Arc<Mutex<Status>>,
+    activity: &ActiveWork,
+    metrics: &mpsc::Sender<Sample>,
+    diagnostics: Option<&Diagnostics>,
+) -> Result<()> {
+    // The owning session runs inside a bounded Rayon pool. A new OS thread
+    // must not silently fall back to Rayon's unrestricted global pool.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .start_handler(|_| crate::resource_guard::background())
+        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    pool.install(|| {
+        runtime.block_on(async {
+            let mut driver = maintenance_driver([])?;
+            let mut rules = crate::rule_evaluation::Evaluators::new(signer.clone());
+            let mut observer = maintenance_observer(
+                signer.verifying_key(),
+                session,
+                status,
+                activity,
+                metrics,
+                diagnostics,
+            );
+
+            let stop_check = stop.clone();
+            loop {
+                if stop_check.is_stopping() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    result = async {
+                        let demand = targets.borrow_and_update().clone();
+                        driver.retarget(demand.maintenance.iter().copied().map(Target::Handle));
+                        store.refresh()?;
+                        let snapshot = store.snapshot()?;
+                        let family = metrics_maintenance_targets(&snapshot, metrics_root)?;
+                        apply_rule_roots(&mut rules, &snapshot, demand.rule_roots, status);
+                        drop(snapshot);
+                        driver.tick(&mut store, signer, &mut |event| observer(event, &family)).await?;
+                        if !stop_check.is_stopping() {
+                            let round = rules.poll(&mut store);
+                            report_rules(&rules, round, status);
+                        }
+                        // A changed target set or incoming sync bytes wake an idle worker immediately.
+                        tokio::select! {
+                            _ = targets.changed() => {},
+                            _ = wake.notified() => {},
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                        }
+                        Ok::<(), anyhow::Error>(())
+                    } => result?,
+                }
+            }
+            drop(rules);
+            drop(driver);
+            Ok(())
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn worker_error_wakes_foreground_and_is_returned_after_join() {
+        let (_session, stopped) = watch::channel(None);
+        let ended = AtomicBool::new(false);
+        let result = alongside(
+            stopped,
+            Some(|_: WorkerStop| {
+                ended.store(true, Ordering::SeqCst);
+                bail!("maintenance failure witness")
+            }),
+            |done| {
+                done.unwrap().blocking_recv().unwrap();
+                Ok(())
+            },
+        );
+        assert!(ended.load(Ordering::SeqCst));
+        assert!(format!("{:#}", result.unwrap_err()).contains("maintenance failure witness"));
+    }
+
+    #[test]
+    fn foreground_error_cancels_and_joins_worker() {
+        let (_session, stopped) = watch::channel(None);
+        let ended = AtomicBool::new(false);
+        let result = alongside(
+            stopped,
+            Some(|stop: WorkerStop| {
+                while !stop.is_stopping() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                ended.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+            |_| -> Result<()> { bail!("foreground failure witness") },
+        );
+        assert!(ended.load(Ordering::SeqCst));
+        assert!(format!("{:#}", result.unwrap_err()).contains("foreground failure witness"));
+    }
+
+    #[test]
+    fn foreground_unwind_cancels_and_joins_worker() {
+        let (_session, stopped) = watch::channel(None);
+        let ended = AtomicBool::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = alongside(
+                stopped,
+                Some(|stop: WorkerStop| {
+                    while !stop.is_stopping() {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    ended.store(true, Ordering::SeqCst);
+                    Ok(())
+                }),
+                |_| -> Result<()> { panic!("foreground unwind witness") },
+            );
+        }));
+        assert!(result.is_err());
+        assert!(ended.load(Ordering::SeqCst));
+    }
+    #[test]
+    fn session_stop_completes_worker_future() {
+        let (session, stopped) = watch::channel(None);
+        let (ready, waiting) = mpsc::channel();
+        let (finished, wait) = mpsc::channel();
+        alongside(
+            stopped,
+            Some(|mut stop: WorkerStop| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    ready.send(()).unwrap();
+                    stop.cancelled().await;
+                });
+                finished.send(()).unwrap();
+                Ok(())
+            }),
+            |_| {
+                waiting.recv_timeout(Duration::from_secs(2))?;
+                session.send_replace(Some(StopCause::new(
+                    "test reconfiguration",
+                    ServiceCode::ApplicationShutdown,
+                )));
+                anyhow::ensure!(
+                    wait.recv_timeout(Duration::from_secs(2)).is_ok(),
+                    "session stop did not complete the worker future"
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn session_stop_reaches_worker_before_foreground_returns() {
+        let (session, stopped) = watch::channel(None);
+        let (finished, wait) = mpsc::channel();
+        let result = alongside(
+            stopped,
+            Some(|stop: WorkerStop| {
+                while !stop.is_stopping() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                finished.send(()).unwrap();
+                Ok(())
+            }),
+            |_| {
+                session.send_replace(Some(StopCause::new(
+                    "test reconfiguration",
+                    ServiceCode::ApplicationShutdown,
+                )));
+                // Foreground deliberately cannot finish until cancellation arrives.
+                let observed = wait.recv_timeout(Duration::from_secs(2)).is_ok();
+                anyhow::ensure!(
+                    observed,
+                    "worker was not cancelled while foreground was blocked"
+                );
+                Ok(())
+            },
+        );
+        result.unwrap();
+    }
+}

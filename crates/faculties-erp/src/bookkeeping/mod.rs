@@ -5,7 +5,9 @@
 pub mod cli;
 pub mod mcp;
 pub mod schema;
+mod datev_import;
 mod transactions;
+pub use datev_import::DatevImported;
 pub use transactions::{AccountMapping, Migration, MigrationPlan, ObservationReview, SourceReview};
 
 use anybytes::{Bytes, View};

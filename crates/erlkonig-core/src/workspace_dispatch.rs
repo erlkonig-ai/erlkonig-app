@@ -22,8 +22,11 @@ use triblespace::core::id::Id;
 use crate::config::NodeBinding;
 use crate::node_store::ConfigView;
 use crate::protected_access::ProtectedAccessBridge;
-use crate::secret_entry::{EntryAnswer, EntryInput, EntryKind, EntryRequest, SecretEntry};
+use crate::secret_entry::{
+    EntryAnswer, EntryInput, EntryKind, EntryRequest, RequestedEntryField, SecretEntry,
+};
 use crate::local_import::{ImportAnswer, ImportRequest, LocalImport};
+use crate::tool_gate::ToolBoundaryGate;
 use crate::workspace::Workspace;
 
 mod message_preparation;
@@ -36,8 +39,14 @@ const LIST: Tool = Tool {
 
 const ENTER_LOCAL: Tool = Tool {
     name: "secrets_enter_local",
-    description: "Ask the running app to show one local secure-entry dialog for the exact workspace, service and secret name. Never put credentials or protection passphrases in these arguments. The person enters a login (native structured encrypted username/password fields) or a generic secret (unchanged raw UTF-8 bytes) locally. Set protected=true to create a new locally passphrase-protected version; the person enters and confirms the protection passphrase locally. This does not convert existing secrets. Protected access later prompts for this exact operation; approval may disclose plaintext to the calling integration when the requested tool exports values. Omitted protected=false preserves ordinary entry. Both login fields, or the generic value, must be nonempty; invalid Save publishes nothing and asks for a new local entry. Save returns only an immutable version ID; Cancel saves nothing. Only one prompt may be active. This synchronous call waits for the person; keep the connection open. Disconnect/cancellation does not undo an admitted Save; an unknown outcome must not be retried automatically. Inspect secrets_items metadata for login or secrets_list for generic entry before any new entry. Creates no grants; collection sharing and secret delivery authority are unchanged.",
+    description: "Ask the running app to show one local secure-entry dialog for the exact workspace, service and secret name. Never put credentials or protection passphrases in these arguments. The person enters a login (native structured encrypted username/password fields) or a generic secret (unchanged raw UTF-8 bytes, or one structured item if the person adds extra fields) locally. Set protected=true to create a new locally passphrase-protected version; the person enters and confirms the protection passphrase locally. This does not convert existing secrets. Protected access later prompts for this exact operation; approval may disclose plaintext to the calling integration when the requested tool exports values. Omitted protected=false preserves ordinary entry. Both login fields, or the generic value, must be nonempty; invalid Save publishes nothing and asks for a new local entry. Save returns only an immutable version ID; Cancel saves nothing. Only one prompt may be active. This synchronous call waits for the person; keep the connection open. Disconnect/cancellation does not undo an admitted Save; an unknown outcome must not be retried automatically. Inspect secrets_items metadata for login or secrets_list for generic entry before any new entry. Creates no grants; collection sharing and secret delivery authority are unchanged.",
     input_schema: r#"{"type":"object","properties":{"service":{"type":"string","minLength":1,"maxLength":160},"name":{"type":"string","minLength":1,"maxLength":160},"kind":{"type":"string","enum":["login","secret"],"default":"login"},"protected":{"type":"boolean","default":false}},"required":["service","name"],"additionalProperties":false}"#,
+};
+
+const FULFIL_REQUEST_LOCAL: Tool = Tool {
+    name: "secrets_fulfil_request_local",
+    description: "Ask the running app to show one local secure-entry form for an open Secret Request declared in the selected workspace's Secrets collection. Never put secret values or protection passphrases in tool arguments. The person sees the request label, one-line reason, and requested typed fields, may add extra named fields, and may Save (encrypting one structured item and marking the request fulfilled in the same commit), Decline (recording a durable decline), or Cancel (writing nothing). Set protected=true to store the fulfilling item with a locally entered passphrase (no node wrap; later reads prompt for local unlock). Omitted protected=false preserves colony vault fulfilment. Already-fulfilled or already-declined requests return their status without opening a form. Only one local prompt may be active; this synchronous call waits for the person.",
+    input_schema: r#"{"type":"object","properties":{"request":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"32-hex ID of the declared Secret Request in the selected workspace."},"by":{"type":"string","minLength":1,"maxLength":160,"description":"Optional Relations person label or 32-hex ID attributed on fulfilment/decline."},"protected":{"type":"boolean","default":false,"description":"Set protected=true to store the fulfilling item with a locally entered passphrase (no node wrap)."}},"required":["request"],"additionalProperties":false}"#,
 };
 
 const IMPORT_LOCAL: Tool = Tool {
@@ -48,6 +57,8 @@ const IMPORT_LOCAL: Tool = Tool {
 
 pub struct WorkspaceDispatch {
     node: NodeBinding,
+    storage: Storage,
+    owns_storage: bool,
     config: Box<dyn Fn() -> Result<ConfigView>>,
     tools: Vec<Tool>,
     schemas: BTreeMap<&'static str, String>,
@@ -56,8 +67,7 @@ pub struct WorkspaceDispatch {
     secret_entry: Option<SecretEntry>,
     protected_access: Option<ProtectedAccessBridge>,
     local_import: Option<LocalImport>,
-    /// Where the pile's owner listens, when not at its default socket.
-    owner_socket: Option<std::path::PathBuf>,
+    tool_gate: Option<ToolBoundaryGate>,
 }
 
 struct Owner {
@@ -86,14 +96,32 @@ impl NativeFaculties {
         registrations
     }
 
-    fn close(&self) -> Result<()> {
-        self.catalog.close()
-    }
 }
 
 impl WorkspaceDispatch {
     pub fn new(
         node: NodeBinding,
+        config: impl Fn() -> Result<ConfigView> + 'static,
+    ) -> Result<Self> {
+        let storage = Storage::shared(node.pile.clone(), Some(node.content_key()?));
+        Self::build(node, storage, true, config)
+    }
+
+    /// Share the node runtime's single backing `Storage`. Workspace retirement
+    /// and shutdown drop adapters without closing the shared store; the runtime
+    /// closes it once after all workers join.
+    pub fn with_shared_storage(
+        node: NodeBinding,
+        storage: Storage,
+        config: impl Fn() -> Result<ConfigView> + 'static,
+    ) -> Result<Self> {
+        Self::build(node, storage, false, config)
+    }
+
+    fn build(
+        node: NodeBinding,
+        storage: Storage,
+        owns_storage: bool,
         config: impl Fn() -> Result<ConfigView> + 'static,
     ) -> Result<Self> {
         // Catalog construction is I/O-free. The schema-only catalog has no
@@ -116,9 +144,17 @@ impl WorkspaceDispatch {
             &ENTER_LOCAL,
             ENTER_LOCAL.input_schema,
         )?;
+        register_tool(
+            &mut tools,
+            &mut schemas,
+            &FULFIL_REQUEST_LOCAL,
+            FULFIL_REQUEST_LOCAL.input_schema,
+        )?;
         register_tool(&mut tools, &mut schemas, &IMPORT_LOCAL, IMPORT_LOCAL.input_schema)?;
         Ok(Self {
             node,
+            storage,
+            owns_storage,
             config: Box::new(config),
             tools,
             schemas,
@@ -126,7 +162,7 @@ impl WorkspaceDispatch {
             secret_entry: None,
             protected_access: None,
             local_import: None,
-            owner_socket: None,
+            tool_gate: None,
         })
     }
 
@@ -143,12 +179,8 @@ impl WorkspaceDispatch {
         let unchanged = matches!(&resolved, Ok(Some(binding))
             if self.owners.borrow().get(&id).is_some_and(|owner| owner.binding == *binding));
         if !unchanged {
-            if let Some(owner) = self.owners.borrow_mut().remove(&id) {
-                owner
-                    .catalog
-                    .close()
-                    .context("close replaced workspace owner")?;
-            }
+            // Drop the stale workspace adapter without closing the shared Storage.
+            self.owners.borrow_mut().remove(&id);
         }
         self.retire(&view, Some(id))?;
         resolved?.ok_or_else(|| {
@@ -195,8 +227,15 @@ impl WorkspaceDispatch {
 
     /// Ask the pile's owner at `socket` rather than at the pile's default
     /// owner socket: for an owner serving a scratch pile at a scratch socket.
+    /// Set on the backing Storage, so every workspace this dispatch opens
+    /// shares it.
     pub fn with_owner_socket(mut self, socket: std::path::PathBuf) -> Self {
-        self.owner_socket = Some(socket);
+        self.storage = self.storage.clone().with_owner_socket(socket);
+        self
+    }
+
+    pub fn with_tool_gate(mut self, tool_gate: ToolBoundaryGate) -> Self {
+        self.tool_gate = Some(tool_gate);
         self
     }
 
@@ -204,7 +243,6 @@ impl WorkspaceDispatch {
     /// sequential: an already admitted native call drains before this runs.
     fn retire(&self, view: &ConfigView, selected: Option<Id>) -> Result<()> {
         let ids: Vec<_> = self.owners.borrow().keys().copied().collect();
-        let mut failures = Vec::new();
         for id in ids {
             // The selected value is resolved exactly once by its caller.
             if selected == Some(id) {
@@ -214,15 +252,9 @@ impl WorkspaceDispatch {
             let unchanged = matches!(&current, Ok(Some(binding))
                 if self.owners.borrow().get(&id).is_some_and(|owner| owner.binding == *binding));
             if !unchanged {
-                if let Some(owner) = self.owners.borrow_mut().remove(&id) {
-                    if let Err(error) = owner.catalog.close() {
-                        failures.push(format!("close workspace {id:X}: {error:#}"));
-                    }
-                }
+                // Drop the retired adapter without closing the shared Storage.
+                self.owners.borrow_mut().remove(&id);
             }
-        }
-        if !failures.is_empty() {
-            bail!(failures.join("; "));
         }
         Ok(())
     }
@@ -230,16 +262,16 @@ impl WorkspaceDispatch {
     fn open(&self, workspace: Workspace) -> Result<Owner> {
         let signer = VerifyingKey::from_bytes(&self.node.signer)
             .context("workspace has an invalid configured signing identity")?;
-        // An explicit Faculty operation may acquire its exact missing bytes:
-        // the store asks the pile's owner -- this app's sync owner, when it
-        // runs -- and mints no endpoint of its own. It does not activate
-        // background replication or change the selected workspace.
-        let mut storage = Storage::shared(self.node.pile.clone(), Some(self.node.content_key()?))
+        // Clone the shared Storage with this workspace's exact frozen routes
+        // and expected signer (preserving frozen-binding local entry/import
+        // and explicit-route search semantics while sharing the node store).
+        // A miss asks the pile's owner -- this app's sync owner, when it
+        // runs -- and mints no endpoint of its own.
+        let mut storage = self
+            .storage
+            .clone()
             .with_collections(workspace.routes.clone())
             .with_expected_signer(signer);
-        if let Some(socket) = &self.owner_socket {
-            storage = storage.with_owner_socket(socket.clone());
-        }
         if let Some(bridge) = &self.protected_access {
             let bridge = bridge.clone();
             let workspace_id = format!("{:X}", workspace.id);
@@ -265,21 +297,14 @@ impl WorkspaceDispatch {
         })
     }
 
-    /// Transport shutdown first drains requests; then close every native owner,
-    /// reporting all close failures rather than relying on best-effort Drop.
+    /// Transport shutdown first drains requests; drop every native adapter,
+    /// and close the backing store only when this dispatch owns it directly.
     pub fn close(&self) -> Result<()> {
-        let owners = std::mem::take(&mut *self.owners.borrow_mut());
-        let mut failures = Vec::new();
-        for (id, owner) in owners {
-            if let Err(error) = owner.catalog.close() {
-                failures.push(format!("close workspace {id:X}: {error:#}"));
-            }
+        let _owners = std::mem::take(&mut *self.owners.borrow_mut());
+        if self.owns_storage {
+            self.storage.close()?;
         }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            bail!(failures.join("; "))
-        }
+        Ok(())
     }
 
     pub fn finish<T>(&self, result: Result<T>) -> Result<T> {
@@ -316,10 +341,22 @@ impl Faculty for WorkspaceDispatch {
     fn prepare_host_input(&self, name: &str, arguments: Bytes) -> Result<Option<mcp::HostInput<'_>>> {
         if name != "habit_add" { return Ok(None); }
         let selected: SelectedArguments = mcp::decode_arguments(arguments)?;
-        let Some(add) = faculties::habits::mcp::ScriptPath::from_arguments(selected.arguments)? else {
+        let Some(add) =
+            faculties::habits::mcp::ScriptPath::from_arguments(selected.arguments.clone())?
+        else {
             return Ok(None);
         };
         let workspace = self.resolve_workspace(selected.workspace)?;
+        if let Some(gate) = &self.tool_gate {
+            // Checked before taking any workspace owner/store lease so a paused
+            // effectful call never holds the pile lock while awaiting Tier-2 review.
+            gate.check_boundary(
+                workspace.id,
+                &workspace.label,
+                name,
+                selected.arguments.as_ref(),
+            )?;
+        }
         self.verify_signer()?;
         if !workspace.routes.contains_key(&faculties::schemas::habit::DEFAULT_SCOPE_ID) {
             return Err(mcp::invalid_arguments("workspace collection role habit is unconfigured"));
@@ -394,7 +431,19 @@ impl Faculty for WorkspaceDispatch {
             } else { error }
         })?;
         let workspace = self.resolve_workspace(selected.workspace)?;
-        if (name == ENTER_LOCAL.name || name == IMPORT_LOCAL.name)
+        if let Some(gate) = &self.tool_gate {
+            // Checked before taking any workspace owner/store lease so a paused
+            // effectful call never holds the pile lock while awaiting Tier-2 review.
+            gate.check_boundary(
+                workspace.id,
+                &workspace.label,
+                name,
+                selected.arguments.as_ref(),
+            )?;
+        }
+        if (name == ENTER_LOCAL.name
+            || name == FULFIL_REQUEST_LOCAL.name
+            || name == IMPORT_LOCAL.name)
             && !workspace
                 .routes
                 .contains_key(&faculties::secrets::DEFAULT_SCOPE_ID)
@@ -521,13 +570,16 @@ impl Faculty for WorkspaceDispatch {
                 name: args.name.clone(),
                 kind: args.kind,
                 protected: args.protected,
+                reason: None,
+                request_id: None,
+                request_fields: Vec::new(),
             })?;
             let response = match answer {
-                EntryAnswer::Cancelled => json!({"status": "cancelled"}),
+                EntryAnswer::Cancelled | EntryAnswer::Declined => json!({"status": "cancelled"}),
                 EntryAnswer::Unavailable => json!({"status": "unavailable"}),
                 EntryAnswer::Submit(value) => {
                     use faculties::secrets::item::{FieldInput, FieldValue, ItemInput};
-                    use faculties::secrets::schema::{ROLE_PASSWORD, ROLE_USERNAME};
+                    use faculties::secrets::schema::{ROLE_CUSTOM, ROLE_PASSWORD, ROLE_USERNAME};
                     let input = value.input(args.kind)?;
                     let protection = value.protection();
                     if args.protected != protection.is_some() {
@@ -537,19 +589,29 @@ impl Faculty for WorkspaceDispatch {
                     // Only this worker touches the request-bound storage. An
                     // error may follow commit, so never claim that it rolled back.
                     let saved = match input {
-                        EntryInput::Login { username, password } => {
-                            let fields = [
-                                FieldInput {
-                                    role: ROLE_USERNAME,
-                                    label: None,
-                                    value: FieldValue::Text(username),
-                                },
-                                FieldInput {
-                                    role: ROLE_PASSWORD,
-                                    label: None,
-                                    value: FieldValue::Text(password),
-                                },
-                            ];
+                        EntryInput::Login {
+                            username,
+                            password,
+                            added,
+                        } => {
+                            let mut fields = Vec::with_capacity(2 + added.len());
+                            fields.push(FieldInput {
+                                role: ROLE_USERNAME,
+                                label: None,
+                                value: FieldValue::Text(username),
+                            });
+                            fields.push(FieldInput {
+                                role: ROLE_PASSWORD,
+                                label: None,
+                                value: FieldValue::Text(password),
+                            });
+                            for extra in added {
+                                fields.push(FieldInput {
+                                    role: extra.kind.role(),
+                                    label: Some(extra.name.trim()),
+                                    value: FieldValue::Text(&extra.value),
+                                });
+                            }
                             let item = ItemInput {
                                 fields: &fields,
                                 attachments: &[],
@@ -561,12 +623,45 @@ impl Faculty for WorkspaceDispatch {
                                 None => secrets.add_item(&args.name, item),
                             }
                         }
-                        EntryInput::Secret(plaintext) => match protection {
-                            Some(protection) => {
-                                secrets.add_protected(&args.name, plaintext, protection)
+                        EntryInput::Secret { value, added } => {
+                            if added.is_empty() {
+                                match protection {
+                                    Some(protection) => secrets.add_protected(
+                                        &args.name,
+                                        value.as_bytes(),
+                                        protection,
+                                    ),
+                                    None => secrets.add(&args.name, value.as_bytes()),
+                                }
+                            } else {
+                                let mut fields = Vec::with_capacity(1 + added.len());
+                                fields.push(FieldInput {
+                                    role: ROLE_CUSTOM,
+                                    label: Some(args.name.trim()),
+                                    value: FieldValue::Text(value),
+                                });
+                                for extra in added {
+                                    fields.push(FieldInput {
+                                        role: extra.kind.role(),
+                                        label: Some(extra.name.trim()),
+                                        value: FieldValue::Text(&extra.value),
+                                    });
+                                }
+                                let item = ItemInput {
+                                    fields: &fields,
+                                    attachments: &[],
+                                };
+                                match protection {
+                                    Some(protection) => {
+                                        secrets.add_item_protected(&args.name, item, protection)
+                                    }
+                                    None => secrets.add_item(&args.name, item),
+                                }
                             }
-                            None => secrets.add(&args.name, plaintext),
-                        },
+                        }
+                        EntryInput::Request { .. } => {
+                            bail!("local entry kind mismatch; no secret was saved");
+                        }
                     };
                     match saved {
                         Ok(id) => json!({"status": "saved", "secret": format!("{id:X}")}),
@@ -578,12 +673,175 @@ impl Faculty for WorkspaceDispatch {
             };
             return out.text(serde_json::to_string(&response)?);
         }
+        if name == FULFIL_REQUEST_LOCAL.name {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct FulfilArgs {
+                request: String,
+                #[serde(default)]
+                by: Option<String>,
+                #[serde(default)]
+                protected: bool,
+            }
+            let args: FulfilArgs = mcp::decode_arguments(selected.arguments)?;
+            let request_id = Id::from_hex(args.request.trim()).ok_or_else(|| {
+                mcp::invalid_arguments("request must be a 32-character hexadecimal request ID")
+            })?;
+            let Some(bridge) = &self.secret_entry else {
+                return out.text(r#"{"status":"unavailable"}"#);
+            };
+            owner.storage.with_store(|store, signer, runtime| {
+                owner
+                    .storage
+                    .open_collection_write(
+                        store,
+                        faculties::secrets::DEFAULT_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )
+                    .map(|_| ())
+            })?;
+            let secrets = faculties::secrets::Secrets::with_storage(owner.storage.clone());
+            let by = match args.by.as_deref() {
+                Some(selector) => Some(secrets.resolve_person(selector)?),
+                None => None,
+            };
+            let form = secrets.request_form(request_id)?;
+            if !form.fulfilled_by.is_empty() {
+                let items: Vec<String> = form.fulfilled_by.iter().map(|id| format!("{id:X}")).collect();
+                let response = json!({
+                    "status": "already_fulfilled",
+                    "request": format!("{:X}", form.id),
+                    "items": items,
+                });
+                return out.text(serde_json::to_string(&response)?);
+            }
+            if form.declined {
+                let response = json!({
+                    "status": "already_declined",
+                    "request": format!("{:X}", form.id),
+                });
+                return out.text(serde_json::to_string(&response)?);
+            }
+            if form.fields.iter().any(|field| field.required && field.kind.is_none()) {
+                bail!("request {:X} has a required field with an unsupported role; refusing to open form", form.id);
+            }
+            let expected_fields: Vec<Id> = form.fields.iter().map(|field| field.id).collect();
+            let request_fields: Vec<RequestedEntryField> = form
+                .fields
+                .iter()
+                .map(|field| RequestedEntryField {
+                    id: field.id,
+                    name: field.name.clone(),
+                    kind: field.kind,
+                    required: field.required,
+                    concealed: field.concealed,
+                })
+                .collect();
+            let answer = bridge.request(EntryRequest {
+                workspace: format!("{:X}", owner.binding.id),
+                workspace_label: owner
+                    .binding
+                    .label
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(160)
+                    .collect(),
+                service: form.label.clone(),
+                name: form.label.clone(),
+                kind: EntryKind::Request,
+                protected: args.protected,
+                reason: Some(form.reason.clone()),
+                request_id: Some(form.id),
+                request_fields,
+            })?;
+            let response = match answer {
+                EntryAnswer::Cancelled => json!({"status": "cancelled"}),
+                EntryAnswer::Unavailable => json!({"status": "unavailable"}),
+                EntryAnswer::Declined => match secrets.request_decline(form.id, by) {
+                    Ok(()) => json!({
+                        "status": "declined",
+                        "request": format!("{:X}", form.id),
+                    }),
+                    Err(_) => json!({
+                        "status": "outcome_unknown",
+                        "message": "Declining did not report success; it may have committed. Inspect secrets_request_show before retrying.",
+                    }),
+                },
+                EntryAnswer::Submit(value) => {
+                    use faculties::secrets::request::{AddedField, ProvidedValue};
+                    let EntryInput::Request { provided, added } = value.input(EntryKind::Request)?
+                    else {
+                        bail!("local request entry kind mismatch; no secret was saved");
+                    };
+                    let protection = value.protection();
+                    if args.protected != protection.is_some() {
+                        bail!("local request entry protection mismatch; no secret was saved");
+                    }
+                    let provided_refs: Vec<ProvidedValue<'_>> = provided
+                        .iter()
+                        .filter(|entry| !entry.value.is_empty())
+                        .map(|entry| ProvidedValue {
+                            field: entry.field,
+                            value: &entry.value,
+                        })
+                        .collect();
+                    let added_refs: Vec<AddedField<'_>> = added
+                        .iter()
+                        .map(|extra| AddedField {
+                            name: extra.name.trim(),
+                            kind: extra.kind,
+                            value: &extra.value,
+                        })
+                        .collect();
+                    let saved = match protection {
+                        Some(protection) => secrets.request_fulfil_protected(
+                            form.id,
+                            &expected_fields,
+                            &provided_refs,
+                            &added_refs,
+                            by,
+                            protection,
+                        ),
+                        None => secrets.request_fulfil(
+                            form.id,
+                            &expected_fields,
+                            &provided_refs,
+                            &added_refs,
+                            by,
+                        ),
+                    };
+                    match saved {
+                        Ok(fulfilment) => {
+                            let items: Vec<String> = fulfilment
+                                .items
+                                .iter()
+                                .map(|id| format!("{id:X}"))
+                                .collect();
+                            json!({
+                                "status": "saved",
+                                "request": format!("{:X}", form.id),
+                                "items": items,
+                                "reused": fulfilment.reused,
+                                "protected": args.protected,
+                            })
+                        }
+                        Err(_) => json!({
+                            "status": "outcome_unknown",
+                            "message": "Saving did not report success; it may have committed. Inspect secrets_request_show before any new entry; nothing was retried.",
+                        }),
+                    }
+                }
+            };
+            return out.text(serde_json::to_string(&response)?);
+        }
         let faculty = owner
             .catalog
             .registrations()
             .into_iter()
             .find(|faculty| faculty.tools().iter().any(|tool| tool.name == name))
             .context("registered workspace tool has no native adapter")?;
+        let mut prep_note = None;
         if name == "message_list" {
             // This explicitly routed foreground operation owns a bounded
             // preparation step. The ordinary Faculty reader below still
@@ -592,10 +850,53 @@ impl Faculty for WorkspaceDispatch {
             let prepared = message_preparation::prepare(&owner.storage)?;
             if let Some(note) = prepared.note() {
                 out.note(note.clone())?;
-                return faculty.call(name, selected.arguments, out).context(note);
+                prep_note = Some(note);
             }
         }
-        faculty.call(name, selected.arguments, out)
+        let watch_output = self
+            .tool_gate
+            .as_ref()
+            .is_some_and(|gate| gate.has_watcher())
+            && crate::tool_gate::is_untrusted_content_tool(name);
+        let result = if watch_output {
+            let mut captured = String::new();
+            let call_res = {
+                let mut emit = |part: faculties::out::Part| -> Result<()> {
+                    if let faculties::out::Part::Text { text } = &part {
+                        let remaining = crate::tool_gate::MAX_UNTRUSTED_INSPECT_BYTES
+                            .saturating_sub(captured.len());
+                        if remaining > 0 {
+                            if text.len() <= remaining {
+                                captured.push_str(text);
+                            } else {
+                                let mut end = remaining;
+                                while end > 0 && !text.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                captured.push_str(&text[..end]);
+                            }
+                        }
+                    }
+                    out.emit(part)
+                };
+                let mut tee = Out::new(&mut emit);
+                faculty.call(name, selected.arguments, &mut tee)
+            };
+            drop(owner);
+            if call_res.is_ok() {
+                if let Some(gate) = &self.tool_gate {
+                    gate.inspect_untrusted_output(workspace.id, name, &captured);
+                }
+            }
+            call_res
+        } else {
+            faculty.call(name, selected.arguments, out)
+        };
+        if let Some(note) = prep_note {
+            result.context(note)
+        } else {
+            result
+        }
     }
 }
 

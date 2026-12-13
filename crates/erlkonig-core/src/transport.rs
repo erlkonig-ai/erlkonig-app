@@ -45,9 +45,22 @@ const CLOSE_DRAIN: Duration = Duration::from_millis(25);
 
 /// Shared by the desktop and headless executable.
 pub fn stdio_command(args: &[std::ffi::OsString]) -> Result<(), String> {
-    let usage = "usage: erlkonig mcp-stdio --data-dir ABSOLUTE_PATH --url http://127.0.0.1:PORT/ [--delivery-credential-file PRIVATE_ABSOLUTE_PATH]";
-    if !matches!(args.len(), 5 | 7) || args[0] != "mcp-stdio" || args[1] != "--data-dir" || args[3] != "--url"
-        || (args.len() == 7 && args[5] != "--delivery-credential-file") {
+    let usage = "usage: erlkonig mcp-stdio (--data-dir ABSOLUTE_PATH [--delivery-credential-file PRIVATE_ABSOLUTE_PATH] | --credential PRIVATE_ABSOLUTE_PATH) --url http://127.0.0.1:PORT/";
+    if args.len() == 5 && args[0] == "mcp-stdio" && args[1] == "--credential" && args[3] == "--url"
+    {
+        let credential = std::path::PathBuf::from(&args[2]);
+        if !credential.is_absolute() {
+            return Err(usage.into());
+        }
+        let url = args[4].to_str().ok_or(usage)?;
+        return stdio_with_credential(&credential, url).map_err(|error| error.to_string());
+    }
+    if !matches!(args.len(), 5 | 7)
+        || args[0] != "mcp-stdio"
+        || args[1] != "--data-dir"
+        || args[3] != "--url"
+        || (args.len() == 7 && args[5] != "--delivery-credential-file")
+    {
         return Err(usage.into());
     }
     let dir = std::path::PathBuf::from(&args[2]);
@@ -57,17 +70,25 @@ pub fn stdio_command(args: &[std::ffi::OsString]) -> Result<(), String> {
     let url = args[4].to_str().ok_or(usage)?;
     if args.len() == 7 {
         let credential = std::path::PathBuf::from(&args[6]);
-        if !credential.is_absolute() { return Err(usage.into()); }
+        if !credential.is_absolute() {
+            return Err(usage.into());
+        }
         return channel::stdio(&Layout::new(dir), url, &credential)
             .map_err(|error| error.to_string());
     }
-    stdio(&Layout::new(dir), url)
-        .map_err(|error| error.to_string())
+    stdio(&Layout::new(dir), url).map_err(|error| error.to_string())
 }
 
 /// The command-line entrypoint. Only inherited stdio and the existing private
 /// credential are opened; in particular, this never calls `Runtime::start`.
 pub fn stdio(layout: &Layout, url: &str) -> Result<()> {
+    stdio_with_credential(&layout.dir.join("mcp.token"), url)
+}
+
+/// Hosted stdio bridge using one explicit per-run credential file; never reads
+/// a data directory or the node-wide `mcp.token`.
+pub fn stdio_with_credential(credential: &std::path::Path, url: &str) -> Result<()> {
+    let _ = destination(url)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -76,7 +97,7 @@ pub fn stdio(layout: &Layout, url: &str) -> Result<()> {
         // prevent runtime shutdown after the application disappears.
         let input = unix_io::Stdio::duplicate(libc::STDIN_FILENO)?;
         let output = unix_io::Stdio::duplicate(libc::STDOUT_FILENO)?;
-        forward(layout, url, input, output).await
+        forward_with_credential(credential, url, input, output).await
     })
 }
 
@@ -102,8 +123,17 @@ pub async fn forward(
     input: impl AsyncRead + Unpin,
     output: impl AsyncWrite + Unpin,
 ) -> Result<()> {
+    forward_with_credential(&layout.dir.join("mcp.token"), url, input, output).await
+}
+
+pub async fn forward_with_credential(
+    credential: &std::path::Path,
+    url: &str,
+    input: impl AsyncRead + Unpin,
+    output: impl AsyncWrite + Unpin,
+) -> Result<()> {
     let address = destination(url)?;
-    let token = credentials::load(&layout.dir.join("mcp.token")).map_err(anyhow::Error::msg)?;
+    let token = credentials::load(credential).map_err(anyhow::Error::msg)?;
     let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| anyhow!("invalid local credential"))?;
     authorization.set_sensitive(true);

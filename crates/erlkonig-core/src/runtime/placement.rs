@@ -18,6 +18,8 @@ use triblespace::prelude::IntoInline;
 
 #[cfg(feature = "embedded-drive")]
 pub(super) mod embedded;
+#[cfg(target_os = "linux")]
+mod hosted;
 #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
 mod mini;
 
@@ -32,6 +34,7 @@ pub struct PlacementExecutor {
     provider: Provider,
     launch: LaunchConfig,
     launcher: Arc<dyn Launcher>,
+    mcp_bridge: Option<PathBuf>,
     #[cfg(feature = "embedded-drive")]
     model: Option<Arc<dyn embedded::ResidentModel>>,
     #[cfg(test)]
@@ -124,11 +127,77 @@ impl PlacementExecutor {
             provider,
             launch,
             launcher: Arc::new(SystemdLauncher),
+            mcp_bridge: None,
             #[cfg(feature = "embedded-drive")]
             model: None,
             #[cfg(test)]
             renderer: None,
         })
+    }
+
+    /// Pin an explicit executable as the hosted `erlkonig mcp-stdio` bridge.
+    /// When unset, the node resolves its own running executable.
+    pub fn with_mcp_bridge(mut self, program: PathBuf) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(program.is_absolute(), "hosted MCP bridge path must be absolute");
+        let canonical = program
+            .canonicalize()
+            .with_context(|| format!("resolve hosted MCP bridge {}", program.display()))?;
+        let metadata = std::fs::metadata(&canonical)?;
+        ensure!(
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            "hosted MCP bridge {} is not an executable file",
+            canonical.display()
+        );
+        self.mcp_bridge = Some(canonical);
+        Ok(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn resolve_mcp_bridge(&self) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = match &self.mcp_bridge {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()
+                .context("resolve running erlkonig executable for hosted MCP bridge")?,
+        };
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("canonicalize hosted MCP bridge {}", path.display()))?;
+        let metadata = std::fs::metadata(&canonical)?;
+        ensure!(
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            "hosted MCP bridge {} is not an executable file",
+            canonical.display()
+        );
+        Ok(canonical)
+    }
+
+    fn spawn(&self, storage: Storage, launch: LaunchConfig) -> Spawn {
+        let spawn = Spawn::new(storage, launch).with_launcher(self.launcher.clone());
+        #[cfg(test)]
+        let spawn = match &self.renderer {
+            Some(renderer) => spawn.with_renderer(renderer.clone()),
+            None => spawn,
+        };
+        spawn
+    }
+
+    /// Take one snapshot for the launch script (including its inbox hook)
+    /// and the adapter. An explicit with_tools selection is already absolute.
+    #[cfg(target_os = "linux")]
+    fn hosted_launch(
+        &self,
+        hosted_mcp: Option<faculties::spawn::HostedMcp>,
+    ) -> Result<LaunchConfig> {
+        let mut launch = self.launch.clone();
+        launch.parent_owned = true;
+        launch.hosted_mcp = hosted_mcp;
+        launch.spawn = super::spawn_delivery::resolve_tool(&launch.spawn, &launch.path)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("the zooid path is not UTF-8"))?;
+        Ok(launch)
     }
 
     fn open(&self, node: &SharedNode, binding: &NodeBinding) -> Result<Storage> {
@@ -159,22 +228,77 @@ pub(super) fn run(
     state: Arc<Mutex<Status>>,
     mut stop: watch::Receiver<bool>,
     mut refresh: watch::Receiver<()>,
+    delivery: Option<(PathBuf, Arc<super::parented_runs::ParentedRuns>)>,
+    hosted_mcp: Option<(String, Arc<super::hosted_mcp::HostedMcpAuthority>)>,
     #[cfg(feature = "embedded-drive")] resident_stops: embedded::Stops,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let result = (|| {
         let signer = VerifyingKey::from_bytes(&binding.signer)?;
         let storage = provision.open(&node, &binding)?;
-        let spawn =
-            Spawn::new(storage, provision.launch.clone()).with_launcher(provision.launcher.clone());
-        #[cfg(test)]
-        let spawn = match &provision.renderer {
-            Some(renderer) => spawn.with_renderer(renderer.clone()),
-            None => spawn,
-        };
+        let spawn = provision.spawn(storage.clone(), provision.launch.clone());
+        #[cfg(target_os = "linux")]
+        let hosted_spawn = provision.spawn(
+            storage,
+            LaunchConfig {
+                parent_owned: true,
+                ..provision.launch.clone()
+            },
+        );
         let mut last_problem = None;
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops);
+        #[cfg(target_os = "linux")]
+        let hosted_mcp_session = hosted_mcp.map(|(url, authority)| {
+            let (node, workspace) = (node.clone(), provision.workspace);
+            hosted::HostedMcpSession {
+                url,
+                authority,
+                workspace: Arc::new(move || {
+                    with_node(&node, |node| node.config()?.workspace(workspace))?.with_context(
+                        || format!("zooid workspace {workspace:x} is unavailable"),
+                    )
+                }),
+            }
+        });
+        #[cfg(target_os = "linux")]
+        let mut hosted_children = hosted::Children::with_services(
+            delivery.and_then(|(data, parented)| {
+                let made = (|| -> Result<_> {
+                    let (node, workspace) = (node.clone(), provision.workspace);
+                    Ok(std::sync::Arc::new(
+                        super::spawn_delivery::SpawnDelivery::new(
+                            &data,
+                            binding.signer,
+                            workspace,
+                            &provision.launch.state_dir,
+                            Box::new(move || {
+                                let workspace =
+                                    with_node(&node, |node| node.config()?.workspace(workspace))?
+                                        .with_context(|| {
+                                        format!("zooid workspace {workspace:x} is unavailable")
+                                    })?;
+                                Ok(workspace
+                                    .routes
+                                    .get(&faculties::schemas::orient::RECEIPTS_SCOPE_ID)
+                                    .context("the zooid workspace has no Orient receipt route")?
+                                    .raw)
+                            }),
+                            parented,
+                        )?,
+                    ))
+                })();
+                // Without it the node still parents its children; nothing
+                // is delivered to them, and the node says why.
+                made.map_err(|error| {
+                    eprintln!(
+                        "Zooid placement: the node does not deliver to its hosted children: {error:#}"
+                    )
+                })
+                .ok()
+            }),
+            hosted_mcp_session,
+        );
         while runtime.block_on(async {
             if *stop.borrow() {
                 return false;
@@ -186,18 +310,37 @@ pub(super) fn run(
             }
         }) {
             let problem = (|| {
-                #[cfg(feature = "embedded-drive")]
-                if provision.model.is_some()
-                    && !with_node(&node, |node| Ok(node.config()?.workspace(provision.workspace)?.is_some()))?
-                {
+                let workspace =
+                    with_node(&node, |node| node.config()?.workspace(provision.workspace));
+                let authority = workspace.and_then(|workspace| {
+                    ensure!(
+                        workspace.is_some(),
+                        "the provisioned zooid workspace {:x} is no longer enrolled",
+                        provision.workspace
+                    );
+                    Ok(())
+                });
+                if let Err(error) = authority {
+                    #[cfg(feature = "embedded-drive")]
                     residents.cancel_sessions();
-                    anyhow::bail!("the provisioned zooid workspace {:x} is no longer enrolled", provision.workspace);
+                    #[cfg(target_os = "linux")]
+                    let error = placement_fault(&hosted_spawn, &mut hosted_children, error);
+                    return Err(error);
                 }
-                observe(&spawn, &provision, signer.to_inline(), &stop, &state,
-                    #[cfg(feature = "embedded-drive")] &mut residents)
+                observe(
+                    &spawn,
+                    &provision,
+                    signer.to_inline(),
+                    &stop,
+                    &state,
+                    #[cfg(target_os = "linux")]
+                    (&hosted_spawn, &mut hosted_children),
+                    #[cfg(feature = "embedded-drive")]
+                    &mut residents,
+                )
             })()
-                .err()
-                .map(|error| format!("{error:#}"));
+            .err()
+            .map(|error| format!("{error:#}"));
             if problem != last_problem {
                 if let Some(problem) = &problem {
                     eprintln!("Zooid placement: {problem}");
@@ -208,11 +351,17 @@ pub(super) fn run(
                 last_problem = problem;
             }
         }
+        #[cfg(target_os = "linux")]
+        hosted_children.stop_for_shutdown();
         #[cfg(feature = "embedded-drive")]
         let residents_result = residents.finish();
+        #[cfg(target_os = "linux")]
+        let hosted_result = hosted_children.finish(&hosted_spawn);
         let closed = spawn.storage().close();
         #[cfg(feature = "embedded-drive")]
         residents_result?;
+        #[cfg(target_os = "linux")]
+        hosted_result?;
         closed
     })();
     if let Err(error) = &result {
@@ -227,44 +376,100 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests;
 
+fn require_placement_write(spawn: &Spawn) -> Result<()> {
+    let storage = spawn.storage();
+    let workspace = storage
+        .selected_workspace()
+        .context("missing zooid workspace binding")?;
+    storage.with_store(|store, signer, _| {
+        let snapshot = store.snapshot()?;
+        for (role, label) in [
+            (faculties::schemas::spawn::DEFAULT_SCOPE_ID, "Spawn"),
+            (faculties::schemas::blockdag::DEFAULT_SCOPE_ID, "Archive"),
+            (faculties::schemas::relations::DEFAULT_SCOPE_ID, "Relations"),
+            (faculties::schemas::message::DEFAULT_SCOPE_ID, "Message"),
+        ] {
+            let root = *workspace
+                .routes
+                .get(&role)
+                .with_context(|| format!("zooid workspace has no {label} route"))?;
+            faculties::collection_names::open_workspace_write_in(
+                &snapshot,
+                signer.verifying_key(),
+                root,
+            )
+            .with_context(|| format!("zooid executor needs {label} WRITE"))?;
+        }
+        Ok(())
+    })
+}
+
+/// Whether `error` is an observation that selected a foundation it could not
+/// read, rather than a failure of what this executor is allowed to do.
+#[cfg(target_os = "linux")]
+fn incomplete_read(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<faculties::storage::IncompleteAttachedRead>())
+}
+
+/// A loss of authority (the workspace is no longer enrolled or its binding
+/// changed, or this node can no longer write its placement routes): fence
+/// every hosted child.
+#[cfg(target_os = "linux")]
+fn placement_fault(
+    spawn: &Spawn,
+    children: &mut hosted::Children,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let problems = children.reconcile(spawn, &[]);
+    if problems.is_empty() {
+        error
+    } else {
+        error.context(format!("draining hosted runs: {}", problems.join("\n")))
+    }
+}
+
 fn observe(
     spawn: &Spawn,
     provision: &PlacementExecutor,
     host: faculties::spawn::HostKey,
     stop: &watch::Receiver<bool>,
     state: &Arc<Mutex<Status>>,
+    #[cfg(target_os = "linux")] hosted: (&Spawn, &mut hosted::Children),
     #[cfg(feature = "embedded-drive")] residents: &mut embedded::Residents,
 ) -> Result<()> {
-    let placed = spawn.placed(host)?;
+    #[cfg(target_os = "linux")]
+    let (parent, children) = hosted;
+    let placed = spawn.placed(host);
+    // A read that selects a foundation it cannot read is an incomplete
+    // observation: it says nothing about who is placed here, so the running
+    // children stay as they are, nothing starts on it, and the next complete
+    // read reconciles. Any other failure (a changed workspace binding among
+    // them) drains as a loss of authority.
+    #[cfg(target_os = "linux")]
+    let placed = placed.map_err(|error| {
+        if incomplete_read(&error) {
+            error
+        } else {
+            placement_fault(parent, children, error)
+        }
+    });
+    let placed = placed?;
     #[cfg(feature = "embedded-drive")]
     residents.reconcile(&placed)?;
     if placed.here().next().is_some() {
-        let storage = spawn.storage();
-        let workspace = storage
-            .selected_workspace()
-            .context("missing zooid workspace binding")?;
-        storage.with_store(|store, signer, _| {
-            let snapshot = store.snapshot()?;
-            for (role, label) in [
-                (faculties::schemas::spawn::DEFAULT_SCOPE_ID, "Spawn"),
-                (faculties::schemas::blockdag::DEFAULT_SCOPE_ID, "Archive"),
-                (faculties::schemas::relations::DEFAULT_SCOPE_ID, "Relations"),
-                (faculties::schemas::message::DEFAULT_SCOPE_ID, "Message"),
-            ] {
-                let root = *workspace
-                    .routes
-                    .get(&role)
-                    .with_context(|| format!("zooid workspace has no {label} route"))?;
-                faculties::collection_names::open_workspace_write_in(
-                    &snapshot,
-                    signer.verifying_key(),
-                    root,
-                )
-                .with_context(|| format!("zooid executor needs {label} WRITE"))?;
-            }
-            Ok(())
-        })?;
+        let authority = require_placement_write(spawn);
+        #[cfg(target_os = "linux")]
+        let authority = authority.map_err(|error| placement_fault(parent, children, error));
+        authority?;
     }
+    #[cfg(target_os = "linux")]
+    let mut problems = {
+        children.recover(parent, &provision.launch)?;
+        children.reconcile(parent, &placed.here().collect::<Vec<_>>())
+    };
+    #[cfg(not(target_os = "linux"))]
     let mut problems = Vec::new();
     for zooid in &placed.zooids {
         if *stop.borrow() {
@@ -319,7 +524,15 @@ fn observe(
             occurrence: placement.pending,
             workdir_root: Some(provision.workdir.clone()),
         };
-        match spawn.realise(&request) {
+        #[cfg(target_os = "linux")]
+        let result = if placement.launch.provider.unwrap_or(provision.provider) == Provider::Local {
+            spawn.realise(&request)
+        } else {
+            children.realise(parent, provision, host, placement, request)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let result = spawn.realise(&request);
+        match result {
             Ok(Realised::Started(run)) => {
                 eprintln!(
                     "Zooid {} started run {:x} in {}.",

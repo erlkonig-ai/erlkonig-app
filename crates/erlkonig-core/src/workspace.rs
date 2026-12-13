@@ -223,7 +223,7 @@ impl AllAccessible {
         extra: impl IntoIterator<Item = CollectionHandle>,
     ) -> Result<Self> {
         use triblespace::core::capability::QuorumOutcome;
-        use triblespace::core::collection::{attached_to_parents, collection_reader_is_admitted_by};
+        use triblespace::core::collection::{collection_reader_is_admitted_by};
         let proofs = snapshot
             .proofs()?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -251,14 +251,8 @@ impl AllAccessible {
                     .push(format!("blake3:{}: {error:#}", hex::encode(handle.raw))),
             }
         }
-        selected.maintenance.extend_from_slice(&selected.sync);
-        selected.maintenance.extend(
-            attached_to_parents(snapshot, selected.sync.iter().copied())?
-                .into_iter()
-                .map(|attached| attached.handle),
-        );
-        selected.maintenance.sort_unstable();
-        selected.maintenance.dedup();
+        // Maintenance demand is resolved separately from current workspace
+        // routes and installed mappings by runtime::workspace_upkeep.
         Ok(selected)
     }
 }

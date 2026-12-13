@@ -1,0 +1,659 @@
+use super::*;
+use crate::{
+    config_mcp::ConfigMcp,
+    node_store::NodeStore,
+    runtime::{
+        ServiceControl, delivery_authority, parented_runs,
+        placement::PlacementExecutor,
+    },
+    status::Status,
+    transport,
+    workspace_dispatch::WorkspaceDispatch,
+};
+use faculties::mcp::{catalog, http};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    net::{Ipv4Addr, SocketAddr},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+use tokio::sync::watch;
+use triblespace::core::{id::genid, signing_key_file};
+
+struct Harness {
+    dir: tempfile::TempDir,
+    binding: NodeBinding,
+    node: Arc<Mutex<Option<NodeStore>>>,
+    storage: Storage,
+    authority: Arc<HostedMcpAuthority>,
+    node_token: String,
+    url: String,
+    stop: watch::Sender<bool>,
+    worker: Option<thread::JoinHandle<Result<()>>>,
+}
+
+impl Harness {
+    fn start() -> (Self, Workspace, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = dir.path().join("node.pile");
+        fs::File::create(&pile).unwrap();
+        let key = dir.path().join("node.key");
+        let signer = signing_key_file::init(&key).unwrap();
+        let binding = NodeBinding {
+            pile: pile.clone(),
+            key: key.clone(),
+            signer: signer.verifying_key().to_bytes(),
+        };
+        let mut store = NodeStore::open(&pile, signer).unwrap();
+        let view = store.config().unwrap();
+        let ws_a_id = store.create_workspace(&view, "Workspace A").unwrap();
+        let view = store.config().unwrap();
+        let ws_b_id = store.create_workspace(&view, "Workspace B").unwrap();
+        let view = store.config().unwrap();
+        let ws_a = view.workspace(ws_a_id).unwrap().unwrap();
+        let ws_b = view.workspace(ws_b_id).unwrap().unwrap();
+
+        let node = Arc::new(Mutex::new(Some(store)));
+        let storage = Storage::shared(pile, Some(binding.content_key().unwrap()));
+        let authority = Arc::new(HostedMcpAuthority::new(dir.path().join("hosted-mcp")));
+        let node_token = "synthetic-node-token-for-hosted-mcp-integration-test".to_owned();
+        let config = http::Config::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            http::BearerToken::new(&node_token).unwrap(),
+        )
+        .with_scoped_auth(authority.clone());
+        let endpoint = http::Endpoint::bind(config).unwrap();
+        let url = format!("http://{}/", endpoint.local_addr().unwrap());
+        let (stop, mut stopping) = watch::channel(false);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let (services, _retries) = ServiceControl::new(status, stop.clone());
+
+        let node_cfg = node.clone();
+        let node_disp = node.clone();
+        let node_host = node.clone();
+        let binding_w = binding.clone();
+        let storage_w = storage.clone();
+        let auth_w = authority.clone();
+        let url_w = url.clone();
+        let worker = thread::spawn(move || {
+            let config_mcp = ConfigMcp::new(binding_w.clone(), node_cfg, url_w, 0, services);
+            let dispatch = WorkspaceDispatch::with_shared_storage(
+                binding_w.clone(),
+                storage_w.clone(),
+                move || {
+                    node_disp
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .config()
+                },
+            )?;
+            let hosted = HostedDispatch::new(binding_w, storage_w, auth_w, move || {
+                node_host.lock().unwrap().as_mut().unwrap().config()
+            });
+            dispatch.finish(endpoint.serve_until_scoped(
+                &[&dispatch, &config_mcp],
+                &hosted,
+                async move {
+                    let _ = stopping.changed().await;
+                },
+            ))
+        });
+
+        (
+            Self {
+                dir,
+                binding,
+                node,
+                storage,
+                authority,
+                node_token,
+                url,
+                stop,
+                worker: Some(worker),
+            },
+            ws_a,
+            ws_b,
+        )
+    }
+
+    fn client(&self) -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+    }
+
+    fn init_session(&self, client: &reqwest::blocking::Client, token: &str) -> (u16, Option<String>, String) {
+        let resp = client
+            .post(&self.url)
+            .bearer_auth(token)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "hosted-test", "version": "1" }
+                }
+            }))
+            .send()
+            .unwrap();
+        let status = resp.status().as_u16();
+        let session = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body = resp.text().unwrap();
+        if status == 200 {
+            if let Some(id) = &session {
+                let ack = client
+                    .post(&self.url)
+                    .bearer_auth(token)
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("mcp-session-id", id)
+                    .header("mcp-protocol-version", "2025-06-18")
+                    .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                    .send()
+                    .unwrap();
+                assert_eq!(ack.status().as_u16(), 202);
+            }
+        }
+        (status, session, body)
+    }
+
+    fn post(
+        &self,
+        client: &reqwest::blocking::Client,
+        token: &str,
+        session: &str,
+        payload: Value,
+    ) -> (u16, String) {
+        let resp = client
+            .post(&self.url)
+            .bearer_auth(token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", session)
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&payload)
+            .send()
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.text().unwrap();
+        (status, body)
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.authority.revoke_all();
+        let _ = self.stop.send(true);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join().unwrap();
+        }
+        let _ = self.storage.close();
+        if let Some(node) = self.node.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = node.close();
+        }
+    }
+}
+
+#[test]
+fn hosted_session_catalog_matches_standalone_and_enforces_workspace_and_signer_boundaries() {
+    let (h, ws_a, ws_b) = Harness::start();
+    let client = h.client();
+
+    let run_a = *genid();
+    let cred_path = h.authority.provision("sol-test", run_a, ws_a.clone()).unwrap();
+    assert_eq!(
+        cred_path,
+        h.dir.path().join("hosted-mcp").join(format!("sol-test-{run_a:x}.mcp-token"))
+    );
+    let mode = fs::metadata(&cred_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let token_a = fs::read_to_string(&cred_path).unwrap();
+
+    // 1. Hosted tools/list matches standalone faculties::mcp::catalog::Catalog 1:1.
+    let (status, sess_a, _) = h.init_session(&client, &token_a);
+    assert_eq!(status, 200);
+    let sess_a = sess_a.unwrap();
+    let (status, body) = h.post(
+        &client,
+        &token_a,
+        &sess_a,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    assert_eq!(status, 200);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let listed_tools = parsed["result"]["tools"].as_array().unwrap();
+    let listed_names: BTreeSet<String> = listed_tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    let expected_catalog = catalog::Catalog::with_storage(
+        catalog::Config::new(Path::new("")),
+        Storage::shared(PathBuf::new(), None).with_collections(BTreeMap::new()),
+    );
+    let expected_names: BTreeSet<String> = expected_catalog
+        .registrations()
+        .into_iter()
+        .flat_map(|f| f.tools().iter().map(|t| t.name.to_owned()))
+        .collect();
+    assert_eq!(listed_names, expected_names, "hosted catalog must match standalone Catalog 1:1");
+    for forbidden in [
+        "list_workspaces",
+        "config_edit_workspace",
+        "config_remove_workspace",
+        "config_share_workspace",
+        "secrets_enter_local",
+        "secrets_fulfil_request_local",
+        "secrets_import_1password_local",
+    ] {
+        assert!(!listed_names.contains(forbidden), "forbidden tool exposed: {forbidden}");
+    }
+    for tool in listed_tools {
+        let props = tool["inputSchema"]["properties"].as_object();
+        assert!(
+            props.is_none_or(|p| !p.contains_key("workspace")),
+            "hosted tool {} must not expose workspace parameter",
+            tool["name"]
+        );
+    }
+
+    // 2. Hosted tools/call writes to granted workspace A (without workspace param) and never bleeds to B.
+    let (status, body) = h.post(
+        &client,
+        &token_a,
+        &sess_a,
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"goals_add","arguments":{"title":"Hosted goal in A","status":"todo"}}
+        }),
+    );
+    assert_eq!(status, 200);
+    let add_res: Value = serde_json::from_str(&body).unwrap();
+    assert_ne!(add_res["result"]["isError"], Value::Bool(true), "{body}");
+
+    let (status, body) = h.post(
+        &client,
+        &token_a,
+        &sess_a,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}),
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("Hosted goal in A"), "{body}");
+
+    // Verify via node session that Workspace B has zero goals!
+    let (status, node_sess, _) = h.init_session(&client, &h.node_token);
+    assert_eq!(status, 200);
+    let node_sess = node_sess.unwrap();
+    let (status, body_b) = h.post(
+        &client,
+        &h.node_token,
+        &node_sess,
+        json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{"name":"goals_list","arguments":{"workspace": format!("{:X}", ws_b.id)}}
+        }),
+    );
+    assert_eq!(status, 200);
+    assert!(!body_b.contains("Hosted goal in A"), "goal leaked into workspace B: {body_b}");
+
+    // 3. Caller-supplied workspace override is rejected (both other workspace and same workspace).
+    for target in [ws_b.id, ws_a.id] {
+        let (status, body) = h.post(
+            &client,
+            &token_a,
+            &sess_a,
+            json!({
+                "jsonrpc":"2.0","id":6,"method":"tools/call",
+                "params":{"name":"goals_list","arguments":{"workspace": format!("{target:X}")}}
+            }),
+        );
+        assert_eq!(status, 200);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            parsed["error"].is_object() || parsed["result"]["isError"] == Value::Bool(true),
+            "workspace override must be rejected: {body}"
+        );
+    }
+
+    // 4. True same-ID workspace mutation (additive route annotation directly on ws_a.id,
+    //    so view.workspace(ws_a.id) STILL returns Some(mutated) with mutated.id == ws_a.id
+    //    but mutated != ws_a) fails closed on BOTH tools/list and tools/call!
+    {
+        use crate::node_schema as attrs;
+        use faculties::schemas::config::config;
+        use triblespace::core::collection::CollectionStoreExt;
+        use triblespace::prelude::{ExclusiveId, entity};
+
+        let mut guard = h.node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let signer = store.signer.clone();
+        let config_root = faculties::collection_names::open(
+            &mut store.pile,
+            faculties::schemas::config::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+        )
+        .unwrap();
+        let extra_role = *genid();
+        let extra_root = *ws_a.routes.values().next().unwrap();
+        let revision = ws_a.id;
+        store
+            .pile
+            .commit(
+                config_root,
+                &signer,
+                entity! { ExclusiveId::force_ref(&revision) @ attrs::workspace_route*: entity! {
+                    config::anchor: extra_role, config::selects: extra_root,
+                } },
+            )
+            .unwrap();
+        let after = store
+            .config()
+            .unwrap()
+            .workspace(ws_a.id)
+            .unwrap()
+            .expect("same-ID annotation keeps ws_a.id resolving as Some(...)");
+        assert_eq!(after.id, ws_a.id);
+        assert_ne!(after, ws_a, "same-ID annotation must alter the resolved Workspace value");
+    }
+    assert_eq!(
+        h.post(
+            &client,
+            &token_a,
+            &sess_a,
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}),
+        )
+        .0,
+        401,
+        "workspace change must fail closed on tools/list"
+    );
+    assert_eq!(
+        h.post(
+            &client,
+            &token_a,
+            &sess_a,
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}),
+        )
+        .0,
+        401,
+        "workspace change must fail closed on tools/call"
+    );
+
+    // 5. Signer change on disk fails closed on BOTH tools/list and tools/call (even on a fresh valid workspace B grant).
+    let run_b = *genid();
+    let cred_b = h.authority.provision("sol-b", run_b, ws_b.clone()).unwrap();
+    let token_b = fs::read_to_string(&cred_b).unwrap();
+    let (status, sess_b, _) = h.init_session(&client, &token_b);
+    assert_eq!(status, 200);
+    let sess_b = sess_b.unwrap();
+    // Overwrite the key file with a different signing identity.
+    let rogue_key_path = h.dir.path().join("rogue.key");
+    let _ = signing_key_file::init(&rogue_key_path).unwrap();
+    fs::copy(&rogue_key_path, &h.binding.key).unwrap();
+    assert_eq!(
+        h.post(
+            &client,
+            &token_b,
+            &sess_b,
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}}),
+        )
+        .0,
+        401,
+        "signer change must fail closed on tools/list"
+    );
+    assert_eq!(
+        h.post(
+            &client,
+            &token_b,
+            &sess_b,
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}),
+        )
+        .0,
+        401,
+        "signer change must fail closed on tools/call"
+    );
+}
+
+#[test]
+fn shared_storage_serves_delivery_workspace_dispatch_and_hosted_across_workspace_retire() {
+    let (h, ws_a, ws_b) = Harness::start();
+    let client = h.client();
+
+    // Also attach a NodeDeliveryAuthority sharing the exact same Storage.
+    let persona = *genid();
+    let launch_delivery = Arc::new(delivery_authority::LaunchDeliveryAuthority::new(persona));
+    let binding_id = *genid();
+    let run_delivery = Some(*genid());
+    let _cred = launch_delivery
+        .admit(
+            delivery_authority::DeliveryIdentity {
+                binding: binding_id,
+                workspace: ws_a.id,
+                persona,
+                run: run_delivery,
+                conversation: "conv-shared".to_owned(),
+            },
+            None,
+        )
+        .unwrap();
+    let delivery_auth = delivery_authority::NodeDeliveryAuthority::with_storage(
+        delivery_authority::Source::Injected(launch_delivery),
+        h.binding.clone(),
+        h.storage.clone(),
+        h.node.clone(),
+        Arc::new(parented_runs::ParentedRuns::default()),
+    )
+    .unwrap();
+    let orient = faculties::mcp::delivery::DeliveryAuthority::open(
+        &delivery_auth,
+        &faculties::mcp::delivery::Binding {
+            id: binding_id,
+            workspace: ws_a.id,
+            persona,
+            run: run_delivery,
+            conversation: "conv-shared".to_owned(),
+        },
+    )
+    .unwrap();
+
+    // Open both workspaces through WorkspaceDispatch and workspace A through HostedDispatch.
+    let (status, node_sess, _) = h.init_session(&client, &h.node_token);
+    assert_eq!(status, 200);
+    let node_sess = node_sess.unwrap();
+    for ws in [&ws_a, &ws_b] {
+        let (st, body) = h.post(
+            &client,
+            &h.node_token,
+            &node_sess,
+            json!({
+                "jsonrpc":"2.0","id":20,"method":"tools/call",
+                "params":{"name":"goals_list","arguments":{"workspace": format!("{:X}", ws.id)}}
+            }),
+        );
+        assert_eq!(st, 200, "{body}");
+    }
+    let run_a = *genid();
+    let cred_a = h.authority.provision("shared-a", run_a, ws_a.clone()).unwrap();
+    let token_a = fs::read_to_string(&cred_a).unwrap();
+    let (st, sess_a, _) = h.init_session(&client, &token_a);
+    assert_eq!(st, 200);
+    let sess_a = sess_a.unwrap();
+
+    // Remove workspace B so WorkspaceDispatch retires B's Owner adapter!
+    {
+        let mut guard = h.node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let view = store.config().unwrap();
+        store.remove_workspace(&view, ws_b.anchor).unwrap();
+    }
+    // Trigger retire() via list_workspaces on WorkspaceDispatch.
+    let (st, body) = h.post(
+        &client,
+        &h.node_token,
+        &node_sess,
+        json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"list_workspaces","arguments":{}}}),
+    );
+    assert_eq!(st, 200, "{body}");
+
+    // Workspace A (WorkspaceDispatch), Hosted session A, AND Delivery Orient MUST all still work
+    // on the single shared Storage (retiring B did NOT close the shared Storage!).
+    let (st, body) = h.post(
+        &client,
+        &h.node_token,
+        &node_sess,
+        json!({
+            "jsonrpc":"2.0","id":22,"method":"tools/call",
+            "params":{"name":"goals_add","arguments":{"workspace": format!("{:X}", ws_a.id),"title":"After B retired","status":"todo"}}
+        }),
+    );
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = h.post(
+        &client,
+        &token_a,
+        &sess_a,
+        json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}),
+    );
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("After B retired"), "hosted session must see shared store write: {body}");
+    // Delivery Orient still reads cleanly on the same shared Storage.
+    let mut buf = Vec::new();
+    let mut emit = |part| {
+        buf.push(format!("{part:?}"));
+        Ok(())
+    };
+    let mut out = faculties::out::Out::new(&mut emit);
+    orient.poll("sol-shared", true, &mut out).unwrap();
+}
+
+#[test]
+fn hosted_stdio_bridge_uses_per_run_credential_and_fails_closed_on_revocation() {
+    let (h, ws_a, _) = Harness::start();
+    let run = *genid();
+    let cred = h.authority.provision("bridge-zooid", run, ws_a).unwrap();
+
+    // Non-loopback URL is refused by stdio_command without touching any network.
+    let err = transport::stdio_command(&[
+        "mcp-stdio".into(),
+        "--credential".into(),
+        cred.as_os_str().to_owned(),
+        "--url".into(),
+        "http://192.0.2.1:9999/".into(),
+    ])
+    .unwrap_err();
+    assert!(err.contains("loopback"), "{err}");
+
+    // Relative credential path is refused.
+    assert!(transport::stdio_command(&[
+        "mcp-stdio".into(),
+        "--credential".into(),
+        "relative.token".into(),
+        "--url".into(),
+        h.url.clone().into(),
+    ])
+    .is_err());
+
+    // Live stdio bridge with per-run credential (no data-dir, no mcp.token!).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (mut client_in, bridge_in) = tokio::io::duplex(64 * 1024);
+        let (bridge_out, client_out) = tokio::io::duplex(64 * 1024);
+        let cred_c = cred.clone();
+        let url_c = h.url.clone();
+        let bridge = tokio::spawn(async move {
+            transport::forward_with_credential(&cred_c, &url_c, bridge_in, bridge_out).await
+        });
+        let mut lines = BufReader::new(client_out).lines();
+
+        // Exercise the exact agy 1.5.30 pre-session prelude: server/discover + early roots notification
+        // before initialize, verifying the stdio bridge stays up and completes initialization.
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":10,"method":"server/discover","params":{"protocolVersion":"2026-07-28"}}
+{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"bridge","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"goals_add","arguments":{"title":"Bridge goal","status":"todo"}}}
+"#,
+            )
+            .await
+            .unwrap();
+        let discover_line = lines.next_line().await.unwrap().unwrap();
+        assert!(discover_line.contains(r#""id":10"#) && discover_line.contains("-32601"), "{discover_line}");
+        let init_line = lines.next_line().await.unwrap().unwrap();
+        assert!(init_line.contains(r#""protocolVersion""#), "{init_line}");
+        let add_line = lines.next_line().await.unwrap().unwrap();
+        assert!(add_line.contains("Bridge goal") || !add_line.contains(r#""isError":true"#), "{add_line}");
+
+        // Revoke the grant mid-session -> next frame fails closed and is never replayed!
+        h.authority.revoke(run);
+        assert!(!cred.exists(), "revoke must unlink per-run credential file");
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}
+"#,
+            )
+            .await
+            .unwrap();
+        drop(client_in);
+        let result = bridge.await.unwrap();
+        assert!(result.is_err(), "revoked hosted bridge must fail closed");
+    });
+}
+
+#[test]
+fn hosted_children_revoke_at_cancel_before_reap_and_on_failed_start_with_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = dir.path().join("node.pile");
+    fs::File::create(&pile).unwrap();
+    let key = dir.path().join("node.key");
+    let signer = signing_key_file::init(&key).unwrap();
+    let mut store = NodeStore::open(&pile, signer).unwrap();
+    let view = store.config().unwrap();
+    let ws_id = store.create_workspace(&view, "HostedWS").unwrap();
+    let view = store.config().unwrap();
+    let ws = view.workspace(ws_id).unwrap().unwrap();
+    store.close().unwrap();
+
+    let authority = Arc::new(HostedMcpAuthority::new(dir.path().join("hosted-mcp")));
+    let run1 = *genid();
+    let cred1 = authority.provision("cancel-test", run1, ws.clone()).unwrap();
+    let token1 = fs::read_to_string(&cred1).unwrap();
+    assert_eq!(authority.authenticate(&token1), Some(run1));
+    assert!(cred1.exists());
+
+    // Simulate failed start (commit-to-start gap): immediate revoke clears both memory & file.
+    authority.revoke(run1);
+    assert_eq!(authority.authenticate(&token1), None);
+    assert!(!cred1.exists());
+
+    // Retry creates a distinct per-run credential path and fresh token!
+    let run2 = *genid();
+    assert_ne!(run1, run2);
+    let cred2 = authority.provision("cancel-test", run2, ws).unwrap();
+    assert_ne!(cred1, cred2);
+    let token2 = fs::read_to_string(&cred2).unwrap();
+    assert_ne!(token1, token2);
+    assert_eq!(authority.authenticate(&token1), None, "old token stays dead");
+    assert_eq!(authority.authenticate(&token2), Some(run2));
+
+    // Also verify PlacementExecutor::with_mcp_bridge fails closed on non-executable path.
+    let mut launch = faculties::spawn::LaunchConfig::under_home(dir.path());
+    launch.state_dir = dir.path().join("state");
+    let exec = PlacementExecutor::new(ws_id, dir.path().to_path_buf(), faculties::spawn::Provider::Claude, launch).unwrap();
+    assert!(exec.clone().with_mcp_bridge(PathBuf::from("relative/erlkonig")).is_err());
+    assert!(exec.with_mcp_bridge(dir.path().join("missing-erlkonig")).is_err());
+}

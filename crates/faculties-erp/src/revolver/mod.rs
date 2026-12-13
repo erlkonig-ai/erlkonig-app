@@ -27,13 +27,13 @@ use self::schema::{
     revolver, sales, step, supply, task, time, user, Euros, DOMAIN_ACTIVITY_CATEGORY,
     DOMAIN_ACTIVITY_STATUS, DOMAIN_ADDRESS_TYPE, DOMAIN_ARTICLE_CATEGORY, DOMAIN_ARTICLE_TAX_CLASS,
     DOMAIN_BILLING_MODE, DOMAIN_CURRENCY, DOMAIN_DELIVERY_METHOD, DOMAIN_DOCTYPE,
-    DOMAIN_EMPLOYEE_MARITAL_STATUS, DOMAIN_EMPLOYEE_STATUS, DOMAIN_EMPLOYEE_TAX_CLASS,
-    DOMAIN_NEXT_STEP_TYPE, DOMAIN_OPPORTUNITY_SOURCE,
+    DOMAIN_EINVOICE_FORMAT, DOMAIN_EMPLOYEE_MARITAL_STATUS, DOMAIN_EMPLOYEE_STATUS,
+    DOMAIN_EMPLOYEE_TAX_CLASS, DOMAIN_NEXT_STEP_TYPE, DOMAIN_OPPORTUNITY_SOURCE,
     DOMAIN_OPPORTUNITY_STATUS, DOMAIN_OPPORTUNITY_STEP_CATEGORY, DOMAIN_PAYMENT_MODE,
     DOMAIN_POSITION_TYPE, DOMAIN_PRICE_CATEGORY, DOMAIN_PRICE_SELECTION, DOMAIN_PROJECT_DIVISION,
     DOMAIN_PROJECT_STATUS, DOMAIN_PURCHASE_DIVISION, DOMAIN_PURCHASE_TAX_CLASS,
-    DOMAIN_RECORD_STATE, DOMAIN_REQUEST_DOCUMENT_TYPE, DOMAIN_SALES_TAX_CLASS,
-    DOMAIN_STEP_TAX_CLASS, DOMAIN_STEP_UNIT, DOMAIN_TASK_CATEGORY, KIND_ACTIVITY, KIND_ARTICLE,
+    DOMAIN_RECORD_STATE, DOMAIN_REQUEST_DOCUMENT_TYPE, DOMAIN_SALES_DIVISION,
+    DOMAIN_SALES_TAX_CLASS, DOMAIN_STEP_TAX_CLASS, DOMAIN_STEP_UNIT, DOMAIN_TASK_CATEGORY, KIND_ACTIVITY, KIND_ARTICLE,
     KIND_ARTICLE_PRICE, KIND_ARTICLE_SUPPLY, KIND_CODE, KIND_CODE_DOMAIN, KIND_CORPORATE_GROUP,
     KIND_EMPLOYEE, KIND_HR_REQUEST, KIND_OPPORTUNITY, KIND_OPPORTUNITY_STEP, KIND_PARTY,
     KIND_PAYMENT, KIND_PAYMENT_ALLOCATION, KIND_PROJECT, KIND_PROJECT_STEP, KIND_PURCHASE_DOCUMENT,
@@ -42,6 +42,9 @@ use self::schema::{
 };
 use crate::access::{load_signer, open_pile_strict, open_collection};
 
+pub mod billing_list;
+pub mod decisions;
+pub mod dossier;
 pub mod schema;
 
 pub type TextHandle = Inline<inlineencodings::Handle<blobencodings::UTF8String>>;
@@ -231,14 +234,16 @@ struct Row<'a> {
 
 impl Row<'_> {
     fn raw(&self, column: &str) -> Result<Option<&str>> {
-        let index = self
-            .columns
-            .iter()
-            .position(|name| *name == column)
-            .ok_or_else(|| anyhow!("{}: column {column} was not selected", self.table))?;
-        Ok(self.values[index]
-            .as_deref()
-            .filter(|text| !text.is_empty()))
+        if let Some(index) = self.columns.iter().position(|name| *name == column) {
+            return Ok(self.values[index]
+                .as_deref()
+                .filter(|text| !text.is_empty()));
+        }
+        let canonical = columns_of(self.table)?;
+        if self.columns.len() < canonical.len() && canonical.contains(&column) {
+            return Ok(None);
+        }
+        bail!("{}: column {column} was not selected", self.table)
     }
 
     fn text(&self, column: &str) -> Result<Option<String>> {
@@ -305,13 +310,12 @@ impl Row<'_> {
         Ok(matches!(self.raw(column)?, Some("t") | Some("true")).then_some(true))
     }
 
-    fn money(&self, column: &str, options: &Options) -> Result<Option<EuroValue>> {
-        let Some(units) = self.integer(column)? else {
-            return Ok(None);
-        };
-        if units == 0 {
-            return Ok(None);
-        }
+    fn encode_money(
+        &self,
+        column: &str,
+        units: i128,
+        options: &Options,
+    ) -> Result<Option<EuroValue>> {
         let selector = self.raw(&format!("{column}_c"))?.map(str::to_owned);
         options.require_euro(selector.as_deref(), self.table, column, &self.key)?;
         if units % SOURCE_RESIDUE != 0
@@ -336,6 +340,25 @@ impl Row<'_> {
             .try_to_inline()
             .map(Some)
             .map_err(|error| anyhow!("{}.{column} {}: {error:?}", self.table, self.key))
+    }
+
+    fn money(&self, column: &str, options: &Options) -> Result<Option<EuroValue>> {
+        let Some(units) = self.integer(column)? else {
+            return Ok(None);
+        };
+        if units == 0 {
+            return Ok(None);
+        }
+        self.encode_money(column, units, options)
+    }
+
+    /// Read a monetary column while preserving a recorded `0` as exact `0.00 EUR`
+    /// distinct from `None` (SQL NULL or absent from an older capture layout).
+    fn money_preserving_zero(&self, column: &str, options: &Options) -> Result<Option<EuroValue>> {
+        let Some(units) = self.integer(column)? else {
+            return Ok(None);
+        };
+        self.encode_money(column, units, options)
     }
 
     fn date(&self, column: &str) -> Result<Option<IntervalValue>> {
@@ -389,9 +412,43 @@ pub fn parse_time_of_day(text: &str) -> Result<i128> {
     Ok(((hour * 60 + minute) * 60 + second) * 1_000_000_000 + nanos)
 }
 
+fn parse_utc_offset_seconds(tz: &str) -> Result<i64> {
+    let (sign, rest) = match tz.as_bytes().first() {
+        Some(b'+') => (1i64, &tz[1..]),
+        Some(b'-') => (-1i64, &tz[1..]),
+        _ => bail!("invalid timezone offset {tz:?}"),
+    };
+    if !rest.is_ascii() {
+        bail!("invalid timezone offset {tz:?}");
+    }
+    let (hours_str, mins_str) = if let Some((h, m)) = rest.split_once(':') {
+        if h.len() != 2 || m.len() != 2 {
+            bail!("invalid timezone offset {tz:?}");
+        }
+        (h, m)
+    } else if rest.len() == 2 {
+        (rest, "00")
+    } else if rest.len() == 4 {
+        (&rest[..2], &rest[2..])
+    } else {
+        bail!("invalid timezone offset {tz:?}");
+    };
+    if !hours_str.bytes().all(|b| b.is_ascii_digit())
+        || !mins_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        bail!("invalid timezone offset {tz:?}");
+    }
+    let hours: u8 = hours_str.parse().context("timezone offset hour")?;
+    let mins: u8 = mins_str.parse().context("timezone offset minute")?;
+    if hours >= 24 || mins >= 60 {
+        bail!("timezone offset {tz:?} out of range");
+    }
+    Ok(sign * (i64::from(hours) * 3600 + i64::from(mins) * 60))
+}
+
 pub fn parse_timestamp(text: &str) -> Result<Option<IntervalValue>> {
     let text = text.trim();
-    let (date, time) = match text.split_once(' ') {
+    let (date, time) = match text.split_once([' ', 'T', 't']) {
         Some((date, time)) => (date, Some(time)),
         None => (text, None),
     };
@@ -411,17 +468,37 @@ pub fn parse_timestamp(text: &str) -> Result<Option<IntervalValue>> {
         .ok_or_else(|| anyhow!("missing day"))?
         .parse()
         .context("day")?;
+    if parts.next().is_some() {
+        bail!("{text:?} has extra date components");
+    }
     if year < UNSET_DATE_YEAR {
         return Ok(None);
     }
-    let (hour, minute, second, nanos) = match time {
-        None => (0, 0, 0, 0),
+    let (hour, minute, second, nanos, offset_seconds) = match time {
+        None => (0, 0, 0, 0, 0i64),
         Some(time) => {
-            let time = time.split(['+', 'Z']).next().unwrap_or(time);
-            let mut clock = time.split(':');
-            let hour: u8 = clock.next().unwrap_or("0").parse().context("hour")?;
+            let (time_core, offset_seconds) = if let Some(stripped) =
+                time.strip_suffix('Z').or_else(|| time.strip_suffix('z'))
+            {
+                (stripped, 0i64)
+            } else if let Some(idx) = time.find(['+', '-']) {
+                let offset = parse_utc_offset_seconds(&time[idx..])?;
+                (&time[..idx], offset)
+            } else {
+                (time, 0i64)
+            };
+            let mut clock = time_core.split(':');
+            let hour: u8 = clock
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("missing hour"))?
+                .parse()
+                .context("hour")?;
             let minute: u8 = clock.next().unwrap_or("0").parse().context("minute")?;
             let seconds = clock.next().unwrap_or("0");
+            if clock.next().is_some() {
+                bail!("{text:?} has extra time components");
+            }
             let (whole, fraction) = match seconds.split_once('.') {
                 Some((whole, fraction)) => (whole, fraction),
                 None => (seconds, ""),
@@ -435,10 +512,18 @@ pub fn parse_timestamp(text: &str) -> Result<Option<IntervalValue>> {
                 }
                 nanos = nanos * 10 + u32::from(digit - b'0');
             }
-            (hour, minute, second, nanos)
+            if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("fractional seconds are not decimal");
+            }
+            if hour >= 24 || minute >= 60 || second > 60 {
+                bail!("{text:?} is not a valid time of day");
+            }
+            (hour, minute, second, nanos, offset_seconds)
         }
     };
-    let epoch = Epoch::from_gregorian_utc(year, month, day, hour, minute, second, nanos);
+    let local_epoch = Epoch::maybe_from_gregorian_utc(year, month, day, hour, minute, second, nanos)
+        .map_err(|error| anyhow!("{text:?} is not a valid calendar timestamp: {error}"))?;
+    let epoch = local_epoch - hifitime::Duration::from_seconds(offset_seconds as f64);
     Ok(Some((epoch, epoch).try_to_inline().map_err(|error| {
         anyhow!("{text} is not a representable instant: {error:?}")
     })?))
@@ -782,6 +867,7 @@ pub fn head_register(space: &TribleSet) -> HeadOrder<'_> {
 #[derive(Default)]
 struct Heads {
     by_anchor: HashMap<Id, Vec<Id>>,
+    stamp: HashMap<Id, [u8; 32]>,
 }
 
 impl Heads {
@@ -829,11 +915,18 @@ impl Heads {
             .into_par_iter()
             .map(|(anchor, snapshots)| (anchor, maximal_snapshots(&snapshots, &stamp, &superseded)))
             .collect();
-        Self { by_anchor }
+        Self { by_anchor, stamp }
     }
 
     fn heads(&self, anchor: Id) -> &[Id] {
         self.by_anchor.get(&anchor).map_or(&[], Vec::as_slice)
+    }
+
+    fn newest_stamp(&self, anchor: Id) -> Option<[u8; 32]> {
+        self.heads(anchor)
+            .iter()
+            .filter_map(|head| self.stamp.get(head).copied())
+            .max()
     }
 }
 
@@ -868,8 +961,14 @@ impl Convergence {
         }
     }
 
-    fn advance(&mut self, anchor: Id, snapshot: Id, content: Id) {
+    fn advance(&mut self, anchor: Id, snapshot: Id, content: Id, observed: [u8; 32]) {
         self.heads.by_anchor.insert(anchor, vec![snapshot]);
+        self.heads.stamp.insert(snapshot, observed);
+        self.content.insert(snapshot, content);
+    }
+
+    fn record_historical(&mut self, snapshot: Id, content: Id, observed: [u8; 32]) {
+        self.heads.stamp.insert(snapshot, observed);
         self.content.insert(snapshot, content);
     }
 }
@@ -927,7 +1026,137 @@ fn converge(
     fragment += observation.anchor.clone();
     fragment += snapshot;
     fragment += rebase(&observation.content, snapshot_id);
-    convergence.advance(observation.anchor_id, snapshot_id, content_id);
+    convergence.advance(observation.anchor_id, snapshot_id, content_id, observed.raw);
+    Some(fragment)
+}
+
+/// Converge a narrow legacy V1 observation without erasing richer unobserved
+/// facts, without unioning competing forked heads into a chimera, without
+/// carrying newer fields backward onto an out-of-order earlier `--as-of` stamp,
+/// and without duplicating an existing materialized snapshot at `(anchor, observed)`
+/// whose projection over `table`'s V1-expressible attributes already matches.
+fn converge_narrow_v1(
+    observation: &Observation,
+    unobserved_by_head: &HashMap<Id, Vec<(Id, [u8; 32])>>,
+    v1_observed_attrs: &HashSet<Id>,
+    v1_projections_at_stamp: &HashMap<Id, HashSet<BTreeSet<(Id, [u8; 32])>>>,
+    convergence: &mut Convergence,
+    observed: IntervalValue,
+) -> Option<Fragment> {
+    let existing_heads: Vec<Id> = convergence.heads.heads(observation.anchor_id).to_vec();
+    let newest_stamp = convergence.heads.newest_stamp(observation.anchor_id);
+
+    // Cold anchor OR out-of-order backfill older than current head(s): emit
+    // strictly what this narrow capture observed, never carrying newer facts
+    // backward in time and never demoting newer current heads.
+    let is_earlier_backfill = newest_stamp.is_some_and(|newest| observed.raw < newest);
+    if existing_heads.is_empty() || is_earlier_backfill {
+        if is_earlier_backfill {
+            let observed_v1 = fields_of(&observation.content, None);
+            debug_assert!(
+                observed_v1.iter().all(|(attr, _)| v1_observed_attrs.contains(attr)),
+                "every attribute produced by the V1 reader must belong to observed_in_legacy_v1"
+            );
+            if v1_projections_at_stamp
+                .get(&observation.anchor_id)
+                .is_some_and(|existing| existing.contains(&observed_v1))
+            {
+                return None;
+            }
+        }
+        let content_id = observation
+            .content
+            .root()
+            .expect("intrinsic content has one root");
+        let snapshot = entity! {
+            metadata::tag: &KIND_SNAPSHOT,
+            revolver::of: observation.anchor_id,
+            revolver::content: content_id,
+            metadata::created_at: observed,
+        };
+        let snapshot_id = snapshot.root().expect("intrinsic snapshot has one root");
+        if convergence.content.contains_key(&snapshot_id) {
+            return None;
+        }
+        let mut fragment = Fragment::empty();
+        fragment += observation.anchor.clone();
+        fragment += snapshot;
+        fragment += rebase(&observation.content, snapshot_id);
+        if is_earlier_backfill {
+            convergence.record_historical(snapshot_id, content_id, observed.raw);
+        } else {
+            convergence.advance(observation.anchor_id, snapshot_id, content_id, observed.raw);
+        }
+        return Some(fragment);
+    }
+
+    // Same-time or later narrow observation (`observed >= newest_stamp`):
+    // construct one candidate per existing head carrying ONLY that head's own
+    // intact unobserved attributes (never unioning across competing heads).
+    let mut candidates: Vec<(Id, Fragment)> = Vec::new();
+    let mut seen_contents: HashSet<Id> = HashSet::new();
+    for &head in &existing_heads {
+        let extras = unobserved_by_head
+            .get(&head)
+            .map_or(&[][..], Vec::as_slice);
+        let cand_content = with_extra_facts(&observation.content, extras);
+        let cand_content_id = cand_content.root().expect("intrinsic content has one root");
+        if seen_contents.insert(cand_content_id) {
+            candidates.push((cand_content_id, cand_content));
+        }
+    }
+
+    // If every existing head's content is already accounted for by the exact
+    // candidate set (nothing V1 can observe changed on any head), write zero
+    // snapshots so single and forked heads remain intact.
+    let existing_contents: HashSet<Id> = existing_heads
+        .iter()
+        .filter_map(|head| convergence.content.get(head).copied())
+        .collect();
+    if existing_contents.len() == existing_heads.len() && existing_contents == seen_contents {
+        return None;
+    }
+
+    let mut fragment = Fragment::empty();
+    let mut emitted_any = false;
+    let mut emitted_heads: Vec<Id> = Vec::new();
+    for (cand_content_id, cand_content) in candidates {
+        let snapshot = entity! {
+            metadata::tag: &KIND_SNAPSHOT,
+            revolver::of: observation.anchor_id,
+            revolver::content: cand_content_id,
+            metadata::created_at: observed,
+        };
+        let snapshot_id = snapshot.root().expect("intrinsic snapshot has one root");
+        emitted_heads.push(snapshot_id);
+        if convergence.content.contains_key(&snapshot_id) {
+            continue;
+        }
+        if !emitted_any {
+            fragment += observation.anchor.clone();
+            emitted_any = true;
+        }
+        fragment += snapshot;
+        fragment += rebase(&cand_content, snapshot_id);
+        convergence.record_historical(snapshot_id, cand_content_id, observed.raw);
+    }
+    if !emitted_any {
+        return None;
+    }
+
+    let mut next_heads = if newest_stamp == Some(observed.raw) {
+        let mut merged = existing_heads;
+        merged.extend(emitted_heads);
+        merged
+    } else {
+        emitted_heads
+    };
+    next_heads.sort_unstable();
+    next_heads.dedup();
+    convergence
+        .heads
+        .by_anchor
+        .insert(observation.anchor_id, next_heads);
     Some(fragment)
 }
 
@@ -1008,9 +1237,15 @@ const L_261_COLUMNS: &[&str] = &[
     "trashed",
     "deactivated",
     "state",
+    "doclanguage",
+    "attachment",
+    "attinfo",
+    "attid",
     "f_1",
     "f_2",
     "f_3",
+    "f_4",
+    "f_5",
     "f_7",
     "f_8",
     "f_8_c",
@@ -1018,17 +1253,54 @@ const L_261_COLUMNS: &[&str] = &[
     "f_9_c",
     "f_10",
     "f_10_c",
+    "f_13",
     "f_16",
     "f_17",
     "f_17_c",
     "f_18",
+    "f_19",
+    "f_20",
+    "f_21",
+    "f_23",
     "f_24",
     "f_25",
+    "f_27",
     "f_28",
+    "f_30",
+    "f_31",
+    "f_32",
+    "f_33",
+    "f_34",
+    "f_35",
+    "f_36",
+    "f_36_c",
+    "f_37",
+    "f_37_c",
+    "f_38",
+    "f_38_c",
     "f_39",
     "f_40",
+    "f_41",
+    "f_41_c",
+    "f_42",
+    "f_42_c",
+    "f_43",
     "f_44",
     "f_45",
+    "f_55",
+    "f_58",
+    "f_61tjjlcxmhhapefcj",
+    "f_62tjjlcsphxecspps",
+    "f_61kqpmymujkhhqfse",
+    "f_62qfhyucullxcuxjsu",
+    "f_68lxlkxqqsukqqyjj",
+    "f_69lxlkxstjfqlklyy",
+    "f_63qyusmqfpjucquhxp",
+    "f_64qyusmqhpjxpfkcjc",
+    "f_65qyustfqcjhtulpmt",
+    "f_102qspfqcqtluptapkx",
+    "f_pdfmailbetreff",
+    "f_xrechnungabnummer",
 ];
 const L_261_12_COLUMNS: &[&str] = &[
     "parent",
@@ -1038,6 +1310,7 @@ const L_261_12_COLUMNS: &[&str] = &[
     "itemlevel",
     "numtext",
     "f_1",
+    "f_2",
     "f_3",
     "f_5",
     "f_6",
@@ -1048,12 +1321,16 @@ const L_261_12_COLUMNS: &[&str] = &[
     "f_10",
     "f_11",
     "f_12",
+    "f_16",
     "f_19",
     "f_19_c",
     "f_20",
     "f_20_c",
     "f_21",
     "f_21_c",
+    "f_27",
+    "f_28",
+    "f_31qyplxkljclxakpcj",
 ];
 const L_264_COLUMNS: &[&str] = &[
     "docid",
@@ -1165,9 +1442,15 @@ const L_260_COLUMNS: &[&str] = &[
     "trashed",
     "deactivated",
     "state",
+    "doclanguage",
+    "attachment",
+    "attinfo",
+    "attid",
     "f_1",
     "f_2",
     "f_3",
+    "f_4",
+    "f_5",
     "f_7",
     "f_8",
     "f_8_c",
@@ -1198,6 +1481,9 @@ const L_260_COLUMNS: &[&str] = &[
     "f_36",
     "f_36_c",
     "f_38",
+    "f_39",
+    "f_40",
+    "f_41",
     "f_45tjuahssckklqthm",
     "f_46tjuacyxufskesax",
     "f_47tjuachslcffatyy",
@@ -1479,6 +1765,406 @@ const L_220_COLUMNS: &[&str] = &[
     "task_contact",
     "task_step",
 ];
+
+/// Historical 29-column `l_261` headerless COPY layout (pre-frozen-fields captures).
+pub(crate) const L_261_COLUMNS_V1: &[&str] = &[
+    "docid",
+    "company",
+    "doctype",
+    "credate",
+    "moddate",
+    "trashed",
+    "deactivated",
+    "state",
+    "f_1",
+    "f_2",
+    "f_3",
+    "f_7",
+    "f_8",
+    "f_8_c",
+    "f_9",
+    "f_9_c",
+    "f_10",
+    "f_10_c",
+    "f_16",
+    "f_17",
+    "f_17_c",
+    "f_18",
+    "f_24",
+    "f_25",
+    "f_28",
+    "f_39",
+    "f_40",
+    "f_44",
+    "f_45",
+];
+/// Historical 23-column `l_261_12` headerless COPY layout.
+const L_261_12_COLUMNS_V1: &[&str] = &[
+    "parent",
+    "itemid",
+    "deactivated",
+    "subtotal",
+    "itemlevel",
+    "numtext",
+    "f_1",
+    "f_3",
+    "f_5",
+    "f_6",
+    "f_8",
+    "f_8_c",
+    "f_9",
+    "f_9_c",
+    "f_10",
+    "f_11",
+    "f_12",
+    "f_19",
+    "f_19_c",
+    "f_20",
+    "f_20_c",
+    "f_21",
+    "f_21_c",
+];
+/// Historical 51-column `l_260` headerless COPY layout.
+const L_260_COLUMNS_V1: &[&str] = &[
+    "docid",
+    "company",
+    "doctype",
+    "credate",
+    "moddate",
+    "trashed",
+    "deactivated",
+    "state",
+    "f_1",
+    "f_2",
+    "f_3",
+    "f_7",
+    "f_8",
+    "f_8_c",
+    "f_9",
+    "f_9_c",
+    "f_10",
+    "f_10_c",
+    "f_13",
+    "f_16",
+    "f_17",
+    "f_17_c",
+    "f_18",
+    "f_20",
+    "f_23",
+    "f_24",
+    "f_25",
+    "f_28",
+    "f_30",
+    "f_30_c",
+    "f_31",
+    "f_31_c",
+    "f_32",
+    "f_32_c",
+    "f_33",
+    "f_34",
+    "f_35",
+    "f_35_c",
+    "f_36",
+    "f_36_c",
+    "f_38",
+    "f_45tjuahssckklqthm",
+    "f_46tjuacyxufskesax",
+    "f_47tjuachslcffatyy",
+    "f_48tjuakpxlapcpuhe",
+    "f_49tjuakhjxhltqpqh",
+    "f_52tjsqpmeltlcmptl",
+    "f_53tjsqptqheysfcxy",
+    "f_55",
+    "f_56",
+    "f_45xlqkqjxucqqkpyj",
+];
+
+fn columns_for_capture(
+    table: &str,
+    source: &Source,
+    body: &str,
+) -> Result<(&'static [&'static str], bool)> {
+    let canonical = columns_of(table)?;
+    if !matches!(source, Source::Files { .. }) {
+        return Ok((canonical, false));
+    }
+    let Some(first_row) = body
+        .split('\n')
+        .find(|line| !line.is_empty() && *line != "\\.")
+    else {
+        return Ok((canonical, false));
+    };
+    let width = first_row.split('\t').count();
+    if width == canonical.len() {
+        return Ok((canonical, false));
+    }
+    let legacy: Option<&'static [&'static str]> = match table {
+        "l_261" if width == L_261_COLUMNS_V1.len() => Some(L_261_COLUMNS_V1),
+        "l_261_12" if width == L_261_12_COLUMNS_V1.len() => Some(L_261_12_COLUMNS_V1),
+        "l_260" if width == L_260_COLUMNS_V1.len() => Some(L_260_COLUMNS_V1),
+        _ => None,
+    };
+    match legacy {
+        Some(cols) => Ok((cols, true)),
+        None => Ok((canonical, false)),
+    }
+}
+
+/// Attributes whose source columns are absent from the legacy V1 capture layout
+/// for `table`. Replaying a V1 capture treats these as unknown rather than
+/// absent, preserving already-known richer facts from current head snapshots.
+fn unobserved_in_legacy_v1(table: &str) -> Vec<Id> {
+    match table {
+        "l_261" => vec![
+            record::language.id(),
+            record::has_attachment.id(),
+            record::attachment_info.id(),
+            record::attachment_group_id.id(),
+            sales::address.id(),
+            sales::delivery_address.id(),
+            sales::alternate_billing_address_flag.id(),
+            sales::alternate_billing_address.id(),
+            sales::preface.id(),
+            sales::closing.id(),
+            sales::preface_en.id(),
+            sales::closing_en.id(),
+            sales::payment_terms.id(),
+            sales::payment_terms_en.id(),
+            sales::payment_terms_days.id(),
+            sales::discount_1_days.id(),
+            sales::discount_1_rate.id(),
+            sales::discount_1_due.id(),
+            sales::discount_2_days.id(),
+            sales::discount_2_rate.id(),
+            sales::discount_2_due.id(),
+            sales::vat_id.id(),
+            sales::service_period.id(),
+            sales::related_document.id(),
+            sales::net_full.id(),
+            sales::net_reduced.id(),
+            sales::net_free.id(),
+            sales::tax_full.id(),
+            sales::tax_reduced.id(),
+            sales::delivery_method.id(),
+            sales::division.id(),
+            sales::e_invoice_format.id(),
+            sales::e_invoice_order_number.id(),
+            sales::pdf_mail_subject.id(),
+            sales::foreign_currency.id(),
+            sales::cash_sale.id(),
+            sales::print_query.id(),
+            sales::debit_account.id(),
+        ],
+        "l_261_12" => vec![
+            line::optional.id(),
+            line::article.id(),
+            line::project.id(),
+            line::step_record.id(),
+            line::credit_account.id(),
+        ],
+        "l_260" => vec![
+            record::language.id(),
+            record::has_attachment.id(),
+            record::attachment_info.id(),
+            record::attachment_group_id.id(),
+            purchase::preface.id(),
+            purchase::closing.id(),
+            purchase::scan_ref_1.id(),
+            purchase::scan_ref_2.id(),
+            purchase::scan_ref_3.id(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn with_extra_facts(content: &Fragment, extras: &[(Id, [u8; 32])]) -> Fragment {
+    if extras.is_empty() {
+        return content.clone();
+    }
+    let mut rows: Vec<IntrinsicEntityRow> = fields_of(content, None)
+        .into_iter()
+        .map(|(attribute, value)| IntrinsicEntityRow::new(attribute, value))
+        .collect();
+    for &(attribute, value) in extras {
+        rows.push(IntrinsicEntityRow::new(attribute, value));
+    }
+    let (root, facts) = build_intrinsic_entity(rows);
+    let mut fragment = Fragment::rooted(root, facts);
+    fragment += Fragment::from_facts_and_blobs(TribleSet::new(), content.blobs().clone());
+    fragment
+}
+
+/// Complete set of attributes that `table`'s legacy V1 reader (plus duplicate-row
+/// collapse) can express. Scoping historical V1 replay comparison to this positive
+/// set ignores both V2-only columns and arbitrary open-world annotations on an
+/// existing snapshot, while preserving presence-vs-absence differences (such as
+/// `sales::due_date` / `f_25`) across every V1-expressible attribute.
+fn observed_in_legacy_v1(table: &str) -> Vec<Id> {
+    match table {
+        "l_261" => vec![
+            metadata::name.id(),
+            record::doctype.id(),
+            record::created.id(),
+            record::modified.id(),
+            record::trashed.id(),
+            record::deactivated.id(),
+            record::state.id(),
+            record::source_rows.id(),
+            sales::number.id(),
+            sales::date.id(),
+            sales::due_date.id(),
+            sales::delivery_date.id(),
+            sales::customer.id(),
+            sales::attention.id(),
+            sales::currency.id(),
+            sales::customer_reference.id(),
+            sales::net_total.id(),
+            sales::tax_total.id(),
+            sales::gross_total.id(),
+            sales::outstanding.id(),
+            sales::tax_rate_full.id(),
+            sales::tax_rate_reduced.id(),
+            sales::project.id(),
+            sales::query_to.id(),
+        ],
+        "l_261_12" => vec![
+            metadata::name.id(),
+            line::description.id(),
+            line::position_type.id(),
+            line::tax_class.id(),
+            line::line_number.id(),
+            line::unit.id(),
+            line::quantity.id(),
+            line::discount.id(),
+            line::unit_price.id(),
+            line::total.id(),
+            line::net_full.id(),
+            line::net_reduced.id(),
+            line::net_free.id(),
+            record::deactivated.id(),
+            record::subtotal.id(),
+            record::item_level.id(),
+            record::source_rows.id(),
+        ],
+        "l_260" => vec![
+            metadata::name.id(),
+            record::doctype.id(),
+            record::created.id(),
+            record::modified.id(),
+            record::trashed.id(),
+            record::deactivated.id(),
+            record::state.id(),
+            record::source_rows.id(),
+            purchase::supplier.id(),
+            purchase::attention.id(),
+            purchase::date.id(),
+            purchase::number.id(),
+            purchase::net_total.id(),
+            purchase::tax_total.id(),
+            purchase::gross_total.id(),
+            purchase::address.id(),
+            purchase::outstanding.id(),
+            purchase::external_number.id(),
+            purchase::delivery_method.id(),
+            purchase::due_date.id(),
+            purchase::cash_purchase.id(),
+            purchase::net_full.id(),
+            purchase::net_reduced.id(),
+            purchase::net_free.id(),
+            purchase::tax_rate_full.id(),
+            purchase::tax_rate_reduced.id(),
+            purchase::tax_full.id(),
+            purchase::tax_reduced.id(),
+            purchase::is_delivery_note.id(),
+            purchase::payment_terms_days.id(),
+            purchase::discount_1_days.id(),
+            purchase::discount_2_days.id(),
+            purchase::discount_1_rate.id(),
+            purchase::discount_2_rate.id(),
+            purchase::discount_1_due.id(),
+            purchase::discount_2_due.id(),
+            purchase::currency.id(),
+            purchase::foreign_currency.id(),
+            purchase::entered_in_foreign.id(),
+            purchase::division.id(),
+            purchase::query_to.id(),
+            purchase::print_query.id(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn collect_unobserved_by_head(
+    current: &TribleSet,
+    unobserved: &HashSet<Id>,
+) -> HashMap<Id, Vec<(Id, [u8; 32])>> {
+    if unobserved.is_empty() {
+        return HashMap::new();
+    }
+    let mut by_head: HashMap<Id, Vec<(Id, [u8; 32])>> = HashMap::new();
+    for trible in current.iter() {
+        if unobserved.contains(trible.a()) {
+            let raw = trible
+                .v::<triblespace::core::inline::encodings::UnknownInline>()
+                .raw;
+            by_head
+                .entry(*trible.e())
+                .or_default()
+                .push((*trible.a(), raw));
+        }
+    }
+    by_head
+}
+
+/// For every materialized Revolver snapshot (carrying `revolver::content`)
+/// stamped with `observed`, collect its exact attribute projection over
+/// `observed_attrs` keyed by its anchor. Partial external observations without
+/// `revolver::content` are excluded, and attributes outside `observed_attrs`
+/// (both V2-only columns and arbitrary open-world annotations) are ignored.
+fn collect_v1_projections_at_stamp(
+    current: &TribleSet,
+    observed_attrs: &HashSet<Id>,
+    observed: IntervalValue,
+) -> HashMap<Id, HashSet<BTreeSet<(Id, [u8; 32])>>> {
+    if observed_attrs.is_empty() {
+        return HashMap::new();
+    }
+    let mut snap_anchor: HashMap<Id, Id> = HashMap::new();
+    for (snap, anchor) in find!(
+        (snap: Id, anchor: Id),
+        pattern!(current, [
+            { ?snap @ metadata::tag: &KIND_SNAPSHOT,
+              revolver::of: ?anchor,
+              revolver::content: _?digest,
+              metadata::created_at: observed }
+        ])
+    ) {
+        snap_anchor.insert(snap, anchor);
+    }
+    if snap_anchor.is_empty() {
+        return HashMap::new();
+    }
+    let mut fields_by_snap: HashMap<Id, BTreeSet<(Id, [u8; 32])>> =
+        snap_anchor.keys().map(|&s| (s, BTreeSet::new())).collect();
+    for trible in current.iter() {
+        if let Some(fields) = fields_by_snap.get_mut(trible.e()) {
+            let attr = *trible.a();
+            if observed_attrs.contains(&attr) {
+                let raw = trible
+                    .v::<triblespace::core::inline::encodings::UnknownInline>()
+                    .raw;
+                fields.insert((attr, raw));
+            }
+        }
+    }
+    let mut by_anchor: HashMap<Id, HashSet<BTreeSet<(Id, [u8; 32])>>> = HashMap::new();
+    for (snap, fields) in fields_by_snap {
+        if let Some(&anchor) = snap_anchor.get(&snap) {
+            by_anchor.entry(anchor).or_default().insert(fields);
+        }
+    }
+    by_anchor
+}
 
 const USERLIST_COLUMNS: &[&str] = &["userid", "name", "initials", "first_name", "last_name"];
 
@@ -1983,11 +2669,23 @@ pub fn ingest(
             if !options.tables.iter().any(|wanted| wanted == table) {
                 continue;
             }
-            let columns = columns_of(table)?;
             let body = source.fetch(
                 table,
                 &statement_with_fields(table, options.include_removed, options.mandant, &options.field_bindings)?,
             )?;
+            let (columns, is_legacy_v1) = columns_for_capture(table, source, &body)?;
+            let (unobserved_by_head, v1_observed_attrs, v1_projections_at_stamp) = if is_legacy_v1 {
+                let unobserved: HashSet<Id> = unobserved_in_legacy_v1(table).into_iter().collect();
+                let v1_attrs: HashSet<Id> = observed_in_legacy_v1(table).into_iter().collect();
+                let projections = collect_v1_projections_at_stamp(&current, &v1_attrs, stamp);
+                (
+                    collect_unobserved_by_head(&current, &unobserved),
+                    v1_attrs,
+                    projections,
+                )
+            } else {
+                (HashMap::new(), HashSet::new(), HashMap::new())
+            };
             let rows = decode_copy(&body, columns.len(), table)?;
             let mut outcome = TableOutcome {
                 table: (*table).to_owned(),
@@ -2016,7 +2714,19 @@ pub fn ingest(
                             );
                         }
                         outcome.records += 1;
-                        if let Some(fragment) = converge(&observation, &mut convergence, stamp) {
+                        let emitted = if is_legacy_v1 {
+                            converge_narrow_v1(
+                                &observation,
+                                &unobserved_by_head,
+                                &v1_observed_attrs,
+                                &v1_projections_at_stamp,
+                                &mut convergence,
+                                stamp,
+                            )
+                        } else {
+                            converge(&observation, &mut convergence, stamp)
+                        };
+                        if let Some(fragment) = emitted {
                             outcome.changed += 1;
                             pending_facts += fragment.facts().len();
                             pending += fragment;
@@ -2190,6 +2900,9 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
     let project = row
         .reference("f_28")?
         .map(|target| run.anchor(KIND_PROJECT, "l_259", mandant, target));
+    let related_document = row
+        .reference("f_21")?
+        .map(|target| run.anchor(KIND_SALES_DOCUMENT, "l_261", mandant, target));
     let doctype = run
         .vocabulary
         .code_opt(DOMAIN_DOCTYPE, row.raw("doctype")?)?;
@@ -2199,10 +2912,46 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
     let state = run
         .vocabulary
         .code_opt(DOMAIN_RECORD_STATE, row.raw("state")?)?;
+    let delivery_method = run
+        .vocabulary
+        .code_opt(DOMAIN_DELIVERY_METHOD, row.raw("f_20")?)?;
+    let division = run
+        .vocabulary
+        .code_opt(DOMAIN_SALES_DIVISION, row.raw("f_61kqpmymujkhhqfse")?)?;
+    let e_invoice_format = run
+        .vocabulary
+        .code_opt(DOMAIN_EINVOICE_FORMAT, row.raw("f_102qspfqcqtluptapkx")?)?;
 
     let mut blobs = Fragment::empty();
     let title = row.text("f_44")?.map(|text| blobs.put(text));
     let reference = row.text("f_18")?.map(|text| blobs.put(text));
+    let language = row.text("doclanguage")?.map(|text| blobs.put(text));
+    let attachment_info = row.text("attinfo")?.map(|text| blobs.put(text));
+    let address = row.text("f_13")?.map(|text| blobs.put(text));
+    let delivery_address = row.text("f_19")?.map(|text| blobs.put(text));
+    let alternate_billing_address = row
+        .text("f_69lxlkxstjfqlklyy")?
+        .map(|text| blobs.put(text));
+    let preface = row.text("f_4")?.map(|text| blobs.put(text));
+    let closing = row.text("f_5")?.map(|text| blobs.put(text));
+    let preface_en = row
+        .text("f_63qyusmqfpjucquhxp")?
+        .map(|text| blobs.put(text));
+    let closing_en = row
+        .text("f_64qyusmqhpjxpfkcjc")?
+        .map(|text| blobs.put(text));
+    let payment_terms = row.text("f_43")?.map(|text| blobs.put(text));
+    let payment_terms_en = row
+        .text("f_65qyustfqcjhtulpmt")?
+        .map(|text| blobs.put(text));
+    let vat_id = row.text("f_58")?.map(|text| blobs.put(text));
+    let service_period = row
+        .text("f_62qfhyucullxcuxjsu")?
+        .map(|text| blobs.put(text));
+    let e_invoice_order_number = row
+        .text("f_xrechnungabnummer")?
+        .map(|text| blobs.put(text));
+    let pdf_mail_subject = row.text("f_pdfmailbetreff")?.map(|text| blobs.put(text));
     let mut content = entity! {
         metadata::name?: title,
         record::doctype?: doctype,
@@ -2211,6 +2960,10 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
         record::trashed?: row.flag("trashed")?,
         record::deactivated?: row.flag("deactivated")?,
         record::state?: state,
+        record::language?: language,
+        record::has_attachment?: row.flag("attachment")?,
+        record::attachment_info?: attachment_info,
+        record::attachment_group_id?: row.reference("attid")?,
         sales::number?: row.short("f_3")?,
         sales::date?: row.date("f_2")?,
         sales::due_date?: row.date("f_25")?,
@@ -2219,14 +2972,48 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
         sales::attention?: attention,
         sales::currency?: currency_code,
         sales::customer_reference?: reference,
-        sales::net_total?: row.money("f_8", options)?,
-        sales::tax_total?: row.money("f_9", options)?,
-        sales::gross_total?: row.money("f_10", options)?,
-        sales::outstanding?: row.money("f_17", options)?,
+        sales::net_total?: row.money_preserving_zero("f_8", options)?,
+        sales::tax_total?: row.money_preserving_zero("f_9", options)?,
+        sales::gross_total?: row.money_preserving_zero("f_10", options)?,
+        sales::outstanding?: row.money_preserving_zero("f_17", options)?,
         sales::tax_rate_full?: row.proportion("f_39")?,
         sales::tax_rate_reduced?: row.proportion("f_40")?,
         sales::project?: project,
         sales::query_to?: row.reference("f_24")?,
+        sales::address?: address,
+        sales::delivery_address?: delivery_address,
+        sales::alternate_billing_address_flag?: row.flag("f_68lxlkxqqsukqqyjj")?,
+        sales::alternate_billing_address?: alternate_billing_address,
+        sales::preface?: preface,
+        sales::closing?: closing,
+        sales::preface_en?: preface_en,
+        sales::closing_en?: closing_en,
+        sales::payment_terms?: payment_terms,
+        sales::payment_terms_en?: payment_terms_en,
+        sales::payment_terms_days?: row.rational("f_31")?,
+        sales::discount_1_days?: row.rational("f_32")?,
+        sales::discount_1_rate?: row.proportion("f_33")?,
+        sales::discount_1_due?: row.date("f_61tjjlcxmhhapefcj")?,
+        sales::discount_2_days?: row.rational("f_34")?,
+        sales::discount_2_rate?: row.proportion("f_35")?,
+        sales::discount_2_due?: row.date("f_62tjjlcsphxecspps")?,
+        sales::vat_id?: vat_id,
+        sales::service_period?: service_period,
+        sales::related_document?: related_document,
+        sales::net_full?: row.money_preserving_zero("f_36", options)?,
+        sales::net_reduced?: row.money_preserving_zero("f_37", options)?,
+        sales::net_free?: row.money_preserving_zero("f_38", options)?,
+        sales::tax_full?: row.money_preserving_zero("f_41", options)?,
+        sales::tax_reduced?: row.money_preserving_zero("f_42", options)?,
+        sales::delivery_method?: delivery_method,
+        sales::division?: division,
+        sales::e_invoice_format?: e_invoice_format,
+        sales::e_invoice_order_number?: e_invoice_order_number,
+        sales::pdf_mail_subject?: pdf_mail_subject,
+        sales::foreign_currency?: row.flag("f_55")?,
+        sales::cash_sale?: row.flag("f_30")?,
+        sales::print_query?: row.flag("f_23")?,
+        sales::debit_account?: row.reference("f_27")?,
     };
     content += blobs;
     Ok(Observation::new(row, anchor, anchor_id, content))
@@ -2235,9 +3022,15 @@ fn observe_sales_document(row: &Row<'_>, options: &Options, run: &mut Run) -> Re
 fn observe_sales_line(row: &Row<'_>, options: &Options, run: &mut Run) -> Result<Observation> {
     let parent = row.required_integer("parent")?;
     let itemid = row.required_integer("itemid")?;
-    let (document, _) = run.parent("l_261", parent, "l_261_12", &row.key)?;
+    let (document, mandant) = run.parent("l_261", parent, "l_261_12", &row.key)?;
     let (anchor, anchor_id) = sales_line_anchor(document, itemid);
 
+    let article_ref = row
+        .reference("f_2")?
+        .map(|target| run.anchor(KIND_ARTICLE, "l_262", mandant, target));
+    let project_ref = row
+        .reference("f_27")?
+        .map(|target| run.anchor(KIND_PROJECT, "l_259", mandant, target));
     let position_type = run
         .vocabulary
         .code_opt(DOMAIN_POSITION_TYPE, row.raw("f_1")?)?;
@@ -2262,6 +3055,11 @@ fn observe_sales_line(row: &Row<'_>, options: &Options, run: &mut Run) -> Result
         line::net_full?: row.money("f_19", options)?,
         line::net_reduced?: row.money("f_20", options)?,
         line::net_free?: row.money("f_21", options)?,
+        line::optional?: row.flag("f_31qyplxkljclxakpcj")?,
+        line::article?: article_ref,
+        line::project?: project_ref,
+        line::step_record?: row.reference("f_28")?,
+        line::credit_account?: row.reference("f_16")?,
         record::deactivated?: row.flag("deactivated")?,
         record::subtotal?: row.flag("subtotal")?,
         record::item_level?: row.nonzero("itemlevel")?,
@@ -2327,7 +3125,7 @@ fn observe_allocation(row: &Row<'_>, options: &Options, run: &mut Run) -> Result
     let note = row.text("f_3")?.map(|text| blobs.put(text));
     let mut content = entity! {
         metadata::description?: note,
-        allocation::amount?: row.money("f_1", options)?,
+        allocation::amount?: row.money_preserving_zero("f_1", options)?,
         allocation::sales_document?: sales_document,
         allocation::purchase_document?: purchase_document,
         record::deactivated?: row.flag("deactivated")?,
@@ -2500,9 +3298,13 @@ fn observe_purchase_document(
         .code_opt(DOMAIN_PURCHASE_DIVISION, row.raw("f_45xlqkqjxucqqkpyj")?)?;
 
     let mut blobs = Fragment::empty();
+    let language = row.text("doclanguage")?.map(|text| blobs.put(text));
+    let attachment_info = row.text("attinfo")?.map(|text| blobs.put(text));
     let address = row.text("f_13")?.map(|text| blobs.put(text));
     let external = row.text("f_18")?.map(|text| blobs.put(text));
     let name = row.text("f_3")?.map(|text| blobs.put(text));
+    let preface = row.text("f_4")?.map(|text| blobs.put(text));
+    let closing = row.text("f_5")?.map(|text| blobs.put(text));
     let mut content = entity! {
         metadata::name?: name,
         record::doctype?: doctype,
@@ -2511,6 +3313,10 @@ fn observe_purchase_document(
         record::trashed?: row.flag("trashed")?,
         record::deactivated?: row.flag("deactivated")?,
         record::state?: state,
+        record::language?: language,
+        record::has_attachment?: row.flag("attachment")?,
+        record::attachment_info?: attachment_info,
+        record::attachment_group_id?: row.reference("attid")?,
         purchase::supplier?: supplier,
         purchase::attention?: attention,
         purchase::date?: row.date("f_2")?,
@@ -2545,6 +3351,11 @@ fn observe_purchase_document(
         purchase::division?: division,
         purchase::query_to?: row.reference("f_24")?,
         purchase::print_query?: row.flag("f_23")?,
+        purchase::preface?: preface,
+        purchase::closing?: closing,
+        purchase::scan_ref_1?: row.reference("f_39")?,
+        purchase::scan_ref_2?: row.reference("f_40")?,
+        purchase::scan_ref_3?: row.reference("f_41")?,
     };
     content += blobs;
     Ok(Observation::new(row, anchor, anchor_id, content))
@@ -5336,6 +6147,1069 @@ mod tests {
             recomputed_content(&facts, head),
             content_digest(&facts, head)
         );
+    }
+
+    #[test]
+    fn frozen_sales_optional_line_and_purchase_scan_ref_columns_select_and_converge() {
+        let sales_sql = statement("l_261", false, Some(1)).unwrap();
+        for col in [
+            "t.doclanguage",
+            "t.attachment",
+            "t.attinfo",
+            "t.attid",
+            "t.f_4",
+            "t.f_5",
+            "t.f_13",
+            "t.f_19",
+            "t.f_20",
+            "t.f_21",
+            "t.f_31",
+            "t.f_36",
+            "t.f_36_c",
+            "t.f_41",
+            "t.f_41_c",
+            "t.f_43",
+            "t.f_58",
+            "t.f_62qfhyucullxcuxjsu",
+            "t.f_68lxlkxqqsukqqyjj",
+            "t.f_69lxlkxstjfqlklyy",
+            "t.f_102qspfqcqtluptapkx",
+            "t.f_xrechnungabnummer",
+            "t.f_pdfmailbetreff",
+        ] {
+            assert!(sales_sql.contains(col), "missing {col} in {sales_sql}");
+        }
+        let line_sql = statement("l_261_12", false, Some(1)).unwrap();
+        for col in [
+            "s.f_2",
+            "s.f_16",
+            "s.f_27",
+            "s.f_28",
+            "s.f_31qyplxkljclxakpcj",
+        ] {
+            assert!(line_sql.contains(col), "missing {col} in {line_sql}");
+        }
+        let purch_sql = statement("l_260", false, Some(1)).unwrap();
+        for col in [
+            "t.doclanguage",
+            "t.attachment",
+            "t.attinfo",
+            "t.attid",
+            "t.f_4",
+            "t.f_5",
+            "t.f_39",
+            "t.f_40",
+            "t.f_41",
+        ] {
+            assert!(purch_sql.contains(col), "missing {col} in {purch_sql}");
+        }
+
+        // Verify idempotent convergence when frozen sales fields & purchase scan refs are populated.
+        let fixture = Fixture::new();
+        fixture
+            .table(
+                "l_261",
+                &row_for(
+                    "l_261",
+                    &[
+                        ("docid", "77"),
+                        ("company", "1"),
+                        ("doctype", "285"),
+                        ("doclanguage", "de"),
+                        ("attachment", "t"),
+                        ("attid", "701"),
+                        ("attinfo", "scope.pdf"),
+                        ("f_3", "RE24077"),
+                        ("f_4", "Einleitung"),
+                        ("f_5", "Schluss"),
+                        ("f_13", "Acme GmbH\\nBremen"),
+                        ("f_36", "100000"),
+                        ("f_36_c", "64"),
+                        ("f_41", "19000"),
+                        ("f_41_c", "64"),
+                        ("f_43", "14 Tage netto"),
+                        ("f_58", "DE111111111"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            )
+            .table(
+                "l_260",
+                &row_for(
+                    "l_260",
+                    &[
+                        ("docid", "88"),
+                        ("company", "1"),
+                        ("doctype", "275"),
+                        ("attachment", "t"),
+                        ("attid", "802"),
+                        ("f_3", "EK24088"),
+                        ("f_39", "91001"),
+                        ("f_40", "91002"),
+                        ("f_41", "0"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            );
+        let first = fixture.ingest(&options_at(1));
+        assert_eq!(first.changed(), 2);
+        let second = fixture.ingest(&options_at(2));
+        assert_eq!(
+            second.changed(),
+            0,
+            "re-ingesting unchanged frozen sales and purchase scan-ref records must add zero snapshots"
+        );
+    }
+
+    fn row_for_cols(cols: &[&str], values: &[(&str, &str)]) -> String {
+        let fields: Vec<&str> = cols
+            .iter()
+            .map(|column| {
+                values
+                    .iter()
+                    .find(|(name, _)| name == column)
+                    .map_or("\\N", |(_, value)| *value)
+            })
+            .collect();
+        copy_line(&fields)
+    }
+
+    #[test]
+    fn legacy_v1_headerless_captures_remain_readable_and_never_erase_richer_evidence() {
+        assert_eq!(L_261_COLUMNS_V1.len(), 29);
+        assert_eq!(L_261_12_COLUMNS_V1.len(), 23);
+        assert_eq!(L_260_COLUMNS_V1.len(), 51);
+
+        let fixture = Fixture::new();
+
+        // 1. Cold ingest from legacy 29/23/51-column headerless --from-dir captures.
+        fixture
+            .table(
+                "l_261",
+                &row_for_cols(
+                    L_261_COLUMNS_V1,
+                    &[
+                        ("docid", "77"),
+                        ("company", "1"),
+                        ("doctype", "285"),
+                        ("f_3", "RE24077"),
+                        ("f_7", "64"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "19000"),
+                        ("f_9_c", "64"),
+                        ("f_10", "119000"),
+                        ("f_10_c", "64"),
+                        ("f_17", "119000"),
+                        ("f_17_c", "64"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            )
+            .table(
+                "l_261_12",
+                &row_for_cols(
+                    L_261_12_COLUMNS_V1,
+                    &[
+                        ("parent", "77"),
+                        ("itemid", "1"),
+                        ("deactivated", "f"),
+                        ("numtext", "1"),
+                        ("f_1", "0"),
+                        ("f_3", "Konzept"),
+                        ("f_5", "1"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "100000"),
+                        ("f_9_c", "64"),
+                    ],
+                ),
+            )
+            .table(
+                "l_260",
+                &row_for_cols(
+                    L_260_COLUMNS_V1,
+                    &[
+                        ("docid", "88"),
+                        ("company", "1"),
+                        ("doctype", "275"),
+                        ("f_3", "EK24088"),
+                        ("f_7", "64"),
+                        ("f_8", "50000"),
+                        ("f_8_c", "64"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            );
+        let cold_v1 = fixture.ingest(&options_at(1));
+        assert_eq!(cold_v1.changed(), 3);
+
+        let facts_v1 = fixture.facts();
+        let (_, sales_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 77);
+        let sales_head_v1 = head_of(&facts_v1, sales_anchor).unwrap();
+        // Unobserved fields must be absent (unknown), not fabricated zeroes.
+        assert!(!exists!(pattern!(&facts_v1, [{ sales_head_v1 @ sales::address: _?v }])));
+        assert!(!exists!(pattern!(&facts_v1, [{ sales_head_v1 @ sales::net_full: _?v }])));
+        assert!(!exists!(pattern!(&facts_v1, [{ sales_head_v1 @ sales::net_reduced: _?v }])));
+
+        // 2. Upgrade with a richer 72/28/60-column capture carrying frozen fields,
+        //    known-zero VAT buckets (f_37=0, f_38=0, f_42=0), optional line flag, and scan_ref_1.
+        fixture
+            .table(
+                "l_261",
+                &row_for(
+                    "l_261",
+                    &[
+                        ("docid", "77"),
+                        ("company", "1"),
+                        ("doctype", "285"),
+                        ("doclanguage", "de"),
+                        ("attachment", "t"),
+                        ("attid", "701"),
+                        ("f_3", "RE24077"),
+                        ("f_4", "Einleitung"),
+                        ("f_7", "64"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "19000"),
+                        ("f_9_c", "64"),
+                        ("f_10", "119000"),
+                        ("f_10_c", "64"),
+                        ("f_13", "Acme GmbH\\nBremen"),
+                        ("f_17", "119000"),
+                        ("f_17_c", "64"),
+                        ("f_36", "100000"),
+                        ("f_36_c", "64"),
+                        ("f_37", "0"),
+                        ("f_37_c", "64"),
+                        ("f_38", "0"),
+                        ("f_38_c", "64"),
+                        ("f_41", "19000"),
+                        ("f_41_c", "64"),
+                        ("f_42", "0"),
+                        ("f_42_c", "64"),
+                        ("f_58", "DE111111111"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            )
+            .table(
+                "l_261_12",
+                &row_for(
+                    "l_261_12",
+                    &[
+                        ("parent", "77"),
+                        ("itemid", "1"),
+                        ("deactivated", "f"),
+                        ("numtext", "1"),
+                        ("f_1", "0"),
+                        ("f_3", "Konzept"),
+                        ("f_5", "1"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "100000"),
+                        ("f_9_c", "64"),
+                        ("f_31qyplxkljclxakpcj", "t"),
+                    ],
+                ),
+            )
+            .table(
+                "l_260",
+                &row_for(
+                    "l_260",
+                    &[
+                        ("docid", "88"),
+                        ("company", "1"),
+                        ("doctype", "275"),
+                        ("f_3", "EK24088"),
+                        ("f_7", "64"),
+                        ("f_8", "50000"),
+                        ("f_8_c", "64"),
+                        ("f_39", "91001"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            );
+        let rich_v2 = fixture.ingest(&options_at(2));
+        assert_eq!(rich_v2.changed(), 3);
+
+        let facts_v2 = fixture.facts();
+        let sales_head_v2 = head_of(&facts_v2, sales_anchor).unwrap();
+        let zero_eur = Euros::from_units(0, 3).unwrap();
+        let net_red: Vec<Euros> = find!(
+            v: Euros,
+            pattern!(&facts_v2, [{ sales_head_v2 @ sales::net_reduced: ?v }])
+        )
+        .collect();
+        assert_eq!(
+            net_red,
+            vec![zero_eur],
+            "recorded zero in f_37 must be preserved as exact 0.00 EUR, distinct from absent"
+        );
+
+        // 3. Replaying the older narrow 29/23/51 capture with unchanged V1 fields must
+        //    add ZERO snapshots and erase ZERO richer V2 evidence.
+        fixture
+            .table(
+                "l_261",
+                &row_for_cols(
+                    L_261_COLUMNS_V1,
+                    &[
+                        ("docid", "77"),
+                        ("company", "1"),
+                        ("doctype", "285"),
+                        ("f_3", "RE24077"),
+                        ("f_7", "64"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "19000"),
+                        ("f_9_c", "64"),
+                        ("f_10", "119000"),
+                        ("f_10_c", "64"),
+                        ("f_17", "119000"),
+                        ("f_17_c", "64"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            )
+            .table(
+                "l_261_12",
+                &row_for_cols(
+                    L_261_12_COLUMNS_V1,
+                    &[
+                        ("parent", "77"),
+                        ("itemid", "1"),
+                        ("deactivated", "f"),
+                        ("numtext", "1"),
+                        ("f_1", "0"),
+                        ("f_3", "Konzept"),
+                        ("f_5", "1"),
+                        ("f_8", "100000"),
+                        ("f_8_c", "64"),
+                        ("f_9", "100000"),
+                        ("f_9_c", "64"),
+                    ],
+                ),
+            )
+            .table(
+                "l_260",
+                &row_for_cols(
+                    L_260_COLUMNS_V1,
+                    &[
+                        ("docid", "88"),
+                        ("company", "1"),
+                        ("doctype", "275"),
+                        ("f_3", "EK24088"),
+                        ("f_7", "64"),
+                        ("f_8", "50000"),
+                        ("f_8_c", "64"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            );
+        let replay_same = fixture.ingest(&options_at(3));
+        assert_eq!(
+            replay_same.changed(),
+            0,
+            "replaying a narrow V1 capture over richer V2 heads must not supersede them"
+        );
+
+        // 4. Replaying a narrow V1 capture where a V1-observed field (f_17 outstanding)
+        //    genuinely changes must update f_17 while preserving ALL richer unobserved V2 facts!
+        fixture.table(
+            "l_261",
+            &row_for_cols(
+                L_261_COLUMNS_V1,
+                &[
+                    ("docid", "77"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24077"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_17", "0"),
+                    ("f_17_c", "64"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        let replay_updated = fixture.ingest(&options_at(4));
+        assert_eq!(replay_updated.changed(), 1);
+
+        let facts_after = fixture.facts();
+        let sales_head_after = head_of(&facts_after, sales_anchor).unwrap();
+        let out_after: Vec<Euros> = find!(
+            v: Euros,
+            pattern!(&facts_after, [{ sales_head_after @ sales::outstanding: ?v }])
+        )
+        .collect();
+        assert_eq!(
+            out_after,
+            vec![zero_eur],
+            "recorded zero in f_17 must be preserved as exact 0.00 EUR"
+        );
+        assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::address: _?v }])));
+        assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::vat_id: _?v }])));
+        assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::preface: _?v }])));
+        assert!(exists!(pattern!(&facts_after, [{ sales_head_after @ sales::net_reduced: _?v }])));
+        assert_eq!(
+            recomputed_content(&facts_after, sales_head_after),
+            content_digest(&facts_after, sales_head_after)
+        );
+
+        let (_, line_anchor) = sales_line_anchor(sales_anchor, 1);
+        let line_head = head_of(&facts_after, line_anchor).unwrap();
+        assert!(exists!(pattern!(&facts_after, [{ line_head @ line::optional: true }])));
+
+        let (_, purch_anchor) = record_anchor(KIND_PURCHASE_DOCUMENT, 1, 88);
+        let purch_head = head_of(&facts_after, purch_anchor).unwrap();
+        assert!(exists!(pattern!(&facts_after, [{ purch_head @ purchase::scan_ref_1: 91001i128 }])));
+
+        // 5. Unknown malformed width (30 cols for l_261) still fails loudly.
+        let bad_row = format!("{}\n", vec!["\\N"; 30].join("\t"));
+        fixture.table("l_261", &bad_row);
+        let err = ingest(
+            &fixture.pile,
+            Some(&fixture.key),
+            fixture.collection,
+            &fixture.source(),
+            &options_at(5),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("expected 72 columns, found 30"), "{err}");
+    }
+
+    #[test]
+    fn out_of_order_earlier_v1_backfill_never_copies_newer_rich_fields_backward() {
+        let fixture = Fixture::new();
+
+        // 1. Ingest a February rich 72-column head (stamp = t=20) with frozen VAT ID
+        //    and address, and outstanding = 0.
+        fixture.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("docid", "78"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24078"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_13", "Feb Address\\nBremen"),
+                    ("f_17", "0"),
+                    ("f_17_c", "64"),
+                    ("f_58", "DE-FEB-999"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        let feb = fixture.ingest(&options_at(20));
+        assert_eq!(feb.changed(), 1);
+        let (_, sales_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 78);
+        let feb_head = head_of(&fixture.facts(), sales_anchor).unwrap();
+
+        // 2. Import an out-of-order earlier `--as-of January` (stamp = t=10 < t=20)
+        //    29-column V1 capture with a different January outstanding balance (119000).
+        fixture.table(
+            "l_261",
+            &row_for_cols(
+                L_261_COLUMNS_V1,
+                &[
+                    ("docid", "78"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24078"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_17", "119000"),
+                    ("f_17_c", "64"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        let jan = fixture.ingest(&options_at(10));
+        assert_eq!(jan.changed(), 1);
+
+        // 3. Replaying the exact same January capture is idempotent.
+        let jan_again = fixture.ingest(&options_at(10));
+        assert_eq!(jan_again.changed(), 0);
+
+        let facts = fixture.facts();
+        // Current head MUST remain February's rich head.
+        assert_eq!(head_of(&facts, sales_anchor), Some(feb_head));
+        assert!(exists!(pattern!(&facts, [{ feb_head @ sales::vat_id: _?v }])));
+        assert!(exists!(pattern!(&facts, [{ feb_head @ sales::address: _?v }])));
+
+        // Inspect the January snapshot directly: it must record January's outstanding
+        // balance AND carry ZERO February VAT ID or address!
+        let jan_snaps: Vec<Id> = find!(
+            snap: Id,
+            pattern!(&facts, [
+                { ?snap @ metadata::tag: &KIND_SNAPSHOT,
+                  revolver::of: sales_anchor,
+                  metadata::created_at: at(10) }
+            ])
+        )
+        .collect();
+        assert_eq!(jan_snaps.len(), 1);
+        let jan_snap = jan_snaps[0];
+        assert!(exists!(pattern!(&facts, [{ jan_snap @ sales::outstanding: _?v }])));
+        assert!(
+            !exists!(pattern!(&facts, [{ jan_snap @ sales::vat_id: _?v }])),
+            "earlier January V1 snapshot must never carry February's VAT ID backward in time"
+        );
+        assert!(
+            !exists!(pattern!(&facts, [{ jan_snap @ sales::address: _?v }])),
+            "earlier January V1 snapshot must never carry February's address backward in time"
+        );
+    }
+
+    #[test]
+    fn replaying_historical_v1_after_later_rich_head_matches_complete_v1_projection() {
+        let fixture = Fixture::new();
+        let at = |s: i64| {
+            let e = Epoch::from_tai_seconds(1_700_000_000.0 + s as f64);
+            (e, e).try_to_inline().unwrap()
+        };
+        let options_at = |s: i64| Options {
+            tables: vec!["l_261".to_owned()],
+            observed: Some(at(s)),
+            ..Options::default()
+        };
+
+        // 1. January rich capture (t=10): due_date set, outstanding=119000, VAT+address set.
+        fixture.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("docid", "79"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24079"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_13", "Jan Address\\nBremen"),
+                    ("f_17", "119000"),
+                    ("f_17_c", "64"),
+                    ("f_25", "2026-02-28"),
+                    ("f_58", "DE-JAN-111"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        assert_eq!(fixture.ingest(&options_at(10)).changed(), 1);
+
+        // 2. February narrow V1 capture (t=20): outstanding changes to 59000, due_date still
+        //    2026-02-28 -> enriched Feb snapshot inherits Jan's VAT+address.
+        let feb_v1_with_due = row_for_cols(
+            L_261_COLUMNS_V1,
+            &[
+                ("docid", "79"),
+                ("company", "1"),
+                ("doctype", "285"),
+                ("f_3", "RE24079"),
+                ("f_7", "64"),
+                ("f_8", "100000"),
+                ("f_8_c", "64"),
+                ("f_9", "19000"),
+                ("f_9_c", "64"),
+                ("f_10", "119000"),
+                ("f_10_c", "64"),
+                ("f_17", "59000"),
+                ("f_17_c", "64"),
+                ("f_25", "2026-02-28"),
+                ("trashed", "f"),
+                ("deactivated", "f"),
+            ],
+        );
+        fixture.table("l_261", &feb_v1_with_due);
+        assert_eq!(fixture.ingest(&options_at(20)).changed(), 1);
+
+        // 3. March rich capture (t=30): outstanding=0, becomes newest current head.
+        fixture.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("docid", "79"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24079"),
+                    ("f_7", "64"),
+                    ("f_8", "100000"),
+                    ("f_8_c", "64"),
+                    ("f_9", "19000"),
+                    ("f_9_c", "64"),
+                    ("f_10", "119000"),
+                    ("f_10_c", "64"),
+                    ("f_13", "Mar Address\\nBremen"),
+                    ("f_17", "0"),
+                    ("f_17_c", "64"),
+                    ("f_25", "2026-02-28"),
+                    ("f_58", "DE-MAR-333"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        assert_eq!(fixture.ingest(&options_at(30)).changed(), 1);
+        let (_, sales_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 79);
+        let mar_head = head_of(&fixture.facts(), sales_anchor).unwrap();
+
+        // 4. Add an open-world reviewer annotation (`metadata::description`) to the
+        //    existing enriched February snapshot AND also inject a partial external
+        //    observation at t=20 lacking `revolver::content`.
+        let feb_existing: Vec<Id> = find!(
+            snap: Id,
+            pattern!(&fixture.facts(), [
+                { ?snap @ metadata::tag: &KIND_SNAPSHOT,
+                  revolver::of: sales_anchor,
+                  metadata::created_at: at(20) }
+            ])
+        )
+        .collect();
+        assert_eq!(feb_existing.len(), 1);
+        let feb_enriched = feb_existing[0];
+        {
+            let signer = load_signer(&fixture.pile, Some(&fixture.key)).unwrap();
+            let mut pile = open_pile_strict(&fixture.pile).unwrap();
+            let reader = pile.snapshot().unwrap();
+            let collection = open_collection(&reader, fixture.collection, &signer, true).unwrap();
+            let mut note_frag = Fragment::empty();
+            let note_blob = note_frag.put("Reviewer note: verified against bank statement".to_owned());
+            note_frag += entity! {
+                ExclusiveId::force_ref(&feb_enriched) @
+                metadata::description: note_blob,
+            };
+            // Partial external observation at t=20 carrying the exact same V1 attributes
+            // as `feb_v1_null_due` below, but WITHOUT `revolver::content`: without the
+            // `revolver::content` requirement this partial entity would suppress the
+            // genuine NULL-due-date V1 capture below.
+            let mut partial = Fragment::empty();
+            let partial_entity = entity! {
+                metadata::tag: &KIND_SNAPSHOT,
+                revolver::of: sales_anchor,
+                metadata::created_at: at(20),
+            };
+            let partial_root = partial_entity.root().unwrap();
+            partial += partial_entity;
+            let current_facts = fixture.facts();
+            for trible in current_facts.iter() {
+                if trible.e() == &feb_enriched {
+                    let attr = *trible.a();
+                    if observed_in_legacy_v1("l_261").contains(&attr)
+                        && attr != sales::due_date.id()
+                    {
+                        let raw = trible
+                            .v::<triblespace::core::inline::encodings::UnknownInline>()
+                            .raw;
+                        let mut set = TribleSet::new();
+                        set.insert(&Trible::new(
+                            &ExclusiveId::force_ref(&partial_root),
+                            &attr,
+                            &Inline::<triblespace::core::inline::encodings::UnknownInline>::new(raw),
+                        ));
+                        partial += Fragment::from_facts_and_blobs(set, Default::default());
+                    }
+                }
+            }
+            note_frag += partial;
+            pile.commit(collection, &signer, note_frag).unwrap();
+            pile.close().unwrap();
+        }
+
+        // 5. Replay the exact identical February narrow V1 capture at --as-of Feb (t=20):
+        //    even though the existing Feb snapshot is enriched with Jan's VAT+address AND
+        //    carries an unrelated open-world reviewer annotation, its projection over
+        //    l_261's V1-expressible attributes matches, so ZERO new snapshots are emitted.
+        fixture.table("l_261", &feb_v1_with_due);
+        let feb_replay = fixture.ingest(&options_at(20));
+        assert_eq!(
+            feb_replay.changed(),
+            0,
+            "replaying identical Feb V1 capture at --as-of Feb must ignore V2-only fields and open-world annotations"
+        );
+        let feb_materialized_after_idempotent: Vec<Id> = find!(
+            snap: Id,
+            pattern!(&fixture.facts(), [
+                { ?snap @ metadata::tag: &KIND_SNAPSHOT,
+                  revolver::of: sales_anchor,
+                  revolver::content: _?digest,
+                  metadata::created_at: at(20) }
+            ])
+        )
+        .collect();
+        assert_eq!(feb_materialized_after_idempotent, vec![feb_enriched]);
+
+        // 6. Now replay a DIFFERENT same-time February V1 capture at --as-of Feb (t=20)
+        //    where V1-captured `f_25` (due_date) is SQL NULL (absent): exact V1 projection
+        //    MUST distinguish absence from presence (and MUST NOT confuse the partial
+        //    external entity lacking `revolver::content` with a materialized observation),
+        //    emitting the genuine same-time alternative while keeping March as current head.
+        let feb_v1_null_due = row_for_cols(
+            L_261_COLUMNS_V1,
+            &[
+                ("docid", "79"),
+                ("company", "1"),
+                ("doctype", "285"),
+                ("f_3", "RE24079"),
+                ("f_7", "64"),
+                ("f_8", "100000"),
+                ("f_8_c", "64"),
+                ("f_9", "19000"),
+                ("f_9_c", "64"),
+                ("f_10", "119000"),
+                ("f_10_c", "64"),
+                ("f_17", "59000"),
+                ("f_17_c", "64"),
+                ("trashed", "f"),
+                ("deactivated", "f"),
+            ],
+        );
+        fixture.table("l_261", &feb_v1_null_due);
+        let feb_null_due = fixture.ingest(&options_at(20));
+        assert_eq!(
+            feb_null_due.changed(),
+            1,
+            "SQL NULL in a represented V1-captured column (f_25) at the same timestamp is a distinct observation"
+        );
+        // Replaying that second Feb V1 capture again is also idempotent.
+        assert_eq!(fixture.ingest(&options_at(20)).changed(), 0);
+
+        let facts = fixture.facts();
+        assert_eq!(
+            head_of(&facts, sales_anchor),
+            Some(mar_head),
+            "March rich head must remain current"
+        );
+        let feb_snaps: Vec<Id> = find!(
+            snap: Id,
+            pattern!(&facts, [
+                { ?snap @ metadata::tag: &KIND_SNAPSHOT,
+                  revolver::of: sales_anchor,
+                  revolver::content: _?digest,
+                  metadata::created_at: at(20) }
+            ])
+        )
+        .collect();
+        assert_eq!(
+            feb_snaps.len(),
+            2,
+            "both the original annotated enriched Feb snapshot and the distinct null-due-date Feb alternative must stay visible"
+        );
+        let with_due = feb_snaps
+            .iter()
+            .filter(|&&s| exists!(pattern!(&facts, [{ s @ sales::due_date: _?d }])))
+            .count();
+        let without_due = feb_snaps
+            .iter()
+            .filter(|&&s| !exists!(pattern!(&facts, [{ s @ sales::due_date: _?d }])))
+            .count();
+        assert_eq!((with_due, without_due), (1, 1));
+    }
+
+    #[test]
+    fn recorded_zero_amounts_distinguished_from_null_on_sales_and_allocations() {
+        let fixture = Fixture::new();
+        let at = |s: i64| {
+            let e = Epoch::from_tai_seconds(1_700_000_000.0 + s as f64);
+            (e, e).try_to_inline().unwrap()
+        };
+        let options_at = |s: i64, tables: &[&str]| Options {
+            tables: tables.iter().map(|t| (*t).to_owned()).collect(),
+            observed: Some(at(s)),
+            ..Options::default()
+        };
+
+        // 1. Sales doc 501 has recorded zeros on f_8/f_9/f_10/f_17 (EUR selectors 64/0);
+        //    sales doc 502 has SQL NULL on all four; payment 600 has allocation 1 with f_1=0
+        //    and allocation 2 with f_1=NULL.
+        fixture
+            .table(
+                "l_261",
+                &format!(
+                    "{}{}",
+                    row_for(
+                        "l_261",
+                        &[
+                            ("docid", "501"),
+                            ("company", "1"),
+                            ("doctype", "285"),
+                            ("f_3", "RE24501"),
+                            ("f_7", "64"),
+                            ("f_8", "0"),
+                            ("f_8_c", "64"),
+                            ("f_9", "0"),
+                            ("f_9_c", "64"),
+                            ("f_10", "0"),
+                            ("f_10_c", "64"),
+                            ("f_17", "0"),
+                            ("f_17_c", "0"),
+                            ("trashed", "f"),
+                            ("deactivated", "f"),
+                        ],
+                    ),
+                    row_for(
+                        "l_261",
+                        &[
+                            ("docid", "502"),
+                            ("company", "1"),
+                            ("doctype", "285"),
+                            ("f_3", "RE24502"),
+                            ("f_7", "64"),
+                            ("f_8", "\\N"),
+                            ("f_8_c", "64"),
+                            ("f_9", "\\N"),
+                            ("f_9_c", "64"),
+                            ("f_10", "\\N"),
+                            ("f_10_c", "64"),
+                            ("f_17", "\\N"),
+                            ("f_17_c", "0"),
+                            ("trashed", "f"),
+                            ("deactivated", "f"),
+                        ],
+                    ),
+                ),
+            )
+            .table(
+                "l_264",
+                &row_for(
+                    "l_264",
+                    &[
+                        ("docid", "600"),
+                        ("company", "1"),
+                        ("f_4", "0"),
+                        ("f_4_c", "64"),
+                        ("trashed", "f"),
+                        ("deactivated", "f"),
+                    ],
+                ),
+            )
+            .table(
+                "l_264_9",
+                &format!(
+                    "{}{}",
+                    row_for(
+                        "l_264_9",
+                        &[
+                            ("parent", "600"),
+                            ("itemid", "1"),
+                            ("f_1", "0"),
+                            ("f_1_c", "0"),
+                            ("f_2", "501"),
+                            ("deactivated", "f"),
+                        ],
+                    ),
+                    row_for(
+                        "l_264_9",
+                        &[
+                            ("parent", "600"),
+                            ("itemid", "2"),
+                            ("f_1", "\\N"),
+                            ("f_1_c", "0"),
+                            ("f_2", "501"),
+                            ("deactivated", "f"),
+                        ],
+                    ),
+                ),
+            );
+        let first = fixture.ingest(&options_at(10, &["l_261", "l_264", "l_264_9"]));
+        assert_eq!(first.changed(), 5);
+
+        let facts = fixture.facts();
+        let zero_eur = Euros::from_units(0, 3).unwrap();
+
+        let (_, doc_zero_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 501);
+        let doc_zero_head = head_of(&facts, doc_zero_anchor).unwrap();
+        let net: Vec<Euros> = find!(v: Euros, pattern!(&facts, [{ doc_zero_head @ sales::net_total: ?v }])).collect();
+        let tax: Vec<Euros> = find!(v: Euros, pattern!(&facts, [{ doc_zero_head @ sales::tax_total: ?v }])).collect();
+        let gross: Vec<Euros> = find!(v: Euros, pattern!(&facts, [{ doc_zero_head @ sales::gross_total: ?v }])).collect();
+        let out: Vec<Euros> = find!(v: Euros, pattern!(&facts, [{ doc_zero_head @ sales::outstanding: ?v }])).collect();
+        assert_eq!(net, vec![zero_eur], "l_261.f_8 = 0 must be stored as 0.00 EUR");
+        assert_eq!(tax, vec![zero_eur], "l_261.f_9 = 0 must be stored as 0.00 EUR");
+        assert_eq!(gross, vec![zero_eur], "l_261.f_10 = 0 must be stored as 0.00 EUR");
+        assert_eq!(out, vec![zero_eur], "l_261.f_17 = 0 must be stored as 0.00 EUR");
+
+        let (_, doc_null_anchor) = record_anchor(KIND_SALES_DOCUMENT, 1, 502);
+        let doc_null_head = head_of(&facts, doc_null_anchor).unwrap();
+        assert!(!exists!(pattern!(&facts, [{ doc_null_head @ sales::net_total: _?v }])));
+        assert!(!exists!(pattern!(&facts, [{ doc_null_head @ sales::tax_total: _?v }])));
+        assert!(!exists!(pattern!(&facts, [{ doc_null_head @ sales::gross_total: _?v }])));
+        assert!(!exists!(pattern!(&facts, [{ doc_null_head @ sales::outstanding: _?v }])));
+
+        let (_, pay_anchor) = record_anchor(KIND_PAYMENT, 1, 600);
+        let (_, alloc_zero_anchor) = allocation_anchor(pay_anchor, 1);
+        let alloc_zero_head = head_of(&facts, alloc_zero_anchor).unwrap();
+        let alloc_amt: Vec<Euros> =
+            find!(v: Euros, pattern!(&facts, [{ alloc_zero_head @ allocation::amount: ?v }]))
+                .collect();
+        assert_eq!(
+            alloc_amt,
+            vec![zero_eur],
+            "l_264_9.f_1 = 0 must be stored as 0.00 EUR"
+        );
+
+        let (_, alloc_null_anchor) = allocation_anchor(pay_anchor, 2);
+        let alloc_null_head = head_of(&facts, alloc_null_anchor).unwrap();
+        assert!(!exists!(pattern!(&facts, [{ alloc_null_head @ allocation::amount: _?v }])));
+
+        // 2. Narrow V1 replay on doc 501: repeating f_17=0 is idempotent (0 changes);
+        //    switching f_17 to SQL NULL is a distinct observation (1 change) that omits outstanding.
+        fixture.table(
+            "l_261",
+            &row_for_cols(
+                L_261_COLUMNS_V1,
+                &[
+                    ("docid", "501"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24501"),
+                    ("f_7", "64"),
+                    ("f_8", "0"),
+                    ("f_8_c", "64"),
+                    ("f_9", "0"),
+                    ("f_9_c", "64"),
+                    ("f_10", "0"),
+                    ("f_10_c", "64"),
+                    ("f_17", "0"),
+                    ("f_17_c", "0"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        assert_eq!(fixture.ingest(&options_at(20, &["l_261"])).changed(), 0);
+
+        fixture.table(
+            "l_261",
+            &row_for_cols(
+                L_261_COLUMNS_V1,
+                &[
+                    ("docid", "501"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24501"),
+                    ("f_7", "64"),
+                    ("f_8", "0"),
+                    ("f_8_c", "64"),
+                    ("f_9", "0"),
+                    ("f_9_c", "64"),
+                    ("f_10", "0"),
+                    ("f_10_c", "64"),
+                    ("f_17", "\\N"),
+                    ("f_17_c", "0"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        assert_eq!(fixture.ingest(&options_at(30, &["l_261"])).changed(), 1);
+        let facts_null = fixture.facts();
+        let doc_after_null = head_of(&facts_null, doc_zero_anchor).unwrap();
+        assert!(!exists!(pattern!(&facts_null, [{ doc_after_null @ sales::outstanding: _?v }])));
+
+        // 3. Unmapped foreign-currency selector on a recorded zero must fail loudly rather than
+        //    silently dropping or booking as EUR.
+        fixture.table(
+            "l_261",
+            &row_for(
+                "l_261",
+                &[
+                    ("docid", "503"),
+                    ("company", "1"),
+                    ("doctype", "285"),
+                    ("f_3", "RE24503"),
+                    ("f_7", "64"),
+                    ("f_8", "0"),
+                    ("f_8_c", "71"),
+                    ("trashed", "f"),
+                    ("deactivated", "f"),
+                ],
+            ),
+        );
+        let err = ingest(
+            &fixture.pile,
+            Some(&fixture.key),
+            fixture.collection,
+            &fixture.source(),
+            &options_at(40, &["l_261"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("currency selector 71"), "{err}");
+    }
+
+    #[test]
+    fn parse_timestamp_applies_explicit_utc_offsets_and_rejects_malformed_suffixes() {
+        let utc_0900 = parse_timestamp("2026-12-08 09:00:00").unwrap().unwrap();
+        let utc_1500 = parse_timestamp("2026-12-08 15:00:00").unwrap().unwrap();
+
+        assert_eq!(
+            parse_timestamp("2026-12-08 09:00:00Z").unwrap().unwrap(),
+            utc_0900
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-08 10:00:00+01").unwrap().unwrap(),
+            utc_0900,
+            "+01 must shift 10:00 local back to 09:00 UTC instead of discarding the offset"
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-08 10:00:00+01:00").unwrap().unwrap(),
+            utc_0900
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-08 10:30:00+01:30").unwrap().unwrap(),
+            utc_0900
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-08T10:00:00+01:00").unwrap().unwrap(),
+            utc_0900
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-08 10:00:00-05:00").unwrap().unwrap(),
+            utc_1500
+        );
+        assert!(parse_timestamp("2026-12-08 10:00:00+25:00").is_err());
+        assert!(parse_timestamp("2026-12-08 10:00:00Zextra").is_err());
+        assert!(parse_timestamp("2026-12-08 10:00:00+01foo").is_err());
+        // Multi-byte UTF-8 in a 4-byte suffix must return Err rather than panicking on slice boundary.
+        assert!(parse_timestamp("2026-12-08 10:00:00+€1").is_err());
+        assert!(parse_timestamp("2026-12-08 10:00:00+0€").is_err());
     }
 
     fn content_digest(facts: &TribleSet, head: Id) -> Id {

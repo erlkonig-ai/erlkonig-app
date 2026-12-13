@@ -159,6 +159,30 @@ original claim held. Changing the signing identity, workspace, receipt
 collection, provider, or other local policy requires an explicit new grant
 against the predecessor ID after the owner reopens its policy.
 
+For fed children hosted by the Linux node, the node provisions a `spawn`
+delivery profile at commit and binds the conversation reported by Spawn's
+claimed feeder. The old `spawn-agy` policy spelling remains an alias. The
+profile carries the provider and its transcript root to Faculties, which
+owns all provider evidence lookup. Agy uses `agy_home`; Claude uses
+`claude_projects`. The root stays stable across contexts so a successor can
+resolve predecessor offers. The node only calls `deliver` and `lookup`.
+Only a committed run that still holds custody can select its profile. An
+ended run's profile stays retired until its successor binds.
+
+Each node-hosted launch resolves `zooid` once for both the inbox hook and
+the delivery adapter. With the default search path, switching the active
+release affects the next launch. Explicitly provisioned tool directories
+remain pinned. Keep both releases installed through handover. When only
+the generated adapter path changes, the successor can look up the prior
+binding's held offer through the original adapter. The node checks its
+digest before and after the call and at settlement. A missing or changed
+adapter leaves the claim held. Before replacing the policy the node saves
+a digest of the old grant, new policy and unchanged recipient in the
+private profile. If the owner stops before binding, an identical retry
+can verify the switch. Publishing the next grant invalidates the digest.
+Lookup permission ends with the bound successor run. The stored grant
+format stays unchanged.
+
 The optional `trusted_habit_root` authorizes evaluation of the existing
 Habit collection by its exact 64-character lowercase hex handle. Only set it
 when the operator grants this node process authority to execute conditions
@@ -517,8 +541,13 @@ It re-exports the `erlkonig-crown` geometry shared with iOS. `erlkonig-mac` (the
 `erlkonig-linux` (the Linux tray and status window) are the platform binaries;
 both are installed as the `erlkonig` command. `faculties`, `trible` and
 `triblespace-net` are linked libraries, not launched commands. The node's
-single sync owner provides its durable Peer and enabled maintenance. With
-sync paused, maintenance is local-only and starts no acquisition networking.
+single sync owner provides its durable Peer. Enabled maintenance runs on a
+session-owned thread with its own local pile handle, so a long encoding or
+catch-up pass cannot occupy the sync, health or telemetry loop. The sync owner
+supplies the latest discovered targets; it stops and joins the worker before
+closing the session. Maintenance does not start another endpoint: sync supplies
+missing source payloads, and local maintenance retries when its inputs change.
+With sync paused, maintenance is local-only and starts no acquisition networking.
 An explicit workspace Faculty operation may acquire exact missing payloads,
 independently of background sync and maintenance settings. Each used workspace
 retains one lazy, non-serving client: resident operations start no endpoint;
@@ -546,16 +575,18 @@ at the store snapshot boundary; there is no separate held-walker worker.
 The daemon records its actual local bound addresses on startup/rebinding,
 normalizing wildcard sockets to loopback and superseding stale hints. As in the
 native CLI, its last addresses remain soft hints after shutdown, not a liveness
-promise. The in-process resource
-guard pauses services at 48 GiB process physical footprint on macOS (RSS elsewhere)
-or below 20% kernel memory headroom
-(`kern.memorystatus_level` on macOS, not the separate `memory_pressure`
-estimate). The UI remains responsive; service threads use Darwin background
-priority. Stopped services retain their initiating stop reason separately from
-session/cleanup errors; the local MCP stays available. After recovery, choose
-**Retry services** in the crown or call `config_retry_services`. This requests
-one fresh resource-guarded attempt with unchanged settings, after the previous
-owner has fully joined; it does not restart a live owner or retry automatically.
+promise. The in-process guard pauses sync and maintenance at a 48 GiB
+process footprint. Linux counts anonymous, shared and swapped pages. It ignores
+host-wide memory headroom and automatically retries a footprint stop after the
+worker has joined cleanly and the footprint falls below the limit. A failed
+cleanup still needs explicit recovery. On macOS, the guard checks physical
+footprint and also pauses below 20% kernel memory headroom
+(`kern.memorystatus_level`). Service threads use Darwin background priority.
+
+The local MCP stays available. Stopped services retain their initiating reason
+separately from session and cleanup errors. After recovery, choose **Retry
+services** in the crown or call `config_retry_services` for one guarded
+attempt with unchanged settings. A retry never replaces a live owner.
 `config_inspect.runtime` reports starting/running/stopping/stopped/disabled,
 the stop reason and whether a session failed, not raw errors that can contain
 paths or capability handles. A queued retry is not a running

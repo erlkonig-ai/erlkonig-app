@@ -290,6 +290,14 @@ fn quit_stops_accepting_and_bounds_a_stalled_http_body() {
 }
 
 fn wait_for(app: &Runtime, predicate: impl Fn(&erlkonig_core::status::Status) -> bool) {
+    wait_for_stage(app, "runtime condition", predicate);
+}
+
+fn wait_for_stage(
+    app: &Runtime,
+    stage: &str,
+    predicate: impl Fn(&erlkonig_core::status::Status) -> bool,
+) {
     let began = Instant::now();
     loop {
         let status = app.status();
@@ -298,7 +306,7 @@ fn wait_for(app: &Runtime, predicate: impl Fn(&erlkonig_core::status::Status) ->
         }
         assert!(
             began.elapsed() < Duration::from_secs(15),
-            "timed out: {status:?}"
+            "timed out waiting for {stage}: {status:?}"
         );
         thread::sleep(Duration::from_millis(25));
     }
@@ -306,7 +314,13 @@ fn wait_for(app: &Runtime, predicate: impl Fn(&erlkonig_core::status::Status) ->
 
 #[test]
 fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_own_only() {
-    use triblespace::core::{collection::CollectionStoreExt, metadata, signing_key_file};
+    use triblespace::core::{
+        collection::{
+            CollectionSnapshotExt, CollectionStoreExt,
+            succinctarchive_union::{read_attached, simple_to_succinct},
+        },
+        metadata, signing_key_file,
+    };
     use triblespace::prelude::*;
     let (_dir, layout) = switched_fixture();
     let mut app = Runtime::start(&layout).unwrap();
@@ -319,10 +333,14 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
         },
     )
     .unwrap();
-    wait_for(&app, |s| {
-        s.node.sync_running && s.node.maintenance_running && s.maintenance_targets > 0
+    wait_for_stage(&app, "idle services to start", |s| {
+        s.node.sync_running && s.node.maintenance_running
     });
     let before = app.status();
+    assert_eq!(
+        before.maintenance_targets, 0,
+        "local control roots alone do not declare maintenance demand"
+    );
     assert_eq!(before.sync_collections, 0, "local control roots do not require remote selection");
     assert!(!before.node.bound_sockets.is_empty());
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -342,7 +360,11 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
     let revision = app.create_workspace(&view, "First bundle").unwrap();
     let workspace = app.config().unwrap().workspace(revision).unwrap().unwrap();
     let expected_selections = before.sync_collections + workspace.routes.len();
-    wait_for(&app, |s| s.sync_collections == expected_selections);
+    wait_for_stage(
+        &app,
+        &format!("workspace selection = {expected_selections} with maintenance targets > 0"),
+        |s| s.sync_collections == expected_selections && s.maintenance_targets > 0,
+    );
     assert_eq!(
         app.status().node.sessions_started,
         1,
@@ -373,7 +395,53 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
             entity! {metadata::name:"concurrent external writer"},
         )
         .unwrap();
-    wait_for(&app, |s| s.maintenance_targets > maintenance_before);
+    // Discovery lists durable ATTACH records, not descriptor-only declarations.
+    // Bootstrap the first attachment, then leave the next leaf to the node.
+    let index = external.attach(root, simple_to_succinct()).unwrap();
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(external.ensure_attached(index, &signer))
+            .unwrap();
+    }
+    let new_leaf = genid();
+    external
+        .commit(
+            root,
+            &signer,
+            entity! { &new_leaf @ metadata::name: "leaf for the running node to index" },
+        )
+        .unwrap();
+    external.flush().unwrap();
+    wait_for_stage(
+        &app,
+        &format!("external attachment discovery: maintenance targets > {maintenance_before}"),
+        |s| s.maintenance_targets > maintenance_before,
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        // snapshot() refreshes the independent reader. These stored-only reads
+        // cannot build or publish the attachment whose progress we observe.
+        let snapshot = external.snapshot().unwrap();
+        let attached = snapshot.attached(index).unwrap();
+        let read = read_attached(&attached).unwrap();
+        let new_leaf_visible = exists!(pattern!(read.value(), [
+            { new_leaf.id @ metadata::name: _?name }
+        ]));
+        if read.unread().is_empty() && new_leaf_visible {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node did not cover the new external leaf: unread={}, visible={new_leaf_visible}, status={:?}",
+            read.unread().len(),
+            app.status()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     assert_eq!(app.status().sync_collections, prior, "new admitted records do not auto-select peering");
     // An explicit native selection outside any bundle is respected.
     use triblespace::core::collection::selection;
@@ -381,7 +449,11 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
         faculties::collection_names::private_policy(signer.verifying_key())).unwrap();
     selection::write_sync_selection(&mut external, config, &signer, root.handle(), true).unwrap();
     external.flush().unwrap();
-    wait_for(&app, |s| s.sync_collections > prior);
+    wait_for_stage(
+        &app,
+        &format!("external native selection: sync collections > {prior}"),
+        |s| s.sync_collections > prior,
+    );
     // Explicit bundle consent additionally selects known C before recipient-
     // local evidence arrives; native authority still excludes it from upkeep.
     let stranger = ed25519_dalek::SigningKey::from_bytes(&[79; 32]);
@@ -392,7 +464,14 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
     enrolled.routes.insert(erlkonig_core::workspace::roles()[0].0, pending.handle());
     let view = app.config().unwrap();
     app.put_workspace(&view, &enrolled).unwrap();
-    wait_for(&app, |s| s.sync_collections > before_pending.sync_collections);
+    wait_for_stage(
+        &app,
+        &format!(
+            "pending bundle enrollment: sync collections > {}",
+            before_pending.sync_collections
+        ),
+        |s| s.sync_collections > before_pending.sync_collections,
+    );
     external.refresh().unwrap();
     let upkeep = erlkonig_core::workspace::AllAccessible::discover(
         &external.snapshot().unwrap(), signer.verifying_key(), [pending.handle()],
@@ -627,4 +706,243 @@ fn force_quit_releases_listener_and_owner_lock() {
     drop(TcpListener::bind(url.strip_prefix("http://").unwrap().trim_end_matches('/')).unwrap());
     let mut restarted = Runtime::start(&layout).unwrap();
     restarted.finish().unwrap();
+}
+
+mod rules {
+    //! The node evaluates rules routed by its workspaces, model-free, over a
+    //! temporary pile. Rules and inputs use fresh opaque test ids.
+    use super::*;
+    use triblespace::core::collection::{
+        Collection, CollectionHandle, CollectionSnapshotExt, CollectionStoreExt,
+    };
+    use triblespace::core::reactive::{collection::schema as reading, schema as rule};
+    use triblespace::core::repo::pile::Pile;
+    use triblespace::core::repo::{SnapshotSource, StorageFlush};
+    use triblespace::core::trible::Trible;
+    use triblespace::core::{metadata, signing_key_file};
+    use triblespace::prelude::*;
+
+    type Root = Collection<blobencodings::SimpleArchive>;
+
+    fn link(facts: &mut TribleSet, e: Id, a: Id, v: Id) {
+        let v: Inline<inlineencodings::GenId> = v.to_inline();
+        facts.insert(&Trible::force(&e, &a, &v));
+    }
+
+    fn clause(facts: &mut TribleSet, revision: Id, relation: Id, s: Id, p: Id, o: Id) {
+        let c = *genid();
+        link(facts, revision, relation, c);
+        link(facts, c, rule::subject.id(), s);
+        link(facts, c, rule::predicate.id(), p);
+        link(facts, c, rule::object.id(), o);
+    }
+
+    fn program(
+        revision: Id,
+        matches: (Id, Id, Id),
+        core: Option<(Id, Id, Id)>,
+        emits: (Id, Id, Id),
+    ) -> TribleSet {
+        let mut facts = TribleSet::new();
+        link(&mut facts, revision, rule::operation.id(), rule::POSITIVE);
+        clause(
+            &mut facts,
+            revision,
+            rule::matches.id(),
+            matches.0,
+            matches.1,
+            matches.2,
+        );
+        if let Some((s, p, o)) = core {
+            clause(&mut facts, revision, rule::core.id(), s, p, o);
+        }
+        clause(
+            &mut facts,
+            revision,
+            rule::emits.id(),
+            emits.0,
+            emits.1,
+            emits.2,
+        );
+        facts
+    }
+
+    fn select(revisions: &[Id], supersedes: &[Id]) -> Fragment {
+        entity! { _ @
+            reading::reading_of: faculties::schemas::rules::ENVIRONMENT_ANCHOR,
+            reading::selects*: revisions.iter().copied(),
+            metadata::supersedes*: supersedes.iter().copied(),
+        }
+    }
+
+    fn has(external: &mut Pile, root: Root, e: Id, a: Id, v: Id) -> bool {
+        external.refresh().unwrap();
+        let facts: TribleSet = external
+            .snapshot()
+            .unwrap()
+            .collection(root)
+            .unwrap()
+            .view()
+            .unwrap();
+        let mut probe = TribleSet::new();
+        link(&mut probe, e, a, v);
+        probe.difference(&facts).is_empty()
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool) {
+        let began = Instant::now();
+        while !predicate() {
+            assert!(began.elapsed() < Duration::from_secs(15), "timed out");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn start(layout: &Layout, sync_enabled: bool, maintenance_enabled: bool) -> Runtime {
+        let app = Runtime::start(layout).unwrap();
+        app.put_settings(
+            &app.config().unwrap(),
+            &NodeSettings {
+                mcp_port: 0,
+                sync_enabled,
+                maintenance_enabled,
+            },
+        )
+        .unwrap();
+        app
+    }
+
+    fn rules_root(app: &Runtime) -> CollectionHandle {
+        let view = app.config().unwrap();
+        let revision = view.workspace_ids().unwrap()[0];
+        view.workspace(revision).unwrap().unwrap().routes
+            [&faculties::schemas::rules::DEFAULT_SCOPE_ID]
+    }
+
+    #[test]
+    fn workspace_rules_run_in_the_node_session_catch_up_after_restart_and_stop_promptly() {
+        let (_dir, layout) = fixture();
+        // Maintenance off: routed rules are not evaluated.
+        let mut app = start(&layout, false, false);
+        app.create_workspace(&app.config().unwrap(), "Rules").unwrap();
+        let handle = rules_root(&app);
+        let signer = signing_key_file::load_existing(&layout.default_key()).unwrap();
+        let mut external =
+            faculties::storage::open_pile_strict_as(&layout.default_pile(), signer.verifying_key())
+                .unwrap();
+        let root: Root = Collection::open(&external.snapshot().unwrap(), handle).unwrap();
+        let (input, output) = (*genid(), *genid());
+        let (revision, x, y) = (*genid(), *genid(), *genid());
+        external
+            .commit(
+                root,
+                &signer,
+                program(revision, (x, input, y), None, (x, output, y)).into(),
+            )
+            .unwrap();
+        let first = select(&[revision], &[]);
+        let first_id = first.root().unwrap();
+        external.commit(root, &signer, first).unwrap();
+        let (x1, x2, y1) = (*genid(), *genid(), *genid());
+        let mut fact = TribleSet::new();
+        link(&mut fact, x1, input, y1);
+        external.commit(root, &signer, fact.into()).unwrap();
+        external.flush().unwrap();
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(
+            (app.status().rule_roots, app.status().rule_publications),
+            (0, 0)
+        );
+        assert!(!has(&mut external, root, x1, output, y1));
+        app.finish().unwrap();
+
+        // Maintenance on: new input concludes, through the ordinary session.
+        let mut app = start(&layout, false, true);
+        wait_for(&app, |s| s.rule_roots == 1 && s.rule_publications >= 1);
+        assert!(has(&mut external, root, x1, output, y1));
+        let status = app.status();
+        assert!(status.rules_problem.is_none(), "{status:?}");
+        // Quiet input: several session rounds publish nothing more.
+        let published = status.rule_publications;
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(app.status().rule_publications, published);
+        app.finish().unwrap();
+
+        // Input arriving while stopped is evaluated by the next session.
+        let mut fact = TribleSet::new();
+        link(&mut fact, x2, input, y1);
+        external.commit(root, &signer, fact.into()).unwrap();
+        external.flush().unwrap();
+        let mut app = start(&layout, false, true);
+        wait_until(|| has(&mut external, root, x2, output, y1));
+        wait_for(&app, |s| s.rule_publications >= 1);
+
+        // A self-producing rule keeps publishing in bounded rounds, and the
+        // owned evaluator settles with the session: finish joins promptly and
+        // releases the data directory to the next owner.
+        let (next, prev, chained) = (*genid(), *genid(), *genid());
+        let (a, b, c) = (*genid(), *genid(), *genid());
+        external
+            .commit(
+                root,
+                &signer,
+                program(chained, (a, next, b), Some((c, prev, b)), (b, next, c)).into(),
+            )
+            .unwrap();
+        external
+            .commit(root, &signer, select(&[revision, chained], &[first_id]))
+            .unwrap();
+        let mut seed = TribleSet::new();
+        link(&mut seed, *genid(), next, *genid());
+        external.commit(root, &signer, seed.into()).unwrap();
+        external.flush().unwrap();
+        let before = app.status().rule_publications;
+        wait_for(&app, |s| s.rule_publications >= before + 3);
+        assert!(app.status().rules_problem.is_none());
+        let began = Instant::now();
+        app.finish().unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
+        Runtime::start(&layout).unwrap().finish().unwrap();
+        external.close().unwrap();
+    }
+
+    #[test]
+    fn workspace_rules_run_on_shared_pile_worker_when_sync_and_maintenance_are_enabled() {
+        let (_dir, layout) = fixture();
+        let mut app = start(&layout, true, true);
+        app.create_workspace(&app.config().unwrap(), "Sync Rules")
+            .unwrap();
+        let handle = rules_root(&app);
+        let signer = signing_key_file::load_existing(&layout.default_key()).unwrap();
+        let mut external =
+            faculties::storage::open_pile_strict_as(&layout.default_pile(), signer.verifying_key())
+                .unwrap();
+        let root: Root = Collection::open(&external.snapshot().unwrap(), handle).unwrap();
+        let (input, output) = (*genid(), *genid());
+        let (revision, x, y) = (*genid(), *genid(), *genid());
+        external
+            .commit(
+                root,
+                &signer,
+                program(revision, (x, input, y), None, (x, output, y)).into(),
+            )
+            .unwrap();
+        external
+            .commit(root, &signer, select(&[revision], &[]))
+            .unwrap();
+        let (x1, y1) = (*genid(), *genid());
+        let mut fact = TribleSet::new();
+        link(&mut fact, x1, input, y1);
+        external.commit(root, &signer, fact.into()).unwrap();
+        external.flush().unwrap();
+
+        wait_for(&app, |s| s.rule_roots == 1 && s.rule_publications >= 1);
+        assert!(has(&mut external, root, x1, output, y1));
+        assert!(app.status().rules_problem.is_none(), "{:?}", app.status());
+        app.finish().unwrap();
+        external.close().unwrap();
+    }
 }

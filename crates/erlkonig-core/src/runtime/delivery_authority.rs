@@ -10,7 +10,9 @@
 use anyhow::{Context, Result, ensure};
 use faculties::mcp::delivery::{Binding, DeliveryAuthority, DeliveryRefused};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use super::delivery_policy::Provisioned;
 use triblespace::core::id::Id;
 use zeroize::Zeroizing;
 
@@ -33,13 +35,18 @@ impl From<DeliveryIdentity> for Binding {
 /// workspace route table or substitute the currently selected workspace.
 pub(super) struct NodeDeliveryAuthority {
     launch: Source,
-    binding: crate::config::NodeBinding,
+    // Only the backing session is shared. Each open pins its own current
+    // workspace after checking that binding's grant and receipt root.
+    storage: faculties::storage::Storage,
+    signer: ed25519_dalek::VerifyingKey,
     node: super::SharedNode,
+    /// What selects a profile the node parents.
+    parented: Arc<super::parented_runs::ParentedRuns>,
 }
 
 pub(super) enum Source {
     Injected(std::sync::Arc<LaunchDeliveryAuthority>),
-    Provisioned(Vec<std::sync::Arc<super::delivery_policy::Provisioned>>),
+    Provisioned(Mutex<Vec<Arc<Provisioned>>>),
 }
 
 impl NodeDeliveryAuthority {
@@ -47,12 +54,99 @@ impl NodeDeliveryAuthority {
         launch: Source,
         binding: crate::config::NodeBinding,
         node: super::SharedNode,
-    ) -> Self {
-        Self {
+        parented: Arc<super::parented_runs::ParentedRuns>,
+    ) -> Result<Self> {
+        // Content is signed by the retained legacy key; a miss asks this
+        // pile's owner, never a daemon endpoint of its own.
+        let storage = faculties::storage::Storage::shared(
+            binding.pile.clone(),
+            Some(binding.content_key()?),
+        );
+        Self::with_storage(launch, binding, storage, node, parented)
+    }
+
+    pub(super) fn with_storage(
+        launch: Source,
+        binding: crate::config::NodeBinding,
+        storage: faculties::storage::Storage,
+        node: super::SharedNode,
+        parented: Arc<super::parented_runs::ParentedRuns>,
+    ) -> Result<Self> {
+        let signer = ed25519_dalek::VerifyingKey::from_bytes(&binding.signer)?;
+        Ok(Self {
             launch,
-            binding,
+            storage,
+            signer,
             node,
+            parented,
+        })
+    }
+
+    /// The profile and HTTP workers must both have joined before this call.
+    pub(super) fn close(&self) -> Result<()> {
+        self.storage.close()
+    }
+
+    /// The binding `policy` selects for dispatch, if any: its current
+    /// grant, and for a profile the node parents only while the run it
+    /// names is committed in this process and holds custody.
+    pub(super) fn selected(&self, policy: &Provisioned) -> Result<Option<DeliveryIdentity>> {
+        self.parented.selects(policy)
+    }
+
+    /// Only the run that replaced this exact grant may look up its offers.
+    pub(super) fn rotation(
+        &self,
+        policy: &Provisioned,
+        binding: &Binding,
+    ) -> Result<Option<super::parented_runs::Rotation>> {
+        if !policy.parented {
+            return Ok(None);
         }
+        let name = policy
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("missing parented profile name")?;
+        let issued = self.parented.issued()?;
+        let Some(issued) = issued.get(name) else {
+            return Ok(None);
+        };
+        Ok(issued
+            .rotation
+            .as_ref()
+            .filter(|old| {
+                old.policy == policy.digest
+                    && Some(issued.run) == binding.run
+                    && Some(old.binding.id) == issued.predecessor
+                    && old.binding.id != binding.id
+            })
+            .cloned())
+    }
+
+    pub(super) fn refresh_profiles(&self, policies: Vec<Arc<Provisioned>>) {
+        if let Source::Provisioned(snapshot) = &self.launch {
+            *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = policies;
+        }
+    }
+
+    fn profile(&self, binding: &Binding) -> Option<Arc<Provisioned>> {
+        let Source::Provisioned(snapshot) = &self.launch else {
+            return None;
+        };
+        snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|p| p.persona == binding.persona && p.workspace == binding.workspace)
+            .cloned()
+    }
+
+    pub(super) fn authorizes(&self, policy: &Provisioned, binding: &Binding) -> Result<bool> {
+        Ok(self.profile(binding).as_deref() == Some(policy)
+            && self
+                .selected(policy)?
+                .is_some_and(|identity| Binding::from(identity) == *binding))
     }
 }
 
@@ -65,7 +159,8 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
             Source::Provisioned(policies) => {
                 // A missing or unreadable local grant revokes that recipient.
                 // A corrupt peer policy must not revoke a healthy credential.
-                let mut matching = policies
+                let snapshot = policies.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut matching = snapshot
                     .iter()
                     .filter(|p| p.adapter.is_none())
                     .filter_map(|p| p.resolve(credential).ok().flatten());
@@ -80,12 +175,7 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
     }
 
     fn scope(&self, binding: &Binding) -> Option<faculties::mcp::delivery::DeliveryScope> {
-        let Source::Provisioned(policies) = &self.launch else {
-            return None;
-        };
-        let p = policies
-            .iter()
-            .find(|p| p.persona == binding.persona && p.workspace == binding.workspace)?;
+        let p = self.profile(binding)?;
         Some(faculties::mcp::delivery::DeliveryScope {
             owner_dir: p.owner_dir.clone(),
             habit_root: p
@@ -96,14 +186,10 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
 
     fn open(&self, binding: &Binding) -> Result<faculties::orient::Orient> {
         let policy = match &self.launch {
-            Source::Provisioned(policies) => {
-                let p = policies
-                    .iter()
-                    .find(|p| p.persona == binding.persona && p.workspace == binding.workspace)
-                    .context("unknown delivery profile")?;
+            Source::Provisioned(_) => {
+                let p = self.profile(binding).context("unknown delivery profile")?;
                 ensure!(
-                    p.current()?
-                        .is_some_and(|identity| Binding::from(identity) == *binding),
+                    self.authorizes(&p, binding)?,
                     "delivery binding is no longer authorized"
                 );
                 Some(p)
@@ -146,19 +232,14 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
                 );
             }
         }
-        let signer = ed25519_dalek::VerifyingKey::from_bytes(&self.binding.signer)?;
-        let storage = faculties::storage::Storage::shared(
-            self.binding.pile.clone(),
-            Some(self.binding.content_key()?),
-        )
-        .with_workspace(
+        let storage = self.storage.clone().with_workspace(
             faculties::workspace::Workspace {
                 id: workspace.id,
                 anchor: workspace.anchor,
                 label: workspace.label,
                 routes: workspace.routes,
             },
-            signer,
+            self.signer,
         );
         Ok(faculties::orient::Orient::with_storage(storage))
     }

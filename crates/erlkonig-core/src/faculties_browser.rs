@@ -1,12 +1,33 @@
 //! The viewer borrows the application's already-loaded NodeStore.
 //! No path-based open, signer reload, peer, or independent storage lifetime.
 use anyhow::{Result, bail};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}, TryLockError};
 use std::time::Duration;
-use triblespace::core::repo::pile::{Pile, PileSnapshot};
-use triblespace::core::repo::{SnapshotSource, StoreChanges, StoreSnapshot};
+use triblespace::core::capability::QuorumOutcome;
 use triblespace::core::collection::observed_store::DependencyTracker;
+use triblespace::core::collection::{
+    ACTION_READ, ACTION_WRITE, collection_action_is_admitted_by_descriptor,
+};
+use triblespace::core::id::Id;
+use triblespace::core::repo::pile::{Pile, PileSnapshot};
+use triblespace::core::repo::{
+    BlobStoreGet, CapabilityProofRead, ObservedStore, SnapshotSource, StoreChanges, StoreSnapshot,
+};
+use triblespace::core::trible::TribleSet;
+use triblespace::prelude::blobencodings::SimpleArchive;
 use crate::{node_store::ConfigView, runtime::SharedNode, workspace::Workspace};
+
+/// Read-only per-workspace summary of configured collections and this node's
+/// locally provable READ/WRITE admission. Unresident descriptors or missing
+/// capability definitions are counted honestly as `unknown`, never denied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceAccess {
+    pub collections: usize,
+    pub readable: usize,
+    pub writable: usize,
+    pub unknown: usize,
+}
 
 #[derive(Clone)]
 pub struct ViewerNode {
@@ -130,6 +151,76 @@ impl ViewerNode {
 
     pub fn config(&self, cancelled: impl Fn() -> bool) -> Result<ConfigView> {
         self.with_node(cancelled, |node| node.config())
+    }
+
+    /// Check this node's locally provable READ/WRITE admission across each
+    /// workspace's configured collections from one pile snapshot, recording
+    /// every descriptor and capability-proof dependency in `tracker` so live
+    /// sync arrivals refresh the workspace table automatically.
+    pub fn workspace_access(
+        &self,
+        workspaces: &[Workspace],
+        tracker: &DependencyTracker,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<BTreeMap<Id, WorkspaceAccess>> {
+        self.with_node(cancelled, |node| {
+            let snapshot = node.pile.snapshot()?;
+            let subject = node.signer.verifying_key();
+            let observed = ObservedStore::with_tracker(snapshot, tracker.clone());
+            tracker.lock().unwrap_or_else(|e| e.into_inner()).capability_proofs = true;
+            let proofs: Vec<_> = observed
+                .proofs()?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut out = BTreeMap::new();
+            for workspace in workspaces {
+                let mut summary = WorkspaceAccess {
+                    collections: workspace.routes.len(),
+                    readable: 0,
+                    writable: 0,
+                    unknown: 0,
+                };
+                for handle in workspace.routes.values() {
+                    let Ok(facts) = observed.get::<TribleSet, SimpleArchive>(*handle) else {
+                        summary.unknown += 1;
+                        continue;
+                    };
+                    let read = collection_action_is_admitted_by_descriptor(
+                        &observed,
+                        *handle,
+                        &facts,
+                        None,
+                        ACTION_READ,
+                        subject,
+                        &proofs,
+                    );
+                    let write = collection_action_is_admitted_by_descriptor(
+                        &observed,
+                        *handle,
+                        &facts,
+                        None,
+                        ACTION_WRITE,
+                        subject,
+                        &proofs,
+                    );
+                    let mut coll_unknown = false;
+                    match read {
+                        QuorumOutcome::Met => summary.readable += 1,
+                        QuorumOutcome::Undefined(_) => coll_unknown = true,
+                        QuorumOutcome::Unmet => {}
+                    }
+                    match write {
+                        QuorumOutcome::Met => summary.writable += 1,
+                        QuorumOutcome::Undefined(_) => coll_unknown = true,
+                        QuorumOutcome::Unmet => {}
+                    }
+                    if coll_unknown {
+                        summary.unknown += 1;
+                    }
+                }
+                out.insert(workspace.id, summary);
+            }
+            Ok(out)
+        })
     }
 
     /// The full selected value, not just its id, must still be current while
@@ -299,5 +390,92 @@ mod tests {
         let node = guard.as_mut().unwrap();
         assert!(node.config().unwrap().workspace(first).unwrap().is_some());
         guard.take().unwrap().close().unwrap();
+    }
+
+    #[test]
+    fn workspace_access_reports_admitted_denied_and_unknown_descriptors() {
+        use ed25519_dalek::SigningKey;
+        use triblespace::core::collection::{
+            AdmissionPolicy, CollectionHandle, CollectionPolicy, CollectionStoreExt,
+        };
+        use triblespace::core::id::fucid;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = Bootstrap::new(dir.path());
+        let signer = init::prepare(&bootstrap).unwrap();
+        let mut node = NodeStore::open(&bootstrap.pile, signer).unwrap();
+
+        let own_key = node.signer.verifying_key();
+        let other_key = SigningKey::from_bytes(&[7u8; 32]).verifying_key();
+
+        // 1. Admitted RW collection (our own key is direct root).
+        let own_coll = node
+            .pile
+            .collection(
+                "own-rw",
+                CollectionPolicy::new(
+                    AdmissionPolicy::direct(own_key),
+                    AdmissionPolicy::direct(own_key),
+                ),
+            )
+            .unwrap()
+            .handle();
+        // 2. Read-only collection (open READ, foreign WRITE).
+        let ro_coll = node
+            .pile
+            .collection(
+                "ro",
+                CollectionPolicy::new(
+                    AdmissionPolicy::Open,
+                    AdmissionPolicy::direct(other_key),
+                ),
+            )
+            .unwrap()
+            .handle();
+        // 3. Unadmitted collection (foreign READ & WRITE).
+        let foreign_coll = node
+            .pile
+            .collection(
+                "foreign",
+                CollectionPolicy::new(
+                    AdmissionPolicy::direct(other_key),
+                    AdmissionPolicy::direct(other_key),
+                ),
+            )
+            .unwrap()
+            .handle();
+        // 4. Missing descriptor blob -> must report as unknown, never denied.
+        let missing_coll = CollectionHandle::new([0xABu8; 32]);
+
+        let mut workspace = Workspace::new("Mixed access");
+        workspace.routes.insert(fucid().forget(), own_coll);
+        workspace.routes.insert(fucid().forget(), ro_coll);
+        workspace.routes.insert(fucid().forget(), foreign_coll);
+        workspace.routes.insert(fucid().forget(), missing_coll);
+
+        let shared = Arc::new(Mutex::new(Some(node)));
+        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
+        let reader = ViewerNode {
+            node: shared.clone(),
+            shutdown: receiver,
+            interests: Default::default(),
+        };
+        let tracker = DependencyTracker::default();
+        let map = reader
+            .workspace_access(&[workspace.clone()], &tracker, || false)
+            .unwrap();
+        let summary = map[&workspace.id];
+        assert_eq!(
+            summary,
+            WorkspaceAccess {
+                collections: 4,
+                readable: 2,
+                writable: 1,
+                unknown: 1,
+            }
+        );
+        assert!(tracker.lock().unwrap().capability_proofs);
+        drop(reader);
+        shared.lock().unwrap().take().unwrap().close().unwrap();
     }
 }

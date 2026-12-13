@@ -1,0 +1,288 @@
+//! A placement read that cannot see all of Spawn is an incomplete
+//! observation. It says nothing about who is placed here, so the children
+//! the node is running stay as they are. A known loss of authority still
+//! fences them.
+use super::*;
+#[cfg(feature = "embedded-drive")]
+use crate::runtime::placement::embedded;
+use crate::runtime::placement::{hosted::Children, observe};
+use faculties::relations::ProfileInput;
+use faculties::storage::IncompleteAttachedRead;
+use triblespace::core::blob::encodings::UnknownBlob;
+use triblespace::core::repo::memoryrepo::MemoryRepo;
+use triblespace::core::repo::{BlobStoreList, BlobStorePut};
+
+const NAME: &str = "fixture-hosted";
+
+/// A hosted provider stands behind every placement here, so a placed zooid
+/// meets the live fixture child (busy) instead of a launcher.
+fn hosted_scratch(directory: &Path) -> Result<Scratch> {
+    let (layout, signer) = scratch_identity(&directory.join("node"))?;
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let mut fixture = Scratch::configure(
+        layout,
+        signer,
+        policy,
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+    fixture.provision.provider = Provider::Claude;
+    fixture.provision.launch.claude = "/bin/false".into();
+    Ok(fixture)
+}
+
+fn parent_of(fixture: &Scratch, spawn: &Spawn) -> Spawn {
+    Spawn::new(
+        spawn.storage().clone(),
+        LaunchConfig {
+            parent_owned: true,
+            ..fixture.provision.launch.clone()
+        },
+    )
+    .with_launcher(fixture.launcher.clone())
+}
+
+fn spawn_scope(
+    storage: &Storage,
+) -> Result<
+    triblespace::core::collection::Collection<
+        triblespace::core::blob::encodings::simplearchive::SimpleArchive,
+    >,
+> {
+    storage.with_pile(|pile, signer| {
+        storage.open_collection_local(pile, schema::DEFAULT_SCOPE_ID, signer.verifying_key())
+    })
+}
+
+fn stranded_facts() -> Result<Fragment> {
+    let (late, _, _) = person_fragment(
+        genid().id,
+        ProfileInput {
+            label: "fixture-late".into(),
+            ..Default::default()
+        },
+    )?;
+    Ok(late)
+}
+
+/// A Spawn commit arrives ahead of its bytes, and the views are maintained
+/// past it, as other traffic does on a host: reads now select a foundation
+/// they cannot read.
+fn strand(storage: &Storage, late: &Fragment) -> Result<()> {
+    let source = spawn_scope(storage)?;
+    let upkeep = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    storage.with_pile(|pile, signer| {
+        let arriving = MemoryRepo::default().commit(source, signer, late.clone())?;
+        pile.insert(CollectionRecord::Commit(arriving))?;
+        upkeep.block_on(faculties::storage::ensure_downstream(pile, source, signer))?;
+        Ok(())
+    })
+}
+
+/// The stranded commit's bytes arrive, as a sync would bring them, and the
+/// views are maintained past them again.
+fn bytes_arrive(storage: &Storage, late: &Fragment) -> Result<()> {
+    let source = spawn_scope(storage)?;
+    let upkeep = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    storage.with_pile(|pile, signer| {
+        let mut elsewhere = MemoryRepo::default();
+        elsewhere.commit(source, signer, late.clone())?;
+        let carried = elsewhere.snapshot()?;
+        for blob in carried.blobs() {
+            let handle = blob?.handle;
+            pile.put::<UnknownBlob, _>(carried.get::<triblespace::core::blob::Bytes, _>(handle)?)?;
+        }
+        upkeep.block_on(faculties::storage::ensure_downstream(pile, source, signer))?;
+        Ok(())
+    })
+}
+
+fn owner(fixture: &Scratch) -> Result<std::fs::File> {
+    Ok(std::fs::File::create(
+        fixture.layout.dir.join(".fixture-hosted.owner"),
+    )?)
+}
+
+/// One pass of the placement loop over `children`, with what `run` hands
+/// `observe`: this node's key as the host, an unset stop, and, where the
+/// node embeds Drive, its (here empty) residents.
+fn one_pass(
+    fixture: &Scratch,
+    spawn: &Spawn,
+    parent: &Spawn,
+    children: &mut Children,
+) -> Result<()> {
+    let (_stop_sender, stop) = watch::channel(false);
+    let state = Arc::new(Mutex::new(Status::default()));
+    #[cfg(feature = "embedded-drive")]
+    let mut residents = embedded::Residents::new(Default::default());
+    observe(
+        spawn,
+        &fixture.provision,
+        fixture.signer.verifying_key().to_inline(),
+        &stop,
+        &state,
+        (parent, children),
+        #[cfg(feature = "embedded-drive")]
+        &mut residents,
+    )
+}
+
+fn incomplete(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<IncompleteAttachedRead>().is_some())
+}
+
+#[test]
+fn an_unreadable_spawn_foundation_leaves_running_children_running() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_scratch(directory.path())?;
+    let spawn = fixture.fixture_spawn()?;
+    let parent = parent_of(&fixture, &spawn);
+    let declared = publish(&spawn, NAME, PlaceWish::Here)?;
+    let mut children = Children::default();
+    let release = children.fixture_live(
+        &declared.name,
+        genid().id,
+        declared.declaring.declaration,
+        owner(&fixture)?,
+    )?;
+
+    // A complete read: the zooid is placed here and its child runs on.
+    one_pass(&fixture, &spawn, &parent, &mut children)?;
+    assert_eq!(children.fixture_stopping(&declared.name), Some(false));
+
+    // An incomplete read: unknown, not "nobody is placed here".
+    let late = stranded_facts()?;
+    strand(spawn.storage(), &late)?;
+    let error = one_pass(&fixture, &spawn, &parent, &mut children)
+        .expect_err("a stranded Spawn foundation must make the placement read fail");
+    assert!(incomplete(&error), "{error:#}");
+    assert_eq!(
+        children.fixture_stopping(&declared.name),
+        Some(false),
+        "an incomplete placement read stopped a running child: {error:#}"
+    );
+
+    // Once the read is complete again it reconciles as usual: the zooid,
+    // now at rest, is no longer placed here, and its child is fenced.
+    bytes_arrive(spawn.storage(), &late)?;
+    one_pass(&fixture, &spawn, &parent, &mut children)?;
+    assert_eq!(children.fixture_stopping(&declared.name), Some(false));
+    spawn.despawn(&DespawnRequest {
+        name: declared.name.clone(),
+        persona: PUBLISHER.into(),
+        report: None,
+        reason: None,
+    })?;
+    one_pass(&fixture, &spawn, &parent, &mut children)?;
+    assert_eq!(children.fixture_stopping(&declared.name), Some(true));
+
+    drop(release);
+    drop(children);
+    spawn.storage().close()?;
+    Ok(())
+}
+
+#[test]
+fn losing_write_authority_still_fences_running_children() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut fixture = hosted_scratch(directory.path())?;
+    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let root = node.pile.collection(
+        "read-only archive",
+        CollectionPolicy::new(
+            AdmissionPolicy::Open,
+            AdmissionPolicy::direct(SigningKey::from_bytes(&[24; 32]).verifying_key()),
+        ),
+    )?;
+    let config = node.config()?;
+    let mut workspace = config.workspace(fixture.provision.workspace)?.unwrap();
+    workspace
+        .routes
+        .insert(blockdag::DEFAULT_SCOPE_ID, root.handle());
+    fixture.provision.workspace = node.put_workspace(&config, &workspace)?;
+    node.close()?;
+
+    let spawn = fixture.fixture_spawn()?;
+    let parent = parent_of(&fixture, &spawn);
+    let declared = publish(&spawn, NAME, PlaceWish::Here)?;
+    let mut children = Children::default();
+    let release = children.fixture_live(
+        &declared.name,
+        genid().id,
+        declared.declaring.declaration,
+        owner(&fixture)?,
+    )?;
+
+    let error = one_pass(&fixture, &spawn, &parent, &mut children)
+        .expect_err("a workspace without Archive WRITE must refuse placement");
+    assert!(format!("{error:#}").contains("Archive WRITE"), "{error:#}");
+    assert_eq!(children.fixture_stopping(&declared.name), Some(true));
+
+    drop(release);
+    drop(children);
+    spawn.storage().close()?;
+    Ok(())
+}
+
+#[test]
+fn a_binding_changed_under_the_same_id_still_fences_running_children() -> Result<()> {
+    use crate::node_schema as attrs;
+    use faculties::schemas::config::config;
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_scratch(directory.path())?;
+    let spawn = fixture.fixture_spawn()?;
+    let parent = parent_of(&fixture, &spawn);
+    let declared = publish(&spawn, NAME, PlaceWish::Here)?;
+    let mut children = Children::default();
+    let release = children.fixture_live(
+        &declared.name,
+        genid().id,
+        declared.declaring.declaration,
+        owner(&fixture)?,
+    )?;
+    one_pass(&fixture, &spawn, &parent, &mut children)?;
+    assert_eq!(children.fixture_stopping(&declared.name), Some(false));
+
+    // A same-ID annotation adds a route to the enrolled revision: the
+    // binding this executor's storage pinned is no longer the current one,
+    // so reading placement fails, and that failure is not an incomplete read.
+    let revision = fixture.provision.workspace;
+    let root = spawn_scope(spawn.storage())?.handle();
+    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let signer = node.signer.clone();
+    let settings = faculties::collection_names::open(
+        &mut node.pile,
+        faculties::schemas::config::DEFAULT_SCOPE_ID,
+        signer.verifying_key(),
+    )?;
+    node.pile.commit(
+        settings,
+        &signer,
+        entity! { ExclusiveId::force_ref(&revision) @ attrs::workspace_route*: entity! {
+            config::anchor: genid().id, config::selects: root,
+        } },
+    )?;
+    node.close()?;
+
+    let error = one_pass(&fixture, &spawn, &parent, &mut children)
+        .expect_err("a changed binding must refuse placement");
+    assert!(!incomplete(&error), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("changed or is unavailable"),
+        "{error:#}"
+    );
+    assert_eq!(children.fixture_stopping(&declared.name), Some(true));
+
+    drop(release);
+    drop(children);
+    spawn.storage().close()?;
+    Ok(())
+}

@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use trible::maintenance::{Driver, Event, SuccinctBackend, Target};
 use triblespace::core::{
+    budget::Budget,
     collection::CollectionHandle,
     id::{Id, genid},
     patch::{Entry, IdentitySchema, PATCH},
@@ -34,16 +35,31 @@ use triblespace::core::{
     signing_key_file,
 };
 use triblespace_net::peer::{Peer, PeerConfig};
-use triblespace_net::reconcile::{CLIMB_STEP_BYTES, Hydration, ReplicationMode, climb};
+use triblespace_net::reconcile::{CLIMB_STEP, Hydration, ReplicationMode, climb};
 
 mod placement;
 mod delivery_authority;
+mod hosted_mcp;
 mod codex_delivery;
 mod delivery_policy;
+mod delivery_profiles;
+mod parented_runs;
+#[cfg(target_os = "linux")]
+mod spawn_delivery;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
-pub(crate) use workspace_upkeep::register_workspace_targets;
+mod shared_pile;
+mod maintenance_worker;
+mod discovery;
+mod reporting;
+mod worker_stop;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod heap;
+use discovery::Discovery;
+#[cfg(test)]
+mod maintenance_tests;
+pub(crate) use workspace_upkeep::{register_workspace_targets, discover_workspace_targets};
 pub use placement::PlacementExecutor;
 #[cfg(feature = "embedded-drive")]
 pub use placement::embedded::{ResidentModel, ResidentSessions, ResidentStop};
@@ -56,8 +72,10 @@ pub struct Runtime {
     status: Arc<Mutex<Status>>,
     activity: ActiveWork,
     node: SharedNode,
+    shared_storage: faculties::storage::Storage,
+    hosted_mcp: Arc<hosted_mcp::HostedMcpAuthority>,
+    delivery: Arc<delivery_authority::NodeDeliveryAuthority>,
     stop: watch::Sender<bool>,
-    codex_stop: Option<faculties::orient::delivery::OwnerCancel>,
     #[cfg(feature = "embedded-drive")]
     resident_stops: placement::embedded::Stops,
     services: ServiceControl,
@@ -176,7 +194,7 @@ impl Runtime {
         control.progress("Opening local services…")?;
         let mut pile = Pile::open_as(&binding.pile, signer.verifying_key())
             .with_context(|| format!("open node pile {}", binding.pile.display()))?;
-        let replay = replay_local(&mut pile, CLIMB_STEP_BYTES, || !control.is_cancelled())
+        let replay = replay_local(&mut pile, CLIMB_STEP, || !control.is_cancelled())
             .map_err(|error| faculties::storage::pile_read_error(&binding.pile, error))
             .and_then(|_| control.check());
         if let Err(error) = replay {
@@ -193,43 +211,48 @@ impl Runtime {
                 SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
                 http::BearerToken::new(&token)?,
             );
-            let source = if let Some(authority) = control.delivery_authority() {
-                delivery_authority::Source::Injected(authority)
+            let injected = control.delivery_authority();
+            let provisioned = injected.is_none();
+            let (profiles, profile_problems) = if provisioned {
+                delivery_policy::Provisioned::discover(&layout.dir, binding.signer)
             } else {
-                delivery_authority::Source::Provisioned(
-                    delivery_policy::Provisioned::load_all(&layout.dir, binding.signer)?
-                        .into_iter()
-                        .map(Arc::new)
-                        .collect(),
-                )
+                (Vec::new(), Vec::new())
             };
-            let (has_channel, codex): (_, Vec<_>) = match &source {
-                delivery_authority::Source::Injected(_) => (true, Vec::new()),
-                delivery_authority::Source::Provisioned(policies) => (
-                    policies.iter().any(|p| p.adapter.is_none()),
-                    policies.iter().filter(|p| p.adapter.is_some()).cloned().collect(),
-                ),
+            let source = match injected {
+                Some(authority) => delivery_authority::Source::Injected(authority),
+                None => delivery_authority::Source::Provisioned(Mutex::new(
+                    profiles.into_iter().map(Arc::new).collect(),
+                )),
             };
-            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::new(
-                source,
-                binding.clone(),
-                node.clone(),
+            // The runs this process commits for the hosted children it parents:
+            // empty until placement commits one, so a grant a previous process
+            // left selects nothing before its recovery.
+            let parented = Arc::new(parented_runs::ParentedRuns::default());
+            // Content is signed by the retained legacy key; a miss asks this
+            // pile's owner (this process's sync owner, when it runs).
+            let shared_storage = faculties::storage::Storage::shared(
+                binding.pile.clone(),
+                Some(binding.content_key()?),
+            );
+            let hosted_mcp = Arc::new(hosted_mcp::HostedMcpAuthority::new(
+                layout.dir.join("hosted-mcp"),
             ));
-            let channel = has_channel.then(|| {
-                faculties::mcp::delivery::Delivery::new(
-                    authority.clone(),
-                    layout.dir.join("delivery-ledger"),
-                )
-            });
-            if let Some(delivery) = &channel {
-                config = config.with_delivery(delivery.clone());
-            }
+            let authority = Arc::new(delivery_authority::NodeDeliveryAuthority::with_storage(
+                source, binding.clone(), shared_storage.clone(), node.clone(), parented.clone(),
+            )?);
+            let channel = faculties::mcp::delivery::Delivery::new(
+                authority.clone(), layout.dir.join("delivery-ledger"),
+            );
+            config = config
+                .with_delivery(channel.clone())
+                .with_scoped_auth(hosted_mcp.clone());
             config.body_timeout = Duration::from_secs(5);
             let endpoint = http::Endpoint::bind(config)
                 .context("cannot open the local authenticated MCP service")?;
             let fd_diagnostics = Arc::new(Diagnostics::new().with_http(endpoint.connection_metrics()));
             let status = Arc::new(Mutex::new(Status {
                 running: true,
+                codex_delivery_problems: profile_problems,
                 node_id: Some(hex::encode(signer.verifying_key().as_bytes())),
                 mcp_url: Some(format!("http://{}/", endpoint.local_addr()?)),
                 node: NodeStatus {
@@ -240,9 +263,29 @@ impl Runtime {
                 },
                 ..Status::default()
             }));
-            Ok((codex, authority, channel, endpoint, fd_diagnostics, status))
+            Ok((
+                provisioned,
+                parented,
+                shared_storage,
+                hosted_mcp,
+                authority,
+                channel,
+                endpoint,
+                fd_diagnostics,
+                status,
+            ))
         })();
-        let (codex, authority, channel, endpoint, fd_diagnostics, status) = match prepared {
+        let (
+            provisioned,
+            parented,
+            shared_storage,
+            hosted_mcp,
+            authority,
+            channel,
+            endpoint,
+            fd_diagnostics,
+            status,
+        ) = match prepared {
             Ok(parts) => parts,
             Err(error) => {
                 let closed = node
@@ -260,8 +303,10 @@ impl Runtime {
             status,
             activity: ActiveWork::default(),
             node,
+            shared_storage: shared_storage.clone(),
+            hosted_mcp: hosted_mcp.clone(),
+            delivery: authority.clone(),
             stop,
-            codex_stop: None,
             #[cfg(feature = "embedded-drive")]
             resident_stops: Default::default(),
             services,
@@ -274,33 +319,13 @@ impl Runtime {
             lock: Some(lock),
             startup_notice: control.notice(),
         };
-        for policy in codex {
-            let cancel = app.codex_stop.get_or_insert_with(faculties::orient::delivery::OwnerCancel::new).clone();
-            let authority = authority.clone();
-            let state = app.status.clone();
-            app.workers.push(thread::Builder::new().name("erlkonig-codex-delivery".into()).spawn(move || {
-                let result = codex_delivery::run(authority, policy, cancel);
-                if let Err(error) = &result {
-                    update(&state, |s| s.warnings.push(format!("Codex delivery stopped: {error:#}")));
-                }
-                result
-            })?);
-        }
-        if let Some(channel) = channel {
-            // Grants and pause files belong to other processes. Recheck even
-            // when an idle channel has no reports or client requests.
-            let stop = app.stop.subscribe();
-            let status = app.status.clone();
-            app.workers.push(thread::Builder::new().name("erlkonig-delivery-grants".into()).spawn(move || {
-                while !*stop.borrow() {
-                    if let Err(error) = channel.revalidate(Duration::from_secs(2)) {
-                        update(&status, |s| s.warnings.push(format!("Delivery grant refresh: {error:#}")));
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-                Ok(())
-            })?);
-        }
+        let profile_dir = provisioned.then(|| layout.dir.clone());
+        let profile_signer = app.binding.signer;
+        let profile_stop = app.stop.subscribe();
+        let profile_status = app.status.clone();
+        app.workers.push(thread::Builder::new().name("erlkonig-delivery-grants".into()).spawn(move || {
+            delivery_profiles::run(authority, channel, profile_dir, profile_signer, profile_stop, profile_status)
+        })?);
         let http_stop = app.stop.subscribe();
         let state = app.status.clone();
         let activity = app.activity.clone();
@@ -311,17 +336,33 @@ impl Runtime {
         let protected_access = app.protected_access.clone();
         let local_import = app.local_import.clone();
         let mcp_url = app.status().mcp_url.context("local MCP address")?;
+        let hosted_mcp_url = mcp_url.clone();
+        let hosted_storage = shared_storage.clone();
+        let hosted_authority = hosted_mcp.clone();
         app.workers.push(
             thread::Builder::new()
                 .name("erlkonig-faculties".into())
                 .spawn(move || {
                     let result = (|| {
                         let config = ConfigMcp::new(binding.clone(), node.clone(), mcp_url, port, services);
-                        let dispatch = WorkspaceDispatch::new(binding, move || {
-                            with_node(&node, NodeStore::config)
-                        })?.with_secret_entry(secret_entry).with_protected_access(protected_access).with_local_import(local_import);
-                        dispatch.finish(endpoint.serve_until(
+                        let node_dispatch = node.clone();
+                        let dispatch = WorkspaceDispatch::with_shared_storage(
+                            binding.clone(),
+                            hosted_storage.clone(),
+                            move || with_node(&node_dispatch, NodeStore::config),
+                        )?
+                        .with_secret_entry(secret_entry)
+                        .with_protected_access(protected_access)
+                        .with_local_import(local_import);
+                        let hosted = hosted_mcp::HostedDispatch::new(
+                            binding,
+                            hosted_storage,
+                            hosted_authority,
+                            move || with_node(&node, NodeStore::config),
+                        );
+                        dispatch.finish(endpoint.serve_until_scoped(
                             &[&activity.faculty(&dispatch), &activity.faculty(&config)],
+                            &activity.scoped_faculty(&hosted),
                             stopping(http_stop),
                         ))
                     })();
@@ -351,11 +392,24 @@ impl Runtime {
             let (refresh, observe) = watch::channel(());
             #[cfg(feature = "embedded-drive")]
             let resident_stops = app.resident_stops.clone();
+            // The node provisions and binds its hosted children's delivery only
+            // where its delivery profiles are its own.
+            let delivery = provisioned.then(|| (layout.dir.clone(), parented.clone()));
+            let placement_hosted_mcp = Some((hosted_mcp_url, hosted_mcp.clone()));
             app.workers.push(
                 thread::Builder::new()
                     .name("erlkonig-zooids".into())
-                    .spawn(move || placement::run(executor, binding, node, state, stop, observe,
-                        #[cfg(feature = "embedded-drive")] resident_stops))?,
+                    .spawn(move || placement::run(
+                        executor,
+                        binding,
+                        node,
+                        state,
+                        stop,
+                        observe,
+                        delivery,
+                        placement_hosted_mcp,
+                        #[cfg(feature = "embedded-drive")] resident_stops,
+                    ))?,
             );
             Some(refresh)
         } else {
@@ -506,10 +560,10 @@ impl Runtime {
         self.services.retry()
     }
     pub fn begin_shutdown(&self) {
-        if let Some(cancel) = &self.codex_stop { cancel.cancel(); }
         #[cfg(feature = "embedded-drive")]
         self.resident_stops.close();
         // Release a queued/visible local-entry waiter before the HTTP drain.
+        self.hosted_mcp.revoke_all();
         self.secret_entry.close();
         self.protected_access.close();
         self.local_import.close();
@@ -538,6 +592,10 @@ impl Runtime {
                 Ok(Err(e)) => failures.push(format!("{e:#}")),
                 Err(_) => failures.push("native worker panicked".into()),
             }
+        }
+        self.hosted_mcp.revoke_all();
+        if let Err(e) = self.shared_storage.close() {
+            failures.push(format!("close shared storage: {e:#}"));
         }
         if let Some(node) = self.node.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if let Err(e) = node.close() {
@@ -625,6 +683,9 @@ impl StopCause {
         };
         Self { reason: format!("{error:#}"), code }
     }
+    fn resume_after_pressure(&self) -> bool {
+        cfg!(target_os = "linux") && self.code == ServiceCode::ResourceLimit
+    }
     fn expected(&self) -> bool {
         matches!(self.code, ServiceCode::SettingsChanged | ServiceCode::ApplicationShutdown)
     }
@@ -659,8 +720,20 @@ impl Task {
     }
 }
 
-fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) {
-    let error = match task.worker.join() {
+// Only a footprint stop with a clean join (or the worker's own footprint
+// check before opening services) is eligible for automatic recovery.
+fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) -> bool {
+    let joined = task.worker.join();
+    let recoverable = task.stop.borrow().as_ref().is_some_and(StopCause::resume_after_pressure)
+        && match &joined {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => matches!(error.downcast_ref::<crate::resource_guard::Failure>(),
+                Some(crate::resource_guard::Failure::FootprintLimit)),
+            Err(_) => false,
+        };
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    heap::reclaim();
+    let error = match joined {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(format!("{error:#}")),
         Err(_) => {
@@ -680,6 +753,7 @@ fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) {
             s.node.problem = error;
         }
     });
+    recoverable
 }
 
 fn controller(
@@ -707,8 +781,16 @@ fn controller(
     let mut pending: HashMap<(Id, String), Sample> = HashMap::new();
     let mut failures = Vec::new();
     let mut last_metrics = Instant::now();
+    let mut waiting_for_footprint = false;
     let mut last_guard = Instant::now() - Duration::from_secs(1);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let mut last_heap_reclaim = Instant::now();
     while !*stop.borrow() {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if task.is_some() && last_heap_reclaim.elapsed() >= heap::RECLAIM_EVERY {
+            heap::reclaim();
+            last_heap_reclaim = Instant::now();
+        }
         // Best-effort sampling, outside every node lock. A delayed controller
         // leaves gaps; this is sampled high-water evidence, not an exact peak.
         if last_fd_sample.elapsed() >= Duration::from_secs(1) {
@@ -716,21 +798,25 @@ fn controller(
             last_fd_sample = Instant::now();
         }
         if task.as_ref().is_some_and(|task| task.worker.is_finished()) {
-            join_task(task.take().unwrap(), &status, &node);
+            waiting_for_footprint = join_task(task.take().unwrap(), &status, &node);
         }
+        let mut start = false;
         if last_guard.elapsed() >= Duration::from_secs(1) {
             if let Err(error) = guard() {
                 if let Some(task) = &task {
                     task.cancel(StopCause::guard(&error), &status, &node);
                 }
-            } else if let Some(placements) = &placements {
-                // Observation and launcher calls run off the service controller.
-                // Coalesce refreshes while the workspace executor is busy.
-                placements.send_replace(());
+            } else {
+                // Retry a paused session on the first healthy sample, via the
+                // same settings, shutdown and admission checks as a manual retry.
+                start = waiting_for_footprint;
+                if let Some(placements) = &placements {
+                    // Coalesce refreshes while the workspace executor is busy.
+                    placements.send_replace(());
+                }
             }
             last_guard = Instant::now();
         }
-        let mut start = false;
         match with_node(&node, |node| {
             let config = node.poll_config();
             let interest = viewer_interests.lock().unwrap_or_else(|e| e.into_inner())
@@ -794,12 +880,14 @@ fn controller(
         // coalesced, and every attempted start samples the guard again.
         start |= retry && task.is_none();
         if start && !*stop.borrow() {
+            waiting_for_footprint = false;
             if let Some(settings) = settings.as_ref() {
                 let attempt = Attempt::new(signer.verifying_key());
                 if !settings.sync_enabled && !settings.maintenance_enabled {
                     update(&status, |s| s.node.services = ServiceState::Disabled);
                 } else if let Err(error) = guard() {
                     let cause = StopCause::guard(&error);
+                    waiting_for_footprint = cause.resume_after_pressure();
                     attempt.event(&node, &status, ServicePhase::Stop, cause.code);
                     update(&status, |s| {
                         s.node.services = ServiceState::Stopped;
@@ -958,16 +1046,19 @@ fn sample(
 }
 
 // Both service modes use the same executable Faculty mappings. Discovery
-// still chooses the full admitted app target set, including ordinary roots.
+// selects requested indexes; their sources are driver dependencies.
 pub(crate) fn maintenance_driver<R: StoreSnapshot>(
     targets: impl IntoIterator<Item = Target>,
-) -> Result<Driver<R, ((), faculties::maintenance::Mappings)>> {
+) -> Result<Driver<R, ((), faculties::maintenance::CpuMappings)>> {
     Ok(Driver::new(targets, true, SuccinctBackend::Cpu)?
-        .with_registered(faculties::maintenance::mappings()))
+        .with_registered(faculties::maintenance::cpu_mappings()))
 }
 
-fn discovery_due<R: StoreSnapshot>(snapshot: &R, previous: Option<&R>) -> bool {
-    previous.is_none_or(|previous| snapshot.changes_since(previous) != StoreChanges::NONE)
+fn discovery_due<R: triblespace::core::repo::StoreRead>(
+    snapshot: &R,
+    previous: Option<&Discovery<R>>,
+) -> Result<bool> {
+    previous.map_or(Ok(true), |previous| previous.due(snapshot))
 }
 
 // A key-only projection of native descriptor relationships, retained between
@@ -1004,6 +1095,8 @@ fn maintenance_observer<'a>(
     // when an in-flight tick is dropped. No-op ticks emit no HopStarted.
     let mut work = None;
     move |event, metrics_targets| {
+        #[cfg(test)]
+        maintenance_tests::on_event(endpoint, &event);
         // Upstream has already converted its error into a String and may have
         // released temporary FDs. Capture before this handler's own formatting,
         // activity/status locks, or unbounded ordinary sample channel.
@@ -1074,14 +1167,59 @@ fn maintenance_observer<'a>(
     }
 }
 
+// Rule evaluation follows maintenance: derived upkeep of routed collections.
+// Routing or admission failures are reported, never a reason to stop sync.
+fn apply_rule_roots<R: triblespace::core::repo::StoreRead>(
+    rules: &mut crate::rule_evaluation::Evaluators<impl StoreSnapshot>,
+    snapshot: &R,
+    routed: std::result::Result<Vec<CollectionHandle>, String>,
+    status: &Arc<Mutex<Status>>,
+) {
+    match routed {
+        Ok(routed) => {
+            rules.retarget(snapshot, &routed);
+            update(status, |s| {
+                s.rule_roots = rules.len();
+                s.rule_roots_skipped = rules.skipped().to_vec();
+            });
+        }
+        Err(error) => {
+            rules.routing_failed(error);
+            update(status, |s| s.rules_problem = rules.problem());
+        }
+    }
+}
+
+fn retarget_rules<R: triblespace::core::repo::StoreRead>(
+    rules: &mut crate::rule_evaluation::Evaluators<impl StoreSnapshot>,
+    snapshot: &R,
+    node: &SharedNode,
+    status: &Arc<Mutex<Status>>,
+) {
+    let routed = with_node(node, |node| crate::rule_evaluation::routed_roots(&node.config()?))
+        .map_err(|error| format!("{error:#}"));
+    apply_rule_roots(rules, snapshot, routed, status);
+}
+
+fn report_rules(
+    rules: &crate::rule_evaluation::Evaluators<impl StoreSnapshot>,
+    round: crate::rule_evaluation::Round,
+    status: &Arc<Mutex<Status>>,
+) {
+    update(status, |s| {
+        s.rule_publications = s.rule_publications.saturating_add(round.publications);
+        s.rules_problem = rules.problem();
+    });
+}
+
 // A local-only handle needs the file index, without a hydration observation.
 fn replay_local(
     pile: &mut Pile,
-    step_bytes: u64,
+    budget: Budget,
     mut running: impl FnMut() -> bool,
 ) -> Result<bool, ReadError> {
     while running() {
-        if pile.refresh_step(step_bytes)? {
+        if pile.refresh_step(budget)?.is_complete() {
             return Ok(true);
         }
     }
@@ -1092,13 +1230,13 @@ async fn climb_until_stopped(
     store: &mut Pile,
     signer: ed25519_dalek::VerifyingKey,
     stop: watch::Receiver<Option<StopCause>>,
-    step_bytes: u64,
+    budget: Budget,
 ) -> Result<Option<Hydration<PileSnapshot>>> {
     tokio::select! {
         biased;
         _ = session_stopping(stop) => Ok(None),
         result = climb(
-            store, step_bytes,
+            store, budget,
             |snapshot| crate::workspace::selected_sync_roots(snapshot, signer),
             |_, _| {},
         ) => result.map(Some),
@@ -1139,21 +1277,18 @@ fn node_session(
         .enable_all()
         .build()?;
     let metrics_root = with_node(&node, |node| Ok(node.metrics.handle()))?;
-    let mut metrics_targets = PATCH::new();
-    metrics_targets.insert(&Entry::new(&metrics_root.raw));
-    let mut observer = maintenance_observer(signer.verifying_key(), session, status, activity, metrics, diagnostics);
     let mut store = Pile::open_as(&binding.pile, signer.verifying_key())
         .with_context(|| format!("open service pile {}", binding.pile.display()))?;
     let mut hydration = None;
     let replay = if settings.sync_enabled {
         runtime.block_on(climb_until_stopped(
-            &mut store, signer.verifying_key(), stop.clone(), CLIMB_STEP_BYTES,
+            &mut store, signer.verifying_key(), stop.clone(), CLIMB_STEP,
         )).map(|climbed| {
             hydration = climbed;
             hydration.is_some()
         })
     } else {
-        replay_local(&mut store, CLIMB_STEP_BYTES, || stop.borrow().is_none())
+        replay_local(&mut store, CLIMB_STEP, || stop.borrow().is_none())
             .map_err(anyhow::Error::from)
     };
     match replay {
@@ -1175,14 +1310,28 @@ fn node_session(
         }
     };
     let result = if settings.sync_enabled {
-        let mut driver = maintenance_driver([])?;
+        let (maintenance_targets, targets) =
+            watch::channel(maintenance_worker::WorkerDemand::default());
+        let maintenance_wake = Arc::new(tokio::sync::Notify::new());
         let mut reporter = crate::swarm_health::Reporter::default();
+        let report_every = triblespace_net::health_record::REPORT_EVERY;
+        let loop_delay = Duration::from_secs(1);
+        #[cfg(test)]
+        let (report_every, loop_delay) =
+            maintenance_tests::timing(signer.verifying_key(), report_every, loop_delay);
+        let mut next_health = Instant::now();
         let mut publish_health = |health: Option<&triblespace_net::health::HealthSnapshot>| {
+            if health.is_some() && Instant::now() < next_health {
+                return next_health;
+            }
             let result = with_node(&node, |node| reporter.publish(node, health));
-            update(status, |s| s.health_reporting_problem = result.err().map(|error| format!("{error:#}")));
+            next_health = Instant::now() + report_every;
+            update(status, |s| {
+                s.health_reporting_problem = result.err().map(|error| format!("{error:#}"))
+            });
+            next_health
         };
         publish_health(None);
-        let mut next_health = Instant::now();
         let mut next_telemetry = Instant::now();
         let mut telemetry = crate::sync_telemetry::Reporter::default();
         // The /38 endpoint is the node's typed ML-DSA-44 self.key, and so is
@@ -1199,8 +1348,10 @@ fn node_session(
                 ));
             }
         };
+        let shared_store = shared_pile::SharedPile::new(store);
+        let worker_store = settings.maintenance_enabled.then(|| shared_store.clone());
         let mut peer = Peer::new(
-            store,
+            shared_store.clone(),
             identity,
             authority,
             PeerConfig {
@@ -1247,6 +1398,11 @@ fn node_session(
             };
             s.node.sync_running = true;
             s.node.maintenance_running = settings.maintenance_enabled;
+            if !settings.maintenance_enabled {
+                s.rule_roots = 0;
+                s.rule_roots_skipped.clear();
+                s.rules_problem = None;
+            }
             s.node.bound_sockets = peer
                 .bound_sockets()
                 .iter()
@@ -1254,12 +1410,41 @@ fn node_session(
                 .collect();
             s.node.sessions_started += 1;
         });
-        let driven: Result<()> = runtime.block_on(async {
+        let health_observer = peer.health_observer();
+        let worker_wake = maintenance_wake.clone();
+        let mut discovery_job = None;
+        let driven = maintenance_worker::alongside(
+            stop.clone(),
+            worker_store.map(|worker_store| {
+                move |cancelled| {
+                    maintenance_worker::run(
+                        worker_store,
+                        signer,
+                        targets,
+                        worker_wake,
+                        cancelled,
+                        metrics_root,
+                        session,
+                        status,
+                        activity,
+                        metrics,
+                        diagnostics,
+                    )
+                }
+            }),
+            |mut completed| {
+                runtime.block_on(async {
             let stopped = session_stopping(stop.clone()); tokio::pin!(stopped);
             loop {
                 tokio::select! {
                     biased;
                     _ = &mut stopped => break,
+                    _ = async {
+                        match completed.as_mut() {
+                            Some(done) => { let _ = done.await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => break,
                     result = async {
                         let bound = peer.bound_sockets();
                         if recorded_addresses.as_ref() != Some(&bound) {
@@ -1268,51 +1453,54 @@ fn node_session(
                             recorded_addresses = Some(bound);
                         }
                         peer.try_refresh()?;
-                        let snapshot = peer.snapshot()?;
-                        if discovery_due(&snapshot, previous_snapshot.as_ref()) {
-                            metrics_targets = metrics_maintenance_targets(&snapshot, metrics_root)?;
-                            let roots = with_node(&node, NodeStore::workspace_roots)?;
-                            let mut next = AllAccessible::discover(&snapshot, signer.verifying_key(), roots)?;
-                            // Maintenance remains independently all-accessible.
-                            // Only the pile's native Selected relation peers and
-                            // hydrates in Full mode; grants alone select nothing.
-                            next.sync = crate::workspace::selected_sync_roots(&snapshot, signer.verifying_key())?;
+                        let snapshot = (*peer.snapshot()?).clone();
+                        if discovery_due(&snapshot, previous_snapshot.as_ref())? {
+                            let scope_store = shared_store.clone();
+                            let scope_signer = signer.verifying_key();
+                            let maintenance = settings.maintenance_enabled;
+                            // Discovery is synchronous CPU work. Await its owned job
+                            // while the network thread continues to publish health.
+                            // Always join it, including on stop, before closing the pile.
+                            discovery_job = Some(discovery::Job::start(move || {
+                                discovery::prepare(scope_store, snapshot, scope_signer, maintenance)
+                            })?);
+                            let (next, observed, demand) = reporting::during(discovery_job.as_mut().unwrap().finish(),
+                                || publish_health(Some(&health_observer.snapshot()))).await
+                                .context("scope discovery")?;
+                            discovery_job = None;
                             if previous_snapshot.is_none() || selection.sync != next.sync {
                                 peer.set_replication(ReplicationMode::Full, next.sync.iter().copied());
                                 peer.activate_collections(next.sync.iter().copied());
-                                if let Some(climbed) = hydration.take() {
-                                    peer.adopt_hydration(climbed);
-                                }
+                                if let Some(climbed) = hydration.take() { peer.adopt_hydration(climbed); }
                             }
-                            if settings.maintenance_enabled {
-                                let routes = with_node(&node, NodeStore::maintenance_routes)?;
-                                register_workspace_targets(&mut peer, &mut next, routes)?;
-                                driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
-                            }
+                            if settings.maintenance_enabled { maintenance_targets.send_replace(demand); }
                             update(status, |s| {
                                 s.sync_collections = next.sync.len(); s.maintenance_targets = next.maintenance.len();
                                 s.warnings = next.pending.clone();
                             });
                             selection = next;
+                            previous_snapshot = Some(observed);
                         }
-                        previous_snapshot = Some(snapshot);
                         if Instant::now() >= next_telemetry {
                             let health = peer.health();
                             let result = with_node(&node, |node| telemetry.publish(node, &health));
                             update(status, |s| s.sync_telemetry_problem = result.err().map(|error| error.to_string()));
-                            next_telemetry = Instant::now() + triblespace_net::health_record::REPORT_EVERY;
+                            next_telemetry = Instant::now() + report_every;
                         }
                         let measured = telemetry.publisher().map(|_| Instant::now());
-                        let progress = activity.during(peer.reconcile()).await;
+                        // Keep reconciliation intact while sampling the network
+                        // host's current observations through its read-only handle.
+                        let progress = reporting::during(activity.during(peer.reconcile()),
+                            || publish_health(Some(&health_observer.snapshot()))).await;
                         if let (Some(publisher), Some(measured)) = (telemetry.publisher(), measured) {
                             publisher.reconciled(&progress, measured.elapsed());
                         }
                         received += progress.received_bytes as u128;
-                        let health = peer.health();
-                        if Instant::now() >= next_health {
-                            publish_health(Some(&health));
-                            next_health = Instant::now() + triblespace_net::health_record::REPORT_EVERY;
+                        if progress.received_bytes > 0 {
+                            maintenance_wake.notify_one();
                         }
+                        let health = peer.health();
+                        publish_health(Some(&health));
                         let sent = health.blob_serving.sent_bytes;
                         let waiting = health.named_unselected.iter().map(|root| format!("blake3:{}", hex::encode(root.raw))).collect::<Vec<_>>();
                         update(status, |s| if s.node.grants_waiting != waiting { s.node.grants_waiting = waiting; });
@@ -1324,29 +1512,59 @@ fn node_session(
                                 value.received_bytes = Some(received); value.sent_bytes = Some(sent as u128); let _ = metrics.send(value);
                             }
                         }
-                        if settings.maintenance_enabled { driver.tick(&mut peer, signer, &mut |event| observer(event, &metrics_targets)).await?; }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        tokio::time::sleep(loop_delay).await;
                         Ok::<(), anyhow::Error>(())
                     } => result?,
                 }
             }
             Ok(())
-        });
-        drop(driver);
+        })
+            },
+        );
+        let discovery_joined = discovery_job
+            .as_mut()
+            .map(|job| job.join())
+            .transpose()
+            .map(|_| ())
+            .context("join pending scope discovery");
+        let driven = match driven {
+            Ok(()) => discovery_joined,
+            Err(error) => Err(crate::node_store::with_close_error(error, discovery_joined)),
+        };
+        drop(discovery_job);
         drop(previous_snapshot);
         if let Some(acquisition) = acquisition {
             acquisition.stop_and_join();
         }
+        drop(shared_store);
         let stopped = peer
             .shutdown_and_join()
             .context("stop owned native endpoint");
         let closed = peer.close().context("close owned node handle");
-        session_result(driven, [
-            (CleanupFailure::EndpointShutdownFailed, stopped),
-            (CleanupFailure::StoreCloseFailed, closed),
-        ], status, &node, attempt, stop.borrow().as_ref())
+        session_result(
+            driven,
+            [
+                (CleanupFailure::EndpointShutdownFailed, stopped),
+                (CleanupFailure::StoreCloseFailed, closed),
+            ],
+            status,
+            &node,
+            attempt,
+            stop.borrow().as_ref(),
+        )
     } else {
+        let mut metrics_targets = PATCH::new();
+        metrics_targets.insert(&Entry::new(&metrics_root.raw));
+        let mut observer = maintenance_observer(
+            signer.verifying_key(),
+            session,
+            status,
+            activity,
+            metrics,
+            diagnostics,
+        );
         let mut driver = maintenance_driver([])?;
+        let mut rules = crate::rule_evaluation::Evaluators::new(signer.clone());
         let mut previous_snapshot = None;
         *entered = true;
         update(status, |s| {
@@ -1362,6 +1580,7 @@ fn node_session(
             s.node.maintenance_running = true;
             s.node.sessions_started += 1;
         });
+        let stop_check = stop.clone();
         let driven: Result<()> = runtime.block_on(async {
             let stopped = session_stopping(stop.clone()); tokio::pin!(stopped);
             loop {
@@ -1371,17 +1590,32 @@ fn node_session(
                     result = async {
                         store.refresh()?;
                         let snapshot = store.snapshot()?;
-                        if discovery_due(&snapshot, previous_snapshot.as_ref()) {
+                        if discovery_due(&snapshot, previous_snapshot.as_ref())? {
                             metrics_targets = metrics_maintenance_targets(&snapshot, metrics_root)?;
-                            let mut next = AllAccessible::discover(&snapshot, signer.verifying_key(),
-                                with_node(&node, NodeStore::workspace_roots)?)?;
-                            let routes = with_node(&node, NodeStore::maintenance_routes)?;
-                            register_workspace_targets(&mut store, &mut next, routes)?;
+                            let observed = triblespace::core::collection::observed_store::ObservedStore::new(snapshot);
+                            let view = ConfigView::from_snapshot(observed.clone().into_inner(),
+                                triblespace::core::collection::Collection::open(&observed, faculties::config::handle(signer.verifying_key()))?)?;
+                            // Track the exact config payloads consulted by the view as well.
+                            triblespace::core::collection::selection::config_facts(&observed, signer.verifying_key())?;
+                            let mut next = AllAccessible::discover(&observed, signer.verifying_key(), view.workspace_roots()?)?;
+                            let routes = view.maintenance_routes()?;
+                            {
+                                let mut tracked = triblespace::core::collection::observed_store::ObservedStore::with_tracker(
+                                    &mut store, observed.tracker());
+                                register_workspace_targets(&mut tracked, signer.verifying_key(), &mut next, routes)?;
+                            }
                             driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
+                            retarget_rules(&mut rules, &observed, &node, status);
                             update(status, |s| { s.maintenance_targets = next.maintenance.len(); s.warnings = next.pending.clone(); });
+                            let mut discovery = Discovery::observed(observed, signer.verifying_key());
+                            discovery.add_dependencies(view.text_dependencies());
+                            previous_snapshot = Some(discovery);
                         }
-                        previous_snapshot = Some(snapshot);
                         driver.tick(&mut store, signer, &mut |event| observer(event, &metrics_targets)).await?;
+                        if stop_check.borrow().is_none() {
+                            let round = rules.poll(&mut store);
+                            report_rules(&rules, round, status);
+                        }
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         Ok::<(), anyhow::Error>(())
                     } => result?,
@@ -1389,6 +1623,7 @@ fn node_session(
             }
             Ok(())
         });
+        drop(rules);
         drop(driver);
         drop(previous_snapshot);
         session_result(driven, [(CleanupFailure::StoreCloseFailed,
@@ -1459,7 +1694,7 @@ mod tests {
 
     #[test]
     fn guard_stop_uses_the_platform_memory_vocabulary() {
-        let cause = StopCause::guard(&crate::resource_guard::check(48 * 1024 * 1024 * 1024, 100)
+        let cause = StopCause::guard(&crate::resource_guard::check(48 << 30, None)
             .unwrap_err());
         // Neither platform samples RSS: Darwin reports the physical footprint,
         // Linux anonymous, shared and swapped pages. The vocabulary must not
@@ -1468,9 +1703,9 @@ mod tests {
         assert!(cause.reason.contains("footprint reached 48 GiB"));
         assert!(!cause.reason.contains("RSS"));
         assert!(!cause.code.description().contains("RSS"));
-        let headroom = StopCause::guard(&crate::resource_guard::check(1024, 19).unwrap_err());
+        let headroom = StopCause::guard(&crate::resource_guard::check(1024, Some(19)).unwrap_err());
         assert_eq!(headroom.code, ServiceCode::ResourceHeadroomLimit);
-        let invalid = StopCause::guard(&crate::resource_guard::check(1024, 101).unwrap_err());
+        let invalid = StopCause::guard(&crate::resource_guard::check(1024, Some(101)).unwrap_err());
         assert_eq!(invalid.code, ServiceCode::ResourceObservationFailed);
     }
 
@@ -1513,12 +1748,12 @@ mod tests {
             result
         });
         let task = Task { stop, worker, attempt };
-        let cause = StopCause::guard(&crate::resource_guard::check(48 * 1024 * 1024 * 1024, 100)
+        let cause = StopCause::guard(&crate::resource_guard::check(48 << 30, None)
             .unwrap_err());
         let reason = cause.reason.clone();
         task.cancel(cause, &status, &node);
         task.cancel(StopCause::new("application is shutting down", ServiceCode::ApplicationShutdown), &status, &node);
-        join_task(task, &status, &node);
+        assert!(!join_task(task, &status, &node), "cleanup failures require explicit recovery");
         let state = status.lock().unwrap();
         assert_eq!(state.node.services, ServiceState::Stopped);
         assert_eq!(state.node.stop_reason.as_deref(), Some(reason.as_str()));
@@ -1736,9 +1971,9 @@ mod tests {
         let guard = {
             let mode = mode.clone();
             Arc::new(move || match mode.load(Ordering::SeqCst) {
-                0 => crate::resource_guard::check(48 * 1024 * 1024 * 1024, 100),
+                0 => crate::resource_guard::check(48 << 30, None),
                 1 if thread::current().name() == Some("erlkonig-node") => {
-                    crate::resource_guard::check(0, 19)
+                    crate::resource_guard::check(0, Some(19))
                 }
                 3 => bail!("service resource guard cannot sample process memory"),
                 _ => Ok(()),
@@ -1774,6 +2009,42 @@ mod tests {
         assert!(!app.status().node.retry_pending);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_footprint_recovery_starts_and_resumes_only_after_pressure_clears() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(&view, &NodeSettings {
+            mcp_port: 0, sync_enabled: true, maintenance_enabled: false,
+        }).unwrap();
+        node.close().unwrap();
+
+        let pressure = Arc::new(AtomicBool::new(true));
+        let check = pressure.clone();
+        let mut app = Runtime::start_with_guard(&layout, Arc::new(move || {
+            let bytes = if check.load(Ordering::SeqCst) { 48 << 30 } else { 1024 };
+            crate::resource_guard::check(bytes, None)
+        })).unwrap();
+        for previous in 0..2 {
+            let stopped = wait_for(&app, |s| s.node.services == ServiceState::Stopped
+                && s.node.stop_reason.as_deref().is_some_and(|r| r.contains("48 GiB")));
+            assert_eq!(stopped.node.sessions_started, previous);
+            assert!(!stopped.node.sync_running);
+            assert!(stopped.mcp_url.is_some());
+            pressure.store(false, Ordering::SeqCst);
+            let resumed = wait_for(&app, |s| s.node.services == ServiceState::Running);
+            assert_eq!(resumed.node.sessions_started, previous + 1);
+            assert!(resumed.node.stop_reason.is_none());
+            pressure.store(true, Ordering::SeqCst);
+        }
+        app.finish().unwrap();
+    }
+
     #[test]
     fn guarded_retry_reaps_owners_and_never_changes_settings_or_retries_itself() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1794,7 +2065,7 @@ mod tests {
             let samples = samples.clone();
             Arc::new(move || {
                 samples.fetch_add(1, Ordering::SeqCst);
-                crate::resource_guard::check(0, if pressure.load(Ordering::SeqCst) { 19 } else { 100 })
+                crate::resource_guard::check(0, pressure.load(Ordering::SeqCst).then_some(19))
             })
         };
         let mut app = Runtime::start_with_guard(&layout, guard).unwrap();
@@ -1885,9 +2156,20 @@ mod tests {
         let (stop, _) = watch::channel(false);
         let (services, _retries) = ServiceControl::new(status.clone(), stop.clone());
         // No endpoint/controller, credentials or device: one synthetic owner.
+        let shared_storage = faculties::storage::Storage::shared(
+            binding.pile.clone(),
+            Some(binding.content_key().unwrap()),
+        );
+        let hosted_mcp = Arc::new(hosted_mcp::HostedMcpAuthority::new(
+            directory.path().join("hosted-mcp"),
+        ));
         let mut runtime = Runtime {
+            delivery: Arc::new(delivery_authority::NodeDeliveryAuthority::with_storage(
+                delivery_authority::Source::Provisioned(Mutex::new(Vec::new())),
+                binding.clone(), shared_storage.clone(), node.clone(), Arc::new(parented_runs::ParentedRuns::default()),
+            ).unwrap()),
+            shared_storage, hosted_mcp,
             binding, status, activity: ActiveWork::default(), node: node.clone(), stop, services,
-            codex_stop: None,
             #[cfg(feature = "embedded-drive")]
             resident_stops: Default::default(),
             secret_entry: crate::secret_entry::SecretEntry::default(),
@@ -2165,7 +2447,7 @@ mod tests {
             &status, &work, &metrics, None);
         let mut driver = maintenance_driver([]).unwrap();
         let mut ordinary_samples = 0;
-        let mut metrics_maps = 0;
+        let mut metrics_attaches = 0;
         let mut metrics_merges = 0;
         let metrics_root = node.metrics.handle();
         let mut settled = false;
@@ -2174,16 +2456,18 @@ mod tests {
             // one controller batch. No clocks, sleeps, endpoints or live data.
             for _ in 0..32 {
                 let snapshot = node.pile.snapshot().unwrap();
-                let selection = AllAccessible::discover(&snapshot, signer.verifying_key(), []).unwrap();
+                let mut selection = AllAccessible::discover(&snapshot, signer.verifying_key(), []).unwrap();
+                register_workspace_targets(&mut node.pile, signer.verifying_key(), &mut selection,
+                    [(faculties::schemas::message::DEFAULT_SCOPE_ID, ordinary.handle())]).unwrap();
                 let family = metrics_maintenance_targets(&snapshot, node.metrics.handle()).unwrap();
-                assert!(selection.maintenance.contains(&node.metrics.handle()));
+                assert!(!selection.maintenance.contains(&node.metrics.handle()), "root is an upstream dependency");
                 assert!(selection.maintenance.contains(&attached.handle()));
                 assert!(family.get(&attached.handle().raw).is_some());
                 assert!(family.get(&ordinary.handle().raw).is_none());
                 driver.retarget(selection.maintenance.iter().copied().map(Target::Handle));
                 let pass = driver.tick(&mut node.pile, &signer, &mut |event| {
                     if let Event::HopFinished { collection, publications, .. } = &event {
-                        if *collection == attached.handle() { metrics_maps += publications.attaches; }
+                        if *collection == attached.handle() { metrics_attaches += publications.attaches; }
                         if *collection == metrics_root { metrics_merges += publications.merges; }
                     }
                     observer(event, &family);
@@ -2209,7 +2493,7 @@ mod tests {
             assert_eq!(std::fs::metadata(&bootstrap.pile).unwrap().len(), size);
         });
         assert!(ordinary_samples > 0, "ordinary maintenance still produces persisted observations");
-        assert!(metrics_maps > 0, "fixture exercised real metrics MAP publication");
+        assert!(metrics_attaches > 0, "fixture exercised real metrics ATTACH publication");
         assert!(metrics_merges > 0, "fixture exercised real metrics MERGE publication");
         assert!(!node.metrics(crate::node_metrics::now_tai_ns().unwrap(), Duration::from_secs(60)).unwrap().is_empty());
         drop(driver);
@@ -2297,7 +2581,7 @@ mod tests {
 
         let mut local = Pile::open_as(&bootstrap.pile, authority).unwrap();
         let mut turns = 0;
-        assert!(!replay_local(&mut local, 1, || {
+        assert!(!replay_local(&mut local, Budget::SourceBytes(1), || {
             turns += 1;
             turns == 1
         }).unwrap());
@@ -2307,7 +2591,7 @@ mod tests {
         let mut sync = Pile::open_as(&bootstrap.pile, authority).unwrap();
         let (cancel, stop) = watch::channel(None);
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-            let mut climb = std::pin::pin!(climb_until_stopped(&mut sync, authority, stop, 1));
+            let mut climb = std::pin::pin!(climb_until_stopped(&mut sync, authority, stop, Budget::SourceBytes(1)));
             assert!(climb.as_mut().poll(&mut TaskContext::from_waker(Waker::noop())).is_pending());
             cancel.send_replace(Some(StopCause::new("quit", ServiceCode::ApplicationShutdown)));
             assert!(climb.await.unwrap().is_none());
@@ -2342,7 +2626,7 @@ mod tests {
             // The controller deliberately started this task, then its guard
             // fired before synchronous setup published startup status. No
             // timing or actual memory pressure is needed to force this order.
-            let cause = StopCause::guard(&crate::resource_guard::check(48 * 1024 * 1024 * 1024, 100)
+            let cause = StopCause::guard(&crate::resource_guard::check(48 << 30, None)
                 .unwrap_err());
             let reason = cause.reason.clone();
             cancel.send_replace(Some(cause));
@@ -2381,3 +2665,6 @@ mod tests {
 
 #[cfg(test)]
 mod attached_mapping_tests;
+
+#[cfg(test)]
+mod maintenance_scope_tests;

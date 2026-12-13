@@ -1,5 +1,10 @@
 use super::*;
-use triblespace_core::{blob::IntoBlob, collection::{AdmissionPolicy, CollectionPolicy, grant_collection_read}, id::genid};
+use triblespace_core::{
+    blob::IntoBlob,
+    budget::Budget,
+    collection::{AdmissionPolicy, CollectionPolicy, grant_collection_read},
+    id::genid,
+};
 
 #[test]
 fn legacy_join_keeps_listener_and_atlas_but_late_foreign_grants_stay_off() -> Result<()> {
@@ -129,7 +134,8 @@ fn prefix_choices_distinguish_unseen_config_missing_payload_and_resident_corrupt
         let mut failed = false;
         let mut cached = None;
         loop {
-            let (snapshot, complete) = reader.snapshot_step(1)?;
+            let (snapshot, progress) = reader.snapshot_step(Budget::SourceBytes(1))?;
+            let complete = progress.is_complete();
             let page = if complete { project(&snapshot, phone.verifying_key(), 0, PAGE_SIZE) }
                 else { project_prefix(&snapshot, phone.verifying_key(), 0, PAGE_SIZE) };
             if !complete {

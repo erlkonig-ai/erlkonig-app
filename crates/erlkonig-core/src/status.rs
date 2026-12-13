@@ -59,8 +59,22 @@ pub struct Status {
     pub mcp_url: Option<String>,
     pub problem: Option<String>,
     pub warnings: Vec<String>,
+    /// Profile and delivery worker errors, independently of configuration
+    /// warnings and the health of other recipients or services. The serialized
+    /// field name is retained for existing status readers.
+    pub codex_delivery_problems: Vec<String>,
     pub sync_collections: usize,
     pub maintenance_targets: usize,
+    /// Rules roots this node evaluates: routed by a current workspace and
+    /// admitting this node as a writer. Evaluation follows maintenance.
+    #[serde(default)]
+    pub rule_roots: usize,
+    /// Routed rules roots this node does not evaluate, each with its reason.
+    #[serde(default)]
+    pub rule_roots_skipped: Vec<String>,
+    /// Commits of concluded facts published by this node's evaluators.
+    #[serde(default)]
+    pub rule_publications: u64,
     /// App-owned reconciliation, index maintenance and executing Faculty calls.
     /// Overlapping scopes count independently; idle service loops do not count.
     pub active_work: usize,
@@ -73,6 +87,9 @@ pub struct Status {
     pub metrics_problem: Option<String>,
     pub health_reporting_problem: Option<String>,
     pub sync_telemetry_problem: Option<String>,
+    /// Per-root evaluation failures; evaluation never stops the session.
+    #[serde(default)]
+    pub rules_problem: Option<String>,
     /// Failure of the locally provisioned declaration executor.
     pub zooid_placement_problem: Option<String>,
     /// The last launch the executor observed. Presence does not imply liveness.
@@ -108,7 +125,9 @@ impl Status {
         if self.problem.is_some() || self.config_problem.is_some()
             || self.metrics_problem.is_some() || self.service_events_problem.is_some()
             || self.health_reporting_problem.is_some() || self.sync_telemetry_problem.is_some()
+            || self.rules_problem.is_some()
             || self.node.problem.is_some() || self.zooid_placement_problem.is_some()
+            || !self.codex_delivery_problems.is_empty()
         {
             Some("Attention needed")
         } else {
@@ -165,6 +184,12 @@ impl Status {
         }
         if let Some(problem) = &self.service_events_problem {
             text.push_str(&format!(" · service diagnostics could not be saved: {problem}"));
+        }
+        if let Some(problem) = &self.rules_problem {
+            text.push_str(&format!(" · rules: {problem}"));
+        }
+        for problem in &self.codex_delivery_problems {
+            text.push_str(&format!(" · {problem}"));
         }
         text
     }
