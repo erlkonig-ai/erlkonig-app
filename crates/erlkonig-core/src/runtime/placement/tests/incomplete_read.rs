@@ -231,3 +231,58 @@ fn losing_write_authority_still_fences_running_children() -> Result<()> {
     spawn.storage().close()?;
     Ok(())
 }
+
+#[test]
+fn a_binding_changed_under_the_same_id_still_fences_running_children() -> Result<()> {
+    use crate::node_schema as attrs;
+    use faculties::schemas::config::config;
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_scratch(directory.path())?;
+    let spawn = fixture.fixture_spawn()?;
+    let parent = parent_of(&fixture, &spawn);
+    let declared = publish(&spawn, NAME, PlaceWish::Here)?;
+    let mut children = Children::default();
+    let release = children.fixture_live(
+        &declared.name,
+        genid().id,
+        declared.declaring.declaration,
+        owner(&fixture)?,
+    )?;
+    one_pass(&fixture, &spawn, &parent, &mut children)?;
+    assert_eq!(children.fixture_stopping(&declared.name), Some(false));
+
+    // A same-ID annotation adds a route to the enrolled revision: the
+    // binding this executor's storage pinned is no longer the current one,
+    // so reading placement fails, and that failure is not an incomplete read.
+    let revision = fixture.provision.workspace;
+    let root = spawn_scope(spawn.storage())?.handle();
+    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let signer = node.signer.clone();
+    let settings = faculties::collection_names::open(
+        &mut node.pile,
+        faculties::schemas::config::DEFAULT_SCOPE_ID,
+        signer.verifying_key(),
+    )?;
+    node.pile.commit(
+        settings,
+        &signer,
+        entity! { ExclusiveId::force_ref(&revision) @ attrs::workspace_route*: entity! {
+            config::anchor: genid().id, config::selects: root,
+        } },
+    )?;
+    node.close()?;
+
+    let error = one_pass(&fixture, &spawn, &parent, &mut children)
+        .expect_err("a changed binding must refuse placement");
+    assert!(!incomplete(&error), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("changed or is unavailable"),
+        "{error:#}"
+    );
+    assert_eq!(children.fixture_stopping(&declared.name), Some(true));
+
+    drop(release);
+    drop(children);
+    spawn.storage().close()?;
+    Ok(())
+}
