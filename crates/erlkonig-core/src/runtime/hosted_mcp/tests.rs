@@ -330,16 +330,45 @@ fn hosted_session_catalog_matches_standalone_and_enforces_workspace_and_signer_b
         );
     }
 
-    // 4. Same-ID workspace mutation (changing label under exact same ID) fails closed on BOTH tools/list and tools/call!
+    // 4. True same-ID workspace mutation (additive route annotation directly on ws_a.id,
+    //    so view.workspace(ws_a.id) STILL returns Some(mutated) with mutated.id == ws_a.id
+    //    but mutated != ws_a) fails closed on BOTH tools/list and tools/call!
     {
+        use crate::node_schema as attrs;
+        use faculties::schemas::config::config;
+        use triblespace::core::collection::CollectionStoreExt;
+        use triblespace::prelude::{ExclusiveId, entity};
+
         let mut guard = h.node.lock().unwrap();
         let store = guard.as_mut().unwrap();
-        let view = store.config().unwrap();
-        let mut mutated = ws_a.clone();
-        mutated.label = "Workspace A Renamed Same ID".to_owned();
-        let new_id = store.put_workspace(&view, &mutated).unwrap();
-        // Whether put_workspace supersedes or annotates the same ID, ws_a no longer matches!
-        let _ = new_id;
+        let signer = store.signer.clone();
+        let config_root = faculties::collection_names::open(
+            &mut store.pile,
+            faculties::schemas::config::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+        )
+        .unwrap();
+        let extra_role = *genid();
+        let extra_root = *ws_a.routes.values().next().unwrap();
+        let revision = ws_a.id;
+        store
+            .pile
+            .commit(
+                config_root,
+                &signer,
+                entity! { ExclusiveId::force_ref(&revision) @ attrs::workspace_route*: entity! {
+                    config::anchor: extra_role, config::selects: extra_root,
+                } },
+            )
+            .unwrap();
+        let after = store
+            .config()
+            .unwrap()
+            .workspace(ws_a.id)
+            .unwrap()
+            .expect("same-ID annotation keeps ws_a.id resolving as Some(...)");
+        assert_eq!(after.id, ws_a.id);
+        assert_ne!(after, ws_a, "same-ID annotation must alter the resolved Workspace value");
     }
     assert_eq!(
         h.post(
