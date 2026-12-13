@@ -582,15 +582,21 @@ fn hosted_stdio_bridge_uses_per_run_credential_and_fails_closed_on_revocation() 
         });
         let mut lines = BufReader::new(client_out).lines();
 
+        // Exercise the exact agy 1.5.30 pre-session prelude: server/discover + early roots notification
+        // before initialize, verifying the stdio bridge stays up and completes initialization.
         client_in
             .write_all(
-                br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"bridge","version":"1"}}}
+                br#"{"jsonrpc":"2.0","id":10,"method":"server/discover","params":{"protocolVersion":"2026-07-28"}}
+{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"bridge","version":"1"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"goals_add","arguments":{"title":"Bridge goal","status":"todo"}}}
 "#,
             )
             .await
             .unwrap();
+        let discover_line = lines.next_line().await.unwrap().unwrap();
+        assert!(discover_line.contains(r#""id":10"#) && discover_line.contains("-32601"), "{discover_line}");
         let init_line = lines.next_line().await.unwrap().unwrap();
         assert!(init_line.contains(r#""protocolVersion""#), "{init_line}");
         let add_line = lines.next_line().await.unwrap().unwrap();
