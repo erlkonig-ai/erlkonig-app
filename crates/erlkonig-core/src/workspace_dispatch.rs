@@ -255,17 +255,14 @@ impl WorkspaceDispatch {
     fn open(&self, workspace: Workspace) -> Result<Owner> {
         let signer = VerifyingKey::from_bytes(&self.node.signer)
             .context("workspace has an invalid configured signing identity")?;
-        // Clone the shared Storage and pin this exact resolved workspace and
-        // signer (with_workspace keeps the workspace pin intact).
-        let mut storage = self.storage.clone().with_workspace(
-            faculties::workspace::Workspace {
-                id: workspace.id,
-                anchor: workspace.anchor,
-                label: workspace.label.clone(),
-                routes: workspace.routes.clone(),
-            },
-            signer,
-        );
+        // Clone the shared Storage with this workspace's exact frozen routes
+        // and expected signer (preserving frozen-binding local entry/import
+        // and explicit-route search semantics while sharing the node store).
+        let mut storage = self
+            .storage
+            .clone()
+            .with_collections(workspace.routes.clone())
+            .with_expected_signer(signer);
         if let Some(bridge) = &self.protected_access {
             let bridge = bridge.clone();
             let workspace_id = format!("{:X}", workspace.id);
