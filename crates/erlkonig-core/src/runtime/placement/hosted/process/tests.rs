@@ -1,9 +1,9 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::{
     fs,
     os::unix::process::ExitStatusExt,
-    #[cfg(target_os = "linux")]
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
