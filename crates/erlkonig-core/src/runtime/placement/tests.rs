@@ -741,6 +741,90 @@ fn synced_declaration_starts_once_on_the_receiving_node() -> Result<()> {
     Ok(())
 }
 
+/// A placement declared before its host switched names that host by its
+/// Ed25519 key, which after the switch is the host's placement name only. It
+/// still reaches only that host, and the host signs the new run with its
+/// typed key; the publisher starts nothing.
+#[test]
+fn a_pre_switch_placement_reaches_only_its_host_which_signs_the_run_as_its_typed_key()
+-> Result<()> {
+    use triblespace::core::signing::SCHEME_ML_DSA_44;
+    use triblespace::core::signing_key_file::{self, switch};
+    let directory = tempfile::tempdir()?;
+    let (a_layout, a_key) = scratch_identity(&directory.path().join("publisher"))?;
+    // B before its switch: the legacy key active, the typed key prepared.
+    let (b_layout, b_key) = unswitched_identity(&directory.path().join("receiver"))?;
+    let b_next = b_layout.default_key().with_file_name(switch::NEXT_NAME);
+    let b_typed = signing_key_file::init_typed(&b_next, SCHEME_ML_DSA_44)?.public_key();
+    let roots = AdmissionPolicy::quorum([a_key.verifying_key(), b_key.verifying_key()], 1, None)?;
+    let policy = CollectionPolicy::new(roots.clone(), roots);
+    let successor = spawn_successor(&[typed_key(&a_layout)?, b_typed.clone()])?;
+    let person = genid().id;
+    let name = "fixture-pre-switch";
+    let (history, tail) = archived_tail(name)?;
+    let a = Scratch::configure_with(
+        a_layout,
+        a_key,
+        policy.clone(),
+        Some(successor.clone()),
+        person,
+        &history,
+        true,
+    )?;
+    let publisher = a.fixture_spawn()?;
+    let b_place = b_key.verifying_key().to_inline();
+    let declared = publish(&publisher, name, PlaceWish::At(Place::Host(b_place)))?;
+    assert!(publisher.show(name)?.runs.is_empty());
+
+    // B switches: its legacy key retained beside it, its typed key active.
+    std::fs::rename(
+        b_layout.default_key(),
+        b_layout.default_key().with_file_name(switch::RETIRED_NAME),
+    )?;
+    std::fs::rename(&b_next, b_layout.default_key())?;
+    let b = Scratch::configure_with(
+        b_layout,
+        b_key,
+        policy,
+        Some(successor),
+        person,
+        &history,
+        true,
+    )?;
+    assert_eq!(b.typed_key()?, b_typed);
+    let mut source = a.start()?;
+    let mut target = b.start()?;
+    let start = wait_for_start(&target);
+    assert_eq!(
+        start.declaration,
+        Some(format!("{:x}", declared.declaring.declaration))
+    );
+    assert_eq!(start.resumes, Some(format!("{tail:x}")));
+    let run = Id::from_hex(&start.run).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match publisher.show(name) {
+            Ok(view) if view.runs.iter().any(|observed| observed.id == run) => break,
+            Ok(_) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<faculties::storage::IncompleteAttachedRead>()
+                    .is_some() => {}
+            Err(error) => return Err(error),
+        }
+        assert!(Instant::now() < deadline, "the run did not reach the publisher");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_run_signer(&publisher, run, &b_typed)?;
+    publisher.storage().close()?;
+    thread::sleep(Duration::from_millis(2200));
+    assert!(a.launcher.starts.lock().unwrap().is_empty());
+    assert_eq!(b.launcher.starts.lock().unwrap().len(), 1);
+    target.finish()?;
+    source.finish()?;
+    Ok(())
+}
+
 /// The run's realisation, as the Spawn successor holds it: exactly one
 /// keyed COMMIT whose facts say `run` realises a declaration, verified,
 /// admitted to WRITE on that exact successor, and authored by `signer`'s

@@ -295,3 +295,118 @@ fn a_switched_node_reports_its_typed_handle_in_status_config_inspect_and_health_
     let (legacy_records, _) = signed_records(&snapshot);
     assert!(legacy_records.is_empty(), "{legacy_records:?}");
 }
+
+/// What a switched node itself writes while it runs sync and maintenance --
+/// configuration, workspaces, health, metrics and service events, and the
+/// keyed ATTACHes of its maintenance -- is keyed: the pile holds no legacy
+/// COMMIT, MERGE, DERIVE or ATTACH at all.
+#[test]
+fn a_switched_node_appends_no_legacy_record_while_it_syncs_and_maintains() {
+    let dir = tempfile::tempdir().unwrap();
+    let (layout, legacy, typed) = switched_node(dir.path());
+    let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+    let writer = node.writer.clone();
+    let destination = writer
+        .private_collection(&mut node.pile, "health fixture")
+        .unwrap();
+    let view = node.config().unwrap();
+    node.put_settings(&view, &settings(true, true)).unwrap();
+    let view = node.config().unwrap();
+    node.set_health_destination(&view, Some(destination.handle()))
+        .unwrap();
+    let view = node.config().unwrap();
+    let revision = node.create_workspace(&view, "Keyed bundle").unwrap();
+    let workspace = node.config().unwrap().workspace(revision).unwrap().unwrap();
+    let message = workspace.routes[&faculties::schemas::message::DEFAULT_SCOPE_ID];
+    let message = triblespace::core::collection::Collection::open(
+        &node.pile.snapshot().unwrap(),
+        message,
+    )
+    .unwrap();
+    writer
+        .commit(
+            &mut node.pile,
+            message,
+            entity! { triblespace::core::metadata::name: "a keyed message" },
+        )
+        .unwrap();
+    node.close().unwrap();
+
+    let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
+    let status = wait_for(&app, |s| {
+        s.node.sync_running && s.node.maintenance_running && s.maintenance_publications > 0
+    });
+    thread::sleep(Duration::from_millis(500));
+    app.finish().unwrap();
+
+    let snapshot = crate::node_store::read_only_snapshot_as(
+        &layout.default_pile(),
+        faculties::storage::Host::Keyed(typed.public_key().get_handle()),
+    )
+    .unwrap();
+    let (legacy_records, keyed) = signed_records(&snapshot);
+    assert!(
+        legacy_records.is_empty(),
+        "a switched node appended legacy records: {legacy_records:?} (retained key {})",
+        hex::encode(legacy.verifying_key().as_bytes())
+    );
+    assert!(keyed > 0);
+    // Its maintenance published keyed ATTACHes (counted above, by hop), the
+    // only attachments its store believes.
+    assert!(status.maintenance_publications > 0);
+}
+
+/// Content written before the switch stays readable on the switched node:
+/// a legacy collection reads as the retained key, the historical subject
+/// its READ policy names, which signs nothing; the legacy configuration
+/// stays readable for history; and the node does not take it for its own
+/// configuration or write it.
+#[test]
+fn legacy_content_stays_readable_on_a_switched_node() {
+    use triblespace::core::metadata;
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir(&layout.dir).unwrap();
+    let legacy = init::prepare(&layout.bootstrap()).unwrap();
+    let mut before = NodeStore::open(&layout.default_pile(), legacy.clone()).unwrap();
+    let view = before.config().unwrap();
+    before.put_settings(&view, &settings(false, true)).unwrap();
+    let old = before
+        .writer
+        .clone()
+        .private_collection(&mut before.pile, "pre-switch notes")
+        .unwrap();
+    before
+        .pile
+        .commit(old, &legacy, entity! { metadata::name: "written before the switch" })
+        .unwrap();
+    before.close().unwrap();
+    crate::node_keys::switched_fixture(&layout.default_key());
+    let binding = NodeBinding {
+        pile: layout.default_pile(),
+        key: layout.default_key(),
+        signer: legacy.verifying_key().to_bytes(),
+    };
+
+    let discovery = crate::workspace::Discovery::open(&binding).unwrap();
+    let probed = discovery.probe(old.handle()).unwrap();
+    assert!(probed.read, "legacy content reads as the retained key");
+    assert!(!probed.write, "a switched node does not write a legacy collection");
+
+    let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+    let snapshot = node.pile.snapshot().unwrap();
+    let facts: TribleSet = snapshot.collection(old).unwrap().view().unwrap();
+    assert!(!facts.is_empty(), "the pre-switch note reads on the switched node");
+    // The legacy configuration is history: readable, not this node's.
+    let history = triblespace::core::collection::Collection::open(
+        &snapshot,
+        faculties::config::handle(legacy.verifying_key()),
+    )
+    .unwrap();
+    let history = crate::node_store::ConfigView::from_snapshot(snapshot.clone(), history).unwrap();
+    assert!(history.settings().unwrap().maintenance_enabled);
+    assert!(!history.settings().unwrap().sync_enabled);
+    assert_ne!(node.config.handle(), faculties::config::handle(legacy.verifying_key()));
+    assert_eq!(node.config().unwrap().settings().unwrap(), NodeSettings::default());
+    node.close().unwrap();
+}
