@@ -45,7 +45,7 @@ mod codex_delivery;
 mod delivery_policy;
 mod delivery_profiles;
 mod parented_runs;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod spawn_delivery;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
