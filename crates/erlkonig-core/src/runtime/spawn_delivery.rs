@@ -199,7 +199,7 @@ impl SpawnDelivery {
     /// one its run replaces. A profile its predecessor's end retired stays
     /// retired until the run binds.
     pub(super) fn provision(&self, child: &Child) -> Result<PathBuf> {
-        faculties::spawn::given_name(child.name)?;
+        faculties::spawn::require_zooid_name(child.name)?;
         ensure!(
             child.transcript_root.is_absolute(),
             "the provider transcript root must be absolute"

@@ -66,11 +66,22 @@ fn submit(
     slot: &str,
     local: Option<PathBuf>,
 ) -> Result<Spawned> {
+    let brief = "Non-model recurring receiver fixture";
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        let seeded = seed_named_zooid(spawn, NAME, brief);
+        if let Err(error) = seeded {
+            if Instant::now() < deadline
+                && format!("{error:#}").contains("cannot read")
+            {
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            return Err(error);
+        }
         match spawn.spawn(&SpawnRequest {
             name: Some(NAME.into()),
-            brief: Some("Non-model recurring receiver fixture".into()),
+            brief: Some(brief.into()),
             spawner: PUBLISHER.into(),
             place: PlaceWish::At(Place::Host(host.to_inline())),
             declare: DeclareWish {
@@ -293,9 +304,11 @@ fn recurring_slots_cross_nodes_and_settlement_wakes_latest_without_resubmission(
 fn unplaced_zooid_gets_its_first_context_when_first_placed() -> Result<()> {
     let (_directory, _a, b) = pair()?;
     let publisher = b.fixture_spawn()?;
+    let brief = "Non-model recurring receiver fixture";
+    seed_named_zooid(&publisher, NAME, brief)?;
     let mut request = SpawnRequest {
         name: Some(NAME.into()),
-        brief: Some("Non-model recurring receiver fixture".into()),
+        brief: Some(brief.into()),
         spawner: PUBLISHER.into(),
         place: PlaceWish::At(Place::AnyHost),
         declare: DeclareWish {

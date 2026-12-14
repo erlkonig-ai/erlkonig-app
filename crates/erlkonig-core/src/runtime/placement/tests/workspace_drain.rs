@@ -85,7 +85,7 @@ fn call_mcp_raw(
     serde_json::from_str(payload).unwrap_or_else(|e| panic!("invalid JSON for {name}: {e}: {raw}"))
 }
 
-fn call_mcp_ok(addr: &str, token: &str, sid: &str, id: u64, name: &str, arguments: Value) -> Value {
+pub(super) fn call_mcp_ok(addr: &str, token: &str, sid: &str, id: u64, name: &str, arguments: Value) -> Value {
     let rpc = call_mcp_raw(addr, token, sid, id, name, arguments);
     assert!(
         rpc.get("error").is_none(),
@@ -103,7 +103,7 @@ fn call_mcp_ok(addr: &str, token: &str, sid: &str, id: u64, name: &str, argument
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{name} text not JSON: {e}: {text}"))
 }
 
-fn mcp_endpoint(runtime: &Runtime, layout: &Layout) -> (String, String, String) {
+pub(super) fn mcp_endpoint(runtime: &Runtime, layout: &Layout) -> (String, String, String) {
     let deadline = Instant::now() + Duration::from_secs(15);
     let url = loop {
         if let Some(url) = runtime.status().mcp_url {

@@ -468,10 +468,40 @@ impl Scratch {
     }
 }
 
+/// Seed an existing named zooid (core + stored name) before calling `Spawn::spawn`
+/// with an explicit `name`, matching `faculties >= 11ede008` where `name` only
+/// addresses an already-existing zooid or persona while remaining compatible with
+/// earlier `faculties` pins.
+pub(super) fn seed_named_zooid(spawn: &Spawn, name: &str, brief: &str) -> Result<()> {
+    if spawn.show(name).is_ok() {
+        return Ok(());
+    }
+    let (mut seeded, zooid, _) = faculties::spawn::spawn_core(brief)?;
+    seeded += faculties::spawn::name_fragment(zooid, name, None);
+    let storage = spawn.storage();
+    storage.with_store(|store, signer, runtime| {
+        let collection = storage.open_collection_write(
+            store,
+            schema::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+            runtime,
+        )?;
+        store.commit(collection, signer, seeded)?;
+        runtime.block_on(faculties::storage::ensure_downstream(
+            store,
+            collection,
+            signer,
+        ))?;
+        Ok(())
+    })
+}
+
 fn publish(spawn: &Spawn, name: &str, place: PlaceWish) -> Result<faculties::spawn::Spawned> {
+    let brief = format!("Non-model fixture {name}");
+    seed_named_zooid(spawn, name, &brief)?;
     spawn.spawn(&SpawnRequest {
         name: Some(name.into()),
-        brief: Some(format!("Non-model fixture {name}")),
+        brief: Some(brief),
         spawner: PUBLISHER.into(),
         place,
         declare: DeclareWish::default(),
