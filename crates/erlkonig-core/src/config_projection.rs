@@ -1469,6 +1469,10 @@ fn pins(text: &str, marker: &str) -> Result<BTreeSet<Id>, String> {
         let words: Vec<&str> = command.split_whitespace().collect();
         for (at, word) in words.iter().enumerate() {
             if *word == marker {
+                // The CLI refuses a repeated option, even with the same value.
+                if !found.is_empty() {
+                    return Err(format!("{marker} appears more than once in the command"));
+                }
                 found.insert(exact(words.get(at + 1).copied().unwrap_or(""))?);
             } else if word.starts_with(&format!("{marker}=")) {
                 return Err(format!(
