@@ -1069,6 +1069,11 @@ fn consumer_pins_are_exact_arguments_and_assignments() {
         (zw, "[Unit]\nExecStart=/bin/erlkonig serve --zooid-workspace ID\n".into()),
         (zw, unit("ExecStart=/bin/erlkonig serve --zooid-workspace ID\nExecStart=/bin/erlkonig serve --zooid-workspace ID")),
         (zw, "#!/bin/sh\nexec /bin/erlkonig serve --zooid-workspace ID\n".into()),
+        // Astra's 63bf3650: the CLI rejects a repeated option, even with the same value.
+        (
+            zw,
+            unit("ExecStart=/bin/erlkonig serve --zooid-workspace ID --zooid-workspace ID"),
+        ),
         (zw, "#!/bin/sh\nexec /bin/erlkonig serve # --zooid-workspace ID\n".into()),
         (fw, unit("Environment=FACULTIES_WORKSPACE=ID\nEnvironment=")),
         (fw, "[Install]\nEnvironment=FACULTIES_WORKSPACE=ID\n".into()),
