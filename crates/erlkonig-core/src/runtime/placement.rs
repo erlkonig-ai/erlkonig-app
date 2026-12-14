@@ -6,8 +6,12 @@ use anyhow::{Context, Result, ensure};
 use ed25519_dalek::VerifyingKey;
 use faculties::spawn::{
     CoverWish, LaunchConfig, Launcher, Provider, RealiseRequest, Realised, Refusal, Spawn,
-    Standing, SystemdLauncher,
+    Standing,
 };
+#[cfg(target_os = "linux")]
+use faculties::spawn::SystemdLauncher;
+#[cfg(not(target_os = "linux"))]
+use faculties::spawn::{UnitSpec, WaiterSpec};
 use faculties::storage::Storage;
 use std::path::PathBuf;
 use std::sync::{
@@ -25,6 +29,40 @@ pub(super) mod embedded;
 mod hosted;
 #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
 mod mini;
+
+/// Non-Linux hosts have no standalone systemd user unit layer: cross-process
+/// exclusion for hosted zooids is enforced by the flock lease in
+/// `hosted::process` and by `unfinished_parented` in Spawn. `state()` therefore
+/// reports `"inactive"` so `Spawn::commit` can reuse existing personas without
+/// invoking `systemctl`, while standalone unit start/stop remain refused.
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Default)]
+struct NoSystemdLauncher;
+
+#[cfg(not(target_os = "linux"))]
+impl Launcher for NoSystemdLauncher {
+    fn start(&self, unit: &UnitSpec) -> Result<()> {
+        anyhow::bail!(
+            "standalone systemd unit {} is unavailable on this platform",
+            unit.unit
+        )
+    }
+
+    fn start_waiter(&self, waiter: &WaiterSpec) -> Result<()> {
+        anyhow::bail!(
+            "standalone systemd waiter {} is unavailable on this platform",
+            waiter.unit
+        )
+    }
+
+    fn state(&self, _unit: &str) -> Result<String> {
+        Ok("inactive".to_owned())
+    }
+
+    fn stop(&self, unit: &str) -> Result<()> {
+        anyhow::bail!("standalone systemd unit {unit} is unavailable on this platform")
+    }
+}
 
 /// Only the node operator supplies this binding. A replicated placement
 /// cannot choose a local executable, account or workspace. Portable declaration
@@ -134,7 +172,10 @@ impl PlacementExecutor {
             workdir,
             provider,
             launch,
+            #[cfg(target_os = "linux")]
             launcher: Arc::new(SystemdLauncher),
+            #[cfg(not(target_os = "linux"))]
+            launcher: Arc::new(NoSystemdLauncher),
             mcp_bridge: None,
             #[cfg(feature = "embedded-drive")]
             model: None,
