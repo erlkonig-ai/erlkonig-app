@@ -993,7 +993,10 @@ fn a_consumer_already_on_the_projected_revision_passes_a_rerun() {
 /// line), an exact `FACULTIES_WORKSPACE=ID` assignment, the whole token a
 /// 32-hex revision. Descriptions, `#` and `;` comments, other variable names,
 /// `--zooid-workspace=ID` (the CLI takes no such form), invalid values and
-/// quoting are not pins or are refused. Cases from Astra's review (04e59ab3).
+/// quoting are not pins or are refused. A unit is read as systemd reads it:
+/// `[Service]` sections only, across drop-ins, with `ExecStart=` and
+/// `Environment=` resets, and exactly one effective command. Scripts are not
+/// a supported consumer. Cases from Astra's reviews (04e59ab3, d8811c76).
 #[test]
 fn consumer_pins_are_exact_arguments_and_assignments() {
     let id = "123456789012345678901234567890AB";
@@ -1015,18 +1018,38 @@ fn consumer_pins_are_exact_arguments_and_assignments() {
     let unit = |line: &str| format!("[Service]\n{line}\n");
     let zw = "zooid-workspace";
     let fw = "faculties-workspace";
+    let old = "ABCDEF0123456789ABCDEF0123456789";
+    // As `systemctl cat` prints a unit and its drop-ins: an override that
+    // resets ExecStart and starts the remapped command.
+    let cat = format!(
+        "# /etc/systemd/user/erlkonig.service\n[Unit]\nDescription=Erlkonig\n\n\
+         [Service]\nExecStart=/bin/erlkonig serve --zooid-workspace {old}\n\n\
+         # /etc/systemd/user/erlkonig.service.d/90-release.conf\n[Service]\nExecStart=\n\
+         ExecStart=/bin/erlkonig serve --zooid-workspace ID --zooid-provider claude\n"
+    );
     for (kind, text) in [
         (
             zw,
             unit("ExecStart=/bin/erlkonig serve --zooid-workspace ID --zooid-provider claude"),
         ),
-        (
-            zw,
-            "#!/bin/sh\nexec /bin/erlkonig serve --zooid-workspace ID\n".into(),
-        ),
+        (zw, cat.clone()),
         (fw, unit("Environment=FACULTIES_WORKSPACE=ID")),
-        (fw, "export FACULTIES_WORKSPACE=ID\n".into()),
-        (fw, "FACULTIES_WORKSPACE=ID\n".into()),
+        (
+            fw,
+            unit(&format!(
+                "Environment=FACULTIES_WORKSPACE={old}\nEnvironment=\nEnvironment=FACULTIES_WORKSPACE=ID"
+            )),
+        ),
+        (
+            fw,
+            unit(&format!(
+                "Environment=FACULTIES_WORKSPACE={old}\nEnvironment=FACULTIES_WORKSPACE=ID"
+            )),
+        ),
+        (
+            fw,
+            "# the cutover's workspace\nFACULTIES_WORKSPACE=ID\n".into(),
+        ),
     ] {
         assert!(
             check(kind, &text).is_ok(),
@@ -1041,6 +1064,17 @@ fn consumer_pins_are_exact_arguments_and_assignments() {
         (zw, unit("; --zooid-workspace ID\nExecStart=/bin/erlkonig serve")),
         (zw, unit("# --zooid-workspace ID\nExecStart=/bin/erlkonig serve")),
         (zw, unit("ExecStart=/bin/sh -c \"/bin/erlkonig serve --zooid-workspace ID\"")),
+        // Astra's d8811c76: resets, sections, duplicates and scripts.
+        (zw, unit("ExecStart=/bin/erlkonig serve --zooid-workspace ID\nExecStart=\nExecStart=/bin/erlkonig serve")),
+        (zw, "[Unit]\nExecStart=/bin/erlkonig serve --zooid-workspace ID\n".into()),
+        (zw, unit("ExecStart=/bin/erlkonig serve --zooid-workspace ID\nExecStart=/bin/erlkonig serve --zooid-workspace ID")),
+        (zw, "#!/bin/sh\nexec /bin/erlkonig serve --zooid-workspace ID\n".into()),
+        (zw, "#!/bin/sh\nexec /bin/erlkonig serve # --zooid-workspace ID\n".into()),
+        (fw, unit("Environment=FACULTIES_WORKSPACE=ID\nEnvironment=")),
+        (fw, "[Install]\nEnvironment=FACULTIES_WORKSPACE=ID\n".into()),
+        (fw, "echo FACULTIES_WORKSPACE=ID\n".into()),
+        (fw, "export FACULTIES_WORKSPACE=ID\n".into()),
+        (fw, "FACULTIES_WORKSPACE=ID exec /bin/faculties\n".into()),
         (fw, unit("Environment=OLD_FACULTIES_WORKSPACE=ID")),
         (fw, unit("Environment=FACULTIES_WORKSPACE=ID-invalid")),
         (fw, unit("Environment=\"FACULTIES_WORKSPACE=ID\"")),
