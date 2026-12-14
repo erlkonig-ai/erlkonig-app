@@ -340,6 +340,7 @@ fn owner_sigkill_before_start_never_execs_provider() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs the real Agy binary and a scratch Gemini endpoint in an isolated network namespace"]
 fn direct_native_agy_two_turns() -> Result<()> {
