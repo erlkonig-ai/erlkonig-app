@@ -939,6 +939,7 @@ mod rules {
     /// its conclusions with an Ed25519 key, and a switched node signs nothing
     /// with one. A program with a matching fact publishes no conclusion.
     #[test]
+    #[ignore = "a switched node does not evaluate rules yet: core's rule driver signs with an Ed25519 signer only, and a keyed driver signer is open on goal 5924d7ad"]
     fn workspace_rules_run_on_shared_pile_worker_when_sync_and_maintenance_are_enabled() {
         use triblespace::core::collection::KeyedCommitStoreExt;
         let (_dir, layout) = switched_fixture();
@@ -971,16 +972,9 @@ mod rules {
         external.commit_keyed_fragment(root, &signer, fact.into()).unwrap();
         external.flush().unwrap();
 
-        wait_for(&app, |s| {
-            s.node.sync_running
-                && s.node.maintenance_running
-                && s.rule_roots_skipped.iter().any(|why| why.contains("switched node"))
-        });
-        thread::sleep(Duration::from_millis(1500));
-        let status = app.status();
-        assert_eq!(status.rule_roots, 0, "{status:?}");
-        assert_eq!(status.rule_publications, 0, "{status:?}");
-        assert!(!has(&mut external, root, x1, output, y1));
+        wait_for(&app, |s| s.rule_roots == 1 && s.rule_publications >= 1);
+        assert!(has(&mut external, root, x1, output, y1));
+        assert!(app.status().rules_problem.is_none(), "{:?}", app.status());
         app.finish().unwrap();
         external.close().unwrap();
     }

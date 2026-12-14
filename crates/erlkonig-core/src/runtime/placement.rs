@@ -446,46 +446,6 @@ fn require_placement_write(spawn: &Spawn) -> Result<()> {
     })
 }
 
-/// A started run's Relations, Message and Archive writes go through the
-/// compatibility path (those faculties are not on the keyed writer yet, goal
-/// 5924d7ad): signed with the retained key, with no ATTACH a switched node's
-/// store believes, so its own indexed reads would omit them until its
-/// maintenance attaches them. On a switched node, keyed-attach those routes'
-/// fact indexes now, as the node: keyed ATTACH by H only, nothing legacy. An
-/// unswitched node does nothing here; its writes attach as they always did.
-fn keyed_upkeep(spawn: &Spawn) -> Result<()> {
-    let storage = spawn.storage();
-    let Some(workspace) = storage.selected_workspace() else {
-        return Ok(());
-    };
-    storage.with_authored(|authored, _| {
-        if matches!(authored.key(), faculties::storage::NodeKey::Legacy(_)) {
-            return Ok(());
-        }
-        let snapshot = authored.store().snapshot()?;
-        let mut routes = Vec::new();
-        for role in [
-            faculties::schemas::relations::DEFAULT_SCOPE_ID,
-            faculties::schemas::message::DEFAULT_SCOPE_ID,
-            faculties::schemas::blockdag::DEFAULT_SCOPE_ID,
-        ] {
-            if let Some(root) = workspace.routes.get(&role) {
-                routes.push(faculties::collection_names::open_workspace_in(&snapshot, *root)?);
-            }
-        }
-        drop(snapshot);
-        for collection in routes {
-            authored.ensure_downstream(collection).with_context(|| {
-                format!(
-                    "keyed upkeep of blake3:{}",
-                    hex::encode(collection.handle().raw)
-                )
-            })?;
-        }
-        Ok(())
-    })
-}
-
 /// Whether `error` is an observation that selected a foundation it could not
 /// read, rather than a failure of what this executor is allowed to do.
 #[cfg(target_os = "linux")]
@@ -616,11 +576,6 @@ fn observe(
         let result = spawn.realise(&request);
         match result {
             Ok(Realised::Started(run)) => {
-                // Before the start is reported, so the run's settlement
-                // reads what its start wrote.
-                if let Err(error) = keyed_upkeep(spawn) {
-                    problems.push(format!("run {:x}: {error:#}", run.run));
-                }
                 eprintln!(
                     "Zooid {} started run {:x} in {}.",
                     run.name, run.run, run.unit

@@ -56,14 +56,18 @@ pub(crate) fn read_only_snapshot(path: &Path, signer: VerifyingKey) -> Result<Pi
     read_only_snapshot_as(path, faculties::storage::Host::Legacy(signer))
 }
 
-/// [`read_only_snapshot`] as `host`: a legacy key, or a switched node's H,
-/// whose keyed ATTACHes alone its fold believes.
+/// [`read_only_snapshot`] as `host`: a legacy key; a switched node's H and
+/// retained key, whose fold believes H's keyed ATTACHes and the retained
+/// key's MERGEs and ATTACHes on legacy collections only; or a typed-only H.
 pub(crate) fn read_only_snapshot_as(path: &Path, host: faculties::storage::Host) -> Result<PileSnapshot> {
     let file = PileFile::open_read_only(path)
         .with_context(|| format!("open pile read-only {}", path.display()))?;
     let mut pile = match host {
         faculties::storage::Host::Legacy(signer) => Pile::with_host(file, Some(signer)),
         faculties::storage::Host::Keyed(handle) => Pile::with_keyed_host(file, handle),
+        faculties::storage::Host::Switched { place, handle } => {
+            Pile::with_switched_hosts(file, place, handle)
+        }
     };
     let snapshot = pile.snapshot().map_err(anyhow::Error::from);
     let closed = pile.close().context("close read-only pile");

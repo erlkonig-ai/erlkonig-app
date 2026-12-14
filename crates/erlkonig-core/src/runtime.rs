@@ -197,10 +197,17 @@ impl Runtime {
         };
         let binding = crate::pile_upgrade::prepare(layout, binding, &writer, control)?;
         control.progress("Opening local services…")?;
-        // A switched node's one opened pile believes H's keyed ATTACHes only.
+        // A switched node's one opened pile believes H's keyed ATTACHes, and
+        // the retained key's MERGEs and ATTACHes on legacy collections only:
+        // the faculties not yet on the keyed writer (goal 5924d7ad) still
+        // sign with it, and their own writes stay readable through their
+        // indexes. The retained key is the one `NodeWriter::load` read from
+        // this node's key directory.
         let mut pile = match &writer {
             crate::node_keys::NodeWriter::Legacy(key) => Pile::open_as(&binding.pile, key.verifying_key()),
-            crate::node_keys::NodeWriter::Keyed(keyed) => Pile::open_as_keyed(&binding.pile, keyed.handle()),
+            crate::node_keys::NodeWriter::Keyed(keyed) => {
+                Pile::open_as_switched(&binding.pile, writer.place(), keyed.handle())
+            }
         }
         .with_context(|| format!("open node pile {}", binding.pile.display()))?;
         let replay = replay_local(&mut pile, CLIMB_STEP, || !control.is_cancelled())
