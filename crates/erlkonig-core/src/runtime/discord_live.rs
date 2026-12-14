@@ -22,11 +22,6 @@ use std::{
 use tokio::sync::watch;
 use triblespace::core::id::Id;
 
-const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
-const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(30);
-const HEALTHY_RESET_AFTER: Duration = Duration::from_secs(60);
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
 /// Entrypoint for `erlkonig discord-live [args...]`, forwarding straight into
 /// `faculties::discord::cli::run_from(["discord", "live", ...])` over the pile.
 pub fn run_command<I, T>(args: I) -> Result<()>
@@ -34,6 +29,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString>,
 {
+    faculties::tls::install_default_provider();
     let mut forwarded = vec![
         std::ffi::OsString::from("discord"),
         std::ffi::OsString::from("live"),
@@ -131,10 +127,6 @@ pub struct DiscordLiveConfig {
     pub hear_voice_messages_from: Vec<NonZeroU64>,
     pub voice_env: BTreeMap<String, String>,
     #[serde(skip)]
-    initial_backoff: Duration,
-    #[serde(skip)]
-    max_backoff: Duration,
-    #[serde(skip)]
     gateway_url: Option<String>,
 }
 
@@ -161,8 +153,6 @@ impl DiscordLiveConfig {
             hear: parsed.hear,
             hear_voice_messages_from: parsed.hear_voice_messages_from,
             voice_env: parsed.voice_env,
-            initial_backoff: DEFAULT_INITIAL_BACKOFF,
-            max_backoff: DEFAULT_MAX_BACKOFF,
             gateway_url: None,
         };
         config.validate()?;
@@ -269,48 +259,31 @@ pub(crate) fn prepare_session(
     faculties::discord::live::prepare(Some(pinned), None, config.to_live_options())
 }
 
+/// Run the prepared in-process `faculties::discord::live::Live` session on its
+/// own dedicated thread until `stop` resolves or a fatal error occurs.
+///
+/// `faculties::discord::live::run_until` already recovers all transient gateway
+/// disconnects, voice drops, say failures, and intake errors internally while
+/// keeping its loaded speech/hearing models resident. It exits without `stop`
+/// only on an unrecoverable fatal failure (invalid token, task panic, broken
+/// speech model); in that case this worker records `discord_live_problem` loudly
+/// and stops cleanly instead of respawning duplicate GPU residents in a loop.
 pub(crate) fn spawn(
     config: DiscordLiveConfig,
     initial_live: faculties::discord::live::Live,
-    node: super::SharedNode,
-    shared_storage: faculties::storage::Storage,
-    signer: VerifyingKey,
     stop: watch::Receiver<bool>,
     status: Arc<Mutex<Status>>,
 ) -> Result<JoinHandle<Result<()>>> {
     thread::Builder::new()
         .name("erlkonig-discord-live".into())
         .spawn(move || {
+            faculties::tls::install_default_provider();
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .context("start in-process discord-live async runtime")?;
-            let mut pending_live = Some(initial_live);
-            let mut backoff = config.initial_backoff;
 
-            while !*stop.borrow() {
-                let live = match pending_live.take() {
-                    Some(live) => live,
-                    None => match prepare_session(&config, &node, &shared_storage, signer) {
-                        Ok(live) => live,
-                        Err(error) => {
-                            let problem = format!("{error:#}");
-                            eprintln!("Erlkonig discord-live prepare failed: {problem}");
-                            super::update(&status, |s| {
-                                s.discord_live_running = false;
-                                s.discord_live_restarts =
-                                    s.discord_live_restarts.saturating_add(1);
-                                s.discord_live_problem = Some(problem);
-                            });
-                            if sleep_interruptible(backoff, &stop) {
-                                break;
-                            }
-                            backoff = (backoff * 2).min(config.max_backoff);
-                            continue;
-                        }
-                    },
-                };
-
+            if !*stop.borrow() {
                 let started_at = Instant::now();
                 eprintln!(
                     "Erlkonig discord-live started in-process (workspace {}).",
@@ -322,38 +295,27 @@ pub(crate) fn spawn(
                 });
 
                 let outcome = rt.block_on(faculties::discord::live::run_until(
-                    live,
+                    initial_live,
                     super::stopping(stop.clone()),
                 ));
 
-                if *stop.borrow() {
-                    break;
+                if !*stop.borrow() {
+                    let uptime = started_at.elapsed();
+                    let why = match outcome {
+                        Ok(()) => "ended unexpectedly".to_owned(),
+                        Err(error) => format!("{error:#}"),
+                    };
+                    let problem = format!(
+                        "discord-live stopped fatally ({why}) after {}s; not respawning in-process to avoid leaking GPU residents",
+                        uptime.as_secs(),
+                    );
+                    eprintln!("Erlkonig discord-live: {problem}");
+                    super::update(&status, |s| {
+                        s.discord_live_running = false;
+                        s.discord_live_restarts = s.discord_live_restarts.saturating_add(1);
+                        s.discord_live_problem = Some(problem);
+                    });
                 }
-
-                let uptime = started_at.elapsed();
-                if uptime >= HEALTHY_RESET_AFTER {
-                    backoff = config.initial_backoff;
-                }
-                let why = match outcome {
-                    Ok(()) => "ended unexpectedly".to_owned(),
-                    Err(error) => format!("{error:#}"),
-                };
-                let problem = format!(
-                    "discord-live stopped ({why}) after {}s; restarting in {}s",
-                    uptime.as_secs(),
-                    backoff.as_secs()
-                );
-                eprintln!("Erlkonig discord-live: {problem}");
-                super::update(&status, |s| {
-                    s.discord_live_running = false;
-                    s.discord_live_restarts = s.discord_live_restarts.saturating_add(1);
-                    s.discord_live_problem = Some(problem);
-                });
-
-                if sleep_interruptible(backoff, &stop) {
-                    break;
-                }
-                backoff = (backoff * 2).min(config.max_backoff);
             }
 
             super::update(&status, |s| {
@@ -363,17 +325,6 @@ pub(crate) fn spawn(
             Ok(())
         })
         .context("spawn erlkonig-discord-live worker thread")
-}
-
-fn sleep_interruptible(duration: Duration, stop: &watch::Receiver<bool>) -> bool {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        if *stop.borrow() {
-            return true;
-        }
-        thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
-    }
-    *stop.borrow()
 }
 
 #[cfg(test)]
@@ -449,5 +400,36 @@ mod tests {
                 "expected error for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn fatal_live_exit_stops_once_without_respawn_loop() {
+        let ws = format!("{:X}", *triblespace::core::id::genid());
+        let cfg = DiscordLiveConfig {
+            workspace: ws,
+            state_dir: None,
+            guild: None,
+            voice_channel: None,
+            announce: None,
+            greeting: default_greeting(),
+            intake_channels: Vec::new(),
+            intake_dms: true,
+            hear: false,
+            hear_voice_messages_from: Vec::new(),
+            voice_env: BTreeMap::new(),
+            gateway_url: None,
+        };
+        // A Live with no intake and no voice causes run_until() to return Err immediately
+        // ("nothing to run"); spawn() must record discord_live_problem and exit cleanly once.
+        let empty_live = faculties::discord::live::Live::empty("synthetic");
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let handle = spawn(cfg, empty_live, stop_rx, status.clone()).unwrap();
+        handle.join().unwrap().unwrap();
+        let st = status.lock().unwrap().clone();
+        assert!(!st.discord_live_running);
+        assert_eq!(st.discord_live_restarts, 1);
+        let problem = st.discord_live_problem.expect("expected fatal problem");
+        assert!(problem.contains("not respawning"), "{problem}");
     }
 }

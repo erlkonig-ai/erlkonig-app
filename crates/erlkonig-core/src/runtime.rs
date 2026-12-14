@@ -206,6 +206,9 @@ impl Runtime {
         control: &crate::pile_upgrade::StartupControl,
         guard: ResourceCheck,
     ) -> Result<Self> {
+        // Install the single process-wide rustls CryptoProvider once before any
+        // network/TLS worker (Discord gateway, Songbird, Teams, Mail, Web) starts.
+        faculties::tls::install_default_provider();
         control.check()?;
         ensure_private_dir(&layout.dir)?;
         let lock = lease(&layout.lock()).context(
@@ -532,14 +535,9 @@ impl Runtime {
         if let Some((discord_cfg, initial_live)) = prepared_discord_live {
             let discord_stop = app.stop.subscribe();
             let discord_status = app.status.clone();
-            let discord_node = app.node.clone();
-            let discord_storage = app.shared_storage.clone();
             app.workers.push(discord_live::spawn(
                 discord_cfg,
                 initial_live,
-                discord_node,
-                discord_storage,
-                signer.verifying_key(),
                 discord_stop,
                 discord_status,
             )?);
