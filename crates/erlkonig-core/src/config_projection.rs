@@ -1253,9 +1253,10 @@ fn mint_roots(spec: &MintSpec, keyed: &KeyedWriter) -> Result<Vec<Blob<SigningPu
 }
 
 /// Check a consumer's file read-only: it must pin the declared revision
-/// and no other. A pin is an actual argument or assignment ([`pins`]): an
-/// exact `--zooid-workspace ID` pair, an exact `FACULTIES_WORKSPACE=ID`
-/// assignment, or a Mini provision's `workspace` field. A consumer of kind
+/// and no other. A pin is an actual argument or assignment ([`pins`]): the
+/// effective `--zooid-workspace ID` of a systemd unit, the effective
+/// `FACULTIES_WORKSPACE=ID` of a unit or an environment file, or a Mini
+/// provision's `workspace` field. A consumer of kind
 /// `other` has no known syntax, so its file is only scanned for any 32-hex
 /// revision of either configuration (legacy or projected), and the result is
 /// reported as advisory: such a scan cannot tell a comment from a pin. A Mini
@@ -1359,76 +1360,120 @@ fn consumer_file(
     Ok(notes)
 }
 
-/// The revisions `text` pins with `marker`: `--zooid-workspace` as a
-/// command argument, or `FACULTIES_WORKSPACE` as an assignment. In a systemd
-/// unit (a file with a `[Section]` line) only `ExecStart=` lines are
-/// commands and only `Environment=` and `ExecStart=` lines carry
-/// assignments; elsewhere (a script or an environment file) every line does.
-/// Lines starting with `#` or `;` are comments. Words are split on
-/// whitespace and the pinned value must be the whole next word (the argument)
-/// or the whole value (the assignment), exactly 32 hex digits. Syntax this
-/// does not interpret is refused rather than guessed: quotes or backslashes
-/// on a line that names the marker, and `--zooid-workspace=ID`, which the
-/// CLI does not accept. Not a shell or systemd interpreter.
+/// The revisions `text` pins with `marker`, read as narrowly as the
+/// cutover needs. `--zooid-workspace` is read from a systemd unit only (as
+/// `systemctl cat` prints it, drop-ins included): `[Service]` sections, an
+/// empty `ExecStart=` resets the commands before it, and exactly one
+/// effective ExecStart must remain; the pin is the whole word after
+/// `--zooid-workspace` in it. `FACULTIES_WORKSPACE` is read from a unit's
+/// `[Service]` `Environment=` assignments (an empty `Environment=` resets
+/// them, the last assignment wins), or from a plain environment file whose
+/// lines naming it are exactly `NAME=VALUE`. Lines starting with `#` or `;`
+/// are comments. A pinned value is exactly 32 hex digits. Anything else
+/// naming the marker (scripts, `export`, `echo`, quoting, backslashes,
+/// `--zooid-workspace=ID`, which the CLI does not accept) is refused rather
+/// than guessed. Not a shell or systemd interpreter.
 fn pins(text: &str, marker: &str) -> Result<BTreeSet<Id>, String> {
-    let exact = |value: &str| -> Option<Id> {
+    let exact = |value: &str| -> Result<Id, String> {
         (value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| Id::from_hex(value))
             .flatten()
+            .ok_or_else(|| format!("{marker} has the value {value:?}, not a 32-hex revision"))
     };
-    let unit = text.lines().any(|line| {
-        let line = line.trim();
-        line.starts_with('[') && line.ends_with(']')
-    });
-    let argument = marker.starts_with("--");
-    let mut found = BTreeSet::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let body = if unit {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            match key.trim() {
-                "ExecStart" => value.trim_start_matches(['-', '@', ':', '+', '!']),
-                "Environment" if !argument => value,
-                _ => continue,
-            }
-        } else {
-            line.strip_prefix("export ").unwrap_or(line)
-        };
-        if !body.contains(marker) {
-            continue;
-        }
-        if body.contains(['"', '\'', '\\']) {
+    let unquoted = |line: &str| -> Result<(), String> {
+        if line.contains(['"', '\'', '\\']) {
             return Err(format!(
                 "{marker} on a line with quotes or backslashes, which this check does not \
                  interpret: {line:?}"
             ));
         }
-        let words: Vec<&str> = body.split_whitespace().collect();
+        Ok(())
+    };
+    let lines = || {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with(';'))
+    };
+    let unit = lines().any(|line| line.starts_with('[') && line.ends_with(']'));
+    let argument = marker.starts_with("--");
+    if !unit {
+        if argument {
+            return Err(format!(
+                "{marker} is read from a systemd unit's [Service] ExecStart= only, and this \
+                 file has no [Section]"
+            ));
+        }
+        let mut value = None;
+        for line in lines().filter(|line| line.contains(marker)) {
+            unquoted(line)?;
+            let Some((name, assigned)) = line.split_once('=') else {
+                return Err(format!("{line:?} names {marker} but is not NAME=VALUE"));
+            };
+            if name.contains(char::is_whitespace) || assigned.contains(char::is_whitespace) {
+                return Err(format!(
+                    "{line:?}: an environment file's lines naming {marker} must be exactly \
+                     NAME=VALUE"
+                ));
+            }
+            if name == marker {
+                value = Some(exact(assigned)?);
+            }
+        }
+        return Ok(value.into_iter().collect());
+    }
+    let mut service = false;
+    let mut commands: Vec<&str> = Vec::new();
+    let mut assigned: Option<Id> = None;
+    for line in lines() {
+        if line.starts_with('[') && line.ends_with(']') {
+            service = line == "[Service]";
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=').filter(|_| service) else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "ExecStart" if value.is_empty() => commands.clear(),
+            "ExecStart" => commands.push(value),
+            "Environment" if !argument && value.is_empty() => assigned = None,
+            "Environment" if !argument && value.contains(marker) => {
+                unquoted(line)?;
+                for word in value.split_whitespace() {
+                    if let Some((name, set)) = word.split_once('=') {
+                        if name == marker {
+                            assigned = Some(exact(set)?);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !argument {
+        return Ok(assigned.into_iter().collect());
+    }
+    let command = match commands.as_slice() {
+        [] => return Ok(BTreeSet::new()),
+        [command] => command.trim_start_matches(['-', '@', ':', '+', '!']),
+        several => {
+            return Err(format!(
+                "{} effective ExecStart= commands; the cutover reads exactly one",
+                several.len()
+            ));
+        }
+    };
+    let mut found = BTreeSet::new();
+    if command.contains(marker) {
+        unquoted(command)?;
+        let words: Vec<&str> = command.split_whitespace().collect();
         for (at, word) in words.iter().enumerate() {
-            if argument {
-                if *word == marker {
-                    let value = words.get(at + 1).copied().unwrap_or("");
-                    let id = exact(value).ok_or_else(|| {
-                        format!("{marker} is followed by {value:?}, not a 32-hex revision")
-                    })?;
-                    found.insert(id);
-                } else if word.starts_with(&format!("{marker}=")) {
-                    return Err(format!(
-                        "{word:?}: the CLI takes {marker} and its value as two words"
-                    ));
-                }
-            } else if let Some((name, value)) = word.split_once('=') {
-                if name == marker {
-                    let id = exact(value).ok_or_else(|| {
-                        format!("{marker} is assigned {value:?}, not a 32-hex revision")
-                    })?;
-                    found.insert(id);
-                }
+            if *word == marker {
+                found.insert(exact(words.get(at + 1).copied().unwrap_or(""))?);
+            } else if word.starts_with(&format!("{marker}=")) {
+                return Err(format!(
+                    "{word:?}: the CLI takes {marker} and its value as two words"
+                ));
             }
         }
     }
