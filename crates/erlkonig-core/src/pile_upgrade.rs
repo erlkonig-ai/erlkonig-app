@@ -59,6 +59,7 @@ pub struct StartupControl {
     delivery_authority: Option<Arc<crate::runtime::LaunchDeliveryAuthority>>,
     wemm_upkeep: Option<crate::runtime::WemmUpkeepConfig>,
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
+    discord_live: Option<crate::runtime::DiscordLiveConfig>,
 }
 
 impl StartupControl {
@@ -76,6 +77,7 @@ impl StartupControl {
             delivery_authority: None,
             wemm_upkeep: None,
             tool_gate: None,
+            discord_live: None,
         }
     }
 
@@ -104,6 +106,15 @@ impl StartupControl {
 
     pub(crate) fn tool_gate(&self) -> Option<crate::tool_gate::ToolBoundaryGate> {
         self.tool_gate.clone()
+    }
+
+    pub fn with_discord_live(mut self, config: crate::runtime::DiscordLiveConfig) -> Self {
+        self.discord_live = Some(config);
+        self
+    }
+
+    pub(crate) fn discord_live(&self) -> Option<crate::runtime::DiscordLiveConfig> {
+        self.discord_live.clone()
     }
 
     /// Opt in after a trusted local launcher has authorized an exact run and

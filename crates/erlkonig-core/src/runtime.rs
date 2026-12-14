@@ -52,6 +52,8 @@ pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliver
 mod workspace_upkeep;
 mod wemm_upkeep;
 pub use wemm_upkeep::WemmUpkeepConfig;
+mod discord_supervisor;
+pub use discord_supervisor::{DiscordLiveConfig, run_command as run_discord_live_command};
 mod shared_pile;
 mod maintenance_worker;
 mod discovery;
@@ -411,6 +413,22 @@ impl Runtime {
             let error = crate::node_store::with_close_error(error, shared_closed);
             return Err(crate::node_store::with_close_error(error, pile_closed));
         }
+        let discord_live = control.discord_live();
+        if let Some(config) = &discord_live {
+            if let Err(error) = config.validate() {
+                let closed = node
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .map_or(Ok(()), NodeStore::close);
+                let shared_closed = shared_storage.close();
+                drop((authority, channel, hosted_mcp, endpoint));
+                let pile_closed = shared_pile.close().context("close node pile");
+                let error = crate::node_store::with_close_error(error, closed);
+                let error = crate::node_store::with_close_error(error, shared_closed);
+                return Err(crate::node_store::with_close_error(error, pile_closed));
+            }
+        }
         let (stop, _) = watch::channel(false);
         let placement_executor = control.placement_executor();
         let (placement_drain, mut placement_drain_rx) = match &placement_executor {
@@ -471,6 +489,7 @@ impl Runtime {
         let tool_gate = app.tool_gate.clone();
         let mcp_url = app.status().mcp_url.context("local MCP address")?;
         let hosted_mcp_url = mcp_url.clone();
+        let discord_mcp_url = mcp_url.clone();
         let hosted_storage = shared_storage.clone();
         let hosted_authority = hosted_mcp.clone();
         app.workers.push(
@@ -531,6 +550,17 @@ impl Runtime {
             "erlkonig-endpoint-{}.lock",
             hex::encode(binding.signer)
         ));
+        if let Some(discord_cfg) = discord_live {
+            let discord_stop = app.stop.subscribe();
+            let discord_status = app.status.clone();
+            app.workers.push(discord_supervisor::spawn(
+                discord_cfg,
+                discord_mcp_url,
+                layout.dir.clone(),
+                discord_stop,
+                discord_status,
+            )?);
+        }
         let placements = if let Some(executor) = placement_executor {
             let binding = app.binding.clone();
             let node = app.node.clone();
