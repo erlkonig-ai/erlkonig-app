@@ -753,7 +753,10 @@ mod hosted_mcp_fence_tests {
         let worker = std::thread::spawn(move || {
             let _ = release_rx.recv();
             Ok(Reaped {
-                status: std::process::Command::new("/bin/true").status().unwrap(),
+                status: std::process::Command::new("/bin/sh")
+                    .args(["-c", "exit 0"])
+                    .status()
+                    .unwrap(),
                 input_problem: None,
                 oom_killed: Ok(None),
             })
@@ -807,7 +810,10 @@ mod hosted_mcp_fence_tests {
 
         let worker_exit = std::thread::spawn(|| {
             Ok(Reaped {
-                status: std::process::Command::new("/bin/true").status().unwrap(),
+                status: std::process::Command::new("/bin/sh")
+                    .args(["-c", "exit 0"])
+                    .status()
+                    .unwrap(),
                 input_problem: None,
                 oom_killed: Ok(None),
             })
@@ -816,7 +822,10 @@ mod hosted_mcp_fence_tests {
         let worker_shut = std::thread::spawn(move || {
             let _ = rx.recv();
             Ok(Reaped {
-                status: std::process::Command::new("/bin/true").status().unwrap(),
+                status: std::process::Command::new("/bin/sh")
+                    .args(["-c", "exit 0"])
+                    .status()
+                    .unwrap(),
                 input_problem: None,
                 oom_killed: Ok(None),
             })

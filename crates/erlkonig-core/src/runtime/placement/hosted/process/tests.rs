@@ -2,6 +2,7 @@ use super::*;
 use std::{
     fs,
     os::unix::process::ExitStatusExt,
+    #[cfg(target_os = "linux")]
     path::PathBuf,
     sync::{
         Arc,
@@ -46,14 +47,17 @@ fn shutdown_records_only_a_live_child_before_closing_its_input() -> Result<()> {
         (false, Stop::Cancelled),
         (false, Stop::Shutdown),
     ] {
-        let mut child = Command::new(if already_exited {
-            "/bin/false"
+        let mut command = if already_exited {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "exit 1"]);
+            cmd
         } else {
-            "/bin/cat"
-        })
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()?;
+            Command::new("/bin/cat")
+        };
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
         if already_exited {
             // The thread still has scope cleanup and a feeder join ahead.
             assert!(!child.wait()?.success());
