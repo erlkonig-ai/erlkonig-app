@@ -987,3 +987,65 @@ fn a_consumer_already_on_the_projected_revision_passes_a_rerun() {
     );
     assert_eq!(f.bytes(), before, "the rerun writes nothing");
 }
+
+/// Consumer pins are real arguments and assignments: an exact
+/// `--zooid-workspace ID` pair in a unit's ExecStart (or a script's command
+/// line), an exact `FACULTIES_WORKSPACE=ID` assignment, the whole token a
+/// 32-hex revision. Descriptions, `#` and `;` comments, other variable names,
+/// `--zooid-workspace=ID` (the CLI takes no such form), invalid values and
+/// quoting are not pins or are refused. Cases from Astra's review (04e59ab3).
+#[test]
+fn consumer_pins_are_exact_arguments_and_assignments() {
+    let id = "123456789012345678901234567890AB";
+    let revision = Id::from_hex(id).unwrap();
+    let known = BTreeSet::from([revision]);
+    let dir = tempfile::tempdir().unwrap();
+    let check = |kind: &str, text: &str| {
+        let path = dir.path().join("consumer");
+        std::fs::write(&path, text.replace("ID", id)).unwrap();
+        consumer_file(
+            &path,
+            kind,
+            revision,
+            &known,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+    };
+    let unit = |line: &str| format!("[Service]\n{line}\n");
+    let zw = "zooid-workspace";
+    let fw = "faculties-workspace";
+    for (kind, text) in [
+        (
+            zw,
+            unit("ExecStart=/bin/erlkonig serve --zooid-workspace ID --zooid-provider claude"),
+        ),
+        (
+            zw,
+            "#!/bin/sh\nexec /bin/erlkonig serve --zooid-workspace ID\n".into(),
+        ),
+        (fw, unit("Environment=FACULTIES_WORKSPACE=ID")),
+        (fw, "export FACULTIES_WORKSPACE=ID\n".into()),
+        (fw, "FACULTIES_WORKSPACE=ID\n".into()),
+    ] {
+        assert!(
+            check(kind, &text).is_ok(),
+            "{kind}: {text:?}: {:?}",
+            check(kind, &text)
+        );
+    }
+    for (kind, text) in [
+        (zw, unit("ExecStart=/bin/erlkonig serve --zooid-workspace=ID")),
+        (zw, unit("ExecStart=/bin/erlkonig serve --zooid-workspace ID-invalid")),
+        (zw, "[Unit]\nDescription=was --zooid-workspace ID\n[Service]\nExecStart=/bin/erlkonig serve\n".into()),
+        (zw, unit("; --zooid-workspace ID\nExecStart=/bin/erlkonig serve")),
+        (zw, unit("# --zooid-workspace ID\nExecStart=/bin/erlkonig serve")),
+        (zw, unit("ExecStart=/bin/sh -c \"/bin/erlkonig serve --zooid-workspace ID\"")),
+        (fw, unit("Environment=OLD_FACULTIES_WORKSPACE=ID")),
+        (fw, unit("Environment=FACULTIES_WORKSPACE=ID-invalid")),
+        (fw, unit("Environment=\"FACULTIES_WORKSPACE=ID\"")),
+        (fw, "# FACULTIES_WORKSPACE=ID\n".into()),
+    ] {
+        assert!(check(kind, &text).is_err(), "{kind}: {text:?} was taken as a pin");
+    }
+}
