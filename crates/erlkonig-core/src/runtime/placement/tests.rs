@@ -479,19 +479,19 @@ pub(super) fn seed_named_zooid(spawn: &Spawn, name: &str, brief: &str) -> Result
     let (mut seeded, zooid, _) = faculties::spawn::spawn_core(brief)?;
     seeded += faculties::spawn::name_fragment(zooid, name, None);
     let storage = spawn.storage();
-    storage.with_store(|store, signer, runtime| {
-        let collection = storage.open_collection_write(
-            store,
+    // As Spawn itself publishes on this line: as the node, through the keyed
+    // writer on a switched node, whose Spawn route is a keyed successor the
+    // retained key may not write.
+    storage.with_authored(|authored, runtime| {
+        let node = authored.key().id();
+        let collection = storage.open_collection_write_as(
+            authored.store(),
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
-        store.commit(collection, signer, seeded)?;
-        runtime.block_on(faculties::storage::ensure_downstream(
-            store,
-            collection,
-            signer,
-        ))?;
+        authored.commit(collection, seeded)?;
+        authored.ensure_downstream(collection)?;
         Ok(())
     })
 }

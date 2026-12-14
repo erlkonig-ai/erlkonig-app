@@ -128,7 +128,9 @@ pub(super) fn mcp_endpoint(runtime: &Runtime, layout: &Layout) -> (String, Strin
 fn hosted_live_scratch(directory: &Path) -> Result<Scratch> {
     let (layout, signer) = scratch_identity(&directory.join("node"))?;
     let policy = triblespace::core::collection::private_policy(signer.verifying_key());
-    let mut fixture = Scratch::configure(
+    // On the /38 line a scratch identity is a switched node: its Spawn route
+    // is its keyed successor.
+    let mut fixture = Scratch::configure_switched(
         layout,
         signer,
         policy,
@@ -300,7 +302,7 @@ fn config_remove_workspace_over_http_drains_without_parent_stopped() -> Result<(
     let fixture = hosted_live_scratch(directory.path())?;
     let name = format!("drain-rm-{}", std::process::id());
     let saved_routes = {
-        let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+        let mut node = fixture.node()?;
         let routes = node
             .config()?
             .workspace(fixture.provision.workspace)?
@@ -338,7 +340,7 @@ fn config_remove_workspace_over_http_drains_without_parent_stopped() -> Result<(
     runtime.finish()?;
 
     // Read Spawn directly using the preserved Spawn root (W0 is withdrawn in config).
-    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let mut node = fixture.node()?;
     let view = node.config()?;
     assert!(view.workspace(fixture.provision.workspace)?.is_none());
     node.close()?;
