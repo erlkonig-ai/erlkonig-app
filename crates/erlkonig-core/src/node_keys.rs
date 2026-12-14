@@ -710,6 +710,56 @@ mod tests {
         assert!(!dir.path().join(RETIRED_NAME).exists());
     }
 
+    /// READ agrees with the fold on what a keyed successor is: a linked
+    /// binding tagged as an ML-DSA-44 quorum makes one, however malformed,
+    /// even beside a legacy READ policy naming the retained key, so the
+    /// retained key is not what reads it. An unlinked tag counts for nothing.
+    #[test]
+    fn reads_decides_a_linked_malformed_quorum_binding_for_h_and_ignores_an_unlinked_tag() {
+        use triblespace::core::collection::successor::KIND_ML_DSA_44_QUORUM;
+        use triblespace::core::collection::{
+            AdmissionPolicy, CollectionPolicy, CollectionStoreExt, descriptor,
+        };
+        let dir = dir();
+        let path = dir.path().join("self.pile");
+        std::fs::File::create(&path).unwrap();
+        let retained = SigningKey::from_bytes(&[41; 32]).verifying_key();
+        let typed = Signer::ml_dsa_44_from_seed(&[42; 32]).unwrap();
+        let id = NodeId::Keyed {
+            public: typed.public_key(),
+            place: Some(retained),
+        };
+        let policy = CollectionPolicy::new(
+            AdmissionPolicy::direct(retained),
+            AdmissionPolicy::direct(retained),
+        );
+        let tag = || entity! { triblespace::core::metadata::tag: KIND_ML_DSA_44_QUORUM };
+        let mut pile = Pile::open(&path).unwrap();
+        let malformed = pile
+            .register_collection::<SimpleArchive>(descriptor::named_with_policies::<SimpleArchive>(
+                "malformed linked binding",
+                policy.fragment() + tag(),
+            ))
+            .unwrap()
+            .handle();
+        let control = pile
+            .register_collection::<SimpleArchive>(
+                descriptor::named_with_policies::<SimpleArchive>("unlinked tag", policy.fragment())
+                    + tag(),
+            )
+            .unwrap()
+            .handle();
+        let snapshot = pile.snapshot().unwrap();
+        assert_ne!(
+            reads(&id, &snapshot, malformed, &[]).unwrap(),
+            Some(true),
+            "a linked quorum binding was read as the retained key"
+        );
+        assert_eq!(reads(&id, &snapshot, control, &[]).unwrap(), Some(true));
+        drop(snapshot);
+        pile.close().unwrap();
+    }
+
     #[test]
     fn an_interrupted_switch_is_its_own_state() {
         let dir = dir();
