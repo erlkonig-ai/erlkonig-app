@@ -24,14 +24,19 @@ struct Measurements {
     preparing: std::sync::atomic::AtomicBool,
     opening: Mutex<Vec<drive::world::Event>>,
 }
-#[derive(Clone, Default)]
-struct Model(Arc<Measurements>);
+#[derive(Clone)]
+struct Model(Arc<Measurements>, usize);
+impl Model {
+    fn new(slots: usize) -> Self {
+        Self(Arc::default(), slots)
+    }
+}
 impl ResidentModel for Model {
     fn spec(&self) -> Id {
         model_identity().root().unwrap()
     }
     fn slots(&self) -> usize {
-        2
+        self.1
     }
     fn system(&self, name: &str) -> String {
         format!("Test window for {name}")
@@ -259,7 +264,7 @@ fn declare_named(publisher: &Spawn, model: &Model, name: &str) -> Result<()> {
 #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
 fn local_mind_provisioning_checks_workspace_without_opening_the_model() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let (fixture, publisher) = declared(&temp, &Model::default(), &[])?;
+    let (fixture, publisher) = declared(&temp, &Model::new(2), &[])?;
     let path = temp.path().join("shared-model.json");
     let model_file = temp.path().join("model-not-opened.pile");
     let spec = genid().id;
@@ -317,7 +322,7 @@ fn local_mind_provisioning_checks_workspace_without_opening_the_model() -> Resul
 #[test]
 fn workspace_wake_uses_its_life_control_and_a_fresh_life_can_retry() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let (_fixture, publisher) = declared(&temp, &Model::default(), &[])?;
+    let (_fixture, publisher) = declared(&temp, &Model::new(2), &[])?;
     let storage = publisher.storage();
     let archive = storage.selected_workspace().unwrap().routes
         [&faculties::schemas::blockdag::DEFAULT_SCOPE_ID];
@@ -355,7 +360,7 @@ fn workspace_wake_uses_its_life_control_and_a_fresh_life_can_retry() -> Result<(
 #[test]
 fn first_embedded_wake_uses_the_revised_brief() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let model = Model::default();
+    let model = Model::new(2);
     model.0.hold_first.store(true, Ordering::Release);
     let (fixture, publisher) = declared(&temp, &model, &NAMES[..1])?;
     publisher.rebrief(&faculties::spawn::BriefRequest {
@@ -379,7 +384,7 @@ fn first_embedded_wake_uses_the_revised_brief() -> Result<()> {
 #[test]
 fn node_shutdown_interrupts_preparation_while_a_peer_is_running() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let model = Model::default();
+    let model = Model::new(2);
     model.0.hold_first.store(true, Ordering::Release);
     let (fixture, publisher) = declared(&temp, &model, &NAMES[..1])?;
     let mut runtime = fixture.start()?;
@@ -409,7 +414,7 @@ fn node_shutdown_interrupts_preparation_while_a_peer_is_running() -> Result<()> 
 fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -> Result<()> {
     use faculties::spawn::DeclareRequest;
     let temp = tempfile::tempdir()?;
-    let model = Model::default();
+    let model = Model::new(2);
     let (fixture, publisher) = declared(&temp, &model, &NAMES)?;
     let host = fixture.signer.verifying_key().to_inline();
     // Same physical node, signer, target host and model. This declaration is
@@ -542,34 +547,37 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
 fn occupied_model_slot_is_not_provision_loss_and_edit_drains_embedded_resident() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let model = Model::new(1);
-    let (fixture, publisher) = declared(&temp, &model, &NAMES)?;
+    let (mut fixture, publisher) = declared(&temp, &model, &NAMES)?;
     let mut runtime = fixture.start()?;
 
     // Wait for one resident to occupy the sole model slot and the second to
     // report the occupied-slot problem.
     let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
+    let active = loop {
         let status = runtime.status();
-        let active_queries = model.0.queries[0].load(Ordering::Acquire)
-            + model.0.queries[1].load(Ordering::Acquire);
-        if active_queries >= 1
+        if let Some(index) = model
+            .0
+            .queries
+            .iter()
+            .position(|q| q.load(Ordering::Acquire) > 0)
             && status
                 .zooid_placement_problem
                 .as_deref()
                 .is_some_and(|p| p.contains("all provisioned model sessions are occupied"))
         {
-            assert!(
-                !status.zooid_placement_provision_lost,
-                "occupied model slot must NOT report zooid_placement_provision_lost: {status:?}"
-            );
-            break;
+            assert!(!status.zooid_placement_provision_lost, "{status:?}");
+            break NAMES[index];
         }
         assert!(
             Instant::now() < deadline,
             "did not observe occupied model slot: {status:?}"
         );
         thread::sleep(Duration::from_millis(20));
-    }
+    };
+    let before = publisher.show(active)?;
+    assert_eq!(before.runs.len(), 1);
+    assert!(before.runs[0].finished.is_empty());
+    publisher.storage().close()?;
 
     // Editing the provisioned workspace through Runtime::put_workspace must
     // drain the running embedded resident under the still-valid revision before
@@ -582,18 +590,15 @@ fn occupied_model_slot_is_not_provision_loss_and_edit_drains_embedded_resident()
     let new_rev = runtime.put_workspace(&view, &edited)?;
     assert_ne!(new_rev, fixture.provision.workspace);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let status = runtime.status();
-        if status.zooid_placement_provision_lost {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "provision_lost did not become true after workspace edit: {status:?}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    // Check the same run before node shutdown can settle it for us.
+    fixture.provision.workspace = new_rev;
+    let checker = fixture.fixture_spawn()?;
+    let after = checker.show(active)?;
+    assert_eq!(after.runs.len(), 1);
+    assert_eq!(after.runs[0].id, before.runs[0].id);
+    assert!(!after.runs[0].finished.is_empty());
+    assert!(after.runs[0].result.iter().any(|r| r == "success"));
+    assert!(runtime.status().zooid_placement_provision_lost);
     runtime.finish()?;
-    publisher.storage().close()
+    checker.storage().close()
 }
