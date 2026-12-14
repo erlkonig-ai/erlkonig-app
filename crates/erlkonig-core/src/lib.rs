@@ -6,6 +6,7 @@ pub mod config_projection;
 mod config_mcp;
 pub mod credentials;
 mod fd_diagnostics;
+mod immune_mcp;
 pub mod init;
 pub mod install;
 pub mod migration;

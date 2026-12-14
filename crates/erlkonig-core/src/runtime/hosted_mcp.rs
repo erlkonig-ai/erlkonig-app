@@ -17,6 +17,7 @@ use crate::{
     node_store::ConfigView,
     paths::ensure_private_dir,
     status::write_atomic,
+    tool_gate::ToolBoundaryGate,
     workspace::Workspace,
 };
 use anyhow::{Context, Result, bail};
@@ -41,6 +42,7 @@ use zeroize::Zeroizing;
 
 #[derive(Clone, Debug)]
 struct GrantRecord {
+    name: String,
     workspace: Workspace,
     token_hash: blake3::Hash,
     credential_path: PathBuf,
@@ -56,6 +58,7 @@ struct GrantState {
 pub(super) struct HostedMcpAuthority {
     credential_dir: PathBuf,
     grants: Mutex<GrantState>,
+    tool_gate: Option<ToolBoundaryGate>,
 }
 
 impl HostedMcpAuthority {
@@ -63,7 +66,13 @@ impl HostedMcpAuthority {
         Self {
             credential_dir,
             grants: Mutex::new(GrantState::default()),
+            tool_gate: None,
         }
+    }
+
+    pub(super) fn with_tool_gate(mut self, tool_gate: ToolBoundaryGate) -> Self {
+        self.tool_gate = Some(tool_gate);
+        self
     }
 
     pub(super) fn credential_dir(&self) -> &Path {
@@ -100,6 +109,7 @@ impl HostedMcpAuthority {
         state.by_run.insert(
             run,
             GrantRecord {
+                name: name.to_owned(),
                 workspace,
                 token_hash,
                 credential_path: path.clone(),
@@ -120,6 +130,9 @@ impl HostedMcpAuthority {
             }
             record
         };
+        if let Some(gate) = &self.tool_gate {
+            gate.clear_subject(run);
+        }
         if let Some(record) = removed {
             let _ = fs::remove_file(&record.credential_path);
         }
@@ -136,6 +149,9 @@ impl HostedMcpAuthority {
                 .map(|(_, record)| record.credential_path)
                 .collect()
         };
+        if let Some(gate) = &self.tool_gate {
+            gate.close();
+        }
         for path in paths {
             let _ = fs::remove_file(path);
         }
@@ -144,6 +160,14 @@ impl HostedMcpAuthority {
     /// Remove a leftover credential file from a run owned by a previous process.
     pub(super) fn cleanup_stale_credential(&self, name: &str, run: Id) {
         let _ = fs::remove_file(self.credential_path(name, run));
+    }
+
+    pub(super) fn grant_for(&self, run: Id) -> Option<(String, Workspace)> {
+        let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .by_run
+            .get(&run)
+            .map(|record| (record.name.clone(), record.workspace.clone()))
     }
 
     pub(super) fn workspace_for(&self, run: Id) -> Option<Workspace> {
@@ -235,6 +259,7 @@ pub(super) struct HostedDispatch {
     config: Box<dyn Fn() -> Result<ConfigView>>,
     schema: SchemaOnlyCatalog,
     owners: RefCell<BTreeMap<Id, HostedOwner>>,
+    tool_gate: Option<ToolBoundaryGate>,
 }
 
 impl HostedDispatch {
@@ -251,6 +276,19 @@ impl HostedDispatch {
             config: Box::new(config),
             schema: SchemaOnlyCatalog::new(),
             owners: RefCell::new(BTreeMap::new()),
+            tool_gate: None,
+        }
+    }
+
+    pub(super) fn with_tool_gate(mut self, tool_gate: ToolBoundaryGate) -> Self {
+        self.tool_gate = Some(tool_gate);
+        self
+    }
+
+    fn subject_label(&self, grant: Id, workspace: &Workspace) -> String {
+        match self.authority.grant_for(grant) {
+            Some((name, _)) if !name.is_empty() => format!("{name} ({})", workspace.label),
+            _ => workspace.label.clone(),
         }
     }
 
@@ -356,10 +394,14 @@ impl ScopedFaculty for HostedDispatch {
         if name != "habit_add" {
             return Ok(None);
         }
-        let Some(add) = faculties::habits::mcp::ScriptPath::from_arguments(arguments)? else {
+        let Some(add) = faculties::habits::mcp::ScriptPath::from_arguments(arguments.clone())? else {
             return Ok(None);
         };
         let (workspace, _) = self.verify_grant(grant)?;
+        if let Some(gate) = &self.tool_gate {
+            let label = self.subject_label(grant, &workspace);
+            gate.check_boundary(grant, &label, name, arguments.as_ref())?;
+        }
         if !workspace
             .routes
             .contains_key(&faculties::schemas::habit::DEFAULT_SCOPE_ID)
@@ -382,16 +424,81 @@ impl ScopedFaculty for HostedDispatch {
         }))
     }
 
+    fn prepare_pending(
+        &self,
+        grant: Id,
+        name: &str,
+        arguments: Bytes,
+    ) -> Result<Option<mcp::PendingWork<'_>>> {
+        let Some(gate) = &self.tool_gate else {
+            return Ok(None);
+        };
+        Self::reject_workspace_override(&arguments)?;
+        let (workspace, _) = self.verify_grant(grant)?;
+        let label = self.subject_label(grant, &workspace);
+        let Some(pause) = gate.prepare_boundary(grant, &label, name, arguments.as_ref())? else {
+            return Ok(None);
+        };
+        let tool_name = name.to_owned();
+        Ok(Some(mcp::PendingWork {
+            wait: Box::new(move |cancelled| pause.wait(cancelled)),
+            finish: Box::new(move |out| self.call(grant, &tool_name, arguments, out)),
+        }))
+    }
+
     fn call(&self, grant: Id, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         Self::reject_workspace_override(&arguments)?;
         let (workspace, signer) = self.verify_grant(grant)?;
-        let owner = self.owner_for(grant, &workspace, signer)?;
-        for faculty in owner.catalog.registrations() {
-            if faculty.tools().iter().any(|tool| tool.name == name) {
-                return faculty.call(name, arguments, out);
-            }
+        if let Some(gate) = &self.tool_gate {
+            let label = self.subject_label(grant, &workspace);
+            gate.check_boundary(grant, &label, name, arguments.as_ref())?;
         }
-        bail!("unknown hosted MCP tool {name:?}")
+        let owner = self.owner_for(grant, &workspace, signer)?;
+        let faculty = owner
+            .catalog
+            .registrations()
+            .into_iter()
+            .find(|faculty| faculty.tools().iter().any(|tool| tool.name == name))
+            .with_context(|| format!("unknown hosted MCP tool {name:?}"))?;
+        let watch_output = self
+            .tool_gate
+            .as_ref()
+            .is_some_and(|gate| gate.has_watcher())
+            && crate::tool_gate::is_untrusted_content_tool(name);
+        if watch_output {
+            let mut captured = String::new();
+            let call_res = {
+                let mut emit = |part: faculties::out::Part| -> Result<()> {
+                    if let faculties::out::Part::Text { text } = &part {
+                        let remaining = crate::tool_gate::MAX_UNTRUSTED_INSPECT_BYTES
+                            .saturating_sub(captured.len());
+                        if remaining > 0 {
+                            if text.len() <= remaining {
+                                captured.push_str(text);
+                            } else {
+                                let mut end = remaining;
+                                while end > 0 && !text.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                captured.push_str(&text[..end]);
+                            }
+                        }
+                    }
+                    out.emit(part)
+                };
+                let mut tee = Out::new(&mut emit);
+                faculty.call(name, arguments, &mut tee)
+            };
+            drop(owner);
+            if call_res.is_ok() {
+                if let Some(gate) = &self.tool_gate {
+                    gate.inspect_untrusted_output(grant, name, &captured);
+                }
+            }
+            call_res
+        } else {
+            faculty.call(name, arguments, out)
+        }
     }
 }
 

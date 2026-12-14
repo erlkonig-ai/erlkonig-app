@@ -148,6 +148,9 @@ impl Mind for Script {
         self.position = image.monologue_end;
         Ok(())
     }
+    fn take_exhaust(&mut self) -> Fragment {
+        entity! { metadata::name: NAMES[self.index] }
+    }
     fn observe(&mut self, view: MergedView<'_>) -> Turn {
         let n = self.model.0.queries[self.index].fetch_add(1, Ordering::SeqCst) + 1;
         while self.model.0.permits[self.index].load(Ordering::Acquire) < n
@@ -470,6 +473,39 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
     model.0.permits[1].store(2, Ordering::Release);
     wait(&runtime, || model.0.queries[1].load(Ordering::Acquire) >= 3);
     runtime.finish()?;
+    // The writer drained on shutdown. Each run must lead to the turns
+    // of its own model session, even when both share one workspace.
+    use drive::schema::{runtime, session, turn};
+    let telemetry = drive::repo_util::materialize_named_home(
+        &fixture.layout.default_pile(),
+        drive::telemetry::TURN_COLLECTION_NAME,
+        fixture.signer.verifying_key(),
+    )?;
+    let storage = publisher.storage();
+    let runs = storage.with_store(|store, signer, runtime| {
+        let collection = storage.open_collection_read(
+            store,
+            schema::DEFAULT_SCOPE_ID,
+            signer.verifying_key(),
+            runtime,
+        )?;
+        Ok(faculties::storage::read_fact_collection(collection, &store.snapshot()?)?.0)
+    })?;
+    for (index, name) in NAMES.into_iter().enumerate() {
+        let run = publisher.show(name)?.runs[0].id;
+        let sessions: Vec<_> =
+            find!(id: Id, pattern!(&runs, [{ run @ session::in_session: ?id }])).collect();
+        assert_eq!(sessions.len(), 1);
+        let id = sessions[0];
+        let samples: Vec<_> = find!(sample: Id, pattern!(&telemetry.facts, [{
+            _?turn @ metadata::tag: turn::kind_turn, session::in_session: id,
+            runtime::mind_sample: ?sample
+        }]))
+        .collect();
+        let expected = entity! { metadata::name: name }.root().unwrap();
+        let count = model.0.queries[index].load(Ordering::Acquire);
+        assert_eq!(samples, vec![expected; count]);
+    }
     publisher.declare(&DeclareRequest {
         name: NAMES[0].into(),
         place: PlaceWish::Here,

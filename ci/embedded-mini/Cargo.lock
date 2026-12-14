@@ -800,6 +800,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-lc-rs"
+version = "1.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
+dependencies = [
+ "aws-lc-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "pkg-config",
+]
+
+[[package]]
 name = "axum"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1528,6 +1550,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1592,7 +1623,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2297,6 +2328,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
+name = "deflate64"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac6b926516df9c60bfa16e107b21086399f8285a44ca9711344b9e553c5146e2"
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2592,6 +2629,12 @@ dependencies = [
  "winapi",
  "zeroize",
 ]
+
+[[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "earcutr"
@@ -3191,6 +3234,7 @@ dependencies = [
  "trible",
  "triblespace",
  "triblespace-net",
+ "triblespace-search",
  "zeroize",
  "zip 2.4.2",
 ]
@@ -3399,6 +3443,7 @@ dependencies = [
  "lissajous",
  "lopdf",
  "mailparse",
+ "maryml",
  "memchr",
  "mime",
  "pollster",
@@ -3444,15 +3489,20 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "clap",
+ "crc32fast",
+ "deflate64",
  "ed25519-dalek 2.2.0",
  "faculties",
  "hifitime",
  "num-rational",
  "rayon",
+ "sa-plaintext",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "triblespace",
+ "zip 0.6.6",
 ]
 
 [[package]]
@@ -5838,6 +5888,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "gguf-rs-lib",
  "half",
+ "image",
  "libc",
  "maryml-burn",
  "maryml-burn-cubecl",
@@ -5849,6 +5900,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokenizers",
  "triblespace",
  "zip 0.6.6",
@@ -9245,6 +9297,7 @@ version = "0.23.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
 dependencies = [
+ "aws-lc-rs",
  "log",
  "once_cell",
  "ring",
@@ -9309,6 +9362,7 @@ version = "0.103.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",
@@ -9355,6 +9409,16 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "sa-plaintext"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "crc32fast",
+ "flate2",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "safetensors"
@@ -10962,6 +11026,7 @@ dependencies = [
  "anybytes",
  "arbitrary",
  "arrayvec",
+ "aws-lc-rs",
  "base64 0.22.1",
  "blake3",
  "bytemuck",
@@ -11083,6 +11148,7 @@ dependencies = [
  "netwatch",
  "rand 0.8.8",
  "riblt",
+ "rustls",
  "siphasher",
  "tempfile",
  "tokio",
@@ -11106,6 +11172,8 @@ dependencies = [
  "anybytes",
  "blake3",
  "jerky",
+ "lopdf",
+ "maryml",
  "triblespace-core",
  "unicode-properties",
  "unicode-segmentation",
