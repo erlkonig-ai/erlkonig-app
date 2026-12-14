@@ -1637,6 +1637,24 @@ mod tests {
             faculties::clock::point_now().unwrap(),
         );
         store.pile.commit(messages, &signer, facts).unwrap();
+        let upkeep = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        upkeep
+            .block_on(faculties::storage::ensure_downstream(
+                &mut store.pile,
+                people,
+                &signer,
+            ))
+            .unwrap();
+        upkeep
+            .block_on(faculties::storage::ensure_downstream(
+                &mut store.pile,
+                messages,
+                &signer,
+            ))
+            .unwrap();
         let view = store.config().unwrap();
         workspace.id = store.put_workspace(&view, &workspace).unwrap();
         let receipts = workspace.routes[&faculties::schemas::orient::RECEIPTS_SCOPE_ID].raw;
