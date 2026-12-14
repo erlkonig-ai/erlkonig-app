@@ -119,6 +119,24 @@ impl Fixture {
             workspace.id = node.put_workspace(&view, workspace).unwrap();
         }
         before_start(&layout, &mut node, &signer, &workspaces);
+        let upkeep = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        upkeep
+            .block_on(faculties::storage::ensure_downstream(
+                &mut node.pile,
+                people,
+                &signer,
+            ))
+            .unwrap();
+        upkeep
+            .block_on(faculties::storage::ensure_downstream(
+                &mut node.pile,
+                messages,
+                &signer,
+            ))
+            .unwrap();
         node.close().unwrap();
         let launch = Arc::new(LaunchDeliveryAuthority::new(persona));
         let a = DeliveryIdentity {

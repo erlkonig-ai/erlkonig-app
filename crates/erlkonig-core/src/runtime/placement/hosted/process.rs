@@ -1,9 +1,13 @@
-//! The node's direct child, with a Linux scope for resource accounting.
+//! The node's direct child, with a Linux cgroup scope or Unix process-group
+//! lease so the owner supervises and cleans up the provider tree without
+//! depending on systemd on macOS.
 
 use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "linux")]
+use std::io::Seek;
 use std::{
     fs::{File, OpenOptions, TryLockError},
-    io::{BufRead, BufReader, Read, Seek, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::{
         fd::AsRawFd,
         unix::{fs::OpenOptionsExt, net::UnixStream, process::CommandExt},
@@ -22,6 +26,7 @@ use std::{
 // guard holds just the read end of the node's lease. Even if the node is
 // SIGKILLed, EOF kills the whole cgroup, including helpers that call setsid.
 // The provider inherits no lease descriptor. Its exit is the direct child's.
+#[cfg(target_os = "linux")]
 const RUN_IN_SCOPE: &str = r#"
 lease=$1
 scope=$2
@@ -44,6 +49,34 @@ exec {lease}>&-
 exec "$@"
 "#;
 
+// Portable POSIX `/bin/sh` process-group wrapper (compatible with macOS /bin/sh
+// and Bash 3.2, with no systemd or Bash 4+ fd syntax). The parent sets
+// `process_group(0)` so `$$` is both PID and PGID. The background guard holds
+// only the read end of the lease: if the node is SIGKILLed, EOF terminates and
+// then kills the entire process group.
+const RUN_IN_PGROUP: &str = r#"
+lease=$1
+shift
+case "$1" in
+    */*) [ -f "$1" ] && [ -x "$1" ] || { printf 'provider executable is unavailable\n' >&2; exit 127; } ;;
+    *) command -v "$1" >/dev/null 2>&1 || { printf 'provider executable is unavailable\n' >&2; exit 127; } ;;
+esac
+pgid=$$
+eval "printf '%s\n' \"\$pgid\" >&$lease" || exit 78
+eval "IFS= read -r start <&$lease" || exit 78
+[ "$start" = "start" ] || exit 78
+(
+    trap '' TERM
+    eval "IFS= read -r ignored <&$lease" || true
+    kill -TERM "-$pgid" 2>/dev/null || true
+    sleep 1
+    kill -KILL "-$pgid" 2>/dev/null || true
+) </dev/null >/dev/null 2>/dev/null &
+eval "exec ${lease}>&-"
+exec "$@"
+"#;
+
+#[cfg(target_os = "linux")]
 const SCOPE_SLICE: &str = "app.slice";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,16 +101,43 @@ pub(super) fn claim(state_dir: &Path, scope: &str) -> Result<Option<File>> {
     }
 }
 
+enum Backend {
+    #[cfg(target_os = "linux")]
+    CgroupScope {
+        kill: File,
+        events: File,
+        memory_events: File,
+    },
+    ProcessGroup {
+        pgid: libc::pid_t,
+    },
+}
+
 pub(super) struct Process {
     child: Child,
     lease: UnixStream,
-    kill: File,
-    events: File,
-    memory_events: File,
+    backend: Backend,
 }
 
 impl Process {
     pub(super) fn prepare(
+        scope: &str,
+        memory_max: &str,
+        command: impl FnOnce(&mut Command) -> Result<()>,
+    ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            Self::prepare_cgroup_scope(scope, memory_max, command)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = memory_max;
+            Self::prepare_process_group(scope, command)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_cgroup_scope(
         scope: &str,
         memory_max: &str,
         command: impl FnOnce(&mut Command) -> Result<()>,
@@ -148,9 +208,73 @@ impl Process {
         Ok(Self {
             child,
             lease,
-            kill,
-            events,
-            memory_events,
+            backend: Backend::CgroupScope {
+                kill,
+                events,
+                memory_events,
+            },
+        })
+    }
+
+    /// Direct Unix process-group supervision without systemd. Used on macOS
+    /// and exercised natively in Linux unit tests.
+    pub(super) fn prepare_process_group(
+        scope: &str,
+        command: impl FnOnce(&mut Command) -> Result<()>,
+    ) -> Result<Self> {
+        let (lease, child_lease) = UnixStream::pair().context("create hosted child lease")?;
+        lease.set_read_timeout(Some(START_TIMEOUT))?;
+        lease.set_write_timeout(Some(START_TIMEOUT))?;
+        let lease_fd = child_lease.as_raw_fd();
+        let mut launch = Command::new("/bin/sh");
+        launch
+            .args(["-c", RUN_IN_PGROUP, "hosted-provider"])
+            .arg(lease_fd.to_string())
+            .process_group(0)
+            .stdin(Stdio::piped());
+        command(&mut launch)?;
+        // Clear close-on-exec only in the forked launcher. The node-side lease
+        // and every other hosted child's descriptor remain close-on-exec.
+        unsafe {
+            launch.pre_exec(move || {
+                if libc::fcntl(lease_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = launch.spawn().with_context(|| format!("spawn {scope}"))?;
+        drop(child_lease);
+        let expected_pgid = child.id() as libc::pid_t;
+        let pgid = (|| {
+            let mut line = String::new();
+            BufReader::new((&lease).take(256))
+                .read_line(&mut line)
+                .with_context(|| format!("wait for {scope} process group"))?;
+            let parsed = line
+                .trim()
+                .parse::<libc::pid_t>()
+                .with_context(|| format!("{scope} did not report a valid process group"))?;
+            ensure!(
+                parsed == expected_pgid && parsed > 0,
+                "{scope} reported unexpected process group {parsed} (expected {expected_pgid})"
+            );
+            Ok(parsed)
+        })();
+        let pgid = match pgid {
+            Ok(pgid) => pgid,
+            Err(error) => {
+                drop(lease);
+                let _ = unsafe { libc::kill(-expected_pgid, libc::SIGKILL) };
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            child,
+            lease,
+            backend: Backend::ProcessGroup { pgid },
         })
     }
 
@@ -187,25 +311,49 @@ impl Process {
     }
 
     pub(super) fn oom_killed(&mut self) -> Result<Option<bool>> {
-        let events = match counters(&mut self.memory_events) {
-            Ok(events) => events,
-            Err(error) if error.raw_os_error() == Some(libc::ENODEV) => return Ok(None),
-            Err(error) => return Err(error).context("read hosted cgroup memory events"),
-        };
-        let count = events
-            .lines()
-            .find_map(|line| line.strip_prefix("oom_kill "));
-        let count = count
-            .context("hosted cgroup memory.events has no oom_kill count")?
-            .parse::<u64>()?;
-        Ok(Some(count > 0))
+        match &mut self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::CgroupScope { memory_events, .. } => {
+                let events = match counters(memory_events) {
+                    Ok(events) => events,
+                    Err(error) if error.raw_os_error() == Some(libc::ENODEV) => return Ok(None),
+                    Err(error) => return Err(error).context("read hosted cgroup memory events"),
+                };
+                let count = events
+                    .lines()
+                    .find_map(|line| line.strip_prefix("oom_kill "));
+                let count = count
+                    .context("hosted cgroup memory.events has no oom_kill count")?
+                    .parse::<u64>()?;
+                Ok(Some(count > 0))
+            }
+            Backend::ProcessGroup { .. } => Ok(None),
+        }
     }
 
     pub(super) fn drain(&mut self) -> Result<ExitStatus> {
-        // The FDs refer to the original cgroup even if systemd has already
-        // removed its path and another observation reuses the scope name.
-        let killed = self.kill.write_all(b"1");
-        self.lease.shutdown(std::net::Shutdown::Both)?;
+        let killed: std::io::Result<()> = match &mut self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::CgroupScope { kill, .. } => {
+                // The FDs refer to the original cgroup even if systemd has already
+                // removed its path and another observation reuses the scope name.
+                kill.write_all(b"1")
+            }
+            Backend::ProcessGroup { pgid } => {
+                let rc = unsafe { libc::kill(-*pgid, libc::SIGKILL) };
+                if rc == -1 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::ESRCH) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        let _ = self.lease.shutdown(std::net::Shutdown::Both);
         let deadline = Instant::now() + DRAIN_TIMEOUT;
         loop {
             if let Some(status) = self.try_wait()?
@@ -214,7 +362,7 @@ impl Process {
                 return Ok(status);
             }
             if Instant::now() >= deadline {
-                killed.context("kill hosted cgroup")?;
+                killed.context("kill hosted process group")?;
                 anyhow::bail!("hosted process tree did not drain");
             }
             thread::sleep(Duration::from_millis(10));
@@ -222,12 +370,28 @@ impl Process {
     }
 
     fn populated(&mut self) -> Result<bool> {
-        match counters(&mut self.events) {
-            Ok(events) => populated(&events),
-            // The original cgroup has been removed. The kernel only removes
-            // empty cgroups and the open descriptor cannot resolve a new one.
-            Err(error) if error.raw_os_error() == Some(libc::ENODEV) => Ok(false),
-            Err(error) => Err(error).context("read hosted cgroup population"),
+        match &mut self.backend {
+            #[cfg(target_os = "linux")]
+            Backend::CgroupScope { events, .. } => match counters(events) {
+                Ok(events) => populated(&events),
+                // The original cgroup has been removed. The kernel only removes
+                // empty cgroups and the open descriptor cannot resolve a new one.
+                Err(error) if error.raw_os_error() == Some(libc::ENODEV) => Ok(false),
+                Err(error) => Err(error).context("read hosted cgroup population"),
+            },
+            Backend::ProcessGroup { pgid } => {
+                let rc = unsafe { libc::kill(-*pgid, 0) };
+                if rc == 0 {
+                    Ok(true)
+                } else {
+                    let error = std::io::Error::last_os_error();
+                    match error.raw_os_error() {
+                        Some(libc::ESRCH) => Ok(false),
+                        Some(libc::EPERM) => Ok(true),
+                        _ => Err(error).context("inspect hosted process group"),
+                    }
+                }
+            }
         }
     }
 }
@@ -439,8 +603,9 @@ mod input_tests {
     }
 }
 
-/// Recovery has no `Child` to wait on. Read the exact scope and its resource
-/// state before treating the prior owner's processes as fenced.
+/// Recovery has no `Child` to wait on. On Linux, read the exact scope and its
+/// resource state before treating the prior owner's processes as fenced.
+#[cfg(target_os = "linux")]
 pub(super) fn scope_idle(scope: &str) -> Result<bool> {
     let output = Command::new("/usr/bin/systemctl")
         .args([
@@ -517,6 +682,14 @@ pub(super) fn scope_idle(scope: &str) -> Result<bool> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(super) fn scope_idle(_scope: &str) -> Result<bool> {
+    // Non-Linux Unix uses direct process-group supervision without systemd
+    // scopes; cross-process exclusion is owned by the flock lease in `claim`.
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
 fn scope_path(scope: &str, relative: &str) -> Result<std::path::PathBuf> {
     let cgroup = Path::new(relative);
     ensure!(
@@ -530,6 +703,7 @@ fn scope_path(scope: &str, relative: &str) -> Result<std::path::PathBuf> {
     Ok(Path::new("/sys/fs/cgroup").join(cgroup.strip_prefix("/")?))
 }
 
+#[cfg(target_os = "linux")]
 fn populated(events: &str) -> Result<bool> {
     match events
         .lines()
@@ -541,6 +715,7 @@ fn populated(events: &str) -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn counters(file: &mut File) -> std::io::Result<String> {
     file.rewind()?;
     let mut text = String::new();

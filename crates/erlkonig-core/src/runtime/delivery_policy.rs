@@ -18,7 +18,7 @@ use triblespace::core::id::{Id, genid};
 
 pub(super) const POLICY: &str = "delivery-policy.json";
 pub(super) const GRANT: &str = "delivery-grant.json";
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) const ADAPTER_SWITCH: &str = "pending-adapter.sha256";
 /// The grant's lock: its writers hold it exclusively, dispatch shared.
 pub(super) const GRANT_LOCK: &str = "delivery-grant.lock";
@@ -367,7 +367,7 @@ impl Provisioned {
     /// stops between provisioning a new adapter and binding the child.
     /// A retry must match the exact transition the first attempt checked.
     /// The grant itself is unchanged, so a rollback can still read it.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) fn prior_adapter(
         &self,
         next: [u8; 32],

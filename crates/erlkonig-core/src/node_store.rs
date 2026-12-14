@@ -305,6 +305,19 @@ impl ConfigView {
     /// a workspace or changing its managed path/key withdraws old authority;
     /// an obsolete ID never redirects to a replacement revision.
     /// This only queries node facts; it does not open the managed pile/key.
+    pub(crate) fn anchor_supersedes(&self, anchor: Id, revision: Id) -> Result<bool> {
+        let facts = self.facts()?;
+        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+        Ok(find!(state: Id, and!(
+            pattern!(&facts, [{ ?state @ metadata::tag: attrs::WORKSPACE,
+                config::anchor: anchor }]),
+            state.is(revision.to_inline()),
+            maximal(state, &order),
+        ))
+        .next()
+        .is_some())
+    }
+
     pub fn workspace(&self, revision: Id) -> Result<Option<Workspace>> {
         self.workspace_revision(revision)
     }

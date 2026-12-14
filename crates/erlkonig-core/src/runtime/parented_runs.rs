@@ -90,18 +90,7 @@ impl ParentedRuns {
         let Some(state_dir) = self.state_dir.get() else {
             return Ok(None);
         };
-        Ok((custody(state_dir, name)? == Some(run)).then_some(identity))
+        let handoff = faculties::spawn::handoff::Handoff::new(state_dir, name);
+        Ok((handoff.custody()? == Some(run)).then_some(identity))
     }
-}
-
-/// The run holding custody of `name`'s offers.
-#[cfg(target_os = "linux")]
-fn custody(state_dir: &Path, name: &str) -> Result<Option<Id>> {
-    faculties::spawn::handoff::Handoff::new(state_dir, name).custody()
-}
-
-/// No node parents a hosted child here, so no run holds custody.
-#[cfg(not(target_os = "linux"))]
-fn custody(_state_dir: &Path, _name: &str) -> Result<Option<Id>> {
-    Ok(None)
 }

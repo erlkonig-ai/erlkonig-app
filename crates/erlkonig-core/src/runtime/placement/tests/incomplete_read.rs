@@ -123,12 +123,14 @@ fn one_pass(
     let state = Arc::new(Mutex::new(Status::default()));
     #[cfg(feature = "embedded-drive")]
     let mut residents = embedded::Residents::new(Default::default());
+    let mut lost_runs = None;
     observe(
         spawn,
         &fixture.provision,
         fixture.signer.verifying_key().to_inline(),
         &stop,
         &state,
+        &mut lost_runs,
         (parent, children),
         #[cfg(feature = "embedded-drive")]
         &mut residents,

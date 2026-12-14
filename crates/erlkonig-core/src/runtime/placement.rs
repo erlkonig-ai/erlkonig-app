@@ -6,22 +6,63 @@ use anyhow::{Context, Result, ensure};
 use ed25519_dalek::VerifyingKey;
 use faculties::spawn::{
     CoverWish, LaunchConfig, Launcher, Provider, RealiseRequest, Realised, Refusal, Spawn,
-    Standing, SystemdLauncher,
+    Standing,
 };
+#[cfg(target_os = "linux")]
+use faculties::spawn::SystemdLauncher;
+#[cfg(not(target_os = "linux"))]
+use faculties::spawn::{UnitSpec, WaiterSpec};
 use faculties::storage::Storage;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::{mpsc as tokio_mpsc, watch};
 use triblespace::core::id::Id;
 use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::IntoInline;
 
 #[cfg(feature = "embedded-drive")]
 pub(super) mod embedded;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod hosted;
 #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
 mod mini;
+
+/// Non-Linux hosts have no standalone systemd user unit layer: cross-process
+/// exclusion for hosted zooids is enforced by the flock lease in
+/// `hosted::process` and by `unfinished_parented` in Spawn. `state()` therefore
+/// reports `"inactive"` so `Spawn::commit` can reuse existing personas without
+/// invoking `systemctl`, while standalone unit start/stop remain refused.
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Default)]
+struct NoSystemdLauncher;
+
+#[cfg(not(target_os = "linux"))]
+impl Launcher for NoSystemdLauncher {
+    fn start(&self, unit: &UnitSpec) -> Result<()> {
+        anyhow::bail!(
+            "standalone systemd unit {} is unavailable on this platform",
+            unit.unit
+        )
+    }
+
+    fn start_waiter(&self, waiter: &WaiterSpec) -> Result<()> {
+        anyhow::bail!(
+            "standalone systemd waiter {} is unavailable on this platform",
+            waiter.unit
+        )
+    }
+
+    fn state(&self, _unit: &str) -> Result<String> {
+        Ok("inactive".to_owned())
+    }
+
+    fn stop(&self, unit: &str) -> Result<()> {
+        anyhow::bail!("standalone systemd unit {unit} is unavailable on this platform")
+    }
+}
 
 /// Only the node operator supplies this binding. A replicated placement
 /// cannot choose a local executable, account or workspace. Portable declaration
@@ -42,6 +83,10 @@ pub struct PlacementExecutor {
 }
 
 impl PlacementExecutor {
+    pub fn workspace(&self) -> Id {
+        self.workspace
+    }
+
     #[cfg(feature = "embedded-drive")]
     pub fn with_model(mut self, model: Arc<dyn embedded::ResidentModel>) -> Result<Self> {
         ensure!(model.slots() > 0, "the local model needs a resident slot");
@@ -91,17 +136,18 @@ impl PlacementExecutor {
 
     pub fn from_local_account(workspace: &str, workdir: PathBuf, provider: &str) -> Result<Self> {
         ensure!(
-            cfg!(target_os = "linux"),
-            "the zooid executor requires Linux systemd"
+            cfg!(unix),
+            "the zooid executor requires Unix"
         );
         let workspace = Id::from_hex(workspace)
             .context("zooid executor needs an exact workspace revision ID")?;
-        Self::new(
-            workspace,
-            workdir,
-            Provider::parse(provider)?,
-            LaunchConfig::from_home_env()?,
-        )
+        #[allow(unused_mut)]
+        let mut launch = LaunchConfig::from_home_env()?;
+        #[cfg(target_os = "macos")]
+        if !launch.path.split(':').any(|entry| entry == "/opt/homebrew/bin") {
+            launch.path = format!("{}:/opt/homebrew/bin", launch.path);
+        }
+        Self::new(workspace, workdir, Provider::parse(provider)?, launch)
     }
 
     pub fn new(
@@ -126,7 +172,10 @@ impl PlacementExecutor {
             workdir,
             provider,
             launch,
+            #[cfg(target_os = "linux")]
             launcher: Arc::new(SystemdLauncher),
+            #[cfg(not(target_os = "linux"))]
+            launcher: Arc::new(NoSystemdLauncher),
             mcp_bridge: None,
             #[cfg(feature = "embedded-drive")]
             model: None,
@@ -153,7 +202,7 @@ impl PlacementExecutor {
         Ok(self)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) fn resolve_mcp_bridge(&self) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let path = match &self.mcp_bridge {
@@ -185,7 +234,7 @@ impl PlacementExecutor {
 
     /// Take one snapshot for the launch script (including its inbox hook)
     /// and the adapter. An explicit with_tools selection is already absolute.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn hosted_launch(
         &self,
         hosted_mcp: Option<faculties::spawn::HostedMcp>,
@@ -231,6 +280,171 @@ impl PlacementExecutor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DrainMode {
+    /// Workspace is being edited or extended: tag running hosted children as
+    /// parent-stopped before stopping them so successors resume on the new
+    /// owner revision.
+    Shutdown,
+    /// Workspace is being withdrawn: cancel and finish running hosted children
+    /// without parent-stopped so they do not auto-resume.
+    Cancel,
+}
+
+pub(crate) enum DrainCommand {
+    Drain {
+        mode: DrainMode,
+        reply: std::sync::mpsc::SyncSender<Result<()>>,
+    },
+    Commit,
+    Resume,
+}
+
+pub(crate) struct DrainControl {
+    workspace: Id,
+    stop: watch::Receiver<bool>,
+    tx: tokio_mpsc::UnboundedSender<DrainCommand>,
+    committed: AtomicBool,
+    busy: (Mutex<bool>, Condvar),
+}
+
+impl DrainControl {
+    pub(crate) fn new(
+        workspace: Id,
+        stop: watch::Receiver<bool>,
+    ) -> (Arc<Self>, tokio_mpsc::UnboundedReceiver<DrainCommand>) {
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                workspace,
+                stop,
+                tx,
+                committed: AtomicBool::new(false),
+                busy: (Mutex::new(false), Condvar::new()),
+            }),
+            rx,
+        )
+    }
+
+    pub(crate) fn workspace(&self) -> Id {
+        self.workspace
+    }
+
+    fn release_busy(&self) {
+        let (lock, cvar) = &self.busy;
+        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = false;
+        cvar.notify_one();
+    }
+
+    /// If `target` is this node's provisioned zooid workspace, pause placement
+    /// and drain active hosted and embedded runs under the still-valid binding.
+    /// Callers must NOT hold the node/config mutex while calling this.
+    pub(crate) fn drain_if_provisioned(
+        self: &Arc<Self>,
+        target: Id,
+        mode: DrainMode,
+    ) -> Result<Option<PlacementDrainGuard>> {
+        if target != self.workspace {
+            return Ok(None);
+        }
+        let (lock, cvar) = &self.busy;
+        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy {
+            busy = cvar.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy = true;
+        drop(busy);
+        let guard = PlacementDrainGuard {
+            control: Arc::clone(self),
+            resume_on_drop: false,
+        };
+        if self.committed.load(Ordering::Acquire) {
+            drop(guard);
+            return Ok(None);
+        }
+        if *self.stop.borrow() {
+            drop(guard);
+            anyhow::bail!("application is shutting down");
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(DrainCommand::Drain {
+                mode,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            drop(guard);
+            if *self.stop.borrow() {
+                anyhow::bail!("application is shutting down");
+            }
+            return Ok(None);
+        }
+        match reply_rx.recv() {
+            Ok(Ok(())) => {
+                let mut guard = guard;
+                guard.resume_on_drop = true;
+                Ok(Some(guard))
+            }
+            Ok(Err(error)) => {
+                let _ = self.tx.send(DrainCommand::Resume);
+                drop(guard);
+                Err(error).context("drain provisioned zooid workspace before reconfiguration")
+            }
+            Err(_) => {
+                drop(guard);
+                if *self.stop.borrow() {
+                    anyhow::bail!("application is shutting down");
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+pub(crate) struct PlacementDrainGuard {
+    control: Arc<DrainControl>,
+    resume_on_drop: bool,
+}
+
+impl PlacementDrainGuard {
+    pub(crate) fn commit(mut self) {
+        self.control.committed.store(true, Ordering::Release);
+        self.resume_on_drop = false;
+        let _ = self.control.tx.send(DrainCommand::Commit);
+    }
+}
+
+impl Drop for PlacementDrainGuard {
+    fn drop(&mut self) {
+        if self.resume_on_drop {
+            let _ = self.control.tx.send(DrainCommand::Resume);
+        }
+        self.control.release_busy();
+    }
+}
+
+#[derive(Debug)]
+struct ProvisionLost(anyhow::Error);
+
+impl std::fmt::Display for ProvisionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for ProvisionLost {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn is_provision_lost(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ProvisionLost>())
+}
+
 pub(super) fn run(
     provision: PlacementExecutor,
     binding: NodeBinding,
@@ -238,6 +452,7 @@ pub(super) fn run(
     state: Arc<Mutex<Status>>,
     mut stop: watch::Receiver<bool>,
     mut refresh: watch::Receiver<()>,
+    mut drain_rx: tokio_mpsc::UnboundedReceiver<DrainCommand>,
     delivery: Option<(PathBuf, Arc<super::parented_runs::ParentedRuns>)>,
     hosted_mcp: Option<(String, Arc<super::hosted_mcp::HostedMcpAuthority>)>,
     #[cfg(feature = "embedded-drive")] resident_stops: embedded::Stops,
@@ -249,7 +464,7 @@ pub(super) fn run(
         let signer = VerifyingKey::from_bytes(&binding.signer)?;
         let storage = provision.open(&node, &binding)?;
         let spawn = provision.spawn(storage.clone(), provision.launch.clone());
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let hosted_spawn = provision.spawn(
             storage,
             LaunchConfig {
@@ -260,7 +475,7 @@ pub(super) fn run(
         let mut last_problem = None;
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let hosted_mcp_session = hosted_mcp.map(|(url, authority)| {
             let (node, workspace) = (node.clone(), provision.workspace);
             hosted::HostedMcpSession {
@@ -273,7 +488,7 @@ pub(super) fn run(
                 }),
             }
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let mut hosted_children = hosted::Children::with_services(
             delivery.and_then(|(data, parented)| {
                 let made = (|| -> Result<_> {
@@ -311,17 +526,110 @@ pub(super) fn run(
             }),
             hosted_mcp_session,
         );
-        while runtime.block_on(async {
-            if *stop.borrow() {
-                return false;
+        let mut paused = false;
+        let mut observe_now = false;
+        enum LoopEvent {
+            Stop,
+            Drain(DrainCommand),
+            Refresh,
+        }
+        loop {
+            let event = if observe_now && !paused {
+                observe_now = false;
+                if *stop.borrow() {
+                    LoopEvent::Stop
+                } else {
+                    LoopEvent::Refresh
+                }
+            } else {
+                runtime.block_on(async {
+                    if *stop.borrow() {
+                        return LoopEvent::Stop;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => LoopEvent::Stop,
+                        cmd = drain_rx.recv() => match cmd {
+                            Some(cmd) => LoopEvent::Drain(cmd),
+                            None => LoopEvent::Stop,
+                        },
+                        pending = refresh.changed(), if !paused => {
+                            if pending.is_ok() {
+                                LoopEvent::Refresh
+                            } else {
+                                LoopEvent::Stop
+                            }
+                        }
+                    }
+                })
+            };
+            match event {
+                LoopEvent::Stop => break,
+                LoopEvent::Drain(DrainCommand::Drain { mode, reply }) => {
+                    paused = true;
+                    #[cfg(unix)]
+                    match mode {
+                        DrainMode::Shutdown => hosted_children.stop_for_shutdown(),
+                        DrainMode::Cancel => hosted_children.cancel(),
+                    }
+                    #[cfg(feature = "embedded-drive")]
+                    let residents_result = residents.drain_sessions();
+                    #[cfg(unix)]
+                    let hosted_result = hosted_children.finish(&hosted_spawn);
+                    let mut drain_result = Ok(());
+                    #[cfg(feature = "embedded-drive")]
+                    if let Err(error) = residents_result {
+                        drain_result = Err(error);
+                    }
+                    #[cfg(unix)]
+                    if let Err(error) = hosted_result {
+                        drain_result = match drain_result {
+                            Ok(()) => Err(error),
+                            Err(prev) => Err(anyhow::anyhow!("{prev:#}; {error:#}")),
+                        };
+                    }
+                    if drain_result.is_ok() {
+                        let problem = Some(format!(
+                            "the provisioned zooid workspace {:x} is draining for reconfiguration",
+                            provision.workspace
+                        ));
+                        super::update(&state, |status| {
+                            status.zooid_placement_problem = problem.clone();
+                            status.zooid_placement_provision_lost = true;
+                            status.zooid_placement_lost_runs = 0;
+                        });
+                        last_problem = problem;
+                    }
+                    let _ = reply.send(drain_result);
+                    continue;
+                }
+                LoopEvent::Drain(DrainCommand::Commit) => {
+                    let problem = Some(format!(
+                        "the provisioned zooid workspace {:x} is no longer enrolled",
+                        provision.workspace
+                    ));
+                    super::update(&state, |status| {
+                        status.zooid_placement_problem = problem.clone();
+                        status.zooid_placement_provision_lost = true;
+                        status.zooid_placement_lost_runs = 0;
+                    });
+                    break;
+                }
+                LoopEvent::Drain(DrainCommand::Resume) => {
+                    paused = false;
+                    observe_now = true;
+                    last_problem = None;
+                    super::update(&state, |status| {
+                        status.zooid_placement_problem = None;
+                        status.zooid_placement_provision_lost = false;
+                        status.zooid_placement_lost_runs = 0;
+                    });
+                    continue;
+                }
+                LoopEvent::Refresh => {}
             }
-            tokio::select! {
-                biased;
-                _ = stop.changed() => false,
-                pending = refresh.changed() => pending.is_ok(),
-            }
-        }) {
-            let problem = (|| {
+            let mut lost_runs_observed: Option<usize> = None;
+            let outcome = (|| {
                 let workspace =
                     with_node(&node, |node| node.config()?.workspace(provision.workspace));
                 let authority = workspace.and_then(|workspace| {
@@ -335,8 +643,10 @@ pub(super) fn run(
                 if let Err(error) = authority {
                     #[cfg(feature = "embedded-drive")]
                     residents.cancel_sessions();
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     let error = placement_fault(&hosted_spawn, &mut hosted_children, error);
+                    #[cfg(not(unix))]
+                    let error = anyhow::Error::new(ProvisionLost(error));
                     return Err(error);
                 }
                 observe(
@@ -345,41 +655,49 @@ pub(super) fn run(
                     signer.to_inline(),
                     &stop,
                     &state,
-                    #[cfg(target_os = "linux")]
+                    &mut lost_runs_observed,
+                    #[cfg(unix)]
                     (&hosted_spawn, &mut hosted_children),
                     #[cfg(feature = "embedded-drive")]
                     &mut residents,
                 )
-            })()
-            .err()
-            .map(|error| format!("{error:#}"));
+            })();
+            let (problem, provision_lost) = match outcome {
+                Ok(()) => (None, false),
+                Err(error) => (Some(format!("{error:#}")), is_provision_lost(&error)),
+            };
             if problem != last_problem {
                 if let Some(problem) = &problem {
                     eprintln!("Zooid placement: {problem}");
                 }
-                super::update(&state, |status| {
-                    status.zooid_placement_problem = problem.clone()
-                });
-                last_problem = problem;
+                last_problem = problem.clone();
             }
+            super::update(&state, |status| {
+                status.zooid_placement_problem = problem.clone();
+                status.zooid_placement_provision_lost = provision_lost;
+                if let Some(lost_runs) = lost_runs_observed {
+                    status.zooid_placement_lost_runs = lost_runs;
+                }
+            });
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         hosted_children.stop_for_shutdown();
         #[cfg(feature = "embedded-drive")]
         let residents_result = residents.finish();
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let hosted_result = hosted_children.finish(&hosted_spawn);
         let closed = spawn.storage().close();
         #[cfg(feature = "embedded-drive")]
         residents_result?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         hosted_result?;
         closed
     })();
     if let Err(error) = &result {
         eprintln!("Zooid placement worker: {error:#}");
         super::update(&state, |status| {
-            status.zooid_placement_problem = Some(format!("{error:#}"))
+            status.zooid_placement_problem = Some(format!("{error:#}"));
+            status.zooid_placement_provision_lost = true;
         });
     }
     result
@@ -448,7 +766,7 @@ fn require_placement_write(spawn: &Spawn) -> Result<()> {
 
 /// Whether `error` is an observation that selected a foundation it could not
 /// read, rather than a failure of what this executor is allowed to do.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn incomplete_read(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -458,18 +776,19 @@ fn incomplete_read(error: &anyhow::Error) -> bool {
 /// A loss of authority (the workspace is no longer enrolled or its binding
 /// changed, or this node can no longer write its placement routes): fence
 /// every hosted child.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn placement_fault(
     spawn: &Spawn,
     children: &mut hosted::Children,
     error: anyhow::Error,
 ) -> anyhow::Error {
     let problems = children.reconcile(spawn, &[]);
-    if problems.is_empty() {
+    let error = if problems.is_empty() {
         error
     } else {
         error.context(format!("draining hosted runs: {}", problems.join("\n")))
-    }
+    };
+    anyhow::Error::new(ProvisionLost(error))
 }
 
 fn observe(
@@ -478,10 +797,11 @@ fn observe(
     host: faculties::spawn::HostKey,
     stop: &watch::Receiver<bool>,
     state: &Arc<Mutex<Status>>,
-    #[cfg(target_os = "linux")] hosted: (&Spawn, &mut hosted::Children),
+    lost_runs_out: &mut Option<usize>,
+    #[cfg(unix)] hosted: (&Spawn, &mut hosted::Children),
     #[cfg(feature = "embedded-drive")] residents: &mut embedded::Residents,
 ) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let (parent, children) = hosted;
     let placed = spawn.placed(host);
     // A read that selects a foundation it cannot read is an incomplete
@@ -489,7 +809,7 @@ fn observe(
     // children stay as they are, nothing starts on it, and the next complete
     // read reconciles. Any other failure (a changed workspace binding among
     // them) drains as a loss of authority.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let placed = placed.map_err(|error| {
         if incomplete_read(&error) {
             error
@@ -502,17 +822,20 @@ fn observe(
     residents.reconcile(&placed)?;
     if placed.here().next().is_some() {
         let authority = require_placement_write(spawn);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let authority = authority.map_err(|error| placement_fault(parent, children, error));
+        #[cfg(not(unix))]
+        let authority = authority.map_err(|error| anyhow::Error::new(ProvisionLost(error)));
         authority?;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let mut problems = {
         children.recover(parent, &provision.launch)?;
         children.reconcile(parent, &placed.here().collect::<Vec<_>>())
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let mut problems = Vec::new();
+    let mut lost_runs = 0usize;
     for zooid in &placed.zooids {
         if *stop.borrow() {
             break;
@@ -566,14 +889,18 @@ fn observe(
             occurrence: placement.pending,
             workdir_root: Some(provision.workdir.clone()),
         };
-        #[cfg(target_os = "linux")]
-        let result = if placement.launch.provider.unwrap_or(provision.provider) == Provider::Local {
-            spawn.realise(&request)
-        } else {
-            children.realise(parent, provision, host, placement, request)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let result = spawn.realise(&request);
+        #[cfg(unix)]
+        let (result, hosted_lost_run) =
+            if placement.launch.provider.unwrap_or(provision.provider) == Provider::Local {
+                (spawn.realise(&request), None)
+            } else {
+                match children.realise(parent, provision, host, placement, request) {
+                    Ok(outcome) => (Ok(outcome.realised), outcome.lost_run),
+                    Err(error) => (Err(error), None),
+                }
+            };
+        #[cfg(not(unix))]
+        let (result, hosted_lost_run) = (spawn.realise(&request), None);
         match result {
             Ok(Realised::Started(run)) => {
                 eprintln!(
@@ -607,6 +934,37 @@ fn observe(
             Ok(Realised::Refused(refusal @ Refusal::NotPlacedHere(_))) => {
                 problems.push(refusal.line(&placement.name));
             }
+            Ok(Realised::Refused(Refusal::AlreadyRealised { .. }))
+                if placement.pending.is_none() =>
+            {
+                if let Some(lost_id) = hosted_lost_run {
+                    lost_runs += 1;
+                    problems.push(format!(
+                        "{}: run {lost_id:x} ended lost and needs operator recovery",
+                        placement.name
+                    ));
+                } else if placement.launch.provider.unwrap_or(provision.provider) == Provider::Local
+                {
+                    match spawn.show(&placement.name) {
+                        Ok(view) => {
+                            if let Some(previous) = view.runs.last()
+                                && previous.ended()
+                                && previous.result.iter().any(|res| res == "lost")
+                            {
+                                lost_runs += 1;
+                                problems.push(format!(
+                                    "{}: run {:x} ended lost and needs operator recovery",
+                                    placement.name, previous.id
+                                ));
+                            }
+                        }
+                        Err(error) => problems.push(format!(
+                            "{}: inspect realised run: {error:#}",
+                            placement.name
+                        )),
+                    }
+                }
+            }
             Ok(Realised::Refused(_)) => {}
             Err(error) => problems.push(format!(
                 "declaration {:x}: {error:#}",
@@ -614,6 +972,7 @@ fn observe(
             )),
         }
     }
+    *lost_runs_out = Some(lost_runs);
     ensure!(problems.is_empty(), "{}", problems.join("\n"));
     Ok(())
 }

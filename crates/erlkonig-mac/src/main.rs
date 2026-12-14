@@ -28,14 +28,27 @@ mod crown_image;
 #[cfg(target_os = "macos")]
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !args.is_empty() {
-        if let Err(error) = erlkonig_app::transport_command(&args) {
-            eprintln!("Erlkonig transport: {error}");
+    if (args.len() == 2 && args[0] == "gui" && args[1] == "--help")
+        || (args.len() == 1 && args[0] == "--help")
+    {
+        println!("{}", erlkonig_app::gui_startup::HELP);
+        if args.len() == 2 {
+            return;
+        }
+    }
+    let startup = match erlkonig_app::gui_startup::GuiStartup::parse(&args) {
+        Ok(startup) => startup,
+        Err(error) => {
+            eprintln!("Erlkonig GUI: {error}");
             std::process::exit(1);
         }
-        return;
+    };
+    if let Some(startup) = startup {
+        mac::main(startup);
+    } else if let Err(error) = erlkonig_app::transport_command(&args) {
+        eprintln!("Erlkonig transport: {error}");
+        std::process::exit(1);
     }
-    mac::main();
 }
 
 #[cfg(not(target_os = "macos"))]

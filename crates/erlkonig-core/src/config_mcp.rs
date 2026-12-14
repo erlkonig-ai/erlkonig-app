@@ -381,6 +381,9 @@ impl ConfigMcp {
                         "session_failed":status.node.problem.is_some(),
                         "health_reporting_failed":status.health_reporting_problem.is_some(),
                         "sync_telemetry_failed":status.sync_telemetry_problem.is_some(),
+                        "zooid_placement_failed":status.zooid_placement_problem.is_some(),
+                        "zooid_placement_provision_lost":status.zooid_placement_provision_lost,
+                        "zooid_placement_lost_runs":status.zooid_placement_lost_runs,
                         "cleanup_failures":status.node.cleanup_failures,
                         "retry_pending":status.node.retry_pending,
                         "retry_available":status.config_problem.is_none()
@@ -440,6 +443,9 @@ impl ConfigMcp {
                 if let Some(label) = args.label {
                     value.label = label.trim().to_owned();
                 }
+                if value.label.trim().is_empty() {
+                    bail!("workspace name is required");
+                }
                 if let Some(choices) = args.routes {
                     let discovery = Discovery::from_snapshot(
                         view.observed.snapshot().clone(),
@@ -447,19 +453,107 @@ impl ConfigMcp {
                     );
                     value.routes = routes(&discovery, choices)?;
                 }
-                let id = node.put_workspace(&view, &value)?;
+                let drain_target = match self.services.provisioned_zooid_workspace() {
+                    Some(provisioned) if view.anchor_supersedes(value.anchor, provisioned)? => {
+                        Some(provisioned)
+                    }
+                    _ => None,
+                };
+                let id = if let Some(target) = drain_target {
+                    drop(view);
+                    drop(guard);
+                    let drain_guard = self
+                        .services
+                        .drain_placement_for(target, crate::runtime::placement::DrainMode::Shutdown)?;
+                    guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
+                    let node = guard.as_mut().context("node store is closed")?;
+                    let view = node
+                        .config()
+                        .context("node configuration is unavailable; native data recovery is required")?;
+                    current(&view, &args.observation)?;
+                    let id = node.put_workspace(&view, &value)?;
+                    if let Some(drain_guard) = drain_guard {
+                        drain_guard.commit();
+                    }
+                    id
+                } else {
+                    node.put_workspace(&view, &value)?
+                };
                 json!({"workspace":format!("{id:X}")})
             }
             "config_enable_workspace_erp" => {
                 let args: WorkspaceRevision = mcp::decode_arguments(arguments)?;
                 current(&view, &args.observation)?;
-                let id = node.enable_workspace_erp(&view, revision(&args.workspace)?)?;
+                let target_rev = revision(&args.workspace)?;
+                let existing = view
+                    .workspace(target_rev)?
+                    .context("workspace is no longer current; inspect its latest revision")?;
+                if existing
+                    .routes
+                    .contains_key(&faculties_erp::bookkeeping::DEFAULT_SCOPE_ID)
+                {
+                    bail!("workspace already has an ERP route; inspect the current binding");
+                }
+                let drain_target = match self.services.provisioned_zooid_workspace() {
+                    Some(provisioned) if view.anchor_supersedes(existing.anchor, provisioned)? => {
+                        Some(provisioned)
+                    }
+                    _ => None,
+                };
+                let id = if let Some(target) = drain_target {
+                    drop(view);
+                    drop(guard);
+                    let drain_guard = self
+                        .services
+                        .drain_placement_for(target, crate::runtime::placement::DrainMode::Shutdown)?;
+                    guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
+                    let node = guard.as_mut().context("node store is closed")?;
+                    let view = node
+                        .config()
+                        .context("node configuration is unavailable; native data recovery is required")?;
+                    current(&view, &args.observation)?;
+                    let id = node.enable_workspace_erp(&view, target_rev)?;
+                    if let Some(drain_guard) = drain_guard {
+                        drain_guard.commit();
+                    }
+                    id
+                } else {
+                    node.enable_workspace_erp(&view, target_rev)?
+                };
                 json!({"workspace":format!("{id:X}")})
             }
             "config_remove_workspace" => {
                 let args: WorkspaceRevision = mcp::decode_arguments(arguments)?;
                 current(&view, &args.observation)?;
-                let id = node.remove_workspace_revision(&view, revision(&args.workspace)?)?;
+                let target_rev = revision(&args.workspace)?;
+                let is_current = view.workspace_ids()?.contains(&target_rev);
+                let drain_target = if is_current
+                    && self.services.provisioned_zooid_workspace() == Some(target_rev)
+                {
+                    Some(target_rev)
+                } else {
+                    None
+                };
+                let id = if let Some(target) = drain_target {
+                    drop(view);
+                    drop(guard);
+                    let drain_guard = self
+                        .services
+                        .drain_placement_for(target, crate::runtime::placement::DrainMode::Cancel)?;
+                    guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
+                    let node = guard.as_mut().context("node store is closed")?;
+                    let view = node
+                        .config()
+                        .context("node configuration is unavailable; native data recovery is required")?;
+                    current(&view, &args.observation)?;
+                    let id = node.remove_workspace_revision(&view, target_rev)?;
+                    if let Some(drain_guard) = drain_guard {
+                        drain_guard.commit();
+                    }
+                    id
+                } else {
+                    node.remove_workspace_revision(&view, target_rev)?
+                };
                 json!({"withdrawal":format!("{id:X}"), "data_retained":true})
             }
             "config_share_workspace" => {
@@ -514,8 +608,40 @@ impl ConfigMcp {
             "config_enroll_pending_share" => {
                 let args: EnrollPending = mcp::decode_arguments(arguments)?;
                 current(&view, &args.observation)?;
+                let anchor_id = anchor(&args.anchor)?;
                 let roots = args.roots.iter().map(|root| parse_handle(root)).collect::<Result<BTreeSet<_>>>()?;
-                let accepted = node.enroll_pending_share(&view, anchor(&args.anchor)?, &roots, args.label.as_deref())?;
+                let drain_target = match self.services.provisioned_zooid_workspace() {
+                    Some(provisioned) => {
+                        let replaces = node.pending_share_replaces_revision(
+                            &view,
+                            anchor_id,
+                            &roots,
+                            args.label.as_deref(),
+                        )?;
+                        (replaces == Some(provisioned)).then_some(provisioned)
+                    }
+                    None => None,
+                };
+                let accepted = if let Some(target) = drain_target {
+                    drop(view);
+                    drop(guard);
+                    let drain_guard = self
+                        .services
+                        .drain_placement_for(target, crate::runtime::placement::DrainMode::Shutdown)?;
+                    guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
+                    let node = guard.as_mut().context("node store is closed")?;
+                    let view = node
+                        .config()
+                        .context("node configuration is unavailable; native data recovery is required")?;
+                    current(&view, &args.observation)?;
+                    let accepted = node.enroll_pending_share(&view, anchor_id, &roots, args.label.as_deref())?;
+                    if let Some(drain_guard) = drain_guard {
+                        drain_guard.commit();
+                    }
+                    accepted
+                } else {
+                    node.enroll_pending_share(&view, anchor_id, &roots, args.label.as_deref())?
+                };
                 enrolled_json(&accepted)
             }
             "config_set_health_reporting" => {

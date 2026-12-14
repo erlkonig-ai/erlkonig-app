@@ -37,14 +37,14 @@ use triblespace::core::{
 use triblespace_net::peer::{Peer, PeerConfig};
 use triblespace_net::reconcile::{CLIMB_STEP, Hydration, ReplicationMode};
 
-mod placement;
+pub(crate) mod placement;
 mod delivery_authority;
 mod hosted_mcp;
 mod codex_delivery;
 mod delivery_policy;
 mod delivery_profiles;
 mod parented_runs;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod spawn_delivery;
 pub use delivery_policy::bind_command as bind_delivery_command;
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
@@ -104,6 +104,7 @@ pub(crate) struct ServiceControl {
     pub(crate) status: Arc<Mutex<Status>>,
     stop: watch::Sender<bool>,
     retry: mpsc::SyncSender<()>,
+    placement_drain: Option<Arc<placement::DrainControl>>,
 }
 
 impl ServiceControl {
@@ -112,7 +113,40 @@ impl ServiceControl {
         stop: watch::Sender<bool>,
     ) -> (Self, mpsc::Receiver<()>) {
         let (retry, requests) = mpsc::sync_channel(1);
-        (Self { status, stop, retry }, requests)
+        (
+            Self {
+                status,
+                stop,
+                retry,
+                placement_drain: None,
+            },
+            requests,
+        )
+    }
+
+    pub(crate) fn with_placement_drain(
+        mut self,
+        placement_drain: Option<Arc<placement::DrainControl>>,
+    ) -> Self {
+        self.placement_drain = placement_drain;
+        self
+    }
+
+    pub(crate) fn provisioned_zooid_workspace(&self) -> Option<triblespace::core::id::Id> {
+        self.placement_drain
+            .as_ref()
+            .map(|drain| drain.workspace())
+    }
+
+    pub(crate) fn drain_placement_for(
+        &self,
+        target: triblespace::core::id::Id,
+        mode: placement::DrainMode,
+    ) -> Result<Option<placement::PlacementDrainGuard>> {
+        match &self.placement_drain {
+            Some(drain) => drain.drain_if_provisioned(target, mode),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn retry(&self) -> Result<bool> {
@@ -402,7 +436,17 @@ impl Runtime {
             return Err(crate::node_store::with_close_error(error, pile_closed));
         }
         let (stop, _) = watch::channel(false);
+        let placement_executor = control.placement_executor();
+        let (placement_drain, mut placement_drain_rx) = match &placement_executor {
+            Some(executor) => {
+                let (drain, rx) =
+                    placement::DrainControl::new(executor.workspace(), stop.subscribe());
+                (Some(drain), Some(rx))
+            }
+            None => (None, None),
+        };
         let (services, retries) = ServiceControl::new(status.clone(), stop.clone());
+        let services = services.with_placement_drain(placement_drain);
         let mut app = Self {
             binding,
             status,
@@ -511,12 +555,15 @@ impl Runtime {
             "erlkonig-endpoint-{}.lock",
             hex::encode(binding.signer)
         ));
-        let placements = if let Some(executor) = control.placement_executor() {
+        let placements = if let Some(executor) = placement_executor {
             let binding = app.binding.clone();
             let node = app.node.clone();
             let state = app.status.clone();
             let stop = app.stop.subscribe();
             let (refresh, observe) = watch::channel(());
+            let drain_rx = placement_drain_rx
+                .take()
+                .expect("placement drain channel created with executor");
             #[cfg(feature = "embedded-drive")]
             let resident_stops = app.resident_stops.clone();
             // The node provisions and binds its hosted children's delivery only
@@ -533,6 +580,7 @@ impl Runtime {
                         state,
                         stop,
                         observe,
+                        drain_rx,
                         delivery,
                         placement_hosted_mcp,
                         #[cfg(feature = "embedded-drive")] resident_stops,
@@ -651,23 +699,90 @@ impl Runtime {
         if *self.stop.borrow() {
             bail!("application is shutting down");
         }
-        with_node(&self.node, |node| node.put_workspace(expected, workspace))
+        let drain_target = if let Some(provisioned) = self.services.provisioned_zooid_workspace() {
+            with_node(&self.node, |node| {
+                if node.config_changed(expected)? {
+                    bail!("node configuration changed since this edit was opened; reload before saving");
+                }
+                if workspace.label.trim().is_empty() {
+                    bail!("workspace name is required");
+                }
+                Ok(expected
+                    .anchor_supersedes(workspace.anchor, provisioned)?
+                    .then_some(provisioned))
+            })?
+        } else {
+            None
+        };
+        let drain_guard = match drain_target {
+            Some(target) => self
+                .services
+                .drain_placement_for(target, placement::DrainMode::Shutdown)?,
+            None => None,
+        };
+        let id = with_node(&self.node, |node| node.put_workspace(expected, workspace))?;
+        if let Some(guard) = drain_guard {
+            guard.commit();
+        }
+        Ok(id)
     }
 
     pub fn remove_workspace(&self, expected: &ConfigView, anchor: Id) -> Result<Id> {
         if *self.stop.borrow() {
             bail!("application is shutting down");
         }
-        with_node(&self.node, |node| node.remove_workspace(expected, anchor))
+        let drain_target = if let Some(provisioned) = self.services.provisioned_zooid_workspace() {
+            with_node(&self.node, |node| {
+                if node.config_changed(expected)? {
+                    bail!("node configuration changed since this edit was opened; reload before saving");
+                }
+                Ok(expected
+                    .anchor_supersedes(anchor, provisioned)?
+                    .then_some(provisioned))
+            })?
+        } else {
+            None
+        };
+        let drain_guard = match drain_target {
+            Some(target) => self
+                .services
+                .drain_placement_for(target, placement::DrainMode::Cancel)?,
+            None => None,
+        };
+        let id = with_node(&self.node, |node| node.remove_workspace(expected, anchor))?;
+        if let Some(guard) = drain_guard {
+            guard.commit();
+        }
+        Ok(id)
     }
 
     pub fn remove_workspace_revision(&self, expected: &ConfigView, revision: Id) -> Result<Id> {
         if *self.stop.borrow() {
             bail!("application is shutting down");
         }
-        with_node(&self.node, |node| {
+        let drain_target = if self.services.provisioned_zooid_workspace() == Some(revision) {
+            with_node(&self.node, |node| {
+                if node.config_changed(expected)? {
+                    bail!("node configuration changed since this edit was opened; reload before saving");
+                }
+                Ok(expected.workspace_ids()?.contains(&revision).then_some(revision))
+            })?
+        } else {
+            None
+        };
+        let drain_guard = match drain_target {
+            Some(target) => self
+                .services
+                .drain_placement_for(target, placement::DrainMode::Cancel)?,
+            None => None,
+        };
+        let id = with_node(&self.node, |node| {
             node.remove_workspace_revision(expected, revision)
-        })
+        })?;
+        if let Some(guard) = drain_guard {
+            guard.commit();
+        }
+        Ok(id)
     }
 
     pub fn status(&self) -> Status {

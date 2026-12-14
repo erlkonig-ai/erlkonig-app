@@ -1,8 +1,9 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::{
     fs,
     os::unix::process::ExitStatusExt,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -46,29 +47,42 @@ fn shutdown_records_only_a_live_child_before_closing_its_input() -> Result<()> {
         (false, Stop::Cancelled),
         (false, Stop::Shutdown),
     ] {
-        let mut child = Command::new(if already_exited {
-            "/bin/false"
+        let mut command = if already_exited {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "exit 1"]);
+            cmd
         } else {
-            "/bin/cat"
-        })
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()?;
+            Command::new("/bin/cat")
+        };
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
         if already_exited {
             // The thread still has scope cleanup and a feeder join ahead.
             assert!(!child.wait()?.success());
         }
         let (lease, _peer) = UnixStream::pair()?;
-        let mut events = tempfile::tempfile()?;
-        events.write_all(b"populated 0\n")?;
-        let mut memory_events = tempfile::tempfile()?;
-        memory_events.write_all(b"oom_kill 0\n")?;
+        #[cfg(target_os = "linux")]
+        let backend = {
+            let mut events = tempfile::tempfile()?;
+            events.write_all(b"populated 0\n")?;
+            let mut memory_events = tempfile::tempfile()?;
+            memory_events.write_all(b"oom_kill 0\n")?;
+            Backend::CgroupScope {
+                kill: tempfile::tempfile()?,
+                events,
+                memory_events,
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let backend = Backend::ProcessGroup {
+            pgid: child.id() as libc::pid_t,
+        };
         let process = Process {
             child,
             lease,
-            kill: tempfile::tempfile()?,
-            events,
-            memory_events,
+            backend,
         };
         let stop = OnceLock::from(first);
         // Neither the shutdown request nor finish's final cancellation
@@ -131,6 +145,7 @@ fn appear(path: &Path) -> Result<String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn cgroup(pid: u32) -> Result<PathBuf> {
     let path = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
     let relative = path
@@ -141,13 +156,31 @@ fn cgroup(pid: u32) -> Result<PathBuf> {
 }
 
 fn exited(pid: u32) -> Result<bool> {
-    match fs::read_to_string(format!("/proc/{pid}/status")) {
-        Ok(status) => Ok(status.lines().any(|line| line.starts_with("State:\tZ"))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.into()),
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{pid}/status")) {
+            Ok(status) => Ok(status.lines().any(|line| line.starts_with("State:\tZ"))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            Ok(false)
+        } else {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ESRCH) => Ok(true),
+                Some(libc::EPERM) => Ok(false),
+                _ => Err(error.into()),
+            }
+        }
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs scratch Linux user systemd and cgroup v2"]
 fn direct_child_input_exit_and_scope_cleanup() -> Result<()> {
@@ -208,6 +241,7 @@ fn sigkill_owner_fixture() -> Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs scratch Linux user systemd and cgroup v2"]
 fn owner_sigkill_fences_provider_and_detached_helper() -> Result<()> {
@@ -271,6 +305,7 @@ fn producer_closes_input_before_orderly_wait() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "helper for owner_sigkill_before_start_never_execs_provider"]
 fn sigkill_before_start_fixture() -> Result<()> {
@@ -286,6 +321,7 @@ fn sigkill_before_start_fixture() -> Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs scratch Linux user systemd and cgroup v2"]
 fn owner_sigkill_before_start_never_execs_provider() -> Result<()> {
@@ -308,6 +344,7 @@ fn owner_sigkill_before_start_never_execs_provider() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs the real Agy binary and a scratch Gemini endpoint in an isolated network namespace"]
 fn direct_native_agy_two_turns() -> Result<()> {
@@ -503,5 +540,183 @@ fn outlived_input_is_recorded_before_terminating_the_child() -> Result<()> {
     )?;
     assert_eq!(reaped.status.code(), Some(42));
     assert!(reaped.input_problem.is_none());
+    Ok(())
+}
+
+// Direct Unix process-group supervision tests (the macOS backend, exercised
+// natively without systemd or cgroup v2 on every Unix host).
+const PGROUP_STUB: &str = r#"
+root=$1
+printf '%s\n' "$$" >"$root/leader"
+/bin/sh -c '
+    printf "%s\n" "$$" >"$1/helper"
+    exec /bin/sleep 120
+' helper "$root" </dev/null >/dev/null 2>&1 &
+IFS= read -r frame
+printf '%s\n' "$frame" >"$root/frame"
+exit 0
+"#;
+
+fn pgroup_fixture(root: &Path) -> Result<Process> {
+    static SERIAL: AtomicU32 = AtomicU32::new(0);
+    let scope = format!(
+        "erlkonig-pgroup-test-{}-{}.scope",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    );
+    Process::prepare_process_group(&scope, |command| {
+        command.args(["/bin/sh", "-c", PGROUP_STUB, "stub"]).arg(root);
+        Ok(())
+    })
+}
+
+#[test]
+fn process_group_direct_child_input_exit_and_drain() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut process = pgroup_fixture(root.path())?;
+    assert!(
+        !root.path().join("leader").exists(),
+        "provider must not exec before start()"
+    );
+    let mut input = process.stdin().context("pgroup stdin")?;
+    process.start()?;
+    let leader = appear(&root.path().join("leader"))?.parse::<u32>()?;
+    let helper = appear(&root.path().join("helper"))?.parse::<u32>()?;
+    assert_eq!(leader, process.id());
+    writeln!(input, "hello-pgroup")?;
+    drop(input);
+    assert_eq!(appear(&root.path().join("frame"))?, "hello-pgroup");
+    assert_eq!(process.oom_killed()?, None);
+    let status = process.drain()?;
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    assert!(!process.populated()?);
+    assert!(exited(leader)?);
+    assert!(exited(helper)?);
+    Ok(())
+}
+
+#[test]
+fn process_group_shutdown_records_only_live_child_before_closing_input() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut process = Process::prepare_process_group("pgroup-shutdown-test", |command| {
+        command
+            .args([
+                "/bin/sh",
+                "-c",
+                r#"printf '%s\n' "$$" >"$1/live"; trap 'exit 0' TERM; /bin/cat >/dev/null"#,
+                "stub",
+            ])
+            .arg(root.path());
+        Ok(())
+    })?;
+    process.start()?;
+    let _ = appear(&root.path().join("live"))?;
+    let stop = OnceLock::from(Stop::Shutdown);
+    let recorded = AtomicBool::new(false);
+    let reaped = supervise(
+        process,
+        &stop,
+        Duration::from_secs(2),
+        |_, fence| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !fence.load(Ordering::Acquire) {
+                ensure!(Instant::now() < deadline, "pgroup input never fenced");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(recorded.load(Ordering::Acquire));
+            Ok(())
+        },
+        || assert!(!recorded.swap(true, Ordering::Release)),
+        || panic!("child should exit cleanly when stdin closes"),
+    )?;
+    assert!(recorded.load(Ordering::Acquire));
+    assert!(reaped.status.success());
+    assert!(reaped.input_problem.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "helper for process_group_sigkill_owner_fences_provider_and_child_in_group"]
+fn pgroup_sigkill_owner_fixture() -> Result<()> {
+    let root = std::env::var_os("ERLKONIG_PGROUP_SIGKILL_FIXTURE").context("fixture path")?;
+    let mut process = pgroup_fixture(Path::new(&root))?;
+    let _input = process.stdin().context("pgroup stdin")?;
+    process.start()?;
+    loop {
+        thread::park();
+    }
+}
+
+#[test]
+fn process_group_sigkill_owner_fences_provider_and_child_in_group() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut owner = Command::new(std::env::current_exe()?)
+        .args([
+            "runtime::placement::hosted::process::tests::pgroup_sigkill_owner_fixture",
+            "--exact",
+            "--ignored",
+        ])
+        .env("ERLKONIG_PGROUP_SIGKILL_FIXTURE", root.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let pids = (|| -> Result<(u32, u32)> {
+        let leader = appear(&root.path().join("leader"))?.parse::<u32>()?;
+        let helper = appear(&root.path().join("helper"))?.parse::<u32>()?;
+        Ok((leader, helper))
+    })();
+    owner.kill()?;
+    assert_eq!(owner.wait()?.signal(), Some(libc::SIGKILL));
+    let (leader, helper) = pids?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !exited(leader)? || !exited(helper)? {
+        ensure!(
+            Instant::now() < deadline,
+            "dead owner left pgroup processes alive: leader={leader} helper={helper}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "helper for process_group_sigkill_before_start_never_execs_provider"]
+fn pgroup_sigkill_before_start_fixture() -> Result<()> {
+    let root = std::env::var_os("ERLKONIG_PGROUP_SIGKILL_FIXTURE").context("fixture path")?;
+    let process = pgroup_fixture(Path::new(&root))?;
+    fs::write(Path::new(&root).join("prepared"), process.id().to_string())?;
+    loop {
+        thread::park();
+    }
+}
+
+#[test]
+fn process_group_sigkill_before_start_never_execs_provider() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut owner = Command::new(std::env::current_exe()?)
+        .args([
+            "runtime::placement::hosted::process::tests::pgroup_sigkill_before_start_fixture",
+            "--exact",
+            "--ignored",
+        ])
+        .env("ERLKONIG_PGROUP_SIGKILL_FIXTURE", root.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let pid = appear(&root.path().join("prepared"))?.parse::<u32>()?;
+    owner.kill()?;
+    assert_eq!(owner.wait()?.signal(), Some(libc::SIGKILL));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !exited(pid)? {
+        ensure!(
+            Instant::now() < deadline,
+            "unstarted pgroup shell {pid} did not exit"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !root.path().join("leader").exists(),
+        "provider exec'd despite owner SIGKILL before start()"
+    );
     Ok(())
 }
