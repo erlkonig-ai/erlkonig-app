@@ -97,6 +97,10 @@ pub struct Status {
     /// from per-zooid problems such as occupied local model slots).
     #[serde(default)]
     pub zooid_placement_provision_lost: bool,
+    /// Count of standing zooids on this host currently blocked behind a run
+    /// that ended `lost` (distinct from occupied local model slots).
+    #[serde(default)]
+    pub zooid_placement_lost_runs: usize,
     /// The last launch the executor observed. Presence does not imply liveness.
     pub last_zooid_start: Option<ZooidStart>,
     /// Service-event persistence is separate from periodic counter samples.

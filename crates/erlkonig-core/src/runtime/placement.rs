@@ -750,6 +750,7 @@ fn observe(
     };
     #[cfg(not(target_os = "linux"))]
     let mut problems = Vec::new();
+    let mut lost_runs = 0usize;
     for zooid in &placed.zooids {
         if *stop.borrow() {
             break;
@@ -844,6 +845,21 @@ fn observe(
             Ok(Realised::Refused(refusal @ Refusal::NotPlacedHere(_))) => {
                 problems.push(refusal.line(&placement.name));
             }
+            Ok(Realised::Refused(Refusal::AlreadyRealised { .. }))
+                if placement.pending.is_none() =>
+            {
+                if let Ok(view) = spawn.show(&placement.name) {
+                    if let Some(previous) = view.runs.last() {
+                        if previous.ended() && previous.result.iter().any(|res| res == "lost") {
+                            lost_runs += 1;
+                            problems.push(format!(
+                                "{}: run {:x} ended lost and needs operator recovery",
+                                placement.name, previous.id
+                            ));
+                        }
+                    }
+                }
+            }
             Ok(Realised::Refused(_)) => {}
             Err(error) => problems.push(format!(
                 "declaration {:x}: {error:#}",
@@ -851,6 +867,9 @@ fn observe(
             )),
         }
     }
+    super::update(state, |status| {
+        status.zooid_placement_lost_runs = lost_runs;
+    });
     ensure!(problems.is_empty(), "{}", problems.join("\n"));
     Ok(())
 }

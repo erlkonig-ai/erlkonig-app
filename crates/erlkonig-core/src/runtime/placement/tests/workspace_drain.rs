@@ -413,3 +413,137 @@ fn aborted_drain_restores_placement_against_unchanged_revision() -> Result<()> {
     runtime.finish()?;
     Ok(())
 }
+
+#[test]
+fn lost_run_is_surfaced_as_placement_problem_and_clears_after_recovery() -> Result<()> {
+    use faculties::spawn::{ChildExit, Commit, DeclareRequest, LaunchRequest};
+
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_live_scratch(directory.path())?;
+    let lost_name = format!("drain-lost-{}", std::process::id());
+    let ok_name = format!("drain-ok-{}", std::process::id());
+
+    let publisher = fixture.fixture_spawn()?;
+    let lost_decl = publish(&publisher, &lost_name, PlaceWish::Here)?;
+    let ok_decl = publish(&publisher, &ok_name, PlaceWish::Here)?;
+
+    let parent = Spawn::new(
+        publisher.storage().clone(),
+        LaunchConfig {
+            parent_owned: true,
+            ..fixture.provision.launch.clone()
+        },
+    )
+    .with_launcher(fixture.launcher.clone())
+    .with_renderer(fixture.provision.renderer.clone().unwrap());
+
+    let commit_run = |name: &str, declaration: Id| -> Result<Id> {
+        let request = RealiseRequest {
+            name: name.into(),
+            workdir: Some(fixture.layout.dir.clone()),
+            effort: None,
+            provider: Some(Provider::Claude),
+            cover: CoverWish::default(),
+            resident: false,
+            spawner: None,
+            declaration: Some(declaration),
+            first_only: true,
+            occurrence: None,
+            workdir_root: Some(fixture.layout.dir.clone()),
+        };
+        match parent.commit(&LaunchRequest::Realise(request))? {
+            Commit::Committed(launched) => Ok(launched.run),
+            other => anyhow::bail!("expected Committed for {name}, got {other:?}"),
+        }
+    };
+
+    // Simulate one crashed/lost run (no parent_stopped) and one normal exit-0 control.
+    let lost_run = commit_run(&lost_name, lost_decl.declaring.declaration)?;
+    parent.finish(&lost_name, lost_run, ChildExit::Lost)?;
+    let ok_run = commit_run(&ok_name, ok_decl.declaring.declaration)?;
+    parent.finish(
+        &ok_name,
+        ok_run,
+        ChildExit::Exited {
+            code: Some(0),
+            signal: None,
+        },
+    )?;
+
+    let mut runtime = fixture.start()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = runtime.status();
+        if status.zooid_placement_lost_runs == 1 {
+            let problem = status
+                .zooid_placement_problem
+                .as_deref()
+                .expect("lost run must populate zooid_placement_problem");
+            assert!(
+                problem.contains(&lost_name)
+                    && problem.contains(&format!("{lost_run:x}"))
+                    && problem.contains("ended lost"),
+                "unexpected problem text: {problem}"
+            );
+            assert!(
+                !problem.contains(&ok_name),
+                "normal exit-0 control must not be flagged as lost: {problem}"
+            );
+            assert!(
+                !status.zooid_placement_provision_lost,
+                "lost run is distinct from provision loss"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lost run was not surfaced in status: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let (addr, token, sid) = mcp_endpoint(&runtime, &fixture.layout);
+    let inspect = call_mcp_ok(&addr, &token, &sid, 2, "config_inspect", json!({}));
+    assert_eq!(inspect["runtime"]["zooid_placement_failed"], true);
+    assert_eq!(inspect["runtime"]["zooid_placement_provision_lost"], false);
+    assert_eq!(inspect["runtime"]["zooid_placement_lost_runs"], 1);
+
+    // Operator recovery: rest (despawn) then re-declare PlaceWish::Here.
+    publisher.despawn(&DespawnRequest {
+        name: lost_name.clone(),
+        persona: PUBLISHER.into(),
+        report: None,
+        reason: Some("recover lost run".into()),
+    })?;
+    publisher.declare(&DeclareRequest {
+        name: lost_name.clone(),
+        place: PlaceWish::Here,
+        model_spec: None,
+        model_label: None,
+        reason: Some("re-declare after lost run".into()),
+        persona: PUBLISHER.into(),
+    })?;
+
+    let runs = wait_for_run_count(&publisher, &lost_name, 2);
+    assert_eq!(runs.len(), 2);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = runtime.status();
+        if status.zooid_placement_lost_runs == 0 && status.zooid_placement_problem.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lost run count did not clear after recovery: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let inspect2 = call_mcp_ok(&addr, &token, &sid, 3, "config_inspect", json!({}));
+    assert_eq!(inspect2["runtime"]["zooid_placement_failed"], false);
+    assert_eq!(inspect2["runtime"]["zooid_placement_provision_lost"], false);
+    assert_eq!(inspect2["runtime"]["zooid_placement_lost_runs"], 0);
+
+    publisher.storage().close()?;
+    runtime.finish()?;
+    Ok(())
+}
