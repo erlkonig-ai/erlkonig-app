@@ -12,6 +12,9 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
   erlkonig delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING]
       claude-channel requires --credential-file. codex-app-server omits it.
   erlkonig --version
+  erlkonig cutover project-config --data-dir ABSOLUTE_PATH --manifest FILE [--mint] [--apply]
+      The /38 cutover (C6) on a stopped, switched node: project its legacy
+      configuration into its keyed configuration. Dry run unless --apply.
   erlkonig serve [--data-dir ABSOLUTE_PATH]
       [--zooid-workspace ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
        [--local-mind ABSOLUTE_JSON_PATH]]
