@@ -559,7 +559,7 @@ fn occupied_model_slot_is_not_provision_loss_and_edit_drains_embedded_resident()
             .0
             .queries
             .iter()
-            .position(|q| q.load(Ordering::Acquire) > 0)
+            .position(|q| q.load(Ordering::Acquire) >= 2)
             && status
                 .zooid_placement_problem
                 .as_deref()
@@ -598,6 +598,24 @@ fn occupied_model_slot_is_not_provision_loss_and_edit_drains_embedded_resident()
     assert_eq!(after.runs[0].id, before.runs[0].id);
     assert!(!after.runs[0].finished.is_empty());
     assert!(after.runs[0].result.iter().any(|r| r == "success"));
+    #[cfg(all(feature = "embedded-mini", unix))]
+    {
+        // The live owner must still resolve this completed run through the
+        // new revision. The scripted mind only emits a name, never timing.
+        let (addr, token, sid) = workspace_drain::mcp_endpoint(&runtime, &fixture.layout);
+        let report = workspace_drain::call_mcp_ok(
+            &addr,
+            &token,
+            &sid,
+            2,
+            "config_local_turns",
+            serde_json::json!({"workspace":format!("{new_rev:X}"), "run":format!("{:X}", before.runs[0].id)}),
+        );
+        let session = &report["sessions"][0];
+        assert!(session["drive_turn_count"].as_u64().unwrap() > 0);
+        assert_eq!(session["model_sample_count"], 0);
+        assert_eq!(session["samples"], serde_json::json!([]));
+    }
     assert!(runtime.status().zooid_placement_provision_lost);
     runtime.finish()?;
     checker.storage().close()

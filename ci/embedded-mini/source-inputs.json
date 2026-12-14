@@ -7,15 +7,15 @@
     {
       "path": "faculties",
       "url": "https://github.com/triblespace/faculties.git",
-      "commit": "a7b16e065a570c3d4d27edf59fa8bd10dd84a2b0",
-      "tree": "271df5880043904bc419b848b9a406fdce0d0f6e",
+      "commit": "430498328655b4de15d118b08a991839f5c3f8c2",
+      "tree": "a188cfc9a9ce51d9aa1470f0aa12feed863c0067",
       "public_ref_verified": true
     },
     {
       "path": "drive",
       "url": "https://github.com/erlkonig-ai/drive.git",
-      "commit": "2485fb76a6d2ffded1102d5d0b9719c5a04178bd",
-      "tree": "a748c6c6b3c58413de8e50b92419aa5123b0f76c",
+      "commit": "4f3591e87da7d5b4749790390b807656a69438de",
+      "tree": "eb133eefe0e2e8374b4c773d5ad756388752ada8",
       "access": "restricted",
       "public_ref_verified": false
     },
@@ -43,8 +43,8 @@
     {
       "path": "mary",
       "url": "https://github.com/erlkonig-ai/maryml.git",
-      "commit": "1d2c501bdb96829e7abccc2adeeea6d20e13f3ff",
-      "tree": "7ff75b0cb14e9508a33f69c10f55e5c30e14523c",
+      "commit": "323bac5b3c882fb2a91a43af1ac9a65a526a0662",
+      "tree": "2f33dd6e3fbc925556c30c14274621439ff20e0a",
       "public_ref_verified": false
     },
     {

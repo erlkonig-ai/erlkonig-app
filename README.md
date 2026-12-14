@@ -31,6 +31,19 @@ its context and model samples through `runtime::in_context` and
 `runtime::mind_sample`. The Drive dashboard reads the Inkling turn schema.
 A missing sample means the measurement is unavailable.
 
+On an embedded Mini owner, call `config_local_turns` on the local administrative
+MCP endpoint. Supply `workspace` (the current 32-hex revision from
+`config_inspect`) and `run` (the 32-hex Spawn run ID). The owner uses one
+snapshot for the workspace, run and local telemetry. Each linked session shows
+the number of Drive turns and model samples, with the last 50 samples in
+descending Drive coordinate order. A turn can have no model sample. A session
+run elsewhere may have no local measurements. No transcript is returned.
+
+`drive_turn_ns` measures the foreground turn and `observe_ns` measures the
+mind's observation within it. Both are nanoseconds. `turn_seconds` and
+`first_token_seconds` measure model calls in seconds. Missing or conflicting
+measurements appear as null.
+
 For a reply that ended at its terminator or context limit, Mini records
 fresh prompt tokens, the previous reply's carried terminator (if any),
 generated tokens including the final token, and the final cache position.

@@ -22,7 +22,16 @@ use crate::node_store::{ConfigView, NodeSettings};
 use crate::runtime::{ServiceControl, SharedNode};
 use crate::workspace::{self, Discovery, Workspace};
 
+#[cfg(feature = "embedded-mini")]
+mod local_turns;
+
 const TOOLS: &[Tool] = &[
+    #[cfg(feature = "embedded-mini")]
+    Tool {
+        name: "config_local_turns",
+        description: "Read this node's recorded Mini timings and token counts for one exact Spawn run in a current workspace. Per linked session, returns Drive turn and model sample totals and up to 50 samples by descending Drive coordinate. Missing measurements are unavailable. Model-call time includes waits. No conversation text.",
+        input_schema: r#"{"type":"object","properties":{"workspace":{"type":"string"},"run":{"type":"string"}},"required":["workspace","run"],"additionalProperties":false}"#,
+    },
     Tool {
         name: "config_retry_services",
         description: "Request one retry of stopped node sync/maintenance with the current settings. No settings or workspace are changed. A fresh resource guard must pass before startup; requests are coalesced and already-running services are left alone. queued means requested, not running: inspect runtime in config_inspect for the outcome. No workspace required.",
@@ -324,6 +333,12 @@ impl ConfigMcp {
             .config()
             .context("node configuration is unavailable; native data recovery is required")?;
         let result = match name {
+            #[cfg(feature = "embedded-mini")]
+            "config_local_turns" => {
+                let signer = node.signer.verifying_key();
+                drop(guard);
+                local_turns::inspect(&view, mcp::decode_arguments(arguments)?, signer)?
+            }
             "config_retry_services" => {
                 let _: Empty = mcp::decode_arguments(arguments)?;
                 let _ = view.settings()?;

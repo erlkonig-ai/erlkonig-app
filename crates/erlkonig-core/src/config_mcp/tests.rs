@@ -2354,3 +2354,68 @@ fn newly_enrolled_workspace_cold_indexes_survive_remote_writes_and_reopen() {
         }
     }
 }
+
+#[cfg(feature = "embedded-mini")]
+#[test]
+fn local_turns_follow_the_workspace_run_and_only_its_linked_samples() -> Result<()> {
+    use drive::schema::{runtime, session, turn};
+    use drive::telemetry::{TURN_COLLECTION_NAME, inkling::ink};
+    use faculties::schemas::spawn;
+    use triblespace::core::collection::private_policy;
+    let f = Fixture::new();
+    let session_id = genid().id;
+    let run = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: session_id };
+    let id = run.root().unwrap();
+    let root = {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let policy = private_policy(node.signer.verifying_key());
+        let runs = node.pile.collection("spawn", policy.clone())?;
+        node.pile.commit(runs, &node.signer, run)?;
+        let telemetry = node.pile.collection(TURN_COLLECTION_NAME, policy)?;
+        let mut turns = Fragment::empty();
+        for coord in 0..53u64 {
+            let session = if coord == 52 { genid().id } else { session_id };
+            let sample = entity! {
+                metadata::tag: ink::kind_turn_end, ink::generated_tokens: 4u64,
+                ink::first_token_seconds: 0.5f64, ink::turn_seconds: 1.25f64,
+                ink::stop_reason: "do not return this text",
+            };
+            turns += entity! {
+                metadata::tag: turn::kind_turn, session::in_session: session,
+                turn::turn_coord: coord, turn::duration_ns: 1500000000u64, runtime::mind_sample*: sample,
+            };
+        }
+        turns += entity! { metadata::tag: turn::kind_turn, session::in_session: session_id };
+        node.pile.commit(telemetry, &node.signer, turns)?;
+        node.pile.flush()?;
+        runs.handle()
+    };
+    let workspace = f.put_local_workspace(
+        "observed",
+        BTreeMap::from([(spawn::DEFAULT_SCOPE_ID, root)]),
+    );
+    let read = |ws| {
+        f.call(
+            "config_local_turns",
+            json!({"workspace":ws, "run":format!("{id:X}")}),
+        )
+    };
+    let result = read(json!(format!("{workspace:X}")))?;
+    let row = &result["sessions"][0];
+    assert_eq!(row["session"], format!("{session_id:X}"));
+    assert_eq!(row["drive_turn_count"], 53);
+    assert_eq!(row["model_sample_count"], 52);
+    assert_eq!(row["samples"].as_array().unwrap().len(), 50);
+    assert_eq!(row["samples"][0]["coord"], 51);
+    assert_eq!(row["samples"][0]["drive_turn_ns"], 1500000000u64);
+    assert_eq!(row["samples"][0]["continuation_tokens_per_second"], 4.0);
+    assert!(row["samples"][0]["input_tokens"].is_null());
+    assert!(!result.to_string().contains("do not return"));
+    let wrong = read(f.create("another workspace")).unwrap_err();
+    assert_eq!(
+        wrong.to_string(),
+        "no Drive session linked to that run in this workspace"
+    );
+    Ok(())
+}
