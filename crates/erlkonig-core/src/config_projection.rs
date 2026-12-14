@@ -273,6 +273,13 @@ fn view_at(snapshot: &PileSnapshot, handle: CollectionHandle) -> Result<Option<C
 /// The current direct role registers (`config::anchor` + `config::selects`,
 /// outside any workspace revision and the reporting registers): anchor ->
 /// every root its heads select.
+///
+/// This is the projection's own contract, narrower than faculties'
+/// `config::configured_in`, which counts every maximal head of an anchor,
+/// workspace route entities included, and refuses when they disagree. The
+/// projection carries direct registers and workspace routes separately, as
+/// the legacy configuration holds them, so a reader using `configured_in`
+/// sees the same heads on the keyed side as on the legacy side.
 fn direct_routes(facts: &TribleSet) -> BTreeMap<Id, BTreeSet<CollectionHandle>> {
     let routes: BTreeSet<Id> = find!(route: Id,
         pattern!(facts, [{ _?workspace @ attrs::workspace_route: ?route }]))
@@ -973,13 +980,27 @@ pub fn plan(
                 });
                 continue;
             };
-            let action = if selects(&keyed_facts, anchor, successor) {
-                Action::Present
-            } else if keyed_direct.contains_key(&anchor) {
+            // Every direct head of the anchor on the keyed side first: one
+            // selecting another root diverges, whatever else selects the
+            // successor. A workspace route entity identical in content to
+            // the register is the same entity: `selects` counts it, and
+            // `direct_routes` (which leaves workspace routes out) does not
+            // make it a conflict.
+            let others: Vec<String> = keyed_direct
+                .get(&anchor)
+                .into_iter()
+                .flatten()
+                .filter(|other| **other != successor)
+                .map(|other| hex_handle(*other))
+                .collect();
+            let action = if !others.is_empty() {
                 stops.push(format!(
-                    "the keyed configuration already holds another {what}; it diverges"
+                    "the keyed configuration's {what} register also selects {}; it diverges",
+                    others.join(", ")
                 ));
                 Action::Nothing("stopped: keyed configuration diverges")
+            } else if selects(&keyed_facts, anchor, successor) {
+                Action::Present
             } else {
                 write(
                     entity! { config::anchor: anchor, config::selects: successor },
