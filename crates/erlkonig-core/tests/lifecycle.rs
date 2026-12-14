@@ -14,8 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The finished signing-key switch layout (state 5): a /38 node syncs only as
-/// its typed ML-DSA-44 `self.key`; the retained Ed25519 key signs content.
+/// The finished signing-key switch layout (state 5): a /38 node syncs and
+/// writes as its typed ML-DSA-44 `self.key`; the retained Ed25519 key's public
+/// half is its placement name.
 fn switched(key: &std::path::Path) {
     use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
     fs::rename(
@@ -47,11 +48,33 @@ fn fixture() -> (tempfile::TempDir, Layout) {
 }
 
 /// A node already through the signing-key switch, for tests that need the /38
-/// sync owner running.
+/// sync owner running. Its settings are in its keyed configuration, which a
+/// switched node reads; the legacy one stays for history.
 fn switched_fixture() -> (tempfile::TempDir, Layout) {
     let (dir, layout) = fixture();
     switched(&layout.default_key());
+    let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+    let view = node.config().unwrap();
+    node.put_settings(
+        &view,
+        &NodeSettings {
+            mcp_port: 0,
+            sync_enabled: false,
+            maintenance_enabled: false,
+        },
+    )
+    .unwrap();
+    node.close().unwrap();
     (dir, layout)
+}
+
+/// A switched node's typed key, read from its own key file.
+fn typed_signer(layout: &Layout) -> triblespace::core::signing::Signer {
+    use triblespace::core::signing_key_file::{self, LoadedKey};
+    match signing_key_file::load_any(&layout.default_key()).unwrap() {
+        LoadedKey::Typed(signer) => signer,
+        LoadedKey::Legacy(_) => panic!("not a switched node"),
+    }
 }
 
 fn initialize() -> Value {
@@ -316,10 +339,10 @@ fn wait_for_stage(
 fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_own_only() {
     use triblespace::core::{
         collection::{
-            CollectionSnapshotExt, CollectionStoreExt,
+            CollectionSnapshotExt, CollectionStoreExt, KeyedCommitStoreExt,
             succinctarchive_union::{read_attached, simple_to_succinct},
         },
-        metadata, signing_key_file,
+        metadata,
     };
     use triblespace::prelude::*;
     let (_dir, layout) = switched_fixture();
@@ -343,11 +366,15 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
     );
     assert_eq!(before.sync_collections, 0, "local control roots do not require remote selection");
     assert!(!before.node.bound_sockets.is_empty());
+    // The node writes as its typed key H: addresses are keyed by H, and an
+    // external writer on this pile writes as H too.
+    let signer = typed_signer(&layout);
+    let public = signer.public_key();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let facts = app.config().unwrap().facts().unwrap();
-        let addresses = triblespace::core::collection::selection::sync_addresses(&facts,
-            ed25519_dalek::VerifyingKey::from_bytes(&app.binding().signer).unwrap());
+        let addresses = triblespace::core::collection::selection::keyed_sync_addresses(&facts,
+            public.get_handle());
         if !addresses.is_empty() {
             let ports = before.node.bound_sockets.iter().map(|value| value.parse::<std::net::SocketAddr>().unwrap().port()).collect::<std::collections::BTreeSet<_>>();
             assert!(addresses.iter().all(|address| ports.contains(&address.port()) && !address.ip().is_unspecified()));
@@ -370,26 +397,19 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
         1,
         "bundle is not a subscription or service owner"
     );
-    // Content is signed by the retained Ed25519 key, explicitly as legacy.
-    let signer = signing_key_file::load_existing(
-        &layout
-            .default_key()
-            .with_file_name(signing_key_file::switch::RETIRED_NAME),
-    )
-    .unwrap();
     let mut external =
-        faculties::storage::open_pile_strict_as(&layout.default_pile(), signer.verifying_key())
+        faculties::storage::open_pile_strict_as_keyed(&layout.default_pile(), public.get_handle())
             .unwrap();
     let root = external
-        .collection(
-            "new arrival",
-            faculties::collection_names::private_policy(signer.verifying_key()),
+        .register_collection::<triblespace::core::blob::encodings::simplearchive::SimpleArchive>(
+            triblespace::core::collection::successor::keyed_private_descriptor("new arrival", &public)
+                .unwrap(),
         )
         .unwrap();
     let prior = app.status().sync_collections;
     let maintenance_before = app.status().maintenance_targets;
     external
-        .commit(
+        .commit_keyed_fragment(
             root,
             &signer,
             entity! {metadata::name:"concurrent external writer"},
@@ -404,12 +424,12 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
             .build()
             .unwrap();
         runtime
-            .block_on(external.ensure_attached(index, &signer))
+            .block_on(external.ensure_attached_keyed(index, &signer))
             .unwrap();
     }
     let new_leaf = genid();
     external
-        .commit(
+        .commit_keyed_fragment(
             root,
             &signer,
             entity! { &new_leaf @ metadata::name: "leaf for the running node to index" },
@@ -445,9 +465,12 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
     assert_eq!(app.status().sync_collections, prior, "new admitted records do not auto-select peering");
     // An explicit native selection outside any bundle is respected.
     use triblespace::core::collection::selection;
-    let config = external.collection(selection::CONFIG_COLLECTION_NAME,
-        faculties::collection_names::private_policy(signer.verifying_key())).unwrap();
-    selection::write_sync_selection(&mut external, config, &signer, root.handle(), true).unwrap();
+    let config = external
+        .register_collection::<triblespace::core::blob::encodings::simplearchive::SimpleArchive>(
+            selection::keyed_config_descriptor(&public).unwrap(),
+        )
+        .unwrap();
+    selection::write_keyed_sync_selection(&mut external, config, &signer, root.handle(), true).unwrap();
     external.flush().unwrap();
     wait_for_stage(
         &app,
@@ -474,7 +497,9 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
     );
     external.refresh().unwrap();
     let upkeep = erlkonig_core::workspace::AllAccessible::discover(
-        &external.snapshot().unwrap(), signer.verifying_key(), [pending.handle()],
+        &external.snapshot().unwrap(),
+        &erlkonig_core::node_keys::NodeWriter::load(&layout.default_key()).unwrap(),
+        [pending.handle()],
     ).unwrap();
     assert!(!upkeep.maintenance.contains(&pending.handle()),
         "pending enrollment is sync consent, not maintenance admission");
@@ -483,7 +508,7 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
     assert_eq!(app.status().node.sessions_started, 1);
     app.finish().unwrap();
     external
-        .commit(
+        .commit_keyed_fragment(
             root,
             &signer,
             entity! {metadata::name:"external writer survives app shutdown"},
@@ -909,44 +934,53 @@ mod rules {
         external.close().unwrap();
     }
 
+    /// On a switched node the session runs sync and maintenance, and the
+    /// routed rules root is listed as not evaluated: core's rule driver signs
+    /// its conclusions with an Ed25519 key, and a switched node signs nothing
+    /// with one. A program with a matching fact publishes no conclusion.
     #[test]
     fn workspace_rules_run_on_shared_pile_worker_when_sync_and_maintenance_are_enabled() {
+        use triblespace::core::collection::KeyedCommitStoreExt;
         let (_dir, layout) = switched_fixture();
         let mut app = start(&layout, true, true);
         app.create_workspace(&app.config().unwrap(), "Sync Rules")
             .unwrap();
         let handle = rules_root(&app);
-        let signer = signing_key_file::load_existing(
-            &layout
-                .default_key()
-                .with_file_name(signing_key_file::switch::RETIRED_NAME),
+        let signer = typed_signer(&layout);
+        let mut external = faculties::storage::open_pile_strict_as_keyed(
+            &layout.default_pile(),
+            signer.public_key().get_handle(),
         )
         .unwrap();
-        let mut external =
-            faculties::storage::open_pile_strict_as(&layout.default_pile(), signer.verifying_key())
-                .unwrap();
         let root: Root = Collection::open(&external.snapshot().unwrap(), handle).unwrap();
         let (input, output) = (*genid(), *genid());
         let (revision, x, y) = (*genid(), *genid(), *genid());
         external
-            .commit(
+            .commit_keyed_fragment(
                 root,
                 &signer,
                 program(revision, (x, input, y), None, (x, output, y)).into(),
             )
             .unwrap();
         external
-            .commit(root, &signer, select(&[revision], &[]))
+            .commit_keyed_fragment(root, &signer, select(&[revision], &[]))
             .unwrap();
         let (x1, y1) = (*genid(), *genid());
         let mut fact = TribleSet::new();
         link(&mut fact, x1, input, y1);
-        external.commit(root, &signer, fact.into()).unwrap();
+        external.commit_keyed_fragment(root, &signer, fact.into()).unwrap();
         external.flush().unwrap();
 
-        wait_for(&app, |s| s.rule_roots == 1 && s.rule_publications >= 1);
-        assert!(has(&mut external, root, x1, output, y1));
-        assert!(app.status().rules_problem.is_none(), "{:?}", app.status());
+        wait_for(&app, |s| {
+            s.node.sync_running
+                && s.node.maintenance_running
+                && s.rule_roots_skipped.iter().any(|why| why.contains("switched node"))
+        });
+        thread::sleep(Duration::from_millis(1500));
+        let status = app.status();
+        assert_eq!(status.rule_roots, 0, "{status:?}");
+        assert_eq!(status.rule_publications, 0, "{status:?}");
+        assert!(!has(&mut external, root, x1, output, y1));
         app.finish().unwrap();
         external.close().unwrap();
     }

@@ -243,14 +243,20 @@ impl MigrationPlan {
         if target.config_changed(expected)? {
             bail!("target configuration changed; prepare a fresh migration plan");
         }
+        // This plan was made against the target's legacy configuration; a
+        // switched target's configuration is its keyed successor, which only
+        // the cutover's projection writes.
+        let crate::node_keys::NodeWriter::Legacy(signer) = target.writer.clone() else {
+            bail!("the target node has switched to its typed key; its configuration is carried by the cutover's projection, not by a settings migration");
+        };
         if let Some(metrics) = self.metrics {
             target
                 .pile
-                .commit(target.metrics, &target.signer, metrics)?;
+                .commit(target.metrics, &signer, metrics)?;
         }
         target
             .pile
-            .commit(target.config, &target.signer, self.config)?;
+            .commit(target.config, &signer, self.config)?;
         target.pile.flush()?;
         Ok(())
     }

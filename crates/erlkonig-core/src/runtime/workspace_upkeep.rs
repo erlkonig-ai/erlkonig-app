@@ -3,23 +3,23 @@
 //! root. Registration seeds first use without asking a reader to do upkeep.
 use super::AllAccessible;
 use anyhow::Result;
-use ed25519_dalek::VerifyingKey;
-use triblespace::core::capability::QuorumOutcome;
+use faculties::storage::NodeId;
 use triblespace::core::collection::{
-    Collection, CollectionHandle, collection_reader_is_admitted_by, descriptor, registered_targets,
+    Collection, CollectionHandle, descriptor, registered_targets,
     selection::{self, Selection},
 };
-use triblespace::core::repo::{Store, StoreRead, async_store::AsyncBlobStoreAcquire};
+use triblespace::core::repo::{KeyedProofRead, Store, StoreRead, async_store::AsyncBlobStoreAcquire};
 use triblespace::prelude::*;
 
 pub(crate) fn register_workspace_targets<S>(
     store: &mut S,
-    signer: VerifyingKey,
+    signer: impl Into<NodeId>,
     selection: &mut AllAccessible,
     routes: impl IntoIterator<Item = (Id, CollectionHandle)>,
 ) -> Result<()>
 where
     S: Store + AsyncBlobStoreAcquire + Send,
+    S::Snapshot: KeyedProofRead,
 {
     let snapshot = store.snapshot()?;
     let routes = discover_workspace_targets(&snapshot, signer, selection, routes)?;
@@ -38,13 +38,14 @@ where
 
 /// Read-only scope discovery. Returns eligible cold workspace declarations;
 /// existing registered targets are appended to selection.maintenance.
-pub(crate) fn discover_workspace_targets<S: StoreRead>(
+pub(crate) fn discover_workspace_targets<S: StoreRead + KeyedProofRead>(
     snapshot: &S,
-    signer: VerifyingKey,
+    signer: impl Into<NodeId>,
     selection: &mut AllAccessible,
     routes: impl IntoIterator<Item = (Id, CollectionHandle)>,
 ) -> Result<Vec<(Id, CollectionHandle)>> {
-    let config = selection::config_facts(snapshot, signer)?;
+    let signer = &signer.into();
+    let config = crate::node_keys::config_facts(signer, snapshot)?;
     let routes: Vec<_> = routes.into_iter().collect();
     let enrolled: std::collections::BTreeSet<_> = routes.iter().map(|(_, root)| *root).collect();
     let workspace_roots: std::collections::BTreeSet<_> = find!(root: CollectionHandle,
@@ -66,11 +67,7 @@ pub(crate) fn discover_workspace_targets<S: StoreRead>(
             }
             _ => false,
         };
-        Ok(requested
-            && matches!(
-                collection_reader_is_admitted_by(snapshot, root, signer, &proofs)?,
-                QuorumOutcome::Met
-            ))
+        Ok(requested && crate::node_keys::reads(signer, snapshot, root, &proofs)? == Some(true))
     };
     selection.maintenance.clear();
     let mut cold = Vec::new();
@@ -117,16 +114,25 @@ pub(crate) fn discover_workspace_targets<S: StoreRead>(
 /// A host-private service root is scoped by its declared READ/WRITE policies,
 /// never by recomputing its identity. Workspace-marked or known workspace roots cannot enter via
 /// this exception merely because the same host owns them.
-fn host_local<S: StoreRead>(snapshot: &S, root: CollectionHandle, signer: VerifyingKey) -> bool {
+fn host_local<S: StoreRead>(snapshot: &S, root: CollectionHandle, signer: &NodeId) -> bool {
     let Ok(facts) = snapshot.get::<TribleSet, blobencodings::SimpleArchive>(root) else {
         return false;
     };
     if exists!(pattern!(&facts, [{ _?descriptor @ crate::node_schema::collection_role: _?role }])) {
         return false;
     }
-    let Ok(policy) = descriptor::policy(&facts) else {
-        return false;
-    };
-    let local = triblespace::core::collection::AdmissionPolicy::direct(signer);
-    policy.read() == &local && policy.write() == &local
+    match signer {
+        NodeId::Legacy(key) => {
+            let Ok(policy) = descriptor::policy(&facts) else {
+                return false;
+            };
+            let local = triblespace::core::collection::AdmissionPolicy::direct(*key);
+            policy.read() == &local && policy.write() == &local
+        }
+        // A keyed private descriptor: every ML-DSA-44 binding roots on H alone.
+        NodeId::Keyed { public, .. } => {
+            use triblespace::core::collection::successor::ml_dsa_44_quorum_roots;
+            ml_dsa_44_quorum_roots(&facts) == [public.get_handle()].into_iter().collect()
+        }
+    }
 }

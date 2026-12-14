@@ -20,7 +20,6 @@ use crate::{
     workspace::Workspace,
 };
 use anyhow::{Context, Result, bail};
-use ed25519_dalek::VerifyingKey;
 use faculties::{
     mcp::{
         self, Bytes, Faculty, Tool, catalog,
@@ -37,7 +36,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use triblespace::core::{id::Id, signing_key_file};
+use triblespace::core::id::Id;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Debug)]
@@ -255,17 +254,18 @@ impl HostedDispatch {
         }
     }
 
-    fn verify_signer(&self) -> Result<VerifyingKey> {
-        let signer = signing_key_file::load_existing(&self.node.key)
+    /// The node identity the grant's storage is pinned to: the legacy key,
+    /// or a switched node's typed key with its retained placement name.
+    fn verify_signer(&self) -> Result<faculties::storage::NodeId> {
+        let writer = crate::node_keys::NodeWriter::load(&self.node.key)
             .context("load hosted MCP workspace signing identity")?;
-        let key = signer.verifying_key();
-        if key.to_bytes() != self.node.signer {
+        if writer.place().to_bytes() != self.node.signer {
             bail!("workspace signing identity changed; hosted MCP grant refused");
         }
-        Ok(key)
+        Ok(writer.id())
     }
 
-    fn verify_grant(&self, grant: Id) -> Result<(Workspace, VerifyingKey)> {
+    fn verify_grant(&self, grant: Id) -> Result<(Workspace, faculties::storage::NodeId)> {
         let Some(expected) = self.authority.workspace_for(grant) else {
             self.owners.borrow_mut().remove(&grant);
             bail!("hosted MCP grant is withdrawn");
@@ -305,7 +305,7 @@ impl HostedDispatch {
         &self,
         grant: Id,
         workspace: &Workspace,
-        signer: VerifyingKey,
+        signer: faculties::storage::NodeId,
     ) -> Result<Ref<'_, HostedOwner>> {
         let mut owners = self.owners.borrow_mut();
         owners.retain(|id, owner| {

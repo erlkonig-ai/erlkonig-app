@@ -74,7 +74,7 @@ impl Fixture {
     fn annotate(&self, fragment: Fragment) {
         let mut guard = self.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
-        let signer = node.signer.clone();
+        let signer = node.writer.compat_signer().unwrap();
         let config = faculties::collection_names::open(
             &mut node.pile,
             faculties::schemas::config::DEFAULT_SCOPE_ID,
@@ -2178,7 +2178,7 @@ fn cold_message_fixture(provider_has_foundation: bool, test_fetch_budget: bool) 
     assert!(!before.contains_blob(foundation).unwrap());
     assert!(!before.contains_blob(unrelated).unwrap());
     let records_before = before.records().unwrap().count();
-    let node_key = f.node.lock().unwrap().as_ref().unwrap().signer.verifying_key();
+    let node_key = f.node.lock().unwrap().as_ref().unwrap().writer.place();
     for collection in [relations, messages] {
         assert!(collection.reader_is_admitted(&before, node_key).unwrap());
         assert!(!collection.writer_is_admitted(&before, node_key).unwrap());
@@ -2268,7 +2268,7 @@ fn foreground_message_checks_both_read_permissions_before_publishing() {
         )).unwrap();
         let messages = node.pile.collection("denied Message", CollectionPolicy::new(
             AdmissionPolicy::direct(foreign.verifying_key()),
-            AdmissionPolicy::direct(node.signer.verifying_key()),
+            AdmissionPolicy::direct(node.writer.place()),
         )).unwrap();
         node.pile.commit(relations, &foreign, entity! { metadata::name: "pending person" }).unwrap();
         (relations, messages)
@@ -2327,7 +2327,7 @@ fn foreground_message_budget_leaves_explicit_lag_then_reuses_durable_cover() {
                 &node.pile.snapshot().unwrap(), workspace.routes[&role],
             ).unwrap();
             for index in 0..3 {
-                node.pile.commit(source, &node.signer,
+                node.pile.commit(source, &node.writer.compat_signer().unwrap(),
                     entity! { metadata::name: format!("foundation {index}") }).unwrap();
             }
         }

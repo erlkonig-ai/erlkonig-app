@@ -263,6 +263,7 @@ fn spawn_successor(
 }
 
 impl Scratch {
+    /// An unswitched node: every collection on `policy`, the legacy path.
     fn configure(
         layout: Layout,
         signer: SigningKey,
@@ -272,6 +273,23 @@ impl Scratch {
         sync_enabled: bool,
     ) -> Result<Self> {
         Self::configure_with(layout, signer, policy, None, person, history, sync_enabled)
+    }
+
+    /// A switched node alone: its Spawn route is its own keyed private
+    /// collection, the others stay `policy`.
+    fn configure_switched(
+        layout: Layout,
+        signer: SigningKey,
+        policy: CollectionPolicy,
+        person: Id,
+        history: &Fragment,
+        sync_enabled: bool,
+    ) -> Result<Self> {
+        let spawn = triblespace::core::collection::successor::keyed_private_descriptor(
+            "spawn",
+            &typed_key(&layout)?,
+        )?;
+        Self::configure_with(layout, signer, policy, Some(spawn), person, history, sync_enabled)
     }
 
     /// [`Self::configure`] with the Spawn route on the keyed successor
@@ -288,7 +306,12 @@ impl Scratch {
         sync_enabled: bool,
     ) -> Result<Self> {
         let typed = spawn_descriptor.is_some();
-        let mut node = NodeStore::open(&layout.default_pile(), signer.clone())?;
+        // A switched node's configuration is its keyed successor.
+        let mut node = if typed {
+            NodeStore::open_node(&layout.default_pile(), &layout.default_key())?
+        } else {
+            NodeStore::open(&layout.default_pile(), signer.clone())?
+        };
         let view = node.config()?;
         node.put_settings(
             &view,
@@ -336,11 +359,24 @@ impl Scratch {
             .enable_all()
             .build()?;
         for root in [archive, relations] {
-            upkeep.block_on(faculties::storage::ensure_downstream(
-                &mut node.pile,
-                root,
-                &signer,
-            ))?;
+            match node.writer.clone() {
+                // A switched node's store believes H's keyed ATTACHes only.
+                crate::node_keys::NodeWriter::Keyed(keyed) => {
+                    upkeep.block_on(faculties::storage::ensure_downstream_keyed(
+                        &mut node.pile,
+                        root,
+                        &[],
+                        keyed.signer(),
+                    ))?;
+                }
+                crate::node_keys::NodeWriter::Legacy(_) => {
+                    upkeep.block_on(faculties::storage::ensure_downstream(
+                        &mut node.pile,
+                        root,
+                        &signer,
+                    ))?;
+                }
+            }
         }
         let view = node.config()?;
         workspace.id = node.put_workspace(&view, &workspace)?;
@@ -372,8 +408,17 @@ impl Scratch {
         typed_key(&self.layout)
     }
 
+    /// This node's NodeStore, as the runtime opens it.
+    fn node(&self) -> Result<NodeStore> {
+        if self.typed {
+            NodeStore::open_node(&self.layout.default_pile(), &self.layout.default_key())
+        } else {
+            NodeStore::open(&self.layout.default_pile(), self.signer.clone())
+        }
+    }
+
     fn fixture_spawn(&self) -> Result<Spawn> {
-        let mut node = NodeStore::open(&self.layout.default_pile(), self.signer.clone())?;
+        let mut node = self.node()?;
         let workspace = node
             .config()?
             .workspace(self.provision.workspace)?
@@ -449,7 +494,7 @@ fn exact_workspace_with_read_only_archive_starts_nothing() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
     let policy = triblespace::core::collection::private_policy(signer.verifying_key());
-    let mut fixture = Scratch::configure(
+    let mut fixture = Scratch::configure_switched(
         layout,
         signer,
         policy,
@@ -457,7 +502,7 @@ fn exact_workspace_with_read_only_archive_starts_nothing() -> Result<()> {
         &Fragment::empty(),
         false,
     )?;
-    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let mut node = fixture.node()?;
     let root = node.pile.collection(
         "read-only archive",
         CollectionPolicy::new(
@@ -517,10 +562,16 @@ fn archived_tail(name: &str) -> Result<(Fragment, Id)> {
 }
 
 fn scratch_identity(root: &Path) -> Result<(Layout, SigningKey)> {
+    let (layout, signer) = unswitched_identity(root)?;
+    crate::node_keys::switched_fixture(&layout.default_key());
+    Ok((layout, signer))
+}
+
+/// A node before the /38 key switch: its legacy key signs everything.
+fn unswitched_identity(root: &Path) -> Result<(Layout, SigningKey)> {
     std::fs::create_dir(root)?;
     let layout = Layout::new(root);
     let signer = init::prepare(&layout.bootstrap()).map_err(anyhow::Error::msg)?;
-    crate::node_keys::switched_fixture(&layout.default_key());
     Ok((layout, signer))
 }
 
@@ -530,7 +581,7 @@ fn local_default_and_explicit_key_use_one_declaration_and_one_initial_context() 
     let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
     let host = signer.verifying_key().to_inline();
     let policy = triblespace::core::collection::private_policy(signer.verifying_key());
-    let fixture = Scratch::configure(
+    let fixture = Scratch::configure_switched(
         layout,
         signer,
         policy,
@@ -758,7 +809,7 @@ fn rest_admits_no_successor_and_leaves_the_active_child_to_finish() -> Result<()
     let directory = tempfile::tempdir()?;
     let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
     let policy = triblespace::core::collection::private_policy(signer.verifying_key());
-    let mut fixture = Scratch::configure(
+    let mut fixture = Scratch::configure_switched(
         layout,
         signer,
         policy,

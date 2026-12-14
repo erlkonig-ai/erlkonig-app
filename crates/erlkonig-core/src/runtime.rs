@@ -32,7 +32,6 @@ use triblespace::core::{
     patch::{Entry, IdentitySchema, PATCH},
     repo::{SnapshotSource, StorageClose, StorageFlush, StoreChanges, StoreSnapshot},
     repo::pile::{Pile, PileSnapshot, ReadError},
-    signing_key_file,
 };
 use triblespace_net::peer::{Peer, PeerConfig};
 use triblespace_net::reconcile::{CLIMB_STEP, Hydration, ReplicationMode};
@@ -61,6 +60,8 @@ mod heap;
 use discovery::Discovery;
 #[cfg(test)]
 mod maintenance_tests;
+#[cfg(test)]
+mod switched_tests;
 pub(crate) use workspace_upkeep::{register_workspace_targets, discover_workspace_targets};
 pub use placement::PlacementExecutor;
 #[cfg(feature = "embedded-drive")]
@@ -174,29 +175,34 @@ impl Runtime {
             "another Erlkonig owner is using this data directory; stop it before starting this app",
         )?;
         let (bootstrap, expected_signer) = layout.selected_node()?;
-        let signer = if let Some(expected) = expected_signer {
+        // What the node writes as: its legacy key before the /38 key switch;
+        // after it, its typed self.key, with the retained self.ed25519.key's
+        // public half as its placement name only, which the locator pins.
+        let writer = if let Some(expected) = expected_signer {
             init::ensure_pile(&bootstrap.pile, false).map_err(anyhow::Error::msg)?;
-            // The legacy Ed25519 key that signs pile content: self.key
-            // before the /38 key switch, the retained self.ed25519.key after.
-            let signer =
-                signing_key_file::load_existing(&crate::node_keys::content_key(&bootstrap.key)?)?;
-            if signer.verifying_key().to_bytes() != expected {
+            let writer = crate::node_keys::NodeWriter::load(&bootstrap.key)?;
+            if writer.place().to_bytes() != expected {
                 bail!("node locator signing identity mismatch");
             }
-            signer
+            writer
         } else {
             ensure_private_dir(bootstrap.pile.parent().context("node pile parent")?)?;
-            init::prepare(&bootstrap).map_err(anyhow::Error::msg)?
+            init::prepare(&bootstrap).map_err(anyhow::Error::msg)?;
+            crate::node_keys::NodeWriter::load(&bootstrap.key)?
         };
         let binding = NodeBinding {
             pile: bootstrap.pile,
             key: bootstrap.key,
-            signer: signer.verifying_key().to_bytes(),
+            signer: writer.place().to_bytes(),
         };
-        let binding = crate::pile_upgrade::prepare(layout, binding, &signer, control)?;
+        let binding = crate::pile_upgrade::prepare(layout, binding, &writer, control)?;
         control.progress("Opening local services…")?;
-        let mut pile = Pile::open_as(&binding.pile, signer.verifying_key())
-            .with_context(|| format!("open node pile {}", binding.pile.display()))?;
+        // A switched node's one opened pile believes H's keyed ATTACHes only.
+        let mut pile = match &writer {
+            crate::node_keys::NodeWriter::Legacy(key) => Pile::open_as(&binding.pile, key.verifying_key()),
+            crate::node_keys::NodeWriter::Keyed(keyed) => Pile::open_as_keyed(&binding.pile, keyed.handle()),
+        }
+        .with_context(|| format!("open node pile {}", binding.pile.display()))?;
         let replay = replay_local(&mut pile, CLIMB_STEP, || !control.is_cancelled())
             .map_err(|error| faculties::storage::pile_read_error(&binding.pile, error))
             .and_then(|_| control.check());
@@ -204,7 +210,7 @@ impl Runtime {
             return Err(crate::node_store::with_close_error(error, pile.close().context("close node pile")));
         }
         let shared_pile = shared_pile::SharedPile::new(pile);
-        let mut node = match NodeStore::from_shared_pile(shared_pile.clone(), signer.clone()) {
+        let mut node = match NodeStore::from_shared_pile(shared_pile.clone(), writer.clone()) {
             Ok(node) => node,
             Err(error) => {
                 return Err(crate::node_store::with_close_error(
@@ -240,14 +246,15 @@ impl Runtime {
             // empty until placement commits one, so a grant a previous process
             // left selects nothing before its recovery.
             let parented = Arc::new(parented_runs::ParentedRuns::default());
-            // Content is signed by the retained legacy key, and the store is
-            // this node's one opened pile; a miss asks this pile's owner (this
+            // The store is this node's one opened pile, as its host; on a
+            // switched node faculties gets the typed self.key, so a moved
+            // faculty writes as H. A miss asks this pile's owner (this
             // process's sync owner, when it runs), never an endpoint of its own.
             let shared_storage = faculties::storage::Storage::shared_from_pile(
                 binding.pile.clone(),
-                Some(binding.content_key()?),
+                Some(binding.storage_key()?),
                 shared_pile.clone(),
-                signer.verifying_key(),
+                writer.host(),
             );
             let hosted_mcp = Arc::new(hosted_mcp::HostedMcpAuthority::new(
                 layout.dir.join("hosted-mcp"),
@@ -260,7 +267,7 @@ impl Runtime {
             );
             let discord_node = node.clone();
             let discord_storage = shared_storage.clone();
-            let discord_signer = signer.verifying_key();
+            let discord_signer = writer.id();
             config = config
                 .with_delivery(channel.clone())
                 .with_scoped_auth(hosted_mcp.clone())
@@ -282,7 +289,7 @@ impl Runtime {
                                     label: workspace.label,
                                     routes: workspace.routes,
                                 },
-                                discord_signer,
+                                discord_signer.clone(),
                             );
                             Ok(faculties::discord::Discord::with_storage(pinned))
                         },
@@ -296,7 +303,7 @@ impl Runtime {
             let status = Arc::new(Mutex::new(Status {
                 running: true,
                 codex_delivery_problems: profile_problems,
-                node_id: Some(hex::encode(signer.verifying_key().as_bytes())),
+                node_id: Some(hex::encode(writer.place().as_bytes())),
                 mcp_url: Some(format!("http://{}/", endpoint.local_addr()?)),
                 node: NodeStatus {
                     pile: binding.pile.display().to_string(),
@@ -508,7 +515,7 @@ impl Runtime {
                 .spawn(move || {
                     let result = controller(
                         binding,
-                        signer,
+                        writer,
                         identity_lock,
                         node,
                         control_stop,
@@ -740,11 +747,11 @@ struct Task {
 struct Attempt {
     id: Id,
     started: Instant,
-    endpoint: ed25519_dalek::VerifyingKey,
+    endpoint: faculties::storage::Author,
 }
 
 impl Attempt {
-    fn new(endpoint: ed25519_dalek::VerifyingKey) -> Self {
+    fn new(endpoint: faculties::storage::Author) -> Self {
         Self { id: genid().id, started: Instant::now(), endpoint }
     }
 
@@ -850,7 +857,7 @@ fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) -> bool
 
 fn controller(
     binding: NodeBinding,
-    signer: ed25519_dalek::SigningKey,
+    writer: crate::node_keys::NodeWriter,
     identity_lock: std::path::PathBuf,
     node: SharedNode,
     stop: watch::Receiver<bool>,
@@ -958,7 +965,7 @@ fn controller(
                     old.cancel(StopCause::new("node configuration is unavailable", ServiceCode::ConfigurationUnavailable), &status, &node);
                     join_task(old, &status, &node);
                 } else if status.lock().unwrap_or_else(|e| e.into_inner()).config_problem.is_none() {
-                    Attempt::new(signer.verifying_key()).event(&node, &status,
+                    Attempt::new(writer.author()).event(&node, &status,
                         ServicePhase::Startup, ServiceCode::ConfigurationUnavailable);
                 }
                 settings = None;
@@ -974,7 +981,7 @@ fn controller(
         if start && !*stop.borrow() {
             waiting_for_footprint = false;
             if let Some(settings) = settings.as_ref() {
-                let attempt = Attempt::new(signer.verifying_key());
+                let attempt = Attempt::new(writer.author());
                 if !settings.sync_enabled && !settings.maintenance_enabled {
                     update(&status, |s| s.node.services = ServiceState::Disabled);
                 } else if let Err(error) = guard() {
@@ -996,7 +1003,7 @@ fn controller(
                     let check = guard.clone();
                     let worker_settings = settings.clone();
                     let worker_binding = binding.clone();
-                    let worker_signer = signer.clone();
+                    let worker_writer = writer.clone();
                     let lock = identity_lock.clone();
                     let state = status.clone();
                     let work = activity.clone();
@@ -1028,7 +1035,7 @@ fn controller(
                                     pool.install(|| {
                                         node_session(
                                             &worker_binding,
-                                            &worker_signer,
+                                            &worker_writer,
                                             &worker_settings,
                                             &lock,
                                             shared.clone(),
@@ -1123,18 +1130,10 @@ fn controller(
     }
 }
 
-fn sample(
-    endpoint: ed25519_dalek::VerifyingKey,
-    session: Id,
-    role: &str,
-    elapsed: Duration,
-) -> Option<Sample> {
-    Sample::now(None, "native", role, session, elapsed)
-        .ok()
-        .map(|mut value| {
-            value.endpoint = Some(endpoint);
-            value
-        })
+/// A native sample of this node's own work. Its endpoint is the node's
+/// identity, which the node store writes: the legacy key, or H.
+fn sample(session: Id, role: &str, elapsed: Duration) -> Option<Sample> {
+    Sample::now(None, "native", role, session, elapsed).ok()
 }
 
 // Both service modes use the same executable Faculty mappings. Discovery
@@ -1172,8 +1171,9 @@ fn metrics_maintenance_targets<S: triblespace::core::repo::StoreRead>(
     Ok(targets)
 }
 
+/// `hook` names the node for test hooks only (its placement name).
 fn maintenance_observer<'a>(
-    endpoint: ed25519_dalek::VerifyingKey,
+    hook: ed25519_dalek::VerifyingKey,
     session: Id,
     status: &'a Arc<Mutex<Status>>,
     activity: &'a ActiveWork,
@@ -1188,7 +1188,9 @@ fn maintenance_observer<'a>(
     let mut work = None;
     move |event, metrics_targets| {
         #[cfg(test)]
-        maintenance_tests::on_event(endpoint, &event);
+        maintenance_tests::on_event(hook, &event);
+        #[cfg(not(test))]
+        let _ = hook;
         // Upstream has already converted its error into a String and may have
         // released temporary FDs. Capture before this handler's own formatting,
         // activity/status locks, or unbounded ordinary sample channel.
@@ -1250,7 +1252,7 @@ fn maintenance_observer<'a>(
         {
             return;
         }
-        if let Some(mut value) = sample(endpoint, session, "maintenance", started.elapsed()) {
+        if let Some(mut value) = sample(session, "maintenance", started.elapsed()) {
             value.publications = Some(published);
             value.failed = Some(failed);
             value.error = error;
@@ -1333,7 +1335,7 @@ fn refresh_until_stopped(
 
 async fn climb_until_stopped(
     store: &shared_pile::SharedPile,
-    signer: ed25519_dalek::VerifyingKey,
+    writer: impl Into<faculties::storage::NodeId>,
     stop: watch::Receiver<Option<StopCause>>,
     budget: Budget,
 ) -> Result<Option<Hydration<PileSnapshot>>> {
@@ -1341,10 +1343,11 @@ async fn climb_until_stopped(
         biased;
         _ = session_stopping(stop) => Ok(None),
         result = async {
+            let node = writer.into();
             let mut hydration = Hydration::new();
             loop {
                 let (snapshot, progress) = store.snapshot_step(budget)?;
-                let collections = crate::workspace::selected_sync_roots(&snapshot, signer)?;
+                let collections = crate::workspace::selected_sync_roots(&snapshot, node.clone())?;
                 hydration = hydration.advance(&snapshot, &collections).await?;
                 if progress.is_complete() {
                     return Ok::<_, anyhow::Error>(hydration);
@@ -1357,7 +1360,7 @@ async fn climb_until_stopped(
 
 fn node_session(
     binding: &NodeBinding,
-    signer: &ed25519_dalek::SigningKey,
+    writer: &crate::node_keys::NodeWriter,
     settings: &NodeSettings,
     identity_lock: &Path,
     node: SharedNode,
@@ -1379,8 +1382,8 @@ fn node_session(
     } else {
         None
     };
-    let current = signing_key_file::load_existing(&binding.content_key()?)?;
-    if current.verifying_key().to_bytes() != binding.signer {
+    // The key directory must still hold the node this owner started as.
+    if binding.writer()?.id() != writer.id() {
         bail!("node identity changed");
     }
     let session = attempt.id;
@@ -1392,7 +1395,7 @@ fn node_session(
     let mut hydration = None;
     let replay = if settings.sync_enabled {
         runtime.block_on(climb_until_stopped(
-            &store, signer.verifying_key(), stop.clone(), CLIMB_STEP,
+            &store, writer, stop.clone(), CLIMB_STEP,
         )).map(|climbed| {
             hydration = climbed;
             hydration.is_some()
@@ -1428,7 +1431,7 @@ fn node_session(
         let loop_delay = Duration::from_secs(1);
         #[cfg(test)]
         let (report_every, loop_delay) =
-            maintenance_tests::timing(signer.verifying_key(), report_every, loop_delay);
+            maintenance_tests::timing(writer.place(), report_every, loop_delay);
         let mut next_health = Instant::now();
         let mut publish_health = |health: Option<&triblespace_net::health::HealthSnapshot>| {
             if health.is_some() && Instant::now() < next_health {
@@ -1446,8 +1449,7 @@ fn node_session(
         let mut telemetry = crate::sync_telemetry::Reporter::default();
         // The /38 endpoint is the node's typed ML-DSA-44 self.key, and so is
         // the peer's sync authority. An unswitched node stops here, naming
-        // the switch; resident work and MCP keep running without it. The
-        // retained Ed25519 key only signs pile content, explicitly legacy.
+        // the switch; resident work and MCP keep running without it.
         let (identity, authority) = match crate::node_keys::sync_identity(&binding.key) {
             Ok(keys) => keys,
             Err(error) => {
@@ -1530,7 +1532,7 @@ fn node_session(
                 move |cancelled| {
                     maintenance_worker::run(
                         worker_store,
-                        signer,
+                        writer,
                         targets,
                         worker_wake,
                         cancelled,
@@ -1567,13 +1569,13 @@ fn node_session(
                         let snapshot = (*peer.snapshot()?).clone();
                         if discovery_due(&snapshot, previous_snapshot.as_ref())? {
                             let scope_store = shared_store.clone();
-                            let scope_signer = signer.verifying_key();
+                            let scope_writer = writer.id();
                             let maintenance = settings.maintenance_enabled;
                             // Discovery is synchronous CPU work. Await its owned job
                             // while the network thread continues to publish health.
                             // Always join it, including on stop, before closing the pile.
                             discovery_job = Some(discovery::Job::start(move || {
-                                discovery::prepare(scope_store, snapshot, scope_signer, maintenance)
+                                discovery::prepare(scope_store, snapshot, scope_writer, maintenance)
                             })?);
                             let (next, observed, demand) = reporting::during(discovery_job.as_mut().unwrap().finish(),
                                 || publish_health(Some(&health_observer.snapshot()))).await
@@ -1619,7 +1621,7 @@ fn node_session(
                         previous_sent = sent;
                         if delta > 0 {
                             update(status, |s| { s.transfer_bytes += delta; s.node.transfer_bytes = s.transfer_bytes; });
-                            if let Some(mut value) = sample(signer.verifying_key(), session, "sync", started.elapsed()) {
+                            if let Some(mut value) = sample(session, "sync", started.elapsed()) {
                                 value.received_bytes = Some(received); value.sent_bytes = Some(sent as u128); let _ = metrics.send(value);
                             }
                         }
@@ -1670,7 +1672,7 @@ fn node_session(
         let mut metrics_targets = PATCH::new();
         metrics_targets.insert(&Entry::new(&metrics_root.raw));
         let mut observer = maintenance_observer(
-            signer.verifying_key(),
+            writer.place(),
             session,
             status,
             activity,
@@ -1678,7 +1680,13 @@ fn node_session(
             diagnostics,
         );
         let mut driver = maintenance_driver([])?;
-        let mut rules = crate::rule_evaluation::Evaluators::new(signer.clone());
+        // Rule evaluation and the Driver sign with the legacy key: only an
+        // unswitched node runs them; a switched node keyed-attaches.
+        let legacy = match writer {
+            crate::node_keys::NodeWriter::Legacy(signer) => Some(signer.clone()),
+            crate::node_keys::NodeWriter::Keyed(_) => None,
+        };
+        let mut rules = legacy.clone().map(crate::rule_evaluation::Evaluators::new);
         let mut previous_snapshot = None;
         *entered = true;
         update(status, |s| {
@@ -1695,6 +1703,8 @@ fn node_session(
             s.node.sessions_started += 1;
         });
         let stop_check = stop.clone();
+        let mut keyed_targets: Vec<CollectionHandle> = Vec::new();
+        let mut keyed_rule_roots = 0usize;
         let driven: Result<()> = runtime.block_on(async {
             let stopped = session_stopping(stop.clone()); tokio::pin!(stopped);
             loop {
@@ -1708,27 +1718,49 @@ fn node_session(
                             metrics_targets = metrics_maintenance_targets(&snapshot, metrics_root)?;
                             let observed = triblespace::core::collection::observed_store::ObservedStore::new(snapshot);
                             let view = ConfigView::from_snapshot(observed.clone().into_inner(),
-                                triblespace::core::collection::Collection::open(&observed, faculties::config::handle(signer.verifying_key()))?)?;
+                                triblespace::core::collection::Collection::open(&observed, writer.config_handle()?)?)?;
                             // Track the exact config payloads consulted by the view as well.
-                            triblespace::core::collection::selection::config_facts(&observed, signer.verifying_key())?;
-                            let mut next = AllAccessible::discover(&observed, signer.verifying_key(), view.workspace_roots()?)?;
+                            writer.config_facts(&observed)?;
+                            let mut next = AllAccessible::discover(&observed, writer, view.workspace_roots()?)?;
                             let routes = view.maintenance_routes()?;
                             {
                                 let mut tracked = triblespace::core::collection::observed_store::ObservedStore::with_tracker(
                                     &mut store, observed.tracker());
-                                register_workspace_targets(&mut tracked, signer.verifying_key(), &mut next, routes)?;
+                                register_workspace_targets(&mut tracked, writer, &mut next, routes)?;
                             }
                             driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
-                            retarget_rules(&mut rules, &observed, &node, status);
+                            keyed_targets = next.maintenance.clone();
+                            if let Some(rules) = rules.as_mut() {
+                                retarget_rules(rules, &observed, &node, status);
+                            } else {
+                                keyed_rule_roots = crate::rule_evaluation::routed_roots(&view).map_or(0, |roots| roots.len());
+                            }
                             update(status, |s| { s.maintenance_targets = next.maintenance.len(); s.warnings = next.pending.clone(); });
-                            let mut discovery = Discovery::observed(observed, signer.verifying_key());
+                            let mut discovery = Discovery::observed(observed, writer);
                             discovery.add_dependencies(view.text_dependencies());
                             previous_snapshot = Some(discovery);
                         }
-                        driver.tick(&mut store, signer, &mut |event| observer(event, &metrics_targets)).await?;
+                        match (&legacy, writer) {
+                            (Some(signer), _) => {
+                                driver.tick(&mut store, signer, &mut |event| observer(event, &metrics_targets)).await?;
+                            }
+                            (None, crate::node_keys::NodeWriter::Keyed(keyed)) => {
+                                let pass = maintenance_worker::keyed_pass(
+                                    &mut store,
+                                    keyed.signer(),
+                                    &keyed_targets,
+                                    &mut |event| observer(event, &metrics_targets),
+                                )
+                                .await?;
+                                maintenance_worker::report_keyed_pass(&pass, keyed_rule_roots, status);
+                            }
+                            (None, crate::node_keys::NodeWriter::Legacy(_)) => unreachable!("a legacy writer has its signer"),
+                        }
                         if stop_check.borrow().is_none() {
-                            let round = rules.poll(&mut store);
-                            report_rules(&rules, round, status);
+                            if let Some(rules) = rules.as_mut() {
+                                let round = rules.poll(&mut store);
+                                report_rules(rules, round, status);
+                            }
                         }
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         Ok::<(), anyhow::Error>(())
@@ -1743,12 +1775,7 @@ fn node_session(
         session_result(driven, [(CleanupFailure::StoreCloseFailed,
             store.flush().context("flush local maintenance handle"))], status, &node, attempt, stop.borrow().as_ref())
     };
-    if let Some(mut value) = sample(
-        signer.verifying_key(),
-        session,
-        "session",
-        started.elapsed(),
-    ) {
+    if let Some(mut value) = sample(session, "session", started.elapsed()) {
         value.failed = Some(u128::from(result.is_err()));
         value.error = result.as_ref().err().map(|e| format!("{e:#}"));
         let _ = metrics.send(value);
@@ -1843,7 +1870,7 @@ mod tests {
         let signer = init::prepare(&bootstrap).unwrap();
         let node = Arc::new(Mutex::new(Some(NodeStore::open(&bootstrap.pile, signer.clone()).unwrap())));
         let shared = node.clone();
-        let attempt = Attempt::new(signer.verifying_key());
+        let attempt = Attempt::new(faculties::storage::Author::Legacy(signer.verifying_key()));
         let path = dir.path().join("endpoint.lock");
         let owner = lease(&path).unwrap();
         let status = Arc::new(Mutex::new(Status::default()));
@@ -1923,7 +1950,7 @@ mod tests {
         let status = Arc::new(Mutex::new(Status::default()));
         for code in [ServiceCode::SettingsChanged, ServiceCode::ApplicationShutdown] {
             for failed in [false, true] {
-                let attempt = Attempt::new(signer.verifying_key());
+                let attempt = Attempt::new(faculties::storage::Author::Legacy(signer.verifying_key()));
                 let cause = StopCause::new(code.description(), code);
                 let cleanup = if failed { Err(anyhow::anyhow!("private path must remain local")) } else { Ok(()) };
                 assert_eq!(session_result(Ok(()), [(CleanupFailure::StoreCloseFailed, cleanup)],
@@ -1955,7 +1982,7 @@ mod tests {
         let status = Arc::new(Mutex::new(Status::default()));
         let closed = Arc::new(Mutex::new(None));
         let signer = ed25519_dalek::SigningKey::from_bytes(&[89; 32]);
-        Attempt::new(signer.verifying_key()).event(&closed, &status,
+        Attempt::new(faculties::storage::Author::Legacy(signer.verifying_key())).event(&closed, &status,
             ServicePhase::Startup, ServiceCode::StartupFailed);
         // This is the exact successful-counter update; it must not claim that
         // the failed service event was saved or silently retry it.
@@ -1970,7 +1997,7 @@ mod tests {
     #[test]
     #[ignore = "starts a disposable endpoint and waits one native reporting interval"]
     fn native_sync_telemetry_publishes_returned_ticks_from_the_running_owner() {
-        use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+        use triblespace::core::collection::CollectionSnapshotExt;
         use triblespace::prelude::TribleSet;
         use triblespace_net::{dashboard::CountMetric, health_record::REPORT_EVERY, telemetry};
 
@@ -1980,11 +2007,12 @@ mod tests {
         let key = init::prepare(&layout.bootstrap()).unwrap();
         crate::node_keys::switched_fixture(&layout.default_key());
         let signer = key.verifying_key();
-        let mut node = NodeStore::open(&layout.default_pile(), key).unwrap();
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
             sync_enabled: true, maintenance_enabled: false }).unwrap();
-        let collection = node.pile.collection("fixture telemetry", faculties::collection_names::private_policy(signer)).unwrap();
+        let writer = node.writer.clone();
+        let collection = writer.private_collection(&mut node.pile, "fixture telemetry").unwrap();
         let view = node.config().unwrap();
         node.set_sync_telemetry(&view, Some(&crate::sync_telemetry::Destination {
             root: collection.handle(), worker: "fixture-owner".into(),
@@ -2025,7 +2053,7 @@ mod tests {
         std::fs::create_dir(&layout.dir).unwrap();
         let signer = init::prepare(&layout.bootstrap()).unwrap();
         crate::node_keys::switched_fixture(&layout.default_key());
-        let mut node = NodeStore::open(&layout.default_pile(), signer.clone()).unwrap();
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
             sync_enabled: true, maintenance_enabled: false }).unwrap();
@@ -2062,7 +2090,7 @@ mod tests {
         app.finish().unwrap();
         // A fresh successful attempt has its own session identity; it cannot
         // overwrite or be mistaken for the preceding startup failure.
-        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let reports = node.metrics(crate::node_metrics::now_tai_ns().unwrap(), Duration::from_secs(60)).unwrap();
         assert!(reports.iter().any(|report| report.report.session != attempt));
         node.close().unwrap();
@@ -2074,9 +2102,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
-        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
         crate::node_keys::switched_fixture(&layout.default_key());
-        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
             sync_enabled: true, maintenance_enabled: false }).unwrap();
@@ -2130,9 +2158,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
-        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
         crate::node_keys::switched_fixture(&layout.default_key());
-        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings {
             mcp_port: 0, sync_enabled: true, maintenance_enabled: false,
@@ -2166,9 +2194,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
-        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
         crate::node_keys::switched_fixture(&layout.default_key());
-        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
             sync_enabled: true, maintenance_enabled: false }).unwrap();
@@ -2210,7 +2238,7 @@ mod tests {
         let settings_before_retry = before_retry.settings().unwrap();
         let roots_before_retry = crate::workspace::selected_sync_roots(
             before_retry.observed.snapshot(),
-            ed25519_dalek::VerifyingKey::from_bytes(&app.binding().signer).unwrap(),
+            app.binding().node_id().unwrap(),
         ).unwrap();
         assert!(app.retry_services().unwrap());
         // Repeated queued requests coalesce; they cannot replace a live owner.
@@ -2223,7 +2251,7 @@ mod tests {
         assert_eq!(after_retry.workspace_ids().unwrap(), before_retry.workspace_ids().unwrap());
         assert_eq!(crate::workspace::selected_sync_roots(
             after_retry.observed.snapshot(),
-            ed25519_dalek::VerifyingKey::from_bytes(&app.binding().signer).unwrap(),
+            app.binding().node_id().unwrap(),
         ).unwrap(), roots_before_retry);
         // Rebinding publishes new socket hints in the same Config collection;
         // the whole observation may change without changing user settings.
@@ -2631,7 +2659,8 @@ mod tests {
         let signer = init::prepare(&layout.bootstrap()).unwrap();
         let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
         for sync in [true,false] {
-            node.pile.commit(node.config,&node.signer,entity! {
+            let key = node.writer.compat_signer().unwrap();
+            node.pile.commit(node.config,&key,entity! {
                 config::anchor:attrs::NODE_SETTINGS,attrs::mcp_port:0_u16,
                 attrs::sync_enabled:sync,attrs::maintenance_enabled:false,
             }).unwrap();
@@ -2749,7 +2778,7 @@ mod tests {
             update(&status, |s| s.node.stop_reason = Some(reason.clone()));
             node_session(
                 &binding,
-                &signer,
+                &crate::node_keys::NodeWriter::from(&signer),
                 &settings,
                 &dir.path().join("endpoint.lock"),
                 node.clone(),
@@ -2758,7 +2787,7 @@ mod tests {
                 &activity,
                 &metrics,
                 None,
-                Attempt::new(signer.verifying_key()),
+                Attempt::new(faculties::storage::Author::Legacy(signer.verifying_key())),
                 &mut false,
             )
             .unwrap();
@@ -2784,9 +2813,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
-        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
         crate::node_keys::switched_fixture(&layout.default_key());
-        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings {
             mcp_port: 0,

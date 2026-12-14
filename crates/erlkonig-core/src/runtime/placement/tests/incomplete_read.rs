@@ -15,9 +15,11 @@ use triblespace::core::repo::{BlobStoreList, BlobStorePut};
 const NAME: &str = "fixture-hosted";
 
 /// A hosted provider stands behind every placement here, so a placed zooid
-/// meets the live fixture child (busy) instead of a launcher.
+/// meets the live fixture child (busy) instead of a launcher. The node is
+/// unswitched (no sync runs here): stranding a foundation is the legacy
+/// record path these reads are about, unchanged by the keyed writer.
 fn hosted_scratch(directory: &Path) -> Result<Scratch> {
-    let (layout, signer) = scratch_identity(&directory.join("node"))?;
+    let (layout, signer) = unswitched_identity(&directory.join("node"))?;
     let policy = triblespace::core::collection::private_policy(signer.verifying_key());
     let mut fixture = Scratch::configure(
         layout,
@@ -194,7 +196,7 @@ fn an_unreadable_spawn_foundation_leaves_running_children_running() -> Result<()
 fn losing_write_authority_still_fences_running_children() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut fixture = hosted_scratch(directory.path())?;
-    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let mut node = fixture.node()?;
     let root = node.pile.collection(
         "read-only archive",
         CollectionPolicy::new(
@@ -256,8 +258,8 @@ fn a_binding_changed_under_the_same_id_still_fences_running_children() -> Result
     // so reading placement fails, and that failure is not an incomplete read.
     let revision = fixture.provision.workspace;
     let root = spawn_scope(spawn.storage())?.handle();
-    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
-    let signer = node.signer.clone();
+    let mut node = fixture.node()?;
+    let signer = fixture.signer.clone();
     let settings = faculties::collection_names::open(
         &mut node.pile,
         faculties::schemas::config::DEFAULT_SCOPE_ID,

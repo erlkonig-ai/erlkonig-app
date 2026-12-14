@@ -1,4 +1,5 @@
 use super::*;
+use triblespace::core::collection::selection;
 use triblespace::core::{
     collection::{
         CollectionStoreExt, grant_collection_read, succinctarchive_union::simple_to_succinct,

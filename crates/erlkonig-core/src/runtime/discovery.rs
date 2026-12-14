@@ -1,9 +1,7 @@
 //! Scope depends on declarations and admission, not on data/maintenance writes.
 use super::*;
 use triblespace::core::{
-    collection::{
-        CollectionRead, CollectionRecordSelector, observed_store::ObservedStore, selection,
-    },
+    collection::{CollectionRecordSelector, observed_store::ObservedStore},
     repo::{StoreDependencies, StoreRead},
 };
 
@@ -22,16 +20,17 @@ impl<R: StoreRead> Discovery<R> {
 
     pub(super) fn observed(
         snapshot: ObservedStore<R>,
-        signer: ed25519_dalek::VerifyingKey,
+        signer: impl Into<faculties::storage::NodeId>,
     ) -> Self {
+        let signer = signer.into();
         let mut dependencies = snapshot.dependencies();
         // Discovery enumerates collection identities, not their record contents.
         // Compare that projection above; ATTACH and MERGE do not change scope.
         dependencies.all_records = false;
-        dependencies.records = [CollectionRecordSelector::Foundations(
-            selection::config_handle(signer),
-        )]
-        .into();
+        dependencies.records = signer
+            .config_handle()
+            .map(|config| [CollectionRecordSelector::Foundations(config)].into())
+            .unwrap_or_default();
         dependencies.capability_proofs = true;
         Self {
             snapshot: snapshot.into_inner(),
@@ -49,7 +48,7 @@ impl<R> Discovery<R> {
 pub(super) fn prepare(
     store: shared_pile::SharedPile,
     snapshot: PileSnapshot,
-    signer: ed25519_dalek::VerifyingKey,
+    signer: impl Into<faculties::storage::NodeId>,
     maintenance: bool,
 ) -> Result<(
     AllAccessible,
@@ -57,23 +56,26 @@ pub(super) fn prepare(
     maintenance_worker::WorkerDemand,
 )> {
     use triblespace::core::collection::Collection;
+    let signer = &signer.into();
     #[cfg(test)]
-    super::maintenance_tests::on_discovery(signer);
+    if let Some(place) = signer.place() {
+        super::maintenance_tests::on_discovery(place);
+    }
     let observed = ObservedStore::new(snapshot.clone());
-    let config = Collection::open(&observed, faculties::config::handle(signer))?;
+    let config = Collection::open(&observed, signer.config_handle()?)?;
     let view = ConfigView::from_snapshot(snapshot, config)?;
-    selection::config_facts(&observed, signer)?;
-    let mut next = AllAccessible::discover(&observed, signer, view.workspace_roots()?)?;
-    next.sync = crate::workspace::selected_sync_roots(&observed, signer)?;
+    crate::node_keys::config_facts(signer, &observed)?;
+    let mut next = AllAccessible::discover(&observed, signer.clone(), view.workspace_roots()?)?;
+    next.sync = crate::workspace::selected_sync_roots(&observed, signer.clone())?;
     let mut demand = maintenance_worker::WorkerDemand::default();
     if maintenance {
         let mut store = ObservedStore::with_tracker(store, observed.tracker());
-        register_workspace_targets(&mut store, signer, &mut next, view.maintenance_routes()?)?;
+        register_workspace_targets(&mut store, signer.clone(), &mut next, view.maintenance_routes()?)?;
         demand.maintenance = next.maintenance.clone();
         demand.rule_roots =
             crate::rule_evaluation::routed_roots(&view).map_err(|error| format!("{error:#}"));
     }
-    let mut discovery = Discovery::observed(observed, signer);
+    let mut discovery = Discovery::observed(observed, signer.clone());
     discovery.add_dependencies(view.text_dependencies());
     Ok((next, discovery, demand))
 }

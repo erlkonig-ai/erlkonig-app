@@ -7,12 +7,10 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
-use ed25519_dalek::VerifyingKey;
 use triblespace::core::collection::{Collection, CollectionHandle, descriptor};
 use triblespace::core::metadata;
 use triblespace::core::repo::pile::PileSnapshot;
 use triblespace::core::repo::{BlobStoreGet, StoreRead};
-use triblespace::core::signing_key_file;
 use triblespace::prelude::*;
 
 use crate::config::NodeBinding;
@@ -77,32 +75,37 @@ impl RootChoice {
 }
 
 /// Keeps only the immutable source snapshot. Callers query it as needed.
+/// Admission is the node's: its legacy key, or on a switched node its typed
+/// key (and its retained key as the historical subject of legacy READ).
 pub struct Discovery {
     snapshot: PileSnapshot,
-    signer: VerifyingKey,
+    signer: faculties::storage::NodeId,
 }
 
 impl Discovery {
-    pub(crate) fn from_snapshot(snapshot: PileSnapshot, signer: VerifyingKey) -> Self {
-        Self { snapshot, signer }
+    pub(crate) fn from_snapshot(
+        snapshot: PileSnapshot,
+        signer: impl Into<faculties::storage::NodeId>,
+    ) -> Self {
+        Self { snapshot, signer: signer.into() }
     }
 
     /// Explicit picker action only. The key is loaded, never created, and the
     /// data file is opened read-only, so even a future accidental write fails.
     pub fn open(node: &NodeBinding) -> Result<Self> {
-        let signer = signing_key_file::load_existing(&node.content_key()?)
-            .context("load selected workspace signing key")?
-            .verifying_key();
-        if signer.to_bytes() != node.signer {
+        let signer = crate::node_keys::NodeWriter::load(&node.key)
+            .context("load selected workspace signing key")?;
+        if signer.place().to_bytes() != node.signer {
             bail!("node signing identity changed; restart only after an explicit identity handoff");
         }
-        let snapshot = crate::node_store::read_only_snapshot(&node.pile, signer)
+        let snapshot = crate::node_store::read_only_snapshot_as(&node.pile, signer.host())
             .context("freeze local workspace discovery")?;
-        Ok(Self { snapshot, signer })
+        Ok(Self { snapshot, signer: signer.id() })
     }
 
+    /// The pinned legacy public key: the node's key, or its placement name.
     pub fn signer(&self) -> [u8; 32] {
-        self.signer.to_bytes()
+        self.signer.place().map_or([0; 32], |key| key.to_bytes())
     }
 
     /// Record roots, invitation resources and exact saved workspace routes.
@@ -112,10 +115,9 @@ impl Discovery {
         let mut unavailable = Vec::new();
         let mut candidates = candidates(&self.snapshot, [])?;
         // Saved roles keep empty descriptor-only roots discoverable.
-        let config = Collection::<blobencodings::SimpleArchive>::open(
-            &self.snapshot,
-            faculties::config::handle(self.signer),
-        );
+        let config = self.signer.config_handle().and_then(|handle| {
+            Ok(Collection::<blobencodings::SimpleArchive>::open(&self.snapshot, handle)?)
+        });
         use triblespace::core::collection::CollectionSnapshotExt;
         if let Ok(config) = config {
             if let Ok(observed) = self.snapshot.collection(config) {
@@ -154,15 +156,35 @@ impl Discovery {
             .snapshot
             .get(name_handle)
             .context("read descriptor name")?;
+        let (read, write) = match &self.signer {
+            faculties::storage::NodeId::Legacy(key) => (
+                collection
+                    .reader_is_admitted(&self.snapshot, *key)
+                    .context("check local READ evidence")?,
+                collection
+                    .writer_is_admitted(&self.snapshot, *key)
+                    .context("check local WRITE evidence")?,
+            ),
+            keyed => {
+                use triblespace::core::repo::CapabilityProofRead;
+                let proofs = self
+                    .snapshot
+                    .proofs()?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                (
+                    crate::node_keys::reads(keyed, &self.snapshot, handle, &proofs)
+                        .context("check local READ evidence")?
+                        .unwrap_or(false),
+                    crate::node_keys::writes(keyed, &self.snapshot, collection)
+                        .context("check local WRITE evidence")?,
+                )
+            }
+        };
         Ok(RootChoice {
             handle,
             name: name.to_string(),
-            read: collection
-                .reader_is_admitted(&self.snapshot, self.signer)
-                .context("check local READ evidence")?,
-            write: collection
-                .writer_is_admitted(&self.snapshot, self.signer)
-                .context("check local WRITE evidence")?,
+            read,
+            write,
         })
     }
 
@@ -207,9 +229,12 @@ pub struct AllAccessible {
 /// Sync follows the native selection relation, not admitted record/proof roots
 /// or the grouping used by a particular MCP request. Conflicted states select
 /// nothing; manual selections outside saved bundles remain authoritative.
-pub fn selected_sync_roots<S: StoreRead>(snapshot: &S, signer: VerifyingKey) -> Result<Vec<CollectionHandle>> {
+pub fn selected_sync_roots<S: StoreRead>(
+    snapshot: &S,
+    signer: impl Into<faculties::storage::NodeId>,
+) -> Result<Vec<CollectionHandle>> {
     use triblespace::core::collection::selection::{self, Selection};
-    let facts = selection::config_facts(snapshot, signer)?;
+    let facts = crate::node_keys::config_facts(&signer.into(), snapshot)?;
     Ok(find!(root: CollectionHandle,
         pattern!(&facts, [{ _?state @ selection::sync_collection: ?root }]))
         .filter(|root| selection::sync_selection(&facts, *root) == Selection::Selected)
@@ -217,13 +242,12 @@ pub fn selected_sync_roots<S: StoreRead>(snapshot: &S, signer: VerifyingKey) -> 
 }
 
 impl AllAccessible {
-    pub fn discover<S: StoreRead>(
+    pub fn discover<S: StoreRead + triblespace::core::repo::KeyedProofRead>(
         snapshot: &S,
-        signer: VerifyingKey,
+        signer: impl Into<faculties::storage::NodeId>,
         extra: impl IntoIterator<Item = CollectionHandle>,
     ) -> Result<Self> {
-        use triblespace::core::capability::QuorumOutcome;
-        use triblespace::core::collection::{collection_reader_is_admitted_by};
+        let signer = signer.into();
         let proofs = snapshot
             .proofs()?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -236,10 +260,9 @@ impl AllAccessible {
                 if !descriptor::parents(&facts)?.is_empty() {
                     return Ok(None);
                 }
-                match collection_reader_is_admitted_by(snapshot, handle, signer, &proofs)? {
-                    QuorumOutcome::Met => Ok(Some(true)),
-                    QuorumOutcome::Unmet => Ok(Some(false)),
-                    QuorumOutcome::Undefined(_) => bail!("invitation capability metadata pending"),
+                match crate::node_keys::reads(&signer, snapshot, handle, &proofs)? {
+                    Some(admitted) => Ok(Some(admitted)),
+                    None => bail!("invitation capability metadata pending"),
                 }
             })();
             match result {

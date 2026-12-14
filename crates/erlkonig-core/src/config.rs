@@ -16,15 +16,38 @@ pub struct Bootstrap {
 pub struct NodeBinding {
     pub pile: PathBuf,
     pub key: PathBuf,
+    /// The legacy Ed25519 public key the locator pins: the node's key before
+    /// the /38 switch, its retained key's public half (placement name) after.
     pub signer: [u8; 32],
 }
 
 impl NodeBinding {
-    /// The legacy Ed25519 key file that signs this node's pile content:
-    /// `key` before the /38 key switch, the retained `self.ed25519.key`
-    /// after it ([`crate::node_keys`]).
+    /// The legacy Ed25519 key file: `key` before the /38 key switch, the
+    /// retained `self.ed25519.key` after it ([`crate::node_keys`]). On a
+    /// switched node its public half is the placement name `signer` pins;
+    /// the app signs nothing with it.
     pub fn content_key(&self) -> anyhow::Result<PathBuf> {
         crate::node_keys::content_key(&self.key)
+    }
+
+    /// The key path this node's faculties Storage is given: the typed
+    /// `self.key` on a switched node, the legacy key otherwise.
+    pub fn storage_key(&self) -> anyhow::Result<PathBuf> {
+        crate::node_keys::storage_key(&self.key)
+    }
+
+    /// What this node writes as, checked against the pinned placement name.
+    pub fn writer(&self) -> anyhow::Result<crate::node_keys::NodeWriter> {
+        let writer = crate::node_keys::NodeWriter::load(&self.key)?;
+        if writer.place().to_bytes() != self.signer {
+            bail!("node identity changed");
+        }
+        Ok(writer)
+    }
+
+    /// This node's identity without its secret, checked as [`Self::writer`].
+    pub fn node_id(&self) -> anyhow::Result<faculties::storage::NodeId> {
+        Ok(self.writer()?.id())
     }
 
     /// The active storage folder, not the app's configuration or key directory.

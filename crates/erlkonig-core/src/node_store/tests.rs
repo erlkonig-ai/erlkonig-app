@@ -1,4 +1,5 @@
 use super::*;
+use ed25519_dalek::SigningKey;
 use crate::node_metrics::{Sample, now_tai_ns};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -37,7 +38,7 @@ fn legacy_bundle(node: &mut NodeStore, roots: &[(Id, CollectionHandle)]) -> Work
         attrs::workspace_route*: routes,
     };
     workspace.id = fragment.root().unwrap();
-    node.pile.commit(node.config, &node.signer, fragment).unwrap();
+    node.pile.commit(node.config, &node.writer.compat_signer().unwrap(), fragment).unwrap();
     node.pile.flush().unwrap();
     workspace
 }
@@ -174,7 +175,7 @@ fn incomplete_workspace_without_anchor_can_be_withdrawn_without_projection() {
     node.pile
         .commit(
             node.config,
-            &node.signer,
+            &node.writer.compat_signer().unwrap(),
             entity! { &revision @
                 metadata::tag: attrs::WORKSPACE, attrs::enrolled: true,
             },
@@ -203,7 +204,7 @@ fn withdrawing_one_unavailable_revision_does_not_choose_a_concurrent_winner() {
         node.pile
             .commit(
                 node.config,
-                &node.signer,
+                &node.writer.compat_signer().unwrap(),
                 entity! { ExclusiveId::force_ref(&revision) @
                     metadata::tag: attrs::WORKSPACE, attrs::enrolled: true,
                     config::anchor: anchor,
@@ -229,7 +230,7 @@ fn unknown_known_commit_bytes_are_not_a_known_empty_configuration() {
     let remote = source
         .commit(
             node.config,
-            &node.signer,
+            &node.writer.compat_signer().unwrap(),
             entity! {
                 config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: 0_u16,
                 attrs::sync_enabled: false, attrs::maintenance_enabled: false,
@@ -383,7 +384,7 @@ fn opaque_concurrent_settings_preserve_equal_values_and_conflicting_heads() {
         node.pile
             .commit(
                 node.config,
-                &node.signer,
+                &node.writer.compat_signer().unwrap(),
                 entity! { &revision @
                     config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: 123_u16,
                     attrs::sync_enabled: true, attrs::maintenance_enabled: false,
@@ -396,7 +397,7 @@ fn opaque_concurrent_settings_preserve_equal_values_and_conflicting_heads() {
     node.pile
         .commit(
             node.config,
-            &node.signer,
+            &node.writer.compat_signer().unwrap(),
             entity! {
                 config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: 124_u16,
                 attrs::sync_enabled: true, attrs::maintenance_enabled: false,
@@ -424,7 +425,7 @@ fn missing_text_remains_pending_and_arrival_invalidates_observation() {
     node.pile
         .commit(
             node.config,
-            &node.signer,
+            &node.writer.compat_signer().unwrap(),
             entity! { &item @
                 metadata::tag: attrs::WORKSPACE, config::anchor: item.id,
                 attrs::enrolled:true, metadata::name:name,
@@ -455,7 +456,7 @@ fn recovery_endpoint_uses_only_an_agreed_port_not_a_settings_fork() {
     let (_dir, _path, _signer, mut node) = scratch();
     assert_eq!(node.config().unwrap().mcp_port().unwrap(),41773);
     for sync in [true,false] {
-        node.pile.commit(node.config,&node.signer,entity! {
+        node.pile.commit(node.config,&node.writer.compat_signer().unwrap(),entity! {
             config::anchor:attrs::NODE_SETTINGS,attrs::mcp_port:0_u16,
             attrs::sync_enabled:sync,attrs::maintenance_enabled:false,
         }).unwrap();
@@ -463,7 +464,7 @@ fn recovery_endpoint_uses_only_an_agreed_port_not_a_settings_fork() {
     let view = node.config().unwrap();
     assert!(view.settings().is_err());
     assert_eq!(view.mcp_port().unwrap(),0);
-    node.pile.commit(node.config,&node.signer,entity! {
+    node.pile.commit(node.config,&node.writer.compat_signer().unwrap(),entity! {
         config::anchor:attrs::NODE_SETTINGS,attrs::mcp_port:12123_u16,
     }).unwrap();
     let view = node.config().unwrap();

@@ -38,7 +38,7 @@ pub(super) struct NodeDeliveryAuthority {
     // Only the backing session is shared. Each open pins its own current
     // workspace after checking that binding's grant and receipt root.
     storage: faculties::storage::Storage,
-    signer: ed25519_dalek::VerifyingKey,
+    signer: faculties::storage::NodeId,
     node: super::SharedNode,
     /// What selects a profile the node parents.
     parented: Arc<super::parented_runs::ParentedRuns>,
@@ -56,11 +56,11 @@ impl NodeDeliveryAuthority {
         node: super::SharedNode,
         parented: Arc<super::parented_runs::ParentedRuns>,
     ) -> Result<Self> {
-        // Content is signed by the retained legacy key; a miss asks this
+        // The node's key path (typed on a switched node); a miss asks this
         // pile's owner, never a daemon endpoint of its own.
         let storage = faculties::storage::Storage::shared(
             binding.pile.clone(),
-            Some(binding.content_key()?),
+            Some(binding.storage_key()?),
         );
         Self::with_storage(launch, binding, storage, node, parented)
     }
@@ -72,7 +72,7 @@ impl NodeDeliveryAuthority {
         node: super::SharedNode,
         parented: Arc<super::parented_runs::ParentedRuns>,
     ) -> Result<Self> {
-        let signer = ed25519_dalek::VerifyingKey::from_bytes(&binding.signer)?;
+        let signer = binding.node_id()?;
         Ok(Self {
             launch,
             storage,
@@ -239,7 +239,7 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
                 label: workspace.label,
                 routes: workspace.routes,
             },
-            self.signer,
+            self.signer.clone(),
         );
         Ok(faculties::orient::Orient::with_storage(storage))
     }

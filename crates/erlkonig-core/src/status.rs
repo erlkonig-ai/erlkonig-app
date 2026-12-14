@@ -97,6 +97,11 @@ pub struct Status {
     /// Service-event persistence is separate from periodic counter samples.
     /// A successful sample must not erase a lost failure diagnostic.
     pub service_events_problem: Option<String>,
+    /// Maintenance targets a switched node leaves without upkeep, each with
+    /// its reason (no keyed MERGE or DERIVE, or an attachment kind without a
+    /// keyed path): missing index coverage, shown rather than hidden.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_maintained: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

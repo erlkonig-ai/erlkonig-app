@@ -99,7 +99,7 @@ impl Fixture {
         let mut guard = self.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
         node.pile
-            .commit(node.config, &node.signer, fragment)
+            .commit(node.config, &node.writer.compat_signer().unwrap(), fragment)
             .unwrap();
         node.pile.flush().unwrap();
     }
@@ -169,7 +169,7 @@ impl Fixture {
         let role_id = workspace::roles().into_iter().find(|(_, name)| *name == role).unwrap().0;
         let mut guard = self.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
-        let signer = node.signer.verifying_key();
+        let signer = node.writer.place();
         let name = format!("{} · {role}", workspace.label);
         let collection: Collection<blobencodings::SimpleArchive> = node.pile.register_collection(entity! {
             metadata::tag*: [records::KIND_COLLECTION_DESCRIPTOR, workspace.anchor],
@@ -249,8 +249,8 @@ impl Fixture {
         let snapshot = node.pile.snapshot().unwrap();
         workspace.routes.values().map(|root| {
             let collection = triblespace::core::collection::Collection::<blobencodings::SimpleArchive>::open(&snapshot, *root).unwrap();
-            (collection.reader_is_admitted(&snapshot, node.signer.verifying_key()).unwrap(),
-                collection.writer_is_admitted(&snapshot, node.signer.verifying_key()).unwrap())
+            (collection.reader_is_admitted(&snapshot, node.writer.place()).unwrap(),
+                collection.writer_is_admitted(&snapshot, node.writer.place()).unwrap())
         }).collect()
     }
 
@@ -259,8 +259,8 @@ impl Fixture {
         let node = guard.as_mut().unwrap();
         let roots = node.workspace_roots().unwrap();
         let snapshot = node.pile.snapshot().unwrap();
-        let mut selected = crate::workspace::AllAccessible::discover(&snapshot, node.signer.verifying_key(), roots).unwrap();
-        selected.sync = crate::workspace::selected_sync_roots(&snapshot, node.signer.verifying_key()).unwrap();
+        let mut selected = crate::workspace::AllAccessible::discover(&snapshot, node.writer.place(), roots).unwrap();
+        selected.sync = crate::workspace::selected_sync_roots(&snapshot, node.writer.place()).unwrap();
         selected
     }
 
@@ -280,7 +280,7 @@ impl Fixture {
             let evidence = overlay.authorization_evidence();
             match evidence.authorized_readers(&snapshot) {
                 CollectionReadAudience::Open => {}
-                CollectionReadAudience::Restricted(subjects) => assert!(subjects.contains(&target.signer.verifying_key()), "server resident authority admits this endpoint"),
+                CollectionReadAudience::Restricted(subjects) => assert!(subjects.contains(&target.writer.place()), "server resident authority admits this endpoint"),
             }
             let proofs = evidence.proofs().cloned().collect::<Vec<_>>();
             // AUTH repairs proof bytes, not definitions. Their native blob
@@ -330,13 +330,13 @@ impl Fixture {
             return false;
         }
         node.pile.refresh().unwrap();
-        let signer = node.signer.clone();
+        let signer = node.writer.compat_signer().unwrap();
         let roots = node.workspace_roots().unwrap();
         let mut selected = AllAccessible::discover(
             &node.pile.snapshot().unwrap(), signer.verifying_key(), roots,
         ).unwrap();
         let routes = node.maintenance_routes().unwrap();
-        register_workspace_targets(&mut node.pile, node.signer.verifying_key(), &mut selected, routes).unwrap();
+        register_workspace_targets(&mut node.pile, node.writer.place(), &mut selected, routes).unwrap();
         let mut driver = maintenance_driver(selected.maintenance.into_iter().map(Target::Handle)).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
@@ -355,7 +355,7 @@ impl Fixture {
     fn reopen_node(&self) {
         let mut guard = self.config.node.lock().unwrap();
         let old = guard.take().unwrap();
-        let signer = old.signer.clone();
+        let signer = old.writer.compat_signer().unwrap();
         old.close().unwrap();
         *guard = Some(NodeStore::open(&self.config.binding.pile, signer).unwrap());
     }
@@ -649,7 +649,7 @@ fn sharing_uses_independent_quorum_paths_and_ignores_unavailable_future_policy()
     ).unwrap();
     let mut guard = owner.config.node.lock().unwrap();
     let node = guard.as_mut().unwrap();
-    let signer = node.signer.verifying_key();
+    let signer = node.writer.place();
     let read = AdmissionPolicy::quorum([signer, second_root.verifying_key()], 2, None).unwrap();
     let ordinary = CollectionPolicy::new(read, AdmissionPolicy::direct(signer));
     let collection: Collection<blobencodings::SimpleArchive> = node.pile.register_collection(entity! {
@@ -684,7 +684,7 @@ fn sharing_uses_independent_quorum_paths_and_ignores_unavailable_future_policy()
     let mut guard = recipient.config.node.lock().unwrap();
     let node = guard.as_mut().unwrap();
     let snapshot = node.pile.snapshot().unwrap();
-    assert_eq!(snapshot.proofs().unwrap().filter(|proof| proof.as_ref().unwrap().leaf_key() == node.signer.verifying_key()).count(),
+    assert_eq!(snapshot.proofs().unwrap().filter(|proof| proof.as_ref().unwrap().leaf_key() == node.writer.place()).count(),
         2, "two recipient-bound rooted paths; native AUTH also retains the issuer's parent proof");
 }
 
@@ -962,7 +962,7 @@ fn missing_config_payload_error_never_exposes_a_bearer_handle() {
         let commit = source
             .commit(
                 node.config,
-                &node.signer,
+                &node.writer.compat_signer().unwrap(),
                 entity! {
                     config::anchor:attrs::NODE_SETTINGS,attrs::mcp_port:0_u16,
                     attrs::sync_enabled:false,attrs::maintenance_enabled:false,
@@ -1346,7 +1346,7 @@ fn native_grants_refuse_withdrawn_anchors_and_require_explicit_routes_without_de
     let compass = workspace::roles().into_iter().find(|(_, name)| *name == "compass").unwrap().0;
     let mut guard = owner.config.node.lock().unwrap();
     let node = guard.as_mut().unwrap();
-    let signer = node.signer.verifying_key();
+    let signer = node.writer.place();
     let mut register = |anchor: Id, name: &str| -> triblespace::core::collection::CollectionHandle {
         let collection: Collection<blobencodings::SimpleArchive> = node.pile.register_collection(entity! {
             metadata::tag*: [records::KIND_COLLECTION_DESCRIPTOR, anchor],
@@ -1435,7 +1435,7 @@ fn native_grants_use_only_understood_declared_roles_independently_of_names() {
         let anchor = genid().id;
         let mut guard = owner.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
-        let signer = node.signer.verifying_key();
+        let signer = node.writer.place();
         let collection: Collection<blobencodings::SimpleArchive> = node.pile.register_collection(entity! {
             metadata::tag*: [records::KIND_COLLECTION_DESCRIPTOR, anchor],
             metadata::name: "unrelated metadata",
@@ -1535,12 +1535,12 @@ fn native_grants_skip_opaque_resources_and_keep_listing_collection_shares() {
     // collection: a resident blob that is not a descriptor, a resident blob
     // that does not decode as facts at all, and a resource this node holds no
     // blob for. None of them is a share; none of them may hide the share.
-    let owner_signer = owner.config.node.lock().unwrap().as_mut().unwrap().signer.clone();
+    let owner_signer = owner.config.node.lock().unwrap().as_mut().unwrap().writer.compat_signer().unwrap();
     let absent = [0x5A; 32];
     let (opaque, undecodable) = {
         let mut guard = recipient.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
-        let me = node.signer.verifying_key();
+        let me = node.writer.place();
         let opaque = node.pile.put::<blobencodings::SimpleArchive, _>(entity! {
             metadata::tag: genid().id, metadata::name: "Delivery resource",
         }.facts().clone()).unwrap();
@@ -1594,7 +1594,7 @@ fn native_grants_list_descriptors_with_ambiguous_or_missing_anchor_tags_ungroupe
     let compass = workspace::roles().into_iter().find(|(_, name)| *name == "compass").unwrap().0;
     let mut guard = owner.config.node.lock().unwrap();
     let node = guard.as_mut().unwrap();
-    let signer = node.signer.verifying_key();
+    let signer = node.writer.place();
     let mut register = |tags: Vec<Id>, name: &str| -> triblespace::core::collection::CollectionHandle {
         let collection: Collection<blobencodings::SimpleArchive> = node.pile.register_collection(entity! {
             metadata::tag*: tags,
@@ -1777,7 +1777,7 @@ fn native_grants_report_claimed_access_apart_from_admission() {
     {
         let mut guard = recipient.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
-        let me = node.signer.verifying_key();
+        let me = node.writer.place();
         let definition = node.pile.put::<blobencodings::SimpleArchive, _>(entity! {
             capability_action*: [ACTION_READ, ACTION_WRITE], capability_delegate_action: ACTION_WRITE,
         }.facts().clone()).unwrap();
@@ -1885,7 +1885,7 @@ fn native_grants_treat_an_undecodable_definition_as_unavailable_for_that_edge() 
     {
         let mut guard = recipient.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
-        let me = node.signer.verifying_key();
+        let me = node.writer.place();
         let odd = node.pile.put::<blobencodings::UTF8String, _>("not a definition").unwrap();
         for resource in original.routes.values().map(|root| root.raw).chain([absent]) {
             node.pile.insert_proof(CapabilityProof::new(
@@ -2002,7 +2002,7 @@ fn native_health_reporting_uses_only_the_explicit_host_destination() {
     let (shared, workspace, signer) = {
         let mut guard = node_guard();
         let node = guard.as_mut().unwrap();
-        let signer = node.signer.verifying_key();
+        let signer = node.writer.place();
         let shared = node.pile.collection("shared fixture", faculties::collection_names::private_policy(foreign.verifying_key())).unwrap();
         let workspace = node.pile.collection("workspace fixture", faculties::collection_names::private_policy(signer)).unwrap();
         grant_collection_read(&mut node.pile, shared.handle(), &foreign, signer).unwrap();
@@ -2110,7 +2110,7 @@ fn native_health_reporting_rejects_a_writable_derived_collection() {
         node.pile.register_collection(entity! {
             metadata::tag: KIND_COLLECTION_DESCRIPTOR,
             collection_source: node.metrics.handle(),
-            resource_policy*: faculties::collection_names::private_policy(node.signer.verifying_key()).fragment(),
+            resource_policy*: faculties::collection_names::private_policy(node.writer.place()).fragment(),
             collection_representation*: blobencodings::SimpleArchive::describe(),
             collection_mapping*: entity! { metadata::tag: KIND_COLLECTION_MAPPING, mapping_algorithm: &algorithm },
         }).unwrap()
@@ -2141,7 +2141,7 @@ fn native_sync_telemetry_uses_the_configured_pair_and_preserves_its_session() {
     let (destination, other, signer) = {
         let mut guard = guard();
         let node = guard.as_mut().unwrap();
-        let signer = node.signer.verifying_key();
+        let signer = node.writer.place();
         let policy = || faculties::collection_names::private_policy(signer);
         (node.pile.collection("destination", policy()).unwrap(),
          node.pile.collection("other", policy()).unwrap(), signer)
@@ -2245,7 +2245,7 @@ fn native_sync_telemetry_requires_effective_write_before_any_append() {
     let (root, signer) = {
         let mut guard = f.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
-        let signer = node.signer.verifying_key();
+        let signer = node.writer.place();
         let root = node.pile.collection("readable", faculties::collection_names::private_policy(foreign.verifying_key())).unwrap().handle();
         grant_collection_read(&mut node.pile, root, &foreign, signer).unwrap();
         (root, signer)
@@ -2333,7 +2333,7 @@ fn newly_enrolled_workspace_cold_indexes_survive_remote_writes_and_reopen() {
             for role in roles {
                 let root = Collection::<blobencodings::SimpleArchive>::open(&snapshot, workspace.routes[&role]).unwrap();
                 // Raw native remote write: no foreground faculty derives images.
-                node.pile.commit(root, &node.signer, entity! { metadata::name: format!("remote round {round}") }).unwrap();
+                node.pile.commit(root, &node.writer.compat_signer().unwrap(), entity! { metadata::name: format!("remote round {round}") }).unwrap();
             }
             node.pile.flush().unwrap();
         }

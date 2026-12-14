@@ -10,10 +10,14 @@
 //!   and MCP run as before; only the /38 sync owner refuses to start, with
 //!   the endpoint loader's diagnostic naming `signing-key switch`.
 //! - **switched**: `self.key` is a typed ML-DSA-44 key and `self.ed25519.key`
-//!   the retained legacy Ed25519 key. The sync owner's endpoint and its
-//!   keyed [`SyncAuthority`] are `self.key`; pile content keeps being signed,
-//!   explicitly as legacy, by `self.ed25519.key` until the keyed writer
-//!   exists. The retained key is never the peer's sync authority.
+//!   the retained legacy Ed25519 key. The sync owner's endpoint, its keyed
+//!   [`SyncAuthority`] and everything the node itself writes ([`NodeWriter`]:
+//!   configuration, Spawn, health, telemetry, metrics, keyed ATTACH) are
+//!   `self.key`. The retained key's public half is the node's placement name
+//!   only. Faculties not yet on the keyed writer (goal 5924d7ad) still sign
+//!   their own content with the retained secret, through faculties'
+//!   compatibility path; the app hands them the typed key path, never the
+//!   retained one. The retained key is never the peer's sync authority.
 //! - **interrupted**: a switch was started and not finished
 //!   (`self.key.next` still present, or `self.key` absent beside the other
 //!   two). Resident work continues with the legacy Ed25519 key wherever the
@@ -26,9 +30,28 @@
 //! is refused.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
-use triblespace::core::signing::SCHEME_ML_DSA_44;
+use anyhow::{Context, Result, anyhow, bail};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use faculties::storage::{Author, Host, NodeId, SharedPile};
+use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+use triblespace::core::blob::Blob;
+use triblespace::core::capability::keyed::Principal;
+use triblespace::core::capability::{CapabilityResource, QuorumOutcome, capability_action};
+use triblespace::core::collection::successor::{
+    decide_authenticated_peer, decide_keyed_writer, keyed_private_descriptor,
+    ml_dsa_44_quorum_roots, quorum_binding,
+};
+use triblespace::core::collection::{
+    ACTION_READ, ACTION_WRITE, Collection, CollectionHandle, CollectionStoreExt,
+    KeyedCommitStoreExt,
+};
+use triblespace::core::repo::pile::Pile;
+use triblespace::core::repo::{BlobStoreGet, BlobStorePut, KeyedProofRead, SnapshotSource};
+use triblespace::core::signing::{SCHEME_ML_DSA_44, Signer, SigningPublicKey};
+use triblespace::core::trible::{Fragment, TribleSet};
+use triblespace::prelude::entity;
 use triblespace::core::signing_key_file::switch::{NEXT_NAME, RETIRED_NAME};
 use triblespace::core::signing_key_file::{self, LoadedKey};
 use triblespace_net::host::SyncAuthority;
@@ -162,6 +185,426 @@ pub fn classify(key: &Path) -> Result<KeyLayout> {
 /// layout the app runs with.
 pub fn content_key(key: &Path) -> Result<PathBuf> {
     Ok(classify(key)?.content_key(key))
+}
+
+/// The key path a node's faculties Storage is given: the typed `self.key`
+/// on a switched node (faculties reads the retained key beside it for its
+/// compatibility path), the legacy key wherever it is otherwise.
+pub fn storage_key(key: &Path) -> Result<PathBuf> {
+    Ok(match classify(key)? {
+        KeyLayout::Switched { .. } => key.to_owned(),
+        layout => layout.content_key(key),
+    })
+}
+
+/// What a node itself writes as: its configuration, Spawn's placement
+/// records, health, telemetry, metrics and maintenance.
+///
+/// An unswitched node (and an interrupted switch, wherever it left the
+/// legacy key) writes exactly as before with its Ed25519 key. A switched node
+/// writes keyed COMMITs and keyed ATTACHes as its typed ML-DSA-44 `self.key`,
+/// each only after WRITE was decided Met for that key on the exact
+/// destination; nothing it writes through this type is signed with Ed25519.
+#[derive(Clone)]
+pub enum NodeWriter {
+    Legacy(SigningKey),
+    Keyed(KeyedWriter),
+}
+
+/// A switched node's writer: the typed key, and the retained key's public
+/// half as its placement name. The retained secret is not held.
+#[derive(Clone)]
+pub struct KeyedWriter {
+    signer: Arc<Signer>,
+    public: Blob<SigningPublicKey>,
+    place: VerifyingKey,
+    /// Where the retained key lies, for the compatibility path only
+    /// ([`NodeWriter::compat_signer`]). Its secret is not held here.
+    retained: Option<PathBuf>,
+}
+
+impl KeyedWriter {
+    /// Refuses any scheme but ML-DSA-44.
+    pub fn new(signer: Signer, place: VerifyingKey) -> Result<Self> {
+        if signer.scheme() != SCHEME_ML_DSA_44 {
+            bail!("a switched node writes as an ML-DSA-44 key");
+        }
+        let public = signer.public_key();
+        Ok(Self {
+            signer: Arc::new(signer),
+            public,
+            place,
+            retained: None,
+        })
+    }
+
+    pub fn signer(&self) -> &Arc<Signer> {
+        &self.signer
+    }
+
+    /// The canonical public key blob, from which the keyed configuration and
+    /// keyed private descriptors are derived.
+    pub fn public_key(&self) -> &Blob<SigningPublicKey> {
+        &self.public
+    }
+
+    /// H, the active /38 identity: the key blob's handle.
+    pub fn handle(&self) -> Principal {
+        self.public.get_handle()
+    }
+}
+
+impl From<SigningKey> for NodeWriter {
+    fn from(key: SigningKey) -> Self {
+        Self::Legacy(key)
+    }
+}
+
+impl From<&SigningKey> for NodeWriter {
+    fn from(key: &SigningKey) -> Self {
+        Self::Legacy(key.clone())
+    }
+}
+
+impl From<&NodeWriter> for NodeId {
+    fn from(writer: &NodeWriter) -> Self {
+        writer.id()
+    }
+}
+
+impl From<&NodeWriter> for NodeWriter {
+    fn from(writer: &NodeWriter) -> Self {
+        writer.clone()
+    }
+}
+
+/// The configuration facts of the node `id` as `snapshot` admits them: its
+/// legacy configuration, or a switched node's keyed successor.
+pub fn config_facts<S>(id: &NodeId, snapshot: &S) -> Result<TribleSet>
+where
+    S: triblespace::core::repo::StoreRead,
+{
+    use triblespace::core::collection::selection;
+    match id {
+        NodeId::Legacy(key) => Ok(selection::config_facts(snapshot, *key)?),
+        NodeId::Keyed { .. } => Ok(selection::keyed_config_facts(snapshot, id.config_handle()?)?),
+    }
+}
+
+/// Whether the node `id` may WRITE `collection` in `snapshot`, as the writer
+/// it is: legacy WRITE admission, or keyed WRITE decided for H.
+pub fn writes<S>(id: &NodeId, snapshot: &S, collection: Collection<SimpleArchive>) -> Result<bool>
+where
+    S: triblespace::core::repo::StoreSnapshot
+        + BlobStoreGet
+        + triblespace::core::repo::CapabilityProofRead
+        + KeyedProofRead,
+{
+    match id {
+        NodeId::Legacy(key) => Ok(collection.writer_is_admitted(snapshot, *key)?),
+        NodeId::Keyed { public, .. } => {
+            let proofs = snapshot
+                .keyed_proofs(CapabilityResource::from(collection.handle()))
+                .map_err(|error| anyhow!("read keyed proofs: {error}"))?;
+            Ok(
+                decide_keyed_writer(snapshot, collection.handle(), public.get_handle(), &proofs)
+                    == QuorumOutcome::Met,
+            )
+        }
+    }
+}
+
+/// READ admission for the node `id` on `handle`: `Some(true)` admitted,
+/// `Some(false)` refused, `None` undecidable from what is here. A switched
+/// node decides a keyed descriptor for H, and reads a legacy one as its
+/// retained public key, the historical subject legacy READ policies name
+/// (it signs nothing); with no retained key a legacy descriptor is refused.
+pub fn reads<S>(
+    id: &NodeId,
+    snapshot: &S,
+    handle: CollectionHandle,
+    legacy_proofs: &[triblespace::core::capability::CapabilityProof],
+) -> Result<Option<bool>>
+where
+    S: triblespace::core::repo::StoreSnapshot + BlobStoreGet + KeyedProofRead,
+{
+    use triblespace::core::collection::collection_reader_is_admitted_by;
+    let decided = |outcome: QuorumOutcome| match outcome {
+        QuorumOutcome::Met => Some(true),
+        QuorumOutcome::Unmet => Some(false),
+        QuorumOutcome::Undefined(_) => None,
+    };
+    match id {
+        NodeId::Legacy(key) => Ok(decided(collection_reader_is_admitted_by(
+            snapshot,
+            handle,
+            *key,
+            legacy_proofs,
+        )?)),
+        NodeId::Keyed { public, place } => {
+            let facts: TribleSet = snapshot
+                .get(handle)
+                .map_err(|error| anyhow!("read the descriptor: {error:?}"))?;
+            if ml_dsa_44_quorum_roots(&facts).is_empty() {
+                let Some(place) = place else {
+                    return Ok(Some(false));
+                };
+                return Ok(decided(collection_reader_is_admitted_by(
+                    snapshot,
+                    handle,
+                    *place,
+                    legacy_proofs,
+                )?));
+            }
+            let proofs = snapshot
+                .keyed_proofs(CapabilityResource::from(handle))
+                .map_err(|error| anyhow!("read keyed proofs: {error}"))?;
+            Ok(match decide_authenticated_peer(
+                snapshot,
+                handle,
+                public.get_handle(),
+                ACTION_READ,
+                &proofs,
+            ) {
+                QuorumOutcome::Met => Some(true),
+                QuorumOutcome::Unmet => Some(false),
+                QuorumOutcome::Undefined(_) => None,
+            })
+        }
+    }
+}
+
+impl NodeWriter {
+    /// Read the writer of the node key directory holding `key` by what its
+    /// files hold ([`classify`]). Nothing is created or moved.
+    pub fn load(key: &Path) -> Result<Self> {
+        match classify(key)? {
+            KeyLayout::Unswitched => Ok(Self::Legacy(signing_key_file::load_existing(key)?)),
+            KeyLayout::Interrupted { content, .. } => {
+                Ok(Self::Legacy(signing_key_file::load_existing(&content)?))
+            }
+            KeyLayout::Switched { retained } => {
+                let LoadedKey::Typed(signer) = signing_key_file::load_any(key)? else {
+                    bail!("{} changed while it was read", key.display());
+                };
+                let place = signing_key_file::load_existing(&retained)
+                    .with_context(|| format!("load retained key {}", retained.display()))?
+                    .verifying_key();
+                let mut keyed = KeyedWriter::new(signer, place)?;
+                keyed.retained = Some(retained);
+                Ok(Self::Keyed(keyed))
+            }
+        }
+    }
+
+    /// The compatibility path's signer (goal 5924d7ad), for an app path that
+    /// writes a not-yet-moved faculty's content, as faculties' `with_store`
+    /// does: the legacy key, or on a switched node the retained key, loaded
+    /// on each call. Nothing the node itself writes uses this.
+    pub fn compat_signer(&self) -> Result<SigningKey> {
+        match self {
+            Self::Legacy(key) => Ok(key.clone()),
+            Self::Keyed(keyed) => {
+                let path = keyed
+                    .retained
+                    .as_ref()
+                    .context("this switched node has no retained legacy key")?;
+                let key = signing_key_file::load_existing(path).with_context(|| {
+                    format!(
+                        "a faculty not yet on the keyed writer (goal 5924d7ad) signs with the \
+                         retained legacy key {}",
+                        path.display()
+                    )
+                })?;
+                if key.verifying_key() != keyed.place {
+                    bail!("the retained key changed: it is not this node's placement name");
+                }
+                Ok(key)
+            }
+        }
+    }
+
+    pub fn keyed(&self) -> Option<&KeyedWriter> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Keyed(keyed) => Some(keyed),
+        }
+    }
+
+    /// The placement name: the legacy key, or the retained key's public
+    /// half on a switched node. A name only; it grants nothing.
+    pub fn place(&self) -> VerifyingKey {
+        match self {
+            Self::Legacy(key) => key.verifying_key(),
+            Self::Keyed(keyed) => keyed.place,
+        }
+    }
+
+    /// The node's identity without its secret.
+    pub fn id(&self) -> NodeId {
+        match self {
+            Self::Legacy(key) => NodeId::Legacy(key.verifying_key()),
+            Self::Keyed(keyed) => NodeId::Keyed {
+                public: keyed.public.clone(),
+                place: Some(keyed.place),
+            },
+        }
+    }
+
+    /// The host the node's one opened pile believes.
+    pub fn host(&self) -> Host {
+        self.id().host()
+    }
+
+    pub fn author(&self) -> Author {
+        self.id().author()
+    }
+
+    /// The node id status, `config_inspect` and health report: the legacy
+    /// key, or H on a switched node, never the retained key.
+    pub fn node_id(&self) -> String {
+        match self {
+            Self::Legacy(key) => hex::encode(key.verifying_key().as_bytes()),
+            Self::Keyed(keyed) => hex::encode(keyed.handle().raw),
+        }
+    }
+
+    /// The node's own configuration collection.
+    pub fn config_handle(&self) -> Result<CollectionHandle> {
+        self.id().config_handle()
+    }
+
+    /// The node's configuration facts as `snapshot` admits them.
+    pub fn config_facts<S>(&self, snapshot: &S) -> Result<TribleSet>
+    where
+        S: triblespace::core::repo::StoreRead,
+    {
+        config_facts(&self.id(), snapshot)
+    }
+
+    /// Open the node's pile as its host: the legacy key's MERGEs and
+    /// ATTACHes, or H's keyed ATTACHes only.
+    pub fn open_pile(&self, path: &Path) -> Result<Pile> {
+        match self {
+            Self::Legacy(key) => faculties::storage::open_pile_strict_as(path, key.verifying_key()),
+            Self::Keyed(keyed) => {
+                faculties::storage::open_pile_strict_as_keyed(path, keyed.handle())
+            }
+        }
+    }
+
+    /// The READ and WRITE bindings of a collection private to this node:
+    /// the legacy `private_policy`, or one ML-DSA-44 quorum binding per action
+    /// with the node's own key as the only root.
+    pub fn private_bindings(&self) -> Result<Fragment> {
+        match self {
+            Self::Legacy(key) => {
+                Ok(faculties::collection_names::private_policy(key.verifying_key()).fragment())
+            }
+            Self::Keyed(keyed) => {
+                let read = quorum_binding(
+                    entity! { capability_action: ACTION_READ },
+                    [keyed.public.clone()],
+                    1,
+                )
+                .map_err(|error| anyhow!("keyed READ binding: {error}"))?;
+                let write = quorum_binding(
+                    entity! { capability_action: ACTION_WRITE },
+                    [keyed.public.clone()],
+                    1,
+                )
+                .map_err(|error| anyhow!("keyed WRITE binding: {error}"))?;
+                Ok(read + write)
+            }
+        }
+    }
+
+    /// Open (registering it) the collection named `name` private to this node.
+    pub fn private_collection(
+        &self,
+        pile: &mut SharedPile,
+        name: &str,
+    ) -> Result<Collection<SimpleArchive>> {
+        match self {
+            Self::Legacy(key) => Ok(pile.collection(
+                name,
+                faculties::collection_names::private_policy(key.verifying_key()),
+            )?),
+            Self::Keyed(keyed) => {
+                let descriptor = keyed_private_descriptor(name, &keyed.public)
+                    .map_err(|error| anyhow!("build the keyed {name} descriptor: {error}"))?;
+                pile.register_collection::<SimpleArchive>(descriptor)
+                    .map_err(|error| anyhow!("register the keyed {name} collection: {error:?}"))
+            }
+        }
+    }
+
+    /// Whether this node may WRITE `collection` ([`writes`]).
+    pub fn writes<S>(&self, snapshot: &S, collection: Collection<SimpleArchive>) -> Result<bool>
+    where
+        S: triblespace::core::repo::StoreSnapshot
+            + BlobStoreGet
+            + triblespace::core::repo::CapabilityProofRead
+            + KeyedProofRead,
+    {
+        writes(&self.id(), snapshot, collection)
+    }
+
+    /// READ admission for this node on `handle` ([`reads`]).
+    pub fn reads<S>(
+        &self,
+        snapshot: &S,
+        handle: CollectionHandle,
+        legacy_proofs: &[triblespace::core::capability::CapabilityProof],
+    ) -> Result<Option<bool>>
+    where
+        S: triblespace::core::repo::StoreSnapshot + BlobStoreGet + KeyedProofRead,
+    {
+        reads(&self.id(), snapshot, handle, legacy_proofs)
+    }
+
+    /// Sign `fragment` into `collection` as the node. Legacy: the legacy
+    /// COMMIT, as before. Keyed: the node's key blob is stored (a first write
+    /// has not stored it yet), WRITE is decided for H on a fresh snapshot of
+    /// the exact destination, and only a Met decision appends a keyed COMMIT;
+    /// a refusal or missing evidence appends nothing.
+    pub fn commit(
+        &self,
+        pile: &mut SharedPile,
+        collection: Collection<SimpleArchive>,
+        fragment: Fragment,
+    ) -> Result<()> {
+        match self {
+            Self::Legacy(key) => {
+                pile.commit(collection, key, fragment)?;
+                Ok(())
+            }
+            Self::Keyed(keyed) => {
+                pile.put::<SigningPublicKey, _>(keyed.public.clone())
+                    .map_err(|error| anyhow!("store the node's public key blob: {error:?}"))?;
+                let snapshot = pile
+                    .snapshot()
+                    .context("freeze WRITE evidence for a keyed commit")?;
+                let proofs = snapshot
+                    .keyed_proofs(CapabilityResource::from(collection.handle()))
+                    .map_err(|error| anyhow!("read the collection's keyed proofs: {error:?}"))?;
+                match decide_keyed_writer(&snapshot, collection.handle(), keyed.handle(), &proofs)
+                {
+                    QuorumOutcome::Met => {}
+                    outcome => bail!(
+                        "collection {} does not admit this node's typed key {} to WRITE \
+                         ({outcome:?}); nothing was appended",
+                        hex::encode(collection.handle().raw),
+                        hex::encode(keyed.handle().raw)
+                    ),
+                }
+                drop(snapshot);
+                pile.commit_keyed_fragment(collection, &keyed.signer, fragment)
+                    .map(|_| ())
+                    .map_err(|error| anyhow!("keyed commit as the node: {error}"))
+            }
+        }
+    }
 }
 
 /// The /38 endpoint identity and keyed sync authority of a switched node.

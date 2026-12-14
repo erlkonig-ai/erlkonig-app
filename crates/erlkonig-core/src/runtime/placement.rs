@@ -200,21 +200,23 @@ impl PlacementExecutor {
         Ok(launch)
     }
 
+    /// The executor's Storage: the node's one pile as its host, and the key
+    /// path the node writes as (the typed self.key on a switched node), pinned
+    /// to the node's identity and exact workspace revision.
     fn open(&self, node: &SharedNode, binding: &NodeBinding) -> Result<Storage> {
-        let signer = VerifyingKey::from_bytes(&binding.signer)?;
-        let (workspace, shared_pile) = with_node(node, |node| {
+        let (workspace, shared_pile, id) = with_node(node, |node| {
             let workspace = node
                 .config()?
                 .workspace(self.workspace)?
                 .with_context(|| format!("zooid workspace {:X} is unavailable", self.workspace))?;
-            Ok((workspace, node.pile.clone()))
+            Ok((workspace, node.pile.clone(), node.writer.id()))
         })?;
         Ok(
             Storage::shared_local_from_pile(
                 binding.pile.clone(),
-                Some(binding.content_key()?),
+                Some(binding.storage_key()?),
                 shared_pile,
-                signer,
+                id.host(),
             )
             .with_workspace(
                 faculties::workspace::Workspace {
@@ -223,7 +225,7 @@ impl PlacementExecutor {
                     label: workspace.label,
                     routes: workspace.routes,
                 },
-                signer,
+                id,
             ),
         )
     }
@@ -242,6 +244,8 @@ pub(super) fn run(
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let result = (|| {
+        // The placement name: the legacy key, or on a switched node its
+        // retained key's public half. A name only (see Spawn::local_host).
         let signer = VerifyingKey::from_bytes(&binding.signer)?;
         let storage = provision.open(&node, &binding)?;
         let spawn = provision.spawn(storage.clone(), provision.launch.clone());
@@ -384,29 +388,99 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests;
 
+/// The executor writes each of its routes as the writer that will actually
+/// write it. Spawn is on the keyed writer: as the node, so on a switched node
+/// WRITE is decided for its typed key H on the exact route. Archive,
+/// Relations and Message are not yet (goal 5924d7ad): faculties' compatibility
+/// path signs them with the legacy key, on a switched node the retained one,
+/// so their legacy WRITE is checked for that key.
 fn require_placement_write(spawn: &Spawn) -> Result<()> {
     let storage = spawn.storage();
     let workspace = storage
         .selected_workspace()
         .context("missing zooid workspace binding")?;
+    let node = storage.node_key()?.id();
     storage.with_store(|store, signer, _| {
+        use triblespace::core::capability::{CapabilityResource, QuorumOutcome};
+        use triblespace::core::collection::successor::decide_keyed_writer;
+        use triblespace::core::repo::KeyedProofRead;
         let snapshot = store.snapshot()?;
-        for (role, label) in [
-            (faculties::schemas::spawn::DEFAULT_SCOPE_ID, "Spawn"),
-            (faculties::schemas::blockdag::DEFAULT_SCOPE_ID, "Archive"),
-            (faculties::schemas::relations::DEFAULT_SCOPE_ID, "Relations"),
-            (faculties::schemas::message::DEFAULT_SCOPE_ID, "Message"),
+        for (role, label, moved) in [
+            (faculties::schemas::spawn::DEFAULT_SCOPE_ID, "Spawn", true),
+            (faculties::schemas::blockdag::DEFAULT_SCOPE_ID, "Archive", false),
+            (faculties::schemas::relations::DEFAULT_SCOPE_ID, "Relations", false),
+            (faculties::schemas::message::DEFAULT_SCOPE_ID, "Message", false),
         ] {
             let root = *workspace
                 .routes
                 .get(&role)
                 .with_context(|| format!("zooid workspace has no {label} route"))?;
-            faculties::collection_names::open_workspace_write_in(
-                &snapshot,
-                signer.verifying_key(),
-                root,
-            )
-            .with_context(|| format!("zooid executor needs {label} WRITE"))?;
+            match (&node, moved) {
+                (faculties::storage::NodeId::Keyed { public, .. }, true) => {
+                    let collection =
+                        faculties::collection_names::open_workspace_in(&snapshot, root)
+                            .with_context(|| format!("zooid executor needs {label} WRITE"))?;
+                    let proofs = snapshot
+                        .keyed_proofs(CapabilityResource::from(collection.handle()))
+                        .map_err(|error| anyhow::anyhow!("read keyed proofs: {error:?}"))?;
+                    match decide_keyed_writer(&snapshot, root, public.get_handle(), &proofs) {
+                        QuorumOutcome::Met => {}
+                        outcome => anyhow::bail!(
+                            "zooid executor needs {label} WRITE: route blake3:{} does not admit \
+                             this node's typed key ({outcome:?})",
+                            hex::encode(root.raw)
+                        ),
+                    }
+                }
+                _ => {
+                    faculties::collection_names::open_workspace_write_in(
+                        &snapshot,
+                        signer.verifying_key(),
+                        root,
+                    )
+                    .with_context(|| format!("zooid executor needs {label} WRITE"))?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A started run's Relations, Message and Archive writes go through the
+/// compatibility path (those faculties are not on the keyed writer yet, goal
+/// 5924d7ad): signed with the retained key, with no ATTACH a switched node's
+/// store believes, so its own indexed reads would omit them until its
+/// maintenance attaches them. On a switched node, keyed-attach those routes'
+/// fact indexes now, as the node: keyed ATTACH by H only, nothing legacy. An
+/// unswitched node does nothing here; its writes attach as they always did.
+fn keyed_upkeep(spawn: &Spawn) -> Result<()> {
+    let storage = spawn.storage();
+    let Some(workspace) = storage.selected_workspace() else {
+        return Ok(());
+    };
+    storage.with_authored(|authored, _| {
+        if matches!(authored.key(), faculties::storage::NodeKey::Legacy(_)) {
+            return Ok(());
+        }
+        let snapshot = authored.store().snapshot()?;
+        let mut routes = Vec::new();
+        for role in [
+            faculties::schemas::relations::DEFAULT_SCOPE_ID,
+            faculties::schemas::message::DEFAULT_SCOPE_ID,
+            faculties::schemas::blockdag::DEFAULT_SCOPE_ID,
+        ] {
+            if let Some(root) = workspace.routes.get(&role) {
+                routes.push(faculties::collection_names::open_workspace_in(&snapshot, *root)?);
+            }
+        }
+        drop(snapshot);
+        for collection in routes {
+            authored.ensure_downstream(collection).with_context(|| {
+                format!(
+                    "keyed upkeep of blake3:{}",
+                    hex::encode(collection.handle().raw)
+                )
+            })?;
         }
         Ok(())
     })
@@ -542,6 +616,11 @@ fn observe(
         let result = spawn.realise(&request);
         match result {
             Ok(Realised::Started(run)) => {
+                // Before the start is reported, so the run's settlement
+                // reads what its start wrote.
+                if let Err(error) = keyed_upkeep(spawn) {
+                    problems.push(format!("run {:x}: {error:#}", run.run));
+                }
                 eprintln!(
                     "Zooid {} started run {:x} in {}.",
                     run.name, run.run, run.unit

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use faculties::schemas::config::config;
 use triblespace::core::collection::{
     Collection, CollectionHandle, CollectionSnapshot, CollectionSnapshotExt, CollectionStoreExt, descriptor,
@@ -24,6 +24,7 @@ use triblespace::core::repo::{
 };
 use triblespace::prelude::*;
 
+use crate::node_keys::NodeWriter;
 use crate::node_schema as attrs;
 use crate::workspace::Workspace;
 
@@ -52,9 +53,18 @@ pub(crate) fn with_close_error(error: anyhow::Error, close: Result<()>) -> anyho
 }
 
 pub(crate) fn read_only_snapshot(path: &Path, signer: VerifyingKey) -> Result<PileSnapshot> {
+    read_only_snapshot_as(path, faculties::storage::Host::Legacy(signer))
+}
+
+/// [`read_only_snapshot`] as `host`: a legacy key, or a switched node's H,
+/// whose keyed ATTACHes alone its fold believes.
+pub(crate) fn read_only_snapshot_as(path: &Path, host: faculties::storage::Host) -> Result<PileSnapshot> {
     let file = PileFile::open_read_only(path)
         .with_context(|| format!("open pile read-only {}", path.display()))?;
-    let mut pile = Pile::with_host(file, Some(signer));
+    let mut pile = match host {
+        faculties::storage::Host::Legacy(signer) => Pile::with_host(file, Some(signer)),
+        faculties::storage::Host::Keyed(handle) => Pile::with_keyed_host(file, handle),
+    };
     let snapshot = pile.snapshot().map_err(anyhow::Error::from);
     let closed = pile.close().context("close read-only pile");
     match (snapshot, closed) {
@@ -76,7 +86,7 @@ pub(crate) fn reporting_revisions(facts: &TribleSet, anchor: Id) -> Vec<Id> {
 pub(crate) fn report_destination(
     snapshot: &PileSnapshot,
     handle: CollectionHandle,
-    signer: VerifyingKey,
+    writer: &NodeWriter,
 ) -> Result<Collection<blobencodings::SimpleArchive>> {
     let collection =
         Collection::open(snapshot, handle).context("open native reporting destination")?;
@@ -84,7 +94,7 @@ pub(crate) fn report_destination(
     if descriptor::source(&facts)?.is_some() {
         bail!("reporting destination must be a source collection");
     }
-    if !collection.writer_is_admitted(snapshot, signer)? {
+    if !writer.writes(snapshot, collection)? {
         bail!("node key lacks WRITE admission to the reporting destination");
     }
     Ok(collection)
@@ -364,50 +374,77 @@ impl ConfigView {
 pub struct NodeStore {
     pub(crate) pile: faculties::storage::SharedPile,
     owns_pile: bool,
-    pub(crate) signer: SigningKey,
+    /// What the node writes as: its legacy key, or on a switched node its
+    /// typed key, whose configuration is the keyed successor.
+    pub(crate) writer: NodeWriter,
     pub(crate) config: Collection<blobencodings::SimpleArchive>,
     pub(crate) metrics: Collection<blobencodings::SimpleArchive>,
     last_config: Option<ConfigView>,
 }
 
 impl NodeStore {
-    /// Open only an already-prepared node pile. The passed signer is the
+    /// Open only an already-prepared node pile. The passed writer is the
     /// bootstrap key, not an ambient environment variable or a managed key.
-    pub fn open(path: &Path, signer: SigningKey) -> Result<Self> {
-        let pile = faculties::storage::open_pile_strict_as(path, signer.verifying_key())?;
-        Self::from_pile(pile, signer)
+    /// A switched node's pile is opened as its keyed host H.
+    pub fn open(path: &Path, writer: impl Into<NodeWriter>) -> Result<Self> {
+        let writer = writer.into();
+        let pile = writer.open_pile(path)?;
+        Self::from_pile(pile, writer)
     }
 
-    pub(crate) fn from_pile(pile: Pile, signer: SigningKey) -> Result<Self> {
-        Self::from_pile_owned(faculties::storage::SharedPile::new(pile), true, signer)
+    /// [`Self::open`] as the writer the node key directory holding `key`
+    /// holds ([`NodeWriter::load`]).
+    pub fn open_node(path: &Path, key: &Path) -> Result<Self> {
+        Self::open(path, NodeWriter::load(key)?)
+    }
+
+    pub(crate) fn from_pile(pile: Pile, writer: impl Into<NodeWriter>) -> Result<Self> {
+        Self::from_pile_owned(faculties::storage::SharedPile::new(pile), true, writer.into())
     }
 
     pub(crate) fn from_shared_pile(
         pile: faculties::storage::SharedPile,
-        signer: SigningKey,
+        writer: NodeWriter,
     ) -> Result<Self> {
-        Self::from_pile_owned(pile, false, signer)
+        Self::from_pile_owned(pile, false, writer)
     }
 
     fn from_pile_owned(
         mut pile: faculties::storage::SharedPile,
         owns_pile: bool,
-        signer: SigningKey,
+        writer: NodeWriter,
     ) -> Result<Self> {
         let opened = (|| -> Result<_> {
-            let config = faculties::collection_names::open(
-                &mut pile,
-                faculties::schemas::config::DEFAULT_SCOPE_ID,
-                signer.verifying_key(),
-            )?;
-            debug_assert_eq!(
-                config.handle(),
-                faculties::config::handle(signer.verifying_key())
-            );
-            let metrics = pile.collection(
-                "erlkonig-metrics",
-                faculties::collection_names::private_policy(signer.verifying_key()),
-            )?;
+            let config = match &writer {
+                NodeWriter::Legacy(signer) => {
+                    let config = faculties::collection_names::open(
+                        &mut pile,
+                        faculties::schemas::config::DEFAULT_SCOPE_ID,
+                        signer.verifying_key(),
+                    )?;
+                    debug_assert_eq!(
+                        config.handle(),
+                        faculties::config::handle(signer.verifying_key())
+                    );
+                    config
+                }
+                // The keyed successor of the configuration: READ and WRITE
+                // bound to the node's own typed key alone. Never the legacy
+                // config, which stays readable for history only.
+                NodeWriter::Keyed(keyed) => {
+                    use triblespace::core::collection::selection::keyed_config_descriptor;
+                    let descriptor = keyed_config_descriptor(keyed.public_key())
+                        .map_err(|error| anyhow::anyhow!("keyed configuration: {error}"))?;
+                    let config = pile
+                        .register_collection::<blobencodings::SimpleArchive>(descriptor)
+                        .map_err(|error| {
+                            anyhow::anyhow!("register the keyed configuration: {error:?}")
+                        })?;
+                    debug_assert_eq!(config.handle(), writer.config_handle()?);
+                    config
+                }
+            };
+            let metrics = writer.private_collection(&mut pile, "erlkonig-metrics")?;
             Ok((config, metrics))
         })();
         let (config, metrics) = match opened {
@@ -424,7 +461,7 @@ impl NodeStore {
         Ok(Self {
             pile,
             owns_pile,
-            signer,
+            writer,
             config,
             metrics,
             last_config: None,
@@ -501,7 +538,7 @@ impl NodeStore {
             metadata::supersedes*: previous,
         };
         let id = fragment.root().expect("settings entity has a root");
-        self.pile.commit(self.config, &self.signer, fragment)?;
+        self.writer.commit(&mut self.pile, self.config, fragment)?;
         self.pile.flush()?;
         Ok(id)
     }
@@ -531,7 +568,7 @@ impl NodeStore {
                 metadata::tag*: [descriptor::KIND_COLLECTION_DESCRIPTOR, workspace.anchor],
                 descriptor::collection_name: format!("{} · {}", label.trim(), name),
                 attrs::collection_role: role,
-                policy::resource_policy*: faculties::collection_names::private_policy(self.signer.verifying_key()).fragment(),
+                policy::resource_policy*: self.writer.private_bindings()?,
                 descriptor::collection_representation*: <blobencodings::SimpleArchive as MetaDescribe>::describe(),
             })?;
             roots.push(collection.handle());
@@ -544,7 +581,7 @@ impl NodeStore {
         };
         fragment.blobs_mut().union(staging.blobs);
         let id = fragment.root().expect("workspace revision has a root");
-        self.pile.commit(self.config, &self.signer, fragment)?;
+        self.writer.commit(&mut self.pile, self.config, fragment)?;
         self.pile.flush()?;
         self.select_requested_roots(roots).with_context(|| {
             format!("workspace {id:X} was published; native sync selection failed; reinspect before retrying")
@@ -576,17 +613,25 @@ impl NodeStore {
 
     /// Bootstrap legacy bundles only where no native choice exists. A manual
     /// unselection or concurrent native fork is never implicitly overwritten.
+    ///
+    /// A switched node does nothing here: its keyed configuration selects
+    /// only what an explicit action or the cutover's projection selected, so
+    /// an enrolled root left Unset stays Unset (the cold-config trap).
     pub fn initialize_workspace_sync(&mut self) -> Result<usize> {
         use triblespace::core::collection::selection::{self, Selection};
+        let NodeWriter::Legacy(signer) = &self.writer else {
+            return Ok(0);
+        };
+        let signer = signer.clone();
         let roots = self.enrolled_roots()?;
         // One read of the config per call, not per root: this runs on every
         // controller poll under the node lock, and writing one root's
         // selection never changes another root's.
-        let facts = selection::config_facts(&self.pile.snapshot()?, self.signer.verifying_key())?;
+        let facts = selection::config_facts(&self.pile.snapshot()?, signer.verifying_key())?;
         let mut written = 0;
         for root in roots {
             if selection::sync_selection(&facts, root) == Selection::Unset {
-                selection::write_sync_selection(&mut self.pile, self.config, &self.signer, root, true)?;
+                selection::write_sync_selection(&mut self.pile, self.config, &signer, root, true)?;
                 written += 1;
             }
         }
@@ -596,15 +641,42 @@ impl NodeStore {
 
     /// An explicit bundle action selects its newly requested roots AFTER the
     /// workspace commit. Failure does not roll back that earlier publication.
+    ///
+    /// On a switched node only an Unset root is selected: an explicit
+    /// Unselected in the keyed configuration is never overridden.
     fn select_requested_roots(&mut self, roots: impl IntoIterator<Item = CollectionHandle>) -> Result<()> {
         use triblespace::core::collection::selection::{self, Selection};
         for root in roots.into_iter().collect::<std::collections::BTreeSet<_>>() {
-            let facts = selection::config_facts(&self.pile.snapshot()?, self.signer.verifying_key())?;
-            if selection::sync_selection(&facts, root) != Selection::Selected {
-                selection::write_sync_selection(&mut self.pile, self.config, &self.signer, root, true)?;
+            let facts = self.writer.config_facts(&self.pile.snapshot()?)?;
+            let current = selection::sync_selection(&facts, root);
+            match &self.writer.clone() {
+                NodeWriter::Legacy(signer) => {
+                    if current != Selection::Selected {
+                        selection::write_sync_selection(&mut self.pile, self.config, signer, root, true)?;
+                    }
+                }
+                NodeWriter::Keyed(keyed) => {
+                    if current == Selection::Unset {
+                        self.require_config_write()?;
+                        selection::write_keyed_sync_selection(
+                            &mut self.pile, self.config, keyed.signer(), root, true,
+                        )
+                        .map_err(|error| anyhow::anyhow!("select {root:?} in the keyed configuration: {error:?}"))?;
+                    }
+                }
             }
         }
         self.pile.flush()?;
+        Ok(())
+    }
+
+    /// The keyed configuration's WRITE, decided for H before a core helper
+    /// appends a keyed register state (they append without deciding).
+    fn require_config_write(&mut self) -> Result<()> {
+        let snapshot = self.pile.snapshot()?;
+        if !self.writer.writes(&snapshot, self.config)? {
+            bail!("the node's typed key is not admitted to WRITE its keyed configuration; nothing was appended");
+        }
         Ok(())
     }
 
@@ -621,10 +693,23 @@ impl NodeStore {
             };
             SocketAddr::new(ip, socket.port())
         }).collect::<std::collections::BTreeSet<_>>();
-        let endpoint = self.signer.verifying_key();
-        let facts = selection::config_facts(&self.pile.snapshot()?, endpoint)?;
-        if selection::sync_addresses(&facts, endpoint) == addresses { return Ok(false); }
-        selection::write_sync_addresses(&mut self.pile, self.config, &self.signer, endpoint, addresses)?;
+        let facts = self.writer.config_facts(&self.pile.snapshot()?)?;
+        match self.writer.clone() {
+            NodeWriter::Legacy(signer) => {
+                let endpoint = signer.verifying_key();
+                if selection::sync_addresses(&facts, endpoint) == addresses { return Ok(false); }
+                selection::write_sync_addresses(&mut self.pile, self.config, &signer, endpoint, addresses)?;
+            }
+            // The keyed register is anchored by the endpoint's handle H.
+            NodeWriter::Keyed(keyed) => {
+                if selection::keyed_sync_addresses(&facts, keyed.handle()) == addresses { return Ok(false); }
+                self.require_config_write()?;
+                selection::write_keyed_sync_addresses(
+                    &mut self.pile, self.config, keyed.signer(), keyed.handle(), addresses,
+                )
+                .map_err(|error| anyhow::anyhow!("record sync addresses in the keyed configuration: {error:?}"))?;
+            }
+        }
         self.pile.flush()?;
         Ok(true)
     }
@@ -647,7 +732,7 @@ impl NodeStore {
             metadata::tag*: [descriptor::KIND_COLLECTION_DESCRIPTOR, workspace.anchor],
             descriptor::collection_name: format!("{} · erp", workspace.label),
             attrs::collection_role: role,
-            policy::resource_policy*: faculties::collection_names::private_policy(self.signer.verifying_key()).fragment(),
+            policy::resource_policy*: self.writer.private_bindings()?,
             descriptor::collection_representation*: <blobencodings::SimpleArchive as MetaDescribe>::describe(),
         })?;
         let root = collection.handle();
@@ -699,7 +784,7 @@ impl NodeStore {
         };
         fragment.blobs_mut().union(staging.blobs);
         let id = fragment.root().expect("workspace revision has a root");
-        self.pile.commit(self.config, &self.signer, fragment)?;
+        self.writer.commit(&mut self.pile, self.config, fragment)?;
         self.pile.flush()?;
         self.select_requested_roots(requested_roots).with_context(|| {
             format!("workspace {id:X} was published; native sync selection failed; reinspect before retrying")
@@ -726,7 +811,7 @@ impl NodeStore {
             attrs::enrolled: false, metadata::supersedes*: previous,
         };
         let id = fragment.root().expect("workspace withdrawal has a root");
-        self.pile.commit(self.config, &self.signer, fragment)?;
+        self.writer.commit(&mut self.pile, self.config, fragment)?;
         self.pile.flush()?;
         Ok(id)
     }
@@ -759,7 +844,7 @@ impl NodeStore {
             attrs::enrolled: false, metadata::supersedes: revision,
         };
         let id = fragment.root().expect("workspace withdrawal has a root");
-        self.pile.commit(self.config, &self.signer, fragment)?;
+        self.writer.commit(&mut self.pile, self.config, fragment)?;
         self.pile.flush()?;
         Ok(id)
     }

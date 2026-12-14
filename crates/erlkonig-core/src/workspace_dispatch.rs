@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use ed25519_dalek::VerifyingKey;
 use faculties::mcp::{self, Bytes, Faculty, Tool, catalog};
 use faculties::out::Out;
 use faculties::storage::Storage;
@@ -205,9 +204,9 @@ impl WorkspaceDispatch {
         // Even a tool without a storage entrypoint must not run under a
         // silently replaced binding. Storage repeats this at its own opening
         // boundary, so a replacement between these checks cannot retarget it.
-        let signer = triblespace::core::signing_key_file::load_existing(&self.node.content_key()?)
+        let signer = crate::node_keys::NodeWriter::load(&self.node.key)
             .context("load explicitly selected workspace signing identity")?;
-        if signer.verifying_key().to_bytes() != self.node.signer {
+        if signer.place().to_bytes() != self.node.signer {
             bail!("workspace signing identity changed; configure and select a new binding");
         }
         Ok(())
@@ -262,7 +261,7 @@ impl WorkspaceDispatch {
                     return Ok(storage.clone());
                 }
                 let mut built =
-                    Storage::shared(self.node.pile.clone(), Some(self.node.content_key()?));
+                    Storage::shared(self.node.pile.clone(), Some(self.node.storage_key()?));
                 if let Some(socket) = owner_socket {
                     built = built.with_owner_socket(socket.clone());
                 }
@@ -297,7 +296,11 @@ impl WorkspaceDispatch {
     }
 
     fn open(&self, workspace: Workspace) -> Result<Owner> {
-        let signer = VerifyingKey::from_bytes(&self.node.signer)
+        // The node identity this workspace's Storage is pinned to: the legacy
+        // key, or a switched node's typed key with its placement name.
+        let signer = self
+            .node
+            .node_id()
             .context("workspace has an invalid configured signing identity")?;
         // Clone the shared Storage with this workspace's exact frozen routes
         // and expected signer (preserving frozen-binding local entry/import
@@ -325,7 +328,7 @@ impl WorkspaceDispatch {
             }));
         }
         let mut config = catalog::Config::new(&self.node.pile);
-        config.key = Some(self.node.content_key()?);
+        config.key = Some(self.node.storage_key()?);
         Ok(Owner {
             binding: workspace,
             storage: storage.clone(),

@@ -42,7 +42,7 @@ fn append(node: &mut NodeStore, count: usize) {
 fn fd_reader_existing_owner_read_only_discovery_and_sparse_numeric_evidence() {
     let (dir, path, mut node) = fixture();
     append(&mut node, 1);
-    let signer = node.signer.verifying_key();
+    let signer = node.writer.place();
     let selected = node.metrics.handle();
     let before = std::fs::read(&path).unwrap();
     let files_before = std::fs::read_dir(dir.path()).unwrap().count();
@@ -78,7 +78,7 @@ fn fd_reader_existing_owner_read_only_discovery_and_sparse_numeric_evidence() {
 #[test]
 fn fd_reader_open_world_random_ids_plural_values_and_allowlist_only() {
     let (_dir, path, mut node) = fixture();
-    let signer = node.signer.verifying_key();
+    let signer = node.writer.place();
     let collector = genid();
     let subject = genid();
     let event = genid();
@@ -111,7 +111,7 @@ fn fd_reader_open_world_random_ids_plural_values_and_allowlist_only() {
         fragment += collector;
         fragment += subject;
     }
-    node.pile.commit(node.metrics, &node.signer, fragment).unwrap();
+    node.pile.commit(node.metrics, &node.writer.compat_signer().unwrap(), fragment).unwrap();
     node.pile.flush().unwrap();
     let report = read(&path, signer, Some(node.metrics.handle())).unwrap();
     assert!(!serde_json::to_string(&report).unwrap().contains("credential-canary"));
@@ -135,7 +135,7 @@ fn fd_reader_open_world_random_ids_plural_values_and_allowlist_only() {
 fn fd_reader_bounds_are_explicit_not_a_latest_event_claim() {
     let (_dir, path, mut node) = fixture();
     append(&mut node, LIMIT + 1);
-    let Report::Events { events, selection, .. } = read(&path, node.signer.verifying_key(), Some(node.metrics.handle())).unwrap() else { panic!() };
+    let Report::Events { events, selection, .. } = read(&path, node.writer.place(), Some(node.metrics.handle())).unwrap() else { panic!() };
     assert_eq!(events.values.len(), LIMIT);
     assert!(events.truncated);
     assert!(selection.contains("not latest"));
@@ -147,12 +147,12 @@ fn fd_reader_bounds_are_explicit_not_a_latest_event_claim() {
 #[test]
 fn fd_reader_empty_evidence_is_not_unavailable_foundations() {
     let (_dir, path, mut node) = fixture();
-    let signer = node.signer.verifying_key();
+    let signer = node.writer.place();
     let selected = node.metrics.handle();
     let Report::Events { events, .. } = read(&path, signer, Some(selected)).unwrap() else { panic!() };
     assert!(events.values.is_empty());
     let mut source = MemoryRepo::default();
-    let commit = source.commit(node.metrics, &node.signer,
+    let commit = source.commit(node.metrics, &node.writer.compat_signer().unwrap(),
         entity! { metadata::description: "private missing-payload canary" }).unwrap();
     node.pile.insert(CollectionRecord::Commit(commit)).unwrap();
     node.pile.flush().unwrap();

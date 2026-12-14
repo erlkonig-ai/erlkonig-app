@@ -390,7 +390,7 @@ impl ConfigMcp {
                 let _: Empty = mcp::decode_arguments(arguments)?;
                 let discovery = Discovery::from_snapshot(
                     view.observed.snapshot().clone(),
-                    node.signer.verifying_key(),
+                    node.writer.id(),
                 );
                 let (roots, unavailable) = discovery.roots()?;
                 let facts = view.facts()?;
@@ -412,7 +412,7 @@ impl ConfigMcp {
                 let id = if let Some(choices) = args.routes {
                     let discovery = Discovery::from_snapshot(
                         view.observed.snapshot().clone(),
-                        node.signer.verifying_key(),
+                        node.writer.id(),
                     );
                     let mut value = Workspace::new(args.label.trim());
                     value.routes = routes(&discovery, choices)?;
@@ -437,7 +437,7 @@ impl ConfigMcp {
                 if let Some(choices) = args.routes {
                     let discovery = Discovery::from_snapshot(
                         view.observed.snapshot().clone(),
-                        node.signer.verifying_key(),
+                        node.writer.id(),
                     );
                     value.routes = routes(&discovery, choices)?;
                 }
@@ -468,7 +468,7 @@ impl ConfigMcp {
                 json!({"workspace":args.workspace, "recipient":args.recipient,
                     "delegate":args.delegate, "status":if admitted { "admitted" } else { "pending" },
                     "collections":collections,
-                    "issuer_routing_hint":hex::encode(node.signer.verifying_key().to_bytes()),
+                    "issuer_routing_hint":hex::encode(node.writer.place().to_bytes()),
                     "publication":"local_native_grants", "sync_complete":false})
             }
             "config_list_pending_shares" => {

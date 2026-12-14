@@ -165,7 +165,8 @@ impl ViewerNode {
     ) -> Result<BTreeMap<Id, WorkspaceAccess>> {
         self.with_node(cancelled, |node| {
             let snapshot = node.pile.snapshot()?;
-            let subject = node.signer.verifying_key();
+            let writer = node.writer.clone();
+            let subject = writer.place();
             let observed = ObservedStore::with_tracker(snapshot, tracker.clone());
             tracker.lock().unwrap_or_else(|e| e.into_inner()).capability_proofs = true;
             let proofs: Vec<_> = observed
@@ -184,24 +185,46 @@ impl ViewerNode {
                         summary.unknown += 1;
                         continue;
                     };
-                    let read = collection_action_is_admitted_by_descriptor(
-                        &observed,
-                        *handle,
-                        &facts,
-                        None,
-                        ACTION_READ,
-                        subject,
-                        &proofs,
-                    );
-                    let write = collection_action_is_admitted_by_descriptor(
-                        &observed,
-                        *handle,
-                        &facts,
-                        None,
-                        ACTION_WRITE,
-                        subject,
-                        &proofs,
-                    );
+                    let (read, write) = match &writer {
+                        crate::node_keys::NodeWriter::Legacy(_) => (
+                            collection_action_is_admitted_by_descriptor(
+                                &observed,
+                                *handle,
+                                &facts,
+                                None,
+                                ACTION_READ,
+                                subject,
+                                &proofs,
+                            ),
+                            collection_action_is_admitted_by_descriptor(
+                                &observed,
+                                *handle,
+                                &facts,
+                                None,
+                                ACTION_WRITE,
+                                subject,
+                                &proofs,
+                            ),
+                        ),
+                        // A switched node: keyed READ/WRITE for H, a legacy
+                        // descriptor read as the retained key's public half.
+                        keyed => {
+                            let read = match keyed.reads(&observed, *handle, &proofs) {
+                                Ok(Some(true)) => QuorumOutcome::Met,
+                                Ok(Some(false)) => QuorumOutcome::Unmet,
+                                _ => QuorumOutcome::Undefined(Vec::new()),
+                            };
+                            let write = match triblespace::core::collection::Collection::open(&observed, *handle)
+                                .map_err(anyhow::Error::from)
+                                .and_then(|collection| keyed.writes(&observed, collection))
+                            {
+                                Ok(true) => QuorumOutcome::Met,
+                                Ok(false) => QuorumOutcome::Unmet,
+                                Err(_) => QuorumOutcome::Undefined(Vec::new()),
+                            };
+                            (read, write)
+                        }
+                    };
                     let mut coll_unknown = false;
                     match read {
                         QuorumOutcome::Met => summary.readable += 1,
@@ -236,7 +259,10 @@ impl ViewerNode {
             if current.as_ref() != Some(selected) { bail!("Workspace changed; choose it again."); }
             if self.is_stopping() || cancelled() { bail!("The viewer request was cancelled."); }
             let shared = node.pile.clone();
-            shared.with_pile(|pile| operation(pile, &node.signer))
+            // The viewer reads and writes Goals, which is not yet on the
+            // keyed writer: the compatibility signer (goal 5924d7ad).
+            let signer = node.writer.compat_signer()?;
+            shared.with_pile(|pile| operation(pile, &signer))
         })
     }
 
@@ -406,7 +432,7 @@ mod tests {
         let signer = init::prepare(&bootstrap).unwrap();
         let mut node = NodeStore::open(&bootstrap.pile, signer).unwrap();
 
-        let own_key = node.signer.verifying_key();
+        let own_key = node.writer.place();
         let other_key = SigningKey::from_bytes(&[7u8; 32]).verifying_key();
 
         // 1. Admitted RW collection (our own key is direct root).

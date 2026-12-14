@@ -337,7 +337,7 @@ fn hosted_session_catalog_matches_standalone_and_enforces_workspace_and_signer_b
 
         let mut guard = h.node.lock().unwrap();
         let store = guard.as_mut().unwrap();
-        let signer = store.signer.clone();
+        let signer = store.writer.compat_signer().unwrap();
         let config_root = faculties::collection_names::open(
             &mut store.pile,
             faculties::schemas::config::DEFAULT_SCOPE_ID,

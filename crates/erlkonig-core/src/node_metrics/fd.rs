@@ -60,10 +60,18 @@ impl NodeStore {
     /// leaves the caller's fixed batch queued, and never triggers FD capture.
     pub(crate) fn append_fd_events(&mut self, pending: &Batch) -> Result<()> {
         let mut batch = Fragment::empty();
-        let collector = entity! { health_record::attrs::endpoint: self.signer.verifying_key() };
+        let (legacy, keyed) = match self.writer.author() {
+            faculties::storage::Author::Legacy(key) => (Some(key), None),
+            faculties::storage::Author::Keyed(handle) => (None, Some(handle)),
+        };
+        let collector = entity! {
+            health_record::attrs::endpoint?: legacy,
+            health_record::attrs::endpoint_key?: keyed,
+        };
         let collector_id = collector.root().expect("collector root");
         let subject = entity! {
-            health_record::attrs::endpoint: self.signer.verifying_key(),
+            health_record::attrs::endpoint?: legacy,
+            health_record::attrs::endpoint_key?: keyed,
             health_record::attrs::node: collector_id,
             telemetry::attrs::worker: "native",
             telemetry::attrs::role: "fd-diagnostics",
@@ -142,8 +150,8 @@ impl NodeStore {
                 queue_capacity: CAPACITY as u128,
             };
         }
-        self.pile
-            .commit(self.metrics, &self.signer, batch)
+        self.writer
+            .commit(&mut self.pile, self.metrics, batch)
             .context("append bounded FD diagnostics to node metrics")?;
         self.pile
             .flush()

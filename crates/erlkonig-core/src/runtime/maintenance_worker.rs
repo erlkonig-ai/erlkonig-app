@@ -74,9 +74,131 @@ where
     })
 }
 
+/// One keyed upkeep pass's outcome on a switched node.
+#[derive(Default)]
+pub(super) struct KeyedPass {
+    pub(super) attached: usize,
+    /// Targets left without upkeep, each with its reason.
+    pub(super) not_maintained: Vec<String>,
+    pub(super) failures: Vec<String>,
+}
+
+/// A switched node's maintenance of `targets`: a keyed ATTACH by its typed
+/// key into each Succinct or Rank9 fact index, the only attachments its
+/// store believes. A root needs MERGE and a derived collection DERIVE, which
+/// have no keyed form; another attachment kind has no keyed upkeep here.
+/// Those are listed as not maintained, and nothing is signed with the
+/// retained Ed25519 key.
+///
+/// Each keyed ATTACH is one hop to `observer`, as the Driver reports its
+/// hops: activity, samples and failures follow the same path.
+pub(super) async fn keyed_pass(
+    store: &mut SharedPile,
+    signer: &triblespace::core::signing::Signer,
+    targets: &[CollectionHandle],
+    observer: &mut (dyn FnMut(Event) + Send),
+) -> Result<KeyedPass> {
+    use triblespace::core::blob::encodings::succinctarchive::{
+        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
+    };
+    use triblespace::core::collection::{Collection, descriptor};
+    use triblespace::core::metadata::MetaDescribe;
+    use triblespace::core::repo::BlobStoreGet;
+    use triblespace::core::trible::TribleSet;
+    let mut pass = KeyedPass::default();
+    for &target in targets {
+        let name = format!("blake3:{}", hex::encode(target.raw));
+        let snapshot = store.snapshot()?;
+        let facts: TribleSet = match snapshot.get(target) {
+            Ok(facts) => facts,
+            Err(error) => {
+                pass.failures.push(format!("{name}: descriptor unavailable: {error:?}"));
+                continue;
+            }
+        };
+        if descriptor::parents(&facts)?.is_empty() {
+            let why = if descriptor::source(&facts)?.is_some() {
+                "derived: DERIVE has no keyed form"
+            } else {
+                "root: MERGE has no keyed form"
+            };
+            pass.not_maintained.push(format!("{name} ({why})"));
+            continue;
+        }
+        let representation = descriptor::representation(&facts)?;
+        let fact_index = representation == <SuccinctArchiveBlob as MetaDescribe>::id()
+            || representation == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id();
+        if !fact_index {
+            pass.not_maintained
+                .push(format!("{name} (attachment kind {representation:X} has no keyed upkeep here)"));
+            continue;
+        }
+        observer(Event::HopStarted { collection: target });
+        let started = Instant::now();
+        let result = if representation == <SuccinctArchiveBlob as MetaDescribe>::id() {
+            match Collection::<SuccinctArchiveBlob>::open(&snapshot, target) {
+                Ok(attached) => {
+                    drop(snapshot);
+                    faculties::storage::seed_attached_keyed(store, attached, signer).await
+                }
+                Err(error) => Err(anyhow::anyhow!("open the attached collection: {error}")),
+            }
+        } else if representation == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id() {
+            match Collection::<Rank9AcceleratedSuccinctArchiveBlob>::open(&snapshot, target) {
+                Ok(attached) => {
+                    drop(snapshot);
+                    faculties::storage::seed_attached_keyed(store, attached, signer).await
+                }
+                Err(error) => Err(anyhow::anyhow!("open the attached collection: {error}")),
+            }
+        } else {
+            unreachable!("only fact indexes reach here")
+        };
+        let error = result.as_ref().err().map(|error| format!("{error:#}"));
+        observer(Event::HopFinished {
+            collection: target,
+            elapsed: started.elapsed(),
+            census: None,
+            publications: trible::maintenance::Publications {
+                attaches: u64::from(error.is_none()).into(),
+                ..Default::default()
+            },
+            error: error.clone(),
+        });
+        match error {
+            None => pass.attached += 1,
+            Some(error) => pass.failures.push(format!("{name}: {error}")),
+        }
+    }
+    Ok(pass)
+}
+
+/// Publish a keyed pass in status. Not maintained is not a failure; it is
+/// shown, so missing index coverage is explicit.
+/// Publication counts and hop failures reach status through the observer.
+pub(super) fn report_keyed_pass(pass: &KeyedPass, rule_roots: usize, status: &Arc<Mutex<Status>>) {
+    update(status, |s| {
+        s.not_maintained = pass.not_maintained.clone();
+        // Rule evaluation publishes conclusions with the legacy key; a
+        // switched node evaluates none until it is on the keyed writer.
+        s.rule_roots = 0;
+        s.rule_roots_skipped = if rule_roots == 0 {
+            Vec::new()
+        } else {
+            vec![format!(
+                "{rule_roots} routed rules roots: a switched node evaluates no rules until \
+                 the rule evaluator signs with its typed key"
+            )]
+        };
+        if !pass.failures.is_empty() {
+            s.node.problem = Some(format!("Maintenance: {}", pass.failures.join("; ")));
+        }
+    });
+}
+
 pub(super) fn run(
     mut store: SharedPile,
-    signer: &ed25519_dalek::SigningKey,
+    writer: &crate::node_keys::NodeWriter,
     mut targets: watch::Receiver<WorkerDemand>,
     wake: Arc<tokio::sync::Notify>,
     mut stop: WorkerStop,
@@ -96,6 +218,54 @@ pub(super) fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let signer = match writer {
+        crate::node_keys::NodeWriter::Legacy(signer) => signer,
+        crate::node_keys::NodeWriter::Keyed(keyed) => {
+            return pool.install(|| {
+                runtime.block_on(async {
+                    let mut observer = maintenance_observer(
+                        writer.place(),
+                        session,
+                        status,
+                        activity,
+                        metrics,
+                        diagnostics,
+                    );
+                    let stop_check = stop.clone();
+                    loop {
+                        if stop_check.is_stopping() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => break,
+                            result = async {
+                                let demand = targets.borrow_and_update().clone();
+                                store.refresh()?;
+                                let family = metrics_maintenance_targets(&store.snapshot()?, metrics_root)?;
+                                let pass = keyed_pass(
+                                    &mut store,
+                                    keyed.signer(),
+                                    &demand.maintenance,
+                                    &mut |event| observer(event, &family),
+                                )
+                                .await?;
+                                let rules = demand.rule_roots.as_ref().map_or(0, Vec::len);
+                                report_keyed_pass(&pass, rules, status);
+                                tokio::select! {
+                                    _ = targets.changed() => {},
+                                    _ = wake.notified() => {},
+                                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                                }
+                                Ok::<(), anyhow::Error>(())
+                            } => result?,
+                        }
+                    }
+                    Ok(())
+                })
+            });
+        }
+    };
     pool.install(|| {
         runtime.block_on(async {
             let mut driver = maintenance_driver([])?;

@@ -155,8 +155,17 @@ impl NodeStore {
         if workspace.routes.is_empty() {
             bail!("workspace has no collection routes to share");
         }
+        // A share is a legacy Ed25519 AUTH grant. A switched node signs
+        // nothing with that key: its grants are keyed proofs, not issued here.
+        let crate::node_keys::NodeWriter::Legacy(issuer) = self.writer.clone() else {
+            bail!(
+                "this node has switched to its typed key and issues no legacy Ed25519 grants; \
+                 grant its keyed collections with a keyed proof (`trible pile collection grant` \
+                 with the typed key)"
+            );
+        };
         let source = self.pile.snapshot()?;
-        let signer = self.signer.verifying_key();
+        let signer = issuer.verifying_key();
         let mut staging = MemoryRepo::default();
         let mut material = BTreeSet::new();
         let roots: BTreeSet<_> = workspace.routes.values().copied().collect();
@@ -195,7 +204,7 @@ impl NodeStore {
                 material.insert(handle.transmute());
                 let mut contributed = false;
                 if policies.iter().any(|policy| policy.has_root(signer)) {
-                    let proof = CapabilityProof::new((*root).into(), &self.signer, handle, subject);
+                    let proof = CapabilityProof::new((*root).into(), &issuer, handle, subject);
                     staging.insert_proof(proof)?;
                     contributed = true;
                 }
@@ -224,7 +233,7 @@ impl NodeStore {
                     for copied in transfer(&source, &mut staging, dependencies.iter().copied()) {
                         copied.context("load delegated grant definitions")?;
                     }
-                    let Ok(child) = parent.delegate(&self.signer, handle, subject) else {
+                    let Ok(child) = parent.delegate(&issuer, handle, subject) else {
                         continue;
                     };
                     let snapshot = staging.snapshot()?;

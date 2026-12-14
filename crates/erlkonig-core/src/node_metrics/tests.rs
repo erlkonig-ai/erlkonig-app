@@ -140,7 +140,7 @@ fn service_causes_and_cleanup_events_survive_reopen_independently() {
     let (_dir, path, signer, mut node) = scratch();
     let attempt = genid().id;
     let cause = ServiceEvent::now(
-        signer.verifying_key(),
+        faculties::storage::Author::Legacy(signer.verifying_key()),
         attempt,
         Duration::from_secs(8),
         ServicePhase::Stop,
@@ -148,7 +148,7 @@ fn service_causes_and_cleanup_events_survive_reopen_independently() {
     )
     .unwrap();
     let cleanup = ServiceEvent::now(
-        signer.verifying_key(),
+        faculties::storage::Author::Legacy(signer.verifying_key()),
         attempt,
         Duration::from_secs(13),
         ServicePhase::Cleanup,
@@ -286,7 +286,7 @@ fn service_events_do_not_change_sample_rates_or_configuration_observations() {
     assert_eq!(received.per_second, Some(20.0));
 
     node.append_service_events(&[ServiceEvent::now(
-        signer.verifying_key(),
+        faculties::storage::Author::Legacy(signer.verifying_key()),
         session,
         Duration::from_secs(111),
         ServicePhase::Session,

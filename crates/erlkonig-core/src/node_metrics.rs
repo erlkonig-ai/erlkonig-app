@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use ed25519_dalek::VerifyingKey;
 use hifitime::Epoch;
-use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+use triblespace::core::collection::CollectionSnapshotExt;
 use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
@@ -26,7 +26,8 @@ pub mod fd;
 /// Clone an existing event if retrying publication; do not regenerate its time.
 #[derive(Clone, Debug)]
 pub struct ServiceEvent {
-    endpoint: VerifyingKey,
+    /// The node the event happened on: its legacy key, or H once switched.
+    endpoint: faculties::storage::Author,
     attempt: Id,
     observed_at: Inline<inlineencodings::NsTAIInterval>,
     elapsed_ns: u128,
@@ -36,7 +37,7 @@ pub struct ServiceEvent {
 
 impl ServiceEvent {
     pub fn now(
-        endpoint: VerifyingKey,
+        endpoint: faculties::storage::Author,
         attempt: Id,
         elapsed: Duration,
         phase: ServicePhase,
@@ -130,6 +131,20 @@ pub fn now_tai_ns() -> Result<i128> {
         .total_nanoseconds())
 }
 
+/// A node by its endpoint: the legacy `endpoint` key, or a switched node's
+/// `endpoint_key` handle H. The two are never cast into each other.
+fn endpoint_parts(
+    endpoint: faculties::storage::Author,
+) -> (
+    Option<VerifyingKey>,
+    Option<triblespace::core::capability::keyed::Principal>,
+) {
+    match endpoint {
+        faculties::storage::Author::Legacy(key) => (Some(key), None),
+        faculties::storage::Author::Keyed(handle) => (None, Some(handle)),
+    }
+}
+
 impl NodeStore {
     /// Publish a transition's immutable events directly, without the periodic
     /// sample coalescer. Success means native commit and flush both succeeded.
@@ -142,12 +157,12 @@ impl NodeStore {
         }
         let mut batch = Fragment::empty();
         for event in events {
-            let collector = entity! {
-                health_record::attrs::endpoint: self.signer.verifying_key(),
-            };
+            let collector = self.collector();
             let collector_id = collector.root().expect("collector has a root");
+            let (legacy, keyed) = endpoint_parts(event.endpoint);
             let subject = entity! {
-                health_record::attrs::endpoint: event.endpoint,
+                health_record::attrs::endpoint?: legacy,
+                health_record::attrs::endpoint_key?: keyed,
                 health_record::attrs::node: collector_id,
                 telemetry::attrs::worker: "native",
                 telemetry::attrs::role: "services",
@@ -171,8 +186,8 @@ impl NodeStore {
             batch += subject;
             batch += occurrence;
         }
-        self.pile
-            .commit(self.metrics, &self.signer, batch)
+        self.writer
+            .commit(&mut self.pile, self.metrics, batch)
             .context("append service events to node metrics")?;
         self.pile
             .flush()
@@ -192,20 +207,20 @@ impl NodeStore {
                 (Some(_), None) => {
                     bail!("managed telemetry requires the measured worker signing identity")
                 }
-                (_, Some(endpoint)) => endpoint,
-                (None, None) => self.signer.verifying_key(),
+                (_, Some(endpoint)) => faculties::storage::Author::Legacy(endpoint),
+                (None, None) => self.writer.author(),
             };
             if sample.cpu_ns.is_some() && (sample.role != "process" || sample.managed.is_some()) {
                 bail!(
                     "process CPU must be reported in a process scope, not duplicated per managed pile"
                 );
             }
-            let collector = entity! {
-                health_record::attrs::endpoint: self.signer.verifying_key(),
-            };
+            let collector = self.collector();
             let collector_id = collector.root().expect("collector has a root");
+            let (legacy, keyed) = endpoint_parts(endpoint);
             let subject = entity! {
-                health_record::attrs::endpoint: endpoint,
+                health_record::attrs::endpoint?: legacy,
+                health_record::attrs::endpoint_key?: keyed,
                 health_record::attrs::node: collector_id,
                 telemetry::attrs::worker: sample.worker.as_str(),
                 telemetry::attrs::role: sample.role.as_str(),
@@ -229,9 +244,18 @@ impl NodeStore {
             batch += subject;
             batch += measurement;
         }
-        self.pile.commit(self.metrics, &self.signer, batch)?;
+        self.writer.commit(&mut self.pile, self.metrics, batch)?;
         self.pile.flush()?;
         Ok(())
+    }
+
+    /// This node as the collector of its observations.
+    fn collector(&self) -> Fragment {
+        let (legacy, keyed) = endpoint_parts(self.writer.author());
+        entity! {
+            health_record::attrs::endpoint?: legacy,
+            health_record::attrs::endpoint_key?: keyed,
+        }
     }
 
     pub fn metrics(&mut self, now_tai_ns: i128, max_age: Duration) -> Result<Vec<MetricReport>> {

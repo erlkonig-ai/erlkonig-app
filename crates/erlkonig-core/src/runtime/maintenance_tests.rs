@@ -1,5 +1,7 @@
 //! Real session regression with a slow synchronous maintenance hop. Only the
-//! clock cadence and first-hop release are injected; publication and Driver are real.
+//! clock cadence and first-hop release are injected; publication and upkeep
+//! are real. The session runs on a switched node, whose maintenance is the
+//! keyed ATTACH of its routed roots' fact indexes (no MERGE has a keyed form).
 use super::*;
 use std::sync::{
     OnceLock,
@@ -55,10 +57,13 @@ fn commits(node: &SharedNode, root: CollectionHandle) -> usize {
         let records = snapshot.select_records(&std::collections::BTreeSet::from([
             CollectionRecordSelector::Collection(root),
         ]))?;
+        // A switched node's own writes are keyed COMMITs.
+        use triblespace::core::repo::KeyedCommitRead;
         Ok(records
             .into_iter()
             .filter(|r| matches!(r, CollectionRecord::Commit(_)))
-            .count())
+            .count()
+            + snapshot.keyed_commits(root)?.len())
     })
     .unwrap()
 }
@@ -83,26 +88,24 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
     let bootstrap = crate::config::Bootstrap::new(dir.path());
     let signer = init::prepare(&bootstrap).unwrap();
     // Maintenance runs inside the /38 sync session, which starts only on a
-    // switched key layout; the retained key keeps signing content.
+    // switched key layout; the node then writes as its typed key.
     crate::node_keys::switched_fixture(&bootstrap.key);
     let binding = NodeBinding {
         pile: bootstrap.pile.clone(),
         key: bootstrap.key.clone(),
         signer: signer.verifying_key().to_bytes(),
     };
-    let mut store = NodeStore::open(&bootstrap.pile, signer.clone()).unwrap();
-    let policy = faculties::collection_names::private_policy(signer.verifying_key());
-    let health = store
-        .pile
-        .collection("health fixture", policy.clone())
+    let mut store = NodeStore::open_node(&bootstrap.pile, &bootstrap.key).unwrap();
+    let writer = store.writer.clone();
+    let health = writer
+        .private_collection(&mut store.pile, "health fixture")
         .unwrap();
     let view = store.config().unwrap();
     store
         .set_health_destination(&view, Some(health.handle()))
         .unwrap();
-    let telemetry = store
-        .pile
-        .collection("telemetry fixture", policy.clone())
+    let telemetry = writer
+        .private_collection(&mut store.pile, "telemetry fixture")
         .unwrap();
     let view = store.config().unwrap();
     store
@@ -115,21 +118,30 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
         )
         .unwrap();
     let mut roots = Vec::new();
+    // The hops a switched node runs: each root's Succinct and Rank9 index.
+    let mut indexes = Vec::new();
     for i in 0..3 {
-        let root = store
-            .pile
-            .collection(&format!("slow fixture {i}"), policy.clone())
+        let root = writer
+            .private_collection(&mut store.pile, &format!("slow fixture {i}"))
             .unwrap();
         for j in 0..16 {
-            store
-                .pile
+            writer
                 .commit(
+                    &mut store.pile,
                     root,
-                    &signer,
                     entity! { metadata::name: format!("{i}:{j}") },
                 )
                 .unwrap();
         }
+        let succinct = store
+            .pile
+            .attach(root, triblespace::core::collection::succinctarchive_union::simple_to_succinct())
+            .unwrap();
+        let rank9 = store
+            .pile
+            .attach(root, triblespace::core::collection::succinctarchive_union::raw_to_rank9(succinct))
+            .unwrap();
+        indexes.extend([succinct.handle(), rank9.handle()]);
         roots.push(root.handle());
     }
     // These are actual used routes, so the fixture also survives narrowing
@@ -176,7 +188,7 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
     hooks().lock().unwrap().insert(
         signer.verifying_key().to_bytes(),
         Arc::new(move |event| match event {
-            Event::HopStarted { collection } if roots.contains(collection) => {
+            Event::HopStarted { collection } if indexes.contains(collection) => {
                 if !slow_discovery && a.fetch_add(1, Ordering::SeqCst) == 0 {
                     assert!(
                         !matches!(
@@ -192,10 +204,10 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
                 publications,
                 error,
                 ..
-            } if roots.contains(collection) => {
+            } if indexes.contains(collection) => {
                 assert!(error.is_none(), "{error:?}");
                 b.fetch_add(1, Ordering::SeqCst);
-                c.fetch_add(publications.merges as usize, Ordering::SeqCst);
+                c.fetch_add(publications.attaches as usize, Ordering::SeqCst);
             }
             _ => {}
         }),
@@ -208,7 +220,7 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
     let observed = node.clone();
     let state2 = state.clone();
     let work = activity.clone();
-    let key = signer.clone();
+    let key = writer.clone();
     let identity = dir.path().join("endpoint.lock");
     let worker = thread::spawn(move || {
         node_session(
@@ -226,7 +238,7 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
             &work,
             &metrics,
             None,
-            Attempt::new(key.verifying_key()),
+            Attempt::new(key.author()),
             &mut false,
         )
     });
@@ -312,8 +324,8 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
         .unwrap()
         .remove(&signer.verifying_key().to_bytes());
     node.lock().unwrap().take().unwrap().close().unwrap();
-    // Reopen after both handles closed; the persisted merge records remain usable.
-    NodeStore::open(&bootstrap.pile, signer.clone())
+    // Reopen after both handles closed; the persisted keyed records remain usable.
+    NodeStore::open_node(&bootstrap.pile, &bootstrap.key)
         .unwrap()
         .close()
         .unwrap();
@@ -360,7 +372,7 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
         assert!(completed.load(Ordering::SeqCst) >= 3);
         assert!(
             publications.load(Ordering::SeqCst) >= 3,
-            "real Driver merges must complete"
+            "real keyed ATTACHes must complete"
         );
     }
     assert_eq!(activity.count(), 0, "all activity guards released on join");

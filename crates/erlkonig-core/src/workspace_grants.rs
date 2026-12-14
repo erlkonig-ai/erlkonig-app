@@ -229,7 +229,9 @@ impl NodeStore {
         &mut self,
         expected: &ConfigView,
     ) -> Result<(Vec<GrantedCollection>, usize)> {
-        let me = self.signer.verifying_key();
+        // Legacy grants name the legacy key: on a switched node its retained
+        // public half, the historical subject. Reading them signs nothing.
+        let me = self.writer.place();
         let mut local_routes: BTreeMap<CollectionHandle, Vec<LocalRoute>> = BTreeMap::new();
         for revision in expected.workspace_ids()? {
             if let Ok(Some(workspace)) = expected.workspace(revision) {

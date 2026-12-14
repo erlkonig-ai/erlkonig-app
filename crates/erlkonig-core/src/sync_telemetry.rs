@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use faculties::schemas::config::config;
 use std::collections::BTreeSet;
 use triblespace::core::{
-    collection::{CollectionHandle, CollectionStoreExt},
+    collection::CollectionHandle,
     metadata,
     repo::StorageFlush,
 };
@@ -69,7 +69,7 @@ impl NodeStore {
             bail!("node configuration changed since inspection");
         }
         if let Some(target) = target {
-            Publisher::open(&mut self.pile, &self.signer, target.root, &target.worker)?;
+            open_publisher(self, target)?;
         }
         if expected
             .sync_telemetry()
@@ -78,9 +78,9 @@ impl NodeStore {
             return Ok(());
         }
         let previous = reporting_revisions(&expected.facts()?, SYNC_TELEMETRY);
-        self.pile.commit(
+        self.writer.commit(
+            &mut self.pile,
             self.config,
-            &self.signer,
             entity! {
                 config::anchor: SYNC_TELEMETRY,
                 config::selects?: target.map(|target| target.root),
@@ -91,6 +91,20 @@ impl NodeStore {
         self.pile.flush()?;
         Ok(())
     }
+}
+
+/// A producer signing as the node: the legacy key, or on a switched node a
+/// keyed producer whose subjects name H and whose WRITE is decided keyed.
+fn open_publisher(node: &mut NodeStore, target: &Destination) -> Result<Publisher> {
+    Ok(match &node.writer {
+        crate::node_keys::NodeWriter::Legacy(signer) => {
+            Publisher::open(&mut node.pile, signer, target.root, &target.worker)?
+        }
+        crate::node_keys::NodeWriter::Keyed(keyed) => {
+            let signer = keyed.signer().clone();
+            Publisher::open_keyed(&mut node.pile, signer, target.root, &target.worker)?
+        }
+    })
 }
 
 /// Preserve counters only within the same configured destination and worker.
@@ -112,14 +126,10 @@ impl Reporter {
         };
         let publisher = match previous {
             Some((old, publisher)) if old == target => {
-                report_destination(
-                    view.observed.snapshot(),
-                    target.root,
-                    node.signer.verifying_key(),
-                )?;
+                report_destination(view.observed.snapshot(), target.root, &node.writer)?;
                 publisher
             }
-            _ => Publisher::open(&mut node.pile, &node.signer, target.root, &target.worker)?,
+            _ => open_publisher(node, &target)?,
         };
         let result = publisher.publish(&mut node.pile, health);
         self.active = Some((target, publisher));

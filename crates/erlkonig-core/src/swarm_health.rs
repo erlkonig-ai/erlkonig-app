@@ -5,7 +5,7 @@ use faculties::schemas::config::config;
 use std::collections::BTreeSet;
 use triblespace::core::{
     clock::{epoch_now, mono_now},
-    collection::{CollectionHandle, CollectionStoreExt},
+    collection::CollectionHandle,
     metadata,
     repo::StorageFlush,
 };
@@ -52,19 +52,15 @@ impl NodeStore {
             bail!("node configuration changed since inspection");
         }
         if let Some(handle) = root {
-            report_destination(
-                expected.observed.snapshot(),
-                handle,
-                self.signer.verifying_key(),
-            )?;
+            report_destination(expected.observed.snapshot(), handle, &self.writer)?;
         }
         if expected.health_destination().is_ok_and(|current| current == root) {
             return Ok(());
         }
         let previous = reporting_revisions(&expected.facts()?, HEALTH_REPORTING);
-        self.pile.commit(
+        self.writer.commit(
+            &mut self.pile,
             self.config,
-            &self.signer,
             entity! {
                 config::anchor: HEALTH_REPORTING,
                 config::selects?: root,
@@ -93,15 +89,19 @@ impl Reporter {
             self.active = None;
             return Ok(());
         };
-        let signer = node.signer.verifying_key();
-        let collection = report_destination(view.observed.snapshot(), root, signer)?;
+        let collection = report_destination(view.observed.snapshot(), root, &node.writer)?;
         // Restore the updated recorder only after successful publication. A
         // failed write must never seed the next sample's recovery episode.
         let previous = self.active.take().filter(|(old, _)| *old == root);
         let fresh = previous.is_none();
+        // The observer is the node's identity: its legacy key, or H on a
+        // switched node (`endpoint_key`), never the retained key.
         let mut recorder = previous
             .map(|(_, recorder)| recorder)
-            .unwrap_or_else(|| Recorder::new(signer));
+            .unwrap_or_else(|| match &node.writer {
+                crate::node_keys::NodeWriter::Legacy(key) => Recorder::new(key.verifying_key()),
+                crate::node_keys::NodeWriter::Keyed(keyed) => Recorder::new_keyed(keyed.handle()),
+            });
         let mut report = match health {
             Some(health) => recorder.record_measurements(
                 epoch_now(),
@@ -121,7 +121,7 @@ impl Reporter {
         if fresh {
             report += health_record::vocabulary();
         }
-        node.pile.commit(collection, &node.signer, report)?;
+        node.writer.commit(&mut node.pile, collection, report)?;
         node.pile.flush()?;
         self.active = Some((root, recorder));
         Ok(())

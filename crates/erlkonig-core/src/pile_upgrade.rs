@@ -340,9 +340,10 @@ fn publish_locator(
 pub(crate) fn prepare(
     layout: &Layout,
     binding: NodeBinding,
-    signer: &SigningKey,
+    writer: impl Into<crate::node_keys::NodeWriter>,
     control: &StartupControl,
 ) -> Result<NodeBinding> {
+    let writer = &writer.into();
     control.progress("Inspecting local storage…")?;
     let original_locator = locator_bytes(layout)?;
     if layout.uses_locator() {
@@ -372,6 +373,13 @@ pub(crate) fn prepare(
             "This pile contains a storage format this Erlkonig cannot convert. Keep the original pile and use a release that understands that format before reopening Erlkonig. No replacement was activated."
         );
     }
+    // A conversion re-signs records with the legacy Ed25519 key. A switched
+    // node signs nothing with it, so it refuses before asking.
+    let crate::node_keys::NodeWriter::Legacy(signer) = writer else {
+        bail!(
+            "This pile needs a storage conversion, which re-signs records with the legacy Ed25519 key; this node has switched to its typed key and signs nothing with that key. Convert the pile with the release it was written by before the key switch. No replacement was activated."
+        );
+    };
     ensure!(
         layout.uses_locator(),
         "this explicitly fixed pile needs an upgrade; bind it through the application node locator before starting, so a validated replacement can be activated without overwriting the source"
