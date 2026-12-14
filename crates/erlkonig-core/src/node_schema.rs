@@ -53,4 +53,8 @@ attributes! {
     /// or a selection; readers without it fall back to the descriptor name.
     /// Minted with `trible genid` on 2026-10-13.
     "DDE29291E38207495A90FE4FF1204DB4" as collection_role: inlineencodings::GenId;
+    /// In a switched node's keyed configuration: the legacy configuration
+    /// the cutover projected it from. For people to follow; no reader needs
+    /// it. Minted with `trible genid` on 2026-12-14.
+    "9F5D17C9754E218A9A3B1FE3907B7B4A" as projected_from_config: inlineencodings::Handle<blobencodings::SimpleArchive>;
 }

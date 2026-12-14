@@ -2,6 +2,7 @@
 
 mod active_work;
 pub mod config;
+pub mod config_projection;
 mod config_mcp;
 pub mod credentials;
 mod fd_diagnostics;
