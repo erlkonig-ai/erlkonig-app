@@ -32,19 +32,34 @@ fn scope(name: &str) -> Result<String> {
     Ok(format!("{}.scope", unit_for(name)))
 }
 
-/// The two names share the existing Faculty launch lock. An old user service
-/// and a hosted scope must both be idle before the node offers a launch.
+/// The two names share the existing Faculty launch lock. On Linux, an old
+/// user service and a hosted scope must both be idle before the node offers a
+/// launch; on non-Linux Unix (macOS), there is no systemd service layer and
+/// cross-process ownership is enforced by the flock lease in `claim`.
 fn vacant(spawn: &Spawn, name: &str) -> Result<bool> {
     let scope = scope(name)?;
-    let state = spawn.unit_state(&unit_for(name))?;
-    if matches!(state.trim(), "inactive" | "failed") {
-        return scope_idle(&scope);
+    #[cfg(target_os = "linux")]
+    {
+        let state = spawn.unit_state(&unit_for(name))?;
+        if matches!(state.trim(), "inactive" | "failed") {
+            return scope_idle(&scope);
+        }
+        ensure!(
+            faculties::spawn::operations::is_running(&state),
+            "unexpected legacy provider state for {name}: {state:?}"
+        );
+        Ok(false)
     }
-    ensure!(
-        faculties::spawn::operations::is_running(&state),
-        "unexpected legacy provider state for {name}: {state:?}"
-    );
-    Ok(false)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = spawn;
+        scope_idle(&scope)
+    }
+}
+
+pub(super) struct RealiseOutcome {
+    pub(super) realised: Realised,
+    pub(super) lost_run: Option<Id>,
 }
 
 /// Only process handles, cancellation and pending end observations live
@@ -300,14 +315,17 @@ impl Children {
         host: HostKey,
         placement: &Placement,
         request: RealiseRequest,
-    ) -> Result<Realised> {
+    ) -> Result<RealiseOutcome> {
         let launch = &provision.launch;
         let unit = scope(&request.name)?;
         let in_use = || {
-            Ok(Realised::Refused(Refusal::AlreadyRunning {
-                unit: unit.clone(),
-                state: "in use".to_owned(),
-            }))
+            Ok(RealiseOutcome {
+                realised: Realised::Refused(Refusal::AlreadyRunning {
+                    unit: unit.clone(),
+                    state: "in use".to_owned(),
+                }),
+                lost_run: None,
+            })
         };
         if self.busy(&request.name) {
             return in_use();
@@ -353,7 +371,10 @@ impl Children {
             Commit::Refused(refusal @ Refusal::AlreadyRealised { .. }) => {
                 let view = spawn.show(&placement.name)?;
                 let Some(previous) = view.runs.last() else {
-                    return Ok(Realised::Refused(refusal));
+                    return Ok(RealiseOutcome {
+                        realised: Realised::Refused(refusal),
+                        lost_run: None,
+                    });
                 };
                 if previous.parent_owned && previous.parent_host == [host] && !previous.ended() {
                     // A second node may have committed after our startup scan.
@@ -361,7 +382,14 @@ impl Children {
                     self.recovered = false;
                 }
                 if !previous.parent_owned || next_context_due(&view, previous.id, host).is_err() {
-                    return Ok(Realised::Refused(refusal));
+                    let lost_run = (placement.pending.is_none()
+                        && previous.ended()
+                        && previous.result.iter().any(|res| res == "lost"))
+                    .then_some(previous.id);
+                    return Ok(RealiseOutcome {
+                        realised: Realised::Refused(refusal),
+                        lost_run,
+                    });
                 }
                 spawn.commit(&LaunchRequest::Next {
                     name: placement.name.clone(),
@@ -372,9 +400,17 @@ impl Children {
         };
         let mut launched = match committed {
             Commit::Committed(launched) => launched,
-            Commit::Refused(refusal) => return Ok(Realised::Refused(refusal)),
+            Commit::Refused(refusal) => {
+                return Ok(RealiseOutcome {
+                    realised: Realised::Refused(refusal),
+                    lost_run: None,
+                });
+            }
             Commit::AlreadyStarted(run) => {
-                return Ok(Realised::Refused(Refusal::AlreadyRealised { run }));
+                return Ok(RealiseOutcome {
+                    realised: Realised::Refused(Refusal::AlreadyRealised { run }),
+                    lost_run: None,
+                });
             }
         };
         let run = launched.run;
@@ -448,7 +484,10 @@ impl Children {
                     child: Child::Running(worker),
                     _owner: owner,
                 });
-                Ok(Realised::Started(launched))
+                Ok(RealiseOutcome {
+                    realised: Realised::Started(launched),
+                    lost_run: None,
+                })
             }
             Err(error) => {
                 // Guard the commit-to-start gap: revoke before recording NotStarted
@@ -499,8 +538,14 @@ fn start_provider(
             .current_dir(&spec.workdir)
             .env_clear()
             .env("HOME", &launch.real_home);
-        // The resource scope's user-manager connection is transport state.
-        for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        // Preserve Linux user-manager transport vars and macOS temp/user vars.
+        #[cfg(target_os = "linux")]
+        let inherited = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+        #[cfg(target_os = "macos")]
+        let inherited = ["TMPDIR", "USER", "LOGNAME"];
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let inherited: [&str; 0] = [];
+        for name in inherited {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }

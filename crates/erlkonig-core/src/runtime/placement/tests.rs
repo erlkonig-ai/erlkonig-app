@@ -32,10 +32,10 @@ const PUBLISHER: &str = "Fixture publisher";
 
 #[cfg(feature = "embedded-drive")]
 mod embedded_residents;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod incomplete_read;
 mod recurring;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod workspace_drain;
 
 #[test]
@@ -61,7 +61,7 @@ fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() ->
     std::fs::remove_file(&alias)?;
     symlink(temp.path().join("different-generation"), &alias)?;
     assert_eq!(Path::new(&provision.launch.spawn), generation.join("zooid"));
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     assert_eq!(provision.hosted_launch(None)?.spawn, provision.launch.spawn);
     assert_eq!(provision.launch.faculties, generation.join("faculties"));
     assert_eq!(
@@ -72,7 +72,7 @@ fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() ->
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn each_hosted_launch_pins_the_current_zooid_for_its_hook_and_shim() -> Result<()> {
     use std::os::unix::fs::{PermissionsExt, symlink};

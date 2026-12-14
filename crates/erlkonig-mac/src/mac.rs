@@ -5,7 +5,6 @@ use crate::crown_display::DisplayCrown;
 use crate::login_menu::LoginMenu;
 use erlkonig_app::app::{App, Login, Shell};
 use erlkonig_app::crown::WorkActivity;
-use erlkonig_core::paths::{self, Layout};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSAlertFirstButtonReturn, NSApplication, NSScreen, NSWorkspace};
 use objc2_foundation::{NSBundle, NSSize, NSString, NSURL};
@@ -239,7 +238,7 @@ impl ApplicationHandler<UserEvent> for Mac {
     }
 }
 
-pub fn main() {
+pub fn main(startup: erlkonig_app::gui_startup::GuiStartup) {
     let mtm = MainThreadMarker::new().expect("Erlkonig starts on the main thread");
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .with_activation_policy(ActivationPolicy::Accessory)
@@ -267,9 +266,11 @@ pub fn main() {
         crown: None,
         wake_proxy,
     };
-    let layout = Layout::application(paths::default_data_dir().expect("data directory"))
-        .expect("node bootstrap location");
-    let mut mac = Mac(App::new(shell, layout, terminate));
+    let mut app = App::new(shell, startup.layout, terminate);
+    if let Some(executor) = startup.executor {
+        app = app.with_placement_executor(executor);
+    }
+    let mut mac = Mac(app);
     if let Err(error) = event_loop.run_app(&mut mac) {
         eprintln!("Erlkonig: {error}");
     }
