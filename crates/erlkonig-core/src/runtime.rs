@@ -52,8 +52,8 @@ pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliver
 mod workspace_upkeep;
 mod wemm_upkeep;
 pub use wemm_upkeep::WemmUpkeepConfig;
-mod discord_supervisor;
-pub use discord_supervisor::{DiscordLiveConfig, run_command as run_discord_live_command};
+mod discord_live;
+pub use discord_live::{DiscordLiveConfig, run_command as run_discord_live_command};
 mod shared_pile;
 mod maintenance_worker;
 mod discovery;
@@ -295,37 +295,9 @@ impl Runtime {
             let channel = faculties::mcp::delivery::Delivery::new(
                 authority.clone(), layout.dir.join("delivery-ledger"),
             );
-            let discord_node = node.clone();
-            let discord_storage = shared_storage.clone();
-            let discord_signer = signer.verifying_key();
             config = config
                 .with_delivery(channel.clone())
-                .with_scoped_auth(hosted_mcp.clone())
-                .with_discord_live(Arc::new(move |frame| {
-                    faculties::discord::live_bridge::handle_frame(
-                        |workspace_hex| {
-                            let ws_id = Id::from_hex(workspace_hex).with_context(|| {
-                                format!("invalid workspace revision ID {workspace_hex:?}")
-                            })?;
-                            let workspace = with_node(&discord_node, |node| {
-                                node.config()?
-                                    .workspace(ws_id)?
-                                    .with_context(|| format!("workspace {ws_id:X} is unavailable"))
-                            })?;
-                            let pinned = discord_storage.clone().with_workspace(
-                                faculties::workspace::Workspace {
-                                    id: workspace.id,
-                                    anchor: workspace.anchor,
-                                    label: workspace.label,
-                                    routes: workspace.routes,
-                                },
-                                discord_signer,
-                            );
-                            Ok(faculties::discord::Discord::with_storage(pinned))
-                        },
-                        frame,
-                    )
-                }));
+                .with_scoped_auth(hosted_mcp.clone());
             config.body_timeout = Duration::from_secs(5);
             let endpoint = http::Endpoint::bind(config)
                 .context("cannot open the local authenticated MCP service")?;
@@ -413,22 +385,30 @@ impl Runtime {
             let error = crate::node_store::with_close_error(error, shared_closed);
             return Err(crate::node_store::with_close_error(error, pile_closed));
         }
-        let discord_live = control.discord_live();
-        if let Some(config) = &discord_live {
-            if let Err(error) = config.validate() {
-                let closed = node
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .map_or(Ok(()), NodeStore::close);
-                let shared_closed = shared_storage.close();
-                drop((authority, channel, hosted_mcp, endpoint));
-                let pile_closed = shared_pile.close().context("close node pile");
-                let error = crate::node_store::with_close_error(error, closed);
-                let error = crate::node_store::with_close_error(error, shared_closed);
-                return Err(crate::node_store::with_close_error(error, pile_closed));
-            }
-        }
+        let prepared_discord_live = match control.discord_live() {
+            Some(config) => match discord_live::prepare_session(
+                &config,
+                &node,
+                &shared_storage,
+                signer.verifying_key(),
+            ) {
+                Ok(live) => Some((config, live)),
+                Err(error) => {
+                    let closed = node
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .map_or(Ok(()), NodeStore::close);
+                    let shared_closed = shared_storage.close();
+                    drop((authority, channel, hosted_mcp, endpoint));
+                    let pile_closed = shared_pile.close().context("close node pile");
+                    let error = crate::node_store::with_close_error(error, closed);
+                    let error = crate::node_store::with_close_error(error, shared_closed);
+                    return Err(crate::node_store::with_close_error(error, pile_closed));
+                }
+            },
+            None => None,
+        };
         let (stop, _) = watch::channel(false);
         let placement_executor = control.placement_executor();
         let (placement_drain, mut placement_drain_rx) = match &placement_executor {
@@ -489,7 +469,6 @@ impl Runtime {
         let tool_gate = app.tool_gate.clone();
         let mcp_url = app.status().mcp_url.context("local MCP address")?;
         let hosted_mcp_url = mcp_url.clone();
-        let discord_mcp_url = mcp_url.clone();
         let hosted_storage = shared_storage.clone();
         let hosted_authority = hosted_mcp.clone();
         app.workers.push(
@@ -550,13 +529,17 @@ impl Runtime {
             "erlkonig-endpoint-{}.lock",
             hex::encode(binding.signer)
         ));
-        if let Some(discord_cfg) = discord_live {
+        if let Some((discord_cfg, initial_live)) = prepared_discord_live {
             let discord_stop = app.stop.subscribe();
             let discord_status = app.status.clone();
-            app.workers.push(discord_supervisor::spawn(
+            let discord_node = app.node.clone();
+            let discord_storage = app.shared_storage.clone();
+            app.workers.push(discord_live::spawn(
                 discord_cfg,
-                discord_mcp_url,
-                layout.dir.clone(),
+                initial_live,
+                discord_node,
+                discord_storage,
+                signer.verifying_key(),
                 discord_stop,
                 discord_status,
             )?);
@@ -2972,13 +2955,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn runtime_discord_live_bridge_shares_single_pile_fd_and_serves_intake_and_say() {
+    fn runtime_in_process_discord_live_shares_single_pile_fd_and_removes_http_bridge() {
+        use crate::pile_upgrade::StartupControl;
         use faculties::discord::{
-            live_bridge::{LiveDiscord, OwnerDiscordClient},
-            say::SayQueue,
-            Presence, PresenceChange, SayOutcome, Sentence, Utterance,
+            say::SayQueue, Presence, PresenceChange, SayOutcome, Sentence, Utterance,
         };
         use faculties::voice::options::SpeechOptions;
+        use std::net::TcpListener;
         use std::num::NonZeroU64;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2994,66 +2977,80 @@ mod tests {
         })
         .unwrap();
         let view = node.config().unwrap();
-        let ws = node.create_workspace(&view, "Discord Bridge").unwrap();
+        let ws = node.create_workspace(&view, "Discord In-Process").unwrap();
+        let workspace = node.config().unwrap().workspace(ws).unwrap().unwrap();
         node.close().unwrap();
 
-        let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
-        wait_for(&app, |s| s.node.services == ServiceState::Running && s.mcp_url.is_some());
+        // Store the bot credential strictly inside the workspace's Secrets/Discord collections.
+        let base_storage = faculties::storage::Storage::new(
+            layout.default_pile(),
+            Some(layout.default_key()),
+        );
+        let routed = base_storage.with_collections(workspace.routes.clone());
+        let secret = faculties::secrets::Secrets::with_storage(routed.clone())
+            .add("bot", b"synthetic-in-process-bot-token")
+            .unwrap();
+        faculties::discord::Discord::with_storage(routed)
+            .auth_set(secret)
+            .unwrap();
+
+        // Hold an inert local loopback TCP listener so the gateway connects locally
+        // (zero external internet traffic) and cleanly unwinds on Runtime::finish().
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let accept_thread = std::thread::spawn(move || {
+            use std::io::Read;
+            let _ = listener.set_nonblocking(false);
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 64];
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+            }
+        });
+
+        let cfg_path = dir.path().join("discord-live.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "workspace": format!("{ws:X}"),
+                "state_dir": dir.path().join("discord-state"),
+                "intake_channels": ["200000000000000201"],
+                "intake_dms": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let discord_cfg = DiscordLiveConfig::from_json_file(&cfg_path)
+            .unwrap()
+            .with_gateway_url(format!("ws://{mock_addr}/"));
+        let control = StartupControl::new(false).with_discord_live(discord_cfg);
+
+        let mut app = Runtime::start_controlled(&layout, &control).unwrap();
+        wait_for(&app, |s| {
+            s.node.services == ServiceState::Running
+                && s.mcp_url.is_some()
+                && s.discord_live_running
+        });
         let url = app.status().mcp_url.unwrap();
 
-        let client = OwnerDiscordClient::connect(&url, &layout.dir, format!("{ws:X}")).unwrap();
-        client.preflight_write().unwrap();
-        client.record_bot_account("100000000000000001").unwrap();
-        client
-            .observe_utterance(
-                &Utterance {
-                    channel: 200000000000000201,
-                    user: 300000000000000301,
-                    start_ms: 1_765_000_000_000,
-                    transcript: "hello through owner".into(),
-                    wav: vec![0x52, 0x49, 0x46, 0x46, 9, 8, 7, 6],
-                    attachment: None,
-                },
-                10,
-            )
+        // Verify the removed /internal/discord-live HTTP bridge is genuinely gone (404).
+        let token = std::fs::read_to_string(layout.dir.join("mcp.token"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("{url}internal/discord-live"))
+            .bearer_auth(&token)
+            .body(vec![0u8; 4])
+            .send()
             .unwrap();
-        client
-            .observe_sentence(
-                &Sentence {
-                    channel: 200000000000000201,
-                    user: 300000000000000301,
-                    start_ms: 1_765_000_000_000,
-                    heard_ms: 1_765_000_001_000,
-                    text: "hello".into(),
-                },
-                10,
-            )
-            .unwrap();
-        client
-            .observe_presence(
-                &PresenceChange {
-                    channel: 200000000000000201,
-                    user: 300000000000000301,
-                    name: Some("JP".into()),
-                    presence: Presence::Joined,
-                    seen_ms: 1_765_000_002_000,
-                },
-                10,
-            )
-            .unwrap();
-
-        let channel_id = NonZeroU64::new(200000000000000201).unwrap();
-        let mut queue = SayQueue::new(
-            LiveDiscord::Owner(client.clone()),
-            channel_id,
-            faculties::discord::moment(faculties::clock::now().unwrap()),
+        assert_eq!(
+            resp.status().as_u16(),
+            404,
+            "removed /internal/discord-live route must return 404"
         );
-        assert!(queue.next().unwrap().is_none());
-        assert!(queue.next().unwrap().is_none());
 
-        // Publish a say request via the owner's own workspace storage and watch
-        // the remote SayQueue pick it up and settle it.
-        let workspace = app.config().unwrap().workspace(ws).unwrap().unwrap();
+        // Exercise direct in-process Discord intake + SayQueue on the owner's shared_storage.
         let signer_pk = ed25519_dalek::VerifyingKey::from_bytes(&app.binding.signer).unwrap();
         let owner_discord = faculties::discord::Discord::with_storage(
             app.shared_storage.clone().with_workspace(
@@ -3066,18 +3063,65 @@ mod tests {
                 signer_pk,
             ),
         );
+        owner_discord.preflight_write().unwrap();
+        owner_discord.record_bot_account("100000000000000001").unwrap();
+        owner_discord
+            .observe_utterance(
+                &Utterance {
+                    channel: 200000000000000201,
+                    user: 300000000000000301,
+                    start_ms: 1_765_000_000_000,
+                    transcript: "hello in-process".into(),
+                    wav: vec![0x52, 0x49, 0x46, 0x46, 9, 8, 7, 6],
+                    attachment: None,
+                },
+                10,
+            )
+            .unwrap();
+        owner_discord
+            .observe_sentence(
+                &Sentence {
+                    channel: 200000000000000201,
+                    user: 300000000000000301,
+                    start_ms: 1_765_000_000_000,
+                    heard_ms: 1_765_000_001_000,
+                    text: "hello".into(),
+                },
+                10,
+            )
+            .unwrap();
+        owner_discord
+            .observe_presence(
+                &PresenceChange {
+                    channel: 200000000000000201,
+                    user: 300000000000000301,
+                    name: Some("Alice".into()),
+                    presence: Presence::Joined,
+                    seen_ms: 1_765_000_002_000,
+                },
+                10,
+            )
+            .unwrap();
+
+        let channel_id = NonZeroU64::new(200000000000000201).unwrap();
+        let mut queue = SayQueue::new(
+            owner_discord.clone(),
+            channel_id,
+            faculties::discord::moment(faculties::clock::now().unwrap()),
+        );
+        assert!(queue.next().unwrap().is_none());
         let say_id = owner_discord
             .request_speech(
                 Some("200000000000000300"),
                 &channel_id.to_string(),
-                "bridge speech",
+                "in-process speech",
                 &SpeechOptions::default(),
-                Some("sol"),
+                Some("host"),
             )
             .unwrap();
         let next = queue.next().unwrap().expect("expected queued say request");
         assert_eq!(next.request, say_id);
-        assert_eq!(next.text, "bridge speech");
+        assert_eq!(next.text, "in-process speech");
         queue.record(next.request, SayOutcome::Started).unwrap();
         queue.record(next.request, SayOutcome::Played).unwrap();
         assert!(queue.next().unwrap().is_none());
@@ -3096,11 +3140,12 @@ mod tests {
         assert_eq!(
             open_fds.len(),
             1,
-            "expected exactly 1 open FD to {} with live Discord bridge active; got {open_fds:?}",
+            "expected exactly 1 open FD to {} with in-process Discord live active; got {open_fds:?}",
             canonical_pile.display()
         );
 
         app.finish().unwrap();
+        let _ = accept_thread.join();
     }
 
     #[cfg(unix)]

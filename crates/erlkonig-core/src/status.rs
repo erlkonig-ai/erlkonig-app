@@ -106,13 +106,13 @@ pub struct Status {
     /// Service-event persistence is separate from periodic counter samples.
     /// A successful sample must not erase a lost failure diagnostic.
     pub service_events_problem: Option<String>,
-    /// True while the owner-supervised `erlkonig discord-live` child is running.
+    /// True while the in-process Discord live worker is running.
     #[serde(default)]
     pub discord_live_running: bool,
-    /// Number of unexpected exits/restarts of the supervised `discord-live` child.
+    /// Number of unexpected stops/restarts of the in-process Discord live worker.
     #[serde(default)]
     pub discord_live_restarts: u64,
-    /// Latest failure/restart diagnostic from the supervised `discord-live` child.
+    /// Latest failure/restart diagnostic from the in-process Discord live worker.
     #[serde(default)]
     pub discord_live_problem: Option<String>,
 }
