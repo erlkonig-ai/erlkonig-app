@@ -2919,8 +2919,17 @@ mod tests {
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
         let signer = init::prepare(&layout.bootstrap()).unwrap();
-        crate::node_keys::switched_fixture(&layout.default_key());
+        // Discord is not on the keyed writer yet: it signs with the retained
+        // key through the compatibility path, so its bundle is the legacy one
+        // the node made before its switch. After the switch the node's keyed
+        // configuration enrolls that bundle, as the cutover's projection would.
         let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let view = node.config().unwrap();
+        let legacy = node.create_workspace(&view, "Discord Bridge").unwrap();
+        let bundle = node.config().unwrap().workspace(legacy).unwrap().unwrap();
+        node.close().unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings {
             mcp_port: 0,
@@ -2928,8 +2937,10 @@ mod tests {
             maintenance_enabled: true,
         })
         .unwrap();
+        let mut enrolled = crate::workspace::Workspace::new(&bundle.label);
+        enrolled.routes = bundle.routes;
         let view = node.config().unwrap();
-        let ws = node.create_workspace(&view, "Discord Bridge").unwrap();
+        let ws = node.put_workspace(&view, &enrolled).unwrap();
         node.close().unwrap();
 
         let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
@@ -2989,7 +3000,7 @@ mod tests {
         // Publish a say request via the owner's own workspace storage and watch
         // the remote SayQueue pick it up and settle it.
         let workspace = app.config().unwrap().workspace(ws).unwrap().unwrap();
-        let signer_pk = ed25519_dalek::VerifyingKey::from_bytes(&app.binding.signer).unwrap();
+        let signer_pk = app.binding.node_id().unwrap();
         let owner_discord = faculties::discord::Discord::with_storage(
             app.shared_storage.clone().with_workspace(
                 faculties::workspace::Workspace {
