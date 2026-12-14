@@ -31,6 +31,10 @@ fn run() -> Result<bool> {
         erlkonig_core::transport::stdio_command(&argv.collect::<Vec<_>>()).map_err(anyhow::Error::msg)?;
         return Ok(true);
     }
+    if argv.peek().is_some_and(|arg| arg == "cutover") {
+        // An operator command on a stopped node: no owner, URL or service.
+        return erlkonig_core::config_projection::command(&argv.skip(1).collect::<Vec<_>>());
+    }
     if argv.peek().is_some_and(|arg| arg == "delivery-bind") {
         erlkonig_core::runtime::bind_delivery_command(&argv.skip(1).collect::<Vec<_>>())?;
         return Ok(true);

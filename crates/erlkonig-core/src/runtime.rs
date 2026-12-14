@@ -68,7 +68,7 @@ pub use placement::PlacementExecutor;
 pub use placement::embedded::{ResidentModel, ResidentSessions, ResidentStop};
 
 pub(crate) type SharedNode = Arc<Mutex<Option<NodeStore>>>;
-type ResourceCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+pub(crate) type ResourceCheck = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 pub struct Runtime {
     binding: NodeBinding,
@@ -154,7 +154,7 @@ impl Runtime {
         Self::start_with_guard(layout, Arc::new(crate::resource_guard::sample))
     }
 
-    fn start_with_guard(layout: &Layout, guard: ResourceCheck) -> Result<Self> {
+    pub(crate) fn start_with_guard(layout: &Layout, guard: ResourceCheck) -> Result<Self> {
         Self::start_controlled_with_guard(layout, &crate::pile_upgrade::StartupControl::new(false), guard)
     }
 

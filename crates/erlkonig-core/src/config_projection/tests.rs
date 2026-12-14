@@ -1,0 +1,778 @@
+//! The cutover's config projection on scratch layouts with throwaway keys.
+use super::*;
+use crate::paths::Layout;
+use crate::runtime::Runtime;
+use crate::workspace::Workspace;
+use ed25519_dalek::SigningKey;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use triblespace::core::collection::successor::keyed_private_handle;
+use triblespace::core::signing::Signer;
+use triblespace::core::signing_key_file::{self, LoadedKey};
+
+const FILES: Id = faculties::schemas::files::DEFAULT_SCOPE_ID;
+const MEMORY: Id = faculties::schemas::memory::DEFAULT_SCOPE_ID;
+const MESSAGE: Id = faculties::schemas::message::DEFAULT_SCOPE_ID;
+const COMPASS: Id = faculties::schemas::compass::DEFAULT_SCOPE_ID;
+
+/// A legacy node with everything its configuration can hold, through the
+/// finished switch (state 5) with throwaway keys.
+struct Fixture {
+    dir: tempfile::TempDir,
+    layout: Layout,
+    legacy: SigningKey,
+    typed: Signer,
+    /// A full bundle from `create_workspace`: every route selected, then
+    /// its files route explicitly unselected.
+    alpha: Workspace,
+    /// Two routes, never selected: both Unset.
+    beta: Workspace,
+    health: CollectionHandle,
+    telemetry: CollectionHandle,
+    direct: CollectionHandle,
+    /// Selected, routed nowhere.
+    selected_only: CollectionHandle,
+    /// Explicitly unselected, routed nowhere, with no successor.
+    dropped: CollectionHandle,
+}
+
+impl Fixture {
+    fn pile(&self) -> PathBuf {
+        self.layout.default_pile()
+    }
+
+    fn key(&self) -> PathBuf {
+        self.layout.default_key()
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        std::fs::read(self.pile()).unwrap()
+    }
+
+    /// Change the legacy configuration as the retained key, as the old
+    /// build would have before C2.
+    fn legacy_node(&self) -> NodeStore {
+        NodeStore::open(&self.pile(), self.legacy.clone()).unwrap()
+    }
+
+    fn files(&self) -> CollectionHandle {
+        self.alpha.routes[&FILES]
+    }
+
+    /// Every legacy collection the configuration names, except `dropped`.
+    fn named(&self) -> Vec<CollectionHandle> {
+        let mut all: Vec<_> = self.alpha.routes.values().copied().collect();
+        all.extend(self.beta.routes.values().copied());
+        all.extend([self.health, self.telemetry, self.direct, self.selected_only]);
+        all
+    }
+
+    fn successor(&self, legacy: CollectionHandle) -> CollectionHandle {
+        let snapshot = read_only_snapshot_as(
+            &self.pile(),
+            faculties::storage::Host::Switched {
+                place: self.legacy.verifying_key(),
+                handle: self.typed.public_key().get_handle(),
+            },
+        )
+        .unwrap();
+        handle_of(
+            &successor_descriptor(&snapshot, legacy, &[self.typed.public_key()], 1)
+                .unwrap()
+                .1,
+        )
+    }
+
+    /// The manifest the coordinator would freeze for this node, minus
+    /// `omit`: every successor private to H, minted here.
+    fn manifest(&self, omit: &[CollectionHandle]) -> Manifest {
+        let collections = self
+            .named()
+            .into_iter()
+            .filter(|legacy| !omit.contains(legacy))
+            .map(|legacy| ManifestCollection {
+                legacy: hex_handle(legacy),
+                successor: hex_handle(self.successor(legacy)),
+                mint: Some(MintSpec {
+                    roots: vec!["self".into()],
+                    threshold: 1,
+                }),
+                adopt: true,
+            })
+            .collect();
+        let mut selected: Vec<_> = self
+            .alpha
+            .routes
+            .values()
+            .copied()
+            .filter(|root| *root != self.files())
+            .collect();
+        selected.push(self.selected_only);
+        let unit = self.dir.path().join("erlkonig-owner.service");
+        std::fs::write(
+            &unit,
+            format!(
+                "[Service]\nExecStart=/usr/bin/erlkonig serve --data-dir /scratch \
+                 --zooid-workspace {:X} --zooid-provider claude --zooid-workdir /scratch\n",
+                self.alpha.id
+            ),
+        )
+        .unwrap();
+        let mini = self.dir.path().join("mini.json");
+        std::fs::write(
+            &mini,
+            serde_json::to_vec(&serde_json::json!({
+                "workspace": format!("{:x}", self.alpha.id),
+                "model_collection": hex::encode(self.alpha.routes[&MEMORY].raw),
+                "model_pile": "/scratch/model.pile",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        Manifest {
+            host: Some("scratch".into()),
+            legacy_public: hex::encode(self.legacy.verifying_key().to_bytes()),
+            typed_handle: hex::encode(self.typed.public_key().get_handle().raw),
+            collections,
+            expected_selections: selected
+                .into_iter()
+                .filter(|legacy| !omit.contains(legacy))
+                .map(|legacy| hex_handle(self.successor(legacy)))
+                .collect(),
+            consumers: vec![
+                Consumer {
+                    name: "owner unit".into(),
+                    kind: "zooid-workspace".into(),
+                    revision: format!("{:X}", self.alpha.id),
+                    path: Some(unit),
+                },
+                Consumer {
+                    name: "mini provision".into(),
+                    kind: "local-mind".into(),
+                    revision: format!("{:X}", self.alpha.id),
+                    path: Some(mini),
+                },
+            ],
+        }
+    }
+
+    fn project(&self, manifest: &Manifest, mint: bool, apply: bool) -> Result<(String, bool)> {
+        project(
+            &self.pile(),
+            &self.key(),
+            Some(self.legacy.verifying_key().to_bytes()),
+            manifest,
+            mint,
+            apply,
+        )
+    }
+}
+
+fn scratch_settings() -> NodeSettings {
+    NodeSettings {
+        mcp_port: 0,
+        sync_enabled: false,
+        maintenance_enabled: false,
+    }
+}
+
+/// An unswitched legacy node, its configuration written by the old build.
+fn unswitched() -> Fixture {
+    use triblespace_net::telemetry::attrs::worker;
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir(&layout.dir).unwrap();
+    let legacy = crate::init::prepare(&layout.bootstrap()).unwrap();
+    let mut node = NodeStore::open(&layout.default_pile(), legacy.clone()).unwrap();
+    let view = node.config().unwrap();
+    node.put_settings(&view, &scratch_settings()).unwrap();
+    let view = node.config().unwrap();
+    let alpha = node.create_workspace(&view, "alpha").unwrap();
+    let alpha = node.config().unwrap().workspace(alpha).unwrap().unwrap();
+    selection::write_sync_selection(
+        &mut node.pile,
+        node.config,
+        &legacy,
+        alpha.routes[&FILES],
+        false,
+    )
+    .unwrap();
+    let writer = node.writer.clone();
+    let mut private = |name: &str| {
+        writer
+            .private_collection(&mut node.pile, name)
+            .unwrap()
+            .handle()
+    };
+    let (beta_memory, beta_message) = (private("beta memory"), private("beta message"));
+    let (health, telemetry, direct) = (private("health"), private("telemetry"), private("direct"));
+    let (selected_only, dropped) = (private("selected only"), private("dropped"));
+    let mut beta = Workspace::new("beta");
+    beta.routes
+        .extend([(MEMORY, beta_memory), (MESSAGE, beta_message)]);
+    let mut routes = Fragment::empty();
+    for (role, root) in &beta.routes {
+        routes += entity! { config::anchor: *role, config::selects: *root };
+    }
+    let revision = entity! {
+        metadata::tag: attrs::WORKSPACE, config::anchor: beta.anchor,
+        attrs::enrolled: true, metadata::name: beta.label.clone(),
+        attrs::workspace_route*: routes,
+    };
+    beta.id = revision.root().unwrap();
+    let config = node.config;
+    for fragment in [
+        revision,
+        entity! { config::anchor: attrs::SYNC_TELEMETRY, config::selects: telemetry, worker: "sky-sync" },
+        entity! { config::anchor: COMPASS, config::selects: direct },
+    ] {
+        writer.commit(&mut node.pile, config, fragment).unwrap();
+    }
+    let view = node.config().unwrap();
+    node.set_health_destination(&view, Some(health)).unwrap();
+    selection::write_sync_selection(&mut node.pile, config, &legacy, selected_only, true).unwrap();
+    selection::write_sync_selection(&mut node.pile, config, &legacy, dropped, false).unwrap();
+    node.record_sync_addresses(&["127.0.0.1:4100".parse().unwrap()])
+        .unwrap();
+    node.pile.flush().unwrap();
+    node.close().unwrap();
+    Fixture {
+        typed: Signer::ml_dsa_44_from_seed(&[0; 32]).unwrap(),
+        dir,
+        layout,
+        legacy,
+        alpha,
+        beta,
+        health,
+        telemetry,
+        direct,
+        selected_only,
+        dropped,
+    }
+}
+
+/// [`unswitched`] through the finished switch.
+fn fixture() -> Fixture {
+    let mut fixture = unswitched();
+    crate::node_keys::switched_fixture(&fixture.key());
+    let LoadedKey::Typed(typed) = signing_key_file::load_any(&fixture.key()).unwrap() else {
+        panic!("the switch leaves a typed self.key");
+    };
+    fixture.typed = typed;
+    fixture
+}
+
+fn keyed_facts(fixture: &Fixture) -> (NodeStore, TribleSet) {
+    let mut node = NodeStore::open_node(&fixture.pile(), &fixture.key()).unwrap();
+    let facts = node
+        .writer
+        .config_facts(&node.pile.snapshot().unwrap())
+        .unwrap();
+    (node, facts)
+}
+
+fn legacy_facts(fixture: &Fixture) -> TribleSet {
+    let snapshot =
+        crate::node_store::read_only_snapshot(&fixture.pile(), fixture.legacy.verifying_key())
+            .unwrap();
+    selection::config_facts(&snapshot, fixture.legacy.verifying_key()).unwrap()
+}
+
+/// The full projection round-trips into the keyed configuration: selections
+/// in all three states, two workspaces with their routes, the pinned
+/// consumers, settings, both destinations and a direct route. A cold reopen
+/// resolves the same workspaces through the successors, and the controller's
+/// actual polls leave an enrolled Unset root Unset and an explicit
+/// Unselected unselected.
+#[test]
+fn a_full_projection_round_trips_into_the_keyed_config() {
+    let f = fixture();
+    let manifest = f.manifest(&[]);
+    let legacy_before = legacy_facts(&f);
+    let (report, passed) = f.project(&manifest, true, true).unwrap();
+    println!("{report}");
+    assert!(passed, "{report}");
+    assert!(
+        report.contains("verified: a cold re-read plans nothing new"),
+        "{report}"
+    );
+    let dropped = format!(
+        "{} -> (no successor)  nothing (explicitly unselected, no successor: not carried)",
+        hex_handle(f.dropped)
+    );
+    assert!(report.contains(&dropped), "{report}");
+    assert_eq!(
+        legacy_facts(&f),
+        legacy_before,
+        "the legacy configuration stays as it was"
+    );
+
+    let check = |f: &Fixture| {
+        let (mut node, facts) = keyed_facts(f);
+        let view = node.config().unwrap();
+        let s = |legacy| selection::sync_selection(&facts, f.successor(legacy));
+        for root in f.alpha.routes.values().filter(|root| **root != f.files()) {
+            assert_eq!(s(*root), Selection::Selected);
+        }
+        assert_eq!(
+            s(f.files()),
+            Selection::Unselected,
+            "an explicit Unselected stays"
+        );
+        for root in f.beta.routes.values() {
+            assert_eq!(
+                s(*root),
+                Selection::Unset,
+                "an enrolled Unset root stays Unset"
+            );
+        }
+        assert_eq!(s(f.selected_only), Selection::Selected);
+        assert_eq!(s(f.health), Selection::Unset);
+        for legacy in f.named() {
+            assert_eq!(
+                selection::sync_selection(&facts, legacy),
+                Selection::Unset,
+                "no legacy handle is selected"
+            );
+        }
+        // Workspaces: same anchors and labels, successor routes, new revisions.
+        let ids = view.workspace_ids().unwrap();
+        assert_eq!(ids.len(), 2);
+        let snapshot = node.pile.snapshot().unwrap();
+        for legacy in [&f.alpha, &f.beta] {
+            let projected = ids
+                .iter()
+                .map(|id| view.workspace(*id).unwrap().unwrap())
+                .find(|w| w.anchor == legacy.anchor)
+                .unwrap();
+            assert_eq!(projected.label, legacy.label);
+            assert_ne!(projected.id, legacy.id);
+            let routes: BTreeMap<_, _> = legacy
+                .routes
+                .iter()
+                .map(|(role, root)| (*role, f.successor(*root)))
+                .collect();
+            assert_eq!(projected.routes, routes);
+            // A faculty resolving the exact revision sees the same routes.
+            let resolved = faculties::workspace::resolve_in_config(
+                &snapshot,
+                node.config.handle(),
+                projected.id,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(resolved.routes, routes);
+            assert_eq!(resolved.label, legacy.label);
+        }
+        assert_eq!(view.settings().unwrap(), scratch_settings());
+        assert_eq!(
+            view.health_destination().unwrap(),
+            Some(f.successor(f.health))
+        );
+        assert_eq!(
+            view.sync_telemetry().unwrap(),
+            Some(crate::sync_telemetry::Destination {
+                root: f.successor(f.telemetry),
+                worker: "sky-sync".into()
+            })
+        );
+        assert_eq!(
+            direct_routes(&facts).get(&COMPASS),
+            Some(&BTreeSet::from([f.successor(f.direct)]))
+        );
+        let old = faculties::config::handle(f.legacy.verifying_key());
+        assert!(exists!(
+            pattern!(&facts, [{ _?e @ attrs::projected_from_config: old }])
+        ));
+        assert!(
+            find!(e: Id, pattern!(&facts, [{ ?e @ selection::sync_endpoint: _?endpoint }]))
+                .next()
+                .is_none()
+                && find!(e: Id, pattern!(&facts, [{ ?e @ selection::sync_address: _?address }]))
+                    .next()
+                    .is_none(),
+            "address registers are not carried"
+        );
+        node.close().unwrap();
+    };
+    check(&f);
+
+    // The controller's actual polls on two cold starts change none of it.
+    for _ in 0..2 {
+        let mut app = Runtime::start_with_guard(&f.layout, Arc::new(|| Ok(()))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while app.status().config_generation < 1 {
+            assert!(Instant::now() < deadline, "the controller never polled");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        app.finish().unwrap();
+        check(&f);
+    }
+}
+
+#[test]
+fn the_dry_run_writes_nothing() {
+    let f = fixture();
+    let before = f.bytes();
+    let (report, passed) = f.project(&f.manifest(&[]), true, false).unwrap();
+    println!("{report}");
+    assert!(passed, "{report}");
+    assert!(report.contains("dry run: nothing was written"), "{report}");
+    assert!(!report.contains("would write: 0 "), "{report}");
+    assert_eq!(f.bytes(), before, "the dry run wrote nothing");
+}
+
+#[test]
+fn a_second_apply_appends_nothing() {
+    let f = fixture();
+    let manifest = f.manifest(&[]);
+    assert!(f.project(&manifest, true, true).unwrap().1);
+    let after = f.bytes();
+    let (report, passed) = f.project(&manifest, true, true).unwrap();
+    assert!(passed, "{report}");
+    assert!(
+        report.contains("would write: 0 configuration states in 0 keyed commit; 0 descriptors"),
+        "{report}"
+    );
+    assert_eq!(f.bytes(), after, "a second apply appended nothing");
+}
+
+/// Each stop condition stops before any write: the pile's bytes are equal.
+#[test]
+fn each_stop_condition_stops_before_any_write() {
+    type Case = (&'static str, fn(&Fixture) -> (Manifest, bool), &'static str);
+    fn with(f: &Fixture, change: impl FnOnce(&mut NodeStore)) {
+        let mut node = f.legacy_node();
+        change(&mut node);
+        node.pile.flush().unwrap();
+        node.close().unwrap();
+    }
+    let cases: [Case; 12] = [
+        (
+            "a conflicted selection",
+            |f| {
+                with(f, |node| {
+                    let config = node.config;
+                    node.writer.commit(&mut node.pile, config, entity! { &genid() @
+                    selection::sync_collection: f.selected_only, selection::sync_selected: false,
+                }).unwrap();
+                });
+                (f.manifest(&[]), true)
+            },
+            "is Conflicted",
+        ),
+        (
+            "a selected collection without a successor",
+            |f| (f.manifest(&[f.selected_only]), true),
+            "is selected and has no successor",
+        ),
+        (
+            "a routed Unset collection without a successor",
+            |f| (f.manifest(&[f.beta.routes[&MESSAGE]]), true),
+            "is routed as message in workspace \"beta\"",
+        ),
+        (
+            "an unselected routed collection without a successor",
+            |f| (f.manifest(&[f.files()]), true),
+            "is routed as files",
+        ),
+        (
+            "a pinned health destination without a successor",
+            |f| (f.manifest(&[f.health]), true),
+            "is the health destination and has no successor",
+        ),
+        (
+            "a pinned direct route without a successor",
+            |f| (f.manifest(&[f.direct]), true),
+            "is selected by the direct route compass",
+        ),
+        (
+            "a successor neither resident nor minted",
+            |f| (f.manifest(&[]), false),
+            "is not resident",
+        ),
+        (
+            "a mint spec describing another successor",
+            |f| {
+                let mut manifest = f.manifest(&[]);
+                let other = keyed_private_handle("another", &f.typed.public_key()).unwrap();
+                let row = manifest
+                    .collections
+                    .iter_mut()
+                    .find(|row| row.legacy == hex_handle(f.selected_only))
+                    .unwrap();
+                row.successor = hex_handle(other);
+                manifest
+                    .expected_selections
+                    .retain(|s| *s != hex_handle(f.successor(f.selected_only)));
+                manifest.expected_selections.push(hex_handle(other));
+                (manifest, true)
+            },
+            "describes",
+        ),
+        (
+            "an unexpectedly empty expected list",
+            |f| {
+                let mut manifest = f.manifest(&[]);
+                manifest.expected_selections.clear();
+                (manifest, true)
+            },
+            "differ from the manifest's expected list",
+        ),
+        (
+            "a consumer pinning a revision that is not current",
+            |f| {
+                let mut manifest = f.manifest(&[]);
+                manifest.consumers[0].revision = format!("{:X}", genid().id);
+                (manifest, true)
+            },
+            "which is not a current workspace revision",
+        ),
+        (
+            "a consumer file pinning an undeclared revision",
+            |f| {
+                let mut manifest = f.manifest(&[]);
+                manifest.consumers[0].revision = format!("{:X}", f.beta.id);
+                (manifest, true)
+            },
+            "does not name",
+        ),
+        (
+            "conflicting health destinations",
+            |f| {
+                with(f, |node| {
+                    let config = node.config;
+                    node.writer.commit(&mut node.pile, config, entity! {
+                    config::anchor: attrs::HEALTH_REPORTING, config::selects: f.telemetry,
+                }).unwrap();
+                });
+                (f.manifest(&[]), true)
+            },
+            "conflicting node health destinations",
+        ),
+    ];
+    for (name, case, expected) in cases {
+        let f = fixture();
+        let (manifest, mint) = case(&f);
+        let before = f.bytes();
+        let (report, passed) = f.project(&manifest, mint, true).unwrap();
+        assert!(!passed, "{name}: {report}");
+        assert!(
+            report.contains(expected),
+            "{name}: expected {expected:?} in\n{report}"
+        );
+        assert!(report.contains("nothing was written"), "{name}: {report}");
+        assert_eq!(
+            f.bytes(),
+            before,
+            "{name}: the pile is byte for byte unchanged"
+        );
+    }
+
+    // A legacy configuration that is not there at all.
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir(&layout.dir).unwrap();
+    let legacy = crate::init::prepare(&layout.bootstrap()).unwrap();
+    crate::node_keys::switched_fixture(&layout.default_key());
+    let LoadedKey::Typed(typed) = signing_key_file::load_any(&layout.default_key()).unwrap() else {
+        panic!("typed");
+    };
+    let manifest = Manifest {
+        host: None,
+        legacy_public: hex::encode(legacy.verifying_key().to_bytes()),
+        typed_handle: hex::encode(typed.public_key().get_handle().raw),
+        collections: Vec::new(),
+        expected_selections: Vec::new(),
+        consumers: Vec::new(),
+    };
+    let before = std::fs::read(layout.default_pile()).unwrap();
+    let (report, passed) = project(
+        &layout.default_pile(),
+        &layout.default_key(),
+        None,
+        &manifest,
+        true,
+        true,
+    )
+    .unwrap();
+    assert!(!passed && report.contains("unexpectedly empty"), "{report}");
+    assert_eq!(std::fs::read(layout.default_pile()).unwrap(), before);
+}
+
+/// An unswitched layout, both interrupted states, and a manifest naming
+/// another identity are refused before anything is read or written.
+#[test]
+fn an_unswitched_or_interrupted_key_layout_is_refused() {
+    use triblespace::core::signing::SCHEME_ML_DSA_44;
+    use triblespace::core::signing_key_file::switch::{NEXT_NAME, RETIRED_NAME};
+    let f = unswitched();
+    let manifest = f.manifest(&[]);
+    let before = f.bytes();
+    let refused = format!("{:#}", f.project(&manifest, true, true).unwrap_err());
+    assert!(refused.contains("unswitched legacy key"), "{refused}");
+    // State 1: the new key prepared beside the old one.
+    let next = f.key().with_file_name(NEXT_NAME);
+    signing_key_file::init_typed(&next, SCHEME_ML_DSA_44).unwrap();
+    let refused = format!("{:#}", f.project(&manifest, true, true).unwrap_err());
+    assert!(refused.contains("unfinished"), "{refused}");
+    // State 3: the old key moved aside, the new one not yet in place.
+    std::fs::rename(f.key(), f.key().with_file_name(RETIRED_NAME)).unwrap();
+    let refused = format!("{:#}", f.project(&manifest, true, true).unwrap_err());
+    assert!(refused.contains("unfinished"), "{refused}");
+    assert_eq!(f.bytes(), before);
+
+    // A finished switch whose manifest names another typed key.
+    let f = fixture();
+    let mut manifest = f.manifest(&[]);
+    manifest.typed_handle = hex::encode([7; 32]);
+    let before = f.bytes();
+    let refused = format!("{:#}", f.project(&manifest, true, true).unwrap_err());
+    assert!(refused.contains("the manifest names H"), "{refused}");
+    assert_eq!(f.bytes(), before);
+}
+
+/// The minted successor of a plain private legacy descriptor, with this
+/// node's key as its only root, is exactly the keyed private descriptor.
+#[test]
+fn a_minted_successor_of_a_private_descriptor_is_the_keyed_private_descriptor() {
+    let f = fixture();
+    assert_eq!(
+        f.successor(f.selected_only),
+        keyed_private_handle("selected only", &f.typed.public_key()).unwrap()
+    );
+    // A bundle collection keeps its name, bundle tag and role.
+    let snapshot =
+        crate::node_store::read_only_snapshot(&f.pile(), f.legacy.verifying_key()).unwrap();
+    let (name, minted) =
+        successor_descriptor(&snapshot, f.files(), &[f.typed.public_key()], 1).unwrap();
+    assert_eq!(name, "alpha · files");
+    let facts = minted.facts();
+    assert!(exists!(
+        pattern!(facts, [{ _?d @ metadata::tag: f.alpha.anchor, attrs::collection_role: FILES }])
+    ));
+    assert_eq!(
+        ml_dsa_44_quorum_roots(facts),
+        BTreeSet::from([f.typed.public_key().get_handle()])
+    );
+}
+
+/// The minted successors admit the adoption the report prints: the exact
+/// printed `trible pile collection adopt`, dry run then `--apply`, carries
+/// legacy content into its minted successor as H's keyed claims, readable
+/// through the successor on the switched node.
+#[test]
+fn the_printed_adoption_carries_legacy_content_into_a_minted_successor() {
+    use clap::Parser;
+    use trible::cli::pile::collection::{Command, run};
+    let f = fixture();
+    let mut node = f.legacy_node();
+    let collection = node
+        .writer
+        .private_collection(&mut node.pile, "selected only")
+        .unwrap();
+    assert_eq!(collection.handle(), f.selected_only);
+    node.writer
+        .commit(
+            &mut node.pile,
+            collection,
+            entity! { metadata::name: "carried by adoption" },
+        )
+        .unwrap();
+    node.pile.flush().unwrap();
+    node.close().unwrap();
+    let (report, passed) = f.project(&f.manifest(&[]), true, true).unwrap();
+    assert!(passed, "{report}");
+    let successor = f.successor(f.selected_only);
+    let into = format!("--into {}", hex_handle(successor));
+    let line = report
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("trible pile collection adopt") && line.contains(&into))
+        .unwrap();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    for apply in [false, true] {
+        let mut argv = vec!["trible-pile-collection"];
+        argv.extend(&words[3..]);
+        if apply {
+            argv.push("--apply");
+        }
+        run(Command::try_parse_from(argv).unwrap()).unwrap();
+    }
+    let mut node = NodeStore::open_node(&f.pile(), &f.key()).unwrap();
+    let snapshot = node.pile.snapshot().unwrap();
+    let carried: TribleSet = {
+        use triblespace::core::collection::CollectionSnapshotExt;
+        let collection =
+            Collection::<blobencodings::SimpleArchive>::open(&snapshot, successor).unwrap();
+        snapshot.collection(collection).unwrap().view().unwrap()
+    };
+    let names: Vec<String> =
+        find!(name: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+        pattern!(&carried, [{ _?e @ metadata::name: ?name }]))
+        .map(|name| snapshot.get::<View<str>, _>(name).unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["carried by adoption"]);
+    node.close().unwrap();
+}
+
+/// The CLI entry on an app data directory: the dry run, the apply and a
+/// second apply; refused while an owner holds the data directory.
+#[test]
+fn the_cli_runs_on_an_app_data_dir_and_refuses_while_an_owner_holds_it() {
+    let f = fixture();
+    let app = f.dir.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(
+        app.join("node.json"),
+        serde_json::to_vec(&crate::config::NodeLocator {
+            pile: f.pile(),
+            key: f.key(),
+            expected_signer: hex::encode(f.legacy.verifying_key().to_bytes()),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let manifest = f.dir.path().join("manifest.json");
+    std::fs::write(
+        &manifest,
+        serde_json::to_vec_pretty(&f.manifest(&[])).unwrap(),
+    )
+    .unwrap();
+    let args = |extra: &[&str]| {
+        let mut args: Vec<OsString> = ["project-config", "--data-dir"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        args.push(app.clone().into());
+        args.push("--manifest".into());
+        args.push(manifest.clone().into());
+        args.extend(extra.iter().map(OsString::from));
+        args
+    };
+    let before = f.bytes();
+    assert!(command(&args(&["--mint"])).unwrap());
+    assert_eq!(f.bytes(), before);
+    assert!(
+        !app.join("node.lock").exists(),
+        "the dry run creates no lock file"
+    );
+    let owner = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(app.join("node.lock"))
+        .unwrap();
+    owner.try_lock().unwrap();
+    let refused = format!("{:#}", command(&args(&["--mint", "--apply"])).unwrap_err());
+    assert!(refused.contains("owner holds"), "{refused}");
+    assert_eq!(f.bytes(), before);
+    drop(owner);
+    assert!(command(&args(&["--mint", "--apply"])).unwrap());
+    let after = f.bytes();
+    assert_ne!(after, before);
+    assert!(command(&args(&["--apply", "--mint"])).unwrap());
+    assert_eq!(f.bytes(), after);
+    assert!(command(&args(&["--bogus"])).is_err());
+}
