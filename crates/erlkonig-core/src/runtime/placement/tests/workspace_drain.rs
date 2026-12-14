@@ -1,0 +1,415 @@
+//! Editing or withdrawing a provisioned zooid workspace drains its active runs
+//! under the still-valid binding before committing the new revision, and
+//! exposes provision loss separately from per-zooid problems in `config_inspect`.
+use super::*;
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+
+fn post_mcp(
+    addr: &str,
+    token: &str,
+    session: Option<&str>,
+    body: &str,
+) -> (u16, Option<String>, String) {
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n"
+    );
+    if let Some(s) = session {
+        req.push_str(&format!("Mcp-Session-Id: {s}\r\n"));
+    }
+    req.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let status: u16 = raw[9..12].parse().unwrap();
+    let (head, body_part) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let sid = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("mcp-session-id")
+            .then(|| v.trim().to_owned())
+    });
+    (status, sid, body_part.to_owned())
+}
+
+fn init_mcp(addr: &str, token: &str) -> String {
+    let (st, sid, body) = post_mcp(
+        addr,
+        token,
+        None,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"drain-test","version":"1"}}}"#,
+    );
+    assert_eq!(st, 200, "initialize failed: {body}");
+    let sid = sid.expect("mcp-session-id header");
+    let (st2, _, body2) = post_mcp(
+        addr,
+        token,
+        Some(&sid),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    );
+    assert_eq!(st2, 202, "initialized failed: {body2}");
+    sid
+}
+
+fn call_mcp_raw(
+    addr: &str,
+    token: &str,
+    sid: &str,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": name,
+            "arguments": arguments,
+        }
+    })
+    .to_string();
+    let (st, _, raw) = post_mcp(addr, token, Some(sid), &body);
+    assert_eq!(st, 200, "HTTP {st} calling {name}: {raw}");
+    let payload = raw
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap_or(raw.trim());
+    serde_json::from_str(payload).unwrap_or_else(|e| panic!("invalid JSON for {name}: {e}: {raw}"))
+}
+
+fn call_mcp_ok(addr: &str, token: &str, sid: &str, id: u64, name: &str, arguments: Value) -> Value {
+    let rpc = call_mcp_raw(addr, token, sid, id, name, arguments);
+    assert!(
+        rpc.get("error").is_none(),
+        "{name} returned JSON-RPC error: {rpc}"
+    );
+    let result = &rpc["result"];
+    assert_ne!(
+        result.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "{name} returned MCP tool error: {rpc}"
+    );
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{name} missing text content: {rpc}"));
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("{name} text not JSON: {e}: {text}"))
+}
+
+fn mcp_endpoint(runtime: &Runtime, layout: &Layout) -> (String, String, String) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let url = loop {
+        if let Some(url) = runtime.status().mcp_url {
+            break url;
+        }
+        assert!(Instant::now() < deadline, "MCP endpoint did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let addr = url
+        .strip_prefix("http://")
+        .unwrap()
+        .trim_end_matches('/')
+        .to_owned();
+    let token = std::fs::read_to_string(layout.dir.join("mcp.token"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let sid = init_mcp(&addr, &token);
+    (addr, token, sid)
+}
+
+fn hosted_live_scratch(directory: &Path) -> Result<Scratch> {
+    let (layout, signer) = scratch_identity(&directory.join("node"))?;
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let mut fixture = Scratch::configure(
+        layout,
+        signer,
+        policy,
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+    let bin = directory.join("bin");
+    std::fs::create_dir(&bin)?;
+    for name in ["zooid", "faculties", "secrets", "erlkonig"] {
+        let path = bin.join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let claude = bin.join("fake-claude");
+    // Stay alive reading stdin until the node closes stdin or signals SIGTERM.
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\ntrap 'exit 0' TERM INT\ncat >/dev/null\nexit 0\n",
+    )?;
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700))?;
+    let mut launch = LaunchConfig::under_home(&fixture.layout.dir);
+    launch.claude = claude;
+    let mut provision = PlacementExecutor::new(
+        fixture.provision.workspace,
+        fixture.layout.dir.clone(),
+        Provider::Claude,
+        launch,
+    )?
+    .with_tools(&bin)?
+    .with_mcp_bridge(bin.join("erlkonig"))?;
+    provision.renderer = fixture.provision.renderer.clone();
+    fixture.provision = provision;
+    Ok(fixture)
+}
+
+fn wait_for_run_count(spawn: &Spawn, name: &str, count: usize) -> Vec<faculties::spawn::RunView> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(view) = spawn.show(name) {
+            if view.runs.len() >= count {
+                return view.runs;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {name} to reach {count} run(s)"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn config_edit_workspace_over_http_drains_hosted_child_and_resumes_on_new_owner() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_live_scratch(directory.path())?;
+    let name = format!("drain-edit-{}", std::process::id());
+    let publisher = fixture.fixture_spawn()?;
+    publish(&publisher, &name, PlaceWish::Here)?;
+    publisher.storage().close()?;
+
+    let mut runtime = fixture.start()?;
+    let start = wait_for_start(&runtime);
+    assert_eq!(start.name, name);
+
+    let (addr, token, sid) = mcp_endpoint(&runtime, &fixture.layout);
+    let inspect = call_mcp_ok(&addr, &token, &sid, 2, "config_inspect", json!({}));
+    assert_eq!(inspect["runtime"]["zooid_placement_failed"], false);
+    assert_eq!(inspect["runtime"]["zooid_placement_provision_lost"], false);
+    let obs = inspect["observation"].as_str().unwrap().to_owned();
+    let ws0 = format!("{:X}", fixture.provision.workspace);
+
+    // Invalid edit (blank label) must fail BEFORE draining and leave the live child untouched.
+    let bad = call_mcp_raw(
+        &addr,
+        &token,
+        &sid,
+        3,
+        "config_edit_workspace",
+        json!({"observation": obs, "workspace": ws0, "label": "   "}),
+    );
+    assert!(
+        bad.get("error").is_some()
+            || bad["result"].get("isError").and_then(Value::as_bool) == Some(true),
+        "blank label edit should fail: {bad}"
+    );
+    let after_bad = call_mcp_ok(&addr, &token, &sid, 4, "config_inspect", json!({}));
+    assert_eq!(after_bad["runtime"]["zooid_placement_provision_lost"], false);
+    let check_live = fixture.fixture_spawn()?;
+    let live_view = check_live.show(&name)?;
+    assert_eq!(live_view.runs.len(), 1);
+    assert!(
+        !live_view.runs[0].ended(),
+        "invalid edit must not drain the live child"
+    );
+    check_live.storage().close()?;
+
+    // Valid edit of the provisioned workspace over the SAME owner's HTTP MCP:
+    // must drain the hosted child under the still-valid W0 (tagging parent_stopped
+    // and finishing it) BEFORE publishing W1, with zero deadlock.
+    let edited = call_mcp_ok(
+        &addr,
+        &token,
+        &sid,
+        5,
+        "config_edit_workspace",
+        json!({"observation": obs, "workspace": ws0, "label": "Edited Workspace"}),
+    );
+    let ws1_hex = edited["workspace"].as_str().unwrap().to_owned();
+    let ws1 = Id::from_hex(&ws1_hex).context("parse ws1 id")?;
+    assert_ne!(ws1, fixture.provision.workspace);
+
+    let after_edit = call_mcp_ok(&addr, &token, &sid, 6, "config_inspect", json!({}));
+    assert_eq!(after_edit["runtime"]["zooid_placement_failed"], true);
+    assert_eq!(after_edit["runtime"]["zooid_placement_provision_lost"], true);
+
+    // Chained edit W1 -> W2 on the same owner succeeds cleanly with placement already drained.
+    let obs1 = after_edit["observation"].as_str().unwrap().to_owned();
+    let edited2 = call_mcp_ok(
+        &addr,
+        &token,
+        &sid,
+        7,
+        "config_edit_workspace",
+        json!({"observation": obs1, "workspace": ws1_hex, "label": "Edited Workspace 2"}),
+    );
+    let ws2_hex = edited2["workspace"].as_str().unwrap().to_owned();
+    let ws2 = Id::from_hex(&ws2_hex).context("parse ws2 id")?;
+    assert_ne!(ws2, ws1);
+
+    runtime.finish()?;
+
+    // Verify run 1 was cleanly ended WITH parent_stopped (never Lost).
+    let mut fixture2 = fixture;
+    fixture2.provision.workspace = ws2;
+    let checker = fixture2.fixture_spawn()?;
+    let after_stop = checker.show(&name)?;
+    assert_eq!(after_stop.runs.len(), 1);
+    assert!(
+        after_stop.runs[0].parent_stopped,
+        "draining for workspace edit must tag parent_stopped before publishing"
+    );
+    assert!(
+        after_stop.runs[0].ended(),
+        "draining for workspace edit must finish the run under the still-valid binding"
+    );
+    assert!(
+        !after_stop.runs[0].result.iter().any(|r| r == "lost"),
+        "drained run must not be marked lost: {:?}",
+        after_stop.runs[0].result
+    );
+
+    // Restarting the owner on W2 automatically resumes the zooid with a successor run!
+    let mut runtime2 = fixture2.start()?;
+    let runs = wait_for_run_count(&checker, &name, 2);
+    assert_eq!(runs.len(), 2);
+    let (addr2, token2, sid2) = mcp_endpoint(&runtime2, &fixture2.layout);
+    let inspect2 = call_mcp_ok(&addr2, &token2, &sid2, 8, "config_inspect", json!({}));
+    assert_eq!(inspect2["runtime"]["zooid_placement_failed"], false);
+    assert_eq!(inspect2["runtime"]["zooid_placement_provision_lost"], false);
+    checker.storage().close()?;
+    runtime2.finish()?;
+    Ok(())
+}
+
+#[test]
+fn config_remove_workspace_over_http_drains_without_parent_stopped() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_live_scratch(directory.path())?;
+    let name = format!("drain-rm-{}", std::process::id());
+    let saved_routes = {
+        let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+        let routes = node
+            .config()?
+            .workspace(fixture.provision.workspace)?
+            .context("W0 present before removal")?
+            .routes;
+        node.close()?;
+        routes
+    };
+    let publisher = fixture.fixture_spawn()?;
+    publish(&publisher, &name, PlaceWish::Here)?;
+    publisher.storage().close()?;
+
+    let mut runtime = fixture.start()?;
+    let start = wait_for_start(&runtime);
+    assert_eq!(start.name, name);
+
+    let (addr, token, sid) = mcp_endpoint(&runtime, &fixture.layout);
+    let inspect = call_mcp_ok(&addr, &token, &sid, 2, "config_inspect", json!({}));
+    let obs = inspect["observation"].as_str().unwrap().to_owned();
+    let ws0 = format!("{:X}", fixture.provision.workspace);
+
+    let removed = call_mcp_ok(
+        &addr,
+        &token,
+        &sid,
+        3,
+        "config_remove_workspace",
+        json!({"observation": obs, "workspace": ws0}),
+    );
+    assert_eq!(removed["data_retained"], true);
+
+    let after_rm = call_mcp_ok(&addr, &token, &sid, 4, "config_inspect", json!({}));
+    assert_eq!(after_rm["runtime"]["zooid_placement_failed"], true);
+    assert_eq!(after_rm["runtime"]["zooid_placement_provision_lost"], true);
+    runtime.finish()?;
+
+    // Read Spawn directly using the preserved Spawn root (W0 is withdrawn in config).
+    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let view = node.config()?;
+    assert!(view.workspace(fixture.provision.workspace)?.is_none());
+    node.close()?;
+
+    let storage = Storage::new(
+        fixture.layout.default_pile(),
+        Some(fixture.layout.default_key()),
+    )
+    .with_collections(saved_routes);
+    let checker = Spawn::new(storage, fixture.provision.launch.clone());
+    let view = checker.show(&name)?;
+    assert_eq!(view.runs.len(), 1);
+    assert!(
+        view.runs[0].ended(),
+        "withdrawal drain must finish the run cleanly"
+    );
+    assert!(
+        !view.runs[0].parent_stopped,
+        "withdrawal drain must NOT tag parent_stopped"
+    );
+    assert!(
+        !view.runs[0].result.iter().any(|r| r == "lost"),
+        "withdrawal drain must not leave the run lost: {:?}",
+        view.runs[0].result
+    );
+    checker.storage().close()?;
+    Ok(())
+}
+
+#[test]
+fn aborted_drain_restores_placement_against_unchanged_revision() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_live_scratch(directory.path())?;
+    let name = format!("drain-resume-{}", std::process::id());
+    let publisher = fixture.fixture_spawn()?;
+    publish(&publisher, &name, PlaceWish::Here)?;
+    publisher.storage().close()?;
+
+    let mut runtime = fixture.start()?;
+    let start = wait_for_start(&runtime);
+    assert_eq!(start.name, name);
+
+    // Acquire a Shutdown drain guard and drop it WITHOUT committing (simulating
+    // a failed re-validation / failed commit after draining).
+    let guard = runtime
+        .services
+        .drain_placement_for(fixture.provision.workspace, DrainMode::Shutdown)?
+        .expect("provisioned workspace must return an active drain guard");
+    assert!(runtime.status().zooid_placement_provision_lost);
+    drop(guard);
+
+    // Placement must resume automatically against the unchanged workspace and
+    // launch the successor run cleanly.
+    let checker = fixture.fixture_spawn()?;
+    let runs = wait_for_run_count(&checker, &name, 2);
+    assert_eq!(runs.len(), 2);
+    assert!(runs[0].parent_stopped);
+    assert!(runs[0].ended());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = runtime.status();
+        if !status.zooid_placement_provision_lost && status.zooid_placement_problem.is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "placement status did not clear after resume: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    checker.storage().close()?;
+    runtime.finish()?;
+    Ok(())
+}

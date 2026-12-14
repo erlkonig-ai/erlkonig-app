@@ -434,6 +434,105 @@ impl NodeStore {
     /// roots given, or their union with the enrolled workspace's routes. A
     /// label is required for a first enrollment and preserved otherwise
     /// unless given.
+    /// Validate a pending share enrollment without writing, returning the
+    /// existing enrolled workspace revision that would be superseded if any.
+    pub(crate) fn pending_share_replaces_revision(
+        &mut self,
+        expected: &ConfigView,
+        anchor: Id,
+        roots: &BTreeSet<CollectionHandle>,
+        label: Option<&str>,
+    ) -> Result<Option<Id>> {
+        if roots.is_empty() {
+            bail!(
+                "no roots given: nothing to enroll; call config_list_pending_shares and pass exactly the roots it shows for this anchor"
+            );
+        }
+        let label = label.map(str::trim).filter(|label| !label.is_empty());
+        if self.config_changed(expected)? {
+            bail!("node configuration changed; inspect before enrolling");
+        }
+        let share = self
+            .pending_shares(expected, true)?
+            .shares
+            .into_iter()
+            .find(|share| share.anchor == anchor)
+            .context("no resident grant names a collection with this workspace anchor; call config_list_pending_shares")?;
+        let granted: BTreeSet<CollectionHandle> =
+            share.collections.iter().map(|row| row.root).collect();
+        let required: BTreeSet<CollectionHandle> = share
+            .collections
+            .iter()
+            .filter(|row| row.routed_in.is_empty())
+            .map(|row| row.root)
+            .collect();
+        let hexes = |roots: Vec<&CollectionHandle>| {
+            roots
+                .into_iter()
+                .map(handle_hex)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut difference = Vec::new();
+        let arrived: Vec<_> = required.difference(roots).collect();
+        if !arrived.is_empty() {
+            difference.push(format!("granted now but not given: {}", hexes(arrived)));
+        }
+        let gone: Vec<_> = roots.difference(&granted).collect();
+        if !gone.is_empty() {
+            difference.push(format!(
+                "given but not granted under this anchor: {}",
+                hexes(gone)
+            ));
+        }
+        if !difference.is_empty() {
+            bail!(
+                "the roots granted under this anchor differ from the roots given ({}); call config_list_pending_shares again and enroll exactly what it shows",
+                difference.join("; ")
+            );
+        }
+        let mut selected = BTreeMap::new();
+        for collection in share
+            .collections
+            .iter()
+            .filter(|row| roots.contains(&row.root))
+        {
+            let role = collection.role.with_context(|| {
+                format!(
+                    "granted collection blake3:{} declares no unambiguous understood faculty role; enroll it with explicit routes",
+                    hex::encode(collection.root.raw)
+                )
+            })?;
+            if selected.insert(role, collection.root).is_some() {
+                bail!("this share grants two collections for one faculty role; enroll it with explicit routes");
+            }
+        }
+        match share.local {
+            LocalWorkspace::None => {
+                let _ = label.context("local workspace label is required")?;
+                Ok(None)
+            }
+            LocalWorkspace::ChangedOrWithdrawn => {
+                bail!("this share's local workspace was changed or withdrawn; enrollment will not overwrite it")
+            }
+            LocalWorkspace::Enrolled(existing) => {
+                let mut union = existing.routes.clone();
+                for (role, root) in &selected {
+                    if union.insert(*role, *root).is_some_and(|routed| routed != *root) {
+                        bail!("this share grants two collections for one faculty role; enroll it with explicit routes");
+                    }
+                }
+                if union == existing.routes {
+                    if label.is_some_and(|label| label != existing.label) {
+                        bail!("this share is already enrolled under another label; enrollment will not rename it");
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(existing.id))
+            }
+        }
+    }
+
     pub(crate) fn enroll_pending_share(
         &mut self,
         expected: &ConfigView,

@@ -148,6 +148,21 @@ impl Residents {
         }
     }
 
+    /// Stop and join every active resident worker while keeping the owner stop
+    /// and bound model alive so placement can resume if a workspace edit aborts.
+    pub fn drain_sessions(&mut self) -> Result<()> {
+        self.cancel_sessions();
+        let mut failures = Vec::new();
+        for worker in &mut self.workers {
+            if let Err(error) = join_worker(worker) {
+                failures.push(format!("{error:#}"));
+            }
+        }
+        self.workers.clear();
+        ensure!(failures.is_empty(), "{}", failures.join("; "));
+        Ok(())
+    }
+
     pub fn start(
         &mut self,
         spawn: &Spawn,

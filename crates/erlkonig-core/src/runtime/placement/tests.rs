@@ -35,6 +35,8 @@ mod embedded_residents;
 #[cfg(target_os = "linux")]
 mod incomplete_read;
 mod recurring;
+#[cfg(target_os = "linux")]
+mod workspace_drain;
 
 #[test]
 fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() -> Result<()> {

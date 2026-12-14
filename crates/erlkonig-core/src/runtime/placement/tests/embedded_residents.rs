@@ -537,3 +537,63 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
     foreign.storage().close()?;
     publisher.storage().close()
 }
+
+#[test]
+fn occupied_model_slot_is_not_provision_loss_and_edit_drains_embedded_resident() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let model = Model::new(1);
+    let (fixture, publisher) = declared(&temp, &model, &NAMES)?;
+    let mut runtime = fixture.start()?;
+
+    // Wait for one resident to occupy the sole model slot and the second to
+    // report the occupied-slot problem.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = runtime.status();
+        let active_queries = model.0.queries[0].load(Ordering::Acquire)
+            + model.0.queries[1].load(Ordering::Acquire);
+        if active_queries >= 1
+            && status
+                .zooid_placement_problem
+                .as_deref()
+                .is_some_and(|p| p.contains("all provisioned model sessions are occupied"))
+        {
+            assert!(
+                !status.zooid_placement_provision_lost,
+                "occupied model slot must NOT report zooid_placement_provision_lost: {status:?}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "did not observe occupied model slot: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Editing the provisioned workspace through Runtime::put_workspace must
+    // drain the running embedded resident under the still-valid revision before
+    // publishing, then mark provision_lost = true.
+    let view = runtime.config()?;
+    let mut edited = view
+        .workspace(fixture.provision.workspace)?
+        .context("provisioned workspace present")?;
+    edited.label = "Stars Edited".into();
+    let new_rev = runtime.put_workspace(&view, &edited)?;
+    assert_ne!(new_rev, fixture.provision.workspace);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = runtime.status();
+        if status.zooid_placement_provision_lost {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "provision_lost did not become true after workspace edit: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    runtime.finish()?;
+    publisher.storage().close()
+}
