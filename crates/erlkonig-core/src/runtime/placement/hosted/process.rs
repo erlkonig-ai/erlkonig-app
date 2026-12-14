@@ -81,9 +81,27 @@ const SCOPE_SLICE: &str = "app.slice";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Exclusive per-scope owner lock. Explicitly unlocks on drop so a transient
+/// `fork()` in a sibling thread (before `exec()` closes `O_CLOEXEC` descriptors)
+/// cannot keep the flock alive past our own release.
+pub(super) struct OwnerLock(File);
+
+#[cfg(test)]
+impl OwnerLock {
+    pub(super) fn from_file(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Keep another node with this launch state from recovering a committed
 /// run while its first owner is between commit and scope admission.
-pub(super) fn claim(state_dir: &Path, scope: &str) -> Result<Option<File>> {
+pub(super) fn claim(state_dir: &Path, scope: &str) -> Result<Option<OwnerLock>> {
     std::fs::create_dir_all(state_dir)?;
     let path = state_dir.join(format!(".{scope}.owner"));
     let file = OpenOptions::new()
@@ -95,7 +113,7 @@ pub(super) fn claim(state_dir: &Path, scope: &str) -> Result<Option<File>> {
         .open(&path)
         .with_context(|| format!("open hosted owner lock {}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(OwnerLock(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(error).context("lock hosted owner"),
     }

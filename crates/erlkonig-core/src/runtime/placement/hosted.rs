@@ -25,7 +25,7 @@ use std::{
 };
 use triblespace::core::id::Id;
 
-use self::process::{Process, Reaped, Stop, claim, scope_idle, supervise};
+use self::process::{OwnerLock, Process, Reaped, Stop, claim, scope_idle, supervise};
 
 fn scope(name: &str) -> Result<String> {
     given_name(name)?;
@@ -99,7 +99,7 @@ struct Active {
     stop: Arc<OnceLock<Stop>>,
     hosted_mcp: Option<Arc<HostedMcpAuthority>>,
     child: Child,
-    _owner: File,
+    _owner: OwnerLock,
 }
 
 enum Child {
@@ -687,7 +687,7 @@ impl Children {
             stop: Arc::new(OnceLock::new()),
             hosted_mcp: None,
             child: Child::Running(worker),
-            _owner: owner,
+            _owner: OwnerLock::from_file(owner),
         });
         Ok(release)
     }
@@ -783,7 +783,7 @@ mod hosted_mcp_fence_tests {
             stop: Arc::new(OnceLock::new()),
             hosted_mcp: Some(authority.clone()),
             child: Child::Running(worker),
-            _owner: owner_lock,
+            _owner: OwnerLock::from_file(owner_lock),
         });
 
         // Fence while the child worker is STILL running (neither reaped nor settled).
@@ -849,7 +849,7 @@ mod hosted_mcp_fence_tests {
             stop: Arc::new(OnceLock::new()),
             hosted_mcp: Some(authority.clone()),
             child: Child::Running(worker_exit),
-            _owner: lock1,
+            _owner: OwnerLock::from_file(lock1),
         });
         children.live.push(Active {
             name: "shut-child".into(),
@@ -858,7 +858,7 @@ mod hosted_mcp_fence_tests {
             stop: Arc::new(OnceLock::new()),
             hosted_mcp: Some(authority.clone()),
             child: Child::Running(worker_shut),
-            _owner: lock2,
+            _owner: OwnerLock::from_file(lock2),
         });
 
         // Reaping exit-child revokes its grant immediately, before any settlement runs.
