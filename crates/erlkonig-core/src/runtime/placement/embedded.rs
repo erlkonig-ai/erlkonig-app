@@ -400,12 +400,20 @@ fn live(
     let mut started = None;
     let result = drive::resident::caught("resident opening and life", || {
         stop.reads().check()?;
-        let mut startup = drive::telemetry::SessionStartup::open(&prepared.config().pile, None)?;
+        let mut startup =
+            drive::telemetry::SessionStartup::workspace(&prepared.config().pile, storage)?;
         let label = mind.label().to_owned();
         let shell = Shell::open_prepared(prepared, mind, &mut startup)?;
         drive::resident::live(shell, |shell| {
             stop.reads().check()?;
-            record_start(storage, placement, person, &label, &mut started)?;
+            record_start(
+                storage,
+                placement,
+                person,
+                &label,
+                shell.session(),
+                &mut started,
+            )?;
             shell.run_each(Extent::Live, stop.flag(), |_| {})
         })
     });
@@ -463,6 +471,7 @@ fn record_start(
     placement: &Placement,
     person: Id,
     label: &str,
+    session: Id,
     started: &mut Option<Id>,
 ) -> Result<()> {
     let core = entity! { _ @ metadata::tag: schema::KIND_RUN, schema::spawn::of: placement.zooid,
@@ -472,6 +481,7 @@ fn record_start(
     let provider = fragment.put::<blobencodings::UTF8String, _>("local".to_owned());
     let model = fragment.put::<blobencodings::UTF8String, _>(label.to_owned());
     fragment += entity! { ExclusiveId::force_ref(&run) @ schema::spawn::persona: person,
+    drive::schema::session::in_session: session,
     schema::spawn::provider: provider, schema::spawn::model: model, schema::spawn::resumes?: placement.tip };
     fragment += realises_fragment(run, placement.declaration);
     if let Some(occurrence) = placement.pending {

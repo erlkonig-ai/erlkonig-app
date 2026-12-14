@@ -23,6 +23,26 @@ cargo build --locked --manifest-path ../erlkonig-embedded-mini/erlkonig-app/Carg
   -p erlkonig-cli --features embedded-mini
 ```
 
+### Measuring embedded Mini turns
+
+The owner writes diagnostics to its signer-private `drive-turns` collection.
+Join the Spawn run and Drive turns by `session::in_session`. Each turn links
+its context and model samples through `runtime::in_context` and
+`runtime::mind_sample`. The Drive dashboard reads the Inkling turn schema.
+A missing sample means the measurement is unavailable.
+
+For a reply that ended at its terminator or context limit, Mini records
+fresh prompt tokens, the previous reply's carried terminator (if any),
+generated tokens including the final token, and the final cache position.
+Prompt ingestion processes the suffix and yields logits for the first
+token. Each subsequent decode yields logits for one more token. For at least two
+generated tokens and a positive time difference, continuation speed is
+`(generated_tokens - 1) / (turn_seconds - first_token_seconds)`.
+These model times include queueing and cache waits. Prompt rendering and
+sampling are outside them. Use Drive's turn duration for the foreground
+work, and a common wall-clock interval for aggregate throughput across
+overlapping sessions. Interrupted calls have no continuation rate.
+
 [Run the headless owner in a rootless Podman pod](container/README.md) to give
 a sandboxed AI client access to a dedicated node.
 
