@@ -29,7 +29,13 @@ pub enum CleanupFailure {
 pub struct NodeStatus {
     pub pile: String,
     pub key: String,
+    /// The active identity: the legacy key, or H, the typed /38 endpoint
+    /// handle, on a switched node.
     pub node_id: Option<String>,
+    /// A switched node's placement name, the retained Ed25519 public key: a
+    /// name only, never an identity or authority. Absent before the switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
     pub bound_sockets: Vec<String>,
     pub sync_enabled: bool,
     pub maintenance_enabled: bool,

@@ -366,7 +366,9 @@ impl ConfigMcp {
                     Err(error) => (Value::Null, Some(error.to_string())),
                 };
                 let status = self.services.status.lock().unwrap_or_else(|e| e.into_inner());
-                json!({"node_id":hex::encode(self.binding.signer), "observation":view.observation()?,
+                // The active identity: H on a switched node. The retained
+                // key appears only as its placement name.
+                let mut inspected = json!({"node_id":node.writer.node_id(), "observation":view.observation()?,
                     "health_reporting":health_reporting, "sync_telemetry":sync_telemetry, "settings":settings, "settings_problem":problem, "settings_revisions":revisions,
                     "mcp_url":self.mcp_url,
                     // Raw session errors can include paths or capability handles.
@@ -384,7 +386,11 @@ impl ConfigMcp {
                         "retry_available":status.config_problem.is_none()
                             && status.node.services == crate::status::ServiceState::Stopped},
                     "port_restart_required":view.settings().is_ok_and(|value| value.mcp_port != self.startup_port),
-                    "workspaces":workspaces, "unavailable":unavailable})
+                    "workspaces":workspaces, "unavailable":unavailable});
+                if node.writer.keyed().is_some() {
+                    inspected["place"] = json!(hex::encode(self.binding.signer));
+                }
+                inspected
             }
             "config_list_collections" => {
                 let _: Empty = mcp::decode_arguments(arguments)?;
@@ -484,7 +490,7 @@ impl ConfigMcp {
                 let sync_memory_pending = status.node.grants_waiting.iter()
                     .filter(|root| !listed.contains(*root)).cloned().collect::<Vec<_>>();
                 drop(status);
-                json!({"node_id":hex::encode(self.binding.signer),
+                json!({"node_id":node.writer.node_id(),
                     "shares":shares.iter().map(|share| {
                         let mut issuers = std::collections::BTreeSet::new();
                         for row in &share.collections { issuers.extend(row.issuers.iter().map(hex::encode)); }

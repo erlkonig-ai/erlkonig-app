@@ -1,7 +1,11 @@
 //! A switched node on its typed key: its configuration is the keyed
-//! successor, and its own writes are keyed.
+//! successor, its own writes are keyed, and it reports H as its identity.
 use super::*;
 use triblespace::core::collection::selection::{self, Selection};
+use triblespace::core::collection::{
+    CollectionRead, CollectionRecord, CollectionRecordSelector, CollectionSnapshotExt,
+};
+use triblespace::core::repo::KeyedCommitRead;
 use triblespace::core::signing_key_file::{self, LoadedKey};
 use triblespace::prelude::*;
 
@@ -161,4 +165,133 @@ fn switched_config_keeps_unset_and_unselected_across_reopen_and_controller_poll(
         selections(&layout),
         (Selection::Unset, Selection::Unselected)
     );
+}
+
+/// Every record of every collection `snapshot` holds, legacy and keyed,
+/// with the key each was signed by.
+fn signed_records(snapshot: &PileSnapshot) -> (Vec<(CollectionHandle, [u8; 32])>, usize) {
+    let mut legacy = Vec::new();
+    let mut keyed = 0;
+    for handle in snapshot.collections().unwrap() {
+        let selection = [CollectionRecordSelector::Collection(handle)]
+            .into_iter()
+            .collect();
+        for record in snapshot.select_records(&selection).unwrap() {
+            let key = match record {
+                CollectionRecord::Commit(record) => record.public_key(),
+                CollectionRecord::Merge(record) => record.public_key(),
+                CollectionRecord::Derive(record) => record.public_key(),
+                CollectionRecord::Attach(record) => record.public_key(),
+            };
+            legacy.push((handle, key.raw));
+        }
+        keyed += snapshot.keyed_commits(handle).unwrap().len();
+    }
+    (legacy, keyed)
+}
+
+/// On a switched node, status, `config_inspect` and health name H, the
+/// typed /38 endpoint handle, as the node's identity; the retained key is
+/// its placement name only. A cold reopen reports the same.
+#[test]
+fn a_switched_node_reports_its_typed_handle_in_status_config_inspect_and_health_after_a_cold_reopen()
+ {
+    use faculties::mcp::{Bytes, Faculty};
+    use faculties::out::{Out, Part};
+    use triblespace_net::health_record::attrs as health;
+    let dir = tempfile::tempdir().unwrap();
+    let (layout, legacy, typed) = switched_node(dir.path());
+    let handle = typed.public_key().get_handle();
+    let h = hex::encode(handle.raw);
+    let place = hex::encode(legacy.verifying_key().as_bytes());
+    let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+    let writer = node.writer.clone();
+    let destination = writer
+        .private_collection(&mut node.pile, "health fixture")
+        .unwrap();
+    let view = node.config().unwrap();
+    node.put_settings(&view, &settings(true, false)).unwrap();
+    let view = node.config().unwrap();
+    node.set_health_destination(&view, Some(destination.handle()))
+        .unwrap();
+    node.close().unwrap();
+
+    for _ in 0..2 {
+        let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
+        let status = wait_for(&app, |s| s.node.sync_running);
+        assert_eq!(status.node_id.as_deref(), Some(h.as_str()));
+        assert_eq!(status.node.node_id.as_deref(), Some(h.as_str()));
+        assert_eq!(status.node.place.as_deref(), Some(place.as_str()));
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            serialized.matches(&place).count(),
+            1,
+            "the retained key appears as the place only: {serialized}"
+        );
+
+        let (stop, _) = watch::channel(false);
+        let (services, _) = ServiceControl::new(app.status.clone(), stop);
+        let config = ConfigMcp::new(
+            app.binding().clone(),
+            app.node.clone(),
+            "http://127.0.0.1:0/".into(),
+            0,
+            services,
+        );
+        let mut text = String::new();
+        config
+            .call(
+                "config_inspect",
+                Bytes::from(b"{}".to_vec()),
+                &mut Out::new(&mut |part| {
+                    if let Part::Text { text: value } = part {
+                        text.push_str(&value);
+                    }
+                    Ok(())
+                }),
+            )
+            .unwrap();
+        let inspected: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(inspected["node_id"], h.as_str());
+        assert_eq!(inspected["place"], place.as_str());
+
+        // Health: keyed reports by H, observer named by its handle, nothing
+        // signed or named by the retained key.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let facts = loop {
+            let facts = with_node(&app.node, |node| {
+                let snapshot = node.pile.snapshot()?;
+                if snapshot.keyed_commits(destination.handle())?.is_empty() {
+                    return Ok(None);
+                }
+                let facts: TribleSet = snapshot.collection(destination)?.view()?;
+                Ok(Some(facts))
+            })
+            .unwrap();
+            if let Some(facts) = facts {
+                break facts;
+            }
+            assert!(Instant::now() < deadline, "no health report: {:?}", app.status());
+            thread::sleep(Duration::from_millis(50));
+        };
+        let observers: Vec<triblespace::core::capability::keyed::Principal> =
+            find!(key: triblespace::core::capability::keyed::Principal,
+                pattern!(&facts, [{ _?node @ health::endpoint_key: ?key }]))
+                .collect();
+        assert!(!observers.is_empty() && observers.iter().all(|key| *key == handle));
+        assert!(
+            find!(key: ed25519_dalek::VerifyingKey, pattern!(&facts, [{ _?node @ health::endpoint: ?key }]))
+                .next()
+                .is_none(),
+            "no health observer is named by an Ed25519 key"
+        );
+        app.finish().unwrap();
+    }
+    let snapshot = crate::node_store::read_only_snapshot_as(
+        &layout.default_pile(),
+        faculties::storage::Host::Keyed(handle),
+    )
+    .unwrap();
+    let (legacy_records, _) = signed_records(&snapshot);
+    assert!(legacy_records.is_empty(), "{legacy_records:?}");
 }

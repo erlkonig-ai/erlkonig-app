@@ -303,12 +303,17 @@ impl Runtime {
             let status = Arc::new(Mutex::new(Status {
                 running: true,
                 codex_delivery_problems: profile_problems,
-                node_id: Some(hex::encode(writer.place().as_bytes())),
+                // The active identity: H on a switched node, never the
+                // retained key, which is the placement name only.
+                node_id: Some(writer.node_id()),
                 mcp_url: Some(format!("http://{}/", endpoint.local_addr()?)),
                 node: NodeStatus {
                     pile: binding.pile.display().to_string(),
                     key: binding.key.display().to_string(),
-                    node_id: Some(hex::encode(binding.signer)),
+                    node_id: Some(writer.node_id()),
+                    place: writer
+                        .keyed()
+                        .map(|_| hex::encode(writer.place().as_bytes())),
                     ..NodeStatus::default()
                 },
                 ..Status::default()
@@ -1444,13 +1449,34 @@ fn node_session(
             });
             next_health
         };
-        publish_health(None);
+        // An unswitched node's identity is its legacy key, known before the
+        // endpoint: its first health report stays where it was.
+        if writer.keyed().is_none() {
+            publish_health(None);
+        }
         let mut next_telemetry = Instant::now();
         let mut telemetry = crate::sync_telemetry::Reporter::default();
         // The /38 endpoint is the node's typed ML-DSA-44 self.key, and so is
         // the peer's sync authority. An unswitched node stops here, naming
         // the switch; resident work and MCP keep running without it.
-        let (identity, authority) = match crate::node_keys::sync_identity(&binding.key) {
+        let identity = crate::node_keys::sync_identity(&binding.key).and_then(|(identity, authority)| {
+            // A switched node writes as the key it serves as: an endpoint
+            // that is not the writer's H stops before any sync, health or
+            // telemetry write.
+            if let Some(keyed) = writer.keyed() {
+                let expected = triblespace_net::host::SyncAuthority::keyed(keyed.public_key())
+                    .map_err(|error| anyhow::anyhow!("keyed sync authority: {error}"))?;
+                if authority != expected {
+                    bail!(
+                        "the /38 endpoint's key is not the key this node writes as ({}); \
+                         restart the node after the key directory settles",
+                        writer.node_id()
+                    );
+                }
+            }
+            Ok((identity, authority))
+        });
+        let (identity, authority) = match identity {
             Ok(keys) => keys,
             Err(error) => {
                 // The node's shared pile stays open for NodeStore and MCP.
@@ -1461,6 +1487,10 @@ fn node_session(
                 ));
             }
         };
+        // A switched node's first health report, once its identity is known.
+        if writer.keyed().is_some() {
+            publish_health(None);
+        }
         let shared_store = store;
         let worker_store = settings.maintenance_enabled.then(|| shared_store.clone());
         let mut peer = Peer::new(
