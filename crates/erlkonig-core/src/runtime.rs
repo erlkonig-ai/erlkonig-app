@@ -1162,6 +1162,7 @@ pub(crate) fn maintenance_driver<R: StoreSnapshot>(
     targets: impl IntoIterator<Item = Target>,
 ) -> Result<Driver<R, ((), faculties::maintenance::CpuMappings)>> {
     Ok(Driver::new(targets, true, SuccinctBackend::Cpu)?
+        .without_census()
         .with_registered(faculties::maintenance::cpu_mappings()))
 }
 
@@ -2561,7 +2562,8 @@ mod tests {
                 assert!(family.get(&ordinary.handle().raw).is_none());
                 driver.retarget(selection.maintenance.iter().copied().map(Target::Handle));
                 let pass = driver.tick(&mut node.pile, &signer, &mut |event| {
-                    if let Event::HopFinished { collection, publications, .. } = &event {
+                    if let Event::HopFinished { collection, publications, census, .. } = &event {
+                        assert!(census.is_none(), "node observers use publication counts only");
                         if *collection == attached.handle() { metrics_attaches += publications.attaches; }
                         if *collection == metrics_root { metrics_merges += publications.merges; }
                     }
