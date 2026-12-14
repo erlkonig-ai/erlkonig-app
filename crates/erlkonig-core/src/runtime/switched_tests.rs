@@ -167,11 +167,10 @@ fn switched_config_keeps_unset_and_unselected_across_reopen_and_controller_poll(
     );
 }
 
-/// Every record of every collection `snapshot` holds, legacy and keyed,
-/// with the key each was signed by.
-fn signed_records(snapshot: &PileSnapshot) -> (Vec<(CollectionHandle, [u8; 32])>, usize) {
+/// Every legacy record (COMMIT, MERGE, DERIVE, ATTACH) `snapshot` holds,
+/// with the collection and the Ed25519 key it was signed by.
+fn legacy_records(snapshot: &PileSnapshot) -> Vec<(CollectionHandle, [u8; 32])> {
     let mut legacy = Vec::new();
-    let mut keyed = 0;
     for handle in snapshot.collections().unwrap() {
         let selection = [CollectionRecordSelector::Collection(handle)]
             .into_iter()
@@ -185,9 +184,8 @@ fn signed_records(snapshot: &PileSnapshot) -> (Vec<(CollectionHandle, [u8; 32])>
             };
             legacy.push((handle, key.raw));
         }
-        keyed += snapshot.keyed_commits(handle).unwrap().len();
     }
-    (legacy, keyed)
+    legacy
 }
 
 /// On a switched node, status, `config_inspect` and health name H, the
@@ -292,7 +290,7 @@ fn a_switched_node_reports_its_typed_handle_in_status_config_inspect_and_health_
         faculties::storage::Host::Keyed(handle),
     )
     .unwrap();
-    let (legacy_records, _) = signed_records(&snapshot);
+    let legacy_records = legacy_records(&snapshot);
     assert!(legacy_records.is_empty(), "{legacy_records:?}");
 }
 
@@ -330,6 +328,7 @@ fn a_switched_node_appends_no_legacy_record_while_it_syncs_and_maintains() {
             entity! { triblespace::core::metadata::name: "a keyed message" },
         )
         .unwrap();
+    let (config, metrics) = (node.config.handle(), node.metrics.handle());
     node.close().unwrap();
 
     let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
@@ -344,13 +343,25 @@ fn a_switched_node_appends_no_legacy_record_while_it_syncs_and_maintains() {
         faculties::storage::Host::Keyed(typed.public_key().get_handle()),
     )
     .unwrap();
-    let (legacy_records, keyed) = signed_records(&snapshot);
+    let legacy_records = legacy_records(&snapshot);
     assert!(
         legacy_records.is_empty(),
         "a switched node appended legacy records: {legacy_records:?} (retained key {})",
         hex::encode(legacy.verifying_key().as_bytes())
     );
-    assert!(keyed > 0);
+    // What it wrote is there, as keyed COMMITs: configuration, metrics and
+    // service events, health, and content.
+    for (what, handle) in [
+        ("configuration", config),
+        ("metrics", metrics),
+        ("health", destination.handle()),
+        ("content", message.handle()),
+    ] {
+        assert!(
+            !snapshot.keyed_commits(handle).unwrap().is_empty(),
+            "no keyed COMMIT in the node's {what}"
+        );
+    }
     // Its maintenance published keyed ATTACHes (counted above, by hop), the
     // only attachments its store believes.
     assert!(status.maintenance_publications > 0);
