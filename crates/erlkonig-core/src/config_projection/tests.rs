@@ -1049,3 +1049,27 @@ fn consumer_pins_are_exact_arguments_and_assignments() {
         assert!(check(kind, &text).is_err(), "{kind}: {text:?} was taken as a pin");
     }
 }
+
+/// A direct role register on the keyed side with a second head selecting
+/// another root diverges, even though one head selects the successor: the
+/// dry run and the apply both stop and write nothing (Astra, aad0b214).
+#[test]
+fn a_keyed_direct_register_with_another_head_stops() {
+    let f = fixture();
+    let manifest = f.manifest(&[]);
+    assert!(f.project(&manifest, true, true).unwrap().1);
+    keyed_commit(
+        &f,
+        entity! { config::anchor: COMPASS, config::selects: f.successor(f.health) },
+    );
+    let before = f.bytes();
+    for apply in [false, true] {
+        let (report, passed) = f.project(&manifest, true, apply).unwrap();
+        assert!(!passed, "apply {apply}: {report}");
+        assert!(
+            report.contains("direct route compass"),
+            "apply {apply}: {report}"
+        );
+        assert_eq!(f.bytes(), before, "apply {apply}: a stop writes nothing");
+    }
+}
