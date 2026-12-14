@@ -1232,13 +1232,12 @@ fn mint_roots(spec: &MintSpec, keyed: &KeyedWriter) -> Result<Vec<Blob<SigningPu
 }
 
 /// Check a consumer's file read-only: it must pin the declared revision
-/// and no other. What counts as a pin depends on the kind: the argument of
-/// `--zooid-workspace` (a unit's ExecStart), the value of
-/// `FACULTIES_WORKSPACE=`, a Mini provision's `workspace` field; lines
-/// starting with `#` are comments, not pins. A consumer of kind `other` has
-/// no known syntax, so its file is only scanned for any 32-hex revision of
-/// either configuration (legacy or projected), and the result is reported as
-/// advisory: such a scan cannot tell a comment from a pin. A Mini
+/// and no other. A pin is an actual argument or assignment ([`pins`]): an
+/// exact `--zooid-workspace ID` pair, an exact `FACULTIES_WORKSPACE=ID`
+/// assignment, or a Mini provision's `workspace` field. A consumer of kind
+/// `other` has no known syntax, so its file is only scanned for any 32-hex
+/// revision of either configuration (legacy or projected), and the result is
+/// reported as advisory: such a scan cannot tell a comment from a pin. A Mini
 /// provision's `model_collection` is remapped when it is a collection of
 /// this node's configuration.
 fn consumer_file(
@@ -1284,14 +1283,6 @@ fn consumer_file(
         }
         return Ok(notes);
     }
-    // The hex run starting at `at`, if it is a 32-hex id.
-    let id_at = |line: &str, at: usize| -> Option<Id> {
-        let rest = line[at..].trim_start_matches(['=', ' ', '\t', '"', '\'']);
-        let end = rest
-            .find(|c: char| !c.is_ascii_hexdigit())
-            .unwrap_or(rest.len());
-        (end == 32).then(|| Id::from_hex(&rest[..end])).flatten()
-    };
     let marker = match kind {
         "zooid-workspace" => Some("--zooid-workspace"),
         "faculties-workspace" => Some("FACULTIES_WORKSPACE"),
@@ -1300,25 +1291,7 @@ fn consumer_file(
     let mut seen = BTreeSet::new();
     match marker {
         Some(marker) => {
-            for line in text
-                .lines()
-                .filter(|line| !line.trim_start().starts_with('#'))
-            {
-                let mut from = 0;
-                while let Some(found) = line[from..].find(marker) {
-                    let at = from + found + marker.len();
-                    match id_at(line, at) {
-                        Some(id) => {
-                            seen.insert(id);
-                        }
-                        None => bail!(
-                            "{} has {marker} without a 32-hex revision after it",
-                            path.display()
-                        ),
-                    }
-                    from = at;
-                }
-            }
+            seen = pins(&text, marker).map_err(|why| anyhow!("{}: {why}", path.display()))?
         }
         None => {
             let bytes = text.as_bytes();
@@ -1363,6 +1336,82 @@ fn consumer_file(
         );
     }
     Ok(notes)
+}
+
+/// The revisions `text` pins with `marker`: `--zooid-workspace` as a
+/// command argument, or `FACULTIES_WORKSPACE` as an assignment. In a systemd
+/// unit (a file with a `[Section]` line) only `ExecStart=` lines are
+/// commands and only `Environment=` and `ExecStart=` lines carry
+/// assignments; elsewhere (a script or an environment file) every line does.
+/// Lines starting with `#` or `;` are comments. Words are split on
+/// whitespace and the pinned value must be the whole next word (the argument)
+/// or the whole value (the assignment), exactly 32 hex digits. Syntax this
+/// does not interpret is refused rather than guessed: quotes or backslashes
+/// on a line that names the marker, and `--zooid-workspace=ID`, which the
+/// CLI does not accept. Not a shell or systemd interpreter.
+fn pins(text: &str, marker: &str) -> Result<BTreeSet<Id>, String> {
+    let exact = |value: &str| -> Option<Id> {
+        (value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| Id::from_hex(value))
+            .flatten()
+    };
+    let unit = text.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with('[') && line.ends_with(']')
+    });
+    let argument = marker.starts_with("--");
+    let mut found = BTreeSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let body = if unit {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key.trim() {
+                "ExecStart" => value.trim_start_matches(['-', '@', ':', '+', '!']),
+                "Environment" if !argument => value,
+                _ => continue,
+            }
+        } else {
+            line.strip_prefix("export ").unwrap_or(line)
+        };
+        if !body.contains(marker) {
+            continue;
+        }
+        if body.contains(['"', '\'', '\\']) {
+            return Err(format!(
+                "{marker} on a line with quotes or backslashes, which this check does not \
+                 interpret: {line:?}"
+            ));
+        }
+        let words: Vec<&str> = body.split_whitespace().collect();
+        for (at, word) in words.iter().enumerate() {
+            if argument {
+                if *word == marker {
+                    let value = words.get(at + 1).copied().unwrap_or("");
+                    let id = exact(value).ok_or_else(|| {
+                        format!("{marker} is followed by {value:?}, not a 32-hex revision")
+                    })?;
+                    found.insert(id);
+                } else if word.starts_with(&format!("{marker}=")) {
+                    return Err(format!(
+                        "{word:?}: the CLI takes {marker} and its value as two words"
+                    ));
+                }
+            } else if let Some((name, value)) = word.split_once('=') {
+                if name == marker {
+                    let id = exact(value).ok_or_else(|| {
+                        format!("{marker} is assigned {value:?}, not a 32-hex revision")
+                    })?;
+                    found.insert(id);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// What `--apply` did.
