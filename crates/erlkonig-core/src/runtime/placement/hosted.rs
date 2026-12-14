@@ -8,7 +8,7 @@ use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
 use faculties::spawn::{
     ChildExit, ChildSpec, Commit, FeedEnd, HostKey, HostedMcp, LaunchConfig, LaunchRequest,
-    Placement, Provider, RealiseRequest, Realised, Refusal, Spawn, given_name, next_context_due,
+    Placement, Provider, RealiseRequest, Realised, Refusal, Spawn, require_zooid_name, next_context_due,
     unit_for,
 };
 use std::{
@@ -28,7 +28,7 @@ use triblespace::core::id::Id;
 use self::process::{OwnerLock, Process, Reaped, Stop, claim, scope_idle, supervise};
 
 fn scope(name: &str) -> Result<String> {
-    given_name(name)?;
+    require_zooid_name(name)?;
     Ok(format!("{}.scope", unit_for(name)))
 }
 

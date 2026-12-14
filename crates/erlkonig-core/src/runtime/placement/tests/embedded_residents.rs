@@ -244,9 +244,11 @@ fn declared(temp: &tempfile::TempDir, model: &Model, names: &[&str]) -> Result<(
 }
 
 fn declare_named(publisher: &Spawn, model: &Model, name: &str) -> Result<()> {
+    let brief = format!("Brief for {name}");
+    seed_named_zooid(publisher, name, &brief)?;
     publisher.spawn(&SpawnRequest {
         name: Some(name.into()),
-        brief: Some(format!("Brief for {name}")),
+        brief: Some(brief),
         spawner: PUBLISHER.into(),
         place: PlaceWish::Here,
         declare: DeclareWish {
@@ -444,6 +446,7 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
         };
         other.fixture_spawn()?
     };
+    seed_named_zooid(&foreign, "outside-resident", "other route")?;
     foreign.spawn(&SpawnRequest {
         name: Some("outside-resident".into()),
         brief: Some("other route".into()),
