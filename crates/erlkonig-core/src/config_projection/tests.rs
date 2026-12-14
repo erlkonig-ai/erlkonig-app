@@ -536,7 +536,7 @@ fn each_stop_condition_stops_before_any_write() {
                 manifest.consumers[0].revision = format!("{:X}", f.beta.id);
                 (manifest, true)
             },
-            "does not name",
+            "does not pin",
         ),
         (
             "conflicting health destinations",

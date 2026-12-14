@@ -66,6 +66,7 @@ use crate::node_schema as attrs;
 use crate::node_store::{
     ConfigView, NodeSettings, NodeStore, read_only_snapshot_as, reporting_revisions,
 };
+use crate::workspace::Workspace;
 
 /// The host's projection manifest: its part of the frozen colony manifest.
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -486,9 +487,16 @@ pub fn plan(
     if let Some(view) = &legacy {
         historical_revisions.extend(find!(state: Id,
             pattern!(&legacy_facts, [{ ?state @ metadata::tag: attrs::WORKSPACE }])));
-        let keyed_current: BTreeSet<Id> = match &keyed_view {
-            Some(keyed) => keyed.workspace_ids()?.into_iter().collect(),
-            None => BTreeSet::new(),
+        // Every current head per anchor in the keyed configuration, a
+        // withdrawal included: membership in the enrolled set is not enough.
+        let keyed_order = ObservationOrder::new(&keyed_facts, metadata::supersedes.id());
+        let keyed_heads = |anchor: Id| -> BTreeSet<Id> {
+            find!(state: Id, and!(
+                pattern!(&keyed_facts, [{ ?state @ metadata::tag: attrs::WORKSPACE,
+                    config::anchor: anchor }]),
+                maximal(state, &keyed_order),
+            ))
+            .collect()
         };
         for old in view.workspace_ids()? {
             let workspace = match view.workspace(old) {
@@ -531,32 +539,64 @@ pub fn plan(
                 attrs::workspace_route*: route_facts,
             };
             let new = revision.root().expect("a workspace revision has a root");
+            let heads = keyed_heads(workspace.anchor);
             let action = if !complete {
                 Action::Nothing("stopped: unmapped routes")
-            } else if keyed_current.contains(&new) {
-                Action::Present
-            } else {
-                let diverged = match &keyed_view {
-                    Some(keyed) => keyed_current.iter().any(|id| {
-                        keyed
-                            .workspace_revision(*id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|other| other.anchor == workspace.anchor)
-                    }),
-                    None => false,
+            } else if heads.is_empty() {
+                write(revision, &mut fragment);
+                Action::Write
+            } else if heads == BTreeSet::from([new]) {
+                // The one head is the projected revision: it must also
+                // resolve to exactly the projection.
+                let expected_workspace = Workspace {
+                    id: new,
+                    anchor: workspace.anchor,
+                    label: workspace.label.clone(),
+                    routes: routes
+                        .iter()
+                        .map(|(role_id, (_, successor))| (*role_id, *successor))
+                        .collect(),
                 };
-                if diverged {
-                    stops.push(format!(
-                        "the keyed configuration already holds another current revision of \
-                         workspace {:?} (anchor {:X}); it diverges from the projection",
-                        workspace.label, workspace.anchor
-                    ));
-                    Action::Nothing("stopped: keyed configuration diverges")
-                } else {
-                    write(revision, &mut fragment);
-                    Action::Write
+                let resolved = match &keyed_view {
+                    Some(keyed) => keyed.workspace(new),
+                    None => Ok(None),
+                };
+                match resolved {
+                    Ok(Some(found)) if found == expected_workspace => Action::Present,
+                    other => {
+                        stops.push(format!(
+                            "the keyed configuration's revision {new:X} of workspace {:?} \
+                             resolves to {}, not the projection; it diverges",
+                            workspace.label,
+                            match other {
+                                Ok(Some(found)) => format!(
+                                    "label {:?} anchor {:X} with {} routes",
+                                    found.label,
+                                    found.anchor,
+                                    found.routes.len()
+                                ),
+                                Ok(None) => "nothing current".into(),
+                                Err(error) => format!("an error ({error:#})"),
+                            }
+                        ));
+                        Action::Nothing("stopped: keyed configuration diverges")
+                    }
                 }
+            } else {
+                stops.push(format!(
+                    "the keyed configuration holds {} current heads for workspace {:?} \
+                     (anchor {:X}: {}), withdrawals included, not just the projected \
+                     revision {new:X}; it diverges",
+                    heads.len(),
+                    workspace.label,
+                    workspace.anchor,
+                    heads
+                        .iter()
+                        .map(|id| format!("{id:X}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                Action::Nothing("stopped: keyed configuration diverges")
             };
             workspaces.push(WorkspaceRow {
                 label: workspace.label,
@@ -665,17 +705,68 @@ pub fn plan(
             action: Action::Nothing("routed, unset: stays unset"),
         });
     }
-    let mut projected: BTreeSet<CollectionHandle> = desired
-        .iter()
-        .filter(|(_, (selected, _))| *selected)
-        .map(|(successor, _)| *successor)
-        .collect();
-    // Selected successors the keyed configuration already holds count too.
-    for successor in mapping.values() {
-        if selection::sync_selection(&keyed_facts, *successor) == Selection::Selected {
-            projected.insert(*successor);
+    // The keyed configuration's selections as they will stand: every root it
+    // already names, with this projection's writes over them. Exactness is
+    // read from that, never from the manifest's mapping alone.
+    let mut final_state: BTreeMap<CollectionHandle, Selection> = find!(root: CollectionHandle,
+        pattern!(&keyed_facts, [{ _?state @ selection::sync_collection: ?root }]))
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .map(|root| (root, selection::sync_selection(&keyed_facts, root)))
+    .collect();
+    for (successor, (selected, _)) in &desired {
+        let state = final_state.entry(*successor).or_insert(Selection::Unset);
+        if *state == Selection::Unset {
+            *state = if *selected {
+                Selection::Selected
+            } else {
+                Selection::Unselected
+            };
         }
     }
+    let successors_named: BTreeSet<CollectionHandle> = mapping.values().copied().collect();
+    for (root, state) in &final_state {
+        match state {
+            Selection::Conflicted(heads) => stops.push(format!(
+                "the keyed configuration's selection of {} is Conflicted ({} heads): nothing \
+                 is chosen here",
+                hex_handle(*root),
+                heads.len()
+            )),
+            Selection::Unset => {}
+            _ if successors_named.contains(root) || expected.contains(root) => {}
+            other => stops.push(format!(
+                "the keyed configuration holds {other:?} for {}, which the manifest neither \
+                 maps nor expects",
+                hex_handle(*root)
+            )),
+        }
+    }
+    // Every mapped legacy state, Unset included, arrives at its successor
+    // exactly. Conflicts on either side have stopped above.
+    for (legacy_root, successor) in &mapping {
+        let from = selection::sync_selection(&legacy_facts, *legacy_root);
+        let to = final_state
+            .get(successor)
+            .cloned()
+            .unwrap_or(Selection::Unset);
+        if matches!(from, Selection::Conflicted(_)) || matches!(to, Selection::Conflicted(_)) {
+            continue;
+        }
+        if from != to {
+            stops.push(format!(
+                "{} is {from:?} in the legacy configuration, and its successor {} would be \
+                 {to:?} in the keyed configuration",
+                hex_handle(*legacy_root),
+                hex_handle(*successor)
+            ));
+        }
+    }
+    let projected: BTreeSet<CollectionHandle> = final_state
+        .iter()
+        .filter(|(_, state)| **state == Selection::Selected)
+        .map(|(root, _)| *root)
+        .collect();
 
     let mut registers = Vec::new();
     if let Some(view) = &legacy {
@@ -977,14 +1068,9 @@ pub fn plan(
             }
         }
         if let Some(path) = &consumer.path {
-            match consumer_file(
-                path,
-                &consumer.kind,
-                old,
-                &historical_revisions,
-                &mapping,
-                &routed,
-            ) {
+            // Both sets: a consumer may already pin the projected revision.
+            let known: BTreeSet<Id> = historical_revisions.union(&current_new).copied().collect();
+            match consumer_file(path, &consumer.kind, old, &known, &mapping, &routed) {
                 Ok(found) => notes.extend(found),
                 Err(error) => stops.push(format!("consumer {:?}: {error:#}", consumer.name)),
             }
@@ -1005,6 +1091,38 @@ pub fn plan(
     let mut adopt = Vec::new();
     for (legacy_root, row) in &successors {
         let successor = mapping[legacy_root];
+        // A supplied spec is checked against the manifest's successor first,
+        // whether or not that successor is resident: a resident successor with
+        // another spec is not "present".
+        let minted = match (&row.mint, mint) {
+            (Some(spec), true) => {
+                let built = mint_roots(spec, keyed).and_then(|roots| {
+                    successor_descriptor(&snapshot, *legacy_root, &roots, spec.threshold)
+                });
+                match built {
+                    Err(error) => {
+                        stops.push(format!("mint {}: {error:#}", hex_handle(successor)));
+                        None
+                    }
+                    Ok((name, descriptor)) => {
+                        let computed = handle_of(&descriptor);
+                        if computed != successor {
+                            stops.push(format!(
+                                "the mint spec for {} describes {}, not the manifest's \
+                                 successor {}",
+                                hex_handle(*legacy_root),
+                                hex_handle(computed),
+                                hex_handle(successor)
+                            ));
+                            None
+                        } else {
+                            Some((spec, name, descriptor))
+                        }
+                    }
+                }
+            }
+            _ => None,
+        };
         if snapshot.contains_blob(successor)? {
             let facts: TribleSet = snapshot
                 .get(successor)
@@ -1015,51 +1133,33 @@ pub fn plan(
                     hex_handle(successor)
                 ));
             }
-            if let (true, Some(spec)) = (mint, &row.mint) {
+            // Content addressing: the resident descriptor is the spec's.
+            if let Some((spec, name, _)) = minted {
                 mints.push(MintRow {
                     legacy: *legacy_root,
                     successor,
-                    name: String::new(),
+                    name,
                     roots: spec.roots.clone(),
                     threshold: spec.threshold,
                     action: Action::Present,
                 });
             }
         } else {
-            match (&row.mint, mint) {
-                (Some(spec), true) => {
-                    let built = mint_roots(spec, keyed).and_then(|roots| {
-                        successor_descriptor(&snapshot, *legacy_root, &roots, spec.threshold)
+            match minted {
+                Some((spec, name, descriptor)) => {
+                    mints.push(MintRow {
+                        legacy: *legacy_root,
+                        successor,
+                        name,
+                        roots: spec.roots.clone(),
+                        threshold: spec.threshold,
+                        action: Action::Write,
                     });
-                    match built {
-                        Err(error) => {
-                            stops.push(format!("mint {}: {error:#}", hex_handle(successor)))
-                        }
-                        Ok((name, descriptor)) => {
-                            let computed = handle_of(&descriptor);
-                            if computed != successor {
-                                stops.push(format!(
-                                    "the mint spec for {} describes {}, not the manifest's \
-                                     successor {}",
-                                    hex_handle(*legacy_root),
-                                    hex_handle(computed),
-                                    hex_handle(successor)
-                                ));
-                            } else {
-                                mints.push(MintRow {
-                                    legacy: *legacy_root,
-                                    successor,
-                                    name,
-                                    roots: spec.roots.clone(),
-                                    threshold: spec.threshold,
-                                    action: Action::Write,
-                                });
-                                mint_fragments.push((successor, descriptor));
-                            }
-                        }
-                    }
+                    mint_fragments.push((successor, descriptor));
                 }
-                _ => stops.push(format!(
+                // The spec's own stop says why.
+                None if mint && row.mint.is_some() => {}
+                None => stops.push(format!(
                     "successor {} (of {}) is not resident{}",
                     hex_handle(successor),
                     hex_handle(*legacy_root),
@@ -1131,15 +1231,21 @@ fn mint_roots(spec: &MintSpec, keyed: &KeyedWriter) -> Result<Vec<Blob<SigningPu
         .collect()
 }
 
-/// Check a consumer's file read-only: it must pin the declared revision and
-/// no other revision of the legacy configuration. A Mini provision's
-/// `workspace` must be it exactly; its `model_collection` is remapped when
-/// it is a collection of this node's configuration.
+/// Check a consumer's file read-only: it must pin the declared revision
+/// and no other. What counts as a pin depends on the kind: the argument of
+/// `--zooid-workspace` (a unit's ExecStart), the value of
+/// `FACULTIES_WORKSPACE=`, a Mini provision's `workspace` field; lines
+/// starting with `#` are comments, not pins. A consumer of kind `other` has
+/// no known syntax, so its file is only scanned for any 32-hex revision of
+/// either configuration (legacy or projected), and the result is reported as
+/// advisory: such a scan cannot tell a comment from a pin. A Mini
+/// provision's `model_collection` is remapped when it is a collection of
+/// this node's configuration.
 fn consumer_file(
     path: &Path,
     kind: &str,
     revision: Id,
-    revisions: &BTreeSet<Id>,
+    known: &BTreeSet<Id>,
     mapping: &BTreeMap<CollectionHandle, CollectionHandle>,
     routed: &BTreeSet<CollectionHandle>,
 ) -> Result<Vec<String>> {
@@ -1165,7 +1271,10 @@ fn consumer_file(
                     hex_handle(*successor)
                 )),
                 None if routed.contains(&model) => {
-                    bail!("its model_collection {} is routed and has no successor", hex_handle(model))
+                    bail!(
+                        "its model_collection {} is routed and has no successor",
+                        hex_handle(model)
+                    )
                 }
                 None => notes.push(format!(
                     "model_collection {} is not in this node's configuration (model pile): unchanged",
@@ -1175,34 +1284,82 @@ fn consumer_file(
         }
         return Ok(notes);
     }
+    // The hex run starting at `at`, if it is a 32-hex id.
+    let id_at = |line: &str, at: usize| -> Option<Id> {
+        let rest = line[at..].trim_start_matches(['=', ' ', '\t', '"', '\'']);
+        let end = rest
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(rest.len());
+        (end == 32).then(|| Id::from_hex(&rest[..end])).flatten()
+    };
+    let marker = match kind {
+        "zooid-workspace" => Some("--zooid-workspace"),
+        "faculties-workspace" => Some("FACULTIES_WORKSPACE"),
+        _ => None,
+    };
     let mut seen = BTreeSet::new();
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    while start < bytes.len() {
-        if !bytes[start].is_ascii_hexdigit() {
-            start += 1;
-            continue;
-        }
-        let mut end = start;
-        while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
-            end += 1;
-        }
-        if end - start == 32 {
-            if let Some(id) = Id::from_hex(&text[start..end]) {
-                if revisions.contains(&id) {
-                    seen.insert(id);
+    match marker {
+        Some(marker) => {
+            for line in text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+            {
+                let mut from = 0;
+                while let Some(found) = line[from..].find(marker) {
+                    let at = from + found + marker.len();
+                    match id_at(line, at) {
+                        Some(id) => {
+                            seen.insert(id);
+                        }
+                        None => bail!(
+                            "{} has {marker} without a 32-hex revision after it",
+                            path.display()
+                        ),
+                    }
+                    from = at;
                 }
             }
         }
-        start = end;
+        None => {
+            let bytes = text.as_bytes();
+            let mut start = 0;
+            while start < bytes.len() {
+                if !bytes[start].is_ascii_hexdigit() {
+                    start += 1;
+                    continue;
+                }
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                if end - start == 32 {
+                    if let Some(id) = Id::from_hex(&text[start..end]) {
+                        if known.contains(&id) {
+                            seen.insert(id);
+                        }
+                    }
+                }
+                start = end;
+            }
+            notes.push(format!(
+                "advisory: kind {kind:?} has no known pin syntax; a text scan found {} \
+                 revision(s) of either configuration, comments included",
+                seen.len()
+            ));
+        }
     }
     if !seen.contains(&revision) {
-        bail!("{} does not name {revision:X}", path.display());
+        bail!("{} does not pin {revision:X}", path.display());
     }
     if let Some(other) = seen.iter().find(|id| **id != revision) {
         bail!(
-            "{} also pins legacy revision {other:X}, which the manifest does not declare",
-            path.display()
+            "{} also pins revision {other:X}{}, which the manifest does not declare",
+            path.display(),
+            if known.contains(other) {
+                ""
+            } else {
+                " (not a revision of either configuration)"
+            }
         );
     }
     Ok(notes)
@@ -1460,11 +1617,13 @@ impl fmt::Display for Plan {
                 writeln!(f, "    {note}")?;
             }
         }
+        // A consumer declares the legacy revision or, on a rerun after it
+        // was updated, the projected one.
         let pinned: BTreeSet<Id> = self.consumers.iter().map(|row| row.old).collect();
         for row in self
             .workspaces
             .iter()
-            .filter(|row| !pinned.contains(&row.old))
+            .filter(|row| !pinned.contains(&row.old) && !pinned.contains(&row.new))
         {
             writeln!(
                 f,
