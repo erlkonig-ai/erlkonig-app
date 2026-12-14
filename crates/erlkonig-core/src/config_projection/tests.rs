@@ -776,3 +776,214 @@ fn the_cli_runs_on_an_app_data_dir_and_refuses_while_an_owner_holds_it() {
     assert_eq!(f.bytes(), after);
     assert!(command(&args(&["--bogus"])).is_err());
 }
+
+/// Write selections into the switched node's keyed configuration, as the
+/// keyed writer would: each a separate head, so two for one root conflict.
+fn keyed_selections(f: &Fixture, rows: &[(CollectionHandle, bool)]) {
+    let mut node = NodeStore::open_node(&f.pile(), &f.key()).unwrap();
+    let config = node.config;
+    for (root, selected) in rows {
+        node.writer
+            .commit(
+                &mut node.pile,
+                config,
+                entity! { &genid() @
+                    selection::sync_collection: *root,
+                    selection::sync_selected: *selected,
+                },
+            )
+            .unwrap();
+    }
+    node.pile.flush().unwrap();
+    node.close().unwrap();
+}
+
+/// A Selected root in the keyed configuration that the manifest neither maps
+/// nor expects stops the projection, before the first apply and on a cold
+/// rerun after a good one, and nothing is written either time.
+#[test]
+fn an_extra_keyed_selection_stops_before_and_after_apply() {
+    let extra = |f: &Fixture| keyed_private_handle("extra", &f.typed.public_key()).unwrap();
+    let f = fixture();
+    let extra_root = extra(&f);
+    keyed_selections(&f, &[(extra_root, true)]);
+    let before = f.bytes();
+    let (report, passed) = f.project(&f.manifest(&[]), true, true).unwrap();
+    assert!(!passed, "{report}");
+    assert!(report.contains(&hex_handle(extra_root)), "{report}");
+    assert_eq!(f.bytes(), before, "a stop writes nothing");
+
+    let f = fixture();
+    let extra_root = extra(&f);
+    let manifest = f.manifest(&[]);
+    let (report, passed) = f.project(&manifest, true, true).unwrap();
+    assert!(passed, "{report}");
+    keyed_selections(&f, &[(extra_root, true)]);
+    let before = f.bytes();
+    let (report, passed) = f.project(&manifest, true, true).unwrap();
+    assert!(!passed, "a cold rerun reports exact success: {report}");
+    assert!(report.contains(&hex_handle(extra_root)), "{report}");
+    assert_eq!(f.bytes(), before, "a stop writes nothing");
+}
+
+/// An enrolled Unset legacy root projects to an Unset successor: a keyed
+/// successor already Unselected, or Conflicted, stops the projection.
+#[test]
+fn an_unset_root_whose_keyed_successor_is_already_set_or_conflicted_stops() {
+    let f = fixture();
+    let memory = f.successor(f.beta.routes[&MEMORY]);
+    keyed_selections(&f, &[(memory, false)]);
+    let before = f.bytes();
+    let (report, passed) = f.project(&f.manifest(&[]), true, true).unwrap();
+    assert!(!passed, "{report}");
+    assert!(report.contains(&hex_handle(memory)), "{report}");
+    assert_eq!(f.bytes(), before, "a stop writes nothing");
+
+    let f = fixture();
+    let message = f.successor(f.beta.routes[&MESSAGE]);
+    keyed_selections(&f, &[(message, true), (message, false)]);
+    let before = f.bytes();
+    let (report, passed) = f.project(&f.manifest(&[]), true, true).unwrap();
+    assert!(!passed, "{report}");
+    assert!(report.contains(&hex_handle(message)), "{report}");
+    assert_eq!(f.bytes(), before, "a stop writes nothing");
+}
+
+/// --mint checks every supplied spec against the manifest's successor, also
+/// when that successor is already resident: a spec whose roots changed after
+/// a good apply stops, and nothing is written.
+#[test]
+fn a_mint_spec_is_checked_against_a_resident_successor() {
+    let f = fixture();
+    let manifest = f.manifest(&[]);
+    assert!(f.project(&manifest, true, true).unwrap().1);
+    let other = Signer::ml_dsa_44_from_seed(&[7; 32]).unwrap().public_key();
+    let mut changed = manifest.clone();
+    let row = changed
+        .collections
+        .iter_mut()
+        .find(|row| row.legacy == hex_handle(f.selected_only))
+        .unwrap();
+    row.mint = Some(MintSpec {
+        roots: vec!["self".into(), hex::encode(&other.bytes[..])],
+        threshold: 1,
+    });
+    let before = f.bytes();
+    let (report, passed) = f.project(&changed, true, true).unwrap();
+    assert!(!passed, "a changed spec was reported present: {report}");
+    assert!(report.contains("describes"), "{report}");
+    assert_eq!(f.bytes(), before, "a stop writes nothing");
+}
+
+/// Commit one fragment into the switched node's keyed configuration.
+fn keyed_commit(f: &Fixture, fragment: Fragment) {
+    let mut node = NodeStore::open_node(&f.pile(), &f.key()).unwrap();
+    let config = node.config;
+    node.writer
+        .commit(&mut node.pile, config, fragment)
+        .unwrap();
+    node.pile.flush().unwrap();
+    node.close().unwrap();
+}
+
+/// The projected revision of `legacy`'s workspace, after a good projection.
+fn projected_revision(f: &Fixture, legacy: &Workspace) -> Id {
+    let (mut node, _) = keyed_facts(f);
+    let view = node.config().unwrap();
+    let id = view
+        .workspace_ids()
+        .unwrap()
+        .into_iter()
+        .find(|id| view.workspace(*id).unwrap().unwrap().anchor == legacy.anchor)
+        .unwrap();
+    node.close().unwrap();
+    id
+}
+
+/// Workspace "present" is exact resolution, not membership. After a good
+/// projection, each of these on the keyed side stops a rerun before any
+/// write: the projected workspace withdrawn, a concurrent head for the same
+/// anchor, and another route added under the projected revision's id.
+#[test]
+fn a_keyed_workspace_that_does_not_resolve_to_the_projection_stops() {
+    type Change = fn(&Fixture, Id);
+    let changes: [(&str, Change); 3] = [
+        ("withdrawn", |f, _| {
+            let mut node = NodeStore::open_node(&f.pile(), &f.key()).unwrap();
+            let view = node.config().unwrap();
+            node.remove_workspace(&view, f.alpha.anchor).unwrap();
+            node.close().unwrap();
+        }),
+        ("a concurrent head", |f, _| {
+            keyed_commit(
+                f,
+                entity! {
+                    metadata::tag: attrs::WORKSPACE, config::anchor: f.alpha.anchor,
+                    attrs::enrolled: true, metadata::name: "alpha elsewhere",
+                },
+            )
+        }),
+        ("a changed route under the same id", |f, new| {
+            let extra = keyed_private_handle("extra route", &f.typed.public_key()).unwrap();
+            let route = entity! { config::anchor: COMPASS, config::selects: extra };
+            let route_id = route.root().unwrap();
+            keyed_commit(
+                f,
+                route + entity! { ExclusiveId::force_ref(&new) @ attrs::workspace_route: route_id },
+            )
+        }),
+    ];
+    for (what, change) in changes {
+        let f = fixture();
+        let manifest = f.manifest(&[]);
+        let (report, passed) = f.project(&manifest, true, true).unwrap();
+        assert!(passed, "{what}: {report}");
+        let new = projected_revision(&f, &f.alpha);
+        change(&f, new);
+        let before = f.bytes();
+        let (report, passed) = f.project(&manifest, true, false).unwrap();
+        assert!(!passed, "{what}: a rerun reports success: {report}");
+        assert!(report.contains("alpha"), "{what}: {report}");
+        let (report, passed) = f.project(&manifest, true, true).unwrap();
+        assert!(!passed, "{what}: {report}");
+        assert_eq!(f.bytes(), before, "{what}: a stop writes nothing");
+    }
+}
+
+/// A consumer already updated to the projected revision passes a rerun
+/// whose manifest names that revision, and a comment naming the old one is
+/// not a pin.
+#[test]
+fn a_consumer_already_on_the_projected_revision_passes_a_rerun() {
+    let f = fixture();
+    let mut manifest = f.manifest(&[]);
+    assert!(f.project(&manifest, true, true).unwrap().1);
+    let new = projected_revision(&f, &f.alpha);
+    let unit = f.dir.path().join("erlkonig-owner.service");
+    std::fs::write(
+        &unit,
+        format!(
+            "[Service]\n# before the cutover: --zooid-workspace {:X}\n\
+             ExecStart=/usr/bin/erlkonig serve --data-dir /scratch \
+             --zooid-workspace {new:X} --zooid-provider claude --zooid-workdir /scratch\n",
+            f.alpha.id
+        ),
+    )
+    .unwrap();
+    let mini = f.dir.path().join("mini.json");
+    let mut provision: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&mini).unwrap()).unwrap();
+    provision["workspace"] = serde_json::json!(format!("{new:x}"));
+    std::fs::write(&mini, serde_json::to_vec(&provision).unwrap()).unwrap();
+    for consumer in &mut manifest.consumers {
+        consumer.revision = format!("{new:X}");
+    }
+    let before = f.bytes();
+    let (report, passed) = f.project(&manifest, true, true).unwrap();
+    assert!(passed, "{report}");
+    assert!(
+        report.contains("already pins the projected revision"),
+        "{report}"
+    );
+    assert_eq!(f.bytes(), before, "the rerun writes nothing");
+}
