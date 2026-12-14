@@ -41,7 +41,7 @@ use triblespace::core::capability::keyed::Principal;
 use triblespace::core::capability::{CapabilityResource, QuorumOutcome, capability_action};
 use triblespace::core::collection::successor::{
     decide_authenticated_peer, decide_keyed_writer, keyed_private_descriptor,
-    ml_dsa_44_quorum_roots, quorum_binding,
+    links_ml_dsa_44_quorum, quorum_binding,
 };
 use triblespace::core::collection::{
     ACTION_READ, ACTION_WRITE, Collection, CollectionHandle, CollectionStoreExt,
@@ -345,7 +345,9 @@ where
             let facts: TribleSet = snapshot
                 .get(handle)
                 .map_err(|error| anyhow!("read the descriptor: {error:?}"))?;
-            if ml_dsa_44_quorum_roots(&facts).is_empty() {
+            // The fold's own predicate: a linked quorum binding, however
+            // malformed, makes a successor, decided for H only.
+            if !links_ml_dsa_44_quorum(&facts) {
                 let Some(place) = place else {
                     return Ok(Some(false));
                 };
