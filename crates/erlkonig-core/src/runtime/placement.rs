@@ -492,6 +492,7 @@ pub(super) fn run(
                     Ok(std::sync::Arc::new(
                         super::spawn_delivery::SpawnDelivery::new(
                             &data,
+                            &binding.pile,
                             binding.signer,
                             workspace,
                             &provision.launch.state_dir,

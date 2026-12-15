@@ -141,12 +141,12 @@ fn profile_dir(dir: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// What a bind replaces.
-enum Replaces {
+enum Replaces<'a> {
     /// The trusted launch hook's `--replaces`: exactly this one is saved.
     Exactly(Option<Id>),
     /// A node-owned run: the binding saved when it was committed, or the
     /// run's own.
-    Issued(Option<Id>),
+    Issued(Option<Id>, Option<&'a Binding>),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -415,6 +415,16 @@ impl Provisioned {
         Ok(Some((self.identity(old)?.into(), digest, transition)))
     }
 
+    fn predecessor_binding(&self, previous: &Predecessor) -> Result<Binding> {
+        Ok(Binding {
+            id: id(&previous.binding)?,
+            workspace: self.workspace,
+            persona: self.persona,
+            run: Some(id(&previous.run)?),
+            conversation: previous.conversation.clone(),
+        })
+    }
+
     pub(super) fn adapter_authority(
         &self,
         binding: &Binding,
@@ -439,13 +449,7 @@ impl Provisioned {
         let predecessor = spawn
             .predecessor
             .map(|previous| -> Result<_> {
-                let previous = Binding {
-                    id: id(&previous.binding)?,
-                    workspace: self.workspace,
-                    persona: self.persona,
-                    run: Some(id(&previous.run)?),
-                    conversation: previous.conversation,
-                };
+                let previous = self.predecessor_binding(&previous)?;
                 ensure!(
                     previous.id != binding.id,
                     "Spawn Agy predecessor repeats the active binding"
@@ -487,6 +491,7 @@ impl Provisioned {
         conversation: &str,
         run: Id,
         predecessor: Option<Id>,
+        pending: Option<&Binding>,
         resumes: &Path,
         publish: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<Id> {
@@ -498,7 +503,7 @@ impl Provisioned {
         self.bind_with(
             conversation,
             Some(run),
-            Replaces::Issued(predecessor),
+            Replaces::Issued(predecessor, pending),
             None,
             Some(resumes),
             publish,
@@ -517,7 +522,7 @@ impl Provisioned {
         &self,
         conversation: &str,
         run: Option<Id>,
-        replaces: Replaces,
+        replaces: Replaces<'_>,
         output: Option<&Path>,
         resumes: Option<&Path>,
         publish: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
@@ -548,11 +553,12 @@ impl Provisioned {
         ensure!(self.active_but(resumes)?, "delivery is paused");
         let old = self.saved_grant()?;
         let current = old.as_ref().map(|g| id(&g.binding)).transpose()?;
-        match replaces {
+        let pending = match replaces {
             Replaces::Exactly(replaces) => {
-                ensure!(current == replaces, "delivery binding predecessor mismatch")
+                ensure!(current == replaces, "delivery binding predecessor mismatch");
+                None
             }
-            Replaces::Issued(predecessor) => {
+            Replaces::Issued(predecessor, pending) => {
                 let own = match &old {
                     Some(grant) => {
                         self.authorized(grant)?
@@ -566,8 +572,9 @@ impl Provisioned {
                     "the saved delivery binding was issued after this run was committed; \
                      nothing is bound"
                 );
+                pending
             }
-        }
+        };
         let replaces = current;
         let binding = match &old {
             Some(grant)
@@ -598,11 +605,19 @@ impl Provisioned {
                             proof.profile_dir == self.dir && proof.adapter_sha256 == adapter_sha256
                         }) =>
                 {
-                    Some(Predecessor {
-                        binding: old.binding,
-                        run: old.run.context("missing Spawn Agy predecessor run")?,
-                        conversation: old.conversation,
-                    })
+                    // A second restart may overtake recovery. Keep the
+                    // already attested predecessor only for its exact
+                    // outstanding claim. Never infer authority from a file.
+                    match (old.spawn.and_then(|s| s.predecessor), pending) {
+                        (Some(prior), Some(held)) if self.predecessor_binding(&prior)? == *held => {
+                            Some(prior)
+                        }
+                        _ => Some(Predecessor {
+                            binding: old.binding,
+                            run: old.run.context("missing Spawn Agy predecessor run")?,
+                            conversation: old.conversation,
+                        }),
+                    }
                 }
                 _ => None,
             };

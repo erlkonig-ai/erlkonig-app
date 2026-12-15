@@ -48,6 +48,7 @@ pub(super) struct SpawnDelivery {
     /// Each child's committed run, until it ends, shared with selection.
     runs: Arc<ParentedRuns>,
     data: PathBuf,
+    pile: PathBuf,
     signer: [u8; 32],
     workspace: Id,
     state_dir: PathBuf,
@@ -133,6 +134,7 @@ pub(super) struct Child<'a> {
 impl SpawnDelivery {
     pub(super) fn new(
         data: &Path,
+        pile: &Path,
         signer: [u8; 32],
         workspace: Id,
         state_dir: &Path,
@@ -147,6 +149,7 @@ impl SpawnDelivery {
         Ok(Self {
             runs,
             data: data.to_owned(),
+            pile: pile.to_owned(),
             signer,
             workspace,
             state_dir: state_dir.to_owned(),
@@ -355,7 +358,19 @@ impl SpawnDelivery {
         let policy = Provisioned::load(&dir, Some(self.signer))?
             .with_context(|| format!("{name} has no delivery profile"))?;
         let handoff = Handoff::new(&self.state_dir, name);
-        policy.bind_run(conversation, run, predecessor, &dir.join(RETIRED), |publish| {
+        // The last handoff names the only delivery that can still need
+        // the older grant. Check the ledger: settled sidecars persist too.
+        let pending = match handoff.offer()? {
+            Some(offer) if Some(offer.binding) != predecessor => {
+                use faculties::orient::ledger::{DeliveryLedger, DeliveryState};
+                DeliveryLedger::open(&policy.owner_dir, &self.pile, policy.persona)?
+                    .get(offer.delivery)?
+                    .filter(|e| e.state == DeliveryState::Offered && e.binding.id == offer.binding)
+                    .map(|e| e.binding)
+            }
+            _ => None,
+        };
+        policy.bind_run(conversation, run, predecessor, pending.as_ref(), &dir.join(RETIRED), |publish| {
             let published = handoff.while_in_custody(run, || {
                 pause();
                 ensure!(
@@ -452,6 +467,7 @@ mod tests {
     fn delivery_in(node: &Node, runs: Arc<ParentedRuns>) -> SpawnDelivery {
         SpawnDelivery::new(
             &node.data,
+            &node.data,
             node.signer,
             node.workspace,
             &node.state,
@@ -482,6 +498,71 @@ mod tests {
     fn profile(node: &Node, name: &str) -> Provisioned {
         let dir = node.data.join(PROFILES).join(name);
         Provisioned::load(&dir, Some(node.signer)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_second_restart_keeps_the_binding_that_still_has_news() {
+        use faculties::orient::{
+            PresentationClaim,
+            ledger::{DeliveryEntry, DeliveryLedger, DeliveryState},
+        };
+        use triblespace::core::collection::records::CollectionHandle;
+        let node = node();
+        let name = "fed-restart";
+        let delivery = delivery(&node);
+        let handoff = Handoff::new(&node.state, name);
+        let bind = |run, conversation| {
+            delivery.provision(&child(&node, name, run)).unwrap();
+            handoff.open(run, 0).unwrap();
+            delivery.bind(name, run, conversation).unwrap();
+            let policy = profile(&node, name);
+            let current = policy.current().unwrap().unwrap().into();
+            let (_, previous) = policy.adapter_authority(&current).unwrap();
+            (current, previous)
+        };
+        let end = |run| {
+            delivery.end(name, run).unwrap();
+            handoff.close(run).unwrap();
+        };
+        let first = *genid();
+        let (original, _) = bind(first, "c-old");
+        let offer = late_offer(original.id, first);
+        let ledger =
+            DeliveryLedger::open(&node.data.join("orient"), &node.data, node.persona).unwrap();
+        ledger
+            .offer(&DeliveryEntry {
+                delivery: offer.delivery,
+                binding: original.clone(),
+                claim: PresentationClaim {
+                    observer: node.persona,
+                    collection: CollectionHandle::new([7; 32]),
+                    events: vec![*genid()],
+                    habits: vec![],
+                },
+                report: offer.report.clone(),
+                claimed_at: 1,
+                state: DeliveryState::Offered,
+                withdrawal: None,
+            })
+            .unwrap();
+        handoff.deliver(offer.clone()).unwrap();
+        end(first);
+        let second = *genid();
+        assert_eq!(bind(second, "middle").1.as_ref(), Some(&original));
+        end(second);
+        let third = *genid();
+        let (current, previous) = bind(third, "third");
+        assert_eq!(previous.as_ref(), Some(&original));
+        assert_eq!(
+            handoff
+                .lookup(original.id, offer.delivery, true, |_| unreachable!())
+                .unwrap(),
+            Answer::NotSubmitted
+        );
+        ledger.release(&original, offer.delivery).unwrap();
+        end(third);
+        // No unresolved delivery: the stale sidecar cannot keep the old grant.
+        assert_eq!(bind(*genid(), "fourth").1, Some(current));
     }
 
     #[test]
@@ -1716,6 +1797,7 @@ print(json.dumps(answer))
         let runs = Arc::new(ParentedRuns::default());
         let delivery = SpawnDelivery::new(
             &layout.dir,
+            &binding.pile,
             binding.signer,
             workspace.id,
             &state,
