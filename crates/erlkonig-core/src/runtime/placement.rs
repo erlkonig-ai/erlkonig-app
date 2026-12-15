@@ -937,10 +937,11 @@ fn observe(
             Ok(Realised::Refused(Refusal::AlreadyRealised { .. }))
                 if placement.pending.is_none() =>
             {
-                if let Some(lost_id) = hosted_lost_run {
+                if let Some((lost_id, why)) = hosted_lost_run {
                     lost_runs += 1;
                     problems.push(format!(
-                        "{}: run {lost_id:x} ended lost and needs operator recovery",
+                        "{}: run {lost_id:x} ended lost and was not restarted ({why}); it needs \
+                         operator recovery",
                         placement.name
                     ));
                 } else if placement.launch.provider.unwrap_or(provision.provider) == Provider::Local

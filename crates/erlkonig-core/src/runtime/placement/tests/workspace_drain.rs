@@ -416,6 +416,122 @@ fn aborted_drain_restores_placement_against_unchanged_revision() -> Result<()> {
     Ok(())
 }
 
+/// A standing zooid whose run its own node lost (the owner crashed, or could
+/// not record stopping it) is started again by the node's placement pass, as
+/// one its node stopped is: no operator recovery, nothing surfaced. An exit-0
+/// control short of its limit stays down (goal ad12ea7f).
+#[test]
+fn lost_run_of_a_standing_zooid_is_restarted_by_its_node() -> Result<()> {
+    use faculties::spawn::{ChildExit, Commit, LaunchRequest};
+
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_live_scratch(directory.path())?;
+    let lost_name = format!("restart-lost-{}", std::process::id());
+    let ok_name = format!("restart-ok-{}", std::process::id());
+
+    let publisher = fixture.fixture_spawn()?;
+    let lost_decl = publish(&publisher, &lost_name, PlaceWish::Here)?;
+    let ok_decl = publish(&publisher, &ok_name, PlaceWish::Here)?;
+
+    let parent = Spawn::new(
+        publisher.storage().clone(),
+        LaunchConfig {
+            parent_owned: true,
+            ..fixture.provision.launch.clone()
+        },
+    )
+    .with_launcher(fixture.launcher.clone())
+    .with_renderer(fixture.provision.renderer.clone().unwrap());
+
+    let commit_run = |name: &str, declaration: Id| -> Result<Id> {
+        let request = RealiseRequest {
+            name: name.into(),
+            workdir: Some(fixture.layout.dir.clone()),
+            effort: None,
+            provider: Some(Provider::Claude),
+            cover: CoverWish::default(),
+            resident: false,
+            spawner: None,
+            declaration: Some(declaration),
+            first_only: true,
+            occurrence: None,
+            workdir_root: Some(fixture.layout.dir.clone()),
+        };
+        match parent.commit(&LaunchRequest::Realise(request))? {
+            Commit::Committed(launched) => Ok(launched.run),
+            other => anyhow::bail!("expected Committed for {name}, got {other:?}"),
+        }
+    };
+
+    // The owner crashed with this run committed and unreaped: the next
+    // owner's startup recovery finishes it as lost (and must not refuse a
+    // lost run that is due), then its placement pass starts the next one.
+    let lost_run = commit_run(&lost_name, lost_decl.declaring.declaration)?;
+    let ok_run = commit_run(&ok_name, ok_decl.declaring.declaration)?;
+    parent.finish(
+        &ok_name,
+        ok_run,
+        ChildExit::Exited {
+            code: Some(0),
+            signal: None,
+        },
+    )?;
+
+    let mut runtime = fixture.start()?;
+    let runs = wait_for_run_count(&publisher, &lost_name, 2);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs[0].result,
+        ["lost"],
+        "recovery finished the crashed run as lost"
+    );
+    assert_eq!(
+        runs[1].previous_context,
+        [lost_run],
+        "the next context follows the lost one"
+    );
+    assert_eq!(
+        runs[1].realises, runs[0].realises,
+        "the same standing declaration"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = runtime.status();
+        if status
+            .last_zooid_start
+            .as_ref()
+            .is_some_and(|start| start.name == lost_name)
+        {
+            assert_eq!(status.zooid_placement_lost_runs, 0, "{status:?}");
+            assert!(
+                status
+                    .zooid_placement_problem
+                    .as_deref()
+                    .is_none_or(|problem| !problem.contains(&lost_name)),
+                "a restarted lost run is no problem: {status:?}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the node did not start the lost run's next context: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        publisher.show(&ok_name)?.runs.len(),
+        1,
+        "an exit-0 end short of its limit starts nothing"
+    );
+
+    publisher.storage().close()?;
+    runtime.finish()?;
+    Ok(())
+}
+
+/// What the node still leaves for a person: a context started for a lost run
+/// that is itself lost before its first turn (no crash loop). It is surfaced
+/// with why, and clears after rest and re-declare.
 #[test]
 fn lost_run_is_surfaced_as_placement_problem_and_clears_after_recovery() -> Result<()> {
     use faculties::spawn::{ChildExit, Commit, DeclareRequest, LaunchRequest};
@@ -459,8 +575,17 @@ fn lost_run_is_surfaced_as_placement_problem_and_clears_after_recovery() -> Resu
         }
     };
 
-    // Simulate one crashed/lost run (no parent_stopped) and one normal exit-0 control.
-    let lost_run = commit_run(&lost_name, lost_decl.declaring.declaration)?;
+    // A crashed/lost run (no parent_stopped), its next context lost in turn
+    // before its first turn, and one normal exit-0 control.
+    let first_lost = commit_run(&lost_name, lost_decl.declaring.declaration)?;
+    parent.finish(&lost_name, first_lost, ChildExit::Lost)?;
+    let lost_run = match parent.commit(&LaunchRequest::Next {
+        name: lost_name.clone(),
+        after: first_lost,
+    })? {
+        Commit::Committed(launched) => launched.run,
+        other => anyhow::bail!("expected the lost run's next context, got {other:?}"),
+    };
     parent.finish(&lost_name, lost_run, ChildExit::Lost)?;
     let ok_run = commit_run(&ok_name, ok_decl.declaring.declaration)?;
     parent.finish(
@@ -484,7 +609,8 @@ fn lost_run_is_surfaced_as_placement_problem_and_clears_after_recovery() -> Resu
             assert!(
                 problem.contains(&lost_name)
                     && problem.contains(&format!("{lost_run:x}"))
-                    && problem.contains("ended lost"),
+                    && problem.contains("ended lost")
+                    && problem.contains("first turn"),
                 "unexpected problem text: {problem}"
             );
             assert!(
@@ -526,8 +652,8 @@ fn lost_run_is_surfaced_as_placement_problem_and_clears_after_recovery() -> Resu
         persona: PUBLISHER.into(),
     })?;
 
-    let runs = wait_for_run_count(&publisher, &lost_name, 2);
-    assert_eq!(runs.len(), 2);
+    let runs = wait_for_run_count(&publisher, &lost_name, 3);
+    assert_eq!(runs.len(), 3);
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let status = runtime.status();

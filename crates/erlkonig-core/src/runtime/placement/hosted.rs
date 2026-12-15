@@ -59,7 +59,9 @@ fn vacant(spawn: &Spawn, name: &str) -> Result<bool> {
 
 pub(super) struct RealiseOutcome {
     pub(super) realised: Realised,
-    pub(super) lost_run: Option<Id>,
+    /// The zooid's latest run ended lost and is not due a next context
+    /// ([`next_context_due`]), with why: left for a person.
+    pub(super) lost_run: Option<(Id, String)>,
 }
 
 /// Only process handles, cancellation and pending end observations live
@@ -381,11 +383,16 @@ impl Children {
                     // Its lease or scope still has to clear before recovery.
                     self.recovered = false;
                 }
-                if !previous.parent_owned || next_context_due(&view, previous.id, host).is_err() {
+                let due = if previous.parent_owned {
+                    next_context_due(&view, previous.id, host).map(drop)
+                } else {
+                    Err("its node does not parent it".to_owned())
+                };
+                if let Err(why) = due {
                     let lost_run = (placement.pending.is_none()
                         && previous.ended()
                         && previous.result.iter().any(|res| res == "lost"))
-                    .then_some(previous.id);
+                    .then_some((previous.id, why));
                     return Ok(RealiseOutcome {
                         realised: Realised::Refused(refusal),
                         lost_run,

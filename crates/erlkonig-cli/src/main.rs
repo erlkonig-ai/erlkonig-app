@@ -27,6 +27,10 @@ fn run() -> Result<bool> {
         faculties_erp::cli::run_from(argv)?;
         return Ok(true);
     }
+    if argv.peek().is_some_and(|arg| arg == "discord-live") {
+        erlkonig_core::runtime::run_discord_live_command(argv.skip(1))?;
+        return Ok(true);
+    }
     if argv.peek().is_some_and(|arg| arg == "mcp-stdio") {
         erlkonig_core::transport::stdio_command(&argv.collect::<Vec<_>>()).map_err(anyhow::Error::msg)?;
         return Ok(true);
@@ -62,6 +66,7 @@ fn run() -> Result<bool> {
             args.zooids,
             args.wemm,
             args.tier1_watcher_socket,
+            args.discord_live_config,
         )?;
         return Ok(true);
     }

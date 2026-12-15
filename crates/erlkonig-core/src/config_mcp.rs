@@ -399,6 +399,9 @@ impl ConfigMcp {
                         "zooid_placement_failed":status.zooid_placement_problem.is_some(),
                         "zooid_placement_provision_lost":status.zooid_placement_provision_lost,
                         "zooid_placement_lost_runs":status.zooid_placement_lost_runs,
+                        "discord_live_running":status.discord_live_running,
+                        "discord_live_failed":status.discord_live_problem.is_some(),
+                        "discord_live_restarts":status.discord_live_restarts,
                         "cleanup_failures":status.node.cleanup_failures,
                         "retry_pending":status.node.retry_pending,
                         "retry_available":status.config_problem.is_none()

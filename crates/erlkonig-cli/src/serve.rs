@@ -19,8 +19,13 @@ pub fn run(
     zooids: Option<crate::command::Zooids>,
     wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
     tier1_watcher_socket: Option<PathBuf>,
+    discord_live_config: Option<PathBuf>,
 ) -> Result<()> {
     let mut control = StartupControl::new(false);
+    if let Some(path) = discord_live_config {
+        let cfg = erlkonig_core::runtime::DiscordLiveConfig::from_json_file(&path)?;
+        control = control.with_discord_live(cfg);
+    }
     if let Some(socket_path) = tier1_watcher_socket {
         #[cfg(not(unix))]
         {

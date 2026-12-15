@@ -117,6 +117,15 @@ pub struct Status {
     /// keyed path): missing index coverage, shown rather than hidden.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_maintained: Vec<String>,
+    /// True while the in-process Discord live worker is running.
+    #[serde(default)]
+    pub discord_live_running: bool,
+    /// Number of unexpected stops/restarts of the in-process Discord live worker.
+    #[serde(default)]
+    pub discord_live_restarts: u64,
+    /// Latest failure/restart diagnostic from the in-process Discord live worker.
+    #[serde(default)]
+    pub discord_live_problem: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

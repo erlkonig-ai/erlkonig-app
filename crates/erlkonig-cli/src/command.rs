@@ -8,6 +8,7 @@ pub const INPUT_LIMIT: usize = 1024 * 1024;
 pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
 
   erlkonig erp --help
+  erlkonig discord-live --help
   erlkonig mcp-stdio --data-dir DIR --url LOOPBACK [--delivery-credential-file PRIVATE_PATH]
   erlkonig delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING]
       claude-channel requires --credential-file. codex-app-server omits it.
@@ -21,6 +22,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
       [--wemm-models SPEC[,SPEC...] [--wemm-copy-weights 0|1]
        [--wemm-poll SECS] [--wemm-max-bound N] [--wemm-copy-min-free BYTES]]
       [--tier1-watcher-socket ABSOLUTE_PATH]
+      [--discord-live-config ABSOLUTE_JSON_PATH]
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig tools list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig call TOOL --url http://127.0.0.1:PORT/ [--workspace LABEL_OR_ID]
@@ -60,6 +62,7 @@ pub struct Args {
     pub zooids: Option<Zooids>,
     pub wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
     pub tier1_watcher_socket: Option<PathBuf>,
+    pub discord_live_config: Option<PathBuf>,
 }
 
 pub struct Zooids {
@@ -90,6 +93,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                 zooids: None,
                 wemm: None,
                 tier1_watcher_socket: None,
+                discord_live_config: None,
             });
         }
         if word.starts_with('-') {
@@ -99,7 +103,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                     | "--zooid-workspace" | "--zooid-provider" | "--zooid-workdir" | "--local-mind"
                     | "--wemm-models" | "--wemm-copy-weights" | "--wemm-poll"
                     | "--wemm-max-bound" | "--wemm-copy-min-free"
-                    | "--tier1-watcher-socket"
+                    | "--tier1-watcher-socket" | "--discord-live-config"
             ) {
                 bail!("unknown option; use --help");
             }
@@ -211,6 +215,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
             bail!("--tier1-watcher-socket must be an absolute path");
         }
     }
+    let discord_live_config = options.remove("--discord-live-config").map(PathBuf::from);
+    if let Some(path) = &discord_live_config {
+        if command != Command::Serve {
+            bail!("--discord-live-config applies only to serve");
+        }
+        if !path.is_absolute() {
+            bail!("--discord-live-config must be an absolute path");
+        }
+    }
     if command == Command::Serve && (url.is_some() || output_json) {
         bail!("serve uses the configured endpoint and prints its actual URL");
     }
@@ -224,6 +237,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         zooids,
         wemm,
         tier1_watcher_socket,
+        discord_live_config,
     })
 }
 
@@ -409,6 +423,14 @@ mod tests {
         );
         assert!(args(&["serve", "--tier1-watcher-socket", "relative.sock"]).is_err());
         assert!(args(&["tools", "list", "--tier1-watcher-socket", "/run/tier1.sock"]).is_err());
+        assert_eq!(
+            args(&["serve", "--discord-live-config", "/etc/erlkonig/discord-live.json"])
+                .unwrap()
+                .discord_live_config,
+            Some(PathBuf::from("/etc/erlkonig/discord-live.json"))
+        );
+        assert!(args(&["serve", "--discord-live-config", "relative.json"]).is_err());
+        assert!(args(&["tools", "list", "--discord-live-config", "/etc/discord.json"]).is_err());
     }
     #[test]
     fn ambiguous_labels_and_id_label_collisions_refuse_selection() {
