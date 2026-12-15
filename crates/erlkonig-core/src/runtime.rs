@@ -3079,15 +3079,21 @@ mod tests {
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
         let signer = init::prepare(&layout.bootstrap()).unwrap();
-        // Discord is not on the keyed writer yet: it signs with the retained
-        // key through the compatibility path, so its bundle is the legacy one
-        // the node made before its switch. After the switch the node's keyed
-        // configuration enrolls that bundle, as the cutover's projection would.
+        // Secrets still uses its legacy collection. Discord must sign as
+        // the switched node even while opening a pre-switch credential.
         let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
         let view = node.config().unwrap();
         let legacy = node.create_workspace(&view, "Discord Bridge").unwrap();
         let bundle = node.config().unwrap().workspace(legacy).unwrap().unwrap();
         node.close().unwrap();
+        let base_storage = faculties::storage::Storage::new(
+            layout.default_pile(),
+            Some(layout.default_key()),
+        );
+        let legacy_storage = base_storage.clone().with_collections(bundle.routes.clone());
+        let secret = faculties::secrets::Secrets::with_storage(legacy_storage)
+            .add("bot", b"synthetic-in-process-bot-token")
+            .unwrap();
         crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
@@ -3097,22 +3103,26 @@ mod tests {
             maintenance_enabled: true,
         })
         .unwrap();
+        let view = node.config().unwrap();
+        let keyed = node.create_workspace(&view, "Keyed Discord").unwrap();
+        let routes = node
+            .config()
+            .unwrap()
+            .workspace(keyed)
+            .unwrap()
+            .unwrap()
+            .routes;
+        let discord = faculties::schemas::discord::DEFAULT_SCOPE_ID;
         let mut enrolled = crate::workspace::Workspace::new(&bundle.label);
         enrolled.routes = bundle.routes;
+        enrolled.routes.insert(discord, routes[&discord]);
         let view = node.config().unwrap();
         let ws = node.put_workspace(&view, &enrolled).unwrap();
         let workspace = node.config().unwrap().workspace(ws).unwrap().unwrap();
         node.close().unwrap();
 
-        // Store the bot credential strictly inside the workspace's Secrets/Discord collections.
-        let base_storage = faculties::storage::Storage::new(
-            layout.default_pile(),
-            Some(layout.default_key()),
-        );
+        // Bind the existing credential on the new Discord route.
         let routed = base_storage.with_collections(workspace.routes.clone());
-        let secret = faculties::secrets::Secrets::with_storage(routed.clone())
-            .add("bot", b"synthetic-in-process-bot-token")
-            .unwrap();
         faculties::discord::Discord::with_storage(routed)
             .auth_set(secret)
             .unwrap();
@@ -3187,7 +3197,17 @@ mod tests {
             ),
         );
         owner_discord.preflight_write().unwrap();
-        owner_discord.record_bot_account("100000000000000001").unwrap();
+        let account = owner_discord
+            .record_bot_account("100000000000000001")
+            .unwrap();
+        let faculties::storage::Commit::Keyed(record) = account else {
+            panic!("the shared Discord writer used a legacy key");
+        };
+        assert_eq!(record.collection(), routes[&discord]);
+        assert_eq!(
+            faculties::storage::Author::Keyed(record.public_key()),
+            app.binding.node_id().unwrap().author()
+        );
         owner_discord
             .observe_utterance(
                 &Utterance {
