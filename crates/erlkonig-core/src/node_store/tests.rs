@@ -415,6 +415,33 @@ fn opaque_concurrent_settings_preserve_equal_values_and_conflicting_heads() {
 }
 
 #[test]
+fn keyed_config_distinguishes_unrelated_blobs_from_stale_edits_and_late_text() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("node.pile");
+    std::fs::File::create(&path)?;
+    let key = dir.path().join("self.key");
+    triblespace::core::signing_key_file::init(&key)?;
+    crate::node_keys::switched_fixture(&key);
+    let mut node = NodeStore::open_node(&path, &key)?;
+    let initial = node.config()?;
+    node.put_settings(&initial, &NodeSettings::default())?;
+    let edit = node.config()?;
+    node.pile.put::<blobencodings::UTF8String, _>("unrelated telemetry")?;
+    assert!(!node.config_changed(&edit)?);
+    node.put_settings(&edit, &NodeSettings { sync_enabled: false, ..Default::default() })?;
+    assert!(node.config_changed(&edit)?);
+    assert!(node.put_settings(&edit, &NodeSettings::default()).is_err());
+
+    let text = "workspace label arriving later";
+    let name = MemoryRepo::default().put::<blobencodings::UTF8String, _>(text)?;
+    let waiting = node.config()?;
+    assert!(waiting.text(name).is_err());
+    node.pile.put::<blobencodings::UTF8String, _>(text)?;
+    assert!(node.config_changed(&waiting)?);
+    node.close()
+}
+
+#[test]
 fn missing_text_remains_pending_and_arrival_invalidates_observation() {
     let (_dir, _path, _signer, mut node) = scratch();
     let item = genid();

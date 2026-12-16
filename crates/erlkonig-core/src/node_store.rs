@@ -503,7 +503,31 @@ impl NodeStore {
             bail!("configuration observation belongs to a different node");
         }
         self.pile.refresh().context("refresh node pile")?;
-        Ok(!view.is_current(&self.pile.snapshot()?))
+        let snapshot = self.pile.snapshot()?;
+        if view.is_current(&snapshot) {
+            return Ok(false);
+        }
+        // A keyed collection watches all blob arrivals for late signatures.
+        // Draining a resident writes unrelated blobs between the two edit
+        // checks. Only a blob-only invalidation may be a false alarm here.
+        let before = view.observed.snapshot();
+        if !matches!(self.writer, NodeWriter::Keyed(_))
+            || snapshot.changes_for(before, &view.text_dependencies()) != StoreChanges::NONE
+        {
+            return Ok(true);
+        }
+        let mut evidence = StoreDependencies::default();
+        evidence.records.insert(
+            triblespace::core::collection::CollectionRecordSelector::Collection(self.config.handle()),
+        );
+        evidence.capability_proofs = true;
+        if snapshot.changes_for(before, &evidence) != StoreChanges::BLOBS {
+            return Ok(true);
+        }
+        // Re-evaluate admission and require the same authorized foundations
+        // and readable facts. Any acquisition error still aborts the edit.
+        let current = ConfigView::from_snapshot(snapshot, self.config)?;
+        Ok(current.observed.cover() != view.observed.cover() || current.facts()? != view.facts()?)
     }
 
     pub fn poll_config(&mut self) -> Result<Option<ConfigView>> {
