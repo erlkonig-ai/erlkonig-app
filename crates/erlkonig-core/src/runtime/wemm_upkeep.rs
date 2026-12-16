@@ -26,7 +26,9 @@ pub struct WemmUpkeepConfig {
 impl WemmUpkeepConfig {
     pub fn validate_basic(&self) -> Result<()> {
         if self.models.trim().is_empty() {
-            bail!("--wemm-models must name at least one model (COLLECTION/ROOT/profile or ROOT/profile)");
+            bail!(
+                "--wemm-models must name at least one model (COLLECTION/ROOT/profile or ROOT/profile)"
+            );
         }
         if self.poll_interval.is_zero() {
             bail!("--wemm-poll must be at least 1 second");
@@ -155,9 +157,8 @@ mod enabled {
             serve_poll,
             || upkeep.borrow_mut().pass(&storage),
             || {
-                let answered = storage.with_store(|store, signer, rt| {
-                    upkeep.borrow().other().serve_queries(store, signer, rt)
-                });
+                let answered = storage
+                    .with_authored(|writer, rt| upkeep.borrow().other().serve_queries(writer, rt));
                 match answered {
                     Ok(0) => {}
                     Ok(n) => eprintln!("erlkonig-wemm: answered {n} WeMM query(ies)"),
