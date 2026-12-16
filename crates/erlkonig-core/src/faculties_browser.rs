@@ -252,16 +252,14 @@ impl ViewerNode {
         &self,
         selected: &Workspace,
         cancelled: impl Fn() -> bool,
-        operation: impl FnOnce(&mut Pile, &ed25519_dalek::SigningKey) -> Result<T>,
+        operation: impl FnOnce(&mut Pile, &faculties::storage::NodeKey) -> Result<T>,
     ) -> Result<T> {
         self.with_node(&cancelled, |node| {
             let current = node.config()?.workspace(selected.id)?;
             if current.as_ref() != Some(selected) { bail!("Workspace changed; choose it again."); }
             if self.is_stopping() || cancelled() { bail!("The viewer request was cancelled."); }
             let shared = node.pile.clone();
-            // The viewer reads and writes Goals, which is not yet on the
-            // keyed writer: the compatibility signer (goal 5924d7ad).
-            let signer = node.writer.compat_signer()?;
+            let signer = node.writer.faculty_key()?;
             shared.with_pile(|pile| operation(pile, &signer))
         })
     }
@@ -417,6 +415,31 @@ mod tests {
         let node = guard.as_mut().unwrap();
         assert!(node.config().unwrap().workspace(first).unwrap().is_some());
         guard.take().unwrap().close().unwrap();
+    }
+
+    #[test]
+    fn switched_viewer_borrows_the_active_key_without_reopening_the_retired_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = Bootstrap::new(dir.path());
+        init::prepare(&bootstrap).unwrap();
+        crate::node_keys::switched_fixture(&bootstrap.key);
+        let mut node = NodeStore::open_node(&bootstrap.pile, &bootstrap.key).unwrap();
+        let view = node.config().unwrap();
+        let id = node.create_workspace(&view, "Switched").unwrap();
+        let selected = node.config().unwrap().workspace(id).unwrap().unwrap();
+        let expected = node.writer.keyed().unwrap().handle();
+        std::fs::rename(
+            bootstrap.key.with_file_name(triblespace::core::signing_key_file::switch::RETIRED_NAME),
+            dir.path().join("offline"),
+        ).unwrap();
+        let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
+        let reader = ViewerNode { node: Arc::new(Mutex::new(Some(node))), shutdown, interests: Default::default() };
+        reader.revalidate(&selected, || false).unwrap();
+        reader.with_workspace(&selected, || false, |_, key| {
+            assert_eq!(key.author(), faculties::storage::Author::Keyed(expected));
+            Ok(())
+        }).unwrap();
+        reader.node.lock().unwrap().take().unwrap().close().unwrap();
     }
 
     #[test]

@@ -211,7 +211,7 @@ fn observe(
         result.requested = Some(current.clone());
         let choice = &current;
         let data = node.with_workspace(choice, cancelled, |pile, signer| {
-            pollster::block_on(WorkspaceObservation::observe_tracked(pile, signer, &choice.routes, tracker.clone()))
+            pollster::block_on(WorkspaceObservation::observe_tracked_as(pile, signer, &choice.routes, tracker.clone()))
                 .map_err(|error| std::io::Error::other(error).into())
         }).map_err(|_| "These views are unavailable on this device. Waiting for local data.".to_owned())?;
         node.revalidate(choice, cancelled).map_err(|_| {

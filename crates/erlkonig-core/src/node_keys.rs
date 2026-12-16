@@ -218,9 +218,6 @@ pub struct KeyedWriter {
     signer: Arc<Signer>,
     public: Blob<SigningPublicKey>,
     place: VerifyingKey,
-    /// Where the retained key lies, for the compatibility path only
-    /// ([`NodeWriter::compat_signer`]). Its secret is not held here.
-    retained: Option<PathBuf>,
 }
 
 impl KeyedWriter {
@@ -234,7 +231,6 @@ impl KeyedWriter {
             signer: Arc::new(signer),
             public,
             place,
-            retained: None,
         })
     }
 
@@ -392,37 +388,26 @@ impl NodeWriter {
                 let place = signing_key_file::load_existing(&retained)
                     .with_context(|| format!("load retained key {}", retained.display()))?
                     .verifying_key();
-                let mut keyed = KeyedWriter::new(signer, place)?;
-                keyed.retained = Some(retained);
-                Ok(Self::Keyed(keyed))
+                Ok(Self::Keyed(KeyedWriter::new(signer, place)?))
             }
         }
     }
 
-    /// The compatibility path's signer (goal 5924d7ad), for an app path that
-    /// writes a not-yet-moved faculty's content, as faculties' `with_store`
-    /// does: the legacy key, or on a switched node the retained key, loaded
-    /// on each call. Nothing the node itself writes uses this.
-    pub fn compat_signer(&self) -> Result<SigningKey> {
+    /// Share the active signer with a faculty borrowing the open store.
+    pub(crate) fn faculty_key(&self) -> Result<faculties::storage::NodeKey> {
+        use faculties::storage::{KeyedNode, NodeKey};
+        Ok(match self {
+            Self::Legacy(key) => NodeKey::Legacy(key.clone()),
+            Self::Keyed(key) => NodeKey::Keyed(KeyedNode::new(key.signer.clone(), Some(key.place))?),
+        })
+    }
+
+    /// Legacy fixtures which seed data directly before a switch.
+    #[cfg(test)]
+    pub(crate) fn compat_signer(&self) -> Result<SigningKey> {
         match self {
             Self::Legacy(key) => Ok(key.clone()),
-            Self::Keyed(keyed) => {
-                let path = keyed
-                    .retained
-                    .as_ref()
-                    .context("this switched node has no retained legacy key")?;
-                let key = signing_key_file::load_existing(path).with_context(|| {
-                    format!(
-                        "a faculty not yet on the keyed writer (goal 5924d7ad) signs with the \
-                         retained legacy key {}",
-                        path.display()
-                    )
-                })?;
-                if key.verifying_key() != keyed.place {
-                    bail!("the retained key changed: it is not this node's placement name");
-                }
-                Ok(key)
-            }
+            Self::Keyed(_) => bail!("a switched writer has no legacy signer"),
         }
     }
 
