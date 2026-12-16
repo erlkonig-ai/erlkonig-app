@@ -11,14 +11,14 @@ fn pair() -> Result<(tempfile::TempDir, Scratch, Scratch)> {
     let (b_layout, b_key) = scratch_identity(&directory.path().join("receiver"))?;
     let keys = AdmissionPolicy::quorum([a_key.verifying_key(), b_key.verifying_key()], 1, None)?;
     let policy = CollectionPolicy::new(keys.clone(), keys);
-    let successor = spawn_successor(&[typed_key(&a_layout)?, typed_key(&b_layout)?])?;
+    let keys = [typed_key(&a_layout)?, typed_key(&b_layout)?];
     let person = genid().id;
     let (history, _) = archived_tail(NAME)?;
     let mut a = Scratch::configure_with(
         a_layout,
         a_key,
         policy.clone(),
-        Some(successor.clone()),
+        Some(&keys),
         person,
         &history,
         true,
@@ -27,7 +27,7 @@ fn pair() -> Result<(tempfile::TempDir, Scratch, Scratch)> {
         b_layout,
         b_key,
         policy,
-        Some(successor),
+        Some(&keys),
         person,
         &history,
         true,

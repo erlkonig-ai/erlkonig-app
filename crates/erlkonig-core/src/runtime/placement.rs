@@ -707,58 +707,34 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests;
 
-/// The executor writes each of its routes as the writer that will actually
-/// write it. Spawn is on the keyed writer: as the node, so on a switched node
-/// WRITE is decided for its typed key H on the exact route. Archive,
-/// Relations and Message are not yet (goal 5924d7ad): faculties' compatibility
-/// path signs them with the legacy key, on a switched node the retained one,
-/// so their legacy WRITE is checked for that key.
+/// Placement and settlement publish Spawn, Relations and Message as the
+/// active node. Archive still uses the compatibility writer (5924d7ad).
 fn require_placement_write(spawn: &Spawn) -> Result<()> {
     let storage = spawn.storage();
     let workspace = storage
         .selected_workspace()
         .context("missing zooid workspace binding")?;
-    let node = storage.node_key()?.id();
-    storage.with_store(|store, signer, _| {
-        use triblespace::core::capability::{CapabilityResource, QuorumOutcome};
-        use triblespace::core::collection::successor::decide_keyed_writer;
-        use triblespace::core::repo::KeyedProofRead;
-        let snapshot = store.snapshot()?;
-        for (role, label, moved) in [
-            (faculties::schemas::spawn::DEFAULT_SCOPE_ID, "Spawn", true),
-            (faculties::schemas::blockdag::DEFAULT_SCOPE_ID, "Archive", false),
-            (faculties::schemas::relations::DEFAULT_SCOPE_ID, "Relations", false),
-            (faculties::schemas::message::DEFAULT_SCOPE_ID, "Message", false),
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let snapshot = writer.store().snapshot()?;
+        for (role, label) in [
+            (faculties::schemas::spawn::DEFAULT_SCOPE_ID, "Spawn"),
+            (faculties::schemas::blockdag::DEFAULT_SCOPE_ID, "Archive"),
+            (faculties::schemas::relations::DEFAULT_SCOPE_ID, "Relations"),
+            (faculties::schemas::message::DEFAULT_SCOPE_ID, "Message"),
         ] {
             let root = *workspace
                 .routes
                 .get(&role)
                 .with_context(|| format!("zooid workspace has no {label} route"))?;
-            match (&node, moved) {
-                (faculties::storage::NodeId::Keyed { public, .. }, true) => {
-                    let collection =
-                        faculties::collection_names::open_workspace_in(&snapshot, root)
-                            .with_context(|| format!("zooid executor needs {label} WRITE"))?;
-                    let proofs = snapshot
-                        .keyed_proofs(CapabilityResource::from(collection.handle()))
-                        .map_err(|error| anyhow::anyhow!("read keyed proofs: {error:?}"))?;
-                    match decide_keyed_writer(&snapshot, root, public.get_handle(), &proofs) {
-                        QuorumOutcome::Met => {}
-                        outcome => anyhow::bail!(
-                            "zooid executor needs {label} WRITE: route blake3:{} does not admit \
-                             this node's typed key ({outcome:?})",
-                            hex::encode(root.raw)
-                        ),
-                    }
-                }
-                _ => {
-                    faculties::collection_names::open_workspace_write_in(
-                        &snapshot,
-                        signer.verifying_key(),
-                        root,
-                    )
+            if role == faculties::schemas::blockdag::DEFAULT_SCOPE_ID {
+                let legacy = node.place().context("Archive still needs a legacy signer")?;
+                faculties::collection_names::open_workspace_write_in(&snapshot, legacy, root)
                     .with_context(|| format!("zooid executor needs {label} WRITE"))?;
-                }
+            } else {
+                faculties::collection_names::open_workspace_in(&snapshot, root)
+                    .and_then(|collection| writer.preflight_write(collection, runtime))
+                    .with_context(|| format!("zooid executor needs {label} WRITE"))?;
             }
         }
         Ok(())

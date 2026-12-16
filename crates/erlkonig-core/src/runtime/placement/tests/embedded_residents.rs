@@ -207,7 +207,7 @@ fn wait(runtime: &Runtime, condition: impl Fn() -> bool) {
 fn declared(temp: &tempfile::TempDir, model: &Model, names: &[&str]) -> Result<(Scratch, Spawn)> {
     let (layout, signer) = scratch_identity(&temp.path().join("node"))?;
     let policy = triblespace::core::collection::private_policy(signer.verifying_key());
-    let mut fixture = Scratch::configure(
+    let mut fixture = Scratch::configure_switched(
         layout,
         signer,
         policy.clone(),
@@ -215,7 +215,7 @@ fn declared(temp: &tempfile::TempDir, model: &Model, names: &[&str]) -> Result<(
         &Fragment::empty(),
         false,
     )?;
-    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let mut node = fixture.node()?;
     let view = node.config()?;
     let mut workspace = view.workspace(fixture.provision.workspace)?.unwrap();
     for (role, name) in [
@@ -422,20 +422,23 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
     // Same physical node, signer, target host and model. This declaration is
     // routed through a different workspace's Spawn collection.
     let foreign = {
-        let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+        let mut node = fixture.node()?;
         let view = node.config()?;
         let mut workspace = crate::workspace::Workspace::new("other placement");
         workspace.routes = view.workspace(fixture.provision.workspace)?.unwrap().routes;
-        let other_spawn = node.pile.collection(
-            "other-spawn",
-            triblespace::core::collection::private_policy(fixture.signer.verifying_key()),
-        )?;
+        let other_spawn = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(successor_descriptor(
+                "other-spawn",
+                &[fixture.typed_key()?],
+            )?)?;
         workspace
             .routes
             .insert(schema::DEFAULT_SCOPE_ID, other_spawn.handle());
         let id = node.put_workspace(&view, &workspace)?;
         node.close()?;
         let other = Scratch {
+            typed: fixture.typed,
             layout: fixture.layout.clone(),
             signer: fixture.signer.clone(),
             launcher: fixture.launcher.clone(),
@@ -490,14 +493,15 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
         fixture.signer.verifying_key(),
     )?;
     let storage = publisher.storage();
-    let runs = storage.with_store(|store, signer, runtime| {
-        let collection = storage.open_collection_read(
-            store,
+    let runs = storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection = storage.open_collection_read_as(
+            writer.store(),
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
-        Ok(faculties::storage::read_fact_collection(collection, &store.snapshot()?)?.0)
+        Ok(faculties::storage::read_fact_collection(collection, &writer.store().snapshot()?)?.0)
     })?;
     for (index, name) in NAMES.into_iter().enumerate() {
         let run = publisher.show(name)?.runs[0].id;

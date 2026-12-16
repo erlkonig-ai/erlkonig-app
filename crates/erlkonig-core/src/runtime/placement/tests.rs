@@ -240,10 +240,11 @@ fn typed_key(layout: &Layout) -> Result<triblespace::core::blob::Blob<SigningPub
     }
 }
 
-/// A keyed Spawn successor whose READ and WRITE are each one ML-DSA-44
+/// A keyed successor whose READ and WRITE are each one ML-DSA-44
 /// quorum binding over `roots` at threshold 1: the keyed form of the
 /// one-of-two policy the pair's legacy collections keep.
-fn spawn_successor(
+fn successor_descriptor(
+    name: &str,
     roots: &[triblespace::core::blob::Blob<SigningPublicKey>],
 ) -> Result<Fragment> {
     use triblespace::core::capability::capability_action;
@@ -261,7 +262,7 @@ fn spawn_successor(
     )?;
     Ok(triblespace::core::collection::descriptor::named_with_policies::<
         blobencodings::SimpleArchive,
-    >("spawn", read + write))
+    >(name, read + write))
 }
 
 impl Scratch {
@@ -277,8 +278,7 @@ impl Scratch {
         Self::configure_with(layout, signer, policy, None, person, history, sync_enabled)
     }
 
-    /// A switched node alone: its Spawn route is its own keyed private
-    /// collection, the others stay `policy`.
+    /// A switched node alone, with its own key on every migrated route.
     fn configure_switched(
         layout: Layout,
         signer: SigningKey,
@@ -287,27 +287,21 @@ impl Scratch {
         history: &Fragment,
         sync_enabled: bool,
     ) -> Result<Self> {
-        let spawn = triblespace::core::collection::successor::keyed_private_descriptor(
-            "spawn",
-            &typed_key(&layout)?,
-        )?;
-        Self::configure_with(layout, signer, policy, Some(spawn), person, history, sync_enabled)
+        let roots = [typed_key(&layout)?];
+        Self::configure_with(layout, signer, policy, Some(&roots), person, history, sync_enabled)
     }
 
-    /// [`Self::configure`] with the Spawn route on the keyed successor
-    /// `spawn` when given. Archive, Relations and Message stay `policy`:
-    /// their faculties are not on the keyed writer yet, and sign with the
-    /// retained key through the compatibility path.
+    /// Archive remains on the legacy policy until its writer moves.
     fn configure_with(
         layout: Layout,
         signer: SigningKey,
         policy: CollectionPolicy,
-        spawn_descriptor: Option<Fragment>,
+        roots: Option<&[triblespace::core::blob::Blob<SigningPublicKey>]>,
         person: Id,
         history: &Fragment,
         sync_enabled: bool,
     ) -> Result<Self> {
-        let typed = spawn_descriptor.is_some();
+        let typed = roots.is_some();
         // A switched node's configuration is its keyed successor.
         let mut node = if typed {
             NodeStore::open_node(&layout.default_pile(), &layout.default_key())?
@@ -324,15 +318,18 @@ impl Scratch {
             },
         )?;
         let mut workspace = crate::workspace::Workspace::new("Placement fixture");
-        let spawn = match spawn_descriptor {
-            Some(descriptor) => node
-                .pile
-                .register_collection::<blobencodings::SimpleArchive>(descriptor)?,
-            None => node.pile.collection("spawn", policy.clone())?,
-        };
         let archive = node.pile.collection("archive", policy.clone())?;
-        let relations = node.pile.collection("relations", policy.clone())?;
-        let messages = node.pile.collection("message", policy)?;
+        let mut route = |name: &str| -> Result<_> {
+            Ok(match roots {
+                Some(keys) => node
+                    .pile
+                    .register_collection::<blobencodings::SimpleArchive>(successor_descriptor(name, keys)?)?,
+                None => node.pile.collection(name, policy.clone())?,
+            })
+        };
+        let spawn = route("spawn")?;
+        let relations = route("relations")?;
+        let messages = route("message")?;
         workspace
             .routes
             .insert(schema::DEFAULT_SCOPE_ID, spawn.handle());
@@ -354,7 +351,7 @@ impl Scratch {
                 ..Default::default()
             },
         )?;
-        node.pile.commit(relations, &signer, profile)?;
+        node.writer.commit(&mut node.pile, relations, profile)?;
         // These are direct fixture writes. Ordinary publishers keep their
         // own attachments usable as part of the Faculty write.
         let upkeep = tokio::runtime::Builder::new_current_thread()
@@ -667,7 +664,7 @@ fn synced_declaration_starts_once_on_the_receiving_node() -> Result<()> {
     let other_key = SigningKey::from_bytes(&[23; 32]);
     let roots = AdmissionPolicy::quorum([a_key.verifying_key(), b_key.verifying_key()], 1, None)?;
     let policy = CollectionPolicy::new(roots.clone(), roots);
-    let successor = spawn_successor(&[typed_key(&a_layout)?, typed_key(&b_layout)?])?;
+    let keys = [typed_key(&a_layout)?, typed_key(&b_layout)?];
     let person = genid().id;
     let name = "fixture-remote";
     let (history, tail) = archived_tail(name)?;
@@ -675,7 +672,7 @@ fn synced_declaration_starts_once_on_the_receiving_node() -> Result<()> {
         a_layout,
         a_key,
         policy.clone(),
-        Some(successor.clone()),
+        Some(&keys),
         person,
         &history,
         true,
@@ -684,7 +681,7 @@ fn synced_declaration_starts_once_on_the_receiving_node() -> Result<()> {
         b_layout,
         b_key,
         policy,
-        Some(successor),
+        Some(&keys),
         person,
         &history,
         true,
@@ -790,7 +787,7 @@ fn a_pre_switch_placement_reaches_only_its_host_which_signs_the_run_as_its_typed
     let b_typed = signing_key_file::init_typed(&b_next, SCHEME_ML_DSA_44)?.public_key();
     let roots = AdmissionPolicy::quorum([a_key.verifying_key(), b_key.verifying_key()], 1, None)?;
     let policy = CollectionPolicy::new(roots.clone(), roots);
-    let successor = spawn_successor(&[typed_key(&a_layout)?, b_typed.clone()])?;
+    let keys = [typed_key(&a_layout)?, b_typed.clone()];
     let person = genid().id;
     let name = "fixture-pre-switch";
     let (history, tail) = archived_tail(name)?;
@@ -798,7 +795,7 @@ fn a_pre_switch_placement_reaches_only_its_host_which_signs_the_run_as_its_typed
         a_layout,
         a_key,
         policy.clone(),
-        Some(successor.clone()),
+        Some(&keys),
         person,
         &history,
         true,
@@ -818,7 +815,7 @@ fn a_pre_switch_placement_reaches_only_its_host_which_signs_the_run_as_its_typed
         b_layout,
         b_key,
         policy,
-        Some(successor),
+        Some(&keys),
         person,
         &history,
         true,

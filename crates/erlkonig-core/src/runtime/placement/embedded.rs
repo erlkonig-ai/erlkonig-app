@@ -18,7 +18,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::JoinHandle;
-use triblespace::core::collection::CollectionStoreExt;
 use triblespace::core::metadata;
 use triblespace::core::repo::{StorageFlush, async_store::AcquiringReadControl};
 use triblespace::prelude::*;
@@ -506,19 +505,57 @@ fn record_start(
 }
 
 fn publish(storage: &Storage, fragment: Fragment, flushed: impl FnOnce()) -> Result<()> {
-    storage.with_store(|store, signer, runtime| {
-        let collection = storage.open_collection_write(
-            store,
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let collection = storage.open_collection_write_as(
+            writer.store(),
             schema::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
-        store.commit(collection, signer, fragment)?;
-        store.flush()?;
+        writer.commit(collection, fragment)?;
+        writer.store().flush()?;
         flushed();
-        runtime.block_on(faculties::storage::ensure_downstream(
-            store, collection, signer,
-        ))?;
-        Ok(())
+        writer.ensure_downstream(collection)
     })
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use triblespace::core::repo::{KeyedCommitRead, SnapshotSource};
+    use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    #[test]
+    fn embedded_run_flushes_under_the_active_key_without_a_legacy_secret() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join("embedded.pile");
+        let key = dir.path().join("self.key");
+        std::fs::File::create(&pile)?;
+        let public = signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?.public_key();
+        let storage = Storage::new(pile, Some(key));
+        let run = genid().id;
+        let mut flushed = false;
+        publish(&storage, realises_fragment(run, genid().id), || {
+            flushed = true
+        })?;
+        assert!(flushed);
+        storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let root = storage.open_collection_read_as(
+                writer.store(),
+                schema::DEFAULT_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            let snapshot = writer.store().snapshot()?;
+            let commits = snapshot.keyed_commits(root.handle())?;
+            assert_eq!(commits.len(), 1);
+            for commit in commits {
+                commit.verify(&*snapshot)?;
+                assert_eq!(commit.public_key(), public.get_handle());
+            }
+            Ok(())
+        })
+    }
 }
