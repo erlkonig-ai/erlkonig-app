@@ -21,21 +21,31 @@ impl<R: StoreRead> Discovery<R> {
     pub(super) fn observed(
         snapshot: ObservedStore<R>,
         signer: impl Into<faculties::storage::NodeId>,
-    ) -> Self {
+    ) -> Result<Self> {
         let signer = signer.into();
         let mut dependencies = snapshot.dependencies();
         // Discovery enumerates collection identities, not their record contents.
         // Compare that projection above; ATTACH and MERGE do not change scope.
         dependencies.all_records = false;
-        dependencies.records = signer
-            .config_handle()
-            .map(|config| [CollectionRecordSelector::Foundations(config)].into())
-            .unwrap_or_default();
+        let config = signer.config_handle()?;
+        dependencies.records = [CollectionRecordSelector::Foundations(config)].into();
         dependencies.capability_proofs = true;
-        Self {
-            snapshot: snapshot.into_inner(),
-            dependencies,
+        let snapshot = snapshot.into_inner();
+        if matches!(signer, faculties::storage::NodeId::Keyed { .. }) {
+            // A config claim can precede its key or signature. Track exactly
+            // what admission still needs, without waking on every data write.
+            let index = snapshot.index(&[config].into())?;
+            dependencies.blobs.extend(
+                index
+                    .awaited_keyed_blobs_in(config)
+                    .into_iter()
+                    .map(triblespace::core::inline::encodings::hash::Handle::to_hash),
+            );
         }
+        Ok(Self {
+            snapshot,
+            dependencies,
+        })
     }
 }
 
@@ -75,7 +85,7 @@ pub(super) fn prepare(
         demand.rule_roots =
             crate::rule_evaluation::routed_roots(&view).map_err(|error| format!("{error:#}"));
     }
-    let mut discovery = Discovery::observed(observed, signer.clone());
+    let mut discovery = Discovery::observed(observed, signer.clone())?;
     discovery.add_dependencies(view.text_dependencies());
     Ok((next, discovery, demand))
 }

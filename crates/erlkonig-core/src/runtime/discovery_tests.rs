@@ -13,7 +13,7 @@ fn remember(store: &mut Pile, signer: ed25519_dalek::VerifyingKey) -> Discovery<
     let observed = ObservedStore::new(store.snapshot().unwrap());
     AllAccessible::discover(&observed, signer, []).unwrap();
     selection::config_facts(&observed, signer).unwrap();
-    Discovery::observed(observed, signer)
+    Discovery::observed(observed, signer).unwrap()
 }
 
 #[test]
@@ -142,4 +142,79 @@ fn cancelling_discovery_joins_its_writer() {
     .unwrap();
     drop(job);
     assert!(ended.load(Ordering::SeqCst), "writer escaped its owner");
+}
+
+#[test]
+fn discovery_rechecks_configuration_when_only_its_signature_arrives() {
+    use triblespace::core::{
+        collection::{KeyedCommit, PreparedCollectionCommit, successor::keyed_private_descriptor},
+        repo::KeyedCommitStore,
+        signing::{Signer, SigningSignature},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scope.pile");
+    std::fs::File::create(&path).unwrap();
+    let key = Signer::ml_dsa_44_from_seed(&[71; 32]).unwrap();
+    let public = key.public_key();
+    let mut store = Pile::open_as_keyed(&path, public.get_handle()).unwrap();
+    let config = store
+        .register_collection::<blobencodings::SimpleArchive>(
+            selection::keyed_config_descriptor(&public).unwrap(),
+        )
+        .unwrap();
+    let data = store
+        .register_collection::<blobencodings::SimpleArchive>(
+            keyed_private_descriptor("data", &public).unwrap(),
+        )
+        .unwrap();
+    // Materialize the exact payload and metadata outside the config first.
+    let staged = PreparedCollectionCommit::from_fragment(entity! {
+        selection::sync_collection: data.handle(),
+        selection::sync_selected: true,
+    })
+    .commit_keyed(&mut store, data, &key)
+    .unwrap();
+    let (claim, _, signature) =
+        KeyedCommit::sign(&key, config.handle(), staged.data(), staged.metadata()).unwrap();
+    store.insert_keyed_commit(&claim).unwrap();
+    let id = faculties::storage::NodeId::Keyed {
+        public,
+        place: None,
+    };
+    let observed = ObservedStore::new(store.snapshot().unwrap());
+    assert!(
+        crate::node_keys::config_facts(&id, &observed)
+            .unwrap()
+            .is_empty()
+    );
+    AllAccessible::discover(&observed, id.clone(), []).unwrap();
+    let discovery = Discovery::observed(observed, id.clone()).unwrap();
+    store
+        .put::<blobencodings::UTF8String, _>("unrelated")
+        .unwrap();
+    assert!(
+        !discovery.due(&store.snapshot().unwrap()).unwrap(),
+        "unrelated blob"
+    );
+    store.put::<SigningSignature, _>(signature).unwrap();
+    let after = store.snapshot().unwrap();
+    let facts = crate::node_keys::config_facts(&id, &after).unwrap();
+    assert_eq!(
+        selection::sync_selection(&facts, data.handle()),
+        selection::Selection::Selected
+    );
+    assert!(
+        discovery.due(&after).unwrap(),
+        "newly admitted configuration"
+    );
+    let refreshed = ObservedStore::new(after);
+    crate::node_keys::config_facts(&id, &refreshed).unwrap();
+    AllAccessible::discover(&refreshed, id.clone(), []).unwrap();
+    let discovery = Discovery::observed(refreshed, id).unwrap();
+    store
+        .put::<blobencodings::UTF8String, _>("another unrelated blob")
+        .unwrap();
+    let due = discovery.due(&store.snapshot().unwrap()).unwrap();
+    store.close().unwrap();
+    assert!(!due, "unrelated blob after admission");
 }

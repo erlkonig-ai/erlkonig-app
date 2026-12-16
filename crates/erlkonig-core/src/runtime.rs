@@ -1913,7 +1913,7 @@ fn node_session(
                             keyed_targets = next.maintenance.clone();
                             retarget_rules(&mut rules, &observed, &node, status);
                             update(status, |s| { s.maintenance_targets = next.maintenance.len(); s.warnings = next.pending.clone(); });
-                            let mut discovery = Discovery::observed(observed, writer);
+                            let mut discovery = Discovery::observed(observed, writer)?;
                             discovery.add_dependencies(view.text_dependencies());
                             previous_snapshot = Some(discovery);
                         }

@@ -413,7 +413,7 @@ fn attachment_discovery_retargets_maintenance_on_store_changes() {
                 selected
             });
         if selected.is_some() {
-            previous = Some(super::Discovery::observed(observed, host.verifying_key()));
+            previous = Some(super::Discovery::observed(observed, host.verifying_key()).unwrap());
         }
         selected
     };
@@ -520,7 +520,7 @@ fn existing_collection_data_does_not_repeat_scope_discovery() {
         .unwrap();
     let observed = triblespace::core::collection::observed_store::ObservedStore::new(before);
     AllAccessible::discover(&observed, host.verifying_key(), []).unwrap();
-    let discovery = super::Discovery::observed(observed, host.verifying_key());
+    let discovery = super::Discovery::observed(observed, host.verifying_key()).unwrap();
     assert!(
         !discovery_due(&store.snapshot().unwrap(), Some(&discovery)).unwrap(),
         "ordinary data repeated scope discovery"
