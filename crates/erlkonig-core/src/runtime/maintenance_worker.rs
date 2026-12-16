@@ -176,20 +176,9 @@ pub(super) async fn keyed_pass(
 /// Publish a keyed pass in status. Not maintained is not a failure; it is
 /// shown, so missing index coverage is explicit.
 /// Publication counts and hop failures reach status through the observer.
-pub(super) fn report_keyed_pass(pass: &KeyedPass, rule_roots: usize, status: &Arc<Mutex<Status>>) {
+pub(super) fn report_keyed_pass(pass: &KeyedPass, status: &Arc<Mutex<Status>>) {
     update(status, |s| {
         s.not_maintained = pass.not_maintained.clone();
-        // Rule evaluation publishes conclusions with the legacy key; a
-        // switched node evaluates none until it is on the keyed writer.
-        s.rule_roots = 0;
-        s.rule_roots_skipped = if rule_roots == 0 {
-            Vec::new()
-        } else {
-            vec![format!(
-                "{rule_roots} routed rules roots: a switched node evaluates no rules until \
-                 the rule evaluator signs with its typed key"
-            )]
-        };
         if !pass.failures.is_empty() {
             s.node.problem = Some(format!("Maintenance: {}", pass.failures.join("; ")));
         }
@@ -218,60 +207,12 @@ pub(super) fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let signer = match writer {
-        crate::node_keys::NodeWriter::Legacy(signer) => signer,
-        crate::node_keys::NodeWriter::Keyed(keyed) => {
-            return pool.install(|| {
-                runtime.block_on(async {
-                    let mut observer = maintenance_observer(
-                        writer.place(),
-                        session,
-                        status,
-                        activity,
-                        metrics,
-                        diagnostics,
-                    );
-                    let stop_check = stop.clone();
-                    loop {
-                        if stop_check.is_stopping() {
-                            break;
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = stop.cancelled() => break,
-                            result = async {
-                                let demand = targets.borrow_and_update().clone();
-                                store.refresh()?;
-                                let family = metrics_maintenance_targets(&store.snapshot()?, metrics_root)?;
-                                let pass = keyed_pass(
-                                    &mut store,
-                                    keyed.signer(),
-                                    &demand.maintenance,
-                                    &mut |event| observer(event, &family),
-                                )
-                                .await?;
-                                let rules = demand.rule_roots.as_ref().map_or(0, Vec::len);
-                                report_keyed_pass(&pass, rules, status);
-                                tokio::select! {
-                                    _ = targets.changed() => {},
-                                    _ = wake.notified() => {},
-                                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-                                }
-                                Ok::<(), anyhow::Error>(())
-                            } => result?,
-                        }
-                    }
-                    Ok(())
-                })
-            });
-        }
-    };
     pool.install(|| {
         runtime.block_on(async {
             let mut driver = maintenance_driver([])?;
-            let mut rules = crate::rule_evaluation::Evaluators::new(signer.clone());
+            let mut rules = crate::rule_evaluation::Evaluators::new(writer.faculty_key()?);
             let mut observer = maintenance_observer(
-                signer.verifying_key(),
+                writer.place(),
                 session,
                 status,
                 activity,
@@ -289,13 +230,26 @@ pub(super) fn run(
                     _ = stop.cancelled() => break,
                     result = async {
                         let demand = targets.borrow_and_update().clone();
-                        driver.retarget(demand.maintenance.iter().copied().map(Target::Handle));
                         store.refresh()?;
                         let snapshot = store.snapshot()?;
                         let family = metrics_maintenance_targets(&snapshot, metrics_root)?;
                         apply_rule_roots(&mut rules, &snapshot, demand.rule_roots, status);
                         drop(snapshot);
-                        driver.tick(&mut store, signer, &mut |event| observer(event, &family)).await?;
+                        match writer {
+                            crate::node_keys::NodeWriter::Legacy(signer) => {
+                                driver.retarget(demand.maintenance.iter().copied().map(Target::Handle));
+                                driver.tick(&mut store, signer, &mut |event| observer(event, &family)).await?;
+                            }
+                            crate::node_keys::NodeWriter::Keyed(keyed) => {
+                                let pass = keyed_pass(
+                                    &mut store,
+                                    keyed.signer(),
+                                    &demand.maintenance,
+                                    &mut |event| observer(event, &family),
+                                ).await?;
+                                report_keyed_pass(&pass, status);
+                            }
+                        }
                         if !stop_check.is_stopping() {
                             let round = rules.poll(&mut store);
                             report_rules(&rules, round, status);

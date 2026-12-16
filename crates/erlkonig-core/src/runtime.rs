@@ -1426,7 +1426,7 @@ fn maintenance_observer<'a>(
 
 // Rule evaluation follows maintenance: derived upkeep of routed collections.
 // Routing or admission failures are reported, never a reason to stop sync.
-fn apply_rule_roots<R: triblespace::core::repo::StoreRead>(
+fn apply_rule_roots<R: triblespace::core::repo::StoreRead + triblespace::core::repo::KeyedProofRead>(
     rules: &mut crate::rule_evaluation::Evaluators<impl StoreSnapshot>,
     snapshot: &R,
     routed: std::result::Result<Vec<CollectionHandle>, String>,
@@ -1447,7 +1447,7 @@ fn apply_rule_roots<R: triblespace::core::repo::StoreRead>(
     }
 }
 
-fn retarget_rules<R: triblespace::core::repo::StoreRead>(
+fn retarget_rules<R: triblespace::core::repo::StoreRead + triblespace::core::repo::KeyedProofRead>(
     rules: &mut crate::rule_evaluation::Evaluators<impl StoreSnapshot>,
     snapshot: &R,
     node: &SharedNode,
@@ -1868,13 +1868,7 @@ fn node_session(
             diagnostics,
         );
         let mut driver = maintenance_driver([])?;
-        // Rule evaluation and the Driver sign with the legacy key: only an
-        // unswitched node runs them; a switched node keyed-attaches.
-        let legacy = match writer {
-            crate::node_keys::NodeWriter::Legacy(signer) => Some(signer.clone()),
-            crate::node_keys::NodeWriter::Keyed(_) => None,
-        };
-        let mut rules = legacy.clone().map(crate::rule_evaluation::Evaluators::new);
+        let mut rules = crate::rule_evaluation::Evaluators::new(writer.faculty_key()?);
         let mut previous_snapshot = None;
         *entered = true;
         update(status, |s| {
@@ -1892,7 +1886,6 @@ fn node_session(
         });
         let stop_check = stop.clone();
         let mut keyed_targets: Vec<CollectionHandle> = Vec::new();
-        let mut keyed_rule_roots = 0usize;
         let driven: Result<()> = runtime.block_on(async {
             let stopped = session_stopping(stop.clone()); tokio::pin!(stopped);
             loop {
@@ -1918,21 +1911,17 @@ fn node_session(
                             }
                             driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
                             keyed_targets = next.maintenance.clone();
-                            if let Some(rules) = rules.as_mut() {
-                                retarget_rules(rules, &observed, &node, status);
-                            } else {
-                                keyed_rule_roots = crate::rule_evaluation::routed_roots(&view).map_or(0, |roots| roots.len());
-                            }
+                            retarget_rules(&mut rules, &observed, &node, status);
                             update(status, |s| { s.maintenance_targets = next.maintenance.len(); s.warnings = next.pending.clone(); });
                             let mut discovery = Discovery::observed(observed, writer);
                             discovery.add_dependencies(view.text_dependencies());
                             previous_snapshot = Some(discovery);
                         }
-                        match (&legacy, writer) {
-                            (Some(signer), _) => {
+                        match writer {
+                            crate::node_keys::NodeWriter::Legacy(signer) => {
                                 driver.tick(&mut store, signer, &mut |event| observer(event, &metrics_targets)).await?;
                             }
-                            (None, crate::node_keys::NodeWriter::Keyed(keyed)) => {
+                            crate::node_keys::NodeWriter::Keyed(keyed) => {
                                 let pass = maintenance_worker::keyed_pass(
                                     &mut store,
                                     keyed.signer(),
@@ -1940,15 +1929,12 @@ fn node_session(
                                     &mut |event| observer(event, &metrics_targets),
                                 )
                                 .await?;
-                                maintenance_worker::report_keyed_pass(&pass, keyed_rule_roots, status);
+                                maintenance_worker::report_keyed_pass(&pass, status);
                             }
-                            (None, crate::node_keys::NodeWriter::Legacy(_)) => unreachable!("a legacy writer has its signer"),
                         }
                         if stop_check.borrow().is_none() {
-                            if let Some(rules) = rules.as_mut() {
-                                let round = rules.poll(&mut store);
-                                report_rules(rules, round, status);
-                            }
+                            let round = rules.poll(&mut store);
+                            report_rules(&rules, round, status);
                         }
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         Ok::<(), anyhow::Error>(())

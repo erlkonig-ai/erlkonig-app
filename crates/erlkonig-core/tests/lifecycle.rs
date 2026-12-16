@@ -934,16 +934,21 @@ mod rules {
         external.close().unwrap();
     }
 
-    /// On a switched node the session runs sync and maintenance, and the
-    /// routed rules root is listed as not evaluated: core's rule driver signs
-    /// its conclusions with an Ed25519 key, and a switched node signs nothing
-    /// with one. A program with a matching fact publishes no conclusion.
     #[test]
-    #[ignore = "a switched node does not evaluate rules yet: core's rule driver signs with an Ed25519 signer only, and a keyed driver signer is open on goal 5924d7ad"]
     fn workspace_rules_run_on_shared_pile_worker_when_sync_and_maintenance_are_enabled() {
+        switched_rules(true);
+    }
+
+    #[test]
+    fn workspace_rules_run_on_local_maintenance_without_sync() {
+        switched_rules(false);
+    }
+
+    fn switched_rules(sync: bool) {
         use triblespace::core::collection::KeyedCommitStoreExt;
+        use triblespace::core::repo::KeyedCommitRead;
         let (_dir, layout) = switched_fixture();
-        let mut app = start(&layout, true, true);
+        let mut app = start(&layout, sync, true);
         app.create_workspace(&app.config().unwrap(), "Sync Rules")
             .unwrap();
         let handle = rules_root(&app);
@@ -969,11 +974,20 @@ mod rules {
         let (x1, y1) = (*genid(), *genid());
         let mut fact = TribleSet::new();
         link(&mut fact, x1, input, y1);
-        external.commit_keyed_fragment(root, &signer, fact.into()).unwrap();
+        external
+            .commit_keyed_fragment(root, &signer, fact.into())
+            .unwrap();
         external.flush().unwrap();
 
         wait_for(&app, |s| s.rule_roots == 1 && s.rule_publications >= 1);
         assert!(has(&mut external, root, x1, output, y1));
+        let commits = external.snapshot().unwrap().keyed_commits(handle).unwrap();
+        assert_eq!(commits.len(), 4, "three inputs and one conclusion");
+        assert!(
+            commits
+                .iter()
+                .all(|c| c.public_key() == signer.public_key().get_handle())
+        );
         assert!(app.status().rules_problem.is_none(), "{:?}", app.status());
         app.finish().unwrap();
         external.close().unwrap();

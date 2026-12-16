@@ -30,17 +30,17 @@
 //! and conclusions already held publish nothing.
 
 use anyhow::{Context, Result, bail};
-use ed25519_dalek::{SigningKey, VerifyingKey};
 use faculties::schemas::rules::{DEFAULT_SCOPE_ID as RULES_ROLE, ENVIRONMENT_ANCHOR};
+use faculties::storage::NodeKey;
 use std::error::Error as StdError;
 use std::time::Duration;
 use triblespace::core::collection::observed_store::ObservedStore;
-use triblespace::core::collection::{Collection, CollectionHandle, CollectionStore};
+use triblespace::core::collection::{Collection, CollectionHandle};
 use triblespace::core::query::register::Resolution;
 use triblespace::core::reactive::collection::AdvanceError;
 use triblespace::core::reactive::driver::{Bounds, CollectionDriver, DriverError, Outcome};
 use triblespace::core::repo::{
-    BlobStorePut, SnapshotSource, StorageFlush, StoreRead, StoreSnapshot,
+    KeyedCommitStore, KeyedProofRead, SnapshotSource, StorageFlush, Store, StoreRead, StoreSnapshot,
 };
 use triblespace::prelude::*;
 
@@ -69,15 +69,14 @@ pub(crate) fn routed_roots(view: &ConfigView) -> Result<Vec<CollectionHandle>> {
 }
 
 /// The exact root, if this node may publish its conclusions.
-fn admitted<S: StoreRead>(
+fn admitted<S: StoreRead + KeyedProofRead>(
     snapshot: &S,
     root: CollectionHandle,
-    subject: VerifyingKey,
+    signer: &NodeKey,
 ) -> Result<Collection<blobencodings::SimpleArchive>> {
     let collection =
         Collection::open(snapshot, root).context("rules root descriptor unavailable")?;
-    if !collection
-        .writer_is_admitted(snapshot, subject)
+    if !crate::node_keys::writes(&signer.id(), snapshot, collection)
         .context("check WRITE admission")?
     {
         bail!("this node is not admitted to write here; the root's writers evaluate it");
@@ -87,7 +86,7 @@ fn admitted<S: StoreRead>(
 
 struct Evaluator<T> {
     collection: Collection<blobencodings::SimpleArchive>,
-    driver: CollectionDriver<T>,
+    driver: CollectionDriver<T, NodeKey>,
     /// The last poll's problem, kept while the driver reports `Unchanged`.
     problem: Option<String>,
 }
@@ -96,7 +95,7 @@ struct Evaluator<T> {
 /// for this session only (like its worker handles), not retained data: each
 /// driver is rebuilt from the store whenever it is dropped.
 pub(crate) struct Evaluators<T> {
-    signer: SigningKey,
+    signer: NodeKey,
     evaluators: Vec<Evaluator<T>>,
     skipped: Vec<String>,
     /// Why the routed roots could not be read; the previous set stays.
@@ -111,7 +110,7 @@ pub(crate) struct Round {
 }
 
 impl<T: StoreSnapshot> Evaluators<T> {
-    pub(crate) fn new(signer: SigningKey) -> Self {
+    pub(crate) fn new(signer: NodeKey) -> Self {
         Self {
             signer,
             evaluators: Vec::new(),
@@ -154,12 +153,16 @@ impl<T: StoreSnapshot> Evaluators<T> {
 
     /// Follow a new routing/admission observation. A root that stays keeps its
     /// driver; a root that leaves drops it; a new root starts a fresh one.
-    pub(crate) fn retarget<S: StoreRead>(&mut self, snapshot: &S, routed: &[CollectionHandle]) {
+    pub(crate) fn retarget<S: StoreRead + KeyedProofRead>(
+        &mut self,
+        snapshot: &S,
+        routed: &[CollectionHandle],
+    ) {
         self.routing = None;
         let mut current = std::mem::take(&mut self.evaluators);
         self.skipped.clear();
         for &root in routed {
-            match admitted(snapshot, root, self.signer.verifying_key()) {
+            match admitted(snapshot, root, &self.signer) {
                 Ok(collection) => {
                     let kept = current.iter().position(|e| e.collection.handle() == root);
                     self.evaluators.push(match kept {
@@ -188,8 +191,8 @@ impl<T: StoreSnapshot> Evaluators<T> {
     /// session: an unpublished batch stays in its driver and is retried first.
     pub(crate) fn poll<S>(&mut self, store: &mut S) -> Round
     where
-        S: SnapshotSource<Snapshot = T> + BlobStorePut + CollectionStore + StorageFlush,
-        T: StoreRead,
+        S: SnapshotSource<Snapshot = T> + Store + KeyedCommitStore + StorageFlush,
+        T: StoreRead + KeyedProofRead,
         AdvanceError<
             <ObservedStore<T> as BlobStoreGet>::GetError<
                 <View<str> as TryFromBlob<blobencodings::UTF8String>>::Error,

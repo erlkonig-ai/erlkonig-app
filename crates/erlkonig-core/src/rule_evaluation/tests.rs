@@ -3,6 +3,7 @@
 //! reading, pile or model is consulted.
 
 use super::*;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::time::Instant;
 use triblespace::core::collection::{
     AdmissionPolicy, CollectionPolicy, CollectionSnapshotExt, CollectionStoreExt,
@@ -96,7 +97,7 @@ fn has(facts: &TribleSet, e: Id, a: Id, v: Id) -> bool {
 }
 
 fn evaluators(store: &mut MemoryRepo, roots: &[Root]) -> Evaluators<MemoryRepoSnapshot> {
-    let mut evaluators = Evaluators::new(key());
+    let mut evaluators = Evaluators::new(NodeKey::Legacy(key()));
     let routed: Vec<_> = roots.iter().map(|root| root.handle()).collect();
     evaluators.retarget(&store.snapshot().unwrap(), &routed);
     evaluators
@@ -299,6 +300,24 @@ fn a_root_this_node_cannot_write_is_left_to_its_writers() {
     // Routing it away drops its evaluator; nothing else is retained.
     evaluators.retarget(&store.snapshot().unwrap(), &[]);
     assert_eq!((evaluators.len(), evaluators.skipped().len()), (0, 0));
+}
+
+#[test]
+fn switched_evaluator_cannot_borrow_its_retained_keys_write_grant() {
+    use faculties::storage::KeyedNode;
+    use triblespace::core::signing::Signer;
+
+    let mut store = store();
+    let retained = key().verifying_key();
+    let legacy = root(&mut store, "historical", retained);
+    assert_eq!(evaluators(&mut store, &[legacy]).len(), 1);
+    let active = Signer::ml_dsa_44_from_seed(&[0x53; 32]).unwrap();
+    let node = KeyedNode::new(active, Some(retained)).unwrap();
+    let mut switched = Evaluators::<MemoryRepoSnapshot>::new(NodeKey::Keyed(node));
+    switched.retarget(&store.snapshot().unwrap(), &[legacy.handle()]);
+    assert_eq!(switched.len(), 0);
+    assert_eq!(switched.skipped().len(), 1);
+    assert!(switched.skipped()[0].contains("not admitted to write"));
 }
 
 #[test]
