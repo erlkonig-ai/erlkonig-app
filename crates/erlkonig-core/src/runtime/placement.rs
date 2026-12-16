@@ -707,15 +707,13 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests;
 
-/// Placement and settlement publish Spawn, Relations and Message as the
-/// active node. Archive still uses the compatibility writer (5924d7ad).
+/// Placement and settlement publish all four routes as the active node.
 fn require_placement_write(spawn: &Spawn) -> Result<()> {
     let storage = spawn.storage();
     let workspace = storage
         .selected_workspace()
         .context("missing zooid workspace binding")?;
     storage.with_authored(|writer, runtime| {
-        let node = writer.key().id();
         let snapshot = writer.store().snapshot()?;
         for (role, label) in [
             (faculties::schemas::spawn::DEFAULT_SCOPE_ID, "Spawn"),
@@ -727,15 +725,9 @@ fn require_placement_write(spawn: &Spawn) -> Result<()> {
                 .routes
                 .get(&role)
                 .with_context(|| format!("zooid workspace has no {label} route"))?;
-            if role == faculties::schemas::blockdag::DEFAULT_SCOPE_ID {
-                let legacy = node.place().context("Archive still needs a legacy signer")?;
-                faculties::collection_names::open_workspace_write_in(&snapshot, legacy, root)
-                    .with_context(|| format!("zooid executor needs {label} WRITE"))?;
-            } else {
-                faculties::collection_names::open_workspace_in(&snapshot, root)
-                    .and_then(|collection| writer.preflight_write(collection, runtime))
-                    .with_context(|| format!("zooid executor needs {label} WRITE"))?;
-            }
+            faculties::collection_names::open_workspace_in(&snapshot, root)
+                .and_then(|collection| writer.preflight_write(collection, runtime))
+                .with_context(|| format!("zooid executor needs {label} WRITE"))?;
         }
         Ok(())
     })

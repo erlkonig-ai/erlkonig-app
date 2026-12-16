@@ -14,7 +14,7 @@ pub(super) struct Request {
 pub(super) fn inspect(
     view: &ConfigView,
     args: Request,
-    signer: ed25519_dalek::VerifyingKey,
+    signer: faculties::storage::NodeId,
 ) -> Result<Value> {
     let workspace = view
         .workspace(revision(&args.workspace)?)?

@@ -2358,21 +2358,39 @@ fn newly_enrolled_workspace_cold_indexes_survive_remote_writes_and_reopen() {
 #[cfg(feature = "embedded-mini")]
 #[test]
 fn local_turns_follow_the_workspace_run_and_only_its_linked_samples() -> Result<()> {
+    check_local_turns(&Fixture::new())
+}
+
+#[cfg(feature = "embedded-mini")]
+#[test]
+fn local_turns_follow_the_active_node_after_a_switch() -> Result<()> {
+    let f = Fixture::new();
+    let binding = &f.config.binding;
+    {
+        let mut guard = f.config.node.lock().unwrap();
+        guard.take().unwrap().close()?;
+        crate::node_keys::switched_fixture(&binding.key);
+        *guard = Some(NodeStore::open_node(&binding.pile, &binding.key)?);
+    }
+    check_local_turns(&f)
+}
+
+#[cfg(feature = "embedded-mini")]
+fn check_local_turns(f: &Fixture) -> Result<()> {
     use drive::schema::{runtime, session, turn};
     use drive::telemetry::{TURN_COLLECTION_NAME, inkling::ink};
     use faculties::schemas::spawn;
-    use triblespace::core::collection::private_policy;
-    let f = Fixture::new();
     let session_id = genid().id;
     let run = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: session_id };
     let id = run.root().unwrap();
     let root = {
         let mut guard = f.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
-        let policy = private_policy(node.signer.verifying_key());
-        let runs = node.pile.collection("spawn", policy.clone())?;
-        node.pile.commit(runs, &node.signer, run)?;
-        let telemetry = node.pile.collection(TURN_COLLECTION_NAME, policy)?;
+        let runs = node.writer.private_collection(&mut node.pile, "spawn")?;
+        node.writer.commit(&mut node.pile, runs, run)?;
+        let telemetry = node
+            .writer
+            .private_collection(&mut node.pile, TURN_COLLECTION_NAME)?;
         let mut turns = Fragment::empty();
         for coord in 0..53u64 {
             let session = if coord == 52 { genid().id } else { session_id };
@@ -2387,7 +2405,7 @@ fn local_turns_follow_the_workspace_run_and_only_its_linked_samples() -> Result<
             };
         }
         turns += entity! { metadata::tag: turn::kind_turn, session::in_session: session_id };
-        node.pile.commit(telemetry, &node.signer, turns)?;
+        node.writer.commit(&mut node.pile, telemetry, turns)?;
         node.pile.flush()?;
         runs.handle()
     };

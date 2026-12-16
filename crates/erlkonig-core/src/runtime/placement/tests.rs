@@ -291,7 +291,6 @@ impl Scratch {
         Self::configure_with(layout, signer, policy, Some(&roots), person, history, sync_enabled)
     }
 
-    /// Archive remains on the legacy policy until its writer moves.
     fn configure_with(
         layout: Layout,
         signer: SigningKey,
@@ -318,7 +317,6 @@ impl Scratch {
             },
         )?;
         let mut workspace = crate::workspace::Workspace::new("Placement fixture");
-        let archive = node.pile.collection("archive", policy.clone())?;
         let mut route = |name: &str| -> Result<_> {
             Ok(match roots {
                 Some(keys) => node
@@ -327,6 +325,7 @@ impl Scratch {
                 None => node.pile.collection(name, policy.clone())?,
             })
         };
+        let archive = route("archive")?;
         let spawn = route("spawn")?;
         let relations = route("relations")?;
         let messages = route("message")?;
@@ -343,7 +342,8 @@ impl Scratch {
             faculties::schemas::message::DEFAULT_SCOPE_ID,
             messages.handle(),
         );
-        node.pile.commit(archive, &signer, history.clone())?;
+        node.writer
+            .commit(&mut node.pile, archive, history.clone())?;
         let (profile, _, _) = person_fragment(
             person,
             ProfileInput {
@@ -446,7 +446,7 @@ impl Scratch {
                     },
                 )
         } else {
-            // Content is signed by the retained legacy key (the /38 key layout).
+            // Before the switch the active signer is still the legacy key.
             Storage::shared_local(
                 self.layout.default_pile(),
                 Some(crate::node_keys::content_key(&self.layout.default_key())?),

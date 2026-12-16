@@ -210,7 +210,7 @@ fn declared(temp: &tempfile::TempDir, model: &Model, names: &[&str]) -> Result<(
     let mut fixture = Scratch::configure_switched(
         layout,
         signer,
-        policy.clone(),
+        policy,
         genid().id,
         &Fragment::empty(),
         false,
@@ -226,9 +226,8 @@ fn declared(temp: &tempfile::TempDir, model: &Model, names: &[&str]) -> Result<(
             "memory-journal",
         ),
     ] {
-        workspace
-            .routes
-            .insert(role, node.pile.collection(name, policy.clone())?.handle());
+        let collection = node.writer.private_collection(&mut node.pile, name)?;
+        workspace.routes.insert(role, collection.handle());
     }
     fixture.provision.workspace = node.put_workspace(&view, &workspace)?;
     node.close()?;
@@ -487,11 +486,9 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
     // The writer drained on shutdown. Each run must lead to the turns
     // of its own model session, even when both share one workspace.
     use drive::schema::{runtime, session, turn};
-    let telemetry = drive::repo_util::materialize_named_home(
-        &fixture.layout.default_pile(),
-        drive::telemetry::TURN_COLLECTION_NAME,
-        fixture.signer.verifying_key(),
-    )?;
+    let mut node = fixture.node()?;
+    let telemetry = drive::telemetry::turn_facts(&node.pile.snapshot()?, node.writer.id())?;
+    node.close()?;
     let storage = publisher.storage();
     let runs = storage.with_authored(|writer, runtime| {
         let node = writer.key().id();
@@ -509,7 +506,7 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
             find!(id: Id, pattern!(&runs, [{ run @ session::in_session: ?id }])).collect();
         assert_eq!(sessions.len(), 1);
         let id = sessions[0];
-        let samples: Vec<_> = find!(sample: Id, pattern!(&telemetry.facts, [{
+        let samples: Vec<_> = find!(sample: Id, pattern!(&telemetry, [{
             _?turn @ metadata::tag: turn::kind_turn, session::in_session: id,
             runtime::mind_sample: ?sample
         }]))

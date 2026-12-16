@@ -335,7 +335,7 @@ impl ConfigMcp {
         let result = match name {
             #[cfg(feature = "embedded-mini")]
             "config_local_turns" => {
-                let signer = node.signer.verifying_key();
+                let signer = node.writer.id();
                 drop(guard);
                 local_turns::inspect(&view, mcp::decode_arguments(arguments)?, signer)?
             }
