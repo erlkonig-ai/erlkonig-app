@@ -9,8 +9,7 @@ use faculties::schemas::{message, relations};
 use faculties::storage::Storage;
 use serde::Deserialize;
 use triblespace::core::budget::Budget;
-use triblespace::core::collection::{CollectionSnapshotExt, prepare_attached};
-use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
+use triblespace::core::collection::CollectionSnapshotExt;
 use triblespace::core::repo::{BlobStoreList, SnapshotSource};
 
 const MAX_MISSING_FOUNDATIONS_PER_ROOT: usize = 8;
@@ -66,23 +65,25 @@ pub(super) fn prepare_with_limits(
     fetch_limit: usize,
     source_bytes: u64,
 ) -> Result<Pending> {
-    storage.with_store(|store, signer, runtime| {
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
         // Check BOTH exact source admissions before publishing any attachment.
         // READ suffices for host-local MAPs; never request source WRITE.
-        let relations = storage.open_collection_read(
-            store,
+        let relations = storage.open_collection_read_as(
+            writer.store(),
             relations::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
-        let messages = storage.open_collection_read(
-            store,
+        let messages = storage.open_collection_read_as(
+            writer.store(),
             message::DEFAULT_SCOPE_ID,
-            signer.verifying_key(),
+            &node,
             runtime,
         )?;
         let mut pending = [0; 2];
         for (i, source) in [relations, messages].into_iter().enumerate() {
+            let store = writer.store();
             let (succinct, rank9) = faculties::storage::attach_fact_indexes(store, source)?;
             let before = store.snapshot()?;
             let selected = before.attached(rank9)?;
@@ -114,11 +115,9 @@ pub(super) fn prepare_with_limits(
             // side effect. Existing mappings and publication are reused; no
             // queryable ephemeral image escapes this explicit owner step.
             let budget = Budget::SourceBytes(source_bytes);
-            let snapshot = store.snapshot()?;
-            prepare_attached(&snapshot, succinct, signer, budget)?.publish(store, signer)?;
-            let snapshot = store.snapshot()?;
-            prepare_attached(&snapshot, rank9, signer, budget)?.publish(store, signer)?;
-            pending[i] = store.snapshot()?.attached(rank9)?.residual().len();
+            writer.prepare_attached(succinct, budget)?;
+            writer.prepare_attached(rank9, budget)?;
+            pending[i] = writer.store().snapshot()?.attached(rank9)?.residual().len();
         }
         Ok(Pending {
             relations: pending[0],

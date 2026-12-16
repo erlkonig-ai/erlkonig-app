@@ -2312,6 +2312,63 @@ fn foreground_message_invalid_arguments_do_not_prepare() {
 }
 
 #[test]
+fn foreground_message_prepares_both_indexes_with_the_switched_key() -> Result<()> {
+    use triblespace::core::collection::{attached_to, CollectionRead};
+    use triblespace::core::metadata;
+    use triblespace::core::repo::SnapshotSource;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("node.pile");
+    fs::File::create(&path)?;
+    let key = dir.path().join("self.key");
+    signing_key_file::init(&key)?;
+    crate::node_keys::switched_fixture(&key);
+    let mut node = NodeStore::open_node(&path, &key)?;
+    let writer = node.writer.clone();
+    let active = writer.keyed().unwrap().handle();
+    let mut routes = faculties::storage::CollectionRoutes::new();
+    for (role, name) in [
+        (faculties::schemas::relations::DEFAULT_SCOPE_ID, "people"),
+        (faculties::schemas::message::DEFAULT_SCOPE_ID, "letters"),
+    ] {
+        let root = writer.private_collection(&mut node.pile, name)?;
+        routes.insert(role, root.handle());
+        for i in 0..2 {
+            writer.commit(&mut node.pile, root, entity! { metadata::name: format!("{name} {i}") })?;
+        }
+    }
+    node.close()?;
+    let storage = faculties::storage::Storage::shared_local(path.clone(), Some(key))
+        .with_collections(routes.clone())
+        .with_expected_signer(writer.id());
+    let partial = message_preparation::prepare_with_limits(&storage, 0, 1)?;
+    assert_eq!((partial.relations, partial.messages), (1, 1));
+    assert!(message_preparation::prepare(&storage)?.note().is_none());
+    storage.close()?;
+
+    // Reopen with just the active host identity. Check the actual signatures
+    // of both Succinct and Rank9, even though the retired key was available.
+    let mut pile = writer.open_pile(&path)?;
+    let snapshot = pile.snapshot()?;
+    assert_eq!(snapshot.records()?.count(), 0);
+    for root in routes.values() {
+        let indexes = attached_to(&snapshot, *root)?;
+        assert_eq!(indexes.len(), 2);
+        for index in indexes {
+            let records = snapshot.inner().keyed_attaches(index.handle)?;
+            assert_eq!(records.len(), 2);
+            for record in records {
+                assert_eq!(record.public_key(), active);
+                record.verify(&snapshot)?;
+            }
+        }
+    }
+    drop(snapshot);
+    pile.close()?;
+    Ok(())
+}
+
+#[test]
 fn foreground_message_budget_leaves_explicit_lag_then_reuses_durable_cover() {
     use triblespace::core::collection::{CollectionRead, CollectionRecordSelector};
     use triblespace::core::repo::SnapshotSource;
