@@ -60,15 +60,25 @@ fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() ->
     .with_tools(&alias)?;
     std::fs::remove_file(&alias)?;
     symlink(temp.path().join("different-generation"), &alias)?;
-    assert_eq!(Path::new(&provision.launch.spawn), generation.join("zooid"));
+    let canonical_generation = generation.canonicalize()?;
+    assert_eq!(
+        Path::new(&provision.launch.spawn),
+        canonical_generation.join("zooid")
+    );
     #[cfg(unix)]
     assert_eq!(provision.hosted_launch(None)?.spawn, provision.launch.spawn);
-    assert_eq!(provision.launch.faculties, generation.join("faculties"));
+    assert_eq!(
+        provision.launch.faculties,
+        canonical_generation.join("faculties")
+    );
     assert_eq!(
         Path::new(&provision.launch.secrets),
-        generation.join("secrets")
+        canonical_generation.join("secrets")
     );
-    assert_eq!(provision.launch.path.split(':').next(), generation.to_str());
+    assert_eq!(
+        provision.launch.path.split(':').next(),
+        canonical_generation.to_str()
+    );
     Ok(())
 }
 
@@ -288,7 +298,12 @@ impl Scratch {
         node.close()?;
 
         let mut launch = LaunchConfig::under_home(&layout.dir);
-        launch.faculties = "/bin/true".into();
+        launch.faculties = if cfg!(target_os = "macos") {
+            "/usr/bin/true"
+        } else {
+            "/bin/true"
+        }
+        .into();
         launch.local = Some(vec![
             "/usr/bin/printf".into(),
             "fixture resume=%s\\n".into(),

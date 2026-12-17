@@ -19,13 +19,19 @@ fn pair() -> Result<(tempfile::TempDir, Scratch, Scratch)> {
         // A wrong provider fallback must actually fail instead of merely
         // producing a mismatched property in an otherwise successful fake.
         node.provision.provider = Provider::Claude;
-        node.provision.launch.claude = "/bin/false".into();
+        node.provision.launch.claude = if cfg!(target_os = "macos") {
+            "/usr/bin/false"
+        } else {
+            "/bin/false"
+        }
+        .into();
         let script = node.layout.dir.join("actual-local-child.sh");
         std::fs::write(
             &script,
             r#"set -eu
-printf '%s|%s\n' "$PWD" "$(readlink /proc/$$/exe)" >> "$1"
-n=$(wc -l < "$1")
+exe=$(readlink /proc/$$/exe 2>/dev/null || printf '%s' "${BASH:-/bin/bash}")
+printf '%s|%s\n' "$PWD" "$exe" >> "$1"
+n=$(wc -l < "$1" | tr -d '[:space:]')
 for i in $(seq 1 6000); do
     test ! -e "$2/release$n" || exit 0
     sleep 0.02

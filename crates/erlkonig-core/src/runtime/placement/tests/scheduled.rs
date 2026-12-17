@@ -77,7 +77,7 @@ fi
 cat > "$d/last-wake"
 grep -q 'Read the current quiet goals once.' "$d/last-wake" || exit 64
 echo started >> "$d/starts"
-n=$(wc -l < "$d/starts")
+n=$(wc -l < "$d/starts" | tr -d '[:space:]')
 for _ in $(seq 1 800);do
     if test -e "$d/finish$n";then
         if [[ -n ${report:-} ]]; then
