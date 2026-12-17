@@ -390,6 +390,10 @@ fn sent(spawn: &Spawn) -> Result<std::collections::BTreeSet<Id>> {
         .collect())
 }
 
+// An incomplete foundation read backs the idle observer off for 30s. Allow
+// one retry plus the ordinary 20s launch budget for the first idle event.
+const FIRST_IDLE_TIMEOUT: Duration = Duration::from_secs(30 + 20);
+
 #[test]
 fn unknown_and_exhausted_capacity_wait_for_agy_without_republishing() -> Result<()> {
     use faculties::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GEMINI};
@@ -401,10 +405,21 @@ fn unknown_and_exhausted_capacity_wait_for_agy_without_republishing() -> Result<
     let spawn = connect(&f, &runtime)?;
     install_rule(&f, &spawn, &brief)?;
     let quiet = goal(&spawn, "wait for capacity")?;
-    let saved = scheduled::observed(|| {
+    let start = Instant::now();
+    let saved = loop {
         let out = sent(&spawn)?;
-        Ok((out.len() == 1).then_some(out))
-    })?;
+        ensure!(out.len() <= 1, "duplicate message for {quiet:x}");
+        if !out.is_empty() {
+            eprintln!("idle {quiet:x} message observed at {:?}", start.elapsed());
+            break out;
+        }
+        ensure!(
+            start.elapsed() < FIRST_IDLE_TIMEOUT,
+            "idle {quiet:x} has no message after {FIRST_IDLE_TIMEOUT:?}, placement problem {:?}",
+            runtime.status().zooid_placement_problem
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
     thread::sleep(Duration::from_secs(3));
     assert!(snapshot(&spawn, &name)?.runs.is_empty());
     for provider in [PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GEMINI] {
@@ -413,8 +428,14 @@ fn unknown_and_exhausted_capacity_wait_for_agy_without_republishing() -> Result<
     thread::sleep(Duration::from_secs(3));
     assert!(snapshot(&spawn, &name)?.runs.is_empty());
     assert_eq!(sent(&spawn)?, saved);
+    let available = Instant::now();
     quota(&spawn, PROVIDER_GEMINI, 40.0)?;
     let run = presented(&f, &spawn, &name, quiet)?;
+    eprintln!(
+        "idle {quiet:x} first presentation at {:?}, {:?} after capacity",
+        start.elapsed(),
+        available.elapsed()
+    );
     assert_eq!(sent(&spawn)?, saved);
     let second = goal(&spawn, "another quiet branch")?;
     assert_eq!(presented(&f, &spawn, &name, second)?, run);
@@ -453,8 +474,33 @@ fn failed_orientation(both_fail: bool) -> Result<()> {
     quota(&spawn, faculties::schemas::quota::PROVIDER_GEMINI, 5.0)?;
     install(&f, &spawn, &brief)?;
     let quiet = goal(&spawn, "failure before presentation")?;
-    // Two full placements and archive settlement can exceed one launch timeout.
-    wait_for_run_count(&spawn, &name, 1);
+    let start = Instant::now();
+    let mut last_problem = None;
+    loop {
+        let problem = runtime.status().zooid_placement_problem;
+        if problem.is_some() && last_problem != problem {
+            eprintln!("idle {quiet:x} at {:?}: {problem:?}", start.elapsed());
+            last_problem = problem;
+        }
+        let observed = match spawn.show(&name) {
+            Ok(view) if !view.runs.is_empty() => {
+                eprintln!(
+                    "idle {quiet:x} first run {:x} observed at {:?}, prior problem {last_problem:?}",
+                    view.runs[0].id,
+                    start.elapsed()
+                );
+                break;
+            }
+            Ok(view) => format!("{} declaration heads, no runs", view.declared.heads.len()),
+            Err(error) => format!("{error:#}"),
+        };
+        ensure!(
+            start.elapsed() < FIRST_IDLE_TIMEOUT,
+            "idle {quiet:x} for {name} after {FIRST_IDLE_TIMEOUT:?}: {observed}, last placement problem {last_problem:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Only now start the separate budget for failover and archive settlement.
     let runs = scheduled::observed(|| {
         let runs = spawn.show(&name)?.runs;
         Ok((runs.len() >= 2).then_some(runs))
@@ -484,6 +530,7 @@ fn failed_orientation(both_fail: bool) -> Result<()> {
     } else {
         fs::remove_file(pause)?;
         assert_eq!(presented(&f, &spawn, &name, quiet)?, runs[1].id);
+        eprintln!("idle {quiet:x} first presentation at {:?}", start.elapsed());
         assert_eq!(sent(&spawn)?.len(), 1);
         drop(spawn);
         runtime.finish()?;
