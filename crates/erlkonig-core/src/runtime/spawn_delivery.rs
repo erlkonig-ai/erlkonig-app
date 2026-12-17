@@ -1719,15 +1719,22 @@ mod tests {
         exercise_successor(FirstOutcome::Read);
     }
 
+    #[test]
+    fn read_after_an_intervening_binding() {
+        exercise_successor(FirstOutcome::ReadAfterBind);
+    }
+
     enum FirstOutcome {
         Refused,
         Rotate,
         Read,
+        ReadAfterBind,
     }
 
     fn exercise_successor(outcome: FirstOutcome) {
         let rotate = matches!(outcome, FirstOutcome::Rotate);
-        let read = matches!(outcome, FirstOutcome::Read);
+        let third = matches!(outcome, FirstOutcome::ReadAfterBind);
+        let read = third || matches!(outcome, FirstOutcome::Read);
         use super::super::{
             codex_delivery,
             delivery_authority::{NodeDeliveryAuthority, Source},
@@ -1996,6 +2003,15 @@ print(json.dumps(answer))
             delivery.provision(&successor).unwrap();
             delivery.end(NAME, abandoned).unwrap();
             successor.run = next;
+        }
+        if third {
+            let middle = *genid();
+            delivery.provision(&child(middle)).unwrap();
+            handoff.open(middle, 0).unwrap();
+            let between = delivery.bind(NAME, middle, "c-middle").unwrap();
+            assert_ne!(between, old);
+            handoff.close(middle).unwrap();
+            delivery.end(NAME, middle).unwrap();
         }
         // The successor binds; its owner is offered the same news anew.
         delivery.provision(&successor).unwrap();
