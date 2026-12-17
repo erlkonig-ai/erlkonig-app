@@ -126,15 +126,19 @@ pub(super) fn run(
                         apply_rule_roots(&mut rules, &snapshot, demand.rule_roots, status);
                         drop(snapshot);
                         driver.tick(&mut store, signer, &mut |event| observer(event, &family)).await?;
+                        // Sample once across all roots. Count evaluation time
+                        // against the wait without reading wall time a second time.
+                        let started = tokio::time::Instant::now();
+                        let now = crate::node_metrics::now_tai_ns()?;
                         if !stop_check.is_stopping() {
-                            let round = rules.poll(&mut store);
+                            let round = rules.poll_at(&mut store, now);
                             report_rules(&rules, round, status);
                         }
                         // A changed target set or incoming sync bytes wake an idle worker immediately.
                         tokio::select! {
                             _ = targets.changed() => {},
                             _ = wake.notified() => {},
-                            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                            _ = tokio::time::sleep(rules.wait_after(now, started.elapsed())) => {},
                         }
                         Ok::<(), anyhow::Error>(())
                     } => result?,

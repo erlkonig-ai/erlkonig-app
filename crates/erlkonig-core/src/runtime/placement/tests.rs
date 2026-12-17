@@ -720,6 +720,7 @@ fn rest_admits_no_successor_and_leaves_the_active_child_to_finish() -> Result<()
 
 /// Drive the ordinary placement and maintenance workers without calling the
 /// observer, publishing a synthetic tick, or starting a model.
+#[cfg(unix)]
 #[test]
 fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> Result<()> {
     use faculties::goals::{AddOptions, Goals};
@@ -732,6 +733,7 @@ fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> 
     for role in ["compass", "rules"] {
         let view = node.config()?;
         let mut ws = view.workspace(fixture.provision.workspace)?.unwrap();
+        ws.label = "Sky CC".into();
         let staging = node.add_private_role(&mut ws, role)?;
         fixture.provision.workspace = node.publish_workspace(&view, &ws, staging)?;
     }
@@ -740,7 +742,7 @@ fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> 
     let name = "fixture-observer";
     let installed = publish(&spawn, name, PlaceWish::Here)?;
     let control = StartupControl::new(false).with_placement_executor(
-        fixture.provision.clone().bind("Placement fixture".to_owned()));
+        fixture.provision.clone().bind("Sky CC".to_owned()));
     let mut runtime = Runtime::start_controlled_with_guard(&fixture.layout, &control, Arc::new(|| Ok(())))?;
     assert_eq!(runtime.services.provisioned_zooid_workspace(), Some(fixture.provision.workspace));
     let initial = wait_for_start(&runtime);
@@ -761,11 +763,28 @@ fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> 
         persona: Some(PUBLISHER),
         ..Default::default()
     })?;
-    faculties::rules::idle::install(
-        spawn.storage(), installed.zooid, installed.declaring.declaration,
-        fixture.signer.verifying_key().to_inline(), 3,
-    )?;
-    assert!(faculties::rules::idle::list(spawn.storage(), faculties::clock::now()?)?.is_empty());
+    // Use the ordinary authenticated owner path for both lookup and activation.
+    use serde_json::json;
+    let (addr, token, sid) = workspace_drain::mcp_endpoint(&runtime, &fixture.layout);
+    let lookup = workspace_drain::call_mcp_ok(&addr, &token, &sid, 2,
+        "list_workspaces", json!({"selector":"Sky CC"}));
+    let ws = &lookup["selected_workspace"];
+    assert_eq!(ws, &json!(format!("{:X}", fixture.provision.workspace)));
+    let call = |id, tool, args| {
+        let reply = workspace_drain::call_mcp_raw(&addr, &token, &sid, id, tool, args);
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        reply["result"]["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+    let active = call(3, "rules_idle_install", json!({
+        "workspace":ws, "zooid":format!("{:x}", installed.zooid),
+        "declaration":format!("{:x}", installed.declaring.declaration),
+        "host":hex::encode(fixture.signer.verifying_key().as_bytes()), "seconds":3
+    }));
+    assert!(active.contains("Idle rule active"), "{active}");
+    let listing = || json!({"workspace":ws});
+    assert_eq!(call(4, "rules_idle_list", listing()).trim(), "No current quiet goals.");
+    // No further input until the scheduled wake.
     let deadline = Instant::now() + Duration::from_secs(45);
     let next = loop {
         let status = runtime.status();
@@ -777,7 +796,7 @@ fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> 
         ensure!(Instant::now() < deadline, "quiet goal did not wake: {status:?}");
         thread::sleep(Duration::from_millis(100));
     };
-    assert_eq!(faculties::rules::idle::list(spawn.storage(), faculties::clock::now()?)?, [goal.goal]);
+    assert_eq!(call(5, "rules_idle_list", listing()).trim(), format!("{:x}", goal.goal));
     finish(&next)?;
     thread::sleep(Duration::from_secs(3));
     let occurrences = spawn.occurrences(installed.zooid)?;

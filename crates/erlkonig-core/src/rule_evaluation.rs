@@ -17,10 +17,9 @@
 //!   Positive rules with content-derived conclusions converge, so two admitted
 //!   nodes stepping one root publish the same facts. That is not exclusivity,
 //!   and nothing here may act on a conclusion: a conclusion is a declarative
-//!   request whose consumer must revalidate (Spawn's `continue`, Orient), and
-//!   none is wired.
+//!   request. Placement rechecks idle requests against current Goals and Spawn.
 //! - **When.** Once per session iteration, each driver polls once with its
-//!   own [`Bounds`]. A driver whose read-set did not change does no work; a
+//!   own [`Bounds`]. Clock matches can become due on an unchanged read-set. A
 //!   self-producing rule stops at its bound and continues next iteration, so
 //!   it cannot starve sync, maintenance or the stop signal. Pacing between
 //!   firings is a rule policy, not a timeout here.
@@ -184,9 +183,24 @@ impl<T: StoreSnapshot> Evaluators<T> {
         self.evaluators.sort_by_key(|e| e.collection.handle());
     }
 
+    /// Keep the ordinary maintenance cadence unless a sooner clock match is
+    /// pending. A failed or already-due driver must not cause a busy loop.
+    pub(crate) fn wait_after(&self, tai_ns: i128, elapsed: Duration) -> Duration {
+        let delay = self.evaluators.iter()
+            .filter(|e| e.problem.is_none())
+            .filter_map(|e| e.driver.next_deadline())
+            .filter(|deadline| *deadline > tai_ns)
+            .min()
+            .map(|deadline| deadline.saturating_sub(tai_ns))
+            .unwrap_or(i128::MAX);
+        Duration::from_nanos(u64::try_from(delay).unwrap_or(u64::MAX))
+            .saturating_sub(elapsed)
+            .min(Duration::from_secs(1))
+    }
+
     /// Poll every evaluator once. Failures are per root and never end the
     /// session: an unpublished batch stays in its driver and is retried first.
-    pub(crate) fn poll<S>(&mut self, store: &mut S) -> Round
+    pub(crate) fn poll_at<S>(&mut self, store: &mut S, tai_ns: i128) -> Round
     where
         S: SnapshotSource<Snapshot = T> + BlobStorePut + CollectionStore + StorageFlush,
         T: StoreRead,
@@ -198,7 +212,7 @@ impl<T: StoreSnapshot> Evaluators<T> {
     {
         let mut round = Round::default();
         for evaluator in &mut self.evaluators {
-            match evaluator.driver.poll(store) {
+            match evaluator.driver.poll_at(store, tai_ns) {
                 Ok(step) => {
                     round.firings += step.firings;
                     round.publications += step.commits.len() as u64;

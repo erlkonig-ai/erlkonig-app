@@ -1844,11 +1844,15 @@ fn node_session(
                             previous_snapshot = Some(discovery);
                         }
                         driver.tick(&mut store, signer, &mut |event| observer(event, &metrics_targets)).await?;
+                        // Sample once across all roots. Count evaluation time
+                        // against the wait without reading wall time a second time.
+                        let started = tokio::time::Instant::now();
+                        let now = crate::node_metrics::now_tai_ns()?;
                         if stop_check.borrow().is_none() {
-                            let round = rules.poll(&mut store);
+                            let round = rules.poll_at(&mut store, now);
                             report_rules(&rules, round, status);
                         }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        tokio::time::sleep(rules.wait_after(now, started.elapsed())).await;
                         Ok::<(), anyhow::Error>(())
                     } => result?,
                 }

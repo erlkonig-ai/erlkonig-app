@@ -58,7 +58,7 @@ fn init_mcp(addr: &str, token: &str) -> String {
     sid
 }
 
-fn call_mcp_raw(
+pub(super) fn call_mcp_raw(
     addr: &str,
     token: &str,
     sid: &str,
@@ -235,7 +235,7 @@ fn config_edit_workspace_over_http_drains_hosted_child_and_resumes_on_new_owner(
         &sid,
         5,
         "config_edit_workspace",
-        json!({"observation": obs, "workspace": ws0, "label": "Edited Workspace"}),
+        json!({"observation": obs, "workspace": ws0, "label": "private", "add_private_role": "rules"}),
     );
     let ws1_hex = edited["workspace"].as_str().unwrap().to_owned();
     let ws1 = Id::from_hex(&ws1_hex).context("parse ws1 id")?;
@@ -245,7 +245,15 @@ fn config_edit_workspace_over_http_drains_hosted_child_and_resumes_on_new_owner(
     assert_eq!(after_edit["runtime"]["zooid_placement_failed"], true);
     assert_eq!(after_edit["runtime"]["zooid_placement_provision_lost"], true);
 
-    // Chained edit W1 -> W2 on the same owner succeeds cleanly with placement already drained.
+    let routes = |view: &Value, id: &str| view["workspaces"].as_array().unwrap().iter()
+        .find(|ws| ws["workspace"] == id).unwrap()["roles"].as_array().unwrap().clone();
+    let old = routes(&inspect, &ws0);
+    let new = routes(&after_edit, &ws1_hex);
+    assert_eq!(new.len(), old.len() + 1);
+    assert!(old.iter().all(|route| new.contains(route)));
+    assert!(new.iter().any(|route| route["role"] == "rules"));
+    // Roll the name back without dropping the new collection. The old ID
+    // remains withdrawn and the new revision is selected on restart.
     let obs1 = after_edit["observation"].as_str().unwrap().to_owned();
     let edited2 = call_mcp_ok(
         &addr,
@@ -253,7 +261,7 @@ fn config_edit_workspace_over_http_drains_hosted_child_and_resumes_on_new_owner(
         &sid,
         7,
         "config_edit_workspace",
-        json!({"observation": obs1, "workspace": ws1_hex, "label": "Edited Workspace 2"}),
+        json!({"observation": obs1, "workspace": ws1_hex, "label": "Placement fixture"}),
     );
     let ws2_hex = edited2["workspace"].as_str().unwrap().to_owned();
     let ws2 = Id::from_hex(&ws2_hex).context("parse ws2 id")?;
@@ -282,11 +290,16 @@ fn config_edit_workspace_over_http_drains_hosted_child_and_resumes_on_new_owner(
     );
 
     // Restarting the owner on W2 automatically resumes the zooid with a successor run!
-    let mut runtime2 = fixture2.start()?;
+    let control = StartupControl::new(false).with_placement_executor(
+        fixture2.provision.clone().bind("Placement fixture".to_owned()));
+    let mut runtime2 = Runtime::start_controlled_with_guard(
+        &fixture2.layout, &control, Arc::new(|| Ok(())))?;
+    assert_eq!(runtime2.services.provisioned_zooid_workspace(), Some(ws2));
     let runs = wait_for_run_count(&checker, &name, 2);
     assert_eq!(runs.len(), 2);
     let (addr2, token2, sid2) = mcp_endpoint(&runtime2, &fixture2.layout);
     let inspect2 = call_mcp_ok(&addr2, &token2, &sid2, 8, "config_inspect", json!({}));
+    assert_eq!(routes(&inspect2, &ws2_hex), new);
     assert_eq!(inspect2["runtime"]["zooid_placement_failed"], false);
     assert_eq!(inspect2["runtime"]["zooid_placement_provision_lost"], false);
     checker.storage().close()?;

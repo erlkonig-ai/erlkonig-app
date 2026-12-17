@@ -788,6 +788,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn new_workspace_reprovisions_only_the_resumed_profile_and_never_adopts_old_authority() {
+        let node = node();
+        let name = "fed-resume";
+        let before = delivery(&node);
+        let first = *genid();
+        let handoff = Handoff::new(&node.state, name);
+        let dir = before.provision(&child(&node, name, first)).unwrap();
+        handoff.open(first, 0).unwrap();
+        let old = before.bind(name, first, "original").unwrap();
+        let policy = profile(&node, name);
+        assert_eq!(policy.current().unwrap().unwrap().workspace, node.workspace);
+        before.end(name, first).unwrap();
+        handoff.close(first).unwrap();
+        let grant = dir.join(super::super::delivery_policy::GRANT);
+        let saved = fs::read(&grant).unwrap();
+        let mut after = delivery(&node);
+        after.workspace = *genid();
+        let next = *genid();
+        after.provision(&child(&node, name, next)).unwrap();
+        assert_eq!(fs::read(&grant).unwrap(), saved);
+        assert!(profile(&node, name).current().unwrap().is_none());
+        assert!(after.issued().unwrap()[name].rotation.is_none());
+        handoff.open(next, 0).unwrap();
+        let fresh = after.bind(name, next, "successor").unwrap();
+        assert_ne!(fresh, old);
+        assert_eq!(policy.current().unwrap_err().to_string(), "delivery policy changed");
+        let current = profile(&node, name).current().unwrap().unwrap();
+        assert_eq!((current.binding, current.workspace, current.run), (fresh, after.workspace, Some(next)));
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(grant).unwrap()).unwrap();
+        assert!(record["spawn"]["predecessor"].is_null());
+        after.end(name, next).unwrap();
+        handoff.close(next).unwrap();
+    }
+
     /// A run that holds custody is bound to the conversation its agy
     /// named, and telling it again binds nothing new.
     #[test]
