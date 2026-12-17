@@ -29,9 +29,13 @@ fn main() {
     if let Some(startup) = startup {
         linux::main(startup);
     } else {
-        if let Err(error) = erlkonig_app::transport_command(&args) {
-            eprintln!("Erlkonig transport: {error}");
-            std::process::exit(1);
+        match erlkonig_app::transport_command(&args) {
+            Ok(true) => {}
+            Ok(false) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("Erlkonig transport: {error}");
+                std::process::exit(1);
+            }
         }
     }
 }

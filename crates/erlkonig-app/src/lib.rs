@@ -17,22 +17,50 @@ pub mod secret_entry_window;
 
 /// The command-line verbs: the node CLI and the `mcp-stdio` transport. Each
 /// binary calls this whenever it is started with arguments, before any shell.
-pub fn transport_command(args: &[std::ffi::OsString]) -> Result<(), String> {
+/// Returns `Ok(false)` when a command already wrote its refusal report and
+/// wants exit status 1 without an extra transport error line.
+pub fn transport_command(args: &[std::ffi::OsString]) -> Result<bool, String> {
     if args.first().is_some_and(|arg| arg == "erp") {
-        return faculties_erp::cli::run_from(args.iter().cloned())
-            .map_err(|error| format!("{error:#}"));
+        faculties_erp::cli::run_from(args.iter().cloned())
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
     }
     if args.first().is_some_and(|arg| arg == "zooid") {
-        return erlkonig_core::runtime::run_zooid_command(args)
+        erlkonig_core::runtime::run_zooid_command(args)
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
+    }
+    if args.first().is_some_and(|arg| arg == "cutover") {
+        return erlkonig_core::config_projection::command(&args[1..])
             .map_err(|error| format!("{error:#}"));
     }
     if erlkonig_core::node_cli::run(args).map_err(|error| format!("{error:#}"))? {
-        return Ok(());
+        return Ok(true);
     }
     if args.first().is_some_and(|arg| arg == "delivery-bind") {
-        return erlkonig_core::runtime::bind_delivery_command(&args[1..]).map_err(|error| format!("{error:#}"));
+        erlkonig_core::runtime::bind_delivery_command(&args[1..])
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
     }
-    erlkonig_core::transport::stdio_command(args)
+    erlkonig_core::transport::stdio_command(args)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transport_command;
+    use std::ffi::OsString;
+
+    fn args(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn cutover_dispatches_help_and_unknown_subcommand() {
+        assert_eq!(transport_command(&args(&["cutover", "--help"])), Ok(true));
+        let err = transport_command(&args(&["cutover", "bogus"])).unwrap_err();
+        assert!(err.contains("unknown cutover command"), "{err}");
+    }
 }
 
 mod update_notice;

@@ -31,7 +31,7 @@ mod tests {
     #[test]
     fn gui_defaults_leave_executor_off_and_operator_commands_unchanged() {
         assert!(GuiStartup::parse(&[]).unwrap().unwrap().executor.is_none());
-        for command in ["bind-node", "mcp-stdio", "public-key", "--help"] {
+        for command in ["bind-node", "cutover", "mcp-stdio", "public-key", "--help"] {
             assert!(GuiStartup::parse(&args(&[command])).unwrap().is_none());
         }
         let temp = tempfile::tempdir().unwrap();
