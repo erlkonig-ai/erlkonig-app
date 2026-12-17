@@ -329,6 +329,31 @@ fn switched_node_metrics_report_includes_keyed_collector_and_node_handle() {
         .unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].report.node, handle.raw);
-    assert_eq!(reports[0].collectors, vec![handle.raw]);
+    assert_eq!(reports[0].collectors, vec![HealthEndpoint::Keyed(handle)]);
+    node.close().unwrap();
+}
+
+#[test]
+fn same_bytes_in_two_collector_kinds_stay_distinct() {
+    let (_dir, _path, signer, mut node) = scratch();
+    let sample = Sample::now(None, "native", "sync", genid().id, Duration::from_secs(5)).unwrap();
+    node.append_metrics(&[sample]).unwrap();
+    let read = |node: &mut NodeStore| node.metrics(now_tai_ns().unwrap(), Duration::from_secs(60)).unwrap();
+    let subject = ExclusiveId::force(read(&mut node)[0].report.subject);
+    let bytes = signer.verifying_key().to_bytes();
+    let handle: triblespace::core::capability::keyed::Principal = Inline::new(bytes);
+    let collector = entity! { health_record::attrs::endpoint_key: handle };
+    let id = collector.root().unwrap();
+    let mut extra = entity! { subject @ health_record::attrs::node: id };
+    extra += collector;
+    node.writer.commit(&mut node.pile, node.metrics, extra).unwrap();
+    node.pile.flush().unwrap();
+
+    let reports = read(&mut node);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0].collectors,
+        vec![HealthEndpoint::Legacy(Inline::new(bytes)), HealthEndpoint::Keyed(handle)]
+    );
     node.close().unwrap();
 }

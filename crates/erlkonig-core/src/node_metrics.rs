@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ed25519_dalek::VerifyingKey;
+use faculties::schemas::HealthEndpoint;
 use hifitime::Epoch;
 use triblespace::core::collection::CollectionSnapshotExt;
 use triblespace::core::metadata;
@@ -118,7 +119,7 @@ pub struct MetricReport {
     pub managed: Vec<Id>,
     /// The node identities that collected the observation, distinct from the
     /// measured worker identity in `report.node`.
-    pub collectors: Vec<[u8; 32]>,
+    pub collectors: Vec<HealthEndpoint>,
     pub report: telemetry::WorkerReport,
     pub errors: Vec<String>,
 }
@@ -271,19 +272,19 @@ impl NodeStore {
                 .collect();
                 managed.sort_unstable();
                 managed.dedup();
-                let mut collectors: Vec<[u8; 32]> = find!(collector: VerifyingKey,
+                let mut collectors: Vec<_> = find!(collector: VerifyingKey,
                 pattern!(&facts, [
                     { report.subject @ health_record::attrs::node: _?node },
                     { _?node @ health_record::attrs::endpoint: ?collector },
                 ]))
-                .map(|key| key.to_bytes())
+                .map(|key| HealthEndpoint::Legacy(Inline::new(key.to_bytes())))
                 .chain(
                     find!(collector: triblespace::core::capability::keyed::Principal,
                     pattern!(&facts, [
                         { report.subject @ health_record::attrs::node: _?node },
                         { _?node @ health_record::attrs::endpoint_key: ?collector },
                     ]))
-                    .map(|handle| handle.raw),
+                    .map(HealthEndpoint::Keyed),
                 )
                 .collect();
                 collectors.sort_unstable();

@@ -241,7 +241,10 @@ fn cancelled_or_failed_plan_leaves_both_piles_unchanged_and_metrics_keep_collect
         )
         .unwrap();
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].collectors, vec![old.verifying_key().to_bytes()]);
+    assert_eq!(
+        reports[0].collectors,
+        vec![faculties::schemas::HealthEndpoint::Legacy(Inline::new(old.verifying_key().to_bytes()))]
+    );
     source.close().unwrap();
     target.close().unwrap();
 }
