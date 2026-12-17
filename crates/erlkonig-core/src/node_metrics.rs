@@ -277,6 +277,14 @@ impl NodeStore {
                     { _?node @ health_record::attrs::endpoint: ?collector },
                 ]))
                 .map(|key| key.to_bytes())
+                .chain(
+                    find!(collector: triblespace::core::capability::keyed::Principal,
+                    pattern!(&facts, [
+                        { report.subject @ health_record::attrs::node: _?node },
+                        { _?node @ health_record::attrs::endpoint_key: ?collector },
+                    ]))
+                    .map(|handle| handle.raw),
+                )
                 .collect();
                 collectors.sort_unstable();
                 collectors.dedup();

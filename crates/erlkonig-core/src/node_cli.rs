@@ -73,7 +73,7 @@ pub fn run(args: &[OsString]) -> Result<bool> {
     };
     if command == "--help" {
         println!(
-            "erlkonig erp --help\nerlkonig public-key --key EXISTING_KEY\nerlkonig inspect-node --pile EXISTING_PILE --public PUBLIC_HEX\nerlkonig inspect-fd-events --pile EXISTING_PILE --public PUBLIC_HEX [--collection OBSERVED_METRICS_HANDLE]\n  Without --collection: list accessible recorded metrics descriptors only.\nerlkonig bind-node --data-dir APP_DIR --pile EXISTING_PILE --key EXISTING_KEY --expect-public PUBLIC_HEX\nerlkonig migration-plan --request REQUEST_JSON\nerlkonig migrate-settings --request REQUEST_JSON\nerlkonig mcp-stdio --data-dir APP_DIR --url http://127.0.0.1:PORT/"
+            "erlkonig erp --help\nerlkonig public-key --key EXISTING_KEY\nerlkonig inspect-node --pile EXISTING_PILE --public PUBLIC_HEX\nerlkonig inspect-fd-events --pile EXISTING_PILE --public PUBLIC_HEX|keyed:HANDLE_HEX [--collection OBSERVED_METRICS_HANDLE]\n  Without --collection: list accessible recorded metrics descriptors only.\nerlkonig bind-node --data-dir APP_DIR --pile EXISTING_PILE --key EXISTING_KEY --expect-public PUBLIC_HEX\nerlkonig migration-plan --request REQUEST_JSON\nerlkonig migrate-settings --request REQUEST_JSON\nerlkonig mcp-stdio --data-dir APP_DIR --url http://127.0.0.1:PORT/"
         );
         return Ok(true);
     }
@@ -88,14 +88,27 @@ pub fn run(args: &[OsString]) -> Result<bool> {
     match command {
         "inspect-fd-events" => {
             let path = PathBuf::from(get("--pile")?);
-            let signer = public(&get("--public")?)?;
+            let endpoint: faculties::schemas::HealthEndpoint = get("--public")?.parse()?;
+            let (host, subject) = match endpoint {
+                faculties::schemas::HealthEndpoint::Legacy(inline_key) => {
+                    let signer = VerifyingKey::from_bytes(&inline_key.raw)?;
+                    (
+                        faculties::storage::Host::Legacy(signer),
+                        faculties::storage::Author::Legacy(signer),
+                    )
+                }
+                faculties::schemas::HealthEndpoint::Keyed(principal) => (
+                    faculties::storage::Host::Keyed(principal),
+                    faculties::storage::Author::Keyed(principal),
+                ),
+            };
             let selected = opts.remove("--collection").as_deref().map(parse_handle).transpose()?;
             if !opts.is_empty() {
                 bail!("unknown FD inspection options");
             }
-            let observed = snapshot(&path, signer)
+            let observed = crate::node_store::read_only_snapshot_as(&path, host)
                 .map_err(|_| anyhow::anyhow!("read-only node snapshot unavailable"))?;
-            let report = crate::node_metrics::fd::reader::inspect(&observed, signer, selected)?;
+            let report = crate::node_metrics::fd::reader::inspect(&observed, subject, selected)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         "public-key" => {

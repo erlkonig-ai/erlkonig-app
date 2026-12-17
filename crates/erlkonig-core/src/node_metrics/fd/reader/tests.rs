@@ -3,7 +3,6 @@ use crate::fd_diagnostics::{Batch, CAPACITY, Exhaustion, Occurrence, Snapshot};
 use ed25519_dalek::SigningKey;
 use std::{ffi::OsString, path::PathBuf};
 use triblespace::core::collection::{CollectionRecord, CollectionStore};
-use triblespace::core::repo::pile::{Pile, PileFile};
 
 fn fixture() -> (tempfile::TempDir, PathBuf, NodeStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -13,9 +12,17 @@ fn fixture() -> (tempfile::TempDir, PathBuf, NodeStore) {
     (dir, path, node)
 }
 
-fn read(path: &std::path::Path, signer: VerifyingKey, selected: Option<CollectionHandle>) -> Result<Report> {
-    let mut pile = Pile::with_host(PileFile::open_read_only(path)?, Some(signer));
-    inspect(&pile.snapshot()?, signer, selected)
+fn read(
+    path: &std::path::Path,
+    subject: faculties::storage::Author,
+    selected: Option<CollectionHandle>,
+) -> Result<Report> {
+    let host = match subject {
+        faculties::storage::Author::Legacy(signer) => faculties::storage::Host::Legacy(signer),
+        faculties::storage::Author::Keyed(principal) => faculties::storage::Host::Keyed(principal),
+    };
+    let snapshot = crate::node_store::read_only_snapshot_as(path, host)?;
+    inspect(&snapshot, subject, selected)
 }
 
 fn append(node: &mut NodeStore, count: usize) {
@@ -46,11 +53,11 @@ fn fd_reader_existing_owner_read_only_discovery_and_sparse_numeric_evidence() {
     let selected = node.metrics.handle();
     let before = std::fs::read(&path).unwrap();
     let files_before = std::fs::read_dir(dir.path()).unwrap().count();
-    let Report::Descriptors { collections, unavailable_descriptors_encountered } = read(&path, signer, None).unwrap() else { panic!() };
+    let Report::Descriptors { collections, unavailable_descriptors_encountered } = read(&path, faculties::storage::Author::Legacy(signer), None).unwrap() else { panic!() };
     assert_eq!(collections.values, vec![hex::encode(selected.raw)]);
     assert!(!collections.truncated);
     assert_eq!(unavailable_descriptors_encountered, 0);
-    let Report::Events { events, capture_losses, .. } = read(&path, signer, Some(selected)).unwrap() else { panic!() };
+    let Report::Events { events, capture_losses, .. } = read(&path, faculties::storage::Author::Legacy(signer), Some(selected)).unwrap() else { panic!() };
     assert_eq!(events.values.len(), 1);
     let event = &events.values[0];
     assert_eq!(event.codes, ["fd-limit-process"]);
@@ -113,7 +120,7 @@ fn fd_reader_open_world_random_ids_plural_values_and_allowlist_only() {
     }
     node.pile.commit(node.metrics, &node.writer.compat_signer().unwrap(), fragment).unwrap();
     node.pile.flush().unwrap();
-    let report = read(&path, signer, Some(node.metrics.handle())).unwrap();
+    let report = read(&path, faculties::storage::Author::Legacy(signer), Some(node.metrics.handle())).unwrap();
     assert!(!serde_json::to_string(&report).unwrap().contains("credential-canary"));
     let Report::Events { events, .. } = report else { panic!() };
     assert_eq!(events.values.len(), 1);
@@ -135,7 +142,7 @@ fn fd_reader_open_world_random_ids_plural_values_and_allowlist_only() {
 fn fd_reader_bounds_are_explicit_not_a_latest_event_claim() {
     let (_dir, path, mut node) = fixture();
     append(&mut node, LIMIT + 1);
-    let Report::Events { events, selection, .. } = read(&path, node.writer.place(), Some(node.metrics.handle())).unwrap() else { panic!() };
+    let Report::Events { events, selection, .. } = read(&path, faculties::storage::Author::Legacy(node.writer.place()), Some(node.metrics.handle())).unwrap() else { panic!() };
     assert_eq!(events.values.len(), LIMIT);
     assert!(events.truncated);
     assert!(selection.contains("not latest"));
@@ -149,7 +156,7 @@ fn fd_reader_empty_evidence_is_not_unavailable_foundations() {
     let (_dir, path, mut node) = fixture();
     let signer = node.writer.place();
     let selected = node.metrics.handle();
-    let Report::Events { events, .. } = read(&path, signer, Some(selected)).unwrap() else { panic!() };
+    let Report::Events { events, .. } = read(&path, faculties::storage::Author::Legacy(signer), Some(selected)).unwrap() else { panic!() };
     assert!(events.values.is_empty());
     let mut source = MemoryRepo::default();
     let commit = source.commit(node.metrics, &node.writer.compat_signer().unwrap(),
@@ -157,7 +164,7 @@ fn fd_reader_empty_evidence_is_not_unavailable_foundations() {
     node.pile.insert(CollectionRecord::Commit(commit)).unwrap();
     node.pile.flush().unwrap();
     let before = std::fs::read(&path).unwrap();
-    let error = read(&path, signer, Some(selected)).unwrap_err();
+    let error = read(&path, faculties::storage::Author::Legacy(signer), Some(selected)).unwrap_err();
     assert!(error.to_string().contains("unavailable"));
     assert!(!format!("{error:#}").contains(&hex::encode(commit.data().raw)));
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -175,4 +182,141 @@ fn fd_reader_cli_never_creates_missing_files_or_accepts_key_option() {
     args.extend([OsString::from("--key"), dir.path().join("absent.key").into_os_string()]);
     assert!(crate::node_cli::run(&args).is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn fd_reader_keyed_switched_node_discovers_reads_isolates_and_runs_cli() {
+    use faculties::schemas::HealthEndpoint;
+    use faculties::storage::Author;
+    use triblespace::core::repo::BlobStorePut;
+    use triblespace::core::signing::Signer;
+    use triblespace::core::signing_key_file::{self, LoadedKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = crate::paths::Layout::new(dir.path().join("data"));
+    std::fs::create_dir(&layout.dir).unwrap();
+    let legacy = crate::init::prepare(&layout.bootstrap()).unwrap();
+    crate::node_keys::switched_fixture(&layout.default_key());
+    let LoadedKey::Typed(typed) = signing_key_file::load_any(&layout.default_key()).unwrap() else {
+        panic!("expected typed self.key");
+    };
+    let handle = typed.public_key().get_handle();
+    let path = layout.default_pile();
+
+    let mut node = NodeStore::open_node(&path, &layout.default_key()).unwrap();
+    assert_eq!(node.writer.author(), Author::Keyed(handle));
+    append(&mut node, 1);
+
+    // Inject non-matching endpoints (another keyed principal and the retained
+    // legacy key) into the same keyed metrics collection: neither may leak.
+    let other_signer = Signer::ml_dsa_44_from_seed(&[87; 32]).unwrap();
+    let other_handle = other_signer.public_key().get_handle();
+    node.pile
+        .put::<triblespace::core::signing::SigningPublicKey, _>(other_signer.public_key())
+        .unwrap();
+    let session = genid().id;
+    let mut noise = Fragment::empty();
+    for (sub_key, col_key) in [(other_handle, handle), (handle, other_handle)] {
+        let collector = entity! { health_record::attrs::endpoint_key: col_key };
+        let subject = entity! {
+            health_record::attrs::endpoint_key: sub_key,
+            health_record::attrs::node: collector.root().unwrap(),
+            telemetry::attrs::role: "fd-diagnostics",
+        };
+        noise += entity! {
+            metadata::tag: KIND_FD_EXHAUSTION,
+            health_record::attrs::session: session,
+            sequence: 999u128,
+            telemetry::attrs::subject: subject.root().unwrap(),
+        };
+        noise += collector;
+        noise += subject;
+    }
+    // Also inject a legacy-endpoint row in the same collection; inspecting Keyed(handle) must not match it.
+    let legacy_collector = entity! { health_record::attrs::endpoint: legacy.verifying_key() };
+    let legacy_subject = entity! {
+        health_record::attrs::endpoint: legacy.verifying_key(),
+        health_record::attrs::node: legacy_collector.root().unwrap(),
+        telemetry::attrs::role: "fd-diagnostics",
+    };
+    noise += entity! {
+        metadata::tag: KIND_FD_EXHAUSTION,
+        health_record::attrs::session: session,
+        sequence: 998u128,
+        telemetry::attrs::subject: legacy_subject.root().unwrap(),
+    };
+    noise += legacy_collector;
+    noise += legacy_subject;
+    node.writer.commit(&mut node.pile, node.metrics, noise).unwrap();
+    node.pile.flush().unwrap();
+
+    let selected = node.metrics.handle();
+    let before = std::fs::read(&path).unwrap();
+
+    // 1. Keyed owner discovers its keyed metrics descriptor and reads only its own event + loss.
+    let Report::Descriptors {
+        collections,
+        unavailable_descriptors_encountered,
+    } = read(&path, Author::Keyed(handle), None).unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(collections.values, vec![hex::encode(selected.raw)]);
+    assert_eq!(unavailable_descriptors_encountered, 0);
+
+    let Report::Events {
+        events,
+        capture_losses,
+        ..
+    } = read(&path, Author::Keyed(handle), Some(selected)).unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(events.values.len(), 1);
+    assert_eq!(events.values[0].sequence, 0);
+    assert_eq!(events.values[0].codes, ["fd-limit-process"]);
+    assert_eq!(capture_losses.values.len(), 1);
+    assert_eq!(capture_losses.values[0].captures_dropped.values, [3]);
+
+    // 2. Authorization separation: another valid keyed ML-DSA-44 principal and
+    // the retained legacy key are both refused on the keyed metrics collection.
+    let Report::Descriptors {
+        collections: other_cols,
+        unavailable_descriptors_encountered: other_unavail,
+    } = read(&path, Author::Keyed(other_handle), None).unwrap()
+    else {
+        panic!();
+    };
+    assert!(other_cols.values.is_empty());
+    assert_eq!(other_unavail, 0);
+    let err = read(&path, Author::Keyed(other_handle), Some(selected)).unwrap_err();
+    assert!(err.to_string().contains("not admitted"), "{err:#}");
+
+    let err = read(&path, Author::Legacy(legacy.verifying_key()), Some(selected)).unwrap_err();
+    assert!(err.to_string().contains("not admitted"), "{err:#}");
+
+    // 3. CLI `inspect-fd-events --public keyed:<64-hex>` succeeds read-only; malformed keyed: fails.
+    let keyed_arg = HealthEndpoint::Keyed(handle).to_string();
+    assert!(keyed_arg.starts_with("keyed:"));
+    assert!(crate::node_cli::run(&[
+        OsString::from("inspect-fd-events"),
+        OsString::from("--pile"),
+        path.clone().into_os_string(),
+        OsString::from("--public"),
+        OsString::from(&keyed_arg),
+        OsString::from("--collection"),
+        OsString::from(hex::encode(selected.raw)),
+    ])
+    .unwrap());
+    assert!(crate::node_cli::run(&[
+        OsString::from("inspect-fd-events"),
+        OsString::from("--pile"),
+        path.clone().into_os_string(),
+        OsString::from("--public"),
+        OsString::from("keyed:short"),
+    ])
+    .is_err());
+
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    node.close().unwrap();
 }
