@@ -83,26 +83,28 @@ pub(super) struct KeyedPass {
     pub(super) failures: Vec<String>,
 }
 
-/// A switched node's maintenance of `targets`: a keyed ATTACH by its typed
-/// key into each Succinct, Rank9, or LWW-register attached index, the
-/// attachments its store maintains here. A root needs MERGE and a derived
-/// collection DERIVE, which have no keyed path here; any other attachment
-/// kind is listed as not maintained, and nothing is signed with the
-/// retained Ed25519 key.
+/// A switched node's maintenance of `targets`: carries each SimpleArchive root
+/// with local keyed MERGE records and maintains each Succinct, Rank9, or
+/// LWW-register attached index over the merged frontier with keyed ATTACHes.
+/// Derived collections wait on keyed DERIVE wiring here; any other attachment
+/// kind is listed as not maintained, and nothing is signed with the retained
+/// Ed25519 key.
 ///
-/// Each keyed ATTACH is one hop to `observer`, as the Driver reports its
-/// hops: activity, samples and failures follow the same path.
+/// Each keyed root carry or attachment pass is one hop to `observer`, as the
+/// Driver reports its hops: activity, samples and failures follow the same
+/// path.
 pub(super) async fn keyed_pass(
     store: &mut SharedPile,
     signer: &triblespace::core::signing::Signer,
     targets: &[CollectionHandle],
     observer: &mut (dyn FnMut(Event) + Send),
 ) -> Result<KeyedPass> {
+    use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
     use triblespace::core::blob::encodings::succinctarchive::{
         Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
     };
     use triblespace::core::collection::lww_register::LwwRegisterBlob;
-    use triblespace::core::collection::{Collection, descriptor};
+    use triblespace::core::collection::{Collection, CollectionStoreExt, descriptor};
     use triblespace::core::metadata::MetaDescribe;
     use triblespace::core::repo::BlobStoreGet;
     use triblespace::core::trible::TribleSet;
@@ -118,12 +120,36 @@ pub(super) async fn keyed_pass(
             }
         };
         if descriptor::parents(&facts)?.is_empty() {
-            let why = if descriptor::source(&facts)?.is_some() {
-                "derived: DERIVE has no keyed form"
-            } else {
-                "root: MERGE has no keyed form"
+            if descriptor::source(&facts)?.is_some() {
+                pass.not_maintained
+                    .push(format!("{name} (derived: DERIVE has no keyed upkeep here)"));
+                continue;
+            }
+            observer(Event::HopStarted { collection: target });
+            let started = Instant::now();
+            let result = match Collection::<SimpleArchive>::open(&snapshot, target) {
+                Ok(root) => {
+                    drop(snapshot);
+                    store
+                        .maintain_keyed(root, signer)
+                        .await
+                        .map(drop)
+                        .map_err(|error| anyhow::anyhow!("maintain keyed root: {error}"))
+                }
+                Err(error) => Err(anyhow::anyhow!("open the root collection: {error}")),
             };
-            pass.not_maintained.push(format!("{name} ({why})"));
+            let error = result.as_ref().err().map(|error| format!("{error:#}"));
+            observer(Event::HopFinished {
+                collection: target,
+                elapsed: started.elapsed(),
+                census: None,
+                publications: trible::maintenance::Publications::default(),
+                error: error.clone(),
+            });
+            match error {
+                None => pass.attached += 1,
+                Some(error) => pass.failures.push(format!("{name}: {error}")),
+            }
             continue;
         }
         let representation = descriptor::representation(&facts)?;
@@ -141,7 +167,7 @@ pub(super) async fn keyed_pass(
             match Collection::<SuccinctArchiveBlob>::open(&snapshot, target) {
                 Ok(attached) => {
                     drop(snapshot);
-                    faculties::storage::seed_attached_keyed(store, attached, signer).await
+                    faculties::storage::maintain_attached_keyed(store, attached, signer).await
                 }
                 Err(error) => Err(anyhow::anyhow!("open the attached collection: {error}")),
             }
@@ -149,7 +175,7 @@ pub(super) async fn keyed_pass(
             match Collection::<Rank9AcceleratedSuccinctArchiveBlob>::open(&snapshot, target) {
                 Ok(attached) => {
                     drop(snapshot);
-                    faculties::storage::seed_attached_keyed(store, attached, signer).await
+                    faculties::storage::maintain_attached_keyed(store, attached, signer).await
                 }
                 Err(error) => Err(anyhow::anyhow!("open the attached collection: {error}")),
             }
@@ -157,7 +183,7 @@ pub(super) async fn keyed_pass(
             match Collection::<LwwRegisterBlob>::open(&snapshot, target) {
                 Ok(attached) => {
                     drop(snapshot);
-                    faculties::storage::seed_attached_keyed(store, attached, signer).await
+                    faculties::storage::maintain_attached_keyed(store, attached, signer).await
                 }
                 Err(error) => Err(anyhow::anyhow!("open the attached collection: {error}")),
             }

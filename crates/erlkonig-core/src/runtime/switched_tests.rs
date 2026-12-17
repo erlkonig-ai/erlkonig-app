@@ -421,3 +421,101 @@ fn legacy_content_stays_readable_on_a_switched_node() {
     assert_eq!(node.config().unwrap().settings().unwrap(), NodeSettings::default());
     node.close().unwrap();
 }
+
+/// Switched-node background maintenance carries roots with local KeyedMerge
+/// records and compresses attached Rank9 covers from 9 foundations down to 2,
+/// with zero legacy records and full host isolation for another typed key.
+#[test]
+fn a_switched_node_keyed_maintenance_merges_roots_and_compresses_rank9_cover() {
+    use triblespace::core::blob::encodings::succinctarchive::Rank9AcceleratedSuccinctArchiveBlob;
+    use triblespace::core::collection::succinctarchive_union::{
+        raw_to_rank9, read_attached, simple_to_succinct,
+    };
+    use triblespace::core::collection::{Collection, CollectionSnapshotExt, CollectionStoreExt};
+    use triblespace::core::metadata;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (layout, _legacy, typed) = switched_node(dir.path());
+    let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+    let writer = node.writer.clone();
+    let view = node.config().unwrap();
+    node.put_settings(&view, &settings(false, true)).unwrap();
+    let view = node.config().unwrap();
+    let revision = node.create_workspace(&view, "Keyed merge bundle").unwrap();
+    let workspace = node.config().unwrap().workspace(revision).unwrap().unwrap();
+    let message_handle = workspace.routes[&faculties::schemas::message::DEFAULT_SCOPE_ID];
+    let message =
+        Collection::open(&node.pile.snapshot().unwrap(), message_handle).unwrap();
+    let succinct = node.pile.attach(message, simple_to_succinct()).unwrap();
+    let rank9 = node.pile.attach(message, raw_to_rank9(succinct)).unwrap();
+    let mut expected_names = std::collections::BTreeSet::new();
+    for i in 0..9 {
+        let label = format!("switched-msg-{i}");
+        let mut frag = entity! { metadata::name: label.as_str() };
+        let h = frag.put(label);
+        expected_names.insert(h);
+        writer.commit(&mut node.pile, message, frag).unwrap();
+    }
+    node.close().unwrap();
+
+    let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
+    wait_for(&app, |s| {
+        if !s.node.maintenance_running {
+            return false;
+        }
+        let Ok(snap) = crate::node_store::read_only_snapshot_as(
+            &layout.default_pile(),
+            faculties::storage::Host::Keyed(typed.public_key().get_handle()),
+        ) else {
+            return false;
+        };
+        let merges = snap.keyed_merges(message_handle).map(|m| m.len()).unwrap_or(0);
+        let r9_ok = Collection::<Rank9AcceleratedSuccinctArchiveBlob>::open(&snap, rank9.handle())
+            .ok()
+            .and_then(|c| snap.attached(c).ok())
+            .is_some_and(|a| a.residual().is_empty() && a.cover().members().len() == 2);
+        merges >= 1 && r9_ok
+    });
+    app.finish().unwrap();
+
+    let snapshot = crate::node_store::read_only_snapshot_as(
+        &layout.default_pile(),
+        faculties::storage::Host::Keyed(typed.public_key().get_handle()),
+    )
+    .unwrap();
+    assert!(
+        legacy_records(&snapshot).is_empty(),
+        "switched keyed maintenance must append zero legacy records"
+    );
+    assert_eq!(snapshot.keyed_merges(message_handle).unwrap().len(), 1);
+    let r9_col =
+        Collection::<Rank9AcceleratedSuccinctArchiveBlob>::open(&snapshot, rank9.handle()).unwrap();
+    let attached = snapshot.attached(r9_col).unwrap();
+    assert_eq!(attached.cover().members().len(), 2);
+    assert_eq!(attached.support().len(), 9);
+    assert_eq!(attached.residual().len(), 0);
+    let facts = read_attached(&attached).unwrap().into_value();
+    let seen: std::collections::BTreeSet<_> = find!(
+        h: triblespace::core::inline::Inline<
+            triblespace::core::inline::encodings::hash::Handle<
+                triblespace::core::blob::encodings::utf8string::UTF8String,
+            >,
+        >,
+        pattern!(&facts, [{ _?e @ metadata::name: ?h }])
+    )
+    .collect();
+    assert_eq!(seen, expected_names);
+
+    // Another typed host believes zero of this node's local merges and still reads all 9 messages.
+    let other = triblespace::core::signing::Signer::ml_dsa_44_from_seed(&[211; 32]).unwrap();
+    let other_snap = crate::node_store::read_only_snapshot_as(
+        &layout.default_pile(),
+        faculties::storage::Host::Keyed(other.public_key().get_handle()),
+    )
+    .unwrap();
+    let other_msg = Collection::<
+        triblespace::core::blob::encodings::simplearchive::SimpleArchive,
+    >::open(&other_snap, message_handle)
+    .unwrap();
+    assert_eq!(other_snap.collection(other_msg).unwrap().cover().members().len(), 9);
+}
