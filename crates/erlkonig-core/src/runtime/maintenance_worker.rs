@@ -74,153 +74,6 @@ where
     })
 }
 
-/// One keyed upkeep pass's outcome on a switched node.
-#[derive(Default)]
-pub(super) struct KeyedPass {
-    pub(super) attached: usize,
-    /// Targets left without upkeep, each with its reason.
-    pub(super) not_maintained: Vec<String>,
-    pub(super) failures: Vec<String>,
-}
-
-/// A switched node's maintenance of `targets`: carries each SimpleArchive root
-/// with local keyed MERGE records and maintains each Succinct, Rank9, or
-/// LWW-register attached index over the merged frontier with keyed ATTACHes.
-/// Derived collections wait on keyed DERIVE wiring here; any other attachment
-/// kind is listed as not maintained, and nothing is signed with the retained
-/// Ed25519 key.
-///
-/// Each keyed root carry or attachment pass is one hop to `observer`, as the
-/// Driver reports its hops: activity, samples and failures follow the same
-/// path.
-pub(super) async fn keyed_pass(
-    store: &mut SharedPile,
-    signer: &triblespace::core::signing::Signer,
-    targets: &[CollectionHandle],
-    observer: &mut (dyn FnMut(Event) + Send),
-) -> Result<KeyedPass> {
-    use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
-    use triblespace::core::blob::encodings::succinctarchive::{
-        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
-    };
-    use triblespace::core::collection::lww_register::LwwRegisterBlob;
-    use triblespace::core::collection::{Collection, CollectionStoreExt, descriptor};
-    use triblespace::core::metadata::MetaDescribe;
-    use triblespace::core::repo::BlobStoreGet;
-    use triblespace::core::trible::TribleSet;
-    let mut pass = KeyedPass::default();
-    for &target in targets {
-        let name = format!("blake3:{}", hex::encode(target.raw));
-        let snapshot = store.snapshot()?;
-        let facts: TribleSet = match snapshot.get(target) {
-            Ok(facts) => facts,
-            Err(error) => {
-                pass.failures.push(format!("{name}: descriptor unavailable: {error:?}"));
-                continue;
-            }
-        };
-        if descriptor::parents(&facts)?.is_empty() {
-            if descriptor::source(&facts)?.is_some() {
-                pass.not_maintained
-                    .push(format!("{name} (derived: DERIVE has no keyed upkeep here)"));
-                continue;
-            }
-            observer(Event::HopStarted { collection: target });
-            let started = Instant::now();
-            let result = match Collection::<SimpleArchive>::open(&snapshot, target) {
-                Ok(root) => {
-                    drop(snapshot);
-                    store
-                        .maintain_keyed(root, signer)
-                        .await
-                        .map(drop)
-                        .map_err(|error| anyhow::anyhow!("maintain keyed root: {error}"))
-                }
-                Err(error) => Err(anyhow::anyhow!("open the root collection: {error}")),
-            };
-            let error = result.as_ref().err().map(|error| format!("{error:#}"));
-            observer(Event::HopFinished {
-                collection: target,
-                elapsed: started.elapsed(),
-                census: None,
-                publications: trible::maintenance::Publications::default(),
-                error: error.clone(),
-            });
-            match error {
-                None => pass.attached += 1,
-                Some(error) => pass.failures.push(format!("{name}: {error}")),
-            }
-            continue;
-        }
-        let representation = descriptor::representation(&facts)?;
-        let supported = representation == <SuccinctArchiveBlob as MetaDescribe>::id()
-            || representation == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id()
-            || representation == <LwwRegisterBlob as MetaDescribe>::id();
-        if !supported {
-            pass.not_maintained
-                .push(format!("{name} (attachment kind {representation:X} has no keyed upkeep here)"));
-            continue;
-        }
-        observer(Event::HopStarted { collection: target });
-        let started = Instant::now();
-        let result = if representation == <SuccinctArchiveBlob as MetaDescribe>::id() {
-            match Collection::<SuccinctArchiveBlob>::open(&snapshot, target) {
-                Ok(attached) => {
-                    drop(snapshot);
-                    faculties::storage::maintain_attached_keyed(store, attached, signer).await
-                }
-                Err(error) => Err(anyhow::anyhow!("open the attached collection: {error}")),
-            }
-        } else if representation == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id() {
-            match Collection::<Rank9AcceleratedSuccinctArchiveBlob>::open(&snapshot, target) {
-                Ok(attached) => {
-                    drop(snapshot);
-                    faculties::storage::maintain_attached_keyed(store, attached, signer).await
-                }
-                Err(error) => Err(anyhow::anyhow!("open the attached collection: {error}")),
-            }
-        } else if representation == <LwwRegisterBlob as MetaDescribe>::id() {
-            match Collection::<LwwRegisterBlob>::open(&snapshot, target) {
-                Ok(attached) => {
-                    drop(snapshot);
-                    faculties::storage::maintain_attached_keyed(store, attached, signer).await
-                }
-                Err(error) => Err(anyhow::anyhow!("open the attached collection: {error}")),
-            }
-        } else {
-            unreachable!("only supported attachments reach here")
-        };
-        let error = result.as_ref().err().map(|error| format!("{error:#}"));
-        observer(Event::HopFinished {
-            collection: target,
-            elapsed: started.elapsed(),
-            census: None,
-            publications: trible::maintenance::Publications {
-                attaches: u64::from(error.is_none()).into(),
-                ..Default::default()
-            },
-            error: error.clone(),
-        });
-        match error {
-            None => pass.attached += 1,
-            Some(error) => pass.failures.push(format!("{name}: {error}")),
-        }
-    }
-    Ok(pass)
-}
-
-/// Publish a keyed pass in status. Not maintained is not a failure; it is
-/// shown, so missing index coverage is explicit.
-/// Publication counts and hop failures reach status through the observer.
-pub(super) fn report_keyed_pass(pass: &KeyedPass, status: &Arc<Mutex<Status>>) {
-    update(status, |s| {
-        s.not_maintained = pass.not_maintained.clone();
-        if !pass.failures.is_empty() {
-            s.node.problem = Some(format!("Maintenance: {}", pass.failures.join("; ")));
-        }
-    });
-}
-
 pub(super) fn run(
     mut store: SharedPile,
     writer: &crate::node_keys::NodeWriter,
@@ -271,19 +124,19 @@ pub(super) fn run(
                         let family = metrics_maintenance_targets(&snapshot, metrics_root)?;
                         apply_rule_roots(&mut rules, &snapshot, demand.rule_roots, status);
                         drop(snapshot);
+                        driver.retarget(demand.maintenance.iter().copied().map(Target::Handle));
                         match writer {
                             crate::node_keys::NodeWriter::Legacy(signer) => {
-                                driver.retarget(demand.maintenance.iter().copied().map(Target::Handle));
                                 driver.tick(&mut store, signer, &mut |event| observer(event, &family)).await?;
                             }
                             crate::node_keys::NodeWriter::Keyed(keyed) => {
-                                let pass = keyed_pass(
-                                    &mut store,
-                                    keyed.signer(),
-                                    &demand.maintenance,
-                                    &mut |event| observer(event, &family),
-                                ).await?;
-                                report_keyed_pass(&pass, status);
+                                driver
+                                    .tick_keyed(
+                                        &mut store,
+                                        keyed.signer(),
+                                        &mut |event| observer(event, &family),
+                                    )
+                                    .await?;
                             }
                         }
                         // Sample once across all roots. Count evaluation time

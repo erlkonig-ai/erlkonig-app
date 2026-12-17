@@ -1901,7 +1901,6 @@ fn node_session(
             s.node.sessions_started += 1;
         });
         let stop_check = stop.clone();
-        let mut keyed_targets: Vec<CollectionHandle> = Vec::new();
         let driven: Result<()> = runtime.block_on(async {
             let stopped = session_stopping(stop.clone()); tokio::pin!(stopped);
             loop {
@@ -1926,7 +1925,6 @@ fn node_session(
                                 register_workspace_targets(&mut tracked, writer, &mut next, routes)?;
                             }
                             driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
-                            keyed_targets = next.maintenance.clone();
                             retarget_rules(&mut rules, &observed, &node, status);
                             update(status, |s| { s.maintenance_targets = next.maintenance.len(); s.warnings = next.pending.clone(); });
                             let mut discovery = Discovery::observed(observed, writer)?;
@@ -1938,14 +1936,13 @@ fn node_session(
                                 driver.tick(&mut store, signer, &mut |event| observer(event, &metrics_targets)).await?;
                             }
                             crate::node_keys::NodeWriter::Keyed(keyed) => {
-                                let pass = maintenance_worker::keyed_pass(
-                                    &mut store,
-                                    keyed.signer(),
-                                    &keyed_targets,
-                                    &mut |event| observer(event, &metrics_targets),
-                                )
-                                .await?;
-                                maintenance_worker::report_keyed_pass(&pass, status);
+                                driver
+                                    .tick_keyed(
+                                        &mut store,
+                                        keyed.signer(),
+                                        &mut |event| observer(event, &metrics_targets),
+                                    )
+                                    .await?;
                             }
                         }
                         // Sample once across all roots. Count evaluation time

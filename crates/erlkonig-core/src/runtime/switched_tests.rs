@@ -519,3 +519,361 @@ fn a_switched_node_keyed_maintenance_merges_roots_and_compresses_rank9_cover() {
     .unwrap();
     assert_eq!(other_snap.collection(other_msg).unwrap().cover().members().len(), 9);
 }
+
+/// Switched-node `Driver::tick_keyed` automatically registers and reindexes
+/// adopted workspace roots across all CPU index kinds (Rank9, Latest, LWW,
+/// Word + Trigram BM25, and Archive BM25 v3), carries roots via KeyedMerge,
+/// incrementally indexes a subsequent write while running, and survives a cold
+/// reopen with zero legacy records and full Host-B isolation.
+#[test]
+fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_writes() {
+    use faculties::archive_bm25::ARCHIVE_TEXT_BM25_MAPPING_V3;
+    use faculties::schemas::{blockdag, compass, wiki};
+    use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+    use triblespace::core::blob::encodings::succinctarchive::{
+        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
+    };
+    use triblespace::core::blob::encodings::utf8string::UTF8String;
+    use triblespace::core::collection::latest::LatestBlob;
+    use triblespace::core::collection::lww_register::{LwwIndex, LwwRegisterBlob};
+    use triblespace::core::collection::{
+        attached_to, descriptor, Collection, CollectionHandle, CollectionSnapshotExt,
+    };
+    use triblespace::core::inline::encodings::hash::Handle;
+    use triblespace::core::metadata::{self, MetaDescribe};
+    use triblespace::core::repo::BlobStoreGet;
+    use triblespace_search::portable_bm25::{PortableBM25Blob, PortableBM25View};
+    use triblespace_search::tokens::{hash_tokens, ngram_tokens, NgramHash, WordHash};
+
+    let tai = |s: u32| -> triblespace::core::inline::Inline<
+        triblespace::core::inline::encodings::time::NsTAIInterval,
+    > {
+        use triblespace::core::inline::TryToInline;
+        let at = hifitime::Epoch::from_tai_seconds(1_700_000_000.0 + f64::from(s));
+        (at, at).try_to_inline().unwrap()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (layout, _legacy, typed) = switched_node(dir.path());
+    let host_handle = typed.public_key().get_handle();
+
+    let (wiki_handle, goals_handle, archive_handle) = {
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let writer = node.writer.clone();
+        let view = node.config().unwrap();
+        node.put_settings(&view, &settings(false, true)).unwrap();
+        let view = node.config().unwrap();
+        let revision = node.create_workspace(&view, "Switched reindex bundle").unwrap();
+        let workspace = node.config().unwrap().workspace(revision).unwrap().unwrap();
+
+        let wiki_h = workspace.routes[&wiki::DEFAULT_SCOPE_ID];
+        let goals_h = workspace.routes[&compass::DEFAULT_SCOPE_ID];
+        let archive_h = workspace.routes[&blockdag::DEFAULT_SCOPE_ID];
+
+        let snap = node.pile.snapshot().unwrap();
+        let wiki_col = Collection::<SimpleArchive>::open(&snap, wiki_h).unwrap();
+        let goals_col = Collection::<SimpleArchive>::open(&snap, goals_h).unwrap();
+        let archive_col = Collection::<SimpleArchive>::open(&snap, archive_h).unwrap();
+        drop(snap);
+
+        // Pre-seed 9 keyed commits in each root (simulating C6 adoption, with
+        // ZERO pre-registered attached descriptors — the live switched owner's
+        // workspace registration must discover, register, and index them cold).
+        for i in 0..9u32 {
+            let wiki_frag = entity! {
+                wiki::attrs::title: format!("Reindex Title {i}"),
+                wiki::attrs::content: format!("adopted knowledge entry alpha{i}"),
+                metadata::created_at: tai(i + 10),
+            };
+            writer.commit(&mut node.pile, wiki_col, wiki_frag).unwrap();
+
+            let goal_id = triblespace::core::id::genid();
+            let goal_frag = entity! {
+                compass::board::title: format!("Goal {i}"),
+                compass::board::status_of: goal_id.raw(),
+                compass::board::status: "todo",
+                metadata::created_at: tai(i + 20),
+            };
+            writer.commit(&mut node.pile, goals_col, goal_frag).unwrap();
+
+            let arc_frag = entity! {
+                blockdag::content_fact::payload: format!("adopted archive transcript gamma{i}"),
+            };
+            writer.commit(&mut node.pile, archive_col, arc_frag).unwrap();
+        }
+        node.close().unwrap();
+        (wiki_h, goals_h, archive_h)
+    };
+
+    let all_attached_ready = |snap: &triblespace::core::repo::pile::PileSnapshot,
+                              root: CollectionHandle,
+                              expected_indexes: usize,
+                              expected_support: usize,
+                              expected_cover: usize|
+     -> bool {
+        let Ok(attached) = attached_to(snap, root) else {
+            return false;
+        };
+        if attached.len() != expected_indexes {
+            return false;
+        }
+        attached.iter().all(|info| {
+            let Ok(facts) = snap.get::<TribleSet, SimpleArchive>(info.handle) else {
+                return false;
+            };
+            let Ok(repr) = descriptor::representation(&facts) else {
+                return false;
+            };
+            if repr == <SuccinctArchiveBlob as MetaDescribe>::id() {
+                Collection::<SuccinctArchiveBlob>::open(snap, info.handle)
+                    .ok()
+                    .and_then(|c| snap.attached(c).ok())
+                    .is_some_and(|a| {
+                        a.residual().is_empty()
+                            && a.support().len() == expected_support
+                            && a.cover().members().len() == expected_cover
+                    })
+            } else if repr == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id() {
+                Collection::<Rank9AcceleratedSuccinctArchiveBlob>::open(snap, info.handle)
+                    .ok()
+                    .and_then(|c| snap.attached(c).ok())
+                    .is_some_and(|a| {
+                        a.residual().is_empty()
+                            && a.support().len() == expected_support
+                            && a.cover().members().len() == expected_cover
+                    })
+            } else if repr == <LatestBlob as MetaDescribe>::id() {
+                Collection::<LatestBlob>::open(snap, info.handle)
+                    .ok()
+                    .and_then(|c| snap.attached(c).ok())
+                    .is_some_and(|a| {
+                        a.residual().is_empty()
+                            && a.support().len() == expected_support
+                            && a.cover().members().len() == expected_cover
+                    })
+            } else if repr == <LwwRegisterBlob as MetaDescribe>::id() {
+                Collection::<LwwRegisterBlob>::open(snap, info.handle)
+                    .ok()
+                    .and_then(|c| snap.attached(c).ok())
+                    .is_some_and(|a| {
+                        a.residual().is_empty()
+                            && a.support().len() == expected_support
+                            && a.cover().members().len() == expected_cover
+                    })
+            } else if repr == <PortableBM25Blob as MetaDescribe>::id() {
+                Collection::<PortableBM25Blob>::open(snap, info.handle)
+                    .ok()
+                    .and_then(|c| snap.attached(c).ok())
+                    .is_some_and(|a| {
+                        a.residual().is_empty()
+                            && a.support().len() == expected_support
+                            && a.cover().members().len() == expected_cover
+                    })
+            } else {
+                false
+            }
+        })
+    };
+
+    let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
+
+    // Wait for cold registration + initial reindex across all three roots:
+    // Knowledge (7: Succinct, Rank9, Latest, 2x Word BM25, 2x Trigram BM25),
+    // Goals (3: Succinct, Rank9, LWW), Archive (3: Succinct, Rank9, Archive BM25 v3).
+    wait_for(&app, |s| {
+        if !s.node.maintenance_running {
+            return false;
+        }
+        let Ok(snap) = crate::node_store::read_only_snapshot_as(
+            &layout.default_pile(),
+            faculties::storage::Host::Keyed(host_handle),
+        ) else {
+            return false;
+        };
+        let merges_ok = snap.keyed_merges(wiki_handle).map(|m| m.len()).unwrap_or(0) >= 1
+            && snap.keyed_merges(goals_handle).map(|m| m.len()).unwrap_or(0) >= 1
+            && snap.keyed_merges(archive_handle).map(|m| m.len()).unwrap_or(0) >= 1;
+        merges_ok
+            && all_attached_ready(&snap, wiki_handle, 7, 9, 2)
+            && all_attached_ready(&snap, goals_handle, 3, 9, 2)
+            && all_attached_ready(&snap, archive_handle, 3, 9, 2)
+    });
+
+    // Write a 10th subsequent keyed commit to Knowledge, Goals, and Archive
+    // while the switched owner is running; its Driver must wake and index them.
+    {
+        let mut pile = triblespace::core::repo::pile::Pile::open_as_keyed(
+            &layout.default_pile(),
+            host_handle,
+        )
+        .unwrap();
+        pile.refresh().unwrap();
+        let snap = pile.snapshot().unwrap();
+        let wiki_col = Collection::<SimpleArchive>::open(&snap, wiki_handle).unwrap();
+        let goals_col = Collection::<SimpleArchive>::open(&snap, goals_handle).unwrap();
+        let archive_col = Collection::<SimpleArchive>::open(&snap, archive_handle).unwrap();
+        drop(snap);
+
+        pile.commit_keyed(
+            wiki_col,
+            &typed,
+            entity! {
+                wiki::attrs::title: "Live Followup Title",
+                wiki::attrs::content: "live subsequent zephyrstone knowledge",
+                metadata::created_at: tai(500),
+            },
+        )
+        .unwrap();
+        let goal_id = triblespace::core::id::genid();
+        pile.commit_keyed(
+            goals_col,
+            &typed,
+            entity! {
+                compass::board::title: "Live Followup Goal",
+                compass::board::status_of: goal_id.raw(),
+                compass::board::status: "doing",
+                metadata::created_at: tai(500),
+            },
+        )
+        .unwrap();
+        pile.commit_keyed(
+            archive_col,
+            &typed,
+            entity! {
+                blockdag::content_fact::payload: "live subsequent quasarlamp archive",
+            },
+        )
+        .unwrap();
+        pile.close().unwrap();
+    }
+
+    // Wait for incremental Driver wake-up to cover all 10 foundations (3 cover members).
+    wait_for(&app, |s| {
+        if !s.node.maintenance_running {
+            return false;
+        }
+        let Ok(snap) = crate::node_store::read_only_snapshot_as(
+            &layout.default_pile(),
+            faculties::storage::Host::Keyed(host_handle),
+        ) else {
+            return false;
+        };
+        all_attached_ready(&snap, wiki_handle, 7, 10, 3)
+            && all_attached_ready(&snap, goals_handle, 3, 10, 3)
+            && all_attached_ready(&snap, archive_handle, 3, 10, 3)
+    });
+
+    app.finish().unwrap();
+
+    // Cold reopen as Host A: verify zero legacy records and exact search hits for
+    // both adopted records and subsequent live writes across BM25 Word, Trigram,
+    // LWW, and Archive BM25 v3.
+    let snap = crate::node_store::read_only_snapshot_as(
+        &layout.default_pile(),
+        faculties::storage::Host::Keyed(host_handle),
+    )
+    .unwrap();
+    assert!(
+        legacy_records(&snap).is_empty(),
+        "switched owner maintenance must append zero legacy records"
+    );
+
+    let mut word_hits = 0usize;
+    let mut trigram_hits = 0usize;
+    let mut first_wiki_bm25 = None;
+    for info in attached_to(&snap, wiki_handle).unwrap() {
+        let facts: TribleSet = snap.get(info.handle).unwrap();
+        if descriptor::representation(&facts).unwrap() == <PortableBM25Blob as MetaDescribe>::id() {
+            if first_wiki_bm25.is_none() {
+                first_wiki_bm25 = Some(info.handle);
+            }
+            let col = Collection::<PortableBM25Blob>::open(&snap, info.handle).unwrap();
+            let att = snap.attached(col).unwrap();
+            let wv = att
+                .view::<PortableBM25View<Handle<UTF8String>, WordHash>>()
+                .unwrap();
+            if let Some(docs) = wv
+                .query()
+                .unwrap()
+                .docs_with_all(&hash_tokens("zephyrstone"))
+                .unwrap()
+            {
+                word_hits += docs.len();
+            }
+            let tv = att
+                .view::<PortableBM25View<Handle<UTF8String>, NgramHash>>()
+                .unwrap();
+            if let Some(docs) = tv
+                .query()
+                .unwrap()
+                .docs_with_all(&ngram_tokens("zephyr", 3))
+                .unwrap()
+            {
+                trigram_hits += docs.len();
+            }
+        }
+    }
+    assert_eq!(word_hits, 1, "expected Word BM25 hit for subsequent wiki write");
+    assert!(trigram_hits >= 1, "expected Trigram BM25 hit for subsequent wiki write");
+
+    let goals_lww = attached_to(&snap, goals_handle)
+        .unwrap()
+        .into_iter()
+        .find(|info| {
+            let facts: TribleSet = snap.get(info.handle).unwrap();
+            descriptor::representation(&facts).unwrap() == <LwwRegisterBlob as MetaDescribe>::id()
+        })
+        .expect("Goals LWW index registered by switched owner");
+    let lww_col = Collection::<LwwRegisterBlob>::open(&snap, goals_lww.handle).unwrap();
+    let lww_q = snap.attached(lww_col).unwrap().view::<LwwIndex>().unwrap().query().unwrap();
+    assert_eq!(lww_q.len(), 10);
+
+    let archive_bm25 = attached_to(&snap, archive_handle)
+        .unwrap()
+        .into_iter()
+        .find(|info| {
+            let facts: TribleSet = snap.get(info.handle).unwrap();
+            descriptor::mapping_algorithm(&facts).unwrap() == Some(ARCHIVE_TEXT_BM25_MAPPING_V3)
+        })
+        .expect("Archive BM25 v3 index registered by switched owner");
+    let arc_col = Collection::<PortableBM25Blob>::open(&snap, archive_bm25.handle).unwrap();
+    let arc_att = snap.attached(arc_col).unwrap();
+    let arc_view = arc_att
+        .view::<PortableBM25View<Handle<UTF8String>, WordHash>>()
+        .unwrap();
+    assert_eq!(
+        arc_view
+            .query()
+            .unwrap()
+            .docs_with_all(&hash_tokens("quasarlamp"))
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        arc_view
+            .query()
+            .unwrap()
+            .docs_with_all(&hash_tokens("adopted"))
+            .unwrap()
+            .unwrap()
+            .len(),
+        9
+    );
+
+    // Host B isolation: believes zero of Host A's merges or attaches, still reads all 10 raw commits.
+    let other = triblespace::core::signing::Signer::ml_dsa_44_from_seed(&[213; 32]).unwrap();
+    let other_snap = crate::node_store::read_only_snapshot_as(
+        &layout.default_pile(),
+        faculties::storage::Host::Keyed(other.public_key().get_handle()),
+    )
+    .unwrap();
+    let other_wiki = Collection::<SimpleArchive>::open(&other_snap, wiki_handle).unwrap();
+    assert_eq!(other_snap.collection(other_wiki).unwrap().cover().members().len(), 10);
+    let other_word =
+        Collection::<PortableBM25Blob>::open(&other_snap, first_wiki_bm25.unwrap()).unwrap();
+    let other_word_att = other_snap.attached(other_word).unwrap();
+    assert_eq!(other_word_att.cover().members().len(), 0);
+    assert_eq!(other_word_att.residual().len(), 10);
+}
