@@ -84,10 +84,10 @@ pub(super) struct KeyedPass {
 }
 
 /// A switched node's maintenance of `targets`: a keyed ATTACH by its typed
-/// key into each Succinct or Rank9 fact index, the only attachments its
-/// store believes. A root needs MERGE and a derived collection DERIVE, which
-/// have no keyed form; another attachment kind has no keyed upkeep here.
-/// Those are listed as not maintained, and nothing is signed with the
+/// key into each Succinct, Rank9, or LWW-register attached index, the
+/// attachments its store maintains here. A root needs MERGE and a derived
+/// collection DERIVE, which have no keyed path here; any other attachment
+/// kind is listed as not maintained, and nothing is signed with the
 /// retained Ed25519 key.
 ///
 /// Each keyed ATTACH is one hop to `observer`, as the Driver reports its
@@ -101,6 +101,7 @@ pub(super) async fn keyed_pass(
     use triblespace::core::blob::encodings::succinctarchive::{
         Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
     };
+    use triblespace::core::collection::lww_register::LwwRegisterBlob;
     use triblespace::core::collection::{Collection, descriptor};
     use triblespace::core::metadata::MetaDescribe;
     use triblespace::core::repo::BlobStoreGet;
@@ -126,9 +127,10 @@ pub(super) async fn keyed_pass(
             continue;
         }
         let representation = descriptor::representation(&facts)?;
-        let fact_index = representation == <SuccinctArchiveBlob as MetaDescribe>::id()
-            || representation == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id();
-        if !fact_index {
+        let supported = representation == <SuccinctArchiveBlob as MetaDescribe>::id()
+            || representation == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id()
+            || representation == <LwwRegisterBlob as MetaDescribe>::id();
+        if !supported {
             pass.not_maintained
                 .push(format!("{name} (attachment kind {representation:X} has no keyed upkeep here)"));
             continue;
@@ -151,8 +153,16 @@ pub(super) async fn keyed_pass(
                 }
                 Err(error) => Err(anyhow::anyhow!("open the attached collection: {error}")),
             }
+        } else if representation == <LwwRegisterBlob as MetaDescribe>::id() {
+            match Collection::<LwwRegisterBlob>::open(&snapshot, target) {
+                Ok(attached) => {
+                    drop(snapshot);
+                    faculties::storage::seed_attached_keyed(store, attached, signer).await
+                }
+                Err(error) => Err(anyhow::anyhow!("open the attached collection: {error}")),
+            }
         } else {
-            unreachable!("only fact indexes reach here")
+            unreachable!("only supported attachments reach here")
         };
         let error = result.as_ref().err().map(|error| format!("{error:#}"));
         observer(Event::HopFinished {
