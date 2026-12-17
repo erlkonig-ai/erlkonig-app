@@ -31,6 +31,7 @@ struct Worker {
     retiring: bool,
     thread: Option<JoinHandle<Result<()>>>,
     failure: Option<String>,
+    awaiting_reads: Arc<Mutex<Option<Id>>>,
 }
 
 impl Worker {
@@ -40,13 +41,19 @@ impl Worker {
         binding: Binding,
     ) -> Self {
         let cancel = OwnerCancel::new();
+        let awaiting_reads = Arc::new(Mutex::new(None));
         let thread = thread::Builder::new()
             .name("erlkonig-codex-delivery".into())
             .spawn({
                 let policy = policy.clone();
                 let binding = binding.clone();
                 let cancel = cancel.clone();
-                move || codex_delivery::run_binding(&authority, &policy, &binding, cancel)
+                let waiting = awaiting_reads.clone();
+                move || {
+                    codex_delivery::run_binding(&authority, &policy, &binding, cancel, |id| {
+                        *waiting.lock().unwrap_or_else(|e| e.into_inner()) = id;
+                    })
+                }
             });
         let (thread, failure) = match thread {
             Ok(thread) => (Some(thread), None),
@@ -59,6 +66,7 @@ impl Worker {
             retiring: false,
             thread,
             failure,
+            awaiting_reads,
         }
     }
 
@@ -136,6 +144,17 @@ pub(super) fn run(
             }
         }
         problems.extend(workers.values().filter_map(|worker| {
+            if worker.thread.is_some()
+                && let Some(id) = *worker
+                    .awaiting_reads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            {
+                return Some(format!(
+                    "Spawn delivery for {:x} held on {id:x} pending Message acknowledgements",
+                    worker.binding.persona
+                ));
+            }
             let failure = worker.failure.as_ref()?;
             let provider = match worker.policy.provider {
                 Provider::Spawn => "Spawn",

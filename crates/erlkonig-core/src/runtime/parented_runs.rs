@@ -65,6 +65,12 @@ impl ParentedRuns {
         Ok(())
     }
 
+    pub(super) fn handoff(&self, name: &str) -> Option<faculties::spawn::handoff::Handoff> {
+        self.state_dir
+            .get()
+            .map(|dir| faculties::spawn::handoff::Handoff::new(dir, name))
+    }
+
     /// The binding `policy` selects for dispatch, if any. A profile the
     /// node parents selects its grant only while its run is the one this
     /// process committed for it and still holds custody of its offers;
@@ -89,10 +95,9 @@ impl ParentedRuns {
         {
             return Ok(None);
         }
-        let Some(state_dir) = self.state_dir.get() else {
+        let Some(handoff) = self.handoff(name) else {
             return Ok(None);
         };
-        let handoff = faculties::spawn::handoff::Handoff::new(state_dir, name);
         Ok((handoff.custody()? == Some(run)).then_some(identity))
     }
 }
