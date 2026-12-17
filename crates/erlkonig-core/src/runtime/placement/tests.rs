@@ -806,3 +806,35 @@ fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> 
     runtime.finish()?;
     Ok(())
 }
+
+#[test]
+fn from_local_account_uses_embedded_erlkonig_zooid_and_with_tools_overrides() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir()?;
+    let executor = PlacementExecutor::from_local_account("private", temp.path().into(), "agy")?;
+    let current = std::env::current_exe()?.canonicalize()?;
+    assert_eq!(Path::new(&executor.launch.spawn), current);
+    assert_eq!(executor.launch.spawn_args, vec!["zooid".to_owned()]);
+    #[cfg(unix)]
+    {
+        let mut isolated = executor.clone();
+        isolated.launch.path.clear();
+        let hosted = isolated.hosted_launch(None)?;
+        assert_eq!(Path::new(&hosted.spawn), current);
+        assert_eq!(hosted.spawn_args, vec!["zooid".to_owned()]);
+    }
+    let tools = temp.path().join("tools");
+    std::fs::create_dir(&tools)?;
+    for name in ["zooid", "faculties", "secrets"] {
+        let bin = tools.join(name);
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let overridden = executor.with_tools(&tools)?;
+    assert_eq!(
+        Path::new(&overridden.launch.spawn),
+        tools.canonicalize()?.join("zooid")
+    );
+    assert!(overridden.launch.spawn_args.is_empty());
+    Ok(())
+}

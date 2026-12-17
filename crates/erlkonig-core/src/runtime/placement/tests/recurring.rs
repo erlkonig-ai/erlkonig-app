@@ -204,7 +204,9 @@ fn recurring_slots_cross_nodes_and_settlement_wakes_latest_without_resubmission(
     let first_run = Id::from_hex(&started(&b, &target, 1, None)?.run).unwrap();
     assert_child(&b, 1, &b.layout.dir.join("portable/lane"))?;
     let receiver = b.fixture_spawn()?;
-    let first_view = view_when(&receiver, |view| {
+    // The next two slots are submitted on the publisher. The receiver can
+    // already see its own run while the publisher still lacks its index.
+    let first_view = view_when(&publisher, |view| {
         view.runs.iter().any(|r| r.id == first_run)
     })?;
     let run = first_view.runs.iter().find(|r| r.id == first_run).unwrap();
