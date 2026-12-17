@@ -572,6 +572,8 @@ fn pgroup_fixture(root: &Path) -> Result<Process> {
 
 #[test]
 fn process_group_direct_child_input_exit_and_drain() -> Result<()> {
+    // The host can have many files open when it starts a provider.
+    let _open: Vec<_> = (0..12).map(|_| std::fs::File::open("/dev/null")).collect::<std::io::Result<_>>()?;
     let root = tempfile::tempdir()?;
     let mut process = pgroup_fixture(root.path())?;
     assert!(
