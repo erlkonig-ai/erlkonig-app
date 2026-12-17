@@ -505,6 +505,15 @@ mod tests {
 
     #[test]
     fn a_second_restart_keeps_the_binding_that_still_has_news() {
+        restart_after_offer(false);
+    }
+
+    #[test]
+    fn rollback_can_bind_and_deliver_after_independent_acknowledgement() {
+        restart_after_offer(true);
+    }
+
+    fn restart_after_offer(handled: bool) {
         use faculties::orient::{
             PresentationClaim,
             ledger::{DeliveryEntry, DeliveryLedger, DeliveryState},
@@ -537,6 +546,7 @@ mod tests {
                 delivery: offer.delivery,
                 binding: original.clone(),
                 claim: PresentationClaim {
+                    messages_only: handled,
                     observer: node.persona,
                     collection: CollectionHandle::new([7; 32]),
                     events: vec![*genid()],
@@ -549,12 +559,68 @@ mod tests {
             })
             .unwrap();
         handoff.deliver(offer.clone()).unwrap();
+        if handled {
+            assert!(handoff.injection(first).unwrap().is_some());
+        }
         end(first);
         let second = *genid();
         assert_eq!(bind(second, "middle").1.as_ref(), Some(&original));
         end(second);
         let third = *genid();
         let (current, previous) = bind(third, "third");
+        if handled {
+            // Terminal records left by the newer owner. The rollback has
+            // the new Faculties reader but no automatic recovery of its own.
+            handoff
+                .finish_read_messages(
+                    third,
+                    original.id,
+                    offer.delivery,
+                    first,
+                    "c-old",
+                    &offer.report,
+                )
+                .unwrap();
+            // The sidecar alone cannot clear the ledger after a crash.
+            assert_eq!(ledger.unresolved().unwrap().len(), 1);
+            let path = ledger.dir().join(format!("{:x}.json", offer.delivery));
+            let mut entry: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            entry["state"] = serde_json::json!("handled");
+            fs::write(path, serde_json::to_vec(&entry).unwrap()).unwrap();
+            end(third);
+            let fourth = *genid();
+            let (fresh, prior) = bind(fourth, "fourth");
+            assert_eq!(prior, Some(current));
+            assert!(ledger.unresolved().unwrap().is_empty());
+            assert_eq!(
+                ledger.get(offer.delivery).unwrap().unwrap().state,
+                DeliveryState::Handled
+            );
+            assert_eq!(handoff.offer().unwrap().unwrap().state, OfferState::Handled);
+            let mut next = late_offer(fresh.id, fourth);
+            next.conversation = "fourth".into();
+            next.report = "News: after rollback.\n".into();
+            let report = faculties::spawn::handoff::presented_text(next.delivery, &next.report);
+            assert_eq!(handoff.deliver(next).unwrap(), Answer::Pending);
+            assert!(
+                !handoff
+                    .hand_off_from(fourth, 0, |_| panic!("still busy"))
+                    .unwrap()
+            );
+            handoff.stopped(fourth, true).unwrap();
+            let mut sent = String::new();
+            assert!(
+                handoff
+                    .hand_off_from(fourth, 0, |text| {
+                        sent = text.to_owned();
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            assert_eq!(sent, report);
+            return;
+        }
         assert_eq!(previous.as_ref(), Some(&original));
         assert_eq!(
             handoff
