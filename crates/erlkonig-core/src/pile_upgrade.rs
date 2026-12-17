@@ -55,7 +55,9 @@ pub struct StartupControl {
     cancelled: Arc<AtomicBool>,
     state: Arc<Mutex<StartupState>>,
     interactive: bool,
-    placement_executor: Option<crate::runtime::PlacementExecutor>,
+    placement_executor: Option<crate::runtime::PlacementExecutor<String>>,
+    #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+    pub(crate) local_mind: Option<std::path::PathBuf>,
     delivery_authority: Option<Arc<crate::runtime::LaunchDeliveryAuthority>>,
     wemm_upkeep: Option<crate::runtime::WemmUpkeepConfig>,
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
@@ -74,6 +76,8 @@ impl StartupControl {
             })),
             interactive,
             placement_executor: None,
+            #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+            local_mind: None,
             delivery_authority: None,
             wemm_upkeep: None,
             tool_gate: None,
@@ -81,12 +85,18 @@ impl StartupControl {
         }
     }
 
-    pub fn with_placement_executor(mut self, executor: crate::runtime::PlacementExecutor) -> Self {
-        self.placement_executor = Some(executor);
+    #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+    pub fn with_local_mind(mut self, path: std::path::PathBuf) -> Self {
+        self.local_mind = Some(path);
         self
     }
 
-    pub(crate) fn placement_executor(&self) -> Option<crate::runtime::PlacementExecutor> {
+    pub fn with_placement_executor(mut self, executor: impl Into<crate::runtime::PlacementExecutor<String>>) -> Self {
+        self.placement_executor = Some(executor.into());
+        self
+    }
+
+    pub(crate) fn placement_executor(&self) -> Option<crate::runtime::PlacementExecutor<String>> {
         self.placement_executor.clone()
     }
 

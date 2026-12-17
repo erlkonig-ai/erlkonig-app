@@ -739,7 +739,10 @@ fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> 
     let spawn = fixture.fixture_spawn()?;
     let name = "fixture-observer";
     let installed = publish(&spawn, name, PlaceWish::Here)?;
-    let mut runtime = fixture.start()?;
+    let control = StartupControl::new(false).with_placement_executor(
+        fixture.provision.clone().bind("Placement fixture".to_owned()));
+    let mut runtime = Runtime::start_controlled_with_guard(&fixture.layout, &control, Arc::new(|| Ok(())))?;
+    assert_eq!(runtime.services.provisioned_zooid_workspace(), Some(fixture.provision.workspace));
     let initial = wait_for_start(&runtime);
     let finish = |start: &crate::status::ZooidStart| -> Result<()> {
         spawn.settle(&SettleRequest {

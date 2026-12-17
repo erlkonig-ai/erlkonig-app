@@ -20,7 +20,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
-use triblespace::core::id::Id;
 
 /// Entrypoint for `erlkonig discord-live [args...]`, forwarding straight into
 /// `faculties::discord::cli::run_from(["discord", "live", ...])` over the pile.
@@ -160,12 +159,7 @@ impl DiscordLiveConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        Id::from_hex(&self.workspace).with_context(|| {
-            format!(
-                "discord-live workspace {:?} must be a 32-hex revision ID",
-                self.workspace
-            )
-        })?;
+        ensure!(!self.workspace.trim().is_empty(), "discord-live workspace is required");
         if let Some(dir) = &self.state_dir {
             ensure!(
                 dir.is_absolute(),
@@ -236,16 +230,9 @@ pub(crate) fn prepare_session(
     signer: VerifyingKey,
 ) -> Result<faculties::discord::live::Live> {
     config.validate()?;
-    let ws_id = Id::from_hex(&config.workspace).with_context(|| {
-        format!(
-            "discord-live workspace {:?} must be a 32-hex revision ID",
-            config.workspace
-        )
-    })?;
     let workspace = super::with_node(node, |node| {
-        node.config()?
-            .workspace(ws_id)?
-            .with_context(|| format!("discord-live workspace {ws_id:X} is unavailable"))
+        node.config()?.select_workspace(&config.workspace)
+            .context("select discord-live workspace")
     })?;
     let pinned = shared_storage.clone().with_workspace(
         faculties::workspace::Workspace {

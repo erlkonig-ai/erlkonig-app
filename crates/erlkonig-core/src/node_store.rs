@@ -287,6 +287,42 @@ impl ConfigView {
         Ok(ids)
     }
 
+    /// Resolve once on a frozen Config observation. Downstream requests keep
+    /// using the exact revision and therefore cannot be retargeted mid-call.
+    pub fn select_workspace(&self, selector: &str) -> Result<Workspace> {
+        self.workspace(self.workspace_pin(selector)?)?.context("workspace revision is unavailable")
+    }
+
+    pub(crate) fn workspace_pin(&self, selector: &str) -> Result<Id> {
+        anyhow::ensure!(!selector.trim().is_empty(), "workspace selector is empty");
+        let facts = self.facts()?;
+        let label = faculties::schemas::compass::text_handle(selector);
+        // Include former names and withdrawn anchors. Reusing an old label
+        // must never redirect a previously configured writer.
+        let anchors = find!(anchor: Id, pattern!(&facts, [{
+            _?revision @ metadata::tag: attrs::WORKSPACE, metadata::name: label,
+            config::anchor: ?anchor
+        }])).collect::<std::collections::BTreeSet<_>>();
+        if let Some(id) = Id::from_hex(selector) {
+            anyhow::ensure!(anchors.is_empty(), "workspace ID collides with a label");
+            return Ok(id);
+        }
+        let &anchor = anchors.first().context("unknown workspace name")?;
+        anyhow::ensure!(anchors.len() == 1,
+            "workspace name is ambiguous across anchors; choose an exact revision");
+        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+        let heads = find!(state: Id, and!(
+            pattern!(&facts, [{ ?state @ metadata::tag: attrs::WORKSPACE,
+                config::anchor: anchor }]), maximal(state, &order),
+        )).collect::<Vec<_>>();
+        let &[head] = heads.as_slice() else {
+            bail!("workspace has no unique current head");
+        };
+        anyhow::ensure!(exists!(pattern!(&facts, [{ head @ attrs::enrolled: true }])),
+            "workspace is no longer enrolled");
+        Ok(head)
+    }
+
     /// Resolve the requested revision at the point of use. Editing
     /// a workspace or changing its managed path/key withdraws old authority;
     /// an obsolete ID never redirects to a replacement revision.

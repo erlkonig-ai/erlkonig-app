@@ -255,6 +255,14 @@ impl Runtime {
             .unwrap_or_else(|_| NodeSettings::default().mcp_port);
         let node = Arc::new(Mutex::new(Some(node)));
         let prepared = (|| -> Result<_> {
+            let placement_executor = control.placement_executor()
+                .map(|executor| executor.pin(&node)).transpose()?;
+            #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+            let placement_executor = match &control.local_mind {
+                Some(path) => Some(placement_executor.context("local mind needs placement")?
+                    .with_local_mind(path)?),
+                None => placement_executor,
+            };
             let token = credentials::load_or_create(&layout.dir.join("mcp.token"))
                 .map_err(anyhow::Error::msg)?;
             let mut config = http::Config::new(
@@ -319,6 +327,7 @@ impl Runtime {
                 ..Status::default()
             }));
             Ok((
+                placement_executor,
                 provisioned,
                 parented,
                 shared_storage,
@@ -331,6 +340,7 @@ impl Runtime {
             ))
         })();
         let (
+            placement_executor,
             provisioned,
             parented,
             shared_storage,
@@ -413,7 +423,6 @@ impl Runtime {
             None => None,
         };
         let (stop, _) = watch::channel(false);
-        let placement_executor = control.placement_executor();
         let (placement_drain, mut placement_drain_rx) = match &placement_executor {
             Some(executor) => {
                 let (drain, rx) =
@@ -3010,7 +3019,7 @@ mod tests {
         std::fs::write(
             &cfg_path,
             serde_json::json!({
-                "workspace": format!("{ws:X}"),
+                "workspace": "Discord In-Process",
                 "state_dir": dir.path().join("discord-state"),
                 "intake_channels": ["200000000000000201"],
                 "intake_dms": true

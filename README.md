@@ -60,11 +60,11 @@ overlapping sessions. Interrupted calls have no continuation rate.
 a sandboxed AI client access to a dedicated node.
 
 On Linux, a headless node can realise zooid declarations addressed to its
-signing identity. Use the exact current revision of a trusted workspace and
+signing identity. Use the name or exact revision of a trusted workspace and
 the local service account's provider.
 
 ```sh
-erlkonig serve --zooid-workspace WORKSPACE_ID --zooid-provider PROVIDER \
+erlkonig serve --zooid-workspace WORKSPACE_NAME_OR_ID --zooid-provider PROVIDER \
   --zooid-workdir /absolute/path
 ```
 
@@ -83,7 +83,7 @@ key. Then opt in explicitly at the local GUI launch boundary:
 erlkonig bind-node --data-dir /absolute/app-data --pile /absolute/self.pile \
   --key /absolute/signing.key --expect-public EXPECTED_PUBLIC_KEY
 erlkonig gui --data-dir /absolute/app-data \
-  --zooid-workspace WORKSPACE_ID --zooid-provider PROVIDER \
+  --zooid-workspace WORKSPACE_NAME_OR_ID --zooid-provider PROVIDER \
   --zooid-workdir /absolute/work-root --zooid-tools /absolute/cohort-generation
 ```
 
@@ -745,6 +745,21 @@ entries with reasons. Every ordinary faculty call requires an explicit
 Switching workspace means choosing another bundle for that request, not changing
 a global selection shared with other clients.
 
+Pass a name to `--workspace`, `--zooid-workspace` or the Discord configuration's
+`workspace` field. The owner resolves it once per command or service start.
+The optional `list_workspaces` argument `{"selector":"Personal"}` returns
+`selected_workspace`, the exact current revision to use for a call.
+Old labels follow a rename while they identify only one anchor in Config
+history. A reused label, a split head or a withdrawn workspace stops selection.
+An exact revision never follows a successor. A Mini provision must still match
+the resolved revision exactly.
+
+Workspaces can share a collection. The owner does not infer a collection's
+audience from its label. An explicit route edit takes effect on the next name
+lookup. A call that already selected a revision keeps its original destination
+or fails if that revision is no longer available. Use an exact ID for a
+service that should stop following the workspace after any edit.
+
 The app freezes the resolved bundle for each admitted call. IDs are opaque,
 not cryptographic manifests: native additive facts can change a revision's
 interpretable value, and subsequent calls use the new value. Normal Config edits
@@ -1132,8 +1147,8 @@ erlkonig call knowledge_list --url http://127.0.0.1:PORT/ --workspace 'My worksp
 
 `call` accepts the owner's advertised tools and schemas, with no local Faculty
 command registry. `--json -` reads one JSON object from stdin. `--workspace`
-resolves an exact current label or revision through `list_workspaces`; ambiguous
-labels fail. This convenience applies only when the tool advertises a string
+asks the owner to resolve a name or exact revision through `list_workspaces`.
+An older owner without selector support will reject this request. This convenience applies only when the tool advertises a string
 `workspace` argument, including applicable Config tools. A conflicting JSON
 workspace fails rather than being overwritten. An explicit JSON workspace can
 also be supplied unchanged. Tool errors exit unsuccessfully; `--output json`

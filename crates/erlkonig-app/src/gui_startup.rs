@@ -7,7 +7,7 @@ use erlkonig_core::{
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 pub const HELP: &str = "erlkonig gui [--data-dir ABSOLUTE_PATH]
-    [--zooid-workspace ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
+    [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
      --zooid-tools ABSOLUTE_GENERATION_DIRECTORY]
 Without zooid options, the GUI starts no declaration executor.
 Provisioning requires all four options and an existing bind-node locator.
@@ -16,7 +16,7 @@ Use bind-node with the expected public identity before this explicit launch.";
 
 pub struct GuiStartup {
     pub layout: Layout,
-    pub executor: Option<PlacementExecutor>,
+    pub executor: Option<PlacementExecutor<String>>,
 }
 
 #[cfg(test)]

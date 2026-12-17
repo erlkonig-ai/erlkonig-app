@@ -234,7 +234,7 @@ pub struct View {
 pub struct App<S: Shell> {
     pub shell: S,
     layout: Layout,
-    placement_executor: Option<erlkonig_core::runtime::PlacementExecutor>,
+    placement_executor: Option<erlkonig_core::runtime::PlacementExecutor<String>>,
     runtime: Option<Runtime>,
     faculties_browser: Option<crate::faculties_browser::BrowserWindow>,
     secret_entry: Option<crate::secret_entry_window::SecretEntryWindow>,
@@ -354,7 +354,7 @@ impl<S: Shell> App<S> {
     /// Local shell provisioning; absent for ordinary launches and Mac callers.
     pub fn with_placement_executor(
         mut self,
-        executor: erlkonig_core::runtime::PlacementExecutor,
+        executor: erlkonig_core::runtime::PlacementExecutor<String>,
     ) -> Self {
         self.placement_executor = Some(executor);
         self

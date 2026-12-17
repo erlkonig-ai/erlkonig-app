@@ -69,8 +69,8 @@ impl Launcher for NoSystemdLauncher {
 /// directories resolve under this operator's root; host-local occurrence paths
 /// retain their explicit host binding. Provider names use local LaunchConfig.
 #[derive(Clone)]
-pub struct PlacementExecutor {
-    workspace: Id,
+pub struct PlacementExecutor<W = Id> {
+    workspace: W,
     workdir: PathBuf,
     provider: Provider,
     launch: LaunchConfig,
@@ -85,6 +85,54 @@ pub struct PlacementExecutor {
 impl PlacementExecutor {
     pub fn workspace(&self) -> Id {
         self.workspace
+    }
+}
+
+impl From<PlacementExecutor> for PlacementExecutor<String> {
+    fn from(executor: PlacementExecutor) -> Self {
+        let selector = format!("{:X}", executor.workspace);
+        executor.bind(selector)
+    }
+}
+
+impl PlacementExecutor<String> {
+    pub fn from_local_account(workspace: &str, workdir: PathBuf, provider: &str) -> Result<Self> {
+        ensure!(
+            cfg!(unix),
+            "the zooid executor requires Unix"
+        );
+        ensure!(!workspace.trim().is_empty(), "zooid executor needs a workspace");
+        #[allow(unused_mut)]
+        let mut launch = LaunchConfig::from_home_env()?;
+        #[cfg(target_os = "macos")]
+        if !launch.path.split(':').any(|entry| entry == "/opt/homebrew/bin") {
+            launch.path = format!("{}:/opt/homebrew/bin", launch.path);
+        }
+        Self::new(workspace.to_owned(), workdir, Provider::parse(provider)?, launch)
+    }
+
+    pub(super) fn pin(self, node: &SharedNode) -> Result<PlacementExecutor> {
+        // Preserve the existing exact-ID path, including the owner's ability
+        // to report a missing enrollment through placement diagnostics.
+        let id = with_node(node, |node| node.config()?.workspace_pin(&self.workspace))?;
+        Ok(self.bind(id))
+    }
+}
+
+impl<W> PlacementExecutor<W> {
+    fn bind<T>(self, workspace: T) -> PlacementExecutor<T> {
+        PlacementExecutor {
+            workspace,
+            workdir: self.workdir,
+            provider: self.provider,
+            launch: self.launch,
+            launcher: self.launcher,
+            mcp_bridge: self.mcp_bridge,
+            #[cfg(feature = "embedded-drive")]
+            model: self.model,
+            #[cfg(test)]
+            renderer: self.renderer,
+        }
     }
 
     #[cfg(feature = "embedded-drive")]
@@ -134,24 +182,8 @@ impl PlacementExecutor {
         Ok(self)
     }
 
-    pub fn from_local_account(workspace: &str, workdir: PathBuf, provider: &str) -> Result<Self> {
-        ensure!(
-            cfg!(unix),
-            "the zooid executor requires Unix"
-        );
-        let workspace = Id::from_hex(workspace)
-            .context("zooid executor needs an exact workspace revision ID")?;
-        #[allow(unused_mut)]
-        let mut launch = LaunchConfig::from_home_env()?;
-        #[cfg(target_os = "macos")]
-        if !launch.path.split(':').any(|entry| entry == "/opt/homebrew/bin") {
-            launch.path = format!("{}:/opt/homebrew/bin", launch.path);
-        }
-        Self::new(workspace, workdir, Provider::parse(provider)?, launch)
-    }
-
     pub fn new(
-        workspace: Id,
+        workspace: W,
         workdir: PathBuf,
         provider: Provider,
         mut launch: LaunchConfig,
@@ -248,7 +280,9 @@ impl PlacementExecutor {
             .map_err(|_| anyhow::anyhow!("the zooid path is not UTF-8"))?;
         Ok(launch)
     }
+}
 
+impl PlacementExecutor {
     fn open(&self, node: &SharedNode, binding: &NodeBinding) -> Result<Storage> {
         let signer = VerifyingKey::from_bytes(&binding.signer)?;
         let (workspace, shared_pile) = with_node(node, |node| {

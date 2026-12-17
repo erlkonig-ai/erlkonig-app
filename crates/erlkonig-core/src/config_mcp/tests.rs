@@ -2453,3 +2453,54 @@ fn edit_adds_one_fresh_private_rules_route_without_replacing_existing_routes() {
     assert!(view.workspace(id).unwrap().is_none());
     assert!(crate::rule_evaluation::routed_roots(&view).unwrap().contains(&added));
 }
+
+#[test]
+fn workspace_selector_follows_unmarked_additions_and_explicit_edits_only_on_new_calls() {
+    let owner = Fixture::new();
+    // Mirror the legacy upgrade in scratch: a second anchor inherits 31
+    // routes and then gains receipts and Code through ordinary route edits.
+    let mut roots = owner.workspace(&owner.create("Liora")).routes;
+    roots.remove(&faculties::schemas::rules::DEFAULT_SCOPE_ID);
+    roots.remove(&faculties::schemas::orient::RECEIPTS_SCOPE_ID);
+    roots.remove(&faculties::schemas::code::DEFAULT_SCOPE_ID);
+    let role = faculties::schemas::memory::DEFAULT_SCOPE_ID;
+    let retained = roots[&role];
+    let wiki = faculties::schemas::wiki::DEFAULT_SCOPE_ID;
+    for key in roots.keys().copied().filter(|k| *k != role && *k != wiki).skip(29).collect::<Vec<_>>() {
+        roots.remove(&key);
+    }
+    assert_eq!(roots.len(), 31);
+    let id = owner.put_local_workspace("Sky CC", roots);
+    let mut personal = owner.workspace(&json!(format!("{id:X}")));
+    let mut other = Workspace::new("Work");
+    owner.grow_workspace(&mut other, "memory-journal");
+    let save = |value: &mut Workspace| {
+        let mut guard = owner.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let view = node.config().unwrap();
+        value.id = node.put_workspace(&view, value).unwrap();
+    };
+    let resolve = |name: &str| owner.config.node.lock().unwrap().as_mut().unwrap()
+        .config().unwrap().select_workspace(name);
+    personal.id = owner.grow_workspace(&mut personal, faculties::schemas::orient::RECEIPT_COLLECTION_NAME);
+    assert_eq!(resolve("Sky CC").unwrap(), personal);
+    personal.id = owner.grow_workspace(&mut personal, "code");
+    assert_eq!(personal.routes.len(), 33);
+    let pinned = resolve("Sky CC").unwrap();
+    assert_eq!(pinned, personal);
+    other.routes.insert(wiki, personal.routes[&wiki]);
+    save(&mut other);
+    let work = resolve("Work").unwrap();
+    assert_eq!(pinned.routes[&wiki], work.routes[&wiki]);
+    assert_ne!(pinned.routes[&role], work.routes[&role]);
+
+    personal.routes.insert(role, work.routes[&role]);
+    save(&mut personal);
+    assert_eq!(resolve("Sky CC").unwrap(), personal);
+    assert_eq!(pinned.routes[&role], retained);
+    assert!(resolve(&format!("{:X}", pinned.id)).is_err());
+    personal.label = "Personal".into();
+    save(&mut personal);
+    assert_eq!(resolve("Sky CC").unwrap(), personal);
+    assert_eq!(resolve("Personal").unwrap(), personal);
+}
