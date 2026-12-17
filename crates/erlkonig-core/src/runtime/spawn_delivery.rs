@@ -120,6 +120,9 @@ fn grant_lock(dir: &Path) -> Result<fs::File> {
 pub(super) struct Child<'a> {
     /// Absolute executable already selected for this run’s inbox hook.
     pub(super) zooid: &'a Path,
+    /// Optional leading subcommand arguments inserted after `zooid` (for
+    /// example `["zooid"]` when `zooid` is the running `erlkonig` binary).
+    pub(super) zooid_args: &'a [String],
     pub(super) name: &'a str,
     /// The committed run: its bind compares against the binding current
     /// when it was committed.
@@ -129,6 +132,7 @@ pub(super) struct Child<'a> {
     /// Stable provider root, so a successor can also look up its predecessor.
     /// Faculties alone locates and interprets the conversation's transcript.
     pub(super) transcript_root: &'a Path,
+    pub(super) addressed_only: bool,
 }
 
 impl SpawnDelivery {
@@ -168,21 +172,35 @@ impl SpawnDelivery {
     /// The adapter shim: it execs this node's own `zooid delivery-adapter`,
     /// passing arguments, input and output unchanged. Kept by content and
     /// written once, so its SHA-256, recorded on each grant, names it.
-    fn adapter(&self, zooid: &Path) -> Result<PathBuf> {
+    fn adapter(&self, zooid: &Path, zooid_args: &[String]) -> Result<PathBuf> {
         ensure!(
             zooid.is_absolute(),
             "the launch needs an absolute zooid path"
         );
         let zooid = zooid.to_str().context("the zooid path is not UTF-8")?;
-        let text = format!(
-            "# Trusted adapter for the node's spawn-agy delivery profiles: the\n\
-             # node's own zooid's delivery-adapter, arguments and streams unchanged.\n\
-             import os\n\
-             import sys\n\
-             ZOOID = {}\n\
-             os.execv(ZOOID, [ZOOID, \"delivery-adapter\", *sys.argv[1:]])\n",
-            serde_json::to_string(zooid)?
-        );
+        let text = if zooid_args.is_empty() {
+            format!(
+                "# Trusted adapter for the node's spawn-agy delivery profiles: the\n\
+                 # node's own zooid's delivery-adapter, arguments and streams unchanged.\n\
+                 import os\n\
+                 import sys\n\
+                 ZOOID = {}\n\
+                 os.execv(ZOOID, [ZOOID, \"delivery-adapter\", *sys.argv[1:]])\n",
+                serde_json::to_string(zooid)?
+            )
+        } else {
+            format!(
+                "# Trusted adapter for the node's spawn-agy delivery profiles: the\n\
+                 # node's own embedded zooid delivery-adapter, arguments and streams unchanged.\n\
+                 import os\n\
+                 import sys\n\
+                 ZOOID = {}\n\
+                 ZOOID_ARGS = {}\n\
+                 os.execv(ZOOID, [ZOOID, *ZOOID_ARGS, \"delivery-adapter\", *sys.argv[1:]])\n",
+                serde_json::to_string(zooid)?,
+                serde_json::to_string(zooid_args)?
+            )
+        };
         let digest = hex::encode(Sha256::digest(text.as_bytes()));
         let dir = self.data.join(ADAPTERS);
         ensure_private_dir(&dir)?;
@@ -241,7 +259,7 @@ impl SpawnDelivery {
             "receipt_root": hex::encode(receipt_root),
             "owner_dir": owner,
             "pause_files": [self.data.join(PAUSED), dir.join(RETIRED)],
-            "adapter": self.adapter(child.zooid)?,
+            "adapter": self.adapter(child.zooid, child.zooid_args)?,
             "parented": true,
         });
         let _lock = grant_lock(&dir)?;
@@ -265,6 +283,7 @@ impl SpawnDelivery {
             child.name.to_owned(),
             Issued {
                 run: child.run,
+                addressed_only: child.addressed_only,
                 predecessor,
                 rotation,
             },
@@ -487,10 +506,12 @@ mod tests {
     fn child<'a>(node: &'a Node, name: &'a str, run: Id) -> Child<'a> {
         Child {
             zooid: &node.zooid,
+            zooid_args: &[],
             name,
             run,
             persona: node.persona,
             provider: Provider::Agy,
+            addressed_only: false,
             transcript_root: &node.home,
         }
     }
@@ -534,6 +555,7 @@ mod tests {
                 delivery: offer.delivery,
                 binding: original.clone(),
                 claim: PresentationClaim {
+                    messages_only: false,
                     observer: node.persona,
                     collection: CollectionHandle::new([7; 32]),
                     events: vec![*genid()],
@@ -573,10 +595,12 @@ mod tests {
         let name = "fed-claude";
         let child = |run| Child {
             zooid: &node.zooid,
+            zooid_args: &[],
             name,
             run,
             persona: node.persona,
             provider: Provider::Claude,
+            addressed_only: false,
             transcript_root: &projects,
         };
         let run = *genid();
@@ -625,10 +649,12 @@ mod tests {
         let dir = delivery
             .provision(&Child {
                 zooid: &node.zooid,
+            zooid_args: &[],
                 name,
                 run,
                 persona: node.persona,
                 provider: Provider::Codex,
+                addressed_only: false,
                 transcript_root: &node.state,
             })
             .unwrap();
@@ -690,12 +716,14 @@ mod tests {
         let from = fs::metadata(&roll).unwrap().len();
         handoff.stopped(run, true).unwrap();
         let mut sent = String::new();
-        assert!(handoff
-            .hand_off_from(run, from, |text| {
-                sent = text.to_owned();
-                Ok(())
-            })
-            .unwrap());
+        assert!(
+            handoff
+                .hand_off_from(run, from, |text| {
+                    sent = text.to_owned();
+                    Ok(())
+                })
+                .unwrap()
+        );
         assert_eq!(lookup()["status"], "pending");
         let mut file = fs::OpenOptions::new().append(true).open(&roll).unwrap();
         file.write_all(user(&sent).as_bytes()).unwrap();
@@ -786,6 +814,47 @@ mod tests {
             profile(&node, "fed-one"),
             "the same policy digest"
         );
+    }
+
+    #[test]
+    fn new_workspace_reprovisions_only_the_resumed_profile_and_never_adopts_old_authority() {
+        let node = node();
+        let name = "fed-resume";
+        let before = delivery(&node);
+        let first = *genid();
+        let handoff = Handoff::new(&node.state, name);
+        let dir = before.provision(&child(&node, name, first)).unwrap();
+        handoff.open(first, 0).unwrap();
+        let old = before.bind(name, first, "original").unwrap();
+        let policy = profile(&node, name);
+        assert_eq!(policy.current().unwrap().unwrap().workspace, node.workspace);
+        before.end(name, first).unwrap();
+        handoff.close(first).unwrap();
+        let grant = dir.join(super::super::delivery_policy::GRANT);
+        let saved = fs::read(&grant).unwrap();
+        let mut after = delivery(&node);
+        after.workspace = *genid();
+        let next = *genid();
+        after.provision(&child(&node, name, next)).unwrap();
+        assert_eq!(fs::read(&grant).unwrap(), saved);
+        assert!(profile(&node, name).current().unwrap().is_none());
+        assert!(after.issued().unwrap()[name].rotation.is_none());
+        handoff.open(next, 0).unwrap();
+        let fresh = after.bind(name, next, "successor").unwrap();
+        assert_ne!(fresh, old);
+        assert_eq!(
+            policy.current().unwrap_err().to_string(),
+            "delivery policy changed"
+        );
+        let current = profile(&node, name).current().unwrap().unwrap();
+        assert_eq!(
+            (current.binding, current.workspace, current.run),
+            (fresh, after.workspace, Some(next))
+        );
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(grant).unwrap()).unwrap();
+        assert!(record["spawn"]["predecessor"].is_null());
+        after.end(name, next).unwrap();
+        handoff.close(next).unwrap();
     }
 
     /// A run that holds custody is bound to the conversation its agy
@@ -1637,15 +1706,35 @@ mod tests {
     /// new delivery ID, presented once and settled as usual.
     #[test]
     fn a_refused_first_dispatch_is_withdrawn_and_its_news_reaches_the_successor_once() {
-        exercise_successor(false);
+        exercise_successor(FirstOutcome::Refused);
     }
 
     #[test]
     fn only_the_original_adapter_can_withdraw_a_held_offer_after_a_release_switch() {
-        exercise_successor(true);
+        exercise_successor(FirstOutcome::Rotate);
     }
 
-    fn exercise_successor(rotate: bool) {
+    #[test]
+    fn a_fenced_hand_off_acknowledged_outside_the_provider_allows_the_next_message() {
+        exercise_successor(FirstOutcome::Read);
+    }
+
+    #[test]
+    fn read_after_an_intervening_binding() {
+        exercise_successor(FirstOutcome::ReadAfterBind);
+    }
+
+    enum FirstOutcome {
+        Refused,
+        Rotate,
+        Read,
+        ReadAfterBind,
+    }
+
+    fn exercise_successor(outcome: FirstOutcome) {
+        let rotate = matches!(outcome, FirstOutcome::Rotate);
+        let third = matches!(outcome, FirstOutcome::ReadAfterBind);
+        let read = third || matches!(outcome, FirstOutcome::Read);
         use super::super::{
             codex_delivery,
             delivery_authority::{NodeDeliveryAuthority, Source},
@@ -1777,9 +1866,9 @@ if action == "deliver" and not delivers:
         if time.time() > end:
             sys.exit(3)
         time.sleep(0.02)
-    answer.update(status="held" if (control / "rotate").exists() else "refused_before_prepare", turn=None)
+    answer.update(status="held" if (control / "rotate").exists() or (control / "read").exists() else "refused_before_prepare", turn=None)
 elif action == "lookup" and request.get("predecessor"):
-    answer.update(status="not_submitted", turn=None)
+    answer.update(status="held" if (control / "read").exists() else "not_submitted", turn=None)
 elif action == "deliver":
     answer.update(status="accepted", turn="c-next:1")
 else:
@@ -1810,14 +1899,17 @@ print(json.dumps(answer))
             binding.clone(),
             shared.clone(),
             runs.clone(),
-        ).unwrap();
+        )
+        .unwrap();
         let home = root.join("home").join("agy");
         let child = |run| Child {
             zooid: &zooid,
+            zooid_args: &[],
             name: NAME,
             run,
             persona,
             provider: Provider::Agy,
+            addressed_only: false,
             transcript_root: &home,
         };
         let load = || {
@@ -1843,6 +1935,9 @@ print(json.dumps(answer))
         if rotate {
             fs::write(control.join("rotate"), []).unwrap();
         }
+        if read {
+            fs::write(control.join("read"), []).unwrap();
+        }
         // The run binds, and its binding's owner offers the news.
         let handoff = Handoff::new(&state, NAME);
         let (run, next) = (*genid(), *genid());
@@ -1855,16 +1950,31 @@ print(json.dumps(answer))
         assert_eq!(first.id, old);
         let ended = std::thread::scope(|scope| {
             let owner = scope.spawn(|| {
-                codex_delivery::run_binding(&authority, &policy, &first, OwnerCancel::new())
+                codex_delivery::run_binding(&authority, &policy, &first, OwnerCancel::new(), |_| {})
             });
             // Its feeder fences the run while the adapter call is under way;
             // the parent ends it later, as finish_ready does.
             wait("the first Deliver", &|| control.join("in-call").exists());
+            if read {
+                let call = &calls()[0];
+                handoff
+                    .deliver(Offer {
+                        delivery: Id::from_hex(call["delivery"].as_str().unwrap()).unwrap(),
+                        binding: old,
+                        run,
+                        conversation: "c-old".into(),
+                        from: 0,
+                        report: call["report"].as_str().unwrap().into(),
+                        state: OfferState::Prepared,
+                    })
+                    .unwrap();
+                assert!(handoff.injection(run).unwrap().is_some());
+            }
             handoff.close(run).unwrap();
             fs::write(control.join("fenced"), []).unwrap();
             owner.join().unwrap()
         });
-        if rotate {
+        if rotate || read {
             assert!(ended.is_err(), "the original claim is held");
         } else {
             ended.expect("the owner stopped only on the acceptance it dropped");
@@ -1879,6 +1989,8 @@ print(json.dumps(answer))
             assert_eq!(ledger.unresolved().unwrap().len(), 1);
             fs::copy(&zooid, &next_tool).unwrap();
             successor.zooid = &next_tool;
+        } else if read {
+            assert_eq!(ledger.unresolved().unwrap().len(), 1);
         } else {
             assert!(ledger.unresolved().unwrap().is_empty());
         }
@@ -1891,6 +2003,15 @@ print(json.dumps(answer))
             delivery.provision(&successor).unwrap();
             delivery.end(NAME, abandoned).unwrap();
             successor.run = next;
+        }
+        if third {
+            let middle = *genid();
+            delivery.provision(&child(middle)).unwrap();
+            handoff.open(middle, 0).unwrap();
+            let between = delivery.bind(NAME, middle, "c-middle").unwrap();
+            assert_ne!(between, old);
+            handoff.close(middle).unwrap();
+            delivery.end(NAME, middle).unwrap();
         }
         // The successor binds; its owner is offered the same news anew.
         delivery.provision(&successor).unwrap();
@@ -1906,9 +2027,14 @@ print(json.dumps(answer))
             let previous = authority.rotation(&policy, &second).unwrap().unwrap();
             let original = fs::read(&previous.adapter).unwrap();
             fs::write(&previous.adapter, b"# changed").unwrap();
-            let error =
-                codex_delivery::run_binding(&authority, &policy, &second, OwnerCancel::new())
-                    .unwrap_err();
+            let error = codex_delivery::run_binding(
+                &authority,
+                &policy,
+                &second,
+                OwnerCancel::new(),
+                |_| {},
+            )
+            .unwrap_err();
             assert!(format!("{error:#}").contains("predecessor adapter changed"));
             assert_eq!(calls().len(), 1);
             assert_eq!(ledger.unresolved().unwrap().len(), 1);
@@ -1923,10 +2049,46 @@ print(json.dumps(answer))
                 .filter(|entry| entry.state == DeliveryState::Settled)
                 .collect::<Vec<_>>()
         };
+        let (waiting, held) = std::sync::mpsc::channel();
         let ended = std::thread::scope(|scope| {
+            struct StopOnFailure<'a>(&'a OwnerCancel);
+            impl Drop for StopOnFailure<'_> {
+                fn drop(&mut self) {
+                    self.0.cancel();
+                }
+            }
+            let _stop = StopOnFailure(&cancel);
             let owner = scope.spawn(|| {
-                codex_delivery::run_binding(&authority, &policy, &second, cancel.clone())
+                codex_delivery::run_binding(&authority, &policy, &second, cancel.clone(), |id| {
+                    waiting.send(id).unwrap();
+                })
             });
+            if read {
+                // A late read must unblock this very worker without a rebind.
+                assert_eq!(
+                    held.recv_timeout(Duration::from_secs(30)).unwrap(),
+                    Some(refused)
+                );
+                assert_eq!(ledger.unresolved().unwrap().len(), 1);
+                let mut guard = shared.lock().unwrap();
+                let store = guard.as_mut().unwrap();
+                let (mut facts, _) = faculties::message::read_fragment(event, persona, None);
+                let (followup, _) = faculties::message::message_fragment(
+                    sender,
+                    &faculties::message::Recipient::Person(persona),
+                    "next unrelated message",
+                    faculties::clock::point_now().unwrap(),
+                );
+                facts += followup;
+                store.pile.commit(messages, &signer, facts).unwrap();
+                upkeep
+                    .block_on(faculties::storage::ensure_downstream(
+                        &mut store.pile,
+                        messages,
+                        &signer,
+                    ))
+                    .unwrap();
+            }
             wait("the successor's settlement", &|| {
                 !settled(&ledger).is_empty()
             });
@@ -1938,6 +2100,26 @@ print(json.dumps(answer))
         ended.expect("the successor's owner stops cleanly");
 
         let withdrawn = ledger.get(refused).unwrap().unwrap();
+        if read {
+            assert_eq!(withdrawn.state, DeliveryState::Handled);
+            assert!(withdrawn.withdrawal.is_none());
+            assert_eq!(withdrawn.binding, first);
+            assert_eq!(handoff.offer().unwrap().unwrap().state, OfferState::Handled);
+            let settled = settled(&ledger);
+            assert_eq!(settled.len(), 1);
+            assert_eq!(settled[0].binding, second);
+            assert!(settled[0].report.contains("next unrelated message"));
+            assert!(!settled[0].claim.events.contains(&event));
+            assert_eq!(
+                calls().iter().filter(|c| c["action"] == "deliver").count(),
+                2
+            );
+            assert!(ledger.unresolved().unwrap().is_empty());
+            authority.close().unwrap();
+            drop(authority);
+            shared.lock().unwrap().take().unwrap().close().unwrap();
+            return;
+        }
         assert_eq!(withdrawn.state, DeliveryState::Withdrawn);
         assert_eq!(withdrawn.binding, first, "under its own binding");
         let reason = withdrawn.withdrawal.as_deref().unwrap();
@@ -1989,4 +2171,26 @@ print(json.dumps(answer))
         let store = shared.lock().unwrap().take().unwrap();
         store.close().unwrap();
     }
+    #[test]
+    fn embedded_zooid_args_adapter_shim_execs_erlkonig_zooid_delivery_adapter() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let pile = temp.path().join("self.pile");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&data)?;
+        let delivery = SpawnDelivery::new(&data, &pile, [7u8; 32], *genid(), &state, Box::new(|| Ok([1u8; 32])), Arc::new(ParentedRuns::default()))?;
+        let shim_path = delivery.adapter(
+            Path::new("/Applications/Erlkonig.app/Contents/MacOS/erlkonig"),
+            &["zooid".into()],
+        )?;
+        let shim = std::fs::read_to_string(&shim_path)?;
+        assert!(
+            shim.contains("ZOOID = \"/Applications/Erlkonig.app/Contents/MacOS/erlkonig\""),
+            "{shim}"
+        );
+        assert!(shim.contains("ZOOID_ARGS = [\"zooid\"]"), "{shim}");
+        assert!(shim.contains("*ZOOID_ARGS, \"delivery-adapter\""), "{shim}");
+        Ok(())
+    }
+
 }

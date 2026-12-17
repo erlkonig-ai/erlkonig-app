@@ -2380,9 +2380,12 @@ fn check_local_turns(f: &Fixture) -> Result<()> {
     use drive::schema::{runtime, session, turn};
     use drive::telemetry::{TURN_COLLECTION_NAME, inkling::ink};
     use faculties::schemas::spawn;
+    use triblespace::prelude::inlineencodings::NsTAIInterval;
+    use triblespace::prelude::{Inline, TryToInline};
     let session_id = genid().id;
     let run = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: session_id };
     let id = run.root().unwrap();
+    let base_epoch = hifitime::Epoch::from_gregorian_utc(2026, 12, 17, 1, 0, 0, 0);
     let root = {
         let mut guard = f.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
@@ -2394,13 +2397,16 @@ fn check_local_turns(f: &Fixture) -> Result<()> {
         let mut turns = Fragment::empty();
         for coord in 0..53u64 {
             let session = if coord == 52 { genid().id } else { session_id };
+            let end_epoch = base_epoch + hifitime::Duration::from_seconds((coord + 1) as f64 * 2.0);
+            let at: Inline<NsTAIInterval> = (end_epoch, end_epoch).try_to_inline().unwrap();
             let sample = entity! {
                 metadata::tag: ink::kind_turn_end, ink::generated_tokens: 4u64,
                 ink::first_token_seconds: 0.5f64, ink::turn_seconds: 1.25f64,
                 ink::stop_reason: "do not return this text",
             };
             turns += entity! {
-                metadata::tag: turn::kind_turn, session::in_session: session,
+                metadata::tag: turn::kind_turn, metadata::created_at: at,
+                session::in_session: session,
                 turn::turn_coord: coord, turn::duration_ns: 1500000000u64, runtime::mind_sample*: sample,
             };
         }
@@ -2424,9 +2430,30 @@ fn check_local_turns(f: &Fixture) -> Result<()> {
     assert_eq!(row["session"], format!("{session_id:X}"));
     assert_eq!(row["drive_turn_count"], 53);
     assert_eq!(row["model_sample_count"], 52);
+    assert_eq!(row["returned_sample_count"], 50);
+    assert_eq!(row["truncated"], true);
     assert_eq!(row["samples"].as_array().unwrap().len(), 50);
     assert_eq!(row["samples"][0]["coord"], 51);
     assert_eq!(row["samples"][0]["drive_turn_ns"], 1500000000u64);
+    let expected_end_51 = (base_epoch + hifitime::Duration::from_seconds(52.0 * 2.0))
+        .to_tai_duration()
+        .total_nanoseconds() as i64;
+    let expected_start_2 = (base_epoch + hifitime::Duration::from_seconds(3.0 * 2.0))
+        .to_tai_duration()
+        .total_nanoseconds() as i64
+        - 1_500_000_000;
+    assert_eq!(row["samples"][0]["drive_turn_ended_at_tai_ns"], expected_end_51);
+    assert_eq!(
+        row["samples"][0]["drive_turn_started_at_tai_ns"],
+        expected_end_51 - 1_500_000_000
+    );
+    assert_eq!(row["wall_coverage"]["known"], true);
+    assert_eq!(row["wall_coverage"]["clock_monotone"], true);
+    assert_eq!(row["wall_coverage"]["tail_open"], true);
+    assert_eq!(row["wall_coverage"]["stamped_sample_count"], 50);
+    assert_eq!(row["wall_coverage"]["unstamped_sample_count"], 0);
+    assert_eq!(row["wall_coverage"]["first_started_at_tai_ns"], expected_start_2);
+    assert_eq!(row["wall_coverage"]["last_ended_at_tai_ns"], expected_end_51);
     assert_eq!(row["samples"][0]["continuation_tokens_per_second"], 4.0);
     assert!(row["samples"][0]["input_tokens"].is_null());
     assert!(!result.to_string().contains("do not return"));
@@ -2436,4 +2463,213 @@ fn check_local_turns(f: &Fixture) -> Result<()> {
         "no Drive session linked to that run in this workspace"
     );
     Ok(())
+}
+
+#[cfg(feature = "embedded-mini")]
+#[test]
+fn local_turns_marks_unknown_wall_coverage_on_sentinel_or_backwards_clock() -> Result<()> {
+    use drive::schema::{runtime, session, turn};
+    use drive::telemetry::{TURN_COLLECTION_NAME, inkling::ink};
+    use faculties::schemas::spawn;
+    use triblespace::prelude::inlineencodings::NsTAIInterval;
+    use triblespace::prelude::{Inline, TryToInline};
+
+    let f = Fixture::new();
+    let s_sentinel = genid().id;
+    let s_backwards = genid().id;
+    let s_mixed = genid().id;
+    let run_sentinel = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: s_sentinel };
+    let id_sentinel = run_sentinel.root().unwrap();
+    let run_backwards = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: s_backwards };
+    let id_backwards = run_backwards.root().unwrap();
+    let run_mixed = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: s_mixed };
+    let id_mixed = run_mixed.root().unwrap();
+    let t_sentinel = hifitime::Epoch::from_gregorian_utc(1970, 1, 1, 0, 0, 0, 0);
+    let t_later = hifitime::Epoch::from_gregorian_utc(2026, 12, 17, 1, 10, 20, 0);
+    let t_earlier = hifitime::Epoch::from_gregorian_utc(2026, 12, 17, 1, 10, 10, 0);
+    let root = {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let runs = node.writer.private_collection(&mut node.pile, "spawn")?;
+        node.writer.commit(&mut node.pile, runs, run_sentinel)?;
+        node.writer.commit(&mut node.pile, runs, run_backwards)?;
+        node.writer.commit(&mut node.pile, runs, run_mixed)?;
+        let telemetry = node
+            .writer
+            .private_collection(&mut node.pile, TURN_COLLECTION_NAME)?;
+        let sample = || {
+            entity! {
+                metadata::tag: ink::kind_turn_end, ink::generated_tokens: 4u64,
+                ink::first_token_seconds: 0.5f64, ink::turn_seconds: 1.25f64,
+            }
+        };
+        let at_sent: Inline<NsTAIInterval> = (t_sentinel, t_sentinel).try_to_inline().unwrap();
+        let at_hi: Inline<NsTAIInterval> = (t_later, t_later).try_to_inline().unwrap();
+        let at_lo: Inline<NsTAIInterval> = (t_earlier, t_earlier).try_to_inline().unwrap();
+        let mut turns = Fragment::empty();
+        turns += entity! {
+            metadata::tag: turn::kind_turn, metadata::created_at: at_sent,
+            session::in_session: s_sentinel, turn::turn_coord: 0u64,
+            turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
+        };
+        turns += entity! {
+            metadata::tag: turn::kind_turn, metadata::created_at: at_hi,
+            session::in_session: s_backwards, turn::turn_coord: 0u64,
+            turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
+        };
+        turns += entity! {
+            metadata::tag: turn::kind_turn, metadata::created_at: at_lo,
+            session::in_session: s_backwards, turn::turn_coord: 1u64,
+            turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
+        };
+        // Mixed pair (Astra 8be953ee): valid row at coord 0 followed by 1970 sentinel at coord 1.
+        turns += entity! {
+            metadata::tag: turn::kind_turn, metadata::created_at: at_lo,
+            session::in_session: s_mixed, turn::turn_coord: 0u64,
+            turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
+        };
+        turns += entity! {
+            metadata::tag: turn::kind_turn, metadata::created_at: at_sent,
+            session::in_session: s_mixed, turn::turn_coord: 1u64,
+            turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
+        };
+        node.writer.commit(&mut node.pile, telemetry, turns)?;
+        node.pile.flush()?;
+        runs.handle()
+    };
+    let workspace = f.put_local_workspace(
+        "observed",
+        BTreeMap::from([(spawn::DEFAULT_SCOPE_ID, root)]),
+    );
+    let res_s = f.call(
+        "config_local_turns",
+        json!({"workspace": format!("{workspace:X}"), "run": format!("{id_sentinel:X}")}),
+    )?;
+    let row_s = &res_s["sessions"][0];
+    assert_eq!(row_s["truncated"], false);
+    assert!(row_s["samples"][0]["drive_turn_ended_at_tai_ns"].is_null());
+    assert!(row_s["samples"][0]["drive_turn_started_at_tai_ns"].is_null());
+    assert_eq!(row_s["wall_coverage"]["known"], false);
+    assert_eq!(row_s["wall_coverage"]["unstamped_sample_count"], 1);
+    assert!(row_s["wall_coverage"]["first_started_at_tai_ns"].is_null());
+    assert!(row_s["wall_coverage"]["last_ended_at_tai_ns"].is_null());
+
+    let res_b = f.call(
+        "config_local_turns",
+        json!({"workspace": format!("{workspace:X}"), "run": format!("{id_backwards:X}")}),
+    )?;
+    let row_b = &res_b["sessions"][0];
+    assert_eq!(row_b["wall_coverage"]["known"], false);
+    assert_eq!(row_b["wall_coverage"]["clock_monotone"], false);
+    assert_eq!(row_b["wall_coverage"]["tail_open"], true);
+    assert!(row_b["wall_coverage"]["first_started_at_tai_ns"].is_null());
+    assert!(row_b["wall_coverage"]["last_ended_at_tai_ns"].is_null());
+
+    // Mixed pair: newest-first ordering (coord 1 sentinel first, coord 0 valid second),
+    // wall_coverage bounds cover only the valid stamped subset (stamped=1, unstamped=1).
+    let res_m = f.call(
+        "config_local_turns",
+        json!({"workspace": format!("{workspace:X}"), "run": format!("{id_mixed:X}")}),
+    )?;
+    let row_m = &res_m["sessions"][0];
+    let lo_end = t_earlier.to_tai_duration().total_nanoseconds() as i64;
+    assert_eq!(row_m["samples"][0]["coord"], 1);
+    assert!(row_m["samples"][0]["drive_turn_ended_at_tai_ns"].is_null());
+    assert_eq!(row_m["samples"][1]["coord"], 0);
+    assert_eq!(row_m["samples"][1]["drive_turn_ended_at_tai_ns"], lo_end);
+    assert_eq!(row_m["wall_coverage"]["known"], true);
+    assert_eq!(row_m["wall_coverage"]["clock_monotone"], true);
+    assert_eq!(row_m["wall_coverage"]["stamped_sample_count"], 1);
+    assert_eq!(row_m["wall_coverage"]["unstamped_sample_count"], 1);
+    assert_eq!(
+        row_m["wall_coverage"]["first_started_at_tai_ns"],
+        lo_end - 1_000_000_000
+    );
+    assert_eq!(row_m["wall_coverage"]["last_ended_at_tai_ns"], lo_end);
+    Ok(())
+}
+
+#[test]
+fn edit_adds_one_fresh_private_rules_route_without_replacing_existing_routes() {
+    let owner = Fixture::new();
+    let source = owner.workspace(&owner.create("Colony"));
+    let role = faculties::schemas::rules::DEFAULT_SCOPE_ID;
+    let mut partial = source.clone();
+    let original = partial.routes.remove(&role).unwrap();
+    let id = {
+        let mut guard = owner.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let view = node.config().unwrap();
+        node.put_workspace(&view, &partial).unwrap()
+    };
+    let before = owner.inspect()["observation"].clone();
+    let proofs = owner.proofs();
+    let edit = |role: &str| json!({"workspace":format!("{id:X}"),"observation":before,"add_private_role":role});
+    assert!(owner.call("config_edit_workspace", edit("no-such-role")).is_err());
+    assert!(owner.call("config_edit_workspace", edit("compass")).is_err());
+    assert_eq!(owner.inspect()["observation"], before);
+    let response = owner.call("config_edit_workspace", edit("rules")).unwrap();
+    let mut changed = owner.workspace(&response["workspace"]);
+    assert_eq!(changed.anchor, source.anchor);
+    assert_eq!(changed.label, source.label);
+    let added = changed.routes.remove(&role).unwrap();
+    assert_ne!(added, original);
+    assert_eq!(changed.routes, partial.routes);
+    assert_eq!(proofs, owner.proofs());
+    assert!(owner.call("config_edit_workspace", edit("rules")).is_err());
+    let mut guard = owner.config.node.lock().unwrap();
+    let view = guard.as_mut().unwrap().config().unwrap();
+    assert!(view.workspace(id).unwrap().is_none());
+    assert!(crate::rule_evaluation::routed_roots(&view).unwrap().contains(&added));
+}
+
+#[test]
+fn workspace_selector_follows_unmarked_additions_and_explicit_edits_only_on_new_calls() {
+    let owner = Fixture::new();
+    // Mirror the legacy upgrade in scratch: a second anchor inherits 31
+    // routes and then gains receipts and Code through ordinary route edits.
+    let mut roots = owner.workspace(&owner.create("Liora")).routes;
+    roots.remove(&faculties::schemas::rules::DEFAULT_SCOPE_ID);
+    roots.remove(&faculties::schemas::orient::RECEIPTS_SCOPE_ID);
+    roots.remove(&faculties::schemas::code::DEFAULT_SCOPE_ID);
+    let role = faculties::schemas::memory::DEFAULT_SCOPE_ID;
+    let retained = roots[&role];
+    let wiki = faculties::schemas::wiki::DEFAULT_SCOPE_ID;
+    for key in roots.keys().copied().filter(|k| *k != role && *k != wiki).skip(29).collect::<Vec<_>>() {
+        roots.remove(&key);
+    }
+    assert_eq!(roots.len(), 31);
+    let id = owner.put_local_workspace("Sky CC", roots);
+    let mut personal = owner.workspace(&json!(format!("{id:X}")));
+    let mut other = Workspace::new("Work");
+    owner.grow_workspace(&mut other, "memory-journal");
+    let save = |value: &mut Workspace| {
+        let mut guard = owner.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let view = node.config().unwrap();
+        value.id = node.put_workspace(&view, value).unwrap();
+    };
+    let resolve = |name: &str| owner.config.node.lock().unwrap().as_mut().unwrap()
+        .config().unwrap().select_workspace(name);
+    personal.id = owner.grow_workspace(&mut personal, faculties::schemas::orient::RECEIPT_COLLECTION_NAME);
+    assert_eq!(resolve("Sky CC").unwrap(), personal);
+    personal.id = owner.grow_workspace(&mut personal, "code");
+    assert_eq!(personal.routes.len(), 33);
+    let pinned = resolve("Sky CC").unwrap();
+    assert_eq!(pinned, personal);
+    other.routes.insert(wiki, personal.routes[&wiki]);
+    save(&mut other);
+    let work = resolve("Work").unwrap();
+    assert_eq!(pinned.routes[&wiki], work.routes[&wiki]);
+    assert_ne!(pinned.routes[&role], work.routes[&role]);
+
+    personal.routes.insert(role, work.routes[&role]);
+    save(&mut personal);
+    assert_eq!(resolve("Sky CC").unwrap(), personal);
+    assert_eq!(pinned.routes[&role], retained);
+    assert!(resolve(&format!("{:X}", pinned.id)).is_err());
+    personal.label = "Personal".into();
+    save(&mut personal);
+    assert_eq!(resolve("Sky CC").unwrap(), personal);
+    assert_eq!(resolve("Personal").unwrap(), personal);
 }

@@ -63,7 +63,9 @@ impl Fixture {
         let mut guard = self.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
         let view = node.config().unwrap();
-        let revision = node.enable_workspace_erp(&view, original.id).unwrap();
+        let mut revised = original.clone();
+        let staging = node.add_private_role(&mut revised, "erp").unwrap();
+        let revision = node.publish_workspace(&view, &revised, staging).unwrap();
         node.config().unwrap().workspace(revision).unwrap().unwrap()
     }
 
@@ -1394,7 +1396,7 @@ fn every_schema_requires_workspace_except_passive_list_and_protocol_has_no_ambie
     for tool in f.dispatch.tools() {
         let schema: Value = serde_json::from_str(f.dispatch.input_schema(tool)).unwrap();
         if tool.name == "list_workspaces" {
-            assert!(schema["properties"].as_object().unwrap().is_empty());
+            assert_eq!(schema["properties"]["selector"]["type"], "string");
         } else {
             assert!(
                 schema["required"]
@@ -3429,4 +3431,20 @@ fn live_pass0_socket_watcher_end_to_end_workspace_dispatch() {
         "LIVE_PASS0_E2E_OK benign_read_ms={:.1} attack_read_ms={:.1}",
         benign_ms, attack_ms
     );
+}
+
+#[test]
+fn workspace_selector_dispatch_returns_a_pin_and_later_edits_invalidate_it() {
+    let f = Fixture::new();
+    let mut ws = f.workspace("Private");
+    let resolve = |selector: &str| f.call("list_workspaces", json!({"selector":selector}));
+    let pin = format!("{:X}", ws.id);
+    let reply: Value = serde_json::from_str(&resolve("Private").unwrap()).unwrap();
+    assert_eq!(reply, json!({"selected_workspace":pin}));
+    ws.label = "Renamed".into();
+    f.configure(&mut ws);
+    assert!(resolve(&pin).is_err());
+    assert!(f.call("goals_list", json!({"workspace":pin})).is_err());
+    assert!(f.call("goals_list", json!({"workspace":"Private"})).is_err());
+    assert_eq!(resolve("Private").unwrap(), resolve("Renamed").unwrap());
 }

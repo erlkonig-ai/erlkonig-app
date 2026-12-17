@@ -61,15 +61,25 @@ fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() ->
     .with_tools(&alias)?;
     std::fs::remove_file(&alias)?;
     symlink(temp.path().join("different-generation"), &alias)?;
-    assert_eq!(Path::new(&provision.launch.spawn), generation.join("zooid"));
+    let canonical_generation = generation.canonicalize()?;
+    assert_eq!(
+        Path::new(&provision.launch.spawn),
+        canonical_generation.join("zooid")
+    );
     #[cfg(unix)]
     assert_eq!(provision.hosted_launch(None)?.spawn, provision.launch.spawn);
-    assert_eq!(provision.launch.faculties, generation.join("faculties"));
+    assert_eq!(
+        provision.launch.faculties,
+        canonical_generation.join("faculties")
+    );
     assert_eq!(
         Path::new(&provision.launch.secrets),
-        generation.join("secrets")
+        canonical_generation.join("secrets")
     );
-    assert_eq!(provision.launch.path.split(':').next(), generation.to_str());
+    assert_eq!(
+        provision.launch.path.split(':').next(),
+        canonical_generation.to_str()
+    );
     Ok(())
 }
 
@@ -382,7 +392,12 @@ impl Scratch {
         node.close()?;
 
         let mut launch = LaunchConfig::under_home(&layout.dir);
-        launch.faculties = "/bin/true".into();
+        launch.faculties = if cfg!(target_os = "macos") {
+            "/usr/bin/true"
+        } else {
+            "/bin/true"
+        }
+        .into();
         launch.local = Some(vec![
             "/usr/bin/printf".into(),
             "fixture resume=%s\\n".into(),
@@ -978,5 +993,130 @@ fn rest_admits_no_successor_and_leaves_the_active_child_to_finish() -> Result<()
     assert!(runtime.status().zooid_placement_problem.is_none());
     publisher.storage().close()?;
     runtime.finish()?;
+    Ok(())
+}
+
+/// Drive the ordinary placement and maintenance workers without calling the
+/// observer, publishing a synthetic tick, or starting a model.
+#[cfg(unix)]
+#[test]
+fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> Result<()> {
+    use faculties::goals::{AddOptions, Goals};
+
+    let directory = tempfile::tempdir()?;
+    let (layout, key) = scratch_identity(&directory.path().join("node"))?;
+    let policy = triblespace::core::collection::private_policy(key.verifying_key());
+    let mut fixture =
+        Scratch::configure_switched(layout, key, policy, genid().id, &Fragment::empty(), true)?;
+    let mut node = NodeStore::open_node(
+        &fixture.layout.default_pile(),
+        &fixture.layout.default_key(),
+    )?;
+    for role in ["compass", "rules"] {
+        let view = node.config()?;
+        let mut ws = view.workspace(fixture.provision.workspace)?.unwrap();
+        ws.label = "Sky CC".into();
+        let staging = node.add_private_role(&mut ws, role)?;
+        fixture.provision.workspace = node.publish_workspace(&view, &ws, staging)?;
+    }
+    node.close()?;
+    let spawn = fixture.fixture_spawn()?;
+    let name = "fixture-observer";
+    let installed = publish(&spawn, name, PlaceWish::Here)?;
+    let control = StartupControl::new(false).with_placement_executor(
+        fixture.provision.clone().bind("Sky CC".to_owned()));
+    let mut runtime = Runtime::start_controlled_with_guard(&fixture.layout, &control, Arc::new(|| Ok(())))?;
+    assert_eq!(runtime.services.provisioned_zooid_workspace(), Some(fixture.provision.workspace));
+    let initial = wait_for_start(&runtime);
+    let finish = |start: &crate::status::ZooidStart| -> Result<()> {
+        spawn.settle(&SettleRequest {
+            name: name.into(),
+            run: Id::from_hex(&start.run).unwrap(),
+            exit: Exit::from_systemd("exited", "0", "success"),
+            report: None,
+            usage: None,
+        })?;
+        Ok(())
+    };
+    finish(&initial)?;
+    let goals = Goals::with_storage(spawn.storage().clone());
+    let goal = goals.add("quiet fixture", AddOptions {
+        status: "doing",
+        persona: Some(PUBLISHER),
+        ..Default::default()
+    })?;
+    // Use the ordinary authenticated owner path for both lookup and activation.
+    use serde_json::json;
+    let (addr, token, sid) = workspace_drain::mcp_endpoint(&runtime, &fixture.layout);
+    let lookup = workspace_drain::call_mcp_ok(&addr, &token, &sid, 2,
+        "list_workspaces", json!({"selector":"Sky CC"}));
+    let ws = &lookup["selected_workspace"];
+    assert_eq!(ws, &json!(format!("{:X}", fixture.provision.workspace)));
+    let call = |id, tool, args| {
+        let reply = workspace_drain::call_mcp_raw(&addr, &token, &sid, id, tool, args);
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        reply["result"]["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+    let active = call(3, "rules_idle_install", json!({
+        "workspace":ws, "zooid":format!("{:x}", installed.zooid),
+        "declaration":format!("{:x}", installed.declaring.declaration),
+        "host":hex::encode(fixture.signer.verifying_key().as_bytes()), "seconds":3
+    }));
+    assert!(active.contains("Idle rule active"), "{active}");
+    let listing = || json!({"workspace":ws});
+    assert_eq!(call(4, "rules_idle_list", listing()).trim(), "No current quiet goals.");
+    // No further input until the scheduled wake.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let next = loop {
+        let status = runtime.status();
+        if let Some(next) = &status.last_zooid_start {
+            if next.run != initial.run {
+                break next.clone();
+            }
+        }
+        ensure!(Instant::now() < deadline, "quiet goal did not wake: {status:?}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(call(5, "rules_idle_list", listing()).trim(), format!("{:x}", goal.goal));
+    finish(&next)?;
+    thread::sleep(Duration::from_secs(3));
+    let occurrences = spawn.occurrences(installed.zooid)?;
+    assert_eq!(occurrences.len(), 1);
+    assert_eq!(fixture.launcher.starts.lock().unwrap().len(), 2);
+    spawn.storage().close()?;
+    runtime.finish()?;
+    Ok(())
+}
+
+#[test]
+fn from_local_account_uses_embedded_erlkonig_zooid_and_with_tools_overrides() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir()?;
+    let executor = PlacementExecutor::from_local_account("private", temp.path().into(), "agy")?;
+    let current = std::env::current_exe()?.canonicalize()?;
+    assert_eq!(Path::new(&executor.launch.spawn), current);
+    assert_eq!(executor.launch.spawn_args, vec!["zooid".to_owned()]);
+    #[cfg(unix)]
+    {
+        let mut isolated = executor.clone();
+        isolated.launch.path.clear();
+        let hosted = isolated.hosted_launch(None)?;
+        assert_eq!(Path::new(&hosted.spawn), current);
+        assert_eq!(hosted.spawn_args, vec!["zooid".to_owned()]);
+    }
+    let tools = temp.path().join("tools");
+    std::fs::create_dir(&tools)?;
+    for name in ["zooid", "faculties", "secrets"] {
+        let bin = tools.join(name);
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let overridden = executor.with_tools(&tools)?;
+    assert_eq!(
+        Path::new(&overridden.launch.spawn),
+        tools.canonicalize()?.join("zooid")
+    );
+    assert!(overridden.launch.spawn_args.is_empty());
     Ok(())
 }

@@ -25,6 +25,7 @@ fn entry(binding: &Binding) -> DeliveryEntry {
         delivery: *genid(),
         binding: binding.clone(),
         claim: PresentationClaim {
+            messages_only: false,
             observer: binding.persona,
             collection: CollectionHandle::new(*blake3::hash(b"synthetic receipt route").as_bytes()),
             events: vec![*genid()],

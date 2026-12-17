@@ -528,3 +528,57 @@ fn metrics_use_node_identity_without_invalidating_config() {
     );
     node.close().unwrap();
 }
+
+#[test]
+fn workspace_selector_follows_rename_but_never_retargets_or_revives_an_exact_pin() -> Result<()> {
+    let (_dir, path, signer, mut node) = scratch();
+    let mut a = legacy_bundle(&mut node, &[]);
+    let old_name = a.label.clone();
+    let first = node.config()?.select_workspace(&old_name)?;
+    a.label = "Personal".into();
+    let view = node.config()?;
+    let staging = node.add_private_role(&mut a, "rules")?;
+    a.id = node.publish_workspace(&view, &a, staging)?;
+    node.close()?;
+    let mut node = NodeStore::open(&path, signer)?;
+    let view = node.config()?;
+    assert_eq!(view.select_workspace(&old_name)?, a);
+    assert_eq!(view.select_workspace("Personal")?, a);
+    assert_eq!(view.select_workspace(&format!("{:X}", a.id))?, a);
+    assert!(view.select_workspace(&format!("{:X}", first.id)).is_err());
+    assert!(first.routes.is_empty());
+    assert_eq!(a.routes.len(), 1);
+    let b = legacy_bundle(&mut node, &[]);
+    let view = node.config()?;
+    assert_ne!(a.anchor, b.anchor);
+    assert!(view.select_workspace(&old_name).is_err());
+    assert_eq!(view.select_workspace("Personal")?, a);
+    node.remove_workspace(&view, b.anchor)?;
+    let view = node.config()?;
+    assert!(view.select_workspace(&old_name).is_err());
+    node.remove_workspace(&view, a.anchor)?;
+    assert!(node.config()?.select_workspace("Personal").is_err());
+    node.close()
+}
+
+#[test]
+fn workspace_selector_refuses_split_heads_and_id_label_collisions() -> Result<()> {
+    let (_dir, _path, _signer, mut node) = scratch();
+    let a = legacy_bundle(&mut node, &[]);
+    let view = node.config()?;
+    let collision = Workspace::new(&format!("{:X}", a.id));
+    node.put_workspace(&view, &collision)?;
+    assert!(node.config()?.select_workspace(&collision.label).is_err());
+    node.writer.commit(
+        &mut node.pile,
+        node.config,
+        entity! {
+            metadata::tag: attrs::WORKSPACE, attrs::enrolled: true,
+            config::anchor: a.anchor, metadata::name: "other branch".to_owned(),
+        },
+    )?;
+    let view = node.config()?;
+    assert!(view.select_workspace(&a.label).is_err());
+    assert!(view.select_workspace("other branch").is_err());
+    node.close()
+}

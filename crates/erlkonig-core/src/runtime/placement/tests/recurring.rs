@@ -36,13 +36,19 @@ fn pair() -> Result<(tempfile::TempDir, Scratch, Scratch)> {
         // A wrong provider fallback must actually fail instead of merely
         // producing a mismatched property in an otherwise successful fake.
         node.provision.provider = Provider::Claude;
-        node.provision.launch.claude = "/bin/false".into();
+        node.provision.launch.claude = if cfg!(target_os = "macos") {
+            "/usr/bin/false"
+        } else {
+            "/bin/false"
+        }
+        .into();
         let script = node.layout.dir.join("actual-local-child.sh");
         std::fs::write(
             &script,
             r#"set -eu
-printf '%s|%s\n' "$PWD" "$(readlink /proc/$$/exe)" >> "$1"
-n=$(wc -l < "$1")
+exe=$(readlink /proc/$$/exe 2>/dev/null || printf '%s' "${BASH:-/bin/bash}")
+printf '%s|%s\n' "$PWD" "$exe" >> "$1"
+n=$(wc -l < "$1" | tr -d '[:space:]')
 for i in $(seq 1 6000); do
     test ! -e "$2/release$n" || exit 0
     sleep 0.02
@@ -89,6 +95,7 @@ fn submit(
                     provider: Some(Provider::Local),
                     effort: Some("medium".into()),
                     relative_workdir: Some("portable/lane".into()),
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -220,7 +227,9 @@ fn recurring_slots_cross_nodes_and_settlement_wakes_latest_without_resubmission(
     let first_run = Id::from_hex(&started(&b, &target, 1, None)?.run).unwrap();
     assert_child(&b, 1, &b.layout.dir.join("portable/lane"))?;
     let receiver = b.fixture_spawn()?;
-    let first_view = view_when(&receiver, |view| {
+    // The next two slots are submitted on the publisher. The receiver can
+    // already see its own run while the publisher still lacks its index.
+    let first_view = view_when(&publisher, |view| {
         view.runs.iter().any(|r| r.id == first_run)
     })?;
     let run = first_view.runs.iter().find(|r| r.id == first_run).unwrap();
@@ -316,6 +325,7 @@ fn unplaced_zooid_gets_its_first_context_when_first_placed() -> Result<()> {
                 provider: Some(Provider::Local),
                 effort: Some("medium".into()),
                 relative_workdir: Some("portable/lane".into()),
+                ..Default::default()
             },
             ..Default::default()
         },
@@ -456,6 +466,7 @@ fn moved_slot(start_before_move: bool, host_local: bool) -> Result<()> {
                 provider: Some(Provider::Local),
                 effort: Some("medium".into()),
                 relative_workdir: Some("portable/lane".into()),
+                ..Default::default()
             },
             ..Default::default()
         },

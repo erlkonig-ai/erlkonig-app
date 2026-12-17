@@ -29,7 +29,7 @@ const TOOLS: &[Tool] = &[
     #[cfg(feature = "embedded-mini")]
     Tool {
         name: "config_local_turns",
-        description: "Read this node's recorded Mini timings and token counts for one exact Spawn run in a current workspace. Per linked session, returns Drive turn and model sample totals and up to 50 samples by descending Drive coordinate. Missing measurements are unavailable. Model-call time includes waits. No conversation text.",
+        description: "Read this node's recorded Mini timings, optional Drive wall-clock TAI start/end timestamps, and token counts for one exact Spawn run in a current workspace. Per linked session, returns Drive turn and model sample totals, up to 50 newest samples in descending Drive coordinate order (reverse to ascending before passing to drive::telemetry::inkling::measure_paired_interval_over), and explicit wall_coverage over the valid stamped subset of those returned samples (known=true when at least one valid stamped sample exists and valid end times are monotone non-decreasing, with unstamped_sample_count reporting omitted missing/conflicting/1970-sentinel rows and tail_open=true). Missing measurements are unavailable. Model-call time includes waits. No conversation text.",
         input_schema: r#"{"type":"object","properties":{"workspace":{"type":"string"},"run":{"type":"string"}},"required":["workspace","run"],"additionalProperties":false}"#,
     },
     Tool {
@@ -54,8 +54,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "config_edit_workspace",
-        description: "Edit an exact current workspace revision, never a label or prefix. Omitted label/routes are preserved; supplied routes replace the entire bundle with nonempty existing local role/root choices. After workspace publication, newly added roots are separately selected for native sync; a label-only edit preserves native unselection/conflicts. Selection failure does not roll back publication: reinspect before retrying. Old workspace IDs become unavailable, never redirected. Stale observations or conflicted revisions are rejected: inspect again and explicitly resolve the choice. No sharing permissions change.",
-        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"workspace":{"type":"string"},"label":{"type":"string"},"routes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"role":{"type":"string"},"root":{"type":"string"}},"required":["role","root"],"additionalProperties":false}}},"required":["observation","workspace"],"additionalProperties":false}"#,
+        description: "Edit an exact current workspace revision, never a label or prefix. add_private_role creates one fresh owner-private collection for a missing role, preserving existing routes. Cannot combine it with routes. Omitted label/routes are preserved; supplied routes replace the entire bundle with nonempty existing local role/root choices. After workspace publication, newly added roots are separately selected for native sync; a label-only edit preserves native unselection/conflicts. Selection failure does not roll back publication: reinspect before retrying. Old workspace IDs become unavailable, never redirected. Stale observations or conflicted revisions are rejected: inspect again and explicitly resolve the choice. No sharing permissions change.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"workspace":{"type":"string"},"add_private_role":{"type":"string","minLength":1},"label":{"type":"string"},"routes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"role":{"type":"string"},"root":{"type":"string"}},"required":["role","root"],"additionalProperties":false}}},"required":["observation","workspace"],"additionalProperties":false}"#,
     },
     Tool {
         name: "config_enable_workspace_erp",
@@ -147,6 +147,7 @@ struct Create {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
+    add_private_role: Option<String>,
     observation: String,
     workspace: String,
     label: Option<String>,
@@ -449,14 +450,28 @@ impl ConfigMcp {
                 };
                 json!({"workspace":format!("{id:X}")})
             }
-            "config_edit_workspace" => {
-                let args: Edit = mcp::decode_arguments(arguments)?;
+            "config_edit_workspace" | "config_enable_workspace_erp" => {
+                let args: Edit = if name == "config_enable_workspace_erp" {
+                    let args: WorkspaceRevision = mcp::decode_arguments(arguments)?;
+                    Edit {
+                        observation: args.observation,
+                        workspace: args.workspace,
+                        label: None,
+                        routes: None,
+                        add_private_role: Some("erp".into()),
+                    }
+                } else {
+                    mcp::decode_arguments(arguments)?
+                };
                 current(&view, &args.observation)?;
                 let mut value = view
                     .workspace(revision(&args.workspace)?)?
                     .context("workspace is no longer current; call config_inspect")?;
-                if args.label.is_none() && args.routes.is_none() {
-                    bail!("supply a label or complete replacement routes");
+                if args.add_private_role.is_some() && args.routes.is_some() {
+                    bail!("choose either add_private_role or complete replacement routes");
+                }
+                if args.label.is_none() && args.routes.is_none() && args.add_private_role.is_none() {
+                    bail!("supply a label, complete replacement routes or add_private_role");
                 }
                 if let Some(label) = args.label {
                     value.label = label.trim().to_owned();
@@ -471,6 +486,10 @@ impl ConfigMcp {
                     );
                     value.routes = routes(&discovery, choices)?;
                 }
+                let staging = match args.add_private_role {
+                    Some(role) => node.add_private_role(&mut value, &role)?,
+                    None => Default::default(),
+                };
                 let drain_target = match self.services.provisioned_zooid_workspace() {
                     Some(provisioned) if view.anchor_supersedes(value.anchor, provisioned)? => {
                         Some(provisioned)
@@ -489,54 +508,13 @@ impl ConfigMcp {
                         .config()
                         .context("node configuration is unavailable; native data recovery is required")?;
                     current(&view, &args.observation)?;
-                    let id = node.put_workspace(&view, &value)?;
+                    let id = node.publish_workspace(&view, &value, staging)?;
                     if let Some(drain_guard) = drain_guard {
                         drain_guard.commit();
                     }
                     id
                 } else {
-                    node.put_workspace(&view, &value)?
-                };
-                json!({"workspace":format!("{id:X}")})
-            }
-            "config_enable_workspace_erp" => {
-                let args: WorkspaceRevision = mcp::decode_arguments(arguments)?;
-                current(&view, &args.observation)?;
-                let target_rev = revision(&args.workspace)?;
-                let existing = view
-                    .workspace(target_rev)?
-                    .context("workspace is no longer current; inspect its latest revision")?;
-                if existing
-                    .routes
-                    .contains_key(&faculties_erp::bookkeeping::DEFAULT_SCOPE_ID)
-                {
-                    bail!("workspace already has an ERP route; inspect the current binding");
-                }
-                let drain_target = match self.services.provisioned_zooid_workspace() {
-                    Some(provisioned) if view.anchor_supersedes(existing.anchor, provisioned)? => {
-                        Some(provisioned)
-                    }
-                    _ => None,
-                };
-                let id = if let Some(target) = drain_target {
-                    drop(view);
-                    drop(guard);
-                    let drain_guard = self
-                        .services
-                        .drain_placement_for(target, crate::runtime::placement::DrainMode::Shutdown)?;
-                    guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
-                    let node = guard.as_mut().context("node store is closed")?;
-                    let view = node
-                        .config()
-                        .context("node configuration is unavailable; native data recovery is required")?;
-                    current(&view, &args.observation)?;
-                    let id = node.enable_workspace_erp(&view, target_rev)?;
-                    if let Some(drain_guard) = drain_guard {
-                        drain_guard.commit();
-                    }
-                    id
-                } else {
-                    node.enable_workspace_erp(&view, target_rev)?
+                    node.publish_workspace(&view, &value, staging)?
                 };
                 json!({"workspace":format!("{id:X}")})
             }

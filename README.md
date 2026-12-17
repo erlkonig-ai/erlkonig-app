@@ -40,9 +40,21 @@ descending Drive coordinate order. A turn can have no model sample. A session
 run elsewhere may have no local measurements. No transcript is returned.
 
 `drive_turn_ns` measures the foreground turn and `observe_ns` measures the
-mind's observation within it. Both are nanoseconds. `turn_seconds` and
-`first_token_seconds` measure model calls in seconds. Missing or conflicting
-measurements appear as null.
+mind's observation within it. Both are nanoseconds. `drive_turn_ended_at_tai_ns`
+and `drive_turn_started_at_tai_ns` give the turn's wall-clock TAI publication
+end and `end - drive_turn_ns` start in nanoseconds (null when absent,
+conflicting, or at the 1970 clock-failure fallback). Each session also reports
+`returned_sample_count`, `truncated`, and `wall_coverage` computed over the
+valid stamped subset of those returned samples: `known` is true when at least
+one returned sample has a valid wall window and valid end timestamps are
+monotone non-decreasing (`first_started_at_tai_ns` and `last_ended_at_tai_ns`
+bound only that valid subset, while `unstamped_sample_count` reports omitted
+rows and `tail_open: true` notes that published rows never prove idleness after
+the last sample). `config_local_turns` returns `samples` newest-first
+(descending Drive coordinate); reverse to ascending order before passing rows
+to `drive::telemetry::inkling::measure_paired_interval_over`. `turn_seconds`
+and `first_token_seconds` measure model calls in seconds. Missing or
+conflicting measurements appear as null.
 
 For a reply that ended at its terminator or context limit, Mini records
 fresh prompt tokens, the previous reply's carried terminator (if any),
@@ -60,11 +72,11 @@ overlapping sessions. Interrupted calls have no continuation rate.
 a sandboxed AI client access to a dedicated node.
 
 On Linux, a headless node can realise zooid declarations addressed to its
-signing identity. Use the exact current revision of a trusted workspace and
+signing identity. Use the name or exact revision of a trusted workspace and
 the local service account's provider.
 
 ```sh
-erlkonig serve --zooid-workspace WORKSPACE_ID --zooid-provider PROVIDER \
+erlkonig serve --zooid-workspace WORKSPACE_NAME_OR_ID --zooid-provider PROVIDER \
   --zooid-workdir /absolute/path
 ```
 
@@ -73,6 +85,13 @@ access to the workspace's Spawn, Archive, Relations and Message collections.
 An accepted run records the explicit declaration it realises. A recorded
 realisation prevents another initial context for that declaration. The
 provider's existing settlement and rollover paths own subsequent contexts.
+
+For a recurring task, set `scheduled: true` on the `zooid_spawn` declaration.
+Claude and Codex can each handle a single prompt with the usual per-run
+workspace access. The provider exits after its reply and receives no live
+Orient news. The first run starts on placement. Submit later occurrences on
+that same declaration. While a run is busy, the newest pending slot replaces
+earlier unstarted slots. The task should read all current work when it wakes.
 
 The Linux GUI can own that same executor, so a desktop node does not need a
 second headless sync owner. It remains off by default. Bind existing custody to
@@ -83,7 +102,7 @@ key. Then opt in explicitly at the local GUI launch boundary:
 erlkonig bind-node --data-dir /absolute/app-data --pile /absolute/self.pile \
   --key /absolute/signing.key --expect-public EXPECTED_PUBLIC_KEY
 erlkonig gui --data-dir /absolute/app-data \
-  --zooid-workspace WORKSPACE_ID --zooid-provider PROVIDER \
+  --zooid-workspace WORKSPACE_NAME_OR_ID --zooid-provider PROVIDER \
   --zooid-workdir /absolute/work-root --zooid-tools /absolute/cohort-generation
 ```
 
@@ -408,6 +427,10 @@ a bundle over those collections. Names are labels, never authority or an
 implicit selection. Discovery does not download data, grant access or scan
 every blob; unindexed descriptor-only roots are not yet discoverable.
 `config_edit_workspace` changes a bundle and returns its successor request ID.
+Use the optional `add_private_role` field with a missing role name such as
+`rules` to create one private collection and preserve the other routes.
+A complete `routes` replacement is a separate operation. Repoint clients
+that use the old revision ID, including any provisioned placement service.
 `config_remove_workspace` withdraws exactly one current revision, including an
 unavailable one, without deleting collection data or choosing a concurrent winner.
 
@@ -740,6 +763,21 @@ entries with reasons. Every ordinary faculty call requires an explicit
 `workspace` ID; only node configuration and workspace listing are unscoped.
 Switching workspace means choosing another bundle for that request, not changing
 a global selection shared with other clients.
+
+Pass a name to `--workspace`, `--zooid-workspace` or the Discord configuration's
+`workspace` field. The owner resolves it once per command or service start.
+The optional `list_workspaces` argument `{"selector":"Personal"}` returns
+`selected_workspace`, the exact current revision to use for a call.
+Old labels follow a rename while they identify only one anchor in Config
+history. A reused label, a split head or a withdrawn workspace stops selection.
+An exact revision never follows a successor. A Mini provision must still match
+the resolved revision exactly.
+
+Workspaces can share a collection. The owner does not infer a collection's
+audience from its label. An explicit route edit takes effect on the next name
+lookup. A call that already selected a revision keeps its original destination
+or fails if that revision is no longer available. Use an exact ID for a
+service that should stop following the workspace after any edit.
 
 The app freezes the resolved bundle for each admitted call. IDs are opaque,
 not cryptographic manifests: native additive facts can change a revision's
@@ -1128,8 +1166,8 @@ erlkonig call knowledge_list --url http://127.0.0.1:PORT/ --workspace 'My worksp
 
 `call` accepts the owner's advertised tools and schemas, with no local Faculty
 command registry. `--json -` reads one JSON object from stdin. `--workspace`
-resolves an exact current label or revision through `list_workspaces`; ambiguous
-labels fail. This convenience applies only when the tool advertises a string
+asks the owner to resolve a name or exact revision through `list_workspaces`.
+An older owner without selector support will reject this request. This convenience applies only when the tool advertises a string
 `workspace` argument, including applicable Config tools. A conflicting JSON
 workspace fails rather than being overwritten. An explicit JSON workspace can
 also be supplied unchanged. Tool errors exit unsuccessfully; `--output json`

@@ -32,8 +32,8 @@ mod message_preparation;
 
 const LIST: Tool = Tool {
     name: "list_workspaces",
-    description: "List explicitly configured Erlkonig workspaces, exact revision IDs, collection roles, alongside unavailable revisions. This reads app configuration only; it does not open the store or key. Pass one returned workspace ID on every faculty tool call. Names are labels, never selectors; each call resolves and freezes the current binding value.",
-    input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    description: "List explicitly configured Erlkonig workspaces, exact revision IDs, collection roles, alongside unavailable revisions. This reads app configuration only; it does not open the store or key. Pass one returned workspace ID on every faculty tool call. Optional selector resolves a historical unique name or exact revision to selected_workspace. Pass the exact ID to the next call.",
+    input_schema: r#"{"type":"object","properties":{"selector":{"type":"string","minLength":1}},"additionalProperties":false}"#,
 };
 
 const ENTER_LOCAL: Tool = Tool {
@@ -449,14 +449,20 @@ impl Faculty for WorkspaceDispatch {
         if name == LIST.name {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
-            struct Empty {}
-            let _: Empty = mcp::decode_arguments(arguments)?;
+            struct List { selector: Option<String> }
+            let list: List = mcp::decode_arguments(arguments)?;
             let view = (self.config)().map_err(|_| {
                 anyhow::anyhow!(
                     "node configuration is unavailable; native data recovery is required"
                 )
             })?;
             self.retire(&view, None)?;
+            if let Some(selector) = list.selector {
+                let selected = view.select_workspace(&selector)?;
+                return out.text(serde_json::to_string(&json!({
+                    "selected_workspace": format!("{:X}", selected.id)
+                }))?);
+            }
             let mut workspaces = Vec::new();
             let mut unavailable = Vec::new();
             for id in view.workspace_ids()? {

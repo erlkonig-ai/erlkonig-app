@@ -27,6 +27,10 @@ fn run() -> Result<bool> {
         faculties_erp::cli::run_from(argv)?;
         return Ok(true);
     }
+    if argv.peek().is_some_and(|arg| arg == "zooid") {
+        erlkonig_core::runtime::run_zooid_command(&argv.collect::<Vec<_>>())?;
+        return Ok(true);
+    }
     if argv.peek().is_some_and(|arg| arg == "discord-live") {
         erlkonig_core::runtime::run_discord_live_command(argv.skip(1))?;
         return Ok(true);
@@ -137,9 +141,9 @@ async fn execute(client: &mut Client, args: &command::Args) -> Result<bool> {
             let tool = matches[0];
             if let Some(selector) = &args.workspace {
                 command::validate_workspace_option(tool, &arguments)?;
-                let result = client.call("list_workspaces", json!({})).await?;
+                let result = client.call("list_workspaces", json!({"selector":selector})).await?;
                 let report = command::workspace_report(&result)?;
-                let id = command::resolve_workspace(&report, selector)?;
+                let id = command::selected_workspace(&report)?;
                 command::insert_workspace(&mut arguments, &id)?;
             }
             command::require_workspace(tool, &arguments)?;

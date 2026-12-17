@@ -49,8 +49,8 @@ exec {lease}>&-
 exec "$@"
 "#;
 
-// Portable POSIX `/bin/sh` process-group wrapper (compatible with macOS /bin/sh
-// and Bash 3.2, with no systemd or Bash 4+ fd syntax). The parent sets
+// Use Bash because /bin/sh may refuse lease descriptors above 9. Compatible with macOS
+// Bash 3.2, without systemd or Bash 4+ fd syntax. The parent sets
 // `process_group(0)` so `$$` is both PID and PGID. The background guard holds
 // only the read end of the lease: if the node is SIGKILLed, EOF terminates and
 // then kills the entire process group.
@@ -244,7 +244,7 @@ impl Process {
         lease.set_read_timeout(Some(START_TIMEOUT))?;
         lease.set_write_timeout(Some(START_TIMEOUT))?;
         let lease_fd = child_lease.as_raw_fd();
-        let mut launch = Command::new("/bin/sh");
+        let mut launch = Command::new("/bin/bash");
         launch
             .args(["-c", RUN_IN_PGROUP, "hosted-provider"])
             .arg(lease_fd.to_string())

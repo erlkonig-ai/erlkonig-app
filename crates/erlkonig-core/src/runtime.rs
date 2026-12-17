@@ -47,6 +47,13 @@ mod parented_runs;
 #[cfg(unix)]
 mod spawn_delivery;
 pub use delivery_policy::bind_command as bind_delivery_command;
+
+/// Run the embedded `zooid` subcommand (`erlkonig zooid ...`) using the
+/// exact `faculties` build compiled into this `erlkonig` executable.
+pub fn run_zooid_command(args: &[std::ffi::OsString]) -> Result<()> {
+    faculties::tls::install_default_provider();
+    faculties::spawn::cli::run_from(args.iter().cloned())
+}
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
 mod wemm_upkeep;
@@ -271,6 +278,14 @@ impl Runtime {
             .unwrap_or_else(|_| NodeSettings::default().mcp_port);
         let node = Arc::new(Mutex::new(Some(node)));
         let prepared = (|| -> Result<_> {
+            let placement_executor = control.placement_executor()
+                .map(|executor| executor.pin(&node)).transpose()?;
+            #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+            let placement_executor = match &control.local_mind {
+                Some(path) => Some(placement_executor.context("local mind needs placement")?
+                    .with_local_mind(path)?),
+                None => placement_executor,
+            };
             let token = credentials::load_or_create(&layout.dir.join("mcp.token"))
                 .map_err(anyhow::Error::msg)?;
             let mut config = http::Config::new(
@@ -343,6 +358,7 @@ impl Runtime {
                 ..Status::default()
             }));
             Ok((
+                placement_executor,
                 provisioned,
                 parented,
                 shared_storage,
@@ -355,6 +371,7 @@ impl Runtime {
             ))
         })();
         let (
+            placement_executor,
             provisioned,
             parented,
             shared_storage,
@@ -437,7 +454,6 @@ impl Runtime {
             None => None,
         };
         let (stop, _) = watch::channel(false);
-        let placement_executor = control.placement_executor();
         let (placement_drain, mut placement_drain_rx) = match &placement_executor {
             Some(executor) => {
                 let (drain, rx) =
@@ -1932,11 +1948,15 @@ fn node_session(
                                 maintenance_worker::report_keyed_pass(&pass, status);
                             }
                         }
+                        // Sample once across all roots. Count evaluation time
+                        // against the wait without reading wall time a second time.
+                        let started = tokio::time::Instant::now();
+                        let now = crate::node_metrics::now_tai_ns()?;
                         if stop_check.borrow().is_none() {
-                            let round = rules.poll(&mut store);
+                            let round = rules.poll_at(&mut store, now);
                             report_rules(&rules, round, status);
                         }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        tokio::time::sleep(rules.wait_after(now, started.elapsed())).await;
                         Ok::<(), anyhow::Error>(())
                     } => result?,
                 }
@@ -3131,7 +3151,7 @@ mod tests {
         std::fs::write(
             &cfg_path,
             serde_json::json!({
-                "workspace": format!("{ws:X}"),
+                "workspace": "Discord In-Process",
                 "state_dir": dir.path().join("discord-state"),
                 "intake_channels": ["200000000000000201"],
                 "intake_dms": true

@@ -276,6 +276,21 @@ impl Adapter {
     }
 }
 
+fn wait_interval(cancel: &OwnerCancel, interval: Duration) -> Result<()> {
+    let next = Instant::now() + interval;
+    loop {
+        ensure!(
+            !cancel.is_cancelled(),
+            "Codex delivery cancelled; claim remains held"
+        );
+        let remaining = next.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(remaining.min(POLL));
+    }
+}
+
 fn resolve_pending(
     initial: Acknowledgement,
     cancel: &OwnerCancel,
@@ -284,18 +299,7 @@ fn resolve_pending(
     let mut status = initial;
     let mut interval = FIRST_LOOKUP_INTERVAL;
     while status == Acknowledgement::Pending {
-        let next = Instant::now() + interval;
-        loop {
-            ensure!(
-                !cancel.is_cancelled(),
-                "Codex delivery cancelled; claim remains held"
-            );
-            let remaining = next.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            thread::sleep(remaining.min(POLL));
-        }
+        wait_interval(cancel, interval)?;
         // The adapter gets a deadline per call. A timely pending reply
         // does not predict when the provider's turn will finish.
         status = lookup(Instant::now() + ADAPTER_TIMEOUT)?;
@@ -496,6 +500,12 @@ impl AdapterAuthority {
     }
 }
 
+enum Resolution<'a> {
+    Accepted,
+    Withdraw(&'a OwnerLock),
+    CheckReads(&'a OwnerLock, &'a DeliveryEntry),
+}
+
 struct Session<'a> {
     authority: &'a NodeDeliveryAuthority,
     policy: &'a Provisioned,
@@ -638,19 +648,41 @@ impl Session<'_> {
         }
     }
 
-    fn confirm(&self, offered: &Binding, id: Id, withdrawal: Option<&OwnerLock>) -> Result<()> {
+    fn confirm(&self, offered: &Binding, id: Id, resolution: Resolution<'_>) -> Result<()> {
         let _grant = self.grant_lock(Instant::now() + ADAPTER_TIMEOUT)?;
         self.authorized()?;
         self.checked_adapter(offered)?;
         let proof = AdapterAuthority::load(self.authority, self.policy, self.binding)?;
         ensure!(
             proof == self.proof
-                && ((offered == self.binding && withdrawal.is_none())
+                && ((offered == self.binding && matches!(resolution, Resolution::Accepted))
                     || proof.predecessor.as_ref() == Some(offered)),
             "Codex reconciliation no longer authorized; original claim remains held"
         );
         let orient = self.authority.open(self.binding)?;
-        if let Some(owner) = withdrawal {
+        if let Resolution::CheckReads(owner, entry) = resolution {
+            ensure!(
+                entry.binding == *offered
+                    && entry.delivery == id
+                    && offered.workspace == self.binding.workspace
+                    && offered.persona == self.binding.persona
+                    && self.policy.provider == Provider::Spawn
+                    && proof.current.is_some(),
+                "read recovery requires the attested predecessor on this workspace"
+            );
+            let handoff = self.authority.handoff(self.policy)?;
+            self.ledger
+                .finish_read_messages(owner, entry, &orient, || {
+                    handoff.finish_read_messages(
+                        self.binding.run.context("missing successor run")?,
+                        offered.id,
+                        id,
+                        offered.run.context("missing predecessor run")?,
+                        &offered.conversation,
+                        &entry.report,
+                    )
+                })?;
+        } else if let Resolution::Withdraw(owner) = resolution {
             let hash = proof
                 .previous
                 .map(|(_, digest)| digest)
@@ -711,7 +743,7 @@ fn dispatch_pending(pending: Receiver<Pending>, session: &Session<'_>) -> Result
             Dispatched::RefusedBeforePrepare => return Ok(Some(report.delivery)),
             Dispatched::Resolved(ack) => require_accepted(ack)?,
         }
-        session.confirm(session.binding, report.delivery, None)?;
+        session.confirm(session.binding, report.delivery, Resolution::Accepted)?;
         // Only a checked adapter acknowledgement AND the original native
         // receipt settlement can release the owner to select another report.
         let _ = accepted.send(());
@@ -724,8 +756,14 @@ pub(super) fn run_binding(
     policy: &Provisioned,
     binding: &Binding,
     cancel: OwnerCancel,
+    waiting: impl Fn(Option<Id>),
 ) -> Result<()> {
     let orient = authority.open(binding)?;
+    let orient = if authority.addressed_only(policy, binding)? {
+        orient.with_addressed_messages_only()
+    } else {
+        orient
+    };
     let ledger = DeliveryLedger::open(&policy.owner_dir, orient.pile_path(), binding.persona)?;
     let adapter = Adapter {
         path: policy
@@ -744,8 +782,10 @@ pub(super) fn run_binding(
         adapter: &adapter,
         proof,
     };
+    // Keep ownership through recovery, dispatch and any refusal. Reopening
+    // the lock after a refusal can lose authority to withdraw our own offer.
+    let mut owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
     {
-        let owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
         session.authorized()?;
         recover(
             &ledger,
@@ -757,20 +797,54 @@ pub(super) fn run_binding(
                     "held Codex delivery belongs to another receipt collection"
                 );
                 let ack = session.resolve(Action::Lookup, &entry.binding, entry.delivery, None)?;
-                let withdrawal = if session.proof.predecessor.as_ref() == Some(&entry.binding)
-                    && ack == Acknowledgement::NotSubmitted
-                {
-                    Some(&owner)
-                } else {
-                    require_accepted(ack)?;
-                    None
+                let predecessor = session.proof.predecessor.as_ref() == Some(&entry.binding);
+                let resolution = match ack {
+                    Acknowledgement::NotSubmitted if predecessor => Resolution::Withdraw(&owner),
+                    Acknowledgement::Held
+                        if predecessor
+                            && policy.parented
+                            && entry.claim.messages_only
+                            && !entry.claim.events.is_empty()
+                            && entry.claim.habits.is_empty() =>
+                    {
+                        // A successor can acknowledge the envelope after its
+                        // worker starts. Keep the hold visible while waiting,
+                        // without holding the grant or calling the adapter again.
+                        let mut interval = FIRST_LOOKUP_INTERVAL;
+                        while !orient.messages_read(&entry.claim)? {
+                            waiting(Some(entry.delivery));
+                            wait_interval(&cancel, interval)?;
+                            interval = (interval * 2).min(MAX_LOOKUP_INTERVAL);
+                            session.authorized()?;
+                            let current = ledger
+                                .get(entry.delivery)?
+                                .context("missing held delivery")?;
+                            if current != *entry {
+                                ensure!(
+                                    current.binding == entry.binding
+                                        && current.claim == entry.claim
+                                        && current.report == entry.report
+                                        && current.state
+                                            != faculties::orient::ledger::DeliveryState::Offered,
+                                    "held delivery changed while awaiting acknowledgements"
+                                );
+                                // An operator independently resolved this exact offer.
+                                waiting(None);
+                                return Ok(());
+                            }
+                        }
+                        waiting(None);
+                        Resolution::CheckReads(&owner, entry)
+                    }
+                    _ => {
+                        require_accepted(ack)?;
+                        Resolution::Accepted
+                    }
                 };
-                session.confirm(&entry.binding, entry.delivery, withdrawal)
+                session.confirm(&entry.binding, entry.delivery, resolution)
             },
         )?;
     }
-    // The native API acquires the same owner lock itself. A competing owner
-    // winning this handoff only causes OwnerBusy, never parallel dispatch.
     thread::scope(|scope| {
         let (pending, receiver) = mpsc::sync_channel(1);
         let authorized = || session.authorized();
@@ -798,7 +872,7 @@ pub(super) fn run_binding(
         });
         // Also cancel on unwinding, before the scoped thread is joined.
         let stop = StopDispatch(cancel.clone());
-        let outcome = delivery::run_claimed_owner(
+        let outcome = delivery::run_claimed_owner_locked(
             &orient,
             binding,
             &ledger,
@@ -811,7 +885,7 @@ pub(super) fn run_binding(
                     .trusted_habit_root
                     .map(triblespace::core::collection::records::CollectionHandle::new),
             },
-            &policy.owner_dir,
+            &mut owner,
             delivery::OwnerStop::Cancel(native_cancel),
         );
         drop(transport);
@@ -822,18 +896,13 @@ pub(super) fn run_binding(
             .join()
             .map_err(|_| anyhow::anyhow!("Codex dispatch worker panicked"))??;
         if let Some(id) = refused {
-            // The native owner has returned and released the owner lock.
-            let withdrawn =
-                OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)
-                    .and_then(|owner| {
-                        withdraw_refused(
-                            &ledger,
-                            &owner,
-                            binding,
-                            id,
-                            session.proof.current.as_deref(),
-                        )
-                    });
+            let withdrawn = withdraw_refused(
+                &ledger,
+                &owner,
+                binding,
+                id,
+                session.proof.current.as_deref(),
+            );
             return refusal_outcome(id, withdrawn, outcome);
         }
         outcome.map(|_| ())

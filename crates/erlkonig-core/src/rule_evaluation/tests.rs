@@ -108,7 +108,7 @@ fn settle(evaluators: &mut Evaluators<MemoryRepoSnapshot>, store: &mut MemoryRep
     let mut total = Round::default();
     let mut idle = 0;
     for _ in 0..16 {
-        let round = evaluators.poll(store);
+        let round = evaluators.poll_at(store, 0);
         idle = if round.firings == 0 && round.publications == 0 {
             idle + 1
         } else {
@@ -150,7 +150,7 @@ fn new_input_concludes_and_quiet_input_publishes_nothing() {
 
     // Quiet input: no firing, no commit, the held facts stay exactly as they are.
     for _ in 0..4 {
-        let round = evaluators.poll(&mut store);
+        let round = evaluators.poll_at(&mut store, 0);
         assert_eq!((round.firings, round.publications), (0, 0));
     }
     assert_eq!(held(&mut store, root), facts);
@@ -264,7 +264,7 @@ fn a_self_producing_rule_stays_within_its_bound_and_keeps_yielding() {
     let mut size = held(&mut store, root).len();
     for _ in 0..3 {
         let began = Instant::now();
-        let round = evaluators.poll(&mut store);
+        let round = evaluators.poll_at(&mut store, 0);
         // One chunk's search may overrun the time bound; never unbounded.
         assert!(
             began.elapsed() < BOUNDS.time + Duration::from_secs(5),
@@ -343,4 +343,41 @@ fn a_forked_reading_runs_nothing_and_says_so() {
         problem.contains("unresolved") && problem.contains("Fork"),
         "{problem}"
     );
+}
+
+#[test]
+fn two_routed_clocks_wake_in_order_without_more_input() {
+    use triblespace::core::reactive::text;
+    let mut store = store();
+    let roots = ["late", "early"].map(|name| root(&mut store, name, key().verifying_key()));
+    for (root, due) in roots.into_iter().zip([900_000_000_i128, 200_000_000]) {
+        let [r, m, c, e, item, source, output, when, subject] = std::array::from_fn(|_| *genid());
+        let src = format!(r#"
+            rule id"{r:x}" {{
+                operation POSITIVE;
+                matches id"{m:x}" (id"{item:x}" id"{source:x}" id"{when:x}");
+                constraint id"{c:x}" CLOCK_ELAPSED(id"{when:x}", id"{when:x}");
+                emits id"{e:x}" (id"{item:x}" id"{output:x}" id"{when:x}");
+            }}"#);
+        let mut program = text::parse(src.into_bytes().into()).unwrap() + select(&[r], &[]);
+        let point: Inline<inlineencodings::NsTAIInterval> = (due, due).try_to_inline().unwrap();
+        program.facts_mut().insert(&Trible::force(&subject, &source, &point));
+        commit(&mut store, root, program);
+    }
+    let mut drivers = evaluators(&mut store, &roots);
+    assert_eq!(drivers.poll_at(&mut store, 0).firings, 0);
+    assert_eq!(drivers.wait_after(0, Duration::ZERO), Duration::from_millis(200));
+    assert_eq!(drivers.wait_after(0, Duration::from_millis(75)), Duration::from_millis(125));
+    assert_eq!(drivers.wait_after(0, Duration::from_millis(300)), Duration::ZERO);
+    assert_eq!(drivers.poll_at(&mut store, 199_999_999).firings, 0);
+    assert_eq!(drivers.wait_after(199_999_999, Duration::ZERO), Duration::from_nanos(1));
+    assert_eq!(drivers.poll_at(&mut store, 200_000_000).publications, 1);
+    assert_eq!(drivers.wait_after(200_000_000, Duration::ZERO), Duration::from_millis(700));
+    let mut reopened = evaluators(&mut store, &roots);
+    assert_eq!(reopened.poll_at(&mut store, 500_000_000).publications, 0);
+    assert_eq!(reopened.wait_after(500_000_000, Duration::ZERO), Duration::from_millis(400));
+    assert_eq!(reopened.poll_at(&mut store, 900_000_000).publications, 1);
+    assert_eq!(reopened.wait_after(900_000_000, Duration::ZERO), Duration::from_secs(1));
+    assert_eq!(reopened.poll_at(&mut store, 900_000_001).publications, 0);
+    assert_eq!(reopened.problem(), None);
 }

@@ -301,6 +301,42 @@ impl ConfigView {
         Ok(ids)
     }
 
+    /// Resolve once on a frozen Config observation. Downstream requests keep
+    /// using the exact revision and therefore cannot be retargeted mid-call.
+    pub fn select_workspace(&self, selector: &str) -> Result<Workspace> {
+        self.workspace(self.workspace_pin(selector)?)?.context("workspace revision is unavailable")
+    }
+
+    pub(crate) fn workspace_pin(&self, selector: &str) -> Result<Id> {
+        anyhow::ensure!(!selector.trim().is_empty(), "workspace selector is empty");
+        let facts = self.facts()?;
+        let label = faculties::schemas::compass::text_handle(selector);
+        // Include former names and withdrawn anchors. Reusing an old label
+        // must never redirect a previously configured writer.
+        let anchors = find!(anchor: Id, pattern!(&facts, [{
+            _?revision @ metadata::tag: attrs::WORKSPACE, metadata::name: label,
+            config::anchor: ?anchor
+        }])).collect::<std::collections::BTreeSet<_>>();
+        if let Some(id) = Id::from_hex(selector) {
+            anyhow::ensure!(anchors.is_empty(), "workspace ID collides with a label");
+            return Ok(id);
+        }
+        let &anchor = anchors.first().context("unknown workspace name")?;
+        anyhow::ensure!(anchors.len() == 1,
+            "workspace name is ambiguous across anchors; choose an exact revision");
+        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+        let heads = find!(state: Id, and!(
+            pattern!(&facts, [{ ?state @ metadata::tag: attrs::WORKSPACE,
+                config::anchor: anchor }]), maximal(state, &order),
+        )).collect::<Vec<_>>();
+        let &[head] = heads.as_slice() else {
+            bail!("workspace has no unique current head");
+        };
+        anyhow::ensure!(exists!(pattern!(&facts, [{ head @ attrs::enrolled: true }])),
+            "workspace is no longer enrolled");
+        Ok(head)
+    }
+
     /// Resolve the requested revision at the point of use. Editing
     /// a workspace or changing its managed path/key withdraws old authority;
     /// an obsolete ID never redirects to a replacement revision.
@@ -755,12 +791,19 @@ impl NodeStore {
         Ok(true)
     }
 
-    pub(crate) fn enable_workspace_erp(&mut self, expected: &ConfigView, revision: Id) -> Result<Id> {
-        let mut workspace = expected.workspace(revision)?
-            .context("workspace is no longer current; inspect its latest revision")?;
-        let role = faculties_erp::bookkeeping::DEFAULT_SCOPE_ID;
+    /// Prepare one fresh private root before draining the provisioned workspace.
+    /// The caller publishes its descriptor and the revised routes together.
+    pub(crate) fn add_private_role(
+        &self,
+        workspace: &mut Workspace,
+        name: &str,
+    ) -> Result<triblespace::core::repo::memoryrepo::MemoryStore> {
+        let (role, name) = crate::workspace::roles()
+            .into_iter()
+            .find(|(_, label)| *label == name)
+            .context("unknown faculty role; use config_list_collections")?;
         if workspace.routes.contains_key(&role) {
-            bail!("workspace already has an ERP route; inspect the current binding");
+            bail!("workspace already has a {name} route; inspect the current binding");
         }
         let mut staging = triblespace::core::repo::memoryrepo::MemoryStore::default();
         use triblespace::core::capability::policy;
@@ -771,21 +814,21 @@ impl NodeStore {
         let collection: Collection<blobencodings::SimpleArchive> = staging.register_collection(entity! {
             &descriptor_id @
             metadata::tag*: [descriptor::KIND_COLLECTION_DESCRIPTOR, workspace.anchor],
-            descriptor::collection_name: format!("{} · erp", workspace.label),
+            descriptor::collection_name: format!("{} · {name}", workspace.label),
             attrs::collection_role: role,
             policy::resource_policy*: self.writer.private_bindings()?,
             descriptor::collection_representation*: <blobencodings::SimpleArchive as MetaDescribe>::describe(),
         })?;
         let root = collection.handle();
         workspace.routes.insert(role, root);
-        self.publish_workspace(expected, &workspace, staging)
+        Ok(staging)
     }
 
     pub fn put_workspace(&mut self, expected: &ConfigView, value: &Workspace) -> Result<Id> {
         self.publish_workspace(expected, value, Default::default())
     }
 
-    fn publish_workspace(
+    pub(crate) fn publish_workspace(
         &mut self,
         expected: &ConfigView,
         value: &Workspace,

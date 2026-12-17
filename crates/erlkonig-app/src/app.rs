@@ -234,7 +234,7 @@ pub struct View {
 pub struct App<S: Shell> {
     pub shell: S,
     layout: Layout,
-    placement_executor: Option<erlkonig_core::runtime::PlacementExecutor>,
+    placement_executor: Option<erlkonig_core::runtime::PlacementExecutor<String>>,
     runtime: Option<Runtime>,
     faculties_browser: Option<crate::faculties_browser::BrowserWindow>,
     secret_entry: Option<crate::secret_entry_window::SecretEntryWindow>,
@@ -354,7 +354,7 @@ impl<S: Shell> App<S> {
     /// Local shell provisioning; absent for ordinary launches and Mac callers.
     pub fn with_placement_executor(
         mut self,
-        executor: erlkonig_core::runtime::PlacementExecutor,
+        executor: erlkonig_core::runtime::PlacementExecutor<String>,
     ) -> Self {
         self.placement_executor = Some(executor);
         self
@@ -1744,7 +1744,10 @@ mod tests {
             .unwrap()
             .finish()
             .unwrap();
-        for (index, invalid) in [(4, "not-an-id"), (6, "auto"), (8, "relative")] {
+        // A nonempty name is resolved only after opening the bound node.
+        assert!(fixture.start(&data, "unknown-name").err().unwrap().contains("unknown workspace name"));
+        fixture.start(&data, "GUI scratch").unwrap().finish().unwrap();
+        for (index, invalid) in [(4, "  "), (6, "auto"), (8, "relative")] {
             let mut args = fixture.arguments(&data, &fixture.workspace);
             args[index] = invalid.into();
             assert!(crate::gui_startup::GuiStartup::parse(&args).is_err());

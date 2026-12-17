@@ -17,7 +17,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
       The /38 cutover (C6) on a stopped, switched node: project its legacy
       configuration into its keyed configuration. Dry run unless --apply.
   erlkonig serve [--data-dir ABSOLUTE_PATH]
-      [--zooid-workspace ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
+      [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
        [--local-mind ABSOLUTE_JSON_PATH]]
       [--wemm-models SPEC[,SPEC...] [--wemm-copy-weights 0|1]
        [--wemm-poll SECS] [--wemm-max-bound N] [--wemm-copy-min-free BYTES]]
@@ -275,19 +275,10 @@ pub fn workspaces(report: &Value) -> Result<Vec<Workspace>> {
     .map_err(|_| anyhow::anyhow!("invalid workspace rows"))
 }
 
-pub fn resolve_workspace(report: &Value, selector: &str) -> Result<String> {
-    let rows = workspaces(report)?;
-    // Exact IDs and exact labels share one unambiguous match set. A label
-    // which equals another row's ID must not silently choose either row.
-    let matches: Vec<_> = rows
-        .iter()
-        .filter(|row| row.workspace == selector || row.label == selector)
-        .collect();
-    match matches.as_slice() {
-        [row] => Ok(row.workspace.clone()),
-        [] => bail!("workspace not found among current available revisions; list workspaces again"),
-        _ => bail!("workspace selector is ambiguous; use a unique current revision ID"),
-    }
+pub fn selected_workspace(report: &Value) -> Result<&str> {
+    report["selected_workspace"].as_str()
+        .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("owner did not resolve an exact workspace revision")
 }
 
 pub fn validate_workspace_option(tool: &Tool, arguments: &Value) -> Result<()> {
@@ -433,14 +424,11 @@ mod tests {
         assert!(args(&["tools", "list", "--discord-live-config", "/etc/discord.json"]).is_err());
     }
     #[test]
-    fn ambiguous_labels_and_id_label_collisions_refuse_selection() {
-        let report = json!({"workspaces":[{"workspace":"A","label":"same"},{"workspace":"B","label":"same"}]});
-        assert!(resolve_workspace(&report, "same").is_err());
-        assert_eq!(resolve_workspace(&report, "A").unwrap(), "A");
-        assert!(resolve_workspace(&report, "missing").is_err());
-        let report =
-            json!({"workspaces":[{"workspace":"A","label":"B"},{"workspace":"B","label":"other"}]});
-        assert!(resolve_workspace(&report, "B").is_err());
+    fn require_authoritative_owner_resolution() {
+        let id = "0123456789ABCDEF0123456789ABCDEF";
+        assert_eq!(selected_workspace(&json!({"selected_workspace":id})).unwrap(), id);
+        assert!(selected_workspace(&json!({"workspaces":[{"workspace":id,"label":"same"}]})).is_err());
+        assert!(selected_workspace(&json!({"selected_workspace":"same"})).is_err());
     }
     #[test]
     fn schema_drives_selection_and_conflicting_json_is_never_overwritten() {

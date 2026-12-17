@@ -7,16 +7,17 @@ use erlkonig_core::{
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 pub const HELP: &str = "erlkonig gui [--data-dir ABSOLUTE_PATH]
-    [--zooid-workspace ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
-     --zooid-tools ABSOLUTE_GENERATION_DIRECTORY]
+    [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
+     [--zooid-tools ABSOLUTE_GENERATION_DIRECTORY]]
 Without zooid options, the GUI starts no declaration executor.
-Provisioning requires all four options and an existing bind-node locator.
-The tools directory must contain executable zooid, faculties and secrets.
+Provisioning requires --zooid-workspace, --zooid-provider, --zooid-workdir, and an existing bind-node locator.
+Without --zooid-tools, hosted zooids run through this erlkonig executable's embedded `zooid` subcommand.
+When --zooid-tools is given, the directory must contain executable zooid, faculties and secrets.
 Use bind-node with the expected public identity before this explicit launch.";
 
 pub struct GuiStartup {
     pub layout: Layout,
-    pub executor: Option<PlacementExecutor>,
+    pub executor: Option<PlacementExecutor<String>>,
 }
 
 #[cfg(test)]
@@ -75,6 +76,21 @@ mod tests {
         ]);
         assert!(result.err().unwrap().contains("bind-node identity locator"));
         assert!(!data.exists());
+
+        // Three-option self-hosted launch (no --zooid-tools) reaches the bind-node check cleanly.
+        let three_opt = GuiStartup::parse(&[
+            "gui".into(),
+            "--data-dir".into(),
+            data.clone().into_os_string(),
+            "--zooid-workspace".into(),
+            "private".into(),
+            "--zooid-provider".into(),
+            "agy".into(),
+            "--zooid-workdir".into(),
+            temp.path().into(),
+        ]);
+        assert!(three_opt.err().unwrap().contains("bind-node identity locator"));
+        assert!(!data.exists());
     }
 }
 
@@ -120,26 +136,32 @@ impl GuiStartup {
         let executor = if options.is_empty() {
             None
         } else {
-            if options.len() != 4 {
-                return Err("GUI executor requires all four --zooid-* options".into());
-            }
+            let workspace = options.remove("--zooid-workspace");
+            let provider = options.remove("--zooid-provider");
+            let workdir = options.remove("--zooid-workdir");
+            let tools = options.remove("--zooid-tools");
+            let (Some(workspace), Some(provider), Some(workdir)) = (workspace, provider, workdir)
+            else {
+                return Err(
+                    "GUI executor requires --zooid-workspace, --zooid-provider and --zooid-workdir"
+                        .into(),
+                );
+            };
             let (_, expected) = layout.selected_node().map_err(|e| format!("{e:#}"))?;
             if expected.is_none() {
                 return Err("GUI executor requires an existing bind-node identity locator".into());
             }
-            let workspace = options.remove("--zooid-workspace").unwrap();
-            let provider = options.remove("--zooid-provider").unwrap();
-            let workdir = PathBuf::from(options.remove("--zooid-workdir").unwrap());
-            let tools = PathBuf::from(options.remove("--zooid-tools").unwrap());
-            Some(
-                PlacementExecutor::from_local_account(
-                    workspace.to_str().ok_or("workspace is not UTF-8")?,
-                    workdir,
-                    provider.to_str().ok_or("provider is not UTF-8")?,
-                )
-                .and_then(|executor| executor.with_tools(&tools))
-                .map_err(|e| format!("{e:#}"))?,
-            )
+            let workdir = PathBuf::from(workdir);
+            let executor = PlacementExecutor::from_local_account(
+                workspace.to_str().ok_or("workspace is not UTF-8")?,
+                workdir,
+                provider.to_str().ok_or("provider is not UTF-8")?,
+            );
+            let executor = match tools {
+                Some(tools) => executor.and_then(|executor| executor.with_tools(&PathBuf::from(tools))),
+                None => executor,
+            };
+            Some(executor.map_err(|e| format!("{e:#}"))?)
         };
         Ok(Some(Self { layout, executor }))
     }

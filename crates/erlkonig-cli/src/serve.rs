@@ -60,10 +60,9 @@ pub fn run(
             &zooids.provider,
         )?;
         #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
-        let executor = match zooids.local_mind {
-            Some(path) => executor.with_local_mind(&path)?,
-            None => executor,
-        };
+        if let Some(path) = zooids.local_mind {
+            control = control.with_local_mind(path);
+        }
         #[cfg(not(all(feature = "embedded-mini", target_os = "linux")))]
         anyhow::ensure!(zooids.local_mind.is_none(), "this build has no embedded-mini support");
         control = control.with_placement_executor(executor);

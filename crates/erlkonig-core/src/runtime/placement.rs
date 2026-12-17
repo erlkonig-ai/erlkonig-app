@@ -69,8 +69,8 @@ impl Launcher for NoSystemdLauncher {
 /// directories resolve under this operator's root; host-local occurrence paths
 /// retain their explicit host binding. Provider names use local LaunchConfig.
 #[derive(Clone)]
-pub struct PlacementExecutor {
-    workspace: Id,
+pub struct PlacementExecutor<W = Id> {
+    workspace: W,
     workdir: PathBuf,
     provider: Provider,
     launch: LaunchConfig,
@@ -85,6 +85,63 @@ pub struct PlacementExecutor {
 impl PlacementExecutor {
     pub fn workspace(&self) -> Id {
         self.workspace
+    }
+}
+
+impl From<PlacementExecutor> for PlacementExecutor<String> {
+    fn from(executor: PlacementExecutor) -> Self {
+        let selector = format!("{:X}", executor.workspace);
+        executor.bind(selector)
+    }
+}
+
+impl PlacementExecutor<String> {
+    pub fn from_local_account(workspace: &str, workdir: PathBuf, provider: &str) -> Result<Self> {
+        ensure!(
+            cfg!(unix),
+            "the zooid executor requires Unix"
+        );
+        ensure!(!workspace.trim().is_empty(), "zooid executor needs a workspace");
+        #[allow(unused_mut)]
+        let mut launch = LaunchConfig::from_home_env()?;
+        #[cfg(target_os = "macos")]
+        if !launch.path.split(':').any(|entry| entry == "/opt/homebrew/bin") {
+            launch.path = format!("{}:/opt/homebrew/bin", launch.path);
+        }
+        let self_exe = std::env::current_exe()
+            .context("resolve running erlkonig executable for embedded zooid tools")?
+            .canonicalize()
+            .context("canonicalize running erlkonig executable for embedded zooid tools")?;
+        launch.spawn = self_exe
+            .to_str()
+            .context("running erlkonig executable path is not UTF-8")?
+            .to_owned();
+        launch.spawn_args = vec!["zooid".to_owned()];
+        Self::new(workspace.to_owned(), workdir, Provider::parse(provider)?, launch)
+    }
+
+    pub(super) fn pin(self, node: &SharedNode) -> Result<PlacementExecutor> {
+        // Preserve the existing exact-ID path, including the owner's ability
+        // to report a missing enrollment through placement diagnostics.
+        let id = with_node(node, |node| node.config()?.workspace_pin(&self.workspace))?;
+        Ok(self.bind(id))
+    }
+}
+
+impl<W> PlacementExecutor<W> {
+    fn bind<T>(self, workspace: T) -> PlacementExecutor<T> {
+        PlacementExecutor {
+            workspace,
+            workdir: self.workdir,
+            provider: self.provider,
+            launch: self.launch,
+            launcher: self.launcher,
+            mcp_bridge: self.mcp_bridge,
+            #[cfg(feature = "embedded-drive")]
+            model: self.model,
+            #[cfg(test)]
+            renderer: self.renderer,
+        }
     }
 
     #[cfg(feature = "embedded-drive")]
@@ -121,6 +178,7 @@ impl PlacementExecutor {
             .to_str()
             .context("zooid path is not UTF-8")?
             .to_owned();
+        self.launch.spawn_args.clear();
         self.launch.faculties = executable("faculties")?;
         self.launch.secrets = executable("secrets")?
             .to_str()
@@ -134,24 +192,8 @@ impl PlacementExecutor {
         Ok(self)
     }
 
-    pub fn from_local_account(workspace: &str, workdir: PathBuf, provider: &str) -> Result<Self> {
-        ensure!(
-            cfg!(unix),
-            "the zooid executor requires Unix"
-        );
-        let workspace = Id::from_hex(workspace)
-            .context("zooid executor needs an exact workspace revision ID")?;
-        #[allow(unused_mut)]
-        let mut launch = LaunchConfig::from_home_env()?;
-        #[cfg(target_os = "macos")]
-        if !launch.path.split(':').any(|entry| entry == "/opt/homebrew/bin") {
-            launch.path = format!("{}:/opt/homebrew/bin", launch.path);
-        }
-        Self::new(workspace, workdir, Provider::parse(provider)?, launch)
-    }
-
     pub fn new(
-        workspace: Id,
+        workspace: W,
         workdir: PathBuf,
         provider: Provider,
         mut launch: LaunchConfig,
@@ -248,7 +290,9 @@ impl PlacementExecutor {
             .map_err(|_| anyhow::anyhow!("the zooid path is not UTF-8"))?;
         Ok(launch)
     }
+}
 
+impl PlacementExecutor {
     /// The executor's Storage: the node's one pile as its host, and the key
     /// path the node writes as (the typed self.key on a switched node), pinned
     /// to the node's identity and exact workspace revision.
@@ -472,6 +516,15 @@ pub(super) fn run(
                 ..provision.launch.clone()
             },
         );
+        let mut idle = spawn.storage().collection_routes()
+            .filter(|routes| routes.contains_key(&faculties::schemas::rules::DEFAULT_SCOPE_ID))
+            .map(|_| faculties::rules::idle::Observer::default());
+        let mut peer_silence = spawn.storage().collection_routes()
+            .filter(|routes| {
+                routes.contains_key(&faculties::schemas::rules::DEFAULT_SCOPE_ID)
+                    && routes.contains_key(&faculties::schemas::swarm_health::DEFAULT_SCOPE_ID)
+            })
+            .map(|_| faculties::rules::peer_silence::Observer::default());
         let mut last_problem = None;
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops);
@@ -650,6 +703,16 @@ pub(super) fn run(
                     let error = anyhow::Error::new(ProvisionLost(error));
                     return Err(error);
                 }
+                // Reuse the placement clock, including while Goals or Health is quiet.
+                // A failed observation must not suspend unrelated placement.
+                let idle_result = idle.as_mut().map_or(Ok(()), |observer| {
+                    let now = faculties::clock::now()?;
+                    observer.observe(&spawn, signer.to_inline(), now)
+                });
+                let peer_silence_result = peer_silence.as_mut().map_or(Ok(()), |observer| {
+                    let now = faculties::clock::now()?;
+                    observer.observe(&spawn, signer.to_inline(), now)
+                });
                 observe(
                     &spawn,
                     &provision,
@@ -661,7 +724,17 @@ pub(super) fn run(
                     (&hosted_spawn, &mut hosted_children),
                     #[cfg(feature = "embedded-drive")]
                     &mut residents,
-                )
+                )?;
+                match (
+                    idle_result.context("observing quiet goals"),
+                    peer_silence_result.context("observing peer silence"),
+                ) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                    (Err(idle_err), Err(peer_err)) => {
+                        Err(anyhow::anyhow!("{idle_err:#}; {peer_err:#}"))
+                    }
+                }
             })();
             let (problem, provision_lost) = match outcome {
                 Ok(()) => (None, false),
