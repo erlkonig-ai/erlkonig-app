@@ -717,3 +717,70 @@ fn rest_admits_no_successor_and_leaves_the_active_child_to_finish() -> Result<()
     runtime.finish()?;
     Ok(())
 }
+
+/// Drive the ordinary placement and maintenance workers without calling the
+/// observer, publishing a synthetic tick, or starting a model.
+#[test]
+fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> Result<()> {
+    use faculties::goals::{AddOptions, Goals};
+
+    let directory = tempfile::tempdir()?;
+    let (layout, key) = scratch_identity(&directory.path().join("node"))?;
+    let policy = triblespace::core::collection::private_policy(key.verifying_key());
+    let mut fixture = Scratch::configure(layout, key, policy, genid().id, &Fragment::empty(), true)?;
+    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    for role in ["compass", "rules"] {
+        let view = node.config()?;
+        let mut ws = view.workspace(fixture.provision.workspace)?.unwrap();
+        let staging = node.add_private_role(&mut ws, role)?;
+        fixture.provision.workspace = node.publish_workspace(&view, &ws, staging)?;
+    }
+    node.close()?;
+    let spawn = fixture.fixture_spawn()?;
+    let name = "fixture-observer";
+    let installed = publish(&spawn, name, PlaceWish::Here)?;
+    let mut runtime = fixture.start()?;
+    let initial = wait_for_start(&runtime);
+    let finish = |start: &crate::status::ZooidStart| -> Result<()> {
+        spawn.settle(&SettleRequest {
+            name: name.into(),
+            run: Id::from_hex(&start.run).unwrap(),
+            exit: Exit::from_systemd("exited", "0", "success"),
+            report: None,
+            usage: None,
+        })?;
+        Ok(())
+    };
+    finish(&initial)?;
+    let goals = Goals::with_storage(spawn.storage().clone());
+    let goal = goals.add("quiet fixture", AddOptions {
+        status: "doing",
+        persona: Some(PUBLISHER),
+        ..Default::default()
+    })?;
+    faculties::rules::idle::install(
+        spawn.storage(), installed.zooid, installed.declaring.declaration,
+        fixture.signer.verifying_key().to_inline(), 3,
+    )?;
+    assert!(faculties::rules::idle::list(spawn.storage(), faculties::clock::now()?)?.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let next = loop {
+        let status = runtime.status();
+        if let Some(next) = &status.last_zooid_start {
+            if next.run != initial.run {
+                break next.clone();
+            }
+        }
+        ensure!(Instant::now() < deadline, "quiet goal did not wake: {status:?}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(faculties::rules::idle::list(spawn.storage(), faculties::clock::now()?)?, [goal.goal]);
+    finish(&next)?;
+    thread::sleep(Duration::from_secs(3));
+    let occurrences = spawn.occurrences(installed.zooid)?;
+    assert_eq!(occurrences.len(), 1);
+    assert_eq!(fixture.launcher.starts.lock().unwrap().len(), 2);
+    spawn.storage().close()?;
+    runtime.finish()?;
+    Ok(())
+}

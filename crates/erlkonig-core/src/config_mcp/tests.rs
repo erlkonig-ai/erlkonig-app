@@ -2437,7 +2437,7 @@ fn edit_adds_one_fresh_private_rules_route_without_replacing_existing_routes() {
     let proofs = owner.proofs();
     let edit = |role: &str| json!({"workspace":format!("{id:X}"),"observation":before,"add_private_role":role});
     assert!(owner.call("config_edit_workspace", edit("no-such-role")).is_err());
-    assert!(owner.call("config_edit_workspace", edit("goals")).is_err());
+    assert!(owner.call("config_edit_workspace", edit("compass")).is_err());
     assert_eq!(owner.inspect()["observation"], before);
     let response = owner.call("config_edit_workspace", edit("rules")).unwrap();
     let mut changed = owner.workspace(&response["workspace"]);
