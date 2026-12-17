@@ -726,6 +726,11 @@ pub(super) fn run_binding(
     cancel: OwnerCancel,
 ) -> Result<()> {
     let orient = authority.open(binding)?;
+    let orient = if authority.addressed_only(policy, binding)? {
+        orient.with_addressed_messages_only()
+    } else {
+        orient
+    };
     let ledger = DeliveryLedger::open(&policy.owner_dir, orient.pile_path(), binding.persona)?;
     let adapter = Adapter {
         path: policy

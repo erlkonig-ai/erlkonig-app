@@ -129,6 +129,7 @@ pub(super) struct Child<'a> {
     /// Stable provider root, so a successor can also look up its predecessor.
     /// Faculties alone locates and interprets the conversation's transcript.
     pub(super) transcript_root: &'a Path,
+    pub(super) addressed_only: bool,
 }
 
 impl SpawnDelivery {
@@ -265,6 +266,7 @@ impl SpawnDelivery {
             child.name.to_owned(),
             Issued {
                 run: child.run,
+                addressed_only: child.addressed_only,
                 predecessor,
                 rotation,
             },
@@ -491,6 +493,7 @@ mod tests {
             run,
             persona: node.persona,
             provider: Provider::Agy,
+            addressed_only: false,
             transcript_root: &node.home,
         }
     }
@@ -577,6 +580,7 @@ mod tests {
             run,
             persona: node.persona,
             provider: Provider::Claude,
+            addressed_only: false,
             transcript_root: &projects,
         };
         let run = *genid();
@@ -629,6 +633,7 @@ mod tests {
                 run,
                 persona: node.persona,
                 provider: Provider::Codex,
+                addressed_only: false,
                 transcript_root: &node.state,
             })
             .unwrap();
@@ -1853,6 +1858,7 @@ print(json.dumps(answer))
             run,
             persona,
             provider: Provider::Agy,
+            addressed_only: false,
             transcript_root: &home,
         };
         let load = || {

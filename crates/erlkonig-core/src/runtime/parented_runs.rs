@@ -21,6 +21,8 @@ use super::{delivery_authority::DeliveryIdentity, delivery_policy::Provisioned};
 #[derive(Clone)]
 pub(super) struct Issued {
     pub(super) run: Id,
+    /// Scope of this launch only. A successor can have a different feed.
+    pub(super) addressed_only: bool,
     pub(super) predecessor: Option<Id>,
     pub(super) rotation: Option<Rotation>,
 }

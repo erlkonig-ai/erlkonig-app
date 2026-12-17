@@ -124,6 +124,20 @@ impl NodeDeliveryAuthority {
             .cloned())
     }
 
+    /// Re-read the exact committed run. If it ended during selection, never
+    /// turn its restricted feed into an ordinary one.
+    pub(super) fn addressed_only(&self, policy: &Provisioned, binding: &Binding) -> Result<bool> {
+        if !policy.parented {
+            return Ok(false);
+        }
+        let name = policy.dir.file_name().and_then(|n| n.to_str())
+            .context("missing parented profile name")?;
+        self.parented.issued()?.get(name)
+            .filter(|issued| Some(issued.run) == binding.run)
+            .map(|issued| issued.addressed_only)
+            .context("delivery run ended during feed selection")
+    }
+
     pub(super) fn refresh_profiles(&self, policies: Vec<Arc<Provisioned>>) {
         if let Source::Provisioned(snapshot) = &self.launch {
             *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = policies;

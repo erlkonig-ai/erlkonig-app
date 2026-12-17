@@ -442,6 +442,7 @@ impl Children {
                         name: &launched.name,
                         run,
                         persona: launched.persona,
+                        addressed_only: placement.launch.addressed_only,
                         provider,
                         transcript_root: &root,
                     })

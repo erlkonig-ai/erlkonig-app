@@ -6,7 +6,7 @@ use faculties::spawn::{LaunchWish, OccurrenceWish, occurrence::Disposition};
 
 // A published run can precede its maintained index. Only read operations
 // are retried, and only while the requested observation is incomplete.
-fn observed<T>(mut read: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+pub(super) fn observed<T>(mut read: impl FnMut() -> Result<Option<T>>) -> Result<T> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match read() {

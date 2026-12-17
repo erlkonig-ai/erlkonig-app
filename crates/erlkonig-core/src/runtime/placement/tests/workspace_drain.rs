@@ -689,3 +689,6 @@ fn lost_run_is_surfaced_as_placement_problem_and_clears_after_recovery() -> Resu
 
 #[path = "scheduled.rs"]
 mod scheduled;
+
+#[path = "demand.rs"]
+mod demand;
