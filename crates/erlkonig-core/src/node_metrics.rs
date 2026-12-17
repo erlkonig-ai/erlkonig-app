@@ -277,7 +277,7 @@ impl NodeStore {
                     { report.subject @ health_record::attrs::node: _?node },
                     { _?node @ health_record::attrs::endpoint: ?collector },
                 ]))
-                .map(|key| HealthEndpoint::Legacy(Inline::new(key.to_bytes())))
+                .map(HealthEndpoint::from)
                 .chain(
                     find!(collector: triblespace::core::capability::keyed::Principal,
                     pattern!(&facts, [

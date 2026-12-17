@@ -518,7 +518,7 @@ fn metrics_use_node_identity_without_invalidating_config() {
         .unwrap();
     assert_eq!(reports.len(), 1);
     assert!(reports[0].managed.is_empty());
-    assert_eq!(reports[0].report.node, signer.verifying_key().to_bytes());
+    assert_eq!(reports[0].report.node, faculties::schemas::HealthEndpoint::from(signer.verifying_key()));
     assert!(
         reports[0]
             .report

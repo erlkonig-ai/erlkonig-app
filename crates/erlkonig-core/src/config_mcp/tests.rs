@@ -2193,7 +2193,7 @@ fn native_sync_telemetry_uses_the_configured_pair_and_preserves_its_session() {
     let roles: BTreeSet<_> = reports.iter().map(|r| r.role.as_str()).collect();
     assert_eq!(roles, BTreeSet::from(["hydration","serve","repair","publication","process"]));
     assert_eq!(reports.len(), 5);
-    assert!(reports.iter().all(|r| r.node == signer.to_bytes() && r.worker == "app-sync" && r.session == reports[0].session));
+    assert!(reports.iter().all(|r| r.node == faculties::schemas::HealthEndpoint::from(signer) && r.worker == "app-sync" && r.session == reports[0].session));
     let hydration = reports.iter().find(|r| r.role == "hydration").unwrap();
     for (metric, value) in [(telemetry::Metric::Completed, 7), (telemetry::Metric::ReceivedBytes, 321),
                             (telemetry::Metric::Queued, 2), (telemetry::Metric::WorkNs, 3_000_000)] {

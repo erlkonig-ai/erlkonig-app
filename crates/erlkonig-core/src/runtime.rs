@@ -2198,14 +2198,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path().join("data"));
         std::fs::create_dir(&layout.dir).unwrap();
-        let key = init::prepare(&layout.bootstrap()).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
         crate::node_keys::switched_fixture(&layout.default_key());
-        let signer = key.verifying_key();
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
             sync_enabled: true, maintenance_enabled: false }).unwrap();
         let writer = node.writer.clone();
+        let crate::node_keys::NodeWriter::Keyed(active) = &writer else {
+            panic!("expected switched fixture");
+        };
+        let endpoint = faculties::schemas::HealthEndpoint::Keyed(active.handle());
         let collection = writer.private_collection(&mut node.pile, "fixture telemetry").unwrap();
         let view = node.config().unwrap();
         node.set_sync_telemetry(&view, Some(&crate::sync_telemetry::Destination {
@@ -2230,7 +2233,7 @@ mod tests {
         };
         app.finish().unwrap();
         assert_eq!(reports.len(), 5);
-        assert!(reports.iter().all(|r| r.worker == "fixture-owner" && r.node == signer.to_bytes()
+        assert!(reports.iter().all(|r| r.worker == "fixture-owner" && r.node == endpoint
             && r.previous_created_ns.is_some() && r.session == reports[0].session));
         let hydration = reports.iter().find(|r| r.role == "hydration").unwrap();
         assert!(hydration.metrics.iter().any(|m| m.metric == telemetry::Metric::WorkNs

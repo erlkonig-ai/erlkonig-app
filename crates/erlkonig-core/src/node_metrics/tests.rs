@@ -328,7 +328,7 @@ fn switched_node_metrics_report_includes_keyed_collector_and_node_handle() {
         .metrics(now_tai_ns().unwrap(), Duration::from_secs(60))
         .unwrap();
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].report.node, handle.raw);
+    assert_eq!(reports[0].report.node, HealthEndpoint::Keyed(handle));
     assert_eq!(reports[0].collectors, vec![HealthEndpoint::Keyed(handle)]);
     node.close().unwrap();
 }
