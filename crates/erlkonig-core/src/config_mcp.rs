@@ -44,7 +44,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "config_list_collections",
-        description: "Discover existing local collection roots, names and independent READ/WRITE admission, plus known faculty role names and existing Config mappings. No workspace required. This neither fetches remote data nor grants permission. Use exact roots returned here for a requested bundle; do not infer authority from a name or handle.",
+        description: "Discover existing local collection roots, names and independent READ/WRITE admission, READ-admitted derived collections (with backing record-backed vs proof-only, optional model metadata, and raw unverified local record_claims), unavailable breakdown, plus known faculty role names and existing Config mappings. No workspace required. This neither fetches remote data nor grants permission, and never exposes private descriptor fields beyond this node's READ authority. Use exact roots returned here for a requested bundle; do not infer authority from a name or handle.",
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
     },
     Tool {
@@ -420,7 +420,7 @@ impl ConfigMcp {
                     view.observed.snapshot().clone(),
                     node.writer.id(),
                 );
-                let (roots, unavailable) = discovery.roots()?;
+                let inventory = discovery.inventory()?;
                 let facts = view.facts()?;
                 let roles = workspace::roles().into_iter().map(|(role, name)| {
                     let configured = match faculties::config::configured_in(&facts, role) {
@@ -429,10 +429,60 @@ impl ConfigMcp {
                     };
                     json!({"role":name, "role_id":format!("{role:X}"), "configured":configured})
                 }).collect::<Vec<_>>();
-                json!({"roles":roles, "collections":roots.into_iter().map(|root| json!({
-                    "root":format!("blake3:{}",hex::encode(root.handle.raw)), "name":root.name,
-                    "read":root.read, "write":root.write,
-                })).collect::<Vec<_>>(), "unavailable_count":unavailable.len()})
+                let derived = inventory.derived.into_iter().map(|entry| {
+                    let mut item = json!({
+                        "handle": format!("blake3:{}", hex::encode(entry.handle.raw)),
+                        "source": format!("blake3:{}", hex::encode(entry.source.raw)),
+                        "representation": format!("{:X}", entry.representation),
+                        "backing": entry.backing.as_str(),
+                        "record_claims": {
+                            "legacy_derives": entry.record_claims.legacy_derives,
+                            "keyed_derives": entry.record_claims.keyed_derives,
+                            "other_legacy": entry.record_claims.other_legacy,
+                            "other_keyed": entry.record_claims.other_keyed,
+                            "total": entry.record_claims.total(),
+                        },
+                        "read": entry.read,
+                        "write": entry.write,
+                    });
+                    if let Some(algorithm) = entry.mapping_algorithm {
+                        item["mapping_algorithm"] = json!(format!("{algorithm:X}"));
+                    }
+                    if !entry.model.is_empty() {
+                        let mut model = serde_json::Map::new();
+                        if let Some(collection) = entry.model.collection {
+                            model.insert(
+                                "collection".into(),
+                                json!(format!("blake3:{}", hex::encode(collection.raw))),
+                            );
+                        }
+                        if let Some(root) = entry.model.root {
+                            model.insert("root".into(), json!(format!("{root:X}")));
+                        }
+                        if let Some(profile) = entry.model.kernel_profile {
+                            model.insert("kernel_profile".into(), json!(format!("{profile:X}")));
+                        }
+                        item["model"] = serde_json::Value::Object(model);
+                    }
+                    item
+                }).collect::<Vec<_>>();
+                json!({
+                    "roles": roles,
+                    "collections": inventory.roots.into_iter().map(|root| json!({
+                        "root": format!("blake3:{}", hex::encode(root.handle.raw)),
+                        "name": root.name,
+                        "read": root.read,
+                        "write": root.write,
+                    })).collect::<Vec<_>>(),
+                    "derived": derived,
+                    "unavailable_count": inventory.unavailable.len(),
+                    "unavailable_breakdown": {
+                        "derived_admitted": inventory.unavailable_breakdown.derived_admitted,
+                        "attached": inventory.unavailable_breakdown.attached,
+                        "missing_descriptor": inventory.unavailable_breakdown.missing_descriptor,
+                        "other": inventory.unavailable_breakdown.other,
+                    },
+                })
             }
             "config_create_workspace" => {
                 let args: Create = mcp::decode_arguments(arguments)?;

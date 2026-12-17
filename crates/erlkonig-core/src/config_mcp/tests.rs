@@ -2673,3 +2673,178 @@ fn workspace_selector_follows_unmarked_additions_and_explicit_edits_only_on_new_
     assert_eq!(resolve("Sky CC").unwrap(), personal);
     assert_eq!(resolve("Personal").unwrap(), personal);
 }
+
+#[test]
+fn config_list_collections_exposes_keyed_derive_only_inventory_and_hides_unauthorized_derived() {
+    use triblespace::core::blob::Blob;
+    use triblespace::core::capability::capability_action;
+    use triblespace::core::collection::{
+        ACTION_READ, ACTION_WRITE, DeriveMapping, KeyedDerive, KeyedFoundation, SourceLocator,
+        descriptor, successor::quorum_binding,
+    };
+    use triblespace::core::repo::KeyedCommitStore;
+    use triblespace::core::signing::{Signer, SigningPublicKey, SigningSignature};
+
+    struct SimpleDerive;
+    impl DeriveMapping for SimpleDerive {
+        type Source = blobencodings::SimpleArchive;
+        type Target = blobencodings::SimpleArchive;
+        fn fragment(&self) -> Fragment {
+            entity! {
+                metadata::tag: triblespace::core::collection::records::KIND_COLLECTION_MAPPING,
+                triblespace::core::collection::records::mapping_algorithm: Id::new([0xB1; 16]).unwrap(),
+            }
+        }
+        fn bind(
+            _: &Fragment,
+            _: &Fragment,
+        ) -> Result<Self, triblespace::core::collection::CollectionOperationError> {
+            Ok(Self)
+        }
+        fn map<R: triblespace::core::repo::StoreRead>(
+            &self,
+            source: &Blob<blobencodings::SimpleArchive>,
+            _reader: &R,
+        ) -> Result<Blob<blobencodings::SimpleArchive>, triblespace::core::collection::CollectionOperationError> {
+            Ok(source.clone())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bootstrap = Bootstrap::new(dir.path());
+    let legacy = init::prepare(&bootstrap).unwrap();
+    crate::node_keys::switched_fixture(&bootstrap.key);
+    let binding = NodeBinding {
+        pile: bootstrap.pile.clone(),
+        key: bootstrap.key.clone(),
+        signer: legacy.verifying_key().to_bytes(),
+    };
+    let mut node_store = NodeStore::open_node(&bootstrap.pile, &bootstrap.key).unwrap();
+    let typed = match &node_store.writer {
+        crate::node_keys::NodeWriter::Keyed(keyed) => keyed.signer().clone(),
+        _ => panic!("expected switched keyed writer"),
+    };
+    let stranger = Signer::ml_dsa_44_from_seed(&[0xD4; 32]).unwrap();
+
+    let own_rw = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [typed.public_key()],
+        1,
+    )
+    .unwrap()
+        + quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [typed.public_key()],
+            1,
+        )
+        .unwrap();
+    let stranger_rw = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [stranger.public_key()],
+        1,
+    )
+    .unwrap()
+        + quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [stranger.public_key()],
+            1,
+        )
+        .unwrap();
+
+    let src = node_store
+        .pile
+        .register_collection::<blobencodings::SimpleArchive>(
+            descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+                "mcp-derive-source",
+                own_rw.clone(),
+            ),
+        )
+        .unwrap();
+    let derived = node_store
+        .pile
+        .derive_with(src, SimpleDerive, own_rw)
+        .unwrap();
+    let priv_src = node_store
+        .pile
+        .register_collection::<blobencodings::SimpleArchive>(
+            descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+                "mcp-stranger-source",
+                stranger_rw.clone(),
+            ),
+        )
+        .unwrap();
+    let priv_derived = node_store
+        .pile
+        .derive_with(priv_src, SimpleDerive, stranger_rw)
+        .unwrap();
+
+    let out_blob = node_store
+        .pile
+        .put::<blobencodings::SimpleArchive, _>(entity! { metadata::name: "v" }.facts().clone())
+        .unwrap();
+    let (claim, pk, sig) = KeyedDerive::sign(
+        &typed,
+        derived.handle(),
+        SourceLocator::of([0x11; 32]),
+        out_blob.into(),
+    )
+    .unwrap();
+    node_store.pile.put::<SigningPublicKey, _>(pk).unwrap();
+    node_store.pile.put::<SigningSignature, _>(sig).unwrap();
+    node_store
+        .pile
+        .insert_keyed_foundation(&KeyedFoundation::Derive(claim))
+        .unwrap();
+
+    let (pclaim, ppk, psig) = KeyedDerive::sign(
+        &stranger,
+        priv_derived.handle(),
+        SourceLocator::of([0x22; 32]),
+        out_blob.into(),
+    )
+    .unwrap();
+    node_store.pile.put::<SigningPublicKey, _>(ppk).unwrap();
+    node_store.pile.put::<SigningSignature, _>(psig).unwrap();
+    node_store
+        .pile
+        .insert_keyed_foundation(&KeyedFoundation::Derive(pclaim))
+        .unwrap();
+    node_store.pile.flush().unwrap();
+
+    let node = Arc::new(Mutex::new(Some(node_store)));
+    let (stop, _) = tokio::sync::watch::channel(false);
+    let (services, _) = ServiceControl::new(Default::default(), stop);
+    let cfg = ConfigMcp::new(binding, node, "http://127.0.0.1:41773/".into(), 41773, services);
+
+    let listed: Value = serde_json::from_str(&call(&cfg, "config_list_collections", json!({})).unwrap()).unwrap();
+    let derived_rows = listed["derived"].as_array().unwrap();
+    assert_eq!(derived_rows.len(), 1, "only READ-admitted derived row appears: {listed}");
+    assert_eq!(
+        derived_rows[0]["handle"],
+        format!("blake3:{}", hex::encode(derived.handle().raw))
+    );
+    assert_eq!(
+        derived_rows[0]["source"],
+        format!("blake3:{}", hex::encode(src.handle().raw))
+    );
+    assert_eq!(derived_rows[0]["backing"], "record-backed");
+    assert_eq!(derived_rows[0]["record_claims"]["keyed_derives"], 1);
+    assert_eq!(derived_rows[0]["record_claims"]["total"], 1);
+    assert_eq!(derived_rows[0]["read"], true);
+    assert_eq!(derived_rows[0]["write"], true);
+    assert!(derived_rows[0].get("model").is_none());
+
+    // Private derived handle and its source must not appear anywhere in the MCP JSON.
+    let serialized = listed.to_string();
+    assert!(!serialized.contains(&hex::encode(priv_derived.handle().raw)));
+    assert!(!serialized.contains(&hex::encode(priv_src.handle().raw)));
+
+    let breakdown = &listed["unavailable_breakdown"];
+    let sum = breakdown["derived_admitted"].as_u64().unwrap()
+        + breakdown["attached"].as_u64().unwrap()
+        + breakdown["missing_descriptor"].as_u64().unwrap()
+        + breakdown["other"].as_u64().unwrap();
+    assert_eq!(sum, listed["unavailable_count"].as_u64().unwrap());
+    assert_eq!(breakdown["derived_admitted"], 1);
+    assert!(breakdown["other"].as_u64().unwrap() >= 1);
+}

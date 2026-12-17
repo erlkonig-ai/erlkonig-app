@@ -310,6 +310,49 @@ where
     }
 }
 
+/// Representation-agnostic WRITE admission for `id` on any descriptor `handle`
+/// whose facts are already loaded (for example a derived collection whose
+/// encoding is not `SimpleArchive`).
+pub fn writes_handle<S>(
+    id: &NodeId,
+    snapshot: &S,
+    handle: CollectionHandle,
+    facts: &TribleSet,
+    legacy_proofs: &[triblespace::core::capability::CapabilityProof],
+) -> Result<bool>
+where
+    S: triblespace::core::repo::StoreSnapshot + BlobStoreGet + KeyedProofRead,
+{
+    match id {
+        NodeId::Legacy(key) => {
+            use triblespace::core::collection::{
+                ACTION_WRITE, collection_action_is_admitted_by_descriptor,
+            };
+            Ok(matches!(
+                collection_action_is_admitted_by_descriptor(
+                    snapshot,
+                    handle,
+                    facts,
+                    None,
+                    ACTION_WRITE,
+                    *key,
+                    legacy_proofs,
+                ),
+                QuorumOutcome::Met
+            ))
+        }
+        NodeId::Keyed { public, .. } => {
+            let proofs = snapshot
+                .keyed_proofs(CapabilityResource::from(handle))
+                .map_err(|error| anyhow!("read keyed proofs: {error}"))?;
+            Ok(
+                decide_keyed_writer(snapshot, handle, public.get_handle(), &proofs)
+                    == QuorumOutcome::Met,
+            )
+        }
+    }
+}
+
 /// READ admission for the node `id` on `handle`: `Some(true)` admitted,
 /// `Some(false)` refused, `None` undecidable from what is here. A switched
 /// node decides a keyed descriptor for H, and reads a legacy one as its

@@ -10,11 +10,13 @@ pub(super) struct Discovery<R> {
     dependencies: StoreDependencies,
 }
 
-impl<R: StoreRead> Discovery<R> {
+impl<R: StoreRead + triblespace::core::repo::KeyedCommitRead> Discovery<R> {
     pub(super) fn due(&self, snapshot: &R) -> Result<bool> {
         Ok(
             snapshot.changes_for(&self.snapshot, &self.dependencies) != StoreChanges::NONE
-                || snapshot.collections()? != self.snapshot.collections()?,
+                || snapshot.collections()? != self.snapshot.collections()?
+                || snapshot.keyed_foundation_collections()?
+                    != self.snapshot.keyed_foundation_collections()?,
         )
     }
 

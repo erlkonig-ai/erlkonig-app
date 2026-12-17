@@ -1324,7 +1324,7 @@ pub(crate) fn maintenance_driver<R: StoreSnapshot>(
         .with_registered(faculties::maintenance::cpu_mappings()))
 }
 
-fn discovery_due<R: triblespace::core::repo::StoreRead>(
+fn discovery_due<R: triblespace::core::repo::StoreRead + triblespace::core::repo::KeyedCommitRead>(
     snapshot: &R,
     previous: Option<&Discovery<R>>,
 ) -> Result<bool> {

@@ -415,3 +415,360 @@ fn derived_roots_are_read_selected_and_unknown_mapping_does_not_stop_supported_d
         "supported attachment still advances"
     );
 }
+
+#[test]
+fn switched_discovery_surfaces_keyed_commit_proof_and_derive_only_targets_without_leaking_private_derived() {
+    use triblespace::core::blob::Blob;
+    use triblespace::core::capability::{capability_action, keyed::KeyedCapabilityProof};
+    use triblespace::core::collection::{
+        ACTION_READ, ACTION_WRITE, DeriveMapping, KeyedCommit, KeyedDerive, KeyedFoundation,
+        SourceLocator, descriptor, read_capability, successor::quorum_binding,
+    };
+    use triblespace::core::repo::{
+        BlobStorePut, KeyedAttachStore, KeyedCommitStore, KeyedProofStore, SnapshotSource,
+    };
+    use triblespace::core::signing::{Signer, SigningPublicKey, SigningSignature};
+
+    struct GenericDerive;
+    impl DeriveMapping for GenericDerive {
+        type Source = blobencodings::SimpleArchive;
+        type Target = blobencodings::SimpleArchive;
+        fn fragment(&self) -> Fragment {
+            entity! {
+                metadata::tag: triblespace::core::collection::records::KIND_COLLECTION_MAPPING,
+                triblespace::core::collection::records::mapping_algorithm: Id::new([0xA1; 16]).unwrap(),
+            }
+        }
+        fn bind(
+            _: &Fragment,
+            _: &Fragment,
+        ) -> Result<Self, triblespace::core::collection::CollectionOperationError> {
+            Ok(Self)
+        }
+        fn map<R: StoreRead>(
+            &self,
+            source: &Blob<blobencodings::SimpleArchive>,
+            _reader: &R,
+        ) -> Result<Blob<blobencodings::SimpleArchive>, triblespace::core::collection::CollectionOperationError> {
+            Ok(source.clone())
+        }
+    }
+
+    struct ModelDerive {
+        model_collection: CollectionHandle,
+        model_root: Id,
+        kernel_profile: Id,
+    }
+    impl DeriveMapping for ModelDerive {
+        type Source = blobencodings::SimpleArchive;
+        type Target = blobencodings::SimpleArchive;
+        fn fragment(&self) -> Fragment {
+            entity! {
+                metadata::tag: triblespace::core::collection::records::KIND_COLLECTION_MAPPING,
+                triblespace::core::collection::records::mapping_algorithm: Id::new([0xA2; 16]).unwrap(),
+                derived_model_attrs::model_collection: self.model_collection,
+                derived_model_attrs::model_root: self.model_root,
+                derived_model_attrs::wemm_kernel_profile: self.kernel_profile,
+            }
+        }
+        fn bind(
+            _: &Fragment,
+            _: &Fragment,
+        ) -> Result<Self, triblespace::core::collection::CollectionOperationError> {
+            unreachable!()
+        }
+        fn map<R: StoreRead>(
+            &self,
+            source: &Blob<blobencodings::SimpleArchive>,
+            _reader: &R,
+        ) -> Result<Blob<blobencodings::SimpleArchive>, triblespace::core::collection::CollectionOperationError> {
+            Ok(source.clone())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bootstrap = crate::config::Bootstrap::new(dir.path());
+    let legacy = crate::init::prepare(&bootstrap).unwrap();
+    crate::node_keys::switched_fixture(&bootstrap.key);
+    let mut node = crate::node_store::NodeStore::open_node(&bootstrap.pile, &bootstrap.key).unwrap();
+    let typed_signer = match &node.writer {
+        crate::node_keys::NodeWriter::Keyed(keyed) => keyed.signer().clone(),
+        _ => panic!("expected switched keyed writer"),
+    };
+    let stranger = Signer::ml_dsa_44_from_seed(&[0xC3; 32]).unwrap();
+
+    let own_rw = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [typed_signer.public_key()],
+        1,
+    )
+    .unwrap()
+        + quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [typed_signer.public_key()],
+            1,
+        )
+        .unwrap();
+    let stranger_rw = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [stranger.public_key()],
+        1,
+    )
+    .unwrap()
+        + quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [stranger.public_key()],
+            1,
+        )
+        .unwrap();
+
+    // 1. KeyedCommit-only root (not in any workspace route, no legacy records).
+    let keyed_root = node
+        .pile
+        .register_collection::<blobencodings::SimpleArchive>(
+            descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+                "keyed-unrouted-root",
+                own_rw.clone(),
+            ),
+        )
+        .unwrap();
+    let commit_data = node
+        .pile
+        .put::<blobencodings::SimpleArchive, _>(entity! { metadata::name: "pq" }.facts().clone())
+        .unwrap();
+    let commit_meta = node
+        .pile
+        .put::<blobencodings::SimpleArchive, _>(TribleSet::new())
+        .unwrap();
+    let (commit_claim, commit_pk, commit_sig) = KeyedCommit::sign(
+        &typed_signer,
+        keyed_root.handle(),
+        commit_data.into(),
+        commit_meta.into(),
+    )
+    .unwrap();
+    node.pile.put::<SigningPublicKey, _>(commit_pk).unwrap();
+    node.pile.put::<SigningSignature, _>(commit_sig).unwrap();
+    node.pile.insert_keyed_commit(&commit_claim).unwrap();
+
+    // 2. KeyedProof-only root (zero records, only a keyed READ grant from stranger).
+    let proof_root = node
+        .pile
+        .register_collection::<blobencodings::SimpleArchive>(
+            descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+                "keyed-proof-only-root",
+                stranger_rw.clone(),
+            ),
+        )
+        .unwrap();
+    let own_pk_handle = node
+        .pile
+        .put::<SigningPublicKey, _>(typed_signer.public_key())
+        .unwrap();
+    node.pile
+        .put::<SigningPublicKey, _>(stranger.public_key())
+        .unwrap();
+    let (root_grant, root_grant_sig) = KeyedCapabilityProof::new(
+        proof_root.handle().into(),
+        &stranger,
+        read_capability(),
+        own_pk_handle,
+    )
+    .unwrap();
+    node.pile.put::<SigningSignature, _>(root_grant_sig).unwrap();
+    node.pile.insert_keyed_proof(&root_grant).unwrap();
+
+    // 3. DERIVE-only target with model metadata (zero COMMITs, zero extra/routes).
+    let model_col = CollectionHandle::new([0x51; 32]);
+    let model_root_id = Id::new([0x52; 16]).unwrap();
+    let kernel_profile_id = Id::new([0x53; 16]).unwrap();
+    let model_derived = node
+        .pile
+        .derive_with(
+            keyed_root,
+            ModelDerive {
+                model_collection: model_col,
+                model_root: model_root_id,
+                kernel_profile: kernel_profile_id,
+            },
+            own_rw.clone(),
+        )
+        .unwrap();
+    let derived_out = node
+        .pile
+        .put::<blobencodings::SimpleArchive, _>(entity! { metadata::name: "row" }.facts().clone())
+        .unwrap();
+    let (derive_claim, derive_pk, derive_sig) = KeyedDerive::sign(
+        &typed_signer,
+        model_derived.handle(),
+        SourceLocator::of([0x61; 32]),
+        derived_out.into(),
+    )
+    .unwrap();
+    node.pile.put::<SigningPublicKey, _>(derive_pk).unwrap();
+    node.pile.put::<SigningSignature, _>(derive_sig).unwrap();
+    node.pile
+        .insert_keyed_foundation(&KeyedFoundation::Derive(derive_claim))
+        .unwrap();
+
+    // 4. Proof-only derived target (no model metadata, zero records, READ grant only).
+    let proof_derived = node
+        .pile
+        .derive_with(keyed_root, GenericDerive, stranger_rw.clone())
+        .unwrap();
+    let (derived_grant, derived_grant_sig) = KeyedCapabilityProof::new(
+        proof_derived.handle().into(),
+        &stranger,
+        read_capability(),
+        own_pk_handle,
+    )
+    .unwrap();
+    node.pile
+        .put::<SigningSignature, _>(derived_grant_sig)
+        .unwrap();
+    node.pile.insert_keyed_proof(&derived_grant).unwrap();
+
+    // 5. Unauthorized private derived target WITH a KeyedDerive record (stranger only).
+    let private_source = node
+        .pile
+        .register_collection::<blobencodings::SimpleArchive>(
+            descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+                "stranger-private-src",
+                stranger_rw.clone(),
+            ),
+        )
+        .unwrap();
+    let private_derived = node
+        .pile
+        .derive_with(
+            private_source,
+            ModelDerive {
+                model_collection: CollectionHandle::new([0x99; 32]),
+                model_root: Id::new([0x98; 16]).unwrap(),
+                kernel_profile: Id::new([0x97; 16]).unwrap(),
+            },
+            stranger_rw,
+        )
+        .unwrap();
+    let (priv_claim, priv_pk, priv_sig) = KeyedDerive::sign(
+        &stranger,
+        private_derived.handle(),
+        SourceLocator::of([0x62; 32]),
+        derived_out.into(),
+    )
+    .unwrap();
+    node.pile.put::<SigningPublicKey, _>(priv_pk).unwrap();
+    node.pile.put::<SigningSignature, _>(priv_sig).unwrap();
+    node.pile
+        .insert_keyed_foundation(&KeyedFoundation::Derive(priv_claim))
+        .unwrap();
+
+    // 6. Local attached index on keyed_root.
+    let attached = node
+        .pile
+        .attach(keyed_root, simple_to_succinct())
+        .unwrap();
+    node.pile
+        .attach_keyed(
+            &typed_signer,
+            attached.handle(),
+            triblespace::core::inline::Inline::new([0x71; 32]),
+            triblespace::core::inline::Inline::new([0x72; 32]),
+        )
+        .unwrap();
+
+    node.pile.flush().unwrap();
+    node.close().unwrap();
+
+    let before = std::fs::read(&bootstrap.pile).unwrap();
+    let binding = NodeBinding {
+        pile: bootstrap.pile.clone(),
+        key: bootstrap.key.clone(),
+        signer: legacy.verifying_key().to_bytes(),
+    };
+    let discovery = Discovery::open(&binding).unwrap();
+    let inv = discovery.inventory().unwrap();
+    assert_eq!(
+        std::fs::read(&bootstrap.pile).unwrap(),
+        before,
+        "inventory must never write"
+    );
+
+    // Both unrouted KeyedCommit root and KeyedProof-only root are discovered.
+    assert!(
+        inv.roots
+            .iter()
+            .any(|r| r.handle == keyed_root.handle() && r.read && r.write),
+        "KeyedCommit-only root missing: {:?}",
+        inv.roots
+    );
+    assert!(
+        inv.roots
+            .iter()
+            .any(|r| r.handle == proof_root.handle() && r.read && !r.write),
+        "KeyedProof-only root missing: {:?}",
+        inv.roots
+    );
+
+    // DERIVE-only target with model metadata appears as record-backed with 1 keyed derive claim.
+    let md = inv
+        .derived
+        .iter()
+        .find(|d| d.handle == model_derived.handle())
+        .expect("DERIVE-only target missing from inventory");
+    assert_eq!(md.source, keyed_root.handle());
+    assert_eq!(md.backing, DiscoveryBacking::RecordBacked);
+    assert_eq!(md.record_claims.keyed_derives, 1);
+    assert_eq!(md.record_claims.legacy_derives, 0);
+    assert_eq!(md.record_claims.total(), 1);
+    assert_eq!(md.mapping_algorithm, Some(Id::new([0xA2; 16]).unwrap()));
+    assert_eq!(md.model.collection, Some(model_col));
+    assert_eq!(md.model.root, Some(model_root_id));
+    assert_eq!(md.model.kernel_profile, Some(kernel_profile_id));
+    assert!(md.read && md.write);
+
+    // Proof-only derived target appears as proof-only with 0 record claims and empty model info.
+    let pd = inv
+        .derived
+        .iter()
+        .find(|d| d.handle == proof_derived.handle())
+        .expect("proof-only derived target missing from inventory");
+    assert_eq!(pd.source, keyed_root.handle());
+    assert_eq!(pd.backing, DiscoveryBacking::ProofOnly);
+    assert_eq!(pd.record_claims.total(), 0);
+    assert!(pd.model.is_empty());
+    assert!(pd.read && !pd.write);
+
+    // Unauthorized private derived target MUST NOT appear in `derived`.
+    assert!(
+        !inv.derived
+            .iter()
+            .any(|d| d.handle == private_derived.handle()),
+        "unauthorized derived target leaked into derived list"
+    );
+    assert_eq!(inv.unavailable_breakdown.derived_admitted, 2);
+    assert_eq!(inv.unavailable_breakdown.attached, 1);
+    assert!(inv.unavailable_breakdown.other >= 1);
+    assert_eq!(
+        inv.unavailable_breakdown.derived_admitted
+            + inv.unavailable_breakdown.attached
+            + inv.unavailable_breakdown.missing_descriptor
+            + inv.unavailable_breakdown.other,
+        inv.unavailable.len()
+    );
+
+    // AllAccessible::discover (with empty extra) also discovers KeyedCommit, KeyedProof, and DERIVE-only targets.
+    let mut reopened = crate::node_store::NodeStore::open_node(&bootstrap.pile, &bootstrap.key).unwrap();
+    let accessible = AllAccessible::discover(
+        &reopened.pile.snapshot().unwrap(),
+        reopened.writer.id(),
+        [],
+    )
+    .unwrap();
+    assert!(accessible.sync.contains(&keyed_root.handle()));
+    assert!(accessible.sync.contains(&proof_root.handle()));
+    assert!(accessible.sync.contains(&model_derived.handle()));
+    assert!(accessible.sync.contains(&proof_derived.handle()));
+    assert!(accessible.denied.contains(&private_derived.handle()));
+    reopened.close().unwrap();
+}
