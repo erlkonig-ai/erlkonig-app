@@ -16,15 +16,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anybytes::View;
 use anyhow::{bail, ensure, Context, Result};
-use ed25519_dalek::SigningKey;
-use faculties::collection_names::{open_workspace_read_in, open_workspace_write_in};
+use faculties::collection_names::{open_workspace_read_as, open_workspace_write_as};
 use faculties::schemas::compass::board;
-use faculties::storage::{FacultySnapshot, FacultyStore, Storage};
+use faculties::storage::{Authored, FacultySnapshot, Storage};
 use num_rational::Ratio;
 use serde::{Deserialize, Serialize};
-use triblespace::core::collection::{
-    Collection, CollectionHandle, CollectionSnapshotExt, CollectionStoreExt,
-};
+use triblespace::core::collection::{Collection, CollectionHandle, CollectionSnapshotExt};
 use triblespace::core::inline::encodings::money::{Amount, Currency, Euro};
 use triblespace::core::inline::{TryFromInline, TryToInline};
 use triblespace::core::metadata;
@@ -1949,22 +1946,22 @@ impl Billing {
         &self,
         write: bool,
         f: impl FnOnce(
-            &mut FacultyStore,
-            &SigningKey,
+            &mut Authored<'_>,
             Collection<blobencodings::SimpleArchive>,
             &TribleSet,
             &FacultySnapshot,
         ) -> Result<T>,
     ) -> Result<T> {
         let handle = self.handle()?;
-        self.storage.with_store(|store, signer, _| {
-            let snapshot = store.snapshot()?;
-            let collection = open_workspace_read_in(&snapshot, signer.verifying_key(), handle)?;
+        self.storage.with_authored(|writer, _| {
+            let node = writer.key().id();
+            let snapshot = writer.store().snapshot()?;
+            let collection = open_workspace_read_as(&snapshot, &node, handle)?;
             if write {
-                open_workspace_write_in(&snapshot, signer.verifying_key(), handle)?;
+                open_workspace_write_as(&snapshot, &node, handle)?;
             }
             let facts = snapshot.collection(collection)?.view()?;
-            f(store, signer, collection, &facts, &snapshot)
+            f(writer, collection, &facts, &snapshot)
         })
     }
 
@@ -1998,8 +1995,8 @@ impl Billing {
             project::budget?: budget,
             board::by: input.actor,
         };
-        self.with_view(true, |store, signer, collection, _, _| {
-            store.commit(collection, signer, change)?;
+        self.with_view(true, |writer, collection, _, _| {
+            writer.commit(collection, change)?;
             Ok(ProjectAdded {
                 project: hex(id.id),
                 title: input.title,
@@ -2131,7 +2128,7 @@ impl Billing {
             });
         }
 
-        self.with_view(true, |store, signer, collection, facts, _| {
+        self.with_view(true, |writer, collection, facts, _| {
             ensure!(
                 exists!(pattern!(facts, [{ input.project @ metadata::tag: KIND_PROJECT }])),
                 "unknown project {:X}",
@@ -2145,7 +2142,7 @@ impl Billing {
                     input.project
                 );
             }
-            store.commit(collection, signer, change)?;
+            writer.commit(collection, change)?;
             Ok(QuoteAdded {
                 quote: hex(quote_id.id),
                 project: hex(input.project),
@@ -2200,7 +2197,7 @@ impl Billing {
             metadata::supersedes*: input.supersedes.iter(),
         };
 
-        self.with_view(true, |store, signer, collection, facts, _| {
+        self.with_view(true, |writer, collection, facts, _| {
             ensure!(
                 exists!(pattern!(facts, [{ input.project @ metadata::tag: KIND_PROJECT }])),
                 "unknown project {:X}",
@@ -2230,7 +2227,7 @@ impl Billing {
                     input.project
                 );
             }
-            store.commit(collection, signer, change)?;
+            writer.commit(collection, change)?;
             Ok(TimeAdded {
                 time_entry: hex(tid.id),
                 project: hex(input.project),
@@ -2266,7 +2263,7 @@ impl Billing {
             "supply either include_fixed_quote_lines=true or explicit fixed_quote_lines, not both"
         );
 
-        self.with_view(true, |store, signer, collection, facts, reader| {
+        self.with_view(true, |writer, collection, facts, reader| {
             ensure!(
                 exists!(pattern!(facts, [{ input.project @ metadata::tag: KIND_PROJECT }])),
                 "unknown project {:X}",
@@ -2762,11 +2759,11 @@ impl Billing {
                 };
             }
 
-            store.commit(collection, signer, change)?;
+            writer.commit(collection, change)?;
 
             // Re-read from a fresh snapshot so the returned view is strictly projected
             // from committed pile facts (zero drift between write and read).
-            let fresh_snapshot = store.snapshot()?;
+            let fresh_snapshot = writer.store().snapshot()?;
             let fresh_facts = fresh_snapshot.collection(collection)?.view()?;
             let fresh_draft_map =
                 active_drafts_referencing_time(&fresh_facts, input.project, &BTreeSet::new());
@@ -2796,7 +2793,7 @@ impl Billing {
             "credit note reason must not be empty"
         );
 
-        self.with_view(true, |store, signer, collection, facts, reader| {
+        self.with_view(true, |writer, collection, facts, reader| {
             ensure!(
                 exists!(pattern!(facts, [{ input.project @ metadata::tag: KIND_PROJECT }])),
                 "unknown project {:X}",
@@ -3063,9 +3060,9 @@ impl Billing {
                 };
             }
 
-            store.commit(collection, signer, change)?;
+            writer.commit(collection, change)?;
 
-            let fresh_snapshot = store.snapshot()?;
+            let fresh_snapshot = writer.store().snapshot()?;
             let fresh_facts = fresh_snapshot.collection(collection)?.view()?;
             read_credit_note_view(
                 &fresh_facts,
@@ -3084,7 +3081,7 @@ impl Billing {
     /// Open-world conflicts or unavailable attachments on individual entities are
     /// reported in `diagnostics` without hiding unrelated readable records.
     pub fn project_summary(&self, project_id: Id) -> Result<ProjectSummary> {
-        self.with_view(false, |_, _, _, facts, reader| {
+        self.with_view(false, |_, _, facts, reader| {
             ensure!(
                 exists!(pattern!(facts, [{ project_id @ metadata::tag: KIND_PROJECT }])),
                 "unknown project {:X}",
@@ -3122,7 +3119,7 @@ impl Billing {
             None => None,
         };
 
-        self.with_view(false, |_, _, _, facts, reader| {
+        self.with_view(false, |_, _, facts, reader| {
             let mut pids: Vec<Id> = find!(
                 p: Id,
                 pattern!(facts, [{ ?p @ metadata::tag: KIND_PROJECT }])
@@ -3271,7 +3268,7 @@ impl Billing {
         document_id: Id,
         format: DocumentFormat,
     ) -> Result<RenderedDocument> {
-        self.with_view(false, |_, _, _, facts, reader| {
+        self.with_view(false, |_, _, facts, reader| {
             let is_quote = exists!(pattern!(facts, [{ document_id @ metadata::tag: KIND_QUOTE }]));
             let is_draft = exists!(pattern!(facts, [{ document_id @ metadata::tag: KIND_INVOICE_DRAFT }]));
             let is_credit = exists!(pattern!(facts, [{ document_id @ metadata::tag: KIND_CREDIT_NOTE_DRAFT }]));

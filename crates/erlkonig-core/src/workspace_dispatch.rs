@@ -552,10 +552,7 @@ impl Faculty for WorkspaceDispatch {
             let Some(bridge) = &self.local_import else {
                 return out.text(r#"{"status":"unavailable"}"#);
             };
-            owner.storage.with_store(|store, signer, runtime| {
-                owner.storage.open_collection_write(store, faculties::secrets::DEFAULT_SCOPE_ID,
-                    signer.verifying_key(), runtime).map(|_| ())
-            })?;
+            preflight_local_secrets_write(&owner.storage, true)?;
             // Storage lease is released for the entire file picker/passphrase
             // interaction. The owner and its workspace route remain frozen.
             let answer = bridge.request(ImportRequest {
@@ -623,17 +620,7 @@ impl Faculty for WorkspaceDispatch {
             // A read-only admission preflight on the same owner, before asking
             // for plaintext. Rechecked by native Secrets authoring at its write
             // boundary for either raw bytes or a structured item.
-            owner.storage.with_store(|store, signer, runtime| {
-                owner
-                    .storage
-                    .open_collection_write(
-                        store,
-                        faculties::secrets::DEFAULT_SCOPE_ID,
-                        signer.verifying_key(),
-                        runtime,
-                    )
-                    .map(|_| ())
-            })?;
+            preflight_local_secrets_write(&owner.storage, args.protected)?;
             let answer = bridge.request(EntryRequest {
                 workspace: format!("{:X}", owner.binding.id),
                 workspace_label: owner
@@ -767,17 +754,7 @@ impl Faculty for WorkspaceDispatch {
             let Some(bridge) = &self.secret_entry else {
                 return out.text(r#"{"status":"unavailable"}"#);
             };
-            owner.storage.with_store(|store, signer, runtime| {
-                owner
-                    .storage
-                    .open_collection_write(
-                        store,
-                        faculties::secrets::DEFAULT_SCOPE_ID,
-                        signer.verifying_key(),
-                        runtime,
-                    )
-                    .map(|_| ())
-            })?;
+            preflight_local_secrets_write(&owner.storage, args.protected)?;
             let secrets = faculties::secrets::Secrets::with_storage(owner.storage.clone());
             let by = match args.by.as_deref() {
                 Some(selector) => Some(secrets.resolve_person(selector)?),
@@ -1104,6 +1081,48 @@ impl<'de> Deserialize<'de> for SelectedArguments {
         }
         deserializer.deserialize_map(Selection)
     }
+}
+
+/// Read-only Secrets admission preflight before opening a local file picker or
+/// plaintext prompt. Writes zero bytes to the pile; the native Secrets write
+/// path rechecks admission again at its commit boundary.
+///
+/// On switched or typed-only keyed nodes, unprotected shared colony writes
+/// (`protected == false`) are refused before prompting for plaintext because
+/// the switched Secrets backend only accepts protected publication until
+/// successor vault minting lands.
+fn preflight_local_secrets_write(
+    storage: &faculties::storage::Storage,
+    protected: bool,
+) -> Result<()> {
+    use triblespace::core::repo::SnapshotSource;
+    let handle = storage
+        .collection_handle(faculties::secrets::DEFAULT_SCOPE_ID)?
+        .context("workspace collection role \"secrets\" is unconfigured")?;
+    storage.with_authored(|writer, runtime| {
+        let key = writer.key();
+        if !protected && !matches!(key, faculties::storage::NodeKey::Legacy(_)) {
+            bail!(
+                "unprotected shared Secrets writes are not available on a switched keyed node; \
+                 use protected local entry (`protected: true`) instead"
+            );
+        }
+        let node = key.id();
+        match &node {
+            faculties::storage::NodeId::Legacy(verifying) => {
+                let reader = faculties::storage::AcquiringReader::new(
+                    writer.store().snapshot()?,
+                    runtime.clone(),
+                );
+                faculties::collection_names::open_workspace_write_in(&reader, *verifying, handle)?;
+            }
+            faculties::storage::NodeId::Keyed { .. } => {
+                let snapshot = writer.store().snapshot()?;
+                faculties::collection_names::open_workspace_write_as(&snapshot, &node, handle)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

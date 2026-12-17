@@ -120,7 +120,8 @@ impl Bookkeeping {
             change += fragment;
             activities.push(hex(transaction_id));
         }
-        let result = self.with_view(true, |store, signer, collection, facts, snapshot| {
+        let result = self.with_view(true, |writer, collection, facts, snapshot| {
+            let node = writer.key().id();
             for (_, account_id) in &selected {
                 ensure!(
                     exists!(pattern!(facts, [{ account_id @ metadata::tag: KIND_ACCOUNT }])),
@@ -133,10 +134,10 @@ impl Bookkeeping {
                 .and_then(|r| r.get(&faculties::schemas::files::DEFAULT_SCOPE_ID))
                 .copied()
                 .context("Files collection role is unconfigured")?;
-            let files = open_workspace_write_in(snapshot, signer.verifying_key(), files_handle)?;
-            store.commit(files, signer, original)?;
+            let files = open_workspace_write_as(snapshot, &node, files_handle)?;
+            writer.commit(files, original)?;
             if !selected.is_empty() {
-                store.commit(collection, signer, change)?;
+                writer.commit(collection, change)?;
             }
             Ok(Imported {
                 file: hex(file),
@@ -157,7 +158,7 @@ impl Bookkeeping {
         actor: Id,
         apply: bool,
     ) -> Result<Vec<MigrationPlan>> {
-        self.with_view(apply, |store, signer, collection, facts, reader| {
+        self.with_view(apply, |writer, collection, facts, reader| {
             let mut change = Fragment::empty();
             let mut plans = Vec::new();
             for selection in selections {
@@ -204,7 +205,7 @@ impl Bookkeeping {
                 plans.push(MigrationPlan { legacy: hex(old), transaction: hex(target), evidence: hex(association_id),
                     original_claims: originals, projections, applied: apply });
             }
-            if apply && !selections.is_empty() { store.commit(collection, signer, change)?; }
+            if apply && !selections.is_empty() { writer.commit(collection, change)?; }
             Ok(plans)
         })
     }

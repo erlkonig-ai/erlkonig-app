@@ -29,7 +29,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use hifitime::Epoch;
 use num_rational::Ratio;
 use serde::Serialize;
-use triblespace::core::collection::{records::CollectionHandle, CollectionStoreExt};
+use triblespace::core::collection::records::CollectionHandle;
 use triblespace::core::inline::encodings::money::{Amount, Euro};
 use triblespace::core::inline::TryToInline;
 use triblespace::core::metadata;
@@ -38,7 +38,7 @@ use triblespace::core::repo::SnapshotSource;
 use triblespace::macros::id_hex;
 use triblespace::prelude::*;
 
-use crate::access::{load_signer, open_collection, open_pile_strict};
+use crate::access::{commit_as, load_node_key, open_collection_as, open_pile_strict_as};
 use crate::revolver::dossier::format_eur;
 use crate::revolver::{read_text, IntervalValue, TextHandle};
 
@@ -441,11 +441,11 @@ pub fn decide(
         Some(stamp) => stamp,
         None => now_stamp()?,
     };
-    let signer = load_signer(pile_path, key_path)?;
-    let mut pile = open_pile_strict(pile_path)?;
+    let node_key = load_node_key(pile_path, key_path)?;
+    let mut pile = open_pile_strict_as(pile_path, node_key.id().host())?;
     let outcome = (|| -> Result<DecisionReceipt> {
         let reader = pile.snapshot().context("freeze ERP pile observation")?;
-        let collection = open_collection(&reader, handle, &signer, true)?;
+        let collection = open_collection_as(&reader, handle, &node_key.id(), true)?;
         let current: TribleSet = reader
             .collection(collection)?
             .view()
@@ -575,7 +575,8 @@ pub fn decide(
             .expect("billing decision entity has one intrinsic root");
         fragment += decision;
 
-        pile.commit(collection, &signer, fragment)
+        drop(reader);
+        commit_as(&mut pile, collection, &node_key, fragment)
             .context("publish billing-lead decision")?;
 
         Ok(DecisionReceipt {
@@ -1202,7 +1203,9 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use crate::access::{initialize_collection, initialize_signer};
+    use crate::access::{
+        initialize_collection, initialize_signer, load_signer, open_collection, open_pile_strict,
+    };
     use crate::revolver::read_snapshot;
     use triblespace::core::id::genid;
 

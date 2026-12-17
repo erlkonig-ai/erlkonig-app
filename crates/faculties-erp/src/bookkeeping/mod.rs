@@ -12,13 +12,12 @@ pub use transactions::{AccountMapping, Migration, MigrationPlan, ObservationRevi
 
 use anybytes::{Bytes, View};
 use anyhow::{ensure, Context, Result};
-use ed25519_dalek::SigningKey;
-use faculties::collection_names::{open_workspace_read_in, open_workspace_write_in};
+use faculties::collection_names::{open_workspace_read_as, open_workspace_write_as};
 use faculties::schemas::compass::board;
-use faculties::storage::{FacultySnapshot, FacultyStore, Storage};
+use faculties::storage::{Authored, FacultySnapshot, Storage};
 use hifitime::{Duration, Epoch};
 use serde::Serialize;
-use triblespace::core::collection::{Collection, CollectionHandle, CollectionSnapshotExt, CollectionStoreExt};
+use triblespace::core::collection::{Collection, CollectionHandle, CollectionSnapshotExt};
 use triblespace::core::inline::encodings::money::{Amount, Currency, Euro, UsDollar};
 use triblespace::core::inline::TryToInline;
 use triblespace::core::metadata;
@@ -245,22 +244,22 @@ impl Bookkeeping {
         &self,
         write: bool,
         f: impl FnOnce(
-            &mut FacultyStore,
-            &SigningKey,
+            &mut Authored<'_>,
             Collection<blobencodings::SimpleArchive>,
             &TribleSet,
             &FacultySnapshot,
         ) -> Result<T>,
     ) -> Result<T> {
         let handle = self.handle()?; // Fail missing routes before key/pile access.
-        self.storage.with_store(|store, signer, _| {
-            let snapshot = store.snapshot()?;
-            let collection = open_workspace_read_in(&snapshot, signer.verifying_key(), handle)?;
+        self.storage.with_authored(|writer, _| {
+            let node = writer.key().id();
+            let snapshot = writer.store().snapshot()?;
+            let collection = open_workspace_read_as(&snapshot, &node, handle)?;
             if write {
-                open_workspace_write_in(&snapshot, signer.verifying_key(), handle)?;
+                open_workspace_write_as(&snapshot, &node, handle)?;
             }
             let facts = snapshot.collection(collection)?.view()?;
-            f(store, signer, collection, &facts, &snapshot)
+            f(writer, collection, &facts, &snapshot)
         })
     }
 
@@ -268,13 +267,17 @@ impl Bookkeeping {
     /// reference. Failure is post-publication; callers must not replay the
     /// entire ERP operation as though nothing was committed.
     fn ensure_files_after_commit(&self) -> Result<()> {
-        self.storage.with_store(|store, signer, runtime| {
-            let files = self.storage.open_collection_write(
-                store, faculties::schemas::files::DEFAULT_SCOPE_ID,
-                signer.verifying_key(), runtime,
+        self.storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let files = self.storage.open_collection_write_as(
+                writer.store(),
+                faculties::schemas::files::DEFAULT_SCOPE_ID,
+                &node,
+                runtime,
             )?;
-            drop(runtime.block_on(faculties::storage::ensure_downstream(store, files, signer))
-                .context("ERP original was committed, but ensuring Files views failed")?);
+            writer
+                .ensure_downstream(files)
+                .context("ERP original was committed, but ensuring Files views failed")?;
             Ok(())
         })
     }
@@ -285,8 +288,8 @@ impl Bookkeeping {
         let id = genid();
         let change =
             entity! { &id @ metadata::tag: KIND_ACCOUNT, metadata::name: label, board::by: actor };
-        self.with_view(true, |store, signer, collection, _, _| {
-            store.commit(collection, signer, change)?;
+        self.with_view(true, |writer, collection, _, _| {
+            writer.commit(collection, change)?;
             Ok(id.id)
         })
     }
@@ -413,7 +416,8 @@ impl Bookkeeping {
         let metadata_claim = observation.root().expect("metadata assertion has a root");
         change += observation;
         let wrote_original = original.is_some();
-        let result = self.with_view(true, |store, signer, collection, facts, snapshot| {
+        let result = self.with_view(true, |writer, collection, facts, snapshot| {
+            let node = writer.key().id();
             for previous in supersedes {
                 ensure!(exists!(pattern!(facts, [{ previous @ metadata::tag: KIND_INVOICE_METADATA, invoice: invoice_id }])), "superseded metadata claim is not for this invoice");
             }
@@ -424,11 +428,11 @@ impl Bookkeeping {
                 .copied()
                 .context("Files collection role is unconfigured")?;
             if let Some(original) = original {
-                let files = open_workspace_write_in(snapshot, signer.verifying_key(), files_handle)?;
-                store.commit(files, signer, original)?;
+                let files = open_workspace_write_as(snapshot, &node, files_handle)?;
+                writer.commit(files, original)?;
             } else {
                 use faculties::schemas::files::{file as file_schema, KIND_FILE, KIND_MEDIA_TYPE};
-                let files = open_workspace_read_in(snapshot, signer.verifying_key(), files_handle)?;
+                let files = open_workspace_read_as(snapshot, &node, files_handle)?;
                 let files_facts: TribleSet = snapshot.collection(files)?.view()?;
                 ensure!(exists!(pattern!(&files_facts, [
                     { file @ metadata::tag: KIND_FILE, file_schema::content: content,
@@ -439,7 +443,7 @@ impl Bookkeeping {
                     .context("read selected original RawBytes")?;
                 check_original_format(&bytes, media_type)?;
             }
-            store.commit(collection, signer, change)?;
+            writer.commit(collection, change)?;
             Ok(InvoiceAdded {
                 file: hex(file),
                 invoice: hex(invoice_id),
@@ -467,7 +471,7 @@ impl Bookkeeping {
             "purpose must be company or private"
         );
         ensure!(!note.trim().is_empty(), "classification needs a reason");
-        self.with_view(true, |store, signer, collection, facts, _| {
+        self.with_view(true, |writer, collection, facts, _| {
             ensure!(exists!(pattern!(facts, [{ subject @ metadata::tag: KIND_ACTIVITY }])) || exists!(pattern!(facts, [{ subject @ metadata::tag: KIND_AMEX_TRANSACTION }])) || exists!(pattern!(facts, [{ subject @ metadata::tag: KIND_INVOICE }])), "unknown activity or invoice");
             for previous in supersedes {
                 ensure!(exists!(pattern!(facts, [{ previous @ metadata::tag: KIND_PURPOSE, purpose_of: subject }])) || exists!(pattern!(facts, [
@@ -481,7 +485,7 @@ impl Bookkeeping {
             };
             let claim = change.root().expect("purpose claim has a root");
             change += entity! { ExclusiveId::force_ref(&claim) @ metadata::description: note };
-            store.commit(collection, signer, change)?;
+            writer.commit(collection, change)?;
             Ok(claim)
         })
     }
@@ -497,7 +501,7 @@ impl Bookkeeping {
         supersedes: &[Id],
     ) -> Result<Id> {
         ensure!(!note.trim().is_empty(), "match needs a reason");
-        self.with_view(true, |store, signer, collection, facts, _| {
+        self.with_view(true, |writer, collection, facts, _| {
             ensure!(exists!(pattern!(facts, [{ activity_id @ metadata::tag: KIND_ACTIVITY }])) || exists!(pattern!(facts, [{ activity_id @ metadata::tag: KIND_AMEX_TRANSACTION }])), "unknown card activity");
             ensure!(exists!(pattern!(facts, [{ invoice_id @ metadata::tag: KIND_INVOICE }])), "unknown invoice");
             for previous in supersedes {
@@ -512,7 +516,7 @@ impl Bookkeeping {
             };
             let claim = change.root().expect("match claim has a root");
             change += entity! { ExclusiveId::force_ref(&claim) @ metadata::description: note };
-            store.commit(collection, signer, change)?;
+            writer.commit(collection, change)?;
             Ok(claim)
         })
     }
@@ -526,7 +530,7 @@ impl Bookkeeping {
         let max: Date = (last, last)
             .try_to_inline()
             .map_err(|e| anyhow::anyhow!("encode month boundary: {e:?}"))?;
-        self.with_view(false, |_, _, _, facts, reader| {
+        self.with_view(false, |_, _, facts, reader| {
             let order = ObservationOrder::new(facts, metadata::supersedes.id());
             let accounts = find!(account_id: Id, pattern!(facts, [{ ?account_id @ metadata::tag: KIND_ACCOUNT }]))
                 .map(|id| Ok(AccountReview { id: hex(id), labels: text_values(facts, reader, id, &metadata::name)? }))
@@ -623,6 +627,7 @@ fn match_claims(facts: &TribleSet, reader: &FacultySnapshot, subject: Id) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
     use std::collections::BTreeMap;
     use std::fs;
     use tempfile::TempDir;
@@ -680,21 +685,21 @@ mod tests {
         }
         fn extend_files(&self, fragment: Fragment) {
             self.ops()
-                .with_view(false, |store, signer, _, _, snapshot| {
+                .with_view(false, |writer, _, _, snapshot| {
                     let handle = self.storage.collection_routes().unwrap()
                         [&faculties::schemas::files::DEFAULT_SCOPE_ID];
-                    let files = open_workspace_write_in(snapshot, signer.verifying_key(), handle)?;
-                    store.commit(files, signer, fragment)?;
+                    let files = open_workspace_write_as(snapshot, &writer.key().id(), handle)?;
+                    writer.commit(files, fragment)?;
                     Ok(())
                 })
                 .unwrap();
         }
         fn file_facts(&self) -> TribleSet {
             self.ops()
-                .with_view(false, |_, signer, _, _, snapshot| {
+                .with_view(false, |writer, _, _, snapshot| {
                     let handle = self.storage.collection_routes().unwrap()
                         [&faculties::schemas::files::DEFAULT_SCOPE_ID];
-                    let files = open_workspace_read_in(snapshot, signer.verifying_key(), handle)?;
+                    let files = open_workspace_read_as(snapshot, &writer.key().id(), handle)?;
                     Ok(snapshot.collection(files)?.view()?)
                 })
                 .unwrap()
@@ -880,8 +885,8 @@ mod tests {
             f.put_file(b"unrelated", "unrelated.csv", "text/csv");
         let old = genid(); // A random legacy ID must remain readable.
         let amount: Inline<Currency<Euro>> = amex::euros("7,05").unwrap().try_to_inline().unwrap();
-        ops.with_view(true, |store, signer, collection, _, _| {
-            store.commit(collection, signer, entity! { &old @ metadata::tag: KIND_ACTIVITY,
+        ops.with_view(true, |writer, collection, _, _| {
+            writer.commit(collection, entity! { &old @ metadata::tag: KIND_ACTIVITY,
                 account: account_id, source_bytes*: [content, unrelated_content], row_index*: [1_u64, 2_u64], source_file*: [file, unrelated_file],
                 provider_reference: "r1", payment::date: date("2026-09-01")?, payment::amount: amount })?;
             Ok(())
@@ -1060,8 +1065,8 @@ mod tests {
             .unwrap();
         let second_migrator = genid().id;
         let extra_association = genid();
-        ops.with_view(true, |store, signer, collection, _, _| {
-            store.commit(collection, signer, entity! { &extra_association @ legacy_activity: old.id, transaction: target, board::by: second_migrator })?;
+        ops.with_view(true, |writer, collection, _, _| {
+            writer.commit(collection, entity! { &extra_association @ legacy_activity: old.id, transaction: target, board::by: second_migrator })?;
             Ok(())
         }).unwrap();
         let review = ops.review(selected()).unwrap();
@@ -1102,10 +1107,9 @@ mod tests {
             .iter()
             .any(|p| p.original_claim == Some(hex(late_match2))));
         let old2 = genid();
-        ops.with_view(true, |store, signer, collection, _, _| {
-            store.commit(
+        ops.with_view(true, |writer, collection, _, _| {
+            writer.commit(
                 collection,
-                signer,
                 entity! { &old2 @ metadata::tag: KIND_ACTIVITY,
                 account: account_id, source_bytes: content, row_index: 1_u64,
                 payment::date: date("2026-09-01")?, payment::amount: amount },
@@ -1152,7 +1156,7 @@ mod tests {
             .iter()
             .any(|p| p.original_claim == Some(hex(second_original))));
         assert_eq!(review.invoices[0].matched_activities, [hex(target)]);
-        ops.with_view(false, |_, _, _, facts, _| {
+        ops.with_view(false, |_, _, facts, _| {
             assert!(exists!(
                 pattern!(facts, [{ a @ purpose_of: old.id, purpose: PRIVATE }])
             ));
@@ -1193,13 +1197,13 @@ mod tests {
             amex::euros("1,00").unwrap().try_to_inline().unwrap(),
             amex::euros("2,00").unwrap().try_to_inline().unwrap(),
         ];
-        ops.with_view(true, |store, signer, collection, _, _| {
+        ops.with_view(true, |writer, collection, _, _| {
             let change = entity! { &opaque @ metadata::tag: KIND_AMEX_TRANSACTION, account: account_id, provider_reference: "opaque" }
                 + entity! { &observation @ metadata::tag: KIND_AMEX_OBSERVATION, transaction: opaque.id,
                     payment::date*: [date("2026-09-01")?, date("2026-10-01")?],
                     payment::amount*: amounts, metadata::description: "Unrelated annotations remain permitted" }
                 + entity! { &claim @ metadata::tag: KIND_PURPOSE, purpose_of: opaque.id, purpose*: [COMPANY, PRIVATE], board::by*: [actor, other_actor] };
-            store.commit(collection, signer, change)?;
+            writer.commit(collection, change)?;
             Ok(())
         }).unwrap();
         let review = ops.review(selected()).unwrap();
@@ -1292,9 +1296,13 @@ mod tests {
         assert_eq!(aug.rows, 1);
         assert_ne!(sep.activities, aug.activities);
         let file = Id::from_hex(&sep.file).unwrap();
-        f.storage.with_store(|store, signer, _| {
-            let snapshot = store.snapshot()?;
-            let files = open_workspace_read_in(&snapshot, signer.verifying_key(), f.storage.collection_routes().unwrap()[&faculties::schemas::files::DEFAULT_SCOPE_ID])?;
+        f.storage.with_authored(|writer, _| {
+            let snapshot = writer.store().snapshot()?;
+            let files = open_workspace_read_as(
+                &snapshot,
+                &writer.key().id(),
+                f.storage.collection_routes().unwrap()[&faculties::schemas::files::DEFAULT_SCOPE_ID],
+            )?;
             let facts: TribleSet = snapshot.collection(files)?.view()?;
             for content in find!(content: Content, pattern!(&facts, [{ file @ faculties::schemas::files::file::content: ?content }])) {
                 let original: Bytes = BlobStoreGet::get(&snapshot, content)?;
@@ -1540,7 +1548,7 @@ mod tests {
         assert_eq!(current.invoices[0].matched_activities, [hex(activity_id)]);
         let corrected_id = Id::from_hex(&corrected.metadata_claim).unwrap();
         let eur_id = Id::from_hex(&eur.metadata_claim).unwrap();
-        ops.with_view(false, |_, _, _, facts, _| {
+        ops.with_view(false, |_, _, facts, _| {
             assert!(exists!(
                 pattern!(facts, [{ eur_id @ purchase::gross_total: old_total }])
             ));
@@ -1565,12 +1573,12 @@ mod tests {
             .unwrap()
             .try_to_inline()
             .unwrap();
-        ops.with_view(true, |store, signer, collection, _, _| {
+        ops.with_view(true, |writer, collection, _, _| {
             let change = entity! { ExclusiveId::force_ref(&corrected_id) @
                 unknown: "additive external fact", gross_total_usd: extra_usd,
                 purchase::gross_total: extra_eur,
             } + entity! { &unrelated @ metadata::tag: KIND_INVOICE_METADATA };
-            store.commit(collection, signer, change)?;
+            writer.commit(collection, change)?;
             Ok(())
         })
         .unwrap();
@@ -1678,14 +1686,18 @@ mod tests {
         );
         // Open-world annotations and unrelated incomplete records do not make
         // known records disappear or force a catalog validation failure.
-        f.storage.with_store(|store, signer, _| {
-            let snapshot = store.snapshot()?;
-            let collection = open_workspace_write_in(&snapshot, signer.verifying_key(), f.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID])?;
+        f.storage.with_authored(|writer, _| {
+            let snapshot = writer.store().snapshot()?;
+            let collection = open_workspace_write_as(
+                &snapshot,
+                &writer.key().id(),
+                f.storage.collection_routes().unwrap()[&DEFAULT_SCOPE_ID],
+            )?;
             let unrelated = genid();
             let absent: Text = Inline::new([0x55; 32]);
             let change = entity! { &unrelated @ metadata::tag: KIND_ACTIVITY, metadata::description: "Incomplete future shape" }
                 + entity! { ExclusiveId::force_ref(&activity_id) @ metadata::description: "Additive external annotation", payment::memo: absent };
-            store.commit(collection, signer, change)?;
+            writer.commit(collection, change)?;
             Ok(())
         }).unwrap();
         let open = ops.review(selected()).unwrap();
@@ -1884,7 +1896,7 @@ mod tests {
             f.file_facts(),
             "referencing Files must not author facts there"
         );
-        ops.with_view(false, |_, _, _, _, snapshot| {
+        ops.with_view(false, |_, _, _, snapshot| {
             let original: Bytes = BlobStoreGet::get(snapshot, content)?;
             assert_eq!(original.as_ref(), html);
             Ok(())
@@ -2307,5 +2319,154 @@ mod tests {
         ] {
             assert!(check_original_format(invalid.as_bytes(), "text/html").is_err());
         }
+    }
+
+    #[test]
+    fn typed_ml_dsa_44_bookkeeping_and_billing_sign_keyed_commits_and_refuse_outsider() {
+        use triblespace::core::collection::{
+            CollectionRead, CollectionRecord, CollectionRecordSelector,
+        };
+        use triblespace::core::repo::KeyedCommitRead;
+        use triblespace::core::signing::SCHEME_ML_DSA_44;
+        use triblespace::core::signing_key_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pile_path = dir.path().join("erp.pile");
+        fs::File::create(&pile_path).unwrap();
+        let owner_key = dir.path().join("self.key");
+        let outsider_key = dir.path().join("outsider.key");
+        let owner_signer = signing_key_file::init_typed(&owner_key, SCHEME_ML_DSA_44).unwrap();
+        let _outsider_signer =
+            signing_key_file::init_typed(&outsider_key, SCHEME_ML_DSA_44).unwrap();
+
+        let (erp_handle, files_handle) = {
+            let mut pile = triblespace::core::repo::pile::Pile::open_as_keyed(
+                &pile_path,
+                owner_signer.public_key().get_handle(),
+            )
+            .unwrap();
+            let erp = Storage::register_keyed_private_named(
+                &mut pile,
+                "erp",
+                &owner_signer.public_key(),
+            )
+            .unwrap();
+            let files = Storage::register_keyed_private_named(
+                &mut pile,
+                "files",
+                &owner_signer.public_key(),
+            )
+            .unwrap();
+            pile.close().unwrap();
+            (erp.handle(), files.handle())
+        };
+
+        let routes = BTreeMap::from([
+            (DEFAULT_SCOPE_ID, erp_handle),
+            (faculties::schemas::files::DEFAULT_SCOPE_ID, files_handle),
+        ]);
+        let make_storage = |key: &std::path::Path| {
+            Storage::shared_local(pile_path.clone(), Some(key.to_path_buf()))
+                .with_collections(routes.clone())
+        };
+
+        let storage = make_storage(&owner_key);
+        let ops = Bookkeeping::with_storage(storage.clone());
+        let billing = crate::billing::Billing::with_storage(storage.clone());
+        let actor = genid().id;
+
+        let account_id = ops.add_account("Typed Bank", actor).unwrap();
+        let invoice_added = ops
+            .add_invoice(
+                Bytes::from(b"%PDF-1.7\ntyped-ml-dsa-44".to_vec()),
+                "typed.pdf",
+                "02/09/2026",
+                "INV-TYPED-1",
+                "Typed Supplier",
+                "19,99",
+                "EUR",
+                actor,
+                &[],
+            )
+            .unwrap();
+        let project = billing
+            .add_project(crate::billing::NewProject {
+                title: "Typed Project".into(),
+                customer_label: "Typed Client".into(),
+                customer: None,
+                project_ref: Some("TP-1".into()),
+                description: None,
+                budget_eur: Some("1000.00".into()),
+                actor,
+            })
+            .unwrap();
+        storage.close().unwrap();
+
+        // Cold reopen verifies both Bookkeeping and Billing state plus strict ML-DSA-44 commit provenance.
+        let reopened = make_storage(&owner_key);
+        let review = Bookkeeping::with_storage(reopened.clone())
+            .review(selected())
+            .unwrap();
+        assert_eq!(review.accounts.len(), 1);
+        assert_eq!(review.accounts[0].id, hex(account_id));
+        assert_eq!(review.invoices.len(), 1);
+        assert_eq!(review.invoices[0].id, invoice_added.invoice);
+        let overview = crate::billing::Billing::with_storage(reopened.clone())
+            .list_projects(crate::billing::ProjectsFilter::default())
+            .unwrap();
+        assert_eq!(overview.projects.len(), 1);
+        assert_eq!(overview.projects[0].project, project.project);
+        reopened.close().unwrap();
+
+        let mut pile = crate::access::open_pile_strict_as(
+            &pile_path,
+            crate::access::load_node_key(&pile_path, Some(&owner_key))
+                .unwrap()
+                .id()
+                .host(),
+        )
+        .unwrap();
+        let snap = pile.snapshot().unwrap();
+        for h in [erp_handle, files_handle] {
+            let selection = [CollectionRecordSelector::Collection(h)]
+                .into_iter()
+                .collect();
+            assert!(
+                !snap
+                    .select_records(&selection)
+                    .unwrap()
+                    .into_iter()
+                    .any(|record| matches!(record, CollectionRecord::Commit(_))),
+                "expected zero legacy commits on keyed collection {:?}",
+                h.raw
+            );
+            let keyed = snap.keyed_commits(h).unwrap();
+            assert!(!keyed.is_empty(), "expected keyed commits on {:?}", h.raw);
+            for c in keyed {
+                c.verify(&snap).unwrap();
+                assert_eq!(c.public_key(), owner_signer.public_key().get_handle());
+            }
+        }
+        pile.close().unwrap();
+
+        // Outsider ML-DSA-44 key is refused on both Bookkeeping and Billing with zero bytes appended.
+        let before = fs::read(&pile_path).unwrap();
+        let outsider = make_storage(&outsider_key);
+        assert!(Bookkeeping::with_storage(outsider.clone())
+            .add_account("Should Fail", actor)
+            .is_err());
+        assert!(crate::billing::Billing::with_storage(outsider.clone())
+            .add_project(crate::billing::NewProject {
+                title: "Should Fail".into(),
+                customer_label: "Outsider".into(),
+                customer: None,
+                project_ref: None,
+                description: None,
+                budget_eur: None,
+                actor,
+            })
+            .is_err());
+        outsider.close().unwrap();
+        assert_eq!(fs::read(&pile_path).unwrap(), before);
     }
 }
