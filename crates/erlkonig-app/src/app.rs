@@ -1744,7 +1744,10 @@ mod tests {
             .unwrap()
             .finish()
             .unwrap();
-        for (index, invalid) in [(4, "not-an-id"), (6, "auto"), (8, "relative")] {
+        // A nonempty name is resolved only after opening the bound node.
+        assert!(fixture.start(&data, "unknown-name").err().unwrap().contains("unknown workspace name"));
+        fixture.start(&data, "GUI scratch").unwrap().finish().unwrap();
+        for (index, invalid) in [(4, "  "), (6, "auto"), (8, "relative")] {
             let mut args = fixture.arguments(&data, &fixture.workspace);
             args[index] = invalid.into();
             assert!(crate::gui_startup::GuiStartup::parse(&args).is_err());
