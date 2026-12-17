@@ -44,11 +44,17 @@ mind's observation within it. Both are nanoseconds. `drive_turn_ended_at_tai_ns`
 and `drive_turn_started_at_tai_ns` give the turn's wall-clock TAI publication
 end and `end - drive_turn_ns` start in nanoseconds (null when absent,
 conflicting, or at the 1970 clock-failure fallback). Each session also reports
-`returned_sample_count`, `truncated`, and `wall_coverage` over the returned
-samples, marking `known: false` on unstamped or backwards-clock streams and
-`tail_open: true` because published rows never prove idleness after the last
-sample. `turn_seconds` and `first_token_seconds` measure model calls in
-seconds. Missing or conflicting measurements appear as null.
+`returned_sample_count`, `truncated`, and `wall_coverage` computed over the
+valid stamped subset of those returned samples: `known` is true when at least
+one returned sample has a valid wall window and valid end timestamps are
+monotone non-decreasing (`first_started_at_tai_ns` and `last_ended_at_tai_ns`
+bound only that valid subset, while `unstamped_sample_count` reports omitted
+rows and `tail_open: true` notes that published rows never prove idleness after
+the last sample). `config_local_turns` returns `samples` newest-first
+(descending Drive coordinate); reverse to ascending order before passing rows
+to `drive::telemetry::inkling::measure_paired_interval_over`. `turn_seconds`
+and `first_token_seconds` measure model calls in seconds. Missing or
+conflicting measurements appear as null.
 
 For a reply that ended at its terminator or context limit, Mini records
 fresh prompt tokens, the previous reply's carried terminator (if any),
