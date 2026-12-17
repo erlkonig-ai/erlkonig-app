@@ -782,8 +782,10 @@ pub(super) fn run_binding(
         adapter: &adapter,
         proof,
     };
+    // Keep ownership through recovery, dispatch and any refusal. Reopening
+    // the lock after a refusal can lose authority to withdraw our own offer.
+    let mut owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
     {
-        let owner = OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)?;
         session.authorized()?;
         recover(
             &ledger,
@@ -843,8 +845,6 @@ pub(super) fn run_binding(
             },
         )?;
     }
-    // The native API acquires the same owner lock itself. A competing owner
-    // winning this handoff only causes OwnerBusy, never parallel dispatch.
     thread::scope(|scope| {
         let (pending, receiver) = mpsc::sync_channel(1);
         let authorized = || session.authorized();
@@ -872,7 +872,7 @@ pub(super) fn run_binding(
         });
         // Also cancel on unwinding, before the scoped thread is joined.
         let stop = StopDispatch(cancel.clone());
-        let outcome = delivery::run_claimed_owner(
+        let outcome = delivery::run_claimed_owner_locked(
             &orient,
             binding,
             &ledger,
@@ -885,7 +885,7 @@ pub(super) fn run_binding(
                     .trusted_habit_root
                     .map(triblespace::core::collection::records::CollectionHandle::new),
             },
-            &policy.owner_dir,
+            &mut owner,
             delivery::OwnerStop::Cancel(native_cancel),
         );
         drop(transport);
@@ -896,18 +896,13 @@ pub(super) fn run_binding(
             .join()
             .map_err(|_| anyhow::anyhow!("Codex dispatch worker panicked"))??;
         if let Some(id) = refused {
-            // The native owner has returned and released the owner lock.
-            let withdrawn =
-                OwnerLock::acquire(&policy.owner_dir, orient.pile_path(), binding.persona)
-                    .and_then(|owner| {
-                        withdraw_refused(
-                            &ledger,
-                            &owner,
-                            binding,
-                            id,
-                            session.proof.current.as_deref(),
-                        )
-                    });
+            let withdrawn = withdraw_refused(
+                &ledger,
+                &owner,
+                binding,
+                id,
+                session.proof.current.as_deref(),
+            );
             return refusal_outcome(id, withdrawn, outcome);
         }
         outcome.map(|_| ())
