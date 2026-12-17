@@ -60,7 +60,9 @@ impl Fixture {
         let mut guard = self.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
         let view = node.config().unwrap();
-        let revision = node.enable_workspace_erp(&view, original.id).unwrap();
+        let mut revised = original.clone();
+        let staging = node.add_private_role(&mut revised, "erp").unwrap();
+        let revision = node.publish_workspace(&view, &revised, staging).unwrap();
         node.config().unwrap().workspace(revision).unwrap().unwrap()
     }
 

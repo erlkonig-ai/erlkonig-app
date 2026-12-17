@@ -642,12 +642,19 @@ impl NodeStore {
         Ok(true)
     }
 
-    pub(crate) fn enable_workspace_erp(&mut self, expected: &ConfigView, revision: Id) -> Result<Id> {
-        let mut workspace = expected.workspace(revision)?
-            .context("workspace is no longer current; inspect its latest revision")?;
-        let role = faculties_erp::bookkeeping::DEFAULT_SCOPE_ID;
+    /// Prepare one fresh private root before draining the provisioned workspace.
+    /// The caller publishes its descriptor and the revised routes together.
+    pub(crate) fn add_private_role(
+        &self,
+        workspace: &mut Workspace,
+        name: &str,
+    ) -> Result<triblespace::core::repo::memoryrepo::MemoryStore> {
+        let (role, name) = crate::workspace::roles()
+            .into_iter()
+            .find(|(_, label)| *label == name)
+            .context("unknown faculty role; use config_list_collections")?;
         if workspace.routes.contains_key(&role) {
-            bail!("workspace already has an ERP route; inspect the current binding");
+            bail!("workspace already has a {name} route; inspect the current binding");
         }
         let mut staging = triblespace::core::repo::memoryrepo::MemoryStore::default();
         use triblespace::core::capability::policy;
@@ -658,21 +665,21 @@ impl NodeStore {
         let collection: Collection<blobencodings::SimpleArchive> = staging.register_collection(entity! {
             &descriptor_id @
             metadata::tag*: [descriptor::KIND_COLLECTION_DESCRIPTOR, workspace.anchor],
-            descriptor::collection_name: format!("{} · erp", workspace.label),
+            descriptor::collection_name: format!("{} · {name}", workspace.label),
             attrs::collection_role: role,
             policy::resource_policy*: faculties::collection_names::private_policy(self.signer.verifying_key()).fragment(),
             descriptor::collection_representation*: <blobencodings::SimpleArchive as MetaDescribe>::describe(),
         })?;
         let root = collection.handle();
         workspace.routes.insert(role, root);
-        self.publish_workspace(expected, &workspace, staging)
+        Ok(staging)
     }
 
     pub fn put_workspace(&mut self, expected: &ConfigView, value: &Workspace) -> Result<Id> {
         self.publish_workspace(expected, value, Default::default())
     }
 
-    fn publish_workspace(
+    pub(crate) fn publish_workspace(
         &mut self,
         expected: &ConfigView,
         value: &Workspace,

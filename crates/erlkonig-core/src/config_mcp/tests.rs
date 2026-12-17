@@ -2419,3 +2419,37 @@ fn local_turns_follow_the_workspace_run_and_only_its_linked_samples() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn edit_adds_one_fresh_private_rules_route_without_replacing_existing_routes() {
+    let owner = Fixture::new();
+    let source = owner.workspace(&owner.create("Colony"));
+    let role = faculties::schemas::rules::DEFAULT_SCOPE_ID;
+    let mut partial = source.clone();
+    let original = partial.routes.remove(&role).unwrap();
+    let id = {
+        let mut guard = owner.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let view = node.config().unwrap();
+        node.put_workspace(&view, &partial).unwrap()
+    };
+    let before = owner.inspect()["observation"].clone();
+    let proofs = owner.proofs();
+    let edit = |role: &str| json!({"workspace":format!("{id:X}"),"observation":before,"add_private_role":role});
+    assert!(owner.call("config_edit_workspace", edit("no-such-role")).is_err());
+    assert!(owner.call("config_edit_workspace", edit("goals")).is_err());
+    assert_eq!(owner.inspect()["observation"], before);
+    let response = owner.call("config_edit_workspace", edit("rules")).unwrap();
+    let mut changed = owner.workspace(&response["workspace"]);
+    assert_eq!(changed.anchor, source.anchor);
+    assert_eq!(changed.label, source.label);
+    let added = changed.routes.remove(&role).unwrap();
+    assert_ne!(added, original);
+    assert_eq!(changed.routes, partial.routes);
+    assert_eq!(proofs, owner.proofs());
+    assert!(owner.call("config_edit_workspace", edit("rules")).is_err());
+    let mut guard = owner.config.node.lock().unwrap();
+    let view = guard.as_mut().unwrap().config().unwrap();
+    assert!(view.workspace(id).unwrap().is_none());
+    assert!(crate::rule_evaluation::routed_roots(&view).unwrap().contains(&added));
+}

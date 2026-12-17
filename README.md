@@ -408,6 +408,10 @@ a bundle over those collections. Names are labels, never authority or an
 implicit selection. Discovery does not download data, grant access or scan
 every blob; unindexed descriptor-only roots are not yet discoverable.
 `config_edit_workspace` changes a bundle and returns its successor request ID.
+Use the optional `add_private_role` field with a missing role name such as
+`rules` to create one private collection and preserve the other routes.
+A complete `routes` replacement is a separate operation. Repoint clients
+that use the old revision ID, including any provisioned placement service.
 `config_remove_workspace` withdraws exactly one current revision, including an
 unavailable one, without deleting collection data or choosing a concurrent winner.
 
