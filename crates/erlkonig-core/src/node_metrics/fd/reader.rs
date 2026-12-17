@@ -3,7 +3,11 @@
 
 use super::*;
 use serde::Serialize;
-use triblespace::core::collection::{Collection, CollectionHandle, records};
+use triblespace::core::capability::{CapabilityResource, QuorumOutcome};
+use triblespace::core::collection::{
+    ACTION_READ, Collection, CollectionHandle, records, successor::decide_authenticated_peer,
+};
+use triblespace::core::repo::KeyedProofRead;
 use triblespace::core::repo::pile::PileSnapshot;
 
 const LIMIT: usize = 64;
@@ -93,20 +97,144 @@ fn metrics_descriptor(snapshot: &PileSnapshot, handle: CollectionHandle) -> Resu
     }])))
 }
 
+/// Explicit READ authorization check for `subject` on `collection`, kept
+/// separate from endpoint row filtering below. Legacy keys and keyed signing-key
+/// handles never cross or cast into each other.
+fn reader_is_admitted(
+    snapshot: &PileSnapshot,
+    collection: Collection<blobencodings::SimpleArchive>,
+    subject: faculties::storage::Author,
+) -> Result<bool> {
+    match subject {
+        faculties::storage::Author::Legacy(signer) => collection
+            .reader_is_admitted(snapshot, signer)
+            .map_err(Into::into),
+        faculties::storage::Author::Keyed(principal) => {
+            let proofs = snapshot
+                .keyed_proofs(CapabilityResource::from(collection.handle()))
+                .map_err(|_| anyhow::anyhow!("metrics READ evidence unavailable"))?;
+            match decide_authenticated_peer(
+                snapshot,
+                collection.handle(),
+                principal,
+                ACTION_READ,
+                &proofs,
+            ) {
+                QuorumOutcome::Met => Ok(true),
+                QuorumOutcome::Unmet => Ok(false),
+                QuorumOutcome::Undefined(_) => bail!("metrics READ evidence unavailable"),
+            }
+        }
+    }
+}
+
+/// Filter FD exhaustion events whose `subject` and `collector` both carry the
+/// exact inspected `endpoint` kind (`attrs::endpoint` for Legacy,
+/// `attrs::endpoint_key` for Keyed).
+fn matching_events(
+    facts: &TribleSet,
+    endpoint: faculties::storage::Author,
+) -> Vec<(Id, Id, u128)> {
+    match endpoint {
+        faculties::storage::Author::Legacy(signer) => find!(
+            (event: Id, session: Id, ordinal: u128),
+            pattern!(facts, [
+                { ?event @ metadata::tag: KIND_FD_EXHAUSTION,
+                    health_record::attrs::session: ?session, sequence: ?ordinal,
+                    telemetry::attrs::subject: _?subject },
+                { _?subject @ health_record::attrs::endpoint: signer,
+                    health_record::attrs::node: _?collector,
+                    telemetry::attrs::role: "fd-diagnostics" },
+                { _?collector @ health_record::attrs::endpoint: signer },
+            ])
+        )
+        .take(LIMIT + 1)
+        .collect(),
+        faculties::storage::Author::Keyed(principal) => find!(
+            (event: Id, session: Id, ordinal: u128),
+            pattern!(facts, [
+                { ?event @ metadata::tag: KIND_FD_EXHAUSTION,
+                    health_record::attrs::session: ?session, sequence: ?ordinal,
+                    telemetry::attrs::subject: _?subject },
+                { _?subject @ health_record::attrs::endpoint_key: principal,
+                    health_record::attrs::node: _?collector,
+                    telemetry::attrs::role: "fd-diagnostics" },
+                { _?collector @ health_record::attrs::endpoint_key: principal },
+            ])
+        )
+        .take(LIMIT + 1)
+        .collect(),
+    }
+}
+
+/// Filter FD capture-loss observations whose `subject` and `collector` both
+/// carry the exact inspected `endpoint` kind.
+fn matching_capture_losses(
+    facts: &TribleSet,
+    endpoint: faculties::storage::Author,
+) -> Vec<(Id, Id)> {
+    match endpoint {
+        faculties::storage::Author::Legacy(signer) => find!(
+            (loss: Id, session: Id),
+            pattern!(facts, [
+                { ?loss @ metadata::tag: KIND_FD_CAPTURE_LOSS,
+                    health_record::attrs::session: ?session,
+                    telemetry::attrs::subject: _?subject },
+                { _?subject @ health_record::attrs::endpoint: signer,
+                    health_record::attrs::node: _?collector,
+                    telemetry::attrs::role: "fd-diagnostics" },
+                { _?collector @ health_record::attrs::endpoint: signer },
+            ])
+        )
+        .take(LIMIT + 1)
+        .collect(),
+        faculties::storage::Author::Keyed(principal) => find!(
+            (loss: Id, session: Id),
+            pattern!(facts, [
+                { ?loss @ metadata::tag: KIND_FD_CAPTURE_LOSS,
+                    health_record::attrs::session: ?session,
+                    telemetry::attrs::subject: _?subject },
+                { _?subject @ health_record::attrs::endpoint_key: principal,
+                    health_record::attrs::node: _?collector,
+                    telemetry::attrs::role: "fd-diagnostics" },
+                { _?collector @ health_record::attrs::endpoint_key: principal },
+            ])
+        )
+        .take(LIMIT + 1)
+        .collect(),
+    }
+}
+
 pub(crate) fn inspect(
     snapshot: &PileSnapshot,
-    signer: VerifyingKey,
+    subject: faculties::storage::Author,
     selected: Option<CollectionHandle>,
 ) -> Result<Report> {
     let Some(handle) = selected else {
         let mut unavailable_descriptor_count = 0;
-        let candidates = snapshot.collections()
-            .map_err(|_| anyhow::anyhow!("collection metadata unavailable"))?;
+        let mut candidates: std::collections::BTreeSet<CollectionHandle> = snapshot
+            .collections()
+            .map_err(|_| anyhow::anyhow!("collection metadata unavailable"))?
+            .into_iter()
+            .collect();
+        candidates.extend(snapshot.keyed_commit_collections());
+        if let faculties::storage::Author::Keyed(principal) = subject {
+            if let Ok(key) = snapshot.get::<triblespace::core::blob::Blob<triblespace::core::signing::SigningPublicKey>, _>(principal) {
+                if let Ok(derived) = triblespace::core::collection::successor::keyed_private_handle(
+                    "erlkonig-metrics",
+                    &key,
+                ) {
+                    if snapshot.contains_blob(derived).unwrap_or(false) {
+                        candidates.insert(derived);
+                    }
+                }
+            }
+        }
         let collections = bounded(candidates.into_iter().filter_map(|handle| {
             let candidate = (|| -> Result<bool> {
                 if !metrics_descriptor(snapshot, handle)? { return Ok(false); }
-                Collection::<blobencodings::SimpleArchive>::open(snapshot, handle)?
-                    .reader_is_admitted(snapshot, signer).map_err(Into::into)
+                let collection = Collection::<blobencodings::SimpleArchive>::open(snapshot, handle)?;
+                reader_is_admitted(snapshot, collection, subject)
             })();
             match candidate {
                 Ok(true) => Some(hex::encode(handle.raw)),
@@ -121,7 +249,7 @@ pub(crate) fn inspect(
     }
     let collection = Collection::<blobencodings::SimpleArchive>::open(snapshot, handle)
         .map_err(|_| anyhow::anyhow!("metrics descriptor unavailable or unsupported"))?;
-    if !collection.reader_is_admitted(snapshot, signer)
+    if !reader_is_admitted(snapshot, collection, subject)
         .map_err(|_| anyhow::anyhow!("metrics READ evidence unavailable"))? {
         bail!("supplied node identity is not admitted to metrics READ");
     }
@@ -135,15 +263,7 @@ pub(crate) fn inspect(
         collection: hex::encode(handle.raw),
         selection: "at most 64 rows per list, query order; not latest or chronological; empty lists mean no understood facts",
         producer_contract: "maintenance handler after upstream unwinding; error site is not pressure owner; OS census has no subsystem ownership; MCP HTTP gauge counts only this endpoint's accepted stream wrappers, not listener/backlog/outbound sockets or requests; gauge and census are non-atomic, never subtract them; absent gauge is uninstrumented, not zero; best-effort 1s samples over 60 monotonic seconds; sampled high-water is not a peak; deferred publication; absent wall clock stays absent; incomplete census is a lower bound; capture losses are cumulative, not additive",
-        events: bounded(find!((event: Id, session: Id, ordinal: u128), pattern!(&facts, [
-            { ?event @ metadata::tag: KIND_FD_EXHAUSTION,
-                health_record::attrs::session: ?session, sequence: ?ordinal,
-                telemetry::attrs::subject: _?subject },
-            { _?subject @ health_record::attrs::endpoint: signer,
-                health_record::attrs::node: _?collector,
-                telemetry::attrs::role: "fd-diagnostics" },
-            { _?collector @ health_record::attrs::endpoint: signer },
-        ])).map(|(event, session, ordinal)| Event {
+        events: bounded(matching_events(&facts, subject).into_iter().map(|(event, session, ordinal)| Event {
             event: format!("{event:X}"), session: format!("{session:X}"), sequence: ordinal,
             codes: ["fd-limit-process", "fd-limit-system"].into_iter()
                 .filter(|code| exists!(pattern!(&facts, [{ event @ metadata::name: *code }])))
@@ -171,15 +291,7 @@ pub(crate) fn inspect(
                 { ?observation @ telemetry::attrs::subject: event },
             ])).map(|observation| census(&facts, observation))),
         })),
-        capture_losses: bounded(find!((loss: Id, session: Id), pattern!(&facts, [
-            { ?loss @ metadata::tag: KIND_FD_CAPTURE_LOSS,
-                health_record::attrs::session: ?session,
-                telemetry::attrs::subject: _?subject },
-            { _?subject @ health_record::attrs::endpoint: signer,
-                health_record::attrs::node: _?collector,
-                telemetry::attrs::role: "fd-diagnostics" },
-            { _?collector @ health_record::attrs::endpoint: signer },
-        ])).map(|(loss, session)| Loss {
+        capture_losses: bounded(matching_capture_losses(&facts, subject).into_iter().map(|(loss, session)| Loss {
             observation: format!("{loss:X}"), session: format!("{session:X}"),
             captures_dropped: bounded(find!(value: u128, pattern!(&facts, [{ loss @ captures_dropped: ?value }]))),
             queue_capacity: bounded(find!(value: u128, pattern!(&facts, [{ loss @ queue_capacity: ?value }]))),

@@ -304,3 +304,31 @@ fn service_events_do_not_change_sample_rates_or_configuration_observations() {
     assert_eq!(node.config().unwrap().observation().unwrap(), observation);
     node.close().unwrap();
 }
+
+#[test]
+fn switched_node_metrics_report_includes_keyed_collector_and_node_handle() {
+    use triblespace::core::signing_key_file::{self, LoadedKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = crate::paths::Layout::new(dir.path().join("data"));
+    std::fs::create_dir(&layout.dir).unwrap();
+    let _legacy = crate::init::prepare(&layout.bootstrap()).unwrap();
+    crate::node_keys::switched_fixture(&layout.default_key());
+    let LoadedKey::Typed(typed) = signing_key_file::load_any(&layout.default_key()).unwrap() else {
+        panic!("expected typed self.key");
+    };
+    let handle = typed.public_key().get_handle();
+
+    let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+    let mut sample = Sample::now(None, "native", "sync", genid().id, Duration::from_secs(5)).unwrap();
+    sample.received_bytes = Some(42);
+    node.append_metrics(&[sample]).unwrap();
+
+    let reports = node
+        .metrics(now_tai_ns().unwrap(), Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].report.node, handle.raw);
+    assert_eq!(reports[0].collectors, vec![handle.raw]);
+    node.close().unwrap();
+}
