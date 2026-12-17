@@ -778,9 +778,12 @@ fn migrate_pinned(fail: bool) -> Result<()> {
 
 #[test]
 fn peer_silence_rule_detects_outage_and_recovery_through_real_node_clock() -> Result<()> {
-    use faculties::schemas::swarm_health::DEFAULT_SCOPE_ID as SWARM_HEALTH;
+    use faculties::schemas::quota::PROVIDER_CLAUDE;
+    use faculties::schemas::swarm_health::{self as health_schema, DEFAULT_SCOPE_ID as SWARM_HEALTH};
     use triblespace::core::collection::CollectionStoreExt;
+    use triblespace::core::metadata;
     use triblespace::core::repo::StorageFlush;
+    use triblespace::macros::{find, pattern};
     use triblespace_net::health_record::{Component, Condition, Recorder, State};
 
     let dir = tempfile::tempdir()?;
@@ -790,11 +793,13 @@ fn peer_silence_rule_detects_outage_and_recovery_through_real_node_clock() -> Re
     let peer = peer_signer.verifying_key().to_inline();
     let retired_signer = SigningKey::from_bytes(&[88; 32]);
     let brief = format!("Watch peer silence. {}", dir.path().display());
+    let name = faculties::spawn::name_for(faculties::spawn::text_handle(&brief));
 
     let mut runtime = f.start()?;
     let spawn = connect(&f, &runtime)?;
+    quota(&spawn, PROVIDER_CLAUDE, 20.0)?;
 
-    let write_report = |signer_for_report: &SigningKey, at: hifitime::Epoch| -> Result<()> {
+    let write_report = |signer_for_report: &SigningKey, at: hifitime::Epoch| -> Result<Id> {
         let mut recorder = Recorder::new(signer_for_report.verifying_key());
         let mut frag = recorder.record(
             at,
@@ -806,6 +811,12 @@ fn peer_silence_rule_detects_outage_and_recovery_through_real_node_clock() -> Re
                 alert: false,
             }],
         )?;
+        let report_id = find!(
+            r: Id,
+            pattern!(frag.facts(), [{ ?r @ metadata::tag: &health_schema::KIND_REPORT }])
+        )
+        .next()
+        .context("health report id")?;
         frag += triblespace_net::health_record::vocabulary();
         spawn.storage().with_store(|store, signer, rt| {
             let root = spawn.storage().open_collection_write(
@@ -817,69 +828,48 @@ fn peer_silence_rule_detects_outage_and_recovery_through_real_node_clock() -> Re
             store.commit(root, signer, frag)?;
             store.flush()?;
             Ok(())
-        })
+        })?;
+        Ok(report_id)
     };
 
     // Unwatched historical peer must never trigger an alert.
-    write_report(&retired_signer, hifitime::Epoch::from_tai_seconds(10.0))?;
+    let _retired = write_report(&retired_signer, hifitime::Epoch::from_tai_seconds(10.0))?;
 
     faculties::rules::peer_silence::install(spawn.storage(), &brief, PUBLISHER, host, 2, &[peer])?;
 
-    // Publish one peer report and let the real node maintenance worker +
-    // Avalanche CollectionDriver CLOCK_ELAPSED + placement loop detect silence.
-    write_report(&peer_signer, faculties::clock::now()?)?;
-
-    let start = Instant::now();
-    let raised_ids = loop {
-        let out = sent(&spawn)?;
-        ensure!(out.len() <= 1, "duplicate silence demand before recovery");
-        if out.len() == 1 {
-            break out;
-        }
-        ensure!(
-            start.elapsed() < FIRST_IDLE_TIMEOUT,
-            "peer silence alert not raised after {FIRST_IDLE_TIMEOUT:?}, placement problem {:?}",
-            runtime.status().zooid_placement_problem
-        );
-        thread::sleep(Duration::from_millis(200));
-    };
-
+    // 1. Outage 1: publish r1 and verify actual settled listener presentation.
+    let r1 = write_report(&peer_signer, faculties::clock::now()?)?;
+    let run1 = presented(&f, &spawn, &name, r1)?;
     let status = scheduled::observed(|| {
         let s = faculties::rules::peer_silence::list(spawn.storage(), faculties::clock::now()?)?;
         Ok((s.silent.len() == 1 && s.silent[0].open_alert.is_some()).then_some(s))
     })?;
     assert_eq!(status.silent[0].peer, peer);
-    assert!(status.silent[0].open_alert.is_some());
+    assert_eq!(status.silent[0].report, r1);
     assert!(status.never_reported.is_empty());
+    assert_eq!(sent(&spawn)?.len(), 1);
 
-    // Use a 60 s threshold (> the observer's 30 s incomplete-read backoff) so
-    // the fresh report stays fresh even if placement polls before maintenance
-    // finishes attaching SWARM_HEALTH under parallel test load.
+    // 2. Recovery: raise threshold to 60 s (> 30 s incomplete-read backoff),
+    // publish fresh r2, and verify settled recovery presentation to the same listener.
     faculties::rules::peer_silence::install(spawn.storage(), &brief, PUBLISHER, host, 60, &[peer])?;
-    write_report(&peer_signer, faculties::clock::now()?)?;
-
-    let start_rec = Instant::now();
-    loop {
-        let out = sent(&spawn)?;
-        ensure!(out.len() <= 2, "duplicate recovery demand");
-        if out.len() == 2 {
-            assert!(out.is_superset(&raised_ids));
-            break;
-        }
-        ensure!(
-            start_rec.elapsed() < FIRST_IDLE_TIMEOUT,
-            "peer recovery message not sent after {FIRST_IDLE_TIMEOUT:?}, placement problem {:?}",
-            runtime.status().zooid_placement_problem
-        );
-        thread::sleep(Duration::from_millis(200));
-    }
-
+    let r2 = write_report(&peer_signer, faculties::clock::now()?)?;
+    let run2 = presented(&f, &spawn, &name, r2)?;
+    assert_eq!(run2, run1, "recovery should reach the same live listener run");
     let cleared = scheduled::observed(|| {
         let s = faculties::rules::peer_silence::list(spawn.storage(), faculties::clock::now()?)?;
         Ok(s.silent.is_empty().then_some(s))
     })?;
     assert!(cleared.installed);
     assert!(cleared.silent.is_empty());
+    assert_eq!(sent(&spawn)?.len(), 2);
+
+    // 3. Outage 2 (Pisib 27a098ea): restore 2 s threshold, publish r3, let r3
+    // go silent, and verify a second warning reaches the same listener.
+    faculties::rules::peer_silence::install(spawn.storage(), &brief, PUBLISHER, host, 2, &[peer])?;
+    let r3 = write_report(&peer_signer, faculties::clock::now()?)?;
+    let run3 = presented(&f, &spawn, &name, r3)?;
+    assert_eq!(run3, run1);
+    assert_eq!(sent(&spawn)?.len(), 3);
 
     drop(spawn);
     runtime.finish()?;
