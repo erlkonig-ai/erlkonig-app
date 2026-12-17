@@ -846,7 +846,7 @@ fn peer_silence_rule_detects_outage_and_recovery_through_real_node_clock() -> Re
 
     let status = scheduled::observed(|| {
         let s = faculties::rules::peer_silence::list(spawn.storage(), faculties::clock::now()?)?;
-        Ok((s.silent.len() == 1).then_some(s))
+        Ok((s.silent.len() == 1 && s.silent[0].open_alert.is_some()).then_some(s))
     })?;
     assert_eq!(status.silent[0].peer, peer);
     assert!(status.silent[0].open_alert.is_some());
