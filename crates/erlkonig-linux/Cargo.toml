@@ -24,3 +24,11 @@ pollster.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+anyhow.workspace = true
+ed25519-dalek.workspace = true
+faculties.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+triblespace.workspace = true
