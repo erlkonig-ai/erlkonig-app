@@ -775,3 +775,113 @@ fn migrate_pinned(fail: bool) -> Result<()> {
     runtime.finish()?;
     Ok(())
 }
+
+#[test]
+fn peer_silence_rule_detects_outage_and_recovery_through_real_node_clock() -> Result<()> {
+    use faculties::schemas::swarm_health::DEFAULT_SCOPE_ID as SWARM_HEALTH;
+    use triblespace::core::collection::CollectionStoreExt;
+    use triblespace::core::repo::StorageFlush;
+    use triblespace_net::health_record::{Component, Condition, Recorder, State};
+
+    let dir = tempfile::tempdir()?;
+    let f = fixture(dir.path())?;
+    let host = f.signer.verifying_key().to_inline();
+    let peer_signer = SigningKey::from_bytes(&[77; 32]);
+    let peer = peer_signer.verifying_key().to_inline();
+    let retired_signer = SigningKey::from_bytes(&[88; 32]);
+    let brief = format!("Watch peer silence. {}", dir.path().display());
+
+    let mut runtime = f.start()?;
+    let spawn = connect(&f, &runtime)?;
+
+    let write_report = |signer_for_report: &SigningKey, at: hifitime::Epoch| -> Result<()> {
+        let mut recorder = Recorder::new(signer_for_report.verifying_key());
+        let mut frag = recorder.record(
+            at,
+            [Condition {
+                component: Component::Host,
+                collection: None,
+                peer: None,
+                state: State::Current,
+                alert: false,
+            }],
+        )?;
+        frag += triblespace_net::health_record::vocabulary();
+        spawn.storage().with_store(|store, signer, rt| {
+            let root = spawn.storage().open_collection_write(
+                store,
+                SWARM_HEALTH,
+                signer.verifying_key(),
+                rt,
+            )?;
+            store.commit(root, signer, frag)?;
+            store.flush()?;
+            Ok(())
+        })
+    };
+
+    // Unwatched historical peer must never trigger an alert.
+    write_report(&retired_signer, hifitime::Epoch::from_tai_seconds(10.0))?;
+
+    faculties::rules::peer_silence::install(spawn.storage(), &brief, PUBLISHER, host, 2, &[peer])?;
+
+    // Publish one peer report and let the real node maintenance worker +
+    // Avalanche CollectionDriver CLOCK_ELAPSED + placement loop detect silence.
+    write_report(&peer_signer, faculties::clock::now()?)?;
+
+    let start = Instant::now();
+    let raised_ids = loop {
+        let out = sent(&spawn)?;
+        ensure!(out.len() <= 1, "duplicate silence demand before recovery");
+        if out.len() == 1 {
+            break out;
+        }
+        ensure!(
+            start.elapsed() < FIRST_IDLE_TIMEOUT,
+            "peer silence alert not raised after {FIRST_IDLE_TIMEOUT:?}, placement problem {:?}",
+            runtime.status().zooid_placement_problem
+        );
+        thread::sleep(Duration::from_millis(200));
+    };
+
+    let status = scheduled::observed(|| {
+        let s = faculties::rules::peer_silence::list(spawn.storage(), faculties::clock::now()?)?;
+        Ok((s.silent.len() == 1).then_some(s))
+    })?;
+    assert_eq!(status.silent[0].peer, peer);
+    assert!(status.silent[0].open_alert.is_some());
+    assert!(status.never_reported.is_empty());
+
+    // Use a 60 s threshold (> the observer's 30 s incomplete-read backoff) so
+    // the fresh report stays fresh even if placement polls before maintenance
+    // finishes attaching SWARM_HEALTH under parallel test load.
+    faculties::rules::peer_silence::install(spawn.storage(), &brief, PUBLISHER, host, 60, &[peer])?;
+    write_report(&peer_signer, faculties::clock::now()?)?;
+
+    let start_rec = Instant::now();
+    loop {
+        let out = sent(&spawn)?;
+        ensure!(out.len() <= 2, "duplicate recovery demand");
+        if out.len() == 2 {
+            assert!(out.is_superset(&raised_ids));
+            break;
+        }
+        ensure!(
+            start_rec.elapsed() < FIRST_IDLE_TIMEOUT,
+            "peer recovery message not sent after {FIRST_IDLE_TIMEOUT:?}, placement problem {:?}",
+            runtime.status().zooid_placement_problem
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    let cleared = scheduled::observed(|| {
+        let s = faculties::rules::peer_silence::list(spawn.storage(), faculties::clock::now()?)?;
+        Ok(s.silent.is_empty().then_some(s))
+    })?;
+    assert!(cleared.installed);
+    assert!(cleared.silent.is_empty());
+
+    drop(spawn);
+    runtime.finish()?;
+    Ok(())
+}

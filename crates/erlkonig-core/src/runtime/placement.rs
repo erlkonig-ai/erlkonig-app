@@ -515,6 +515,12 @@ pub(super) fn run(
         let mut idle = spawn.storage().collection_routes()
             .filter(|routes| routes.contains_key(&faculties::schemas::rules::DEFAULT_SCOPE_ID))
             .map(|_| faculties::rules::idle::Observer::default());
+        let mut peer_silence = spawn.storage().collection_routes()
+            .filter(|routes| {
+                routes.contains_key(&faculties::schemas::rules::DEFAULT_SCOPE_ID)
+                    && routes.contains_key(&faculties::schemas::swarm_health::DEFAULT_SCOPE_ID)
+            })
+            .map(|_| faculties::rules::peer_silence::Observer::default());
         let mut last_problem = None;
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops);
@@ -693,9 +699,13 @@ pub(super) fn run(
                     let error = anyhow::Error::new(ProvisionLost(error));
                     return Err(error);
                 }
-                // Reuse the placement clock, including while Goals is quiet.
+                // Reuse the placement clock, including while Goals or Health is quiet.
                 // A failed observation must not suspend unrelated placement.
                 let idle_result = idle.as_mut().map_or(Ok(()), |observer| {
+                    let now = faculties::clock::now()?;
+                    observer.observe(&spawn, signer.to_inline(), now)
+                });
+                let peer_silence_result = peer_silence.as_mut().map_or(Ok(()), |observer| {
                     let now = faculties::clock::now()?;
                     observer.observe(&spawn, signer.to_inline(), now)
                 });
@@ -711,7 +721,16 @@ pub(super) fn run(
                     #[cfg(feature = "embedded-drive")]
                     &mut residents,
                 )?;
-                idle_result.context("observing quiet goals")
+                match (
+                    idle_result.context("observing quiet goals"),
+                    peer_silence_result.context("observing peer silence"),
+                ) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                    (Err(idle_err), Err(peer_err)) => {
+                        Err(anyhow::anyhow!("{idle_err:#}; {peer_err:#}"))
+                    }
+                }
             })();
             let (problem, provision_lost) = match outcome {
                 Ok(()) => (None, false),

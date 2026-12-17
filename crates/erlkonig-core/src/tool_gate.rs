@@ -138,6 +138,7 @@ pub fn is_effectful_tool(name: &str) -> bool {
             | "teams_attachment_get"
             | "teams_context_show"
             | "rules_idle_list"
+            | "rules_peer_silence_list"
             | "rules_view_list"
             | "rules_view_show"
             | "rules_view_run"
@@ -1322,6 +1323,7 @@ mod tests {
             "secrets_list",
             "secrets_item_inspect",
             "rules_idle_list",
+            "rules_peer_silence_list",
             "rules_view_run",
             "code_structure",
         ] {
@@ -1339,6 +1341,7 @@ mod tests {
             "zooid_spawn",
             "goals_add",
             "rules_idle_install",
+            "rules_peer_silence_install",
             "rules_view_publish",
             "brand_new_unknown_mutator",
         ] {
