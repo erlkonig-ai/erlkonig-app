@@ -2460,10 +2460,13 @@ fn local_turns_marks_unknown_wall_coverage_on_sentinel_or_backwards_clock() -> R
     let f = Fixture::new();
     let s_sentinel = genid().id;
     let s_backwards = genid().id;
+    let s_mixed = genid().id;
     let run_sentinel = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: s_sentinel };
     let id_sentinel = run_sentinel.root().unwrap();
     let run_backwards = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: s_backwards };
     let id_backwards = run_backwards.root().unwrap();
+    let run_mixed = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: s_mixed };
+    let id_mixed = run_mixed.root().unwrap();
     let t_sentinel = hifitime::Epoch::from_gregorian_utc(1970, 1, 1, 0, 0, 0, 0);
     let t_later = hifitime::Epoch::from_gregorian_utc(2026, 12, 17, 1, 10, 20, 0);
     let t_earlier = hifitime::Epoch::from_gregorian_utc(2026, 12, 17, 1, 10, 10, 0);
@@ -2474,6 +2477,7 @@ fn local_turns_marks_unknown_wall_coverage_on_sentinel_or_backwards_clock() -> R
         let runs = node.pile.collection("spawn", policy.clone())?;
         node.pile.commit(runs, &node.signer, run_sentinel)?;
         node.pile.commit(runs, &node.signer, run_backwards)?;
+        node.pile.commit(runs, &node.signer, run_mixed)?;
         let telemetry = node.pile.collection(TURN_COLLECTION_NAME, policy)?;
         let sample = || {
             entity! {
@@ -2498,6 +2502,17 @@ fn local_turns_marks_unknown_wall_coverage_on_sentinel_or_backwards_clock() -> R
         turns += entity! {
             metadata::tag: turn::kind_turn, metadata::created_at: at_lo,
             session::in_session: s_backwards, turn::turn_coord: 1u64,
+            turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
+        };
+        // Mixed pair (Astra 8be953ee): valid row at coord 0 followed by 1970 sentinel at coord 1.
+        turns += entity! {
+            metadata::tag: turn::kind_turn, metadata::created_at: at_lo,
+            session::in_session: s_mixed, turn::turn_coord: 0u64,
+            turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
+        };
+        turns += entity! {
+            metadata::tag: turn::kind_turn, metadata::created_at: at_sent,
+            session::in_session: s_mixed, turn::turn_coord: 1u64,
             turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
         };
         node.pile.commit(telemetry, &node.signer, turns)?;
@@ -2531,6 +2546,28 @@ fn local_turns_marks_unknown_wall_coverage_on_sentinel_or_backwards_clock() -> R
     assert_eq!(row_b["wall_coverage"]["tail_open"], true);
     assert!(row_b["wall_coverage"]["first_started_at_tai_ns"].is_null());
     assert!(row_b["wall_coverage"]["last_ended_at_tai_ns"].is_null());
+
+    // Mixed pair: newest-first ordering (coord 1 sentinel first, coord 0 valid second),
+    // wall_coverage bounds cover only the valid stamped subset (stamped=1, unstamped=1).
+    let res_m = f.call(
+        "config_local_turns",
+        json!({"workspace": format!("{workspace:X}"), "run": format!("{id_mixed:X}")}),
+    )?;
+    let row_m = &res_m["sessions"][0];
+    let lo_end = t_earlier.to_tai_duration().total_nanoseconds() as i64;
+    assert_eq!(row_m["samples"][0]["coord"], 1);
+    assert!(row_m["samples"][0]["drive_turn_ended_at_tai_ns"].is_null());
+    assert_eq!(row_m["samples"][1]["coord"], 0);
+    assert_eq!(row_m["samples"][1]["drive_turn_ended_at_tai_ns"], lo_end);
+    assert_eq!(row_m["wall_coverage"]["known"], true);
+    assert_eq!(row_m["wall_coverage"]["clock_monotone"], true);
+    assert_eq!(row_m["wall_coverage"]["stamped_sample_count"], 1);
+    assert_eq!(row_m["wall_coverage"]["unstamped_sample_count"], 1);
+    assert_eq!(
+        row_m["wall_coverage"]["first_started_at_tai_ns"],
+        lo_end - 1_000_000_000
+    );
+    assert_eq!(row_m["wall_coverage"]["last_ended_at_tai_ns"], lo_end);
     Ok(())
 }
 
