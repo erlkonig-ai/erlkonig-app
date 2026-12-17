@@ -31,7 +31,12 @@ fn start_synthetic_owner() -> (tempfile::TempDir, PathBuf, Runtime, String) {
 
     let bootstrap = Bootstrap::new(&node);
     let signer = init::prepare(&bootstrap).unwrap();
-    let public = hex::encode(signer.verifying_key().to_bytes());
+    let public: String = signer
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let mut store = NodeStore::open(&bootstrap.pile, signer).unwrap();
     let view = store.config().unwrap();
     store
