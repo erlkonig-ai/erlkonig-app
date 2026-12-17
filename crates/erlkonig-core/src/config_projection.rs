@@ -399,6 +399,76 @@ fn handle_of(fragment: &Fragment) -> CollectionHandle {
     IntoBlob::<blobencodings::SimpleArchive>::to_blob(fragment.facts().clone()).get_handle()
 }
 
+/// Load a frozen projection manifest JSON file.
+pub fn load_manifest(path: &Path) -> Result<Manifest> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+}
+
+/// Verify a loaded switched writer against a frozen projection manifest's
+/// `legacy_public` (P_old) and `typed_handle` (H). Names expected and found
+/// identities on mismatch; opens no pile.
+pub fn verify_manifest_identity<'a>(
+    manifest: &Manifest,
+    writer: &'a NodeWriter,
+) -> Result<&'a KeyedWriter> {
+    let Some(keyed) = writer.keyed() else {
+        bail!(
+            "the manifest expects switched key H {}, but the node has not switched from legacy P_old {}: refused, nothing was read",
+            manifest.typed_handle,
+            hex::encode(writer.place().to_bytes())
+        );
+    };
+    let actual_place = hex::encode(writer.place().to_bytes());
+    if manifest.legacy_public != actual_place {
+        bail!(
+            "the manifest names P_old {}, the retained key is {}: refused, nothing was read",
+            manifest.legacy_public,
+            actual_place
+        );
+    }
+    let actual_handle = hex::encode(keyed.handle().raw);
+    if manifest.typed_handle != actual_handle {
+        bail!(
+            "the manifest names H {}, the typed self.key is {}: refused, nothing was read",
+            manifest.typed_handle,
+            actual_handle
+        );
+    }
+    Ok(keyed)
+}
+
+/// Verify that `writer`'s keyed configuration already carries explicit
+/// `NODE_SETTINGS` with both `sync_enabled == false` and
+/// `maintenance_enabled == false`, using a read-only snapshot so nothing is
+/// opened writable or registered if the check fails.
+pub fn verify_paused_keyed_settings(pile: &Path, writer: &NodeWriter) -> Result<()> {
+    let keyed = writer
+        .keyed()
+        .context("cutover hold requires a switched keyed writer")?;
+    let snapshot = read_only_snapshot_as(pile, writer.host())?;
+    let keyed_config = selection::keyed_config_handle(keyed.public_key())
+        .map_err(|error| anyhow!("keyed configuration: {error}"))?;
+    let Some(view) = view_at(&snapshot, keyed_config)? else {
+        bail!("keyed configuration is not resident; project paused settings (C6) before C7 startup");
+    };
+    let facts = view.facts()?;
+    if !exists!(pattern!(&facts, [{ _?state @ config::anchor: attrs::NODE_SETTINGS }])) {
+        bail!(
+            "keyed configuration has no explicit node settings (would default to sync on); project sync=off, maintenance=off before C7 startup"
+        );
+    }
+    let settings = view.settings()?;
+    if settings.sync_enabled || settings.maintenance_enabled {
+        bail!(
+            "cutover hold requires explicit sync_enabled=false and maintenance_enabled=false in keyed config (found sync={}, maintenance={})",
+            settings.sync_enabled,
+            settings.maintenance_enabled
+        );
+    }
+    Ok(())
+}
+
 /// Read, validate and plan. Opens the pile read-only; writes nothing.
 pub fn plan(
     pile: &Path,
@@ -409,20 +479,15 @@ pub fn plan(
     mint: bool,
 ) -> Result<Plan> {
     let mut stops = Vec::new();
-    if manifest.legacy_public != hex::encode(place.to_bytes()) {
+    let writer = NodeWriter::Keyed(keyed.clone());
+    if writer.place() != place {
         bail!(
-            "the manifest names P_old {}, the retained key is {}: refused, nothing was read",
-            manifest.legacy_public,
+            "retained key {} disagrees with supplied place {}: refused, nothing was read",
+            hex::encode(writer.place().to_bytes()),
             hex::encode(place.to_bytes())
         );
     }
-    if manifest.typed_handle != hex::encode(keyed.handle().raw) {
-        bail!(
-            "the manifest names H {}, the typed self.key is {}: refused, nothing was read",
-            manifest.typed_handle,
-            hex::encode(keyed.handle().raw)
-        );
-    }
+    verify_manifest_identity(manifest, &writer)?;
     let host = faculties::storage::Host::Switched {
         place,
         handle: keyed.handle(),
@@ -1811,7 +1876,13 @@ pub const USAGE: &str =
   Projects a switched node's legacy configuration into its keyed configuration
   (cutover C6: the owner and every writer stopped, sync off). Dry run unless
   --apply. --mint also registers the successor descriptors the manifest
-  describes. Refused on an unswitched or interrupted key layout.";
+  describes. Refused on an unswitched or interrupted key layout.
+
+erlkonig cutover serve-held --data-dir ABSOLUTE_APP_DIR --manifest FILE
+  Starts a cutover-only C7 owner: verifies P_old and H against the frozen
+  manifest and requires explicit sync=off, maintenance=off in H's keyed config
+  before touching the pile (without placement or ordinary writers). Release
+  sync through ordinary config_set_settings on the running owner.";
 
 /// `erlkonig cutover ...`: returns whether the run passed.
 pub fn command(args: &[OsString]) -> Result<bool> {
@@ -1824,43 +1895,128 @@ pub fn command(args: &[OsString]) -> Result<bool> {
             println!("{USAGE}");
             return Ok(true);
         }
-        ["project-config", ..] => {}
+        ["project-config", ..] => {
+            let mut data_dir = None;
+            let mut manifest = None;
+            let (mut mint, mut apply_it) = (false, false);
+            let mut rest = words[1..].iter();
+            while let Some(word) = rest.next() {
+                match *word {
+                    "--mint" if !mint => mint = true,
+                    "--apply" if !apply_it => apply_it = true,
+                    "--data-dir" if data_dir.is_none() => {
+                        data_dir = Some(PathBuf::from(
+                            rest.next().context("--data-dir needs a value")?,
+                        ))
+                    }
+                    "--manifest" if manifest.is_none() => {
+                        manifest = Some(PathBuf::from(
+                            rest.next().context("--manifest needs a value")?,
+                        ))
+                    }
+                    other => bail!("unexpected or repeated argument {other:?}\n{USAGE}"),
+                }
+            }
+            let data_dir = data_dir.context("--data-dir is required")?;
+            if !data_dir.is_absolute() {
+                bail!("--data-dir must be an absolute path");
+            }
+            let manifest_path = manifest.context("--manifest is required")?;
+            let manifest = load_manifest(&manifest_path)?;
+            let (report, passed) = run_in(&data_dir, &manifest, mint, apply_it)?;
+            print!("{report}");
+            Ok(passed)
+        }
+        ["serve-held", ..] => {
+            let mut data_dir = None;
+            let mut manifest = None;
+            let mut rest = words[1..].iter();
+            while let Some(word) = rest.next() {
+                match *word {
+                    "--data-dir" if data_dir.is_none() => {
+                        data_dir = Some(PathBuf::from(
+                            rest.next().context("--data-dir needs a value")?,
+                        ))
+                    }
+                    "--manifest" if manifest.is_none() => {
+                        manifest = Some(PathBuf::from(
+                            rest.next().context("--manifest needs a value")?,
+                        ))
+                    }
+                    other => bail!("unexpected or repeated argument {other:?}\n{USAGE}"),
+                }
+            }
+            let data_dir = data_dir.context("--data-dir is required")?;
+            if !data_dir.is_absolute() {
+                bail!("--data-dir must be an absolute path");
+            }
+            let manifest_path = manifest.context("--manifest is required")?;
+            serve_held(&data_dir, &manifest_path)?;
+            Ok(true)
+        }
         _ => bail!("unknown cutover command\n{USAGE}"),
     }
-    let mut data_dir = None;
-    let mut manifest = None;
-    let (mut mint, mut apply_it) = (false, false);
-    let mut rest = words[1..].iter();
-    while let Some(word) = rest.next() {
-        match *word {
-            "--mint" if !mint => mint = true,
-            "--apply" if !apply_it => apply_it = true,
-            "--data-dir" if data_dir.is_none() => {
-                data_dir = Some(PathBuf::from(
-                    rest.next().context("--data-dir needs a value")?,
-                ))
+}
+
+mod hold_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn request(_: libc::c_int) {
+        REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn requested() -> bool {
+        REQUESTED.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn install() -> std::io::Result<()> {
+        REQUESTED.store(false, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        let signals = [libc::SIGINT, libc::SIGTERM, libc::SIGUSR1];
+        #[cfg(not(target_os = "linux"))]
+        let signals = [libc::SIGINT, libc::SIGTERM];
+        for signal in signals {
+            // SAFETY: foreground cutover process owns these dispositions until exit;
+            // handler writes only to a static lock-free flag.
+            let prev = unsafe { libc::signal(signal, request as *const () as libc::sighandler_t) };
+            if prev == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
             }
-            "--manifest" if manifest.is_none() => {
-                manifest = Some(PathBuf::from(
-                    rest.next().context("--manifest needs a value")?,
-                ))
-            }
-            other => bail!("unexpected or repeated argument {other:?}\n{USAGE}"),
         }
+        Ok(())
     }
-    let data_dir = data_dir.context("--data-dir is required")?;
-    if !data_dir.is_absolute() {
-        bail!("--data-dir must be an absolute path");
+}
+
+fn serve_held(data_dir: &Path, manifest_path: &Path) -> Result<()> {
+    use std::io::Write as _;
+    hold_signal::install()?;
+    let layout = crate::paths::Layout::application(data_dir)?;
+    let control = crate::pile_upgrade::StartupControl::new(false)
+        .with_cutover_hold(manifest_path.to_path_buf());
+    let mut runtime = crate::runtime::Runtime::start_controlled(&layout, &control)?;
+    let status = runtime.status();
+    println!(
+        "node_id={} mcp_url={} services={:?}",
+        status.node_id.as_deref().unwrap_or(""),
+        status.mcp_url.as_deref().unwrap_or(""),
+        status.node.services,
+    );
+    let _ = std::io::stdout().flush();
+    while !hold_signal::requested() {
+        if let Some(prompt) = runtime.take_secret_prompt() {
+            prompt.answer(crate::secret_entry::EntryAnswer::Unavailable);
+        }
+        if let Some(prompt) = runtime.take_import_prompt() {
+            prompt.answer(crate::local_import::ImportAnswer::Unavailable);
+        }
+        if let Some(prompt) = runtime.take_protected_prompt() {
+            prompt.answer(crate::protected_access::unavailable());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let manifest_path = manifest.context("--manifest is required")?;
-    let manifest: Manifest = serde_json::from_slice(
-        &std::fs::read(&manifest_path)
-            .with_context(|| format!("read {}", manifest_path.display()))?,
-    )
-    .with_context(|| format!("parse {}", manifest_path.display()))?;
-    let (report, passed) = run_in(&data_dir, &manifest, mint, apply_it)?;
-    print!("{report}");
-    Ok(passed)
+    runtime.finish()
 }
 
 /// [`project`] for the node an app data directory selects, holding its

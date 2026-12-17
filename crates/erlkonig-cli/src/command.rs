@@ -16,6 +16,10 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
   erlkonig cutover project-config --data-dir ABSOLUTE_PATH --manifest FILE [--mint] [--apply]
       The /38 cutover (C6) on a stopped, switched node: project its legacy
       configuration into its keyed configuration. Dry run unless --apply.
+  erlkonig cutover serve-held --data-dir ABSOLUTE_PATH --manifest FILE
+      The /38 cutover (C7) held owner: verify P_old and H against the frozen
+      manifest and require sync=off, maintenance=off in keyed config before
+      touching the pile; release via ordinary config_set_settings.
   erlkonig serve [--data-dir ABSOLUTE_PATH]
       [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
        [--local-mind ABSOLUTE_JSON_PATH]]

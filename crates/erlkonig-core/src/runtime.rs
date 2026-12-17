@@ -222,11 +222,48 @@ impl Runtime {
         let lock = lease(&layout.lock()).context(
             "another Erlkonig owner is using this data directory; stop it before starting this app",
         )?;
+        let cutover_hold = control.cutover_hold();
+        if cutover_hold.is_some() {
+            let has_local_mind = {
+                #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+                {
+                    control.local_mind.is_some()
+                }
+                #[cfg(not(all(feature = "embedded-mini", target_os = "linux")))]
+                {
+                    false
+                }
+            };
+            if control.placement_executor().is_some()
+                || has_local_mind
+                || control.discord_live().is_some()
+                || control.wemm_upkeep().is_some()
+            {
+                bail!("cutover hold cannot run with placement, local mind, discord live, or wemm upkeep");
+            }
+        }
+        let cutover_manifest = cutover_hold
+            .map(crate::config_projection::load_manifest)
+            .transpose()?;
         let (bootstrap, expected_signer) = layout.selected_node()?;
         // What the node writes as: its legacy key before the /38 key switch;
         // after it, its typed self.key, with the retained self.ed25519.key's
         // public half as its placement name only, which the locator pins.
-        let writer = if let Some(expected) = expected_signer {
+        let writer = if let Some(manifest) = cutover_manifest.as_ref() {
+            // Cutover C7 pre-open check: never call init::prepare, never create
+            // a missing key or pile, and verify P_old and H against the frozen
+            // manifest before pile_upgrade, writable open, or NodeStore setup.
+            init::ensure_pile(&bootstrap.pile, false).map_err(anyhow::Error::msg)?;
+            let writer = crate::node_keys::NodeWriter::load(&bootstrap.key)?;
+            if let Some(expected) = expected_signer {
+                if writer.place().to_bytes() != expected {
+                    bail!("node locator signing identity mismatch");
+                }
+            }
+            let _ = crate::config_projection::verify_manifest_identity(manifest, &writer)?;
+            crate::config_projection::verify_paused_keyed_settings(&bootstrap.pile, &writer)?;
+            writer
+        } else if let Some(expected) = expected_signer {
             init::ensure_pile(&bootstrap.pile, false).map_err(anyhow::Error::msg)?;
             let writer = crate::node_keys::NodeWriter::load(&bootstrap.key)?;
             if writer.place().to_bytes() != expected {
@@ -293,7 +330,7 @@ impl Runtime {
                 http::BearerToken::new(&token)?,
             );
             let injected = control.delivery_authority();
-            let provisioned = injected.is_none();
+            let provisioned = injected.is_none() && cutover_hold.is_none();
             let (profiles, profile_problems) = if provisioned {
                 delivery_policy::Provisioned::discover(&layout.dir, binding.signer)
             } else {

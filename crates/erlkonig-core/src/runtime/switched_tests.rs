@@ -877,3 +877,348 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
     assert_eq!(other_word_att.cover().members().len(), 0);
     assert_eq!(other_word_att.residual().len(), 10);
 }
+
+/// Cutover C7 manifest-checked hold and release via ordinary settings:
+/// 1. Explicit missing key refuses without creating a key or touching the pile.
+/// 2. Same retained P_old with a different valid ML-DSA-44 H_wrong (empty keyed
+///    config, where NodeSettings::default() would otherwise start sync) refuses
+///    before touching the pile, naming expected and found H, leaving pile bytes
+///    unchanged.
+/// 3. Matched H_A whose keyed config still has sync_enabled=true refuses before
+///    opening writable, leaving pile bytes unchanged.
+/// 4. Matched H_A with explicit sync_enabled=false, maintenance_enabled=false
+///    starts offline across config polls and retries (zero remote commits from
+///    live Peer B), then releases into live /38 sync in-process on the same
+///    checked writer via ordinary config_set_settings(sync_enabled: true,
+///    maintenance_enabled: false) and replicates Peer B's keyed commit while
+///    maintenance stays off.
+#[test]
+fn cutover_c7_hold_refuses_mismatch_stays_offline_and_releases_into_live_pq38_sync() {
+    use crate::config_projection::Manifest;
+    use crate::transport::client::Client;
+    use std::net::SocketAddr;
+    use triblespace::core::capability::capability_action;
+    use triblespace::core::collection::successor::quorum_binding;
+    use triblespace::core::collection::{
+        ACTION_READ, ACTION_WRITE, Collection, CollectionStoreExt, descriptor,
+    };
+    use triblespace::core::metadata;
+    use triblespace::core::signing::{SCHEME_ML_DSA_44, SigningPublicKey};
+    use triblespace::core::repo::BlobStorePut;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("peer-a");
+    let dir_b = dir.path().join("peer-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let (layout_a, legacy_a, typed_a) = switched_node(&dir_a);
+    let (layout_b, _legacy_b, typed_b) = switched_node(&dir_b);
+    let h_a = typed_a.public_key().get_handle();
+    let h_b = typed_b.public_key().get_handle();
+    let h_a_hex = hex::encode(h_a.raw);
+    let place_a_hex = hex::encode(legacy_a.verifying_key().to_bytes());
+
+    // Build shared /38 collection rooted 1-of-2 on [H_A, H_B].
+    let shared_policy = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [typed_a.public_key(), typed_b.public_key()],
+        1,
+    )
+    .unwrap()
+        + quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [typed_a.public_key(), typed_b.public_key()],
+            1,
+        )
+        .unwrap();
+    let shared_desc = descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+        "c7-shared",
+        shared_policy,
+    );
+
+    // Seed Peer B with the shared collection, a keyed commit from H_B, and sync ON.
+    let shared_handle = {
+        let mut node_b =
+            NodeStore::open_node(&layout_b.default_pile(), &layout_b.default_key()).unwrap();
+        let view = node_b.config().unwrap();
+        node_b.put_settings(&view, &settings(true, false)).unwrap();
+        let shared = node_b
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(shared_desc.clone())
+            .unwrap();
+        node_b
+            .pile
+            .put::<SigningPublicKey, _>(typed_a.public_key())
+            .unwrap();
+        let keyed_b = node_b.writer.keyed().unwrap().clone();
+        selection::write_keyed_sync_selection(
+            &mut node_b.pile,
+            node_b.config,
+            keyed_b.signer(),
+            shared.handle(),
+            true,
+        )
+        .unwrap();
+        node_b
+            .writer
+            .commit(
+                &mut node_b.pile,
+                shared,
+                entity! { metadata::name: "from-peer-b-c7" },
+            )
+            .unwrap();
+        node_b.pile.flush().unwrap();
+        node_b.close().unwrap();
+        shared.handle()
+    };
+
+    // Start live Peer B so it is listening and ready to replicate as soon as A connects.
+    let mut app_b = Runtime::start_with_guard(&layout_b, Arc::new(|| Ok(()))).unwrap();
+    let status_b = wait_for(&app_b, |s| {
+        s.node.sync_running && !s.node.bound_sockets.is_empty()
+    });
+    let addrs_b: Vec<SocketAddr> = status_b
+        .node
+        .bound_sockets
+        .iter()
+        .map(|s| s.parse::<SocketAddr>().unwrap())
+        .collect();
+
+    // Seed Peer A with sync_enabled=true, maintenance_enabled=false, shared selected,
+    // and Peer B's live bound address — so if hold fails, sync would start immediately.
+    {
+        let mut node_a =
+            NodeStore::open_node(&layout_a.default_pile(), &layout_a.default_key()).unwrap();
+        let view = node_a.config().unwrap();
+        node_a.put_settings(&view, &settings(true, false)).unwrap();
+        let shared = node_a
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(shared_desc)
+            .unwrap();
+        assert_eq!(shared.handle(), shared_handle);
+        node_a
+            .pile
+            .put::<SigningPublicKey, _>(typed_b.public_key())
+            .unwrap();
+        let keyed_a = node_a.writer.keyed().unwrap().clone();
+        selection::write_keyed_sync_selection(
+            &mut node_a.pile,
+            node_a.config,
+            keyed_a.signer(),
+            shared_handle,
+            true,
+        )
+        .unwrap();
+        selection::write_keyed_sync_addresses(
+            &mut node_a.pile,
+            node_a.config,
+            keyed_a.signer(),
+            h_b,
+            addrs_b.iter().copied(),
+        )
+        .unwrap();
+        node_a.pile.flush().unwrap();
+        node_a.close().unwrap();
+    }
+
+    // Write Peer A's frozen projection manifest naming P_old_A and H_A.
+    let manifest_path = dir.path().join("manifest-a.json");
+    let manifest = Manifest {
+        host: Some("peer-a".into()),
+        legacy_public: place_a_hex.clone(),
+        typed_handle: h_a_hex.clone(),
+        collections: Vec::new(),
+        expected_selections: vec![format!("blake3:{}", hex::encode(shared_handle.raw))],
+        consumers: Vec::new(),
+    };
+    std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+    // Backup A's valid typed self.key bytes for mismatch + missing-key tests.
+    let key_a_path = layout_a.default_key();
+    let valid_key_bytes = std::fs::read(&key_a_path).unwrap();
+    let pile_before_refusals = std::fs::read(&layout_a.default_pile()).unwrap();
+
+    // 1. Explicit missing key: must fail without creating self.key or touching the pile.
+    std::fs::remove_file(&key_a_path).unwrap();
+    let missing_err = Runtime::start_controlled_with_guard(
+        &layout_a,
+        &crate::pile_upgrade::StartupControl::new(false)
+            .with_cutover_hold(manifest_path.clone()),
+        Arc::new(|| Ok(())),
+    )
+    .err()
+    .expect("missing key must be refused");
+    assert!(!key_a_path.exists(), "missing key must never trigger init: {missing_err:#}");
+    assert_eq!(
+        std::fs::read(&layout_a.default_pile()).unwrap(),
+        pile_before_refusals,
+        "missing-key refusal must leave pile bytes unchanged"
+    );
+
+    // 2. W14 mismatch: same retained P_old_A, different valid ML-DSA-44 H_wrong with empty
+    //    keyed config (where NodeSettings::default() has sync_enabled=true). Must refuse
+    //    before opening the pile, naming both expected H_A and found H_wrong.
+    signing_key_file::init_typed(&key_a_path, SCHEME_ML_DSA_44).unwrap();
+    let LoadedKey::Typed(wrong_signer) = signing_key_file::load_any(&key_a_path).unwrap() else {
+        panic!("expected typed wrong key");
+    };
+    let h_wrong_hex = hex::encode(wrong_signer.public_key().get_handle().raw);
+    assert_ne!(h_wrong_hex, h_a_hex);
+    let mismatch_err = Runtime::start_controlled_with_guard(
+        &layout_a,
+        &crate::pile_upgrade::StartupControl::new(false)
+            .with_cutover_hold(manifest_path.clone()),
+        Arc::new(|| Ok(())),
+    )
+    .err()
+    .expect("mismatched typed H must be refused");
+    let msg = format!("{mismatch_err:#}");
+    assert!(
+        msg.contains(&h_a_hex) && msg.contains(&h_wrong_hex),
+        "mismatch error must name expected H ({h_a_hex}) and found H ({h_wrong_hex}): {msg}"
+    );
+    assert_eq!(
+        std::fs::read(&layout_a.default_pile()).unwrap(),
+        pile_before_refusals,
+        "mismatch refusal must leave pile bytes unchanged"
+    );
+
+    // 3. Restore H_A while sync_enabled=true: cutover hold must refuse before opening writable.
+    std::fs::write(&key_a_path, &valid_key_bytes).unwrap();
+    let sync_on_err = Runtime::start_controlled_with_guard(
+        &layout_a,
+        &crate::pile_upgrade::StartupControl::new(false)
+            .with_cutover_hold(manifest_path.clone()),
+        Arc::new(|| Ok(())),
+    )
+    .err()
+    .expect("matched H with sync_enabled=true must be refused in C7 hold");
+    assert!(
+        format!("{sync_on_err:#}").contains("sync_enabled=false"),
+        "expected paused-settings error: {sync_on_err:#}"
+    );
+    assert_eq!(
+        std::fs::read(&layout_a.default_pile()).unwrap(),
+        pile_before_refusals,
+        "sync-on refusal must leave pile bytes unchanged"
+    );
+
+    // 4. Project explicit sync_enabled=false, maintenance_enabled=false into H_A's keyed config
+    //    and start Peer A in matched cutover hold.
+    {
+        let mut node_a =
+            NodeStore::open_node(&layout_a.default_pile(), &layout_a.default_key()).unwrap();
+        let view = node_a.config().unwrap();
+        node_a.put_settings(&view, &settings(false, false)).unwrap();
+        node_a.pile.flush().unwrap();
+        node_a.close().unwrap();
+    }
+    let mut app_a = Runtime::start_controlled_with_guard(
+        &layout_a,
+        &crate::pile_upgrade::StartupControl::new(false)
+            .with_cutover_hold(manifest_path),
+        Arc::new(|| Ok(())),
+    )
+    .unwrap();
+    let held_status = wait_for(&app_a, |s| s.config_generation >= 1);
+    assert!(!held_status.node.sync_running);
+    assert!(!held_status.node.maintenance_running);
+    assert_eq!(held_status.node.services, ServiceState::Disabled);
+    let url_a = held_status.mcp_url.clone().unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mcp_call = |tool: &str, args: serde_json::Value| -> Result<serde_json::Value> {
+        rt.block_on(async {
+            let mut client = Client::connect(&layout_a, &url_a).await?;
+            let result = client.call(tool, args).await;
+            client.close().await;
+            let value = result?;
+            let text = value["content"][0]["text"]
+                .as_str()
+                .context("expected text MCP content")?;
+            serde_json::from_str(text).map_err(Into::into)
+        })
+    };
+
+    // Inspect while held offline: node_id == H_A, place == P_old_A, services disabled.
+    let inspected = mcp_call("config_inspect", serde_json::json!({})).unwrap();
+    assert_eq!(inspected["node_id"], h_a_hex);
+    assert_eq!(inspected["place"], place_a_hex);
+    assert_eq!(inspected["runtime"]["services"], "disabled");
+    assert_eq!(inspected["runtime"]["sync_running"], false);
+    assert_eq!(inspected["runtime"]["maintenance_running"], false);
+    assert_eq!(inspected["runtime"]["retry_available"], false);
+
+    // Stays offline across config polls and config_retry_services (refused when disabled).
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        mcp_call("config_retry_services", serde_json::json!({})).is_err(),
+        "retry must be refused while services are disabled"
+    );
+    let still_held = app_a.status();
+    assert!(!still_held.node.sync_running);
+    assert_eq!(still_held.transfer_bytes, 0);
+    {
+        let snap_a = crate::node_store::read_only_snapshot_as(
+            &layout_a.default_pile(),
+            faculties::storage::Host::Keyed(h_a),
+        )
+        .unwrap();
+        assert_eq!(
+            snap_a.keyed_commits(shared_handle).unwrap().len(),
+            0,
+            "zero remote commits may arrive while sync is off"
+        );
+    }
+
+    // Release via ordinary config_set_settings(sync_enabled: true, maintenance_enabled: false)
+    // on the exact same checked writer H_A and confirm real /38 peer replication from Peer B.
+    let inspected2 = mcp_call("config_inspect", serde_json::json!({})).unwrap();
+    let _ = mcp_call(
+        "config_set_settings",
+        serde_json::json!({
+            "observation": inspected2["observation"],
+            "mcp_port": 0,
+            "sync_enabled": true,
+            "maintenance_enabled": false,
+        }),
+    )
+    .unwrap();
+
+    wait_for(&app_a, |s| s.node.sync_running);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let snap_a = crate::node_store::read_only_snapshot_as(
+            &layout_a.default_pile(),
+            faculties::storage::Host::Keyed(h_a),
+        )
+        .unwrap();
+        let col = Collection::<blobencodings::SimpleArchive>::open(&snap_a, shared_handle).unwrap();
+        let facts: TribleSet = snap_a.collection(col).unwrap().view().unwrap();
+        if !facts.is_empty() {
+            assert!(
+                find!(
+                    h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                    pattern!(&facts, [{ _?e @ metadata::name: ?h }])
+                )
+                .any(|h| {
+                    snap_a
+                        .get::<View<str>, _>(h)
+                        .is_ok_and(|n| n.as_ref() == "from-peer-b-c7")
+                }),
+                "expected Peer B's keyed commit to replicate after release"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for Peer B commit to replicate onto Peer A");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let after_sync = app_a.status();
+    assert!(!after_sync.node.maintenance_running);
+
+    app_a.finish().unwrap();
+    app_b.finish().unwrap();
+}

@@ -62,6 +62,7 @@ pub struct StartupControl {
     wemm_upkeep: Option<crate::runtime::WemmUpkeepConfig>,
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
     discord_live: Option<crate::runtime::DiscordLiveConfig>,
+    cutover_hold: Option<std::path::PathBuf>,
 }
 
 impl StartupControl {
@@ -82,6 +83,7 @@ impl StartupControl {
             wemm_upkeep: None,
             tool_gate: None,
             discord_live: None,
+            cutover_hold: None,
         }
     }
 
@@ -136,6 +138,18 @@ impl StartupControl {
 
     pub(crate) fn delivery_authority(&self) -> Option<Arc<crate::runtime::LaunchDeliveryAuthority>> {
         self.delivery_authority.clone()
+    }
+
+    /// Cutover C7 hold launch: compare the loaded switched writer against the
+    /// frozen projection manifest before touching the pile, keep services
+    /// offline across polls/retries, and allow explicit in-process release.
+    pub fn with_cutover_hold(mut self, manifest: std::path::PathBuf) -> Self {
+        self.cutover_hold = Some(manifest);
+        self
+    }
+
+    pub(crate) fn cutover_hold(&self) -> Option<&Path> {
+        self.cutover_hold.as_deref()
     }
 
     pub fn cancel(&self) {
