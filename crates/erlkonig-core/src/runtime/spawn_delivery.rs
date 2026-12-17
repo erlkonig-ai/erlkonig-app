@@ -120,6 +120,9 @@ fn grant_lock(dir: &Path) -> Result<fs::File> {
 pub(super) struct Child<'a> {
     /// Absolute executable already selected for this run’s inbox hook.
     pub(super) zooid: &'a Path,
+    /// Optional leading subcommand arguments inserted after `zooid` (for
+    /// example `["zooid"]` when `zooid` is the running `erlkonig` binary).
+    pub(super) zooid_args: &'a [String],
     pub(super) name: &'a str,
     /// The committed run: its bind compares against the binding current
     /// when it was committed.
@@ -169,21 +172,35 @@ impl SpawnDelivery {
     /// The adapter shim: it execs this node's own `zooid delivery-adapter`,
     /// passing arguments, input and output unchanged. Kept by content and
     /// written once, so its SHA-256, recorded on each grant, names it.
-    fn adapter(&self, zooid: &Path) -> Result<PathBuf> {
+    fn adapter(&self, zooid: &Path, zooid_args: &[String]) -> Result<PathBuf> {
         ensure!(
             zooid.is_absolute(),
             "the launch needs an absolute zooid path"
         );
         let zooid = zooid.to_str().context("the zooid path is not UTF-8")?;
-        let text = format!(
-            "# Trusted adapter for the node's spawn-agy delivery profiles: the\n\
-             # node's own zooid's delivery-adapter, arguments and streams unchanged.\n\
-             import os\n\
-             import sys\n\
-             ZOOID = {}\n\
-             os.execv(ZOOID, [ZOOID, \"delivery-adapter\", *sys.argv[1:]])\n",
-            serde_json::to_string(zooid)?
-        );
+        let text = if zooid_args.is_empty() {
+            format!(
+                "# Trusted adapter for the node's spawn-agy delivery profiles: the\n\
+                 # node's own zooid's delivery-adapter, arguments and streams unchanged.\n\
+                 import os\n\
+                 import sys\n\
+                 ZOOID = {}\n\
+                 os.execv(ZOOID, [ZOOID, \"delivery-adapter\", *sys.argv[1:]])\n",
+                serde_json::to_string(zooid)?
+            )
+        } else {
+            format!(
+                "# Trusted adapter for the node's spawn-agy delivery profiles: the\n\
+                 # node's own embedded zooid delivery-adapter, arguments and streams unchanged.\n\
+                 import os\n\
+                 import sys\n\
+                 ZOOID = {}\n\
+                 ZOOID_ARGS = {}\n\
+                 os.execv(ZOOID, [ZOOID, *ZOOID_ARGS, \"delivery-adapter\", *sys.argv[1:]])\n",
+                serde_json::to_string(zooid)?,
+                serde_json::to_string(zooid_args)?
+            )
+        };
         let digest = hex::encode(Sha256::digest(text.as_bytes()));
         let dir = self.data.join(ADAPTERS);
         ensure_private_dir(&dir)?;
@@ -242,7 +259,7 @@ impl SpawnDelivery {
             "receipt_root": hex::encode(receipt_root),
             "owner_dir": owner,
             "pause_files": [self.data.join(PAUSED), dir.join(RETIRED)],
-            "adapter": self.adapter(child.zooid)?,
+            "adapter": self.adapter(child.zooid, child.zooid_args)?,
             "parented": true,
         });
         let _lock = grant_lock(&dir)?;
@@ -489,6 +506,7 @@ mod tests {
     fn child<'a>(node: &'a Node, name: &'a str, run: Id) -> Child<'a> {
         Child {
             zooid: &node.zooid,
+            zooid_args: &[],
             name,
             run,
             persona: node.persona,
@@ -576,6 +594,7 @@ mod tests {
         let name = "fed-claude";
         let child = |run| Child {
             zooid: &node.zooid,
+            zooid_args: &[],
             name,
             run,
             persona: node.persona,
@@ -629,6 +648,7 @@ mod tests {
         let dir = delivery
             .provision(&Child {
                 zooid: &node.zooid,
+            zooid_args: &[],
                 name,
                 run,
                 persona: node.persona,
@@ -1854,6 +1874,7 @@ print(json.dumps(answer))
         let home = root.join("home").join("agy");
         let child = |run| Child {
             zooid: &zooid,
+            zooid_args: &[],
             name: NAME,
             run,
             persona,
@@ -2030,4 +2051,26 @@ print(json.dumps(answer))
         let store = shared.lock().unwrap().take().unwrap();
         store.close().unwrap();
     }
+    #[test]
+    fn embedded_zooid_args_adapter_shim_execs_erlkonig_zooid_delivery_adapter() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("data");
+        let pile = temp.path().join("self.pile");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(&data)?;
+        let delivery = SpawnDelivery::new(&data, &pile, [7u8; 32], *genid(), &state, Box::new(|| Ok([1u8; 32])), Arc::new(ParentedRuns::default()))?;
+        let shim_path = delivery.adapter(
+            Path::new("/Applications/Erlkonig.app/Contents/MacOS/erlkonig"),
+            &["zooid".into()],
+        )?;
+        let shim = std::fs::read_to_string(&shim_path)?;
+        assert!(
+            shim.contains("ZOOID = \"/Applications/Erlkonig.app/Contents/MacOS/erlkonig\""),
+            "{shim}"
+        );
+        assert!(shim.contains("ZOOID_ARGS = [\"zooid\"]"), "{shim}");
+        assert!(shim.contains("*ZOOID_ARGS, \"delivery-adapter\""), "{shim}");
+        Ok(())
+    }
+
 }

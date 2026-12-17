@@ -22,6 +22,10 @@ pub fn transport_command(args: &[std::ffi::OsString]) -> Result<(), String> {
         return faculties_erp::cli::run_from(args.iter().cloned())
             .map_err(|error| format!("{error:#}"));
     }
+    if args.first().is_some_and(|arg| arg == "zooid") {
+        return erlkonig_core::runtime::run_zooid_command(args)
+            .map_err(|error| format!("{error:#}"));
+    }
     if erlkonig_core::node_cli::run(args).map_err(|error| format!("{error:#}"))? {
         return Ok(());
     }

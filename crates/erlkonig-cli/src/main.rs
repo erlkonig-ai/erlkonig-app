@@ -27,6 +27,10 @@ fn run() -> Result<bool> {
         faculties_erp::cli::run_from(argv)?;
         return Ok(true);
     }
+    if argv.peek().is_some_and(|arg| arg == "zooid") {
+        erlkonig_core::runtime::run_zooid_command(&argv.collect::<Vec<_>>())?;
+        return Ok(true);
+    }
     if argv.peek().is_some_and(|arg| arg == "discord-live") {
         erlkonig_core::runtime::run_discord_live_command(argv.skip(1))?;
         return Ok(true);

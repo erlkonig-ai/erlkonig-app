@@ -108,6 +108,15 @@ impl PlacementExecutor<String> {
         if !launch.path.split(':').any(|entry| entry == "/opt/homebrew/bin") {
             launch.path = format!("{}:/opt/homebrew/bin", launch.path);
         }
+        let self_exe = std::env::current_exe()
+            .context("resolve running erlkonig executable for embedded zooid tools")?
+            .canonicalize()
+            .context("canonicalize running erlkonig executable for embedded zooid tools")?;
+        launch.spawn = self_exe
+            .to_str()
+            .context("running erlkonig executable path is not UTF-8")?
+            .to_owned();
+        launch.spawn_args = vec!["zooid".to_owned()];
         Self::new(workspace.to_owned(), workdir, Provider::parse(provider)?, launch)
     }
 
@@ -169,6 +178,7 @@ impl<W> PlacementExecutor<W> {
             .to_str()
             .context("zooid path is not UTF-8")?
             .to_owned();
+        self.launch.spawn_args.clear();
         self.launch.faculties = executable("faculties")?;
         self.launch.secrets = executable("secrets")?
             .to_str()

@@ -439,6 +439,7 @@ impl Children {
                     };
                     delivery.provision(&spawn_delivery::Child {
                         zooid: Path::new(&launch.spawn),
+                        zooid_args: &launch.spawn_args,
                         name: &launched.name,
                         run,
                         persona: launched.persona,
