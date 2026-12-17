@@ -3448,3 +3448,253 @@ fn workspace_selector_dispatch_returns_a_pin_and_later_edits_invalidate_it() {
     assert!(f.call("goals_list", json!({"workspace":"Private"})).is_err());
     assert_eq!(resolve("Private").unwrap(), resolve("Renamed").unwrap());
 }
+
+#[test]
+fn switched_node_local_secrets_preflights_and_erp_sign_with_active_key() {
+    use crate::secret_entry::{EntryValue, ProvidedEntryField};
+    use faculties::secrets::request::{FieldKind, RequestedField};
+    use triblespace::core::collection::{
+        CollectionRead, CollectionRecord, CollectionRecordSelector,
+    };
+    use triblespace::core::repo::{KeyedCommitRead, SnapshotSource};
+    use zeroize::Zeroizing;
+
+    let mut f = Fixture::new();
+    let binding = f.dispatch.node.clone();
+    {
+        let mut guard = f.node.lock().unwrap();
+        guard.take().unwrap().close().unwrap();
+        crate::node_keys::switched_fixture(&binding.key);
+        *guard = Some(NodeStore::open_node(&binding.pile, &binding.key).unwrap());
+    }
+
+    let ws = f.workspace_with_erp("Switched Secrets & ERP");
+    let ws_hex = format!("{:X}", ws.id);
+    let secrets_root = ws.routes[&faculties::secrets::DEFAULT_SCOPE_ID];
+    let erp_root = ws.routes[&faculties_erp::bookkeeping::DEFAULT_SCOPE_ID];
+    let entry_bridge = SecretEntry::default();
+    let import_bridge = LocalImport::default();
+    f.dispatch.secret_entry = Some(entry_bridge.clone());
+    f.dispatch.local_import = Some(import_bridge.clone());
+
+    // 1. Unprotected shared ENTER_LOCAL must fail before opening any plaintext prompt.
+    let err = f
+        .call(
+            ENTER_LOCAL.name,
+            json!({
+                "workspace": ws_hex,
+                "service": "Synthetic switched service",
+                "name": "unprotected must fail",
+                "protected": false,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unprotected shared Secrets writes"),
+        "{err:#}"
+    );
+    assert!(
+        entry_bridge.take_prompt().is_none(),
+        "unprotected ENTER_LOCAL must never open a plaintext prompt on a switched node"
+    );
+
+    // 2. Protected ENTER_LOCAL opens prompt, saves an ML-DSA-44 KeyedCommit (zero legacy commits).
+    let eb = entry_bridge.clone();
+    let worker = std::thread::spawn(move || {
+        let prompt = take_local_prompt(&eb);
+        assert!(prompt.request.protected);
+        prompt.answer(EntryAnswer::Submit(
+            EntryValue::secret(Zeroizing::new("switched-protected-secret".into()))
+                .with_protection(Zeroizing::new("switched-passphrase".into())),
+        ));
+    });
+    let saved: Value = serde_json::from_str(
+        &f.call(
+            ENTER_LOCAL.name,
+            json!({
+                "workspace": ws_hex,
+                "service": "Synthetic switched service",
+                "name": "protected switched secret",
+                "kind": "secret",
+                "protected": true,
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    worker.join().unwrap();
+    assert_eq!(saved["status"], "saved");
+
+    // 3. Declare a request on the switched workspace, then verify unprotected FULFIL fails
+    // before opening a prompt while protected FULFIL succeeds with an ML-DSA-44 commit.
+    let requester = triblespace::core::id::fucid().forget();
+    let recipient = triblespace::core::id::fucid().forget();
+    let storage = f.dispatch.owners.borrow()[&ws.id].storage.clone();
+    let secrets = faculties::secrets::Secrets::with_storage(storage);
+    let req_id = secrets
+        .request_declare(
+            "Switched Protected API",
+            "Verify switched request fulfilment.",
+            requester,
+            recipient,
+            &[RequestedField {
+                name: "Token",
+                kind: FieldKind::CustomSecret,
+                required: true,
+            }],
+        )
+        .unwrap();
+
+    let err = f
+        .call(
+            FULFIL_REQUEST_LOCAL.name,
+            json!({"workspace": ws_hex, "request": format!("{req_id:X}"), "protected": false}),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unprotected shared Secrets writes"),
+        "{err:#}"
+    );
+    assert!(
+        entry_bridge.take_prompt().is_none(),
+        "unprotected FULFIL_REQUEST_LOCAL must never open a plaintext prompt on a switched node"
+    );
+
+    let eb = entry_bridge.clone();
+    let worker = std::thread::spawn(move || {
+        let prompt = take_local_prompt(&eb);
+        assert!(prompt.request.protected);
+        let field = prompt.request.request_fields[0].id;
+        prompt.answer(EntryAnswer::Submit(
+            EntryValue::request(
+                vec![ProvidedEntryField {
+                    field,
+                    value: Zeroizing::new("switched-req-token".into()),
+                }],
+                Vec::new(),
+            )
+            .with_protection(Zeroizing::new("switched-req-passphrase".into())),
+        ));
+    });
+    let fulfilled: Value = serde_json::from_str(
+        &f.call(
+            FULFIL_REQUEST_LOCAL.name,
+            json!({"workspace": ws_hex, "request": format!("{req_id:X}"), "protected": true}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    worker.join().unwrap();
+    assert_eq!(fulfilled["status"], "saved");
+    assert_eq!(fulfilled["protected"], true);
+
+    // 4. IMPORT_LOCAL preflight passes on the switched keyed Secrets root and opens picker.
+    let ib = import_bridge.clone();
+    let worker = std::thread::spawn(move || {
+        let prompt = take_import_prompt(&ib);
+        prompt.answer(ImportAnswer::Cancelled);
+    });
+    let imported: Value = serde_json::from_str(
+        &f.call(IMPORT_LOCAL.name, json!({"workspace": ws_hex}))
+            .unwrap(),
+    )
+    .unwrap();
+    worker.join().unwrap();
+    assert_eq!(imported["status"], "cancelled");
+
+    // 5. Switched ERP live MCP dispatch (billing + bookkeeping) commits keyed ML-DSA-44 records.
+    let actor = format!("{:X}", genid().id);
+    let _ = f
+        .call(
+            "erp_account_add",
+            json!({"workspace": ws_hex, "label": "Switched Account", "actor": actor}),
+        )
+        .unwrap();
+    let _ = f
+        .call(
+            "erp_project_add",
+            json!({
+                "workspace": ws_hex,
+                "title": "Switched Project",
+                "customer_label": "Switched Customer",
+                "actor": actor,
+            }),
+        )
+        .unwrap();
+
+    // 6. Unauthorized legacy-only Secrets root must refuse IMPORT_LOCAL & protected ENTER_LOCAL
+    // BEFORE opening any picker or plaintext prompt.
+    let mut legacy_ws = ws.clone();
+    let legacy_secrets = {
+        let mut guard = f.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let other = ed25519_dalek::SigningKey::from_bytes(&[77; 32]);
+        node.pile
+            .collection("secrets", CollectionPolicy::new(
+                AdmissionPolicy::direct(other.verifying_key()),
+                AdmissionPolicy::direct(other.verifying_key()),
+            ))
+            .unwrap()
+            .handle()
+    };
+    legacy_ws
+        .routes
+        .insert(faculties::secrets::DEFAULT_SCOPE_ID, legacy_secrets);
+    f.configure(&mut legacy_ws);
+    let legacy_ws_hex = format!("{:X}", legacy_ws.id);
+    let before_denied = fs::read(&binding.pile).unwrap();
+    assert!(f
+        .call(IMPORT_LOCAL.name, json!({"workspace": legacy_ws_hex}))
+        .is_err());
+    assert!(import_bridge.take_prompt().is_none());
+    assert!(f
+        .call(
+            ENTER_LOCAL.name,
+            json!({
+                "workspace": legacy_ws_hex,
+                "service": "Synthetic",
+                "name": "unauthorized",
+                "protected": true,
+            }),
+        )
+        .is_err());
+    assert!(entry_bridge.take_prompt().is_none());
+    assert_eq!(
+        fs::read(&binding.pile).unwrap(),
+        before_denied,
+        "denied read-only preflights must append zero bytes to the pile"
+    );
+
+    // 7. Verify zero legacy commits and all ML-DSA-44 keyed commits on both Secrets and ERP roots.
+    let mut guard = f.node.lock().unwrap();
+    let node = guard.as_mut().unwrap();
+    let snap = node.pile.snapshot().unwrap();
+    let expected_key = match &node.writer {
+        crate::node_keys::NodeWriter::Keyed(k) => k.handle(),
+        crate::node_keys::NodeWriter::Legacy(_) => panic!("expected switched keyed node"),
+    };
+    for root in [secrets_root, erp_root] {
+        let selection = [CollectionRecordSelector::Collection(root)]
+            .into_iter()
+            .collect();
+        assert!(
+            !snap
+                .select_records(&selection)
+                .unwrap()
+                .into_iter()
+                .any(|record| matches!(record, CollectionRecord::Commit(_))),
+            "expected zero legacy commits on switched root {:?}",
+            root.raw
+        );
+        let keyed = snap.keyed_commits(root).unwrap();
+        assert!(
+            !keyed.is_empty(),
+            "expected keyed commits on {:?}",
+            root.raw
+        );
+        for commit in keyed {
+            commit.verify(&snap).unwrap();
+            assert_eq!(commit.public_key(), expected_key);
+        }
+    }
+}

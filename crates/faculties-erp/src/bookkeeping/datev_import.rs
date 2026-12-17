@@ -240,25 +240,24 @@ impl Bookkeeping {
         let (records, records_count, accounts) = stage_records(&export, batch, actor)?;
         change += records;
 
-        let written = self.with_view(true, |store, signer, collection, facts, snapshot| {
+        let written = self.with_view(true, |writer, collection, facts, snapshot| {
+            let node = writer.key().id();
             let files_handle = self
                 .storage
                 .collection_routes()
                 .and_then(|r| r.get(&faculties::schemas::files::DEFAULT_SCOPE_ID))
                 .copied()
                 .context("Files collection role is unconfigured")?;
-            let files_read =
-                open_workspace_read_in(snapshot, signer.verifying_key(), files_handle)?;
+            let files_read = open_workspace_read_as(snapshot, &node, files_handle)?;
             let files_facts = snapshot.collection(files_read)?.view()?;
             let new_files = !original.facts().difference(&files_facts).is_empty();
             let new_records = !change.facts().difference(facts).is_empty();
             if new_files {
-                let files =
-                    open_workspace_write_in(snapshot, signer.verifying_key(), files_handle)?;
-                store.commit(files, signer, original)?;
+                let files = open_workspace_write_as(snapshot, &node, files_handle)?;
+                writer.commit(files, original)?;
             }
             if new_records {
-                store.commit(collection, signer, change)?;
+                writer.commit(collection, change)?;
             }
             Ok((new_files, new_records))
         })?;
@@ -329,10 +328,10 @@ mod tests {
         /// ERP facts, Files facts, and the text of every handle asked for.
         fn read<T>(&self, f: impl FnOnce(&TribleSet, &TribleSet, &FacultySnapshot) -> T) -> T {
             self.ops()
-                .with_view(false, |_, signer, _, facts, snapshot| {
+                .with_view(false, |writer, _, facts, snapshot| {
                     let handle = self.storage.collection_routes().unwrap()
                         [&faculties::schemas::files::DEFAULT_SCOPE_ID];
-                    let files = open_workspace_read_in(snapshot, signer.verifying_key(), handle)?;
+                    let files = open_workspace_read_as(snapshot, &writer.key().id(), handle)?;
                     let files = snapshot.collection(files)?.view()?;
                     Ok(f(facts, &files, snapshot))
                 })

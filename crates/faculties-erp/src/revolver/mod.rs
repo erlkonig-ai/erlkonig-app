@@ -11,7 +11,7 @@ use hifitime::Epoch;
 use num_rational::Ratio;
 use rayon::prelude::*;
 use triblespace::core::collection::records::CollectionHandle;
-use triblespace::core::collection::{CollectionSnapshotExt, CollectionStoreExt};
+use triblespace::core::collection::CollectionSnapshotExt;
 use triblespace::core::repo::SnapshotSource;
 use triblespace::core::inline::encodings::money::Euro;
 use triblespace::core::inline::{Encodes, TryToInline};
@@ -40,7 +40,7 @@ use self::schema::{
     KIND_PURCHASE_LINE, KIND_SALES_DOCUMENT, KIND_SALES_LINE, KIND_SNAPSHOT, KIND_TASK,
     KIND_TIME_ENTRY, KIND_TIME_LINE, KIND_USER,
 };
-use crate::access::{load_signer, open_pile_strict, open_collection};
+use crate::access::{commit_as, load_node_key, open_collection_as, open_pile_strict_as};
 
 pub mod billing_list;
 pub mod decisions;
@@ -2640,10 +2640,10 @@ pub fn ingest(
         Some(observed) => observed,
         None => import_stamp()?,
     };
-    let signer = load_signer(pile_path, key_path)?;
-    let mut pile = open_pile_strict(pile_path)?;
+    let node_key = load_node_key(pile_path, key_path)?;
+    let mut pile = open_pile_strict_as(pile_path, node_key.id().host())?;
     let reader = pile.snapshot().context("freeze ERP pile observation")?;
-    let collection = open_collection(&reader, handle, &signer, true)?;
+    let collection = open_collection_as(&reader, handle, &node_key.id(), true)?;
     let outcome = (|| {
         let current: TribleSet = reader.collection(collection)?.view()
             .context("materialize the Revolver collection")?;
@@ -2733,9 +2733,13 @@ pub fn ingest(
                             if pending_facts >= options.batch && !options.dry_run {
                                 pending += run.vocabulary.take();
                                 debug_assert!(!pending.facts().is_empty());
-                                pile
-                                    .commit(collection, &signer, std::mem::take(&mut pending))
-                                    .context("publish a Revolver ingest batch")?;
+                                commit_as(
+                                    &mut pile,
+                                    collection,
+                                    &node_key,
+                                    std::mem::take(&mut pending),
+                                )
+                                .context("publish a Revolver ingest batch")?;
                                 report.commits += 1;
                                 pending_facts = 0;
                             }
@@ -2758,8 +2762,7 @@ pub fn ingest(
 
         pending += run.vocabulary.take();
         if !options.dry_run && !pending.facts().is_empty() {
-            pile
-                .commit(collection, &signer, pending)
+            commit_as(&mut pile, collection, &node_key, pending)
                 .context("publish the final Revolver ingest batch")?;
             report.commits += 1;
         }
@@ -4045,10 +4048,10 @@ fn read_snapshot_timed(
     key_path: Option<&Path>,
     handle: CollectionHandle,
 ) -> Result<(Snapshot, std::time::Duration)> {
-    let signer = load_signer(pile_path, key_path)?;
-    let mut pile = open_pile_strict(pile_path)?;
+    let node_key = load_node_key(pile_path, key_path)?;
+    let mut pile = open_pile_strict_as(pile_path, node_key.id().host())?;
     let reader = pile.snapshot().context("freeze ERP pile observation")?;
-    let collection = open_collection(&reader, handle, &signer, false)?;
+    let collection = open_collection_as(&reader, handle, &node_key.id(), false)?;
     let started = std::time::Instant::now();
     let result = reader.collection(collection)
         .context("observe the Revolver collection")
@@ -4195,10 +4198,10 @@ pub fn declare_group(
     if numbers.is_empty() {
         bail!("a corporate group needs at least one member");
     }
-    let signer = load_signer(pile_path, key_path)?;
-    let mut pile = open_pile_strict(pile_path)?;
+    let node_key = load_node_key(pile_path, key_path)?;
+    let mut pile = open_pile_strict_as(pile_path, node_key.id().host())?;
     let reader = pile.snapshot().context("freeze ERP pile observation")?;
-    let collection = open_collection(&reader, handle, &signer, true)?;
+    let collection = open_collection_as(&reader, handle, &node_key.id(), true)?;
     let outcome = (|| {
         let space: TribleSet = reader.collection(collection)?.view()
             .context("materialize the Revolver collection")?;
@@ -4266,8 +4269,7 @@ pub fn declare_group(
             let handle: TextHandle = fragment.put(name.to_owned());
             fragment += entity! { ExclusiveId::force_ref(&group) @ metadata::name: handle };
             let facts = fragment.facts().len();
-            pile
-                .commit(collection, &signer, fragment)
+            commit_as(&mut pile, collection, &node_key, fragment)
                 .context("annotate the corporate group with a name")?;
             return Ok(GroupReport {
                 group: Some(group),
@@ -4285,8 +4287,7 @@ pub fn declare_group(
             fragment += entity! { ExclusiveId::force_ref(&id) @ metadata::name: handle };
         }
         let facts = fragment.facts().len();
-        pile
-            .commit(collection, &signer, fragment)
+        commit_as(&mut pile, collection, &node_key, fragment)
             .context("publish the corporate group")?;
         Ok(GroupReport {
             group: Some(id),
@@ -4344,7 +4345,7 @@ pub fn read(pile_path: &Path, key_path: Option<&Path>, handle: CollectionHandle)
 mod tests {
     use std::fs;
 
-    use crate::access::initialize_signer;
+    use crate::access::{initialize_signer, load_signer, open_collection, open_pile_strict};
     use triblespace::core::inline::TryFromInline;
 
     use super::*;

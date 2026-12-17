@@ -11,12 +11,12 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
-use triblespace::core::collection::{CollectionHandle, CollectionSnapshotExt, CollectionStoreExt};
+use triblespace::core::collection::{CollectionHandle, CollectionSnapshotExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::SnapshotSource;
 use triblespace::prelude::*;
 
-use crate::access::{load_signer, open_collection, open_pile_strict};
+use crate::access::{commit_as, load_node_key, open_collection_as, open_pile_strict_as};
 mod native;
 
 const READER: &str = include_str!("odbc.py");
@@ -337,14 +337,14 @@ pub fn run(
             let snapshot_id =
                 Id::from_hex(&snapshot).context("expected a full snapshot entity ID")?;
             let path = pile_path.context("supply the private ERP pile")?;
-            let signer = load_signer(path, key)?;
-            let mut pile = open_pile_strict(path)?;
+            let node_key = load_node_key(path, key)?;
+            let mut pile = open_pile_strict_as(path, node_key.id().host())?;
             let result: Result<_> = (|| {
                 let view = pile.snapshot()?;
-                let collection = open_collection(
+                let collection = open_collection_as(
                     &view,
                     route.context("supply the ERP descriptor")?,
-                    &signer,
+                    &node_key.id(),
                     false,
                 )?;
                 let facts: TribleSet = view.collection(collection)?.view()?;
@@ -406,11 +406,11 @@ pub fn run(
         } => {
             let path = pile_path.context("supply the private ERP pile")?;
             let route = route.context("supply the exact private ERP descriptor")?;
-            let signer = load_signer(path, key)?;
-            let mut pile = open_pile_strict(path)?;
+            let node_key = load_node_key(path, key)?;
+            let mut pile = open_pile_strict_as(path, node_key.id().host())?;
             let result: Result<(Id, u64, bool)> = (|| {
                 let view = pile.snapshot()?;
-                let collection = open_collection(&view, route, &signer, true)?;
+                let collection = open_collection_as(&view, route, &node_key.id(), true)?;
                 let (facts, snapshot, count) = if let Some(path) = capture {
                     read_table(
                         File::open(path).context("open private table capture")?,
@@ -467,8 +467,9 @@ pub fn run(
                 };
                 let existing: TribleSet = view.collection(collection)?.view()?;
                 let changed = !facts.facts().difference(&existing).is_empty();
+                drop(view);
                 if changed {
-                    pile.commit(collection, &signer, facts)?;
+                    commit_as(&mut pile, collection, &node_key, facts)?;
                 }
                 Ok((snapshot, count, changed))
             })();

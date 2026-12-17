@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use anybytes::View;
 use anyhow::{anyhow, bail, Context, Result};
-use triblespace::core::collection::{records::CollectionHandle, CollectionStoreExt};
+use triblespace::core::collection::records::CollectionHandle;
 use triblespace::core::inline::encodings::money::{Amount, Euro};
 use triblespace::core::inline::TryToInline;
 use triblespace::core::metadata;
@@ -25,7 +25,7 @@ use triblespace::core::query::{intersectionconstraint::IntersectionConstraint, C
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
 use triblespace::prelude::*;
 
-use crate::access::{load_signer, open_collection, open_pile_strict};
+use crate::access::{commit_as, load_node_key, open_collection_as, open_pile_strict_as};
 use crate::revolver::{IntervalValue, TextHandle};
 
 pub mod civil_day;
@@ -237,12 +237,12 @@ pub fn record(
 ) -> Result<Id> {
     let fragment = record_fragment(input, recording)?;
     let id = fragment.root().expect("record fragment has one root");
-    let signer = load_signer(pile, key)?;
-    let mut pile = open_pile_strict(pile)?;
+    let node_key = load_node_key(pile, key)?;
+    let mut pile = open_pile_strict_as(pile, node_key.id().host())?;
     let snapshot = pile.snapshot().context("freeze ERP pile observation")?;
-    let collection = open_collection(&snapshot, handle, &signer, true)?;
-    let result = pile
-        .commit(collection, &signer, fragment)
+    let collection = open_collection_as(&snapshot, handle, &node_key.id(), true)?;
+    drop(snapshot);
+    let result = commit_as(&mut pile, collection, &node_key, fragment)
         .context("publish financial observation");
     let close = pile.close().context("close ERP pile");
     match (result, close) {
