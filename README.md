@@ -86,6 +86,13 @@ An accepted run records the explicit declaration it realises. A recorded
 realisation prevents another initial context for that declaration. The
 provider's existing settlement and rollover paths own subsequent contexts.
 
+For a recurring task, set `scheduled: true` on the `zooid_spawn` declaration.
+Claude and Codex can each handle a single prompt with the usual per-run
+workspace access. The provider exits after its reply and receives no live
+Orient news. The first run starts on placement. Submit later occurrences on
+that same declaration. While a run is busy, the newest pending slot replaces
+earlier unstarted slots. The task should read all current work when it wakes.
+
 The Linux GUI can own that same executor, so a desktop node does not need a
 second headless sync owner. It remains off by default. Bind existing custody to
 the app with the normal `bind-node` command first, checking its expected public

@@ -686,3 +686,6 @@ fn lost_run_is_surfaced_as_placement_problem_and_clears_after_recovery() -> Resu
     runtime.finish()?;
     Ok(())
 }
+
+#[path = "scheduled.rs"]
+mod scheduled;

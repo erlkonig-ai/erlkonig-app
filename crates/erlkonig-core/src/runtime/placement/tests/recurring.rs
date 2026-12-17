@@ -72,6 +72,7 @@ fn submit(
                     provider: Some(Provider::Local),
                     effort: Some("medium".into()),
                     relative_workdir: Some("portable/lane".into()),
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -299,6 +300,7 @@ fn unplaced_zooid_gets_its_first_context_when_first_placed() -> Result<()> {
                 provider: Some(Provider::Local),
                 effort: Some("medium".into()),
                 relative_workdir: Some("portable/lane".into()),
+                ..Default::default()
             },
             ..Default::default()
         },
@@ -439,6 +441,7 @@ fn moved_slot(start_before_move: bool, host_local: bool) -> Result<()> {
                 provider: Some(Provider::Local),
                 effort: Some("medium".into()),
                 relative_workdir: Some("portable/lane".into()),
+                ..Default::default()
             },
             ..Default::default()
         },
