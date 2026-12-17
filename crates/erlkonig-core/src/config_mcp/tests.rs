@@ -2362,10 +2362,13 @@ fn local_turns_follow_the_workspace_run_and_only_its_linked_samples() -> Result<
     use drive::telemetry::{TURN_COLLECTION_NAME, inkling::ink};
     use faculties::schemas::spawn;
     use triblespace::core::collection::private_policy;
+    use triblespace::prelude::inlineencodings::NsTAIInterval;
+    use triblespace::prelude::{Inline, TryToInline};
     let f = Fixture::new();
     let session_id = genid().id;
     let run = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: session_id };
     let id = run.root().unwrap();
+    let base_epoch = hifitime::Epoch::from_gregorian_utc(2026, 12, 17, 1, 0, 0, 0);
     let root = {
         let mut guard = f.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
@@ -2376,13 +2379,16 @@ fn local_turns_follow_the_workspace_run_and_only_its_linked_samples() -> Result<
         let mut turns = Fragment::empty();
         for coord in 0..53u64 {
             let session = if coord == 52 { genid().id } else { session_id };
+            let end_epoch = base_epoch + hifitime::Duration::from_seconds((coord + 1) as f64 * 2.0);
+            let at: Inline<NsTAIInterval> = (end_epoch, end_epoch).try_to_inline().unwrap();
             let sample = entity! {
                 metadata::tag: ink::kind_turn_end, ink::generated_tokens: 4u64,
                 ink::first_token_seconds: 0.5f64, ink::turn_seconds: 1.25f64,
                 ink::stop_reason: "do not return this text",
             };
             turns += entity! {
-                metadata::tag: turn::kind_turn, session::in_session: session,
+                metadata::tag: turn::kind_turn, metadata::created_at: at,
+                session::in_session: session,
                 turn::turn_coord: coord, turn::duration_ns: 1500000000u64, runtime::mind_sample*: sample,
             };
         }
@@ -2406,9 +2412,30 @@ fn local_turns_follow_the_workspace_run_and_only_its_linked_samples() -> Result<
     assert_eq!(row["session"], format!("{session_id:X}"));
     assert_eq!(row["drive_turn_count"], 53);
     assert_eq!(row["model_sample_count"], 52);
+    assert_eq!(row["returned_sample_count"], 50);
+    assert_eq!(row["truncated"], true);
     assert_eq!(row["samples"].as_array().unwrap().len(), 50);
     assert_eq!(row["samples"][0]["coord"], 51);
     assert_eq!(row["samples"][0]["drive_turn_ns"], 1500000000u64);
+    let expected_end_51 = (base_epoch + hifitime::Duration::from_seconds(52.0 * 2.0))
+        .to_tai_duration()
+        .total_nanoseconds() as i64;
+    let expected_start_2 = (base_epoch + hifitime::Duration::from_seconds(3.0 * 2.0))
+        .to_tai_duration()
+        .total_nanoseconds() as i64
+        - 1_500_000_000;
+    assert_eq!(row["samples"][0]["drive_turn_ended_at_tai_ns"], expected_end_51);
+    assert_eq!(
+        row["samples"][0]["drive_turn_started_at_tai_ns"],
+        expected_end_51 - 1_500_000_000
+    );
+    assert_eq!(row["wall_coverage"]["known"], true);
+    assert_eq!(row["wall_coverage"]["clock_monotone"], true);
+    assert_eq!(row["wall_coverage"]["tail_open"], true);
+    assert_eq!(row["wall_coverage"]["stamped_sample_count"], 50);
+    assert_eq!(row["wall_coverage"]["unstamped_sample_count"], 0);
+    assert_eq!(row["wall_coverage"]["first_started_at_tai_ns"], expected_start_2);
+    assert_eq!(row["wall_coverage"]["last_ended_at_tai_ns"], expected_end_51);
     assert_eq!(row["samples"][0]["continuation_tokens_per_second"], 4.0);
     assert!(row["samples"][0]["input_tokens"].is_null());
     assert!(!result.to_string().contains("do not return"));
@@ -2417,6 +2444,93 @@ fn local_turns_follow_the_workspace_run_and_only_its_linked_samples() -> Result<
         wrong.to_string(),
         "no Drive session linked to that run in this workspace"
     );
+    Ok(())
+}
+
+#[cfg(feature = "embedded-mini")]
+#[test]
+fn local_turns_marks_unknown_wall_coverage_on_sentinel_or_backwards_clock() -> Result<()> {
+    use drive::schema::{runtime, session, turn};
+    use drive::telemetry::{TURN_COLLECTION_NAME, inkling::ink};
+    use faculties::schemas::spawn;
+    use triblespace::core::collection::private_policy;
+    use triblespace::prelude::inlineencodings::NsTAIInterval;
+    use triblespace::prelude::{Inline, TryToInline};
+
+    let f = Fixture::new();
+    let s_sentinel = genid().id;
+    let s_backwards = genid().id;
+    let run_sentinel = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: s_sentinel };
+    let id_sentinel = run_sentinel.root().unwrap();
+    let run_backwards = entity! { metadata::tag: spawn::KIND_RUN, session::in_session: s_backwards };
+    let id_backwards = run_backwards.root().unwrap();
+    let t_sentinel = hifitime::Epoch::from_gregorian_utc(1970, 1, 1, 0, 0, 0, 0);
+    let t_later = hifitime::Epoch::from_gregorian_utc(2026, 12, 17, 1, 10, 20, 0);
+    let t_earlier = hifitime::Epoch::from_gregorian_utc(2026, 12, 17, 1, 10, 10, 0);
+    let root = {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let policy = private_policy(node.signer.verifying_key());
+        let runs = node.pile.collection("spawn", policy.clone())?;
+        node.pile.commit(runs, &node.signer, run_sentinel)?;
+        node.pile.commit(runs, &node.signer, run_backwards)?;
+        let telemetry = node.pile.collection(TURN_COLLECTION_NAME, policy)?;
+        let sample = || {
+            entity! {
+                metadata::tag: ink::kind_turn_end, ink::generated_tokens: 4u64,
+                ink::first_token_seconds: 0.5f64, ink::turn_seconds: 1.25f64,
+            }
+        };
+        let at_sent: Inline<NsTAIInterval> = (t_sentinel, t_sentinel).try_to_inline().unwrap();
+        let at_hi: Inline<NsTAIInterval> = (t_later, t_later).try_to_inline().unwrap();
+        let at_lo: Inline<NsTAIInterval> = (t_earlier, t_earlier).try_to_inline().unwrap();
+        let mut turns = Fragment::empty();
+        turns += entity! {
+            metadata::tag: turn::kind_turn, metadata::created_at: at_sent,
+            session::in_session: s_sentinel, turn::turn_coord: 0u64,
+            turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
+        };
+        turns += entity! {
+            metadata::tag: turn::kind_turn, metadata::created_at: at_hi,
+            session::in_session: s_backwards, turn::turn_coord: 0u64,
+            turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
+        };
+        turns += entity! {
+            metadata::tag: turn::kind_turn, metadata::created_at: at_lo,
+            session::in_session: s_backwards, turn::turn_coord: 1u64,
+            turn::duration_ns: 1_000_000_000u64, runtime::mind_sample*: sample(),
+        };
+        node.pile.commit(telemetry, &node.signer, turns)?;
+        node.pile.flush()?;
+        runs.handle()
+    };
+    let workspace = f.put_local_workspace(
+        "observed",
+        BTreeMap::from([(spawn::DEFAULT_SCOPE_ID, root)]),
+    );
+    let res_s = f.call(
+        "config_local_turns",
+        json!({"workspace": format!("{workspace:X}"), "run": format!("{id_sentinel:X}")}),
+    )?;
+    let row_s = &res_s["sessions"][0];
+    assert_eq!(row_s["truncated"], false);
+    assert!(row_s["samples"][0]["drive_turn_ended_at_tai_ns"].is_null());
+    assert!(row_s["samples"][0]["drive_turn_started_at_tai_ns"].is_null());
+    assert_eq!(row_s["wall_coverage"]["known"], false);
+    assert_eq!(row_s["wall_coverage"]["unstamped_sample_count"], 1);
+    assert!(row_s["wall_coverage"]["first_started_at_tai_ns"].is_null());
+    assert!(row_s["wall_coverage"]["last_ended_at_tai_ns"].is_null());
+
+    let res_b = f.call(
+        "config_local_turns",
+        json!({"workspace": format!("{workspace:X}"), "run": format!("{id_backwards:X}")}),
+    )?;
+    let row_b = &res_b["sessions"][0];
+    assert_eq!(row_b["wall_coverage"]["known"], false);
+    assert_eq!(row_b["wall_coverage"]["clock_monotone"], false);
+    assert_eq!(row_b["wall_coverage"]["tail_open"], true);
+    assert!(row_b["wall_coverage"]["first_started_at_tai_ns"].is_null());
+    assert!(row_b["wall_coverage"]["last_ended_at_tai_ns"].is_null());
     Ok(())
 }
 

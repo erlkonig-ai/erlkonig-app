@@ -40,9 +40,15 @@ descending Drive coordinate order. A turn can have no model sample. A session
 run elsewhere may have no local measurements. No transcript is returned.
 
 `drive_turn_ns` measures the foreground turn and `observe_ns` measures the
-mind's observation within it. Both are nanoseconds. `turn_seconds` and
-`first_token_seconds` measure model calls in seconds. Missing or conflicting
-measurements appear as null.
+mind's observation within it. Both are nanoseconds. `drive_turn_ended_at_tai_ns`
+and `drive_turn_started_at_tai_ns` give the turn's wall-clock TAI publication
+end and `end - drive_turn_ns` start in nanoseconds (null when absent,
+conflicting, or at the 1970 clock-failure fallback). Each session also reports
+`returned_sample_count`, `truncated`, and `wall_coverage` over the returned
+samples, marking `known: false` on unstamped or backwards-clock streams and
+`tail_open: true` because published rows never prove idleness after the last
+sample. `turn_seconds` and `first_token_seconds` measure model calls in
+seconds. Missing or conflicting measurements appear as null.
 
 For a reply that ended at its terminator or context limit, Mini records
 fresh prompt tokens, the previous reply's carried terminator (if any),

@@ -29,7 +29,7 @@ const TOOLS: &[Tool] = &[
     #[cfg(feature = "embedded-mini")]
     Tool {
         name: "config_local_turns",
-        description: "Read this node's recorded Mini timings and token counts for one exact Spawn run in a current workspace. Per linked session, returns Drive turn and model sample totals and up to 50 samples by descending Drive coordinate. Missing measurements are unavailable. Model-call time includes waits. No conversation text.",
+        description: "Read this node's recorded Mini timings, optional Drive wall-clock TAI start/end timestamps, and token counts for one exact Spawn run in a current workspace. Per linked session, returns Drive turn and model sample totals, explicit wall_coverage over the up to 50 newest samples (marking unknown coverage when timestamps are absent, at the 1970 fallback, or non-monotone, and keeping tail_open explicit), and samples by descending Drive coordinate. Missing measurements are unavailable. Model-call time includes waits. No conversation text.",
         input_schema: r#"{"type":"object","properties":{"workspace":{"type":"string"},"run":{"type":"string"}},"required":["workspace","run"],"additionalProperties":false}"#,
     },
     Tool {
