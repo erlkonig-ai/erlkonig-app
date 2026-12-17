@@ -288,6 +288,18 @@ impl Mini {
     }
 }
 
+fn check_initial_token_price(prompt: usize, floor: usize, limit: usize) -> Result<()> {
+    match prompt.checked_add(floor) {
+        Some(total) if total <= limit => Ok(()),
+        Some(total) => anyhow::bail!(
+            "initial prompt plus floor exceeds operator price (prompt={prompt}, floor={floor}, total={total}, limit={limit})"
+        ),
+        None => anyhow::bail!(
+            "initial prompt plus floor exceeds operator price (prompt={prompt}, floor={floor}, total=overflow, limit={limit})"
+        ),
+    }
+}
+
 impl ResidentSessions for Sessions {
     fn attach(
         &self,
@@ -305,13 +317,9 @@ impl ResidentSessions for Sessions {
             "prepared release differs from the declared model"
         );
         let (prompt, floor) = admitted.initial_token_counts();
-        ensure!(
-            prompt
-                .checked_add(floor)
-                .is_some_and(|n| n <= self.mini.provision.initial_token_price_limit.get()),
-            "initial prompt plus floor exceeds operator price"
-        );
-        eprintln!("Mini initial tokens: prompt={prompt} floor={floor}");
+        let limit = self.mini.provision.initial_token_price_limit.get();
+        check_initial_token_price(prompt, floor, limit)?;
+        eprintln!("Mini initial tokens: prompt={prompt} floor={floor} limit={limit}");
         let sessions = self.owner(&stop)?;
         stop.reads().check()?;
         admitted.attach_in_process(&sessions, move || stop.flag().load(Ordering::Acquire))
@@ -385,5 +393,26 @@ mod tests {
         let mut bad = base;
         bad["global_kv_format"] = "int2".into();
         assert!(serde_json::from_value::<Provision>(bad).is_err());
+    }
+
+    #[test]
+    fn initial_token_price_refusal_reports_prompt_floor_total_and_limit() {
+        check_initial_token_price(850_944, 1_024, 851_968).unwrap();
+
+        let err = check_initial_token_price(850_945, 1_024, 851_968)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("initial prompt plus floor exceeds operator price"));
+        assert!(err.contains("prompt=850945"));
+        assert!(err.contains("floor=1024"));
+        assert!(err.contains("total=851969"));
+        assert!(err.contains("limit=851968"));
+
+        let overflow = check_initial_token_price(usize::MAX, 1_024, 851_968)
+            .unwrap_err()
+            .to_string();
+        assert!(overflow.contains("initial prompt plus floor exceeds operator price"));
+        assert!(overflow.contains("total=overflow"));
+        assert!(overflow.contains("limit=851968"));
     }
 }
