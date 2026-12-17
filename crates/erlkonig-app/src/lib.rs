@@ -15,24 +15,65 @@ pub mod faculties_browser;
 pub mod gui_startup;
 pub mod secret_entry_window;
 
-/// The command-line verbs: the node CLI and the `mcp-stdio` transport. Each
-/// binary calls this whenever it is started with arguments, before any shell.
-pub fn transport_command(args: &[std::ffi::OsString]) -> Result<(), String> {
+/// The command-line verbs: the node CLI, Faculty client commands (`workspaces`,
+/// `tools`, `call`), and the `mcp-stdio` transport. Each binary calls this
+/// whenever it is started with arguments, before any shell.
+///
+/// Returns `Ok(false)` when a Faculty tool call completed with `isError: true`
+/// after printing its response, so callers exit non-zero without adding an
+/// extra transport error line.
+pub fn transport_command(args: &[std::ffi::OsString]) -> Result<bool, String> {
     if args.first().is_some_and(|arg| arg == "erp") {
-        return faculties_erp::cli::run_from(args.iter().cloned())
-            .map_err(|error| format!("{error:#}"));
+        faculties_erp::cli::run_from(args.iter().cloned())
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
     }
     if args.first().is_some_and(|arg| arg == "zooid") {
-        return erlkonig_core::runtime::run_zooid_command(args)
-            .map_err(|error| format!("{error:#}"));
+        erlkonig_core::runtime::run_zooid_command(args)
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
     }
     if erlkonig_core::node_cli::run(args).map_err(|error| format!("{error:#}"))? {
-        return Ok(());
+        return Ok(true);
     }
     if args.first().is_some_and(|arg| arg == "delivery-bind") {
-        return erlkonig_core::runtime::bind_delivery_command(&args[1..]).map_err(|error| format!("{error:#}"));
+        erlkonig_core::runtime::bind_delivery_command(&args[1..])
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
     }
-    erlkonig_core::transport::stdio_command(args)
+    if let Some(success) = erlkonig_core::transport::client_cli::try_run(args)
+        .map_err(|error| format!("{error:#}"))?
+    {
+        return Ok(success);
+    }
+    erlkonig_core::transport::stdio_command(args)?;
+    Ok(true)
 }
 
 mod update_notice;
+
+#[cfg(test)]
+mod transport_command_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn os(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn transport_command_routes_client_help_and_errors_without_mcp_stdio_fallback() {
+        assert_eq!(transport_command(&os(&["call", "--help"])), Ok(true));
+        assert_eq!(transport_command(&os(&["tools", "--help"])), Ok(true));
+        assert_eq!(transport_command(&os(&["workspaces", "--help"])), Ok(true));
+
+        let err = transport_command(&os(&["tools", "list", "--data-dir", "/tmp/nonexistent"]))
+            .unwrap_err();
+        assert!(err.contains("require --url"), "{err}");
+        assert!(!err.contains("mcp-stdio"), "{err}");
+
+        let err = transport_command(&os(&["call", "goals_list", "--unknown", "x"])).unwrap_err();
+        assert!(err.contains("unknown option"), "{err}");
+        assert!(!err.contains("mcp-stdio"), "{err}");
+    }
+}
