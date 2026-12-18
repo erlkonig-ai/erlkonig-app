@@ -1,20 +1,26 @@
-//! End-to-end verification of ABI v2 (`HostBytes`) zero-JSON Lean faculties
-//! wired into `loaded_faculty.rs` / `LeanToolHandler` / `WorkspaceDispatch`
-//! (`b246c8b1`).
+//! End-to-end verification of the FULL 10/10 zero-JSON `GoalsV2.lean` faculty
+//! running on ABI v2 (`HostBytes`) through `loaded_faculty.rs` /
+//! `LeanToolHandler` / `WorkspaceDispatch` (`b246c8b1`).
 //!
 //! Proves:
-//! 1. Zero `Lean.Data.Json` anywhere in `Atreides.lean`, `AtreidesHost.lean`,
-//!    or `GoalsV2.lean`.
-//! 2. Real `WorkspaceDispatch` + `LeanWorkspaceFacultyRuntime` executes
-//!    `HostBytes` exports (`goals_add`, `goals_move`, `goals_note`,
-//!    `goals_list`, `goals_show`) with zero JSON entering Lean and exact
-//!    parity against built-in Rust `faculties::goals::Goals`.
-//! 3. Lagging `LwwQuery` visibility parity (Astra `46f74600`) through the real
-//!    `LeanToolHandler`: an unmaintained status commit does NOT surface until
+//! 1. Zero `Lean.Data.Json` imports anywhere in `Atreides.lean`, `Blake3.lean`,
+//!    `TribleId.lean`, `AtreidesHost.lean`, or `GoalsV2.lean`.
+//! 2. ALL 10/10 Goals MCP tools (`goals_list`, `goals_resolve`,
+//!    `goals_priorities`, `goals_show`, `goals_add`, `goals_move`, `goals_tag`,
+//!    `goals_note`, `goals_prioritize`, `goals_deprioritize`) run from one
+//!    proved zero-JSON Lean 4 `.dylib`/`.so` with all 10 built-in Rust Goals
+//!    tools excluded, matching built-in Rust `Goals::{list, priorities, show,
+//!    resolve}` BYTE FOR BYTE!
+//! 3. Optional `Relations` persona alias + active/retired `@mention` resolution
+//!    (emitting `board::mention` via `OP_STAGE_ROOTED` without perturbing
+//!    intrinsic IDs) and unapproved optional-role isolation.
+//! 4. Lagging `LwwQuery` visibility parity (Astra `46f74600`) through the real
+//!    `LeanToolHandler`: an unmaintained status commit stays hidden until
 //!    `ensure_downstream` updates the attached `LwwQuery` register.
-//! 4. Lazy fact-projected `OP_GET_BLOB` refuses unreferenced handles from
-//!    another collection (Astra `01b23871` / `4aa8f3eb`).
-//! 5. Read-only selection pins refuse writes before committing bytes, and an
+//! 5. Lazy fact-projected `OP_GET_BLOB` refuses unreferenced handles from
+//!    another collection (`01b23871`/`4aa8f3eb`), while allowing an
+//!    invocation's own staged `PUT -> GET` (`7d223151`).
+//! 6. Read-only selection pins refuse writes before committing bytes, and an
 //!    error after `OP_STAGE_INTRINSIC` rolls back cleanly with zero bytes
 //!    committed.
 
@@ -30,17 +36,19 @@ use erlkonig_core::lean_faculty::{
 };
 use erlkonig_core::loaded_faculty::{
     FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
-    LoadedFacultyRuntime, publish_tool_revision_with_writes, select_workspace_tool_pinned,
-    select_workspace_tool_pinned_with_writes,
+    LoadedFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
+    select_workspace_tool_pinned_with_roles,
 };
 use erlkonig_core::node_store::NodeStore;
 use erlkonig_core::paths::Layout;
 use erlkonig_core::workspace::Workspace;
 use erlkonig_core::workspace_dispatch::WorkspaceDispatch;
-use faculties::goals::{self, Goals};
+use faculties::goals::{self, Goals, ListOptions};
 use faculties::mcp::{self, Bytes};
+use faculties::relations::{ProfileInput, Relations};
 use faculties::schemas::compass::{self, DEFAULT_SCOPE_ID as GOALS_SCOPE};
-use faculties::storage::Storage;
+use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS_SCOPE;
+use faculties::storage::{Storage, read_fact_collection};
 use serde_json::{Value, json};
 use triblespace::core::collection::{Collection, CollectionStoreExt, private_policy};
 use triblespace::core::metadata;
@@ -48,14 +56,20 @@ use triblespace::core::repo::{BlobStorePut, StorageFlush};
 use triblespace::prelude::*;
 
 const ATREIDES_SRC: &str = include_str!("../lean/Atreides.lean");
+const BLAKE3_SRC: &str = include_str!("../lean/Blake3.lean");
+const TRIBLE_ID_SRC: &str = include_str!("../lean/TribleId.lean");
 const ATREIDES_HOST_SRC: &str = include_str!("../lean/AtreidesHost.lean");
 const GOALS_V2_SRC: &str = include_str!("../lean/GoalsV2.lean");
 
-const LIST_SCHEMA: &str = r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"statuses":{"type":"array","items":{"type":"string"},"default":[]},"tags":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#;
+const LIST_SCHEMA: &str = r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"tags":{"type":"array","items":{"type":"string"},"default":[]},"statuses":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#;
+const PRIORITIES_SCHEMA: &str = LIST_SCHEMA;
+const RESOLVE_SCHEMA: &str = r#"{"type":"object","properties":{"prefix":{"type":"string"}},"required":["prefix"],"additionalProperties":false}"#;
 const SHOW_SCHEMA: &str = r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#;
-const ADD_SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","default":"todo"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
-const MOVE_SCHEMA: &str = r#"{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"}},"required":["id","status"],"additionalProperties":false}"#;
-const NOTE_SCHEMA: &str = r#"{"type":"object","properties":{"id":{"type":"string"},"note":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]}},"required":["id","note"],"additionalProperties":false}"#;
+const ADD_SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","default":"todo"},"parent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
+const MOVE_SCHEMA: &str = r#"{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"persona":{"type":"string"}},"required":["id","status"],"additionalProperties":false}"#;
+const TAG_SCHEMA: &str = r#"{"type":"object","properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["id","tags"],"additionalProperties":false}"#;
+const NOTE_SCHEMA: &str = r#"{"type":"object","properties":{"id":{"type":"string"},"note":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"references":{"type":"array","items":{"type":"string"},"default":[]},"supersedes":{"type":"array","items":{"type":"string"},"default":[]},"persona":{"type":"string"}},"required":["id","note"],"additionalProperties":false}"#;
+const PRIORITY_SCHEMA: &str = r#"{"type":"object","properties":{"higher":{"type":"string"},"over":{"type":"string"},"persona":{"type":"string"}},"required":["higher","over"],"additionalProperties":false}"#;
 const BLOB_PROBE_SCHEMA: &str = r#"{"type":"object","properties":{"handle":{"type":"string"}},"required":["handle"],"additionalProperties":false}"#;
 const EMPTY_SCHEMA: &str = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
 
@@ -115,9 +129,11 @@ fn call_mcp_raw(
 #[test]
 fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates()
 -> anyhow::Result<()> {
-    // 1. Mechanical zero-JSON check across every Lean module in the stack.
+    // 1. Mechanical zero-JSON import check across all 5 Lean modules.
     for (name, src) in [
         ("Atreides.lean", ATREIDES_SRC),
+        ("Blake3.lean", BLAKE3_SRC),
+        ("TribleId.lean", TRIBLE_ID_SRC),
         ("AtreidesHost.lean", ATREIDES_HOST_SRC),
         ("GoalsV2.lean", GOALS_V2_SRC),
     ] {
@@ -143,7 +159,9 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
         Some(signer.verifying_key()),
     );
 
-    let (faculty_col, sel_col, goals_col, other_blob_handle): (
+    let (faculty_col, sel_col, goals_col, goals_col_b, relations_col, other_blob_handle): (
+        Collection<blobencodings::SimpleArchive>,
+        Collection<blobencodings::SimpleArchive>,
         Collection<blobencodings::SimpleArchive>,
         Collection<blobencodings::SimpleArchive>,
         Collection<blobencodings::SimpleArchive>,
@@ -158,6 +176,12 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
         let goals = store
             .collection("goals-v2", private_policy(signer.verifying_key()))
             .map_err(|e| anyhow!("{e:?}"))?;
+        let goals_b = store
+            .collection("goals-v2-b", private_policy(signer.verifying_key()))
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let rel = store
+            .collection("relations-v2", private_policy(signer.verifying_key()))
+            .map_err(|e| anyhow!("{e:?}"))?;
         store.commit(goals, signer, goals::kind_catalog_fragment())?;
         let status = store.attach(
             goals,
@@ -167,50 +191,83 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
             ),
         )?;
         runtime.block_on(faculties::storage::seed_attached(store, status, signer))?;
+        store.commit(goals_b, signer, goals::kind_catalog_fragment())?;
+        let status_b = store.attach(
+            goals_b,
+            triblespace::core::collection::lww_register::register_coordinates(
+                compass::board::status_of.id(),
+                metadata::created_at.id(),
+            ),
+        )?;
+        runtime.block_on(faculties::storage::seed_attached(store, status_b, signer))?;
         let other = store
             .put::<blobencodings::UTF8String, _>("secret-other-collection-blob".to_owned())
             .map_err(|e| anyhow!("{e:?}"))?;
         store.flush().map_err(|e| anyhow!("{e:?}"))?;
-        Ok((fac, sel, goals, other.raw))
+        Ok((fac, sel, goals, goals_b, rel, other.raw))
     })?;
 
-    // Compile the zero-JSON 3-module Lean 4 HostBytes artifact.
+    // Seed Relations with active person Ada (alias "sol"), retired person Ghost, and group "colony".
+    let mut rel_routes = BTreeMap::new();
+    rel_routes.insert(RELATIONS_SCOPE, relations_col.handle());
+    let relations = Relations::with_storage(storage.clone().with_collections(rel_routes));
+    let ada_person = relations
+        .add(
+            ProfileInput {
+                label: "Ada".into(),
+                aliases: vec!["sol".into()],
+                ..Default::default()
+            },
+            None,
+            &[],
+        )?
+        .value
+        .person;
+    let ghost_person = relations
+        .add(
+            ProfileInput {
+                label: "Ghost".into(),
+                ..Default::default()
+            },
+            None,
+            &[],
+        )?
+        .value
+        .person;
+    relations.retire(&format!("{ghost_person:x}"))?;
+    let colony_group = relations.group_create("colony")?.group;
+
+    // Compile all 5 zero-JSON Lean 4 modules into ONE HostBytes artifact exporting all 10 Goals tools + 2 probes.
     let tc = LeanToolchain::discover()?;
     let build_dir = dir.path().join("lean-build-v2");
     std::fs::create_dir_all(&build_dir)?;
 
-    let m_atreides = IntoBlob::<blobencodings::UTF8String>::to_blob(ATREIDES_SRC.to_owned())
-        .get_handle()
-        .into();
-    let m_host = IntoBlob::<blobencodings::UTF8String>::to_blob(ATREIDES_HOST_SRC.to_owned())
-        .get_handle()
-        .into();
-    let m_goals = IntoBlob::<blobencodings::UTF8String>::to_blob(GOALS_V2_SRC.to_owned())
-        .get_handle()
-        .into();
-
+    let mk_mod = |name: &'static str, src: &str| LeanModuleSource {
+        module_name: name,
+        blob_handle: IntoBlob::<blobencodings::UTF8String>::to_blob(src.to_owned())
+            .get_handle()
+            .into(),
+    };
     let spec = LeanBuildSpec {
         entry_module: "GoalsV2",
         modules: vec![
-            LeanModuleSource {
-                module_name: "Atreides",
-                blob_handle: m_atreides,
-            },
-            LeanModuleSource {
-                module_name: "AtreidesHost",
-                blob_handle: m_host,
-            },
-            LeanModuleSource {
-                module_name: "GoalsV2",
-                blob_handle: m_goals,
-            },
+            mk_mod("Atreides", ATREIDES_SRC),
+            mk_mod("Blake3", BLAKE3_SRC),
+            mk_mod("TribleId", TRIBLE_ID_SRC),
+            mk_mod("AtreidesHost", ATREIDES_HOST_SRC),
+            mk_mod("GoalsV2", GOALS_V2_SRC),
         ],
         exports: vec![
             LeanExportSpec::host_bytes("erlkonig_goals_v2_list"),
+            LeanExportSpec::host_bytes("erlkonig_goals_v2_resolve"),
+            LeanExportSpec::host_bytes("erlkonig_goals_v2_priorities"),
             LeanExportSpec::host_bytes("erlkonig_goals_v2_show"),
             LeanExportSpec::host_bytes("erlkonig_goals_v2_add"),
             LeanExportSpec::host_bytes("erlkonig_goals_v2_move"),
+            LeanExportSpec::host_bytes("erlkonig_goals_v2_tag"),
             LeanExportSpec::host_bytes("erlkonig_goals_v2_note"),
+            LeanExportSpec::host_bytes("erlkonig_goals_v2_prioritize"),
+            LeanExportSpec::host_bytes("erlkonig_goals_v2_deprioritize"),
             LeanExportSpec::host_bytes("erlkonig_goals_v2_blob_probe"),
             LeanExportSpec::host_bytes("erlkonig_goals_v2_rollback_probe"),
         ],
@@ -222,6 +279,8 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
         &spec,
         &[
             ("Atreides", ATREIDES_SRC.to_owned()),
+            ("Blake3", BLAKE3_SRC.to_owned()),
+            ("TribleId", TRIBLE_ID_SRC.to_owned()),
             ("AtreidesHost", ATREIDES_HOST_SRC.to_owned()),
             ("GoalsV2", GOALS_V2_SRC.to_owned()),
         ],
@@ -232,40 +291,85 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
     let build_hex = hex::encode(compiled.build_inputs.as_bytes());
     let art_hex = hex::encode(compiled.artifact_resource.as_bytes());
 
-    let tool_defs: Vec<(&str, &str, &str, &str, Vec<Id>)> = vec![
+    let tool_defs: Vec<(&str, &str, &str, &str, Vec<Id>, Vec<Id>)> = vec![
         (
             "goals_list",
-            "Zero-JSON Lean Goals list",
+            "Zero-JSON Goals list",
             LIST_SCHEMA,
             "erlkonig_goals_v2_list",
+            vec![],
+            vec![],
+        ),
+        (
+            "goals_resolve",
+            "Zero-JSON Goals resolve",
+            RESOLVE_SCHEMA,
+            "erlkonig_goals_v2_resolve",
+            vec![],
+            vec![],
+        ),
+        (
+            "goals_priorities",
+            "Zero-JSON Goals priorities",
+            PRIORITIES_SCHEMA,
+            "erlkonig_goals_v2_priorities",
+            vec![],
             vec![],
         ),
         (
             "goals_show",
-            "Zero-JSON Lean Goals show",
+            "Zero-JSON Goals show",
             SHOW_SCHEMA,
             "erlkonig_goals_v2_show",
+            vec![],
             vec![],
         ),
         (
             "goals_add",
-            "Zero-JSON Lean Goals add",
+            "Zero-JSON Goals add",
             ADD_SCHEMA,
             "erlkonig_goals_v2_add",
+            vec![RELATIONS_SCOPE],
             vec![GOALS_SCOPE],
         ),
         (
             "goals_move",
-            "Zero-JSON Lean Goals move",
+            "Zero-JSON Goals move",
             MOVE_SCHEMA,
             "erlkonig_goals_v2_move",
+            vec![RELATIONS_SCOPE],
+            vec![GOALS_SCOPE],
+        ),
+        (
+            "goals_tag",
+            "Zero-JSON Goals tag",
+            TAG_SCHEMA,
+            "erlkonig_goals_v2_tag",
+            vec![],
             vec![GOALS_SCOPE],
         ),
         (
             "goals_note",
-            "Zero-JSON Lean Goals note",
+            "Zero-JSON Goals note",
             NOTE_SCHEMA,
             "erlkonig_goals_v2_note",
+            vec![RELATIONS_SCOPE],
+            vec![GOALS_SCOPE],
+        ),
+        (
+            "goals_prioritize",
+            "Zero-JSON Goals prioritize",
+            PRIORITY_SCHEMA,
+            "erlkonig_goals_v2_prioritize",
+            vec![RELATIONS_SCOPE],
+            vec![GOALS_SCOPE],
+        ),
+        (
+            "goals_deprioritize",
+            "Zero-JSON Goals deprioritize",
+            PRIORITY_SCHEMA,
+            "erlkonig_goals_v2_deprioritize",
+            vec![RELATIONS_SCOPE],
             vec![GOALS_SCOPE],
         ),
         (
@@ -274,26 +378,29 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
             BLOB_PROBE_SCHEMA,
             "erlkonig_goals_v2_blob_probe",
             vec![],
+            vec![],
         ),
         (
             "goals_rollback_probe",
-            "Rollback probe",
+            "Rollback + staged PUT->GET probe",
             EMPTY_SCHEMA,
             "erlkonig_goals_v2_rollback_probe",
+            vec![],
             vec![GOALS_SCOPE],
         ),
     ];
 
     let mut add_rev_id = None;
     let mut add_sel_head = None;
-    for (name, desc, schema, sym, writes) in &tool_defs {
-        let rev = publish_tool_revision_with_writes(
+    for (name, desc, schema, sym, opt_roles, writes) in &tool_defs {
+        let rev = publish_tool_revision_with_roles(
             &storage,
             faculty_col,
             name,
             desc,
             schema,
             &[GOALS_SCOPE],
+            opt_roles,
             writes,
             sym,
             Some(GOALS_V2_SRC.as_bytes()),
@@ -315,33 +422,40 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
             )?;
             add_rev_id = Some(rev);
             add_sel_head = Some(sel);
-        } else if writes.is_empty() {
-            select_workspace_tool_pinned(&storage, sel_col, name, rev, &build_hex, &art_hex, &[])?;
         } else {
-            select_workspace_tool_pinned_with_writes(
+            select_workspace_tool_pinned_with_roles(
                 &storage,
                 sel_col,
                 name,
                 rev,
                 &build_hex,
                 &art_hex,
+                opt_roles,
                 writes,
                 &[],
             )?;
         }
     }
 
-    // Create workspace with faculty + faculty-selection + goals routes.
     let mut ws = Workspace::new("lean-v2");
     ws.routes.insert(FACULTY_SCOPE_ID, faculty_col.handle());
     ws.routes
         .insert(FACULTY_SELECTION_SCOPE_ID, sel_col.handle());
     ws.routes.insert(GOALS_SCOPE, goals_col.handle());
+    ws.routes.insert(RELATIONS_SCOPE, relations_col.handle());
+    let mut ws_b = Workspace::new("lean-v2-b");
+    ws_b.routes.insert(FACULTY_SCOPE_ID, faculty_col.handle());
+    ws_b.routes
+        .insert(FACULTY_SELECTION_SCOPE_ID, sel_col.handle());
+    ws_b.routes.insert(GOALS_SCOPE, goals_col_b.handle());
     let mut node_store = NodeStore::open(&layout.default_pile(), signer.clone())?;
     let view = node_store.config()?;
     let ws_id = node_store.put_workspace(&view, &ws)?;
+    let view2 = node_store.config()?;
+    let ws_b_id = node_store.put_workspace(&view2, &ws_b)?;
     node_store.close()?;
     let ws_hex = format!("{ws_id:X}");
+    let ws_b_hex = format!("{ws_b_id:X}");
 
     let runtime: Arc<dyn LoadedFacultyRuntime> =
         Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
@@ -352,8 +466,8 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
         "goals_show",
         "goals_add",
         "goals_move",
-        "goals_note",
         "goals_tag",
+        "goals_note",
         "goals_priorities",
         "goals_prioritize",
         "goals_deprioritize",
@@ -385,103 +499,286 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
         "unexpected read-only error: {ro_err}"
     );
 
-    // Upgrade `goals_add` pin to authorize GOALS_SCOPE writes.
-    select_workspace_tool_pinned_with_writes(
+    // Upgrade `goals_add` pin to authorize GOALS_SCOPE writes + RELATIONS_SCOPE optional read.
+    select_workspace_tool_pinned_with_roles(
         &storage,
         sel_col,
         "goals_add",
         add_rev_id.unwrap(),
         &build_hex,
         &art_hex,
+        &[RELATIONS_SCOPE],
         &[GOALS_SCOPE],
         &[add_sel_head.unwrap()],
     )?;
 
-    // 3. Add a goal, move it to `doing`, add a note — ALL through zero-JSON HostBytes Lean!
-    let add_out = call_mcp_raw(
+    // 3. Exercise ALL 10/10 zero-JSON Goals tools + Relations alias & @mentions!
+    let add1 = call_mcp_raw(
         &mut server,
         &ws_hex,
         "goals_add",
         json!({
-            "title": "Zero-JSON Goals on ABI v2",
+            "title": "Ship zero-JSON Goals @sol @colony @ghost",
             "status": "todo",
             "tags": ["lean", "abi-v2"],
-            "note": "Initial note from Lean ABI v2"
+            "note": "Initial note referencing [spec](wiki:deadbeef) for @sol",
+            "persona": "sol"
         }),
     )
-    .map_err(|e| anyhow!("goals_add failed: {e}"))?;
-    assert!(add_out.contains("Added goal "), "add_out={add_out}");
-    let goal_id_hex = add_out
+    .map_err(|e| anyhow!("goals_add 1 failed: {e}"))?;
+    let lines1: Vec<&str> = add1.lines().collect();
+    let g1_hex = lines1[0].strip_prefix("Added goal ").unwrap().to_owned();
+    let n1_hex = lines1[1]
+        .strip_prefix("Added note ")
+        .unwrap()
         .split_whitespace()
-        .nth(2)
-        .expect("goal id token")
+        .next()
+        .unwrap()
         .to_owned();
-    assert_eq!(goal_id_hex.len(), 32);
 
-    let move_out = call_mcp_raw(
+    let add2 = call_mcp_raw(
+        &mut server,
+        &ws_hex,
+        "goals_add",
+        json!({
+            "title": "Retire JSON v1 bridge",
+            "status": "todo",
+            "parent": &g1_hex[..8],
+            "persona": "Ada"
+        }),
+    )
+    .map_err(|e| anyhow!("goals_add 2 failed: {e}"))?;
+    let g2_hex = add2.trim().strip_prefix("Added goal ").unwrap().to_owned();
+
+    let add3 = call_mcp_raw(
+        &mut server,
+        &ws_hex,
+        "goals_add",
+        json!({
+            "title": "Independent parallel goal",
+            "status": "doing",
+            "tags": ["lean"]
+        }),
+    )
+    .map_err(|e| anyhow!("goals_add 3 failed: {e}"))?;
+    let g3_hex = add3.trim().strip_prefix("Added goal ").unwrap().to_owned();
+
+    // `goals_resolve`
+    let resolved = call_mcp_raw(
+        &mut server,
+        &ws_hex,
+        "goals_resolve",
+        json!({ "prefix": &g1_hex[..8] }),
+    )
+    .map_err(|e| anyhow!("goals_resolve failed: {e}"))?;
+    assert_eq!(resolved, format!("{g1_hex}\n"));
+
+    // `goals_move`
+    let moved = call_mcp_raw(
         &mut server,
         &ws_hex,
         "goals_move",
-        json!({ "id": &goal_id_hex[..8], "status": "doing" }),
+        json!({ "id": &g1_hex[..8], "status": "doing", "persona": "sol" }),
     )
     .map_err(|e| anyhow!("goals_move failed: {e}"))?;
-    assert!(move_out.contains("to doing"), "move_out={move_out}");
+    assert_eq!(moved, format!("Moved goal {g1_hex} to doing\n"));
 
-    let note_out = call_mcp_raw(
+    // `goals_tag` (mix of new + existing)
+    let tagged = call_mcp_raw(
+        &mut server,
+        &ws_hex,
+        "goals_tag",
+        json!({ "id": &g1_hex[..8], "tags": ["lean", "zero-json"] }),
+    )
+    .map_err(|e| anyhow!("goals_tag failed: {e}"))?;
+    assert_eq!(
+        tagged,
+        format!("Tagged goal {g1_hex}: zero-json\nGoal {g1_hex} already has: lean\n")
+    );
+
+    // `goals_note` (with tags, references, supersedes, inline ref, @mention, persona)
+    let noted = call_mcp_raw(
         &mut server,
         &ws_hex,
         "goals_note",
-        json!({ "id": &goal_id_hex[..8], "note": "Second note via OP_STAGE_INTRINSIC" }),
+        json!({
+            "id": &g1_hex[..8],
+            "note": "Follow-up for @colony citing [commit](git:cafe1234)",
+            "tags": ["verified"],
+            "references": ["files:1234abcd"],
+            "supersedes": [&n1_hex],
+            "persona": "sol"
+        }),
     )
     .map_err(|e| anyhow!("goals_note failed: {e}"))?;
-    assert!(note_out.contains("Added note "), "note_out={note_out}");
-    let note_id_hex = note_out
+    let n2_hex = noted
+        .trim()
+        .strip_prefix("Added note ")
+        .unwrap()
         .split_whitespace()
-        .nth(2)
-        .expect("note id token")
+        .next()
+        .unwrap()
         .to_owned();
 
-    // Verify Lean `goals_list` and `goals_show` match built-in Rust `Goals::reading`!
-    let list_out = call_mcp_raw(&mut server, &ws_hex, "goals_list", json!({}))
-        .map_err(|e| anyhow!("goals_list failed: {e}"))?;
+    // Verify `board::mention` facts on g1 (Ada + colony, NOT retired ghost!) and n2 (colony).
+    let facts_now = storage.with_store(|store, _s, _rt| {
+        let snap = store.snapshot()?;
+        let (facts, _) = read_fact_collection(goals_col, &snap)?;
+        Ok(facts)
+    })?;
+    let g1_id = Id::from_hex(&g1_hex).unwrap();
+    let n2_id = Id::from_hex(&n2_hex).unwrap();
+    let g1_mentions: Vec<Id> = find!(
+        (m: Id),
+        pattern!(&facts_now, [{ &g1_id @ compass::board::mention: ?m }])
+    )
+    .map(|(m,)| m)
+    .collect();
     assert!(
-        list_out.contains(&format!(
-            "[{goal_id_hex}] (doing) Zero-JSON Goals on ABI v2 #abi-v2 #lean (2 notes)"
-        )),
-        "unexpected list_out:\n{list_out}"
+        g1_mentions.contains(&ada_person),
+        "g1 should mention active Ada"
     );
-    let show_out = call_mcp_raw(
+    assert!(
+        g1_mentions.contains(&colony_group),
+        "g1 should mention active group colony"
+    );
+    assert!(
+        !g1_mentions.contains(&ghost_person),
+        "g1 must not mention retired Ghost"
+    );
+    let n2_mentions: Vec<Id> = find!(
+        (m: Id),
+        pattern!(&facts_now, [{ &n2_id @ compass::board::mention: ?m }])
+    )
+    .map(|(m,)| m)
+    .collect();
+    assert_eq!(n2_mentions, vec![colony_group]);
+
+    // Unknown-field rejection via OP_ARG_KEYS.
+    let unknown_err = call_mcp_raw(&mut server, &ws_hex, "goals_list", json!({ "bogus": true }))
+        .expect_err("unknown field must be refused");
+    assert!(
+        unknown_err.contains("unknown") || unknown_err.contains("bogus"),
+        "unexpected unknown-field error: {unknown_err}"
+    );
+
+    // Retired persona MUST be rejected!
+    let retired_err = call_mcp_raw(
         &mut server,
         &ws_hex,
-        "goals_show",
-        json!({ "id": &goal_id_hex[..8] }),
+        "goals_move",
+        json!({ "id": &g1_hex[..8], "status": "doing", "persona": "Ghost" }),
     )
-    .map_err(|e| anyhow!("goals_show failed: {e}"))?;
-    assert!(show_out.contains("Status: doing"), "show_out={show_out}");
-    assert!(show_out.contains(&note_id_hex), "show_out={show_out}");
+    .expect_err("retired persona must be refused");
+    assert!(
+        retired_err.contains("is retired"),
+        "unexpected retired persona error: {retired_err}"
+    );
 
+    // `goals_prioritize` + self/parent/cycle refusal + `goals_priorities` + `goals_deprioritize`
+    let self_err = call_mcp_raw(
+        &mut server,
+        &ws_hex,
+        "goals_prioritize",
+        json!({ "higher": &g1_hex[..8], "over": &g1_hex[..8] }),
+    )
+    .expect_err("self-priority must fail");
+    assert!(self_err.contains("cannot prioritize a goal over itself"));
+
+    let child_err = call_mcp_raw(
+        &mut server,
+        &ws_hex,
+        "goals_prioritize",
+        json!({ "higher": &g1_hex[..8], "over": &g2_hex[..8] }),
+    )
+    .expect_err("parent over child must fail");
+    assert!(child_err.contains("children are implicitly prioritized over their parents"));
+
+    let pri_out = call_mcp_raw(
+        &mut server,
+        &ws_hex,
+        "goals_prioritize",
+        json!({ "higher": &g1_hex[..8], "over": &g3_hex[..8], "persona": "sol" }),
+    )
+    .map_err(|e| anyhow!("goals_prioritize failed: {e}"))?;
+    assert_eq!(
+        pri_out,
+        "Ship zero-JSON Goals @sol @colony @ghost > Independent parallel goal\n"
+    );
+
+    // Priority cycle refusal: g2 is child of g1 (implicit g2 > g1) and g1 > g3
+    // is active, so g3 > g2 closes a 3-cycle g3 > g2 > g1 > g3 where neither
+    // g3 nor g2 is an ancestor of the other.
+    let cycle_err = call_mcp_raw(
+        &mut server,
+        &ws_hex,
+        "goals_prioritize",
+        json!({ "higher": &g3_hex[..8], "over": &g2_hex[..8] }),
+    )
+    .expect_err("priority 3-cycle must fail");
+    assert!(
+        cycle_err.contains("would create a priority cycle"),
+        "unexpected cycle error: {cycle_err}"
+    );
+
+    // 4. BYTE-FOR-BYTE parity against built-in Rust `Goals::{list, priorities, show, resolve}`!
     let mut goals_routes = BTreeMap::new();
     goals_routes.insert(GOALS_SCOPE, goals_col.handle());
     let rust_goals = Goals::with_storage(storage.clone().with_collections(goals_routes));
-    let rust_reading = rust_goals.reading(&goal_id_hex)?;
-    assert_eq!(rust_reading.titles, vec!["Zero-JSON Goals on ABI v2"]);
+
+    let lean_list = call_mcp_raw(&mut server, &ws_hex, "goals_list", json!({}))
+        .map_err(|e| anyhow!("goals_list failed: {e}"))?;
+    let rust_list = rust_goals.list(ListOptions::default())?;
     assert_eq!(
-        rust_reading.status.as_ref().map(|(_, s)| s.as_str()),
-        Some("doing")
-    );
-    assert_eq!(rust_reading.notes.len(), 2);
-    assert!(
-        rust_reading.notes.iter().any(|n| {
-            format!("{:x}", n.id) == note_id_hex && n.text == "Second note via OP_STAGE_INTRINSIC"
-        }),
-        "Rust Goals::reading missed Lean ABI v2 note {note_id_hex}"
+        lean_list, rust_list,
+        "goals_list byte-for-byte parity mismatch"
     );
 
-    // 4. Lagging `LwwQuery` visibility test (Astra 46f74600):
+    let lean_pri = call_mcp_raw(&mut server, &ws_hex, "goals_priorities", json!({}))
+        .map_err(|e| anyhow!("goals_priorities failed: {e}"))?;
+    let rust_pri = rust_goals.priorities(ListOptions::default())?.text;
+    assert_eq!(
+        lean_pri, rust_pri,
+        "goals_priorities byte-for-byte parity mismatch"
+    );
+
+    let lean_show = call_mcp_raw(
+        &mut server,
+        &ws_hex,
+        "goals_show",
+        json!({ "id": &g1_hex[..8] }),
+    )
+    .map_err(|e| anyhow!("goals_show failed: {e}"))?;
+    let rust_show = rust_goals.show(&g1_hex)?.text;
+    assert_eq!(
+        lean_show, rust_show,
+        "goals_show byte-for-byte parity mismatch"
+    );
+
+    // `goals_deprioritize` + re-check byte-for-byte parity
+    let depri = call_mcp_raw(
+        &mut server,
+        &ws_hex,
+        "goals_deprioritize",
+        json!({ "higher": &g1_hex[..8], "over": &g3_hex[..8], "persona": "sol" }),
+    )
+    .map_err(|e| anyhow!("goals_deprioritize failed: {e}"))?;
+    assert_eq!(
+        depri,
+        "Removed: Ship zero-JSON Goals @sol @colony @ghost > Independent parallel goal\n"
+    );
+    let lean_pri2 = call_mcp_raw(&mut server, &ws_hex, "goals_priorities", json!({}))
+        .map_err(|e| anyhow!("goals_priorities 2 failed: {e}"))?;
+    let rust_pri2 = rust_goals.priorities(ListOptions::default())?.text;
+    assert_eq!(
+        lean_pri2, rust_pri2,
+        "goals_priorities after deprioritize mismatch"
+    );
+
+    // 5. Lagging `LwwQuery` visibility test (Astra 46f74600):
     //    Commit a `done` status event WITHOUT running `ensure_downstream`.
-    let goal_id = Id::from_hex(&goal_id_hex).expect("valid goal id");
     let later = faculties::clock::point_now()?;
-    let done_frag = goals::status_fragment(goal_id, "done", None, later)?;
+    let done_frag = goals::status_fragment(g1_id, "done", None, later)?;
     storage.with_store(|store, _s, _rt| {
         store
             .commit(goals_col, &signer, done_frag)
@@ -490,19 +787,19 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
         Ok(())
     })?;
 
-    // Before upkeep: maintained LwwQuery still holds `doing`, NOT `done`!
+    // Before upkeep: maintained LwwQuery still holds `doing`!
     let list_lagging = call_mcp_raw(&mut server, &ws_hex, "goals_list", json!({ "all": true }))
         .map_err(|e| anyhow!("goals_list lagging failed: {e}"))?;
     assert!(
-        list_lagging.contains("(doing)"),
-        "lagging LwwQuery should still show (doing) before upkeep, got:\n{list_lagging}"
+        list_lagging.contains("== DOING (2) =="),
+        "lagging LwwQuery should still keep g1 in DOING before upkeep:\n{list_lagging}"
     );
     assert!(
-        !list_lagging.contains("(done)"),
-        "lagging LwwQuery must not admit unmaintained (done), got:\n{list_lagging}"
+        !list_lagging.contains("== DONE"),
+        "lagging LwwQuery must not admit unmaintained DONE:\n{list_lagging}"
     );
 
-    // After upkeep: LwwQuery advances to `done` and Lean immediately sees `(done)`!
+    // After upkeep: LwwQuery advances to `done` and Lean matches Rust byte for byte!
     storage.with_store(|store, signer, runtime| {
         runtime.block_on(faculties::storage::ensure_downstream(
             store, goals_col, signer,
@@ -512,12 +809,14 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
     })?;
     let list_refreshed = call_mcp_raw(&mut server, &ws_hex, "goals_list", json!({ "all": true }))
         .map_err(|e| anyhow!("goals_list refreshed failed: {e}"))?;
-    assert!(
-        list_refreshed.contains("(done)"),
-        "after upkeep Lean must see (done), got:\n{list_refreshed}"
-    );
+    let rust_refreshed = rust_goals.list(ListOptions {
+        all: true,
+        ..Default::default()
+    })?;
+    assert!(list_refreshed.contains("== DONE (1) =="));
+    assert_eq!(list_refreshed, rust_refreshed);
 
-    // 5. Unreferenced blob probe MUST be refused (Astra 01b23871 / 4aa8f3eb).
+    // 6. Unreferenced blob probe MUST be refused (Astra 01b23871 / 4aa8f3eb).
     let probe_err = call_mcp_raw(
         &mut server,
         &ws_hex,
@@ -530,7 +829,8 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
         "unexpected blob probe error: {probe_err}"
     );
 
-    // 6. Rollback probe: stage a goal then fail -> zero new goals committed!
+    // 7. Rollback + staged PUT->GET probe (Astra 7d223151): stages a blob,
+    //    reads it back via OP_GET_BLOB, stages a goal, then fails -> zero new goals committed!
     let rb_err = call_mcp_raw(&mut server, &ws_hex, "goals_rollback_probe", json!({}))
         .expect_err("rollback probe must fail");
     assert!(
@@ -542,6 +842,39 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
     assert!(
         !list_after_rb.contains("should never be committed"),
         "failed tool must not commit staged writes:\n{list_after_rb}"
+    );
+
+    // 8. Workspace B isolation (separate Goals collection, no Relations mounted).
+    let list_b0 = call_mcp_raw(&mut server, &ws_b_hex, "goals_list", json!({ "all": true }))
+        .map_err(|e| anyhow!("ws_b goals_list failed: {e}"))?;
+    assert!(
+        !list_b0.contains("Ship zero-JSON Goals"),
+        "Workspace B must not see Workspace A goals:\n{list_b0}"
+    );
+    let no_rel_err = call_mcp_raw(
+        &mut server,
+        &ws_b_hex,
+        "goals_add",
+        json!({ "title": "ws_b alias test", "persona": "sol" }),
+    )
+    .expect_err("non-hex persona without Relations mounted must fail");
+    assert!(
+        no_rel_err.contains("Relations") || no_rel_err.contains("hex"),
+        "unexpected no-Relations persona error: {no_rel_err}"
+    );
+    let add_b = call_mcp_raw(
+        &mut server,
+        &ws_b_hex,
+        "goals_add",
+        json!({ "title": "Isolated Workspace B goal" }),
+    )
+    .map_err(|e| anyhow!("ws_b goals_add failed: {e}"))?;
+    assert!(add_b.starts_with("Added goal "));
+    let list_a_after_b = call_mcp_raw(&mut server, &ws_hex, "goals_list", json!({ "all": true }))
+        .map_err(|e| anyhow!("ws_a goals_list after ws_b failed: {e}"))?;
+    assert_eq!(
+        list_a_after_b, list_refreshed,
+        "Workspace B writes must not leak into Workspace A"
     );
 
     Ok(())
