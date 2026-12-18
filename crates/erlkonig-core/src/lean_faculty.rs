@@ -57,8 +57,12 @@ pub const ACTION_FACULTY_COMPILE: Id = id_hex!("56A68D72D9BDAFC75C16EC1BF6E29146
 /// Minted with `trible genid` on 2026-12-17: `2948C2F3DC9A820EFF29094D0EB79F4D`.
 pub const ACTION_FACULTY_LOAD: Id = id_hex!("2948C2F3DC9A820EFF29094D0EB79F4D");
 
-/// Expected ABI version exported by `erlkonig_faculty_abi_version`.
-pub const LEAN_FACULTY_ABI_VERSION: u32 = 1;
+/// Current ABI version exported by newly compiled faculties (`erlkonig_faculty_abi_version`).
+///
+/// - Version `1`: pure `utf8` / `bytes` exports.
+/// - Version `2`: adds zero-JSON host-callback `erlkonig_faculty_call_host` +
+///   `erlkonig_host_op` for native Lean `Constraint`/leaf/blob/write invocations.
+pub const LEAN_FACULTY_ABI_VERSION: u32 = 2;
 
 const BUILD_INPUT_DOMAIN: &[u8] = b"lean-faculty-build-inputs-v2\0";
 const ARTIFACT_DOMAIN: &[u8] = b"lean-faculty-artifact-v1\0";
@@ -68,6 +72,19 @@ type InitFn = unsafe extern "C" fn(c_int) -> c_int;
 type ThreadVoidFn = unsafe extern "C" fn();
 type CallFn =
     unsafe extern "C" fn(*const c_char, *const u8, usize, *mut *mut u8, *mut usize) -> c_int;
+type HostOpCb =
+    unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, *mut *mut u8, *mut usize) -> c_int;
+type HostFreeCb = unsafe extern "C" fn(*mut u8);
+type CallHostFn = unsafe extern "C" fn(
+    *const c_char,
+    HostOpCb,
+    HostFreeCb,
+    *mut c_void,
+    *const u8,
+    usize,
+    *mut *mut u8,
+    *mut usize,
+) -> c_int;
 type FreeFn = unsafe extern "C" fn(*mut u8);
 
 static RUNTIME_INIT_LOCK: Mutex<bool> = Mutex::new(false);
@@ -140,6 +157,10 @@ pub enum LeanFacultyError {
         symbol: String,
         code: i32,
     },
+    HostError {
+        symbol: String,
+        message: String,
+    },
     InvalidUtf8Output(std::string::FromUtf8Error),
     JsonCodec(serde_json::Error),
     Io(std::io::Error),
@@ -187,6 +208,9 @@ impl fmt::Display for LeanFacultyError {
             Self::InvokeFailed { symbol, code } => {
                 write!(f, "lean export {symbol} invocation failed (code {code})")
             }
+            Self::HostError { symbol, message } => {
+                write!(f, "lean host export {symbol} error: {message}")
+            }
             Self::InvalidUtf8Output(err) => {
                 write!(f, "lean utf8 export returned invalid UTF-8: {err}")
             }
@@ -211,6 +235,8 @@ pub enum LeanExportKind {
     Utf8,
     /// `def f (input : ByteArray) : ByteArray`
     Bytes,
+    /// `def f (input : ByteArray) : IO ByteArray` (with zero-JSON host callback vtable)
+    HostBytes,
 }
 
 impl LeanExportKind {
@@ -218,6 +244,7 @@ impl LeanExportKind {
         match self {
             Self::Utf8 => b"utf8",
             Self::Bytes => b"bytes",
+            Self::HostBytes => b"host_bytes",
         }
     }
 }
@@ -241,6 +268,13 @@ impl LeanExportSpec {
         Self {
             symbol: symbol.into(),
             kind: LeanExportKind::Bytes,
+        }
+    }
+
+    pub fn host_bytes(symbol: impl Into<String>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            kind: LeanExportKind::HostBytes,
         }
     }
 }
@@ -560,12 +594,54 @@ fn generate_abi_trampoline_c(
         ));
     }
     for e in exports {
-        c.push_str(&format!(
-            "extern lean_object* {}(lean_object*);\n",
-            e.symbol
-        ));
+        if e.kind == LeanExportKind::HostBytes && init_takes_world {
+            c.push_str(&format!(
+                "extern lean_object* {}(lean_object*, lean_object*);\n",
+                e.symbol
+            ));
+        } else {
+            c.push_str(&format!(
+                "extern lean_object* {}(lean_object*);\n",
+                e.symbol
+            ));
+        }
     }
-    c.push_str("\nLEAN_EXPORT uint32_t erlkonig_faculty_abi_version(void) { return 1u; }\n");
+    c.push_str("\ntypedef int32_t (*erlkonig_host_op_cb)(void*, uint32_t, const uint8_t*, size_t, uint8_t**, size_t*);\n");
+    c.push_str("typedef void (*erlkonig_host_free_cb)(uint8_t*);\n");
+    c.push_str("static _Thread_local erlkonig_host_op_cb g_host_op = NULL;\n");
+    c.push_str("static _Thread_local erlkonig_host_free_cb g_host_free = NULL;\n");
+    c.push_str("static _Thread_local void* g_host_ctx = NULL;\n\n");
+    if init_takes_world {
+        c.push_str("LEAN_EXPORT lean_object* erlkonig_host_op(uint32_t op, b_lean_obj_arg req, lean_object* w) {\n    (void)w;\n");
+    } else {
+        c.push_str(
+            "LEAN_EXPORT lean_object* erlkonig_host_op(uint32_t op, b_lean_obj_arg req) {\n",
+        );
+    }
+    c.push_str(
+        "    if (!g_host_op || !g_host_free) {\n\
+         \x20       lean_object* msg = lean_mk_string(\"erlkonig host vtable not bound\");\n\
+         \x20       return lean_io_result_mk_error(lean_mk_io_user_error(msg));\n\
+         \x20   }\n\
+         \x20   const uint8_t* req_ptr = lean_sarray_cptr(req);\n\
+         \x20   size_t req_len = lean_sarray_size(req);\n\
+         \x20   uint8_t* resp_ptr = NULL;\n\
+         \x20   size_t resp_len = 0;\n\
+         \x20   int32_t rc = g_host_op(g_host_ctx, op, req_ptr, req_len, &resp_ptr, &resp_len);\n\
+         \x20   if (rc != 0) {\n\
+         \x20       lean_object* msg = (resp_ptr && resp_len > 0)\n\
+         \x20           ? lean_mk_string_from_bytes((const char*)resp_ptr, resp_len)\n\
+         \x20           : lean_mk_string(\"host op failed\");\n\
+         \x20       if (resp_ptr) g_host_free(resp_ptr);\n\
+         \x20       return lean_io_result_mk_error(lean_mk_io_user_error(msg));\n\
+         \x20   }\n\
+         \x20   lean_object* out = lean_alloc_sarray(1, resp_len, resp_len);\n\
+         \x20   if (resp_len > 0 && resp_ptr) memcpy(lean_sarray_cptr(out), resp_ptr, resp_len);\n\
+         \x20   if (resp_ptr) g_host_free(resp_ptr);\n\
+         \x20   return lean_io_result_mk_ok(out);\n\
+         }\n\n",
+    );
+    c.push_str("\nLEAN_EXPORT uint32_t erlkonig_faculty_abi_version(void) { return 2u; }\n");
     c.push_str(
         "LEAN_EXPORT void erlkonig_faculty_thread_init(void) { lean_initialize_thread(); }\n",
     );
@@ -656,6 +732,86 @@ fn generate_abi_trampoline_c(
          \x20   if (!buf) { lean_dec_ref(ret); return -3; }\n\
          \x20   if (bytes > 0) memcpy(buf, lean_sarray_cptr(ret), bytes);\n\
          \x20   lean_dec_ref(ret);\n\
+         \x20   *out_ptr = buf;\n\
+         \x20   *out_len = bytes;\n\
+         \x20   return 0;\n\
+         }\n\n",
+    );
+
+    c.push_str(
+        "LEAN_EXPORT int32_t erlkonig_faculty_call_host(\n\
+         \x20   const char* name,\n\
+         \x20   erlkonig_host_op_cb op_cb,\n\
+         \x20   erlkonig_host_free_cb free_cb,\n\
+         \x20   void* ctx,\n\
+         \x20   const uint8_t* in_ptr,\n\
+         \x20   size_t in_len,\n\
+         \x20   uint8_t** out_ptr,\n\
+         \x20   size_t* out_len\n\
+         ) {\n\
+         \x20   if (!name || !op_cb || !free_cb || !out_ptr || !out_len) return -1;\n\
+         \x20   *out_ptr = NULL;\n\
+         \x20   *out_len = 0;\n",
+    );
+    if init_takes_world {
+        c.push_str("    lean_object* (*fn)(lean_object*, lean_object*) = NULL;\n");
+    } else {
+        c.push_str("    lean_object* (*fn)(lean_object*) = NULL;\n");
+    }
+    for e in exports
+        .iter()
+        .filter(|e| e.kind == LeanExportKind::HostBytes)
+    {
+        c.push_str(&format!(
+            "    if (strcmp(name, \"{}\") == 0) fn = {};\n",
+            e.symbol, e.symbol
+        ));
+    }
+    c.push_str(
+        "    if (!fn) return -2;\n\
+         \x20   erlkonig_host_op_cb prev_op = g_host_op;\n\
+         \x20   erlkonig_host_free_cb prev_free = g_host_free;\n\
+         \x20   void* prev_ctx = g_host_ctx;\n\
+         \x20   g_host_op = op_cb;\n\
+         \x20   g_host_free = free_cb;\n\
+         \x20   g_host_ctx = ctx;\n\
+         \x20   lean_object* arg = lean_alloc_sarray(1, in_len, in_len);\n\
+         \x20   if (in_len > 0 && in_ptr) memcpy(lean_sarray_cptr(arg), in_ptr, in_len);\n",
+    );
+    if init_takes_world {
+        c.push_str("    lean_object* res = fn(arg, lean_io_mk_world());\n");
+    } else {
+        c.push_str("    lean_object* res = fn(arg);\n");
+    }
+    c.push_str(
+        "    g_host_op = prev_op;\n\
+         \x20   g_host_free = prev_free;\n\
+         \x20   g_host_ctx = prev_ctx;\n\
+         \x20   if (lean_io_result_is_error(res)) {\n\
+         \x20       lean_object* err = lean_io_result_get_error(res);\n\
+         \x20       lean_object* s = NULL;\n\
+         \x20       if (lean_is_ctor(err)) {\n\
+         \x20           unsigned n = lean_ctor_num_objs(err);\n\
+         \x20           for (unsigned i = 0; i < n; ++i) {\n\
+         \x20               lean_object* f = lean_ctor_get(err, i);\n\
+         \x20               if (lean_is_string(f)) { s = f; break; }\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20       const char* cstr = s ? lean_string_cstr(s) : \"lean IO error\";\n\
+         \x20       size_t bytes = s ? (lean_string_size(s) > 0 ? lean_string_size(s) - 1 : 0) : strlen(cstr);\n\
+         \x20       uint8_t* buf = (uint8_t*)malloc(bytes > 0 ? bytes : 1);\n\
+         \x20       if (buf && bytes > 0) memcpy(buf, cstr, bytes);\n\
+         \x20       lean_dec_ref(res);\n\
+         \x20       *out_ptr = buf;\n\
+         \x20       *out_len = buf ? bytes : 0;\n\
+         \x20       return -4;\n\
+         \x20   }\n\
+         \x20   lean_object* val = lean_io_result_get_value(res);\n\
+         \x20   size_t bytes = lean_sarray_size(val);\n\
+         \x20   uint8_t* buf = (uint8_t*)malloc(bytes > 0 ? bytes : 1);\n\
+         \x20   if (!buf) { lean_dec_ref(res); return -3; }\n\
+         \x20   if (bytes > 0) memcpy(buf, lean_sarray_cptr(val), bytes);\n\
+         \x20   lean_dec_ref(res);\n\
          \x20   *out_ptr = buf;\n\
          \x20   *out_len = bytes;\n\
          \x20   return 0;\n\
@@ -1034,6 +1190,7 @@ pub struct LoadedLeanFaculty {
     thread_finalize: ThreadVoidFn,
     call_utf8_fn: CallFn,
     call_bytes_fn: CallFn,
+    call_host_fn: Option<CallHostFn>,
     free_fn: FreeFn,
 }
 
@@ -1137,7 +1294,7 @@ impl LoadedLeanFaculty {
         let abi_version_fn: AbiVersionFn =
             unsafe { load_symbol(handle, "erlkonig_faculty_abi_version")? };
         let abi_ver = unsafe { abi_version_fn() };
-        if abi_ver != LEAN_FACULTY_ABI_VERSION {
+        if abi_ver != 1 && abi_ver != LEAN_FACULTY_ABI_VERSION {
             return Err(LeanFacultyError::AbiVersionMismatch {
                 expected: LEAN_FACULTY_ABI_VERSION,
                 actual: abi_ver,
@@ -1151,6 +1308,11 @@ impl LoadedLeanFaculty {
             unsafe { load_symbol(handle, "erlkonig_faculty_thread_finalize")? };
         let call_utf8_fn: CallFn = unsafe { load_symbol(handle, "erlkonig_faculty_call_utf8")? };
         let call_bytes_fn: CallFn = unsafe { load_symbol(handle, "erlkonig_faculty_call_bytes")? };
+        let call_host_fn: Option<CallHostFn> = if abi_ver >= 2 {
+            Some(unsafe { load_symbol(handle, "erlkonig_faculty_call_host")? })
+        } else {
+            None
+        };
         let free_fn: FreeFn = unsafe { load_symbol(handle, "erlkonig_faculty_free")? };
 
         {
@@ -1180,6 +1342,7 @@ impl LoadedLeanFaculty {
             thread_finalize,
             call_utf8_fn,
             call_bytes_fn,
+            call_host_fn,
             free_fn,
         }))
     }
@@ -1226,6 +1389,123 @@ impl LoadedLeanFaculty {
     /// Invoke an exported `ByteArray -> ByteArray` Lean function.
     pub fn call_bytes(&self, export_name: &str, input: &[u8]) -> Result<Vec<u8>, LeanFacultyError> {
         self.invoke_raw(self.call_bytes_fn, export_name, input)
+    }
+
+    /// Invoke an exported `ByteArray -> IO ByteArray` Lean function with a
+    /// zero-JSON binary host-operation callback vtable (ABI v2).
+    pub fn call_host<F>(
+        &self,
+        export_name: &str,
+        input: &[u8],
+        mut handler: F,
+    ) -> Result<Vec<u8>, LeanFacultyError>
+    where
+        F: FnMut(u32, &[u8]) -> Result<Vec<u8>, String>,
+    {
+        let call_host_fn = self
+            .call_host_fn
+            .ok_or(LeanFacultyError::AbiVersionMismatch {
+                expected: LEAN_FACULTY_ABI_VERSION,
+                actual: 1,
+            })?;
+        let c_name = CString::new(export_name)
+            .map_err(|_| LeanFacultyError::InvalidExportName(export_name.to_owned()))?;
+        ensure_lean_thread(self.thread_init, self.thread_finalize);
+
+        unsafe extern "C" fn host_free_cb(ptr: *mut u8) {
+            if !ptr.is_null() {
+                unsafe { libc::free(ptr.cast::<c_void>()) };
+            }
+        }
+
+        unsafe extern "C" fn host_op_trampoline<F>(
+            ctx: *mut c_void,
+            op: u32,
+            req_ptr: *const u8,
+            req_len: usize,
+            resp_ptr: *mut *mut u8,
+            resp_len: *mut usize,
+        ) -> c_int
+        where
+            F: FnMut(u32, &[u8]) -> Result<Vec<u8>, String>,
+        {
+            if ctx.is_null() || resp_ptr.is_null() || resp_len.is_null() {
+                return -1;
+            }
+            unsafe {
+                *resp_ptr = std::ptr::null_mut();
+                *resp_len = 0;
+            }
+            let req = if req_len == 0 || req_ptr.is_null() {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(req_ptr, req_len) }
+            };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let handler = unsafe { &mut *(ctx as *mut F) };
+                handler(op, req)
+            }));
+            let (rc, bytes) = match res {
+                Ok(Ok(b)) => (0, b),
+                Ok(Err(msg)) => (-1, msg.into_bytes()),
+                Err(_) => (-2, b"host callback panicked".to_vec()),
+            };
+            let alloc_len = bytes.len().max(1);
+            let buf = unsafe { libc::malloc(alloc_len) } as *mut u8;
+            if buf.is_null() {
+                return -3;
+            }
+            if !bytes.is_empty() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+                }
+            }
+            unsafe {
+                *resp_ptr = buf;
+                *resp_len = bytes.len();
+            }
+            rc
+        }
+
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            call_host_fn(
+                c_name.as_ptr(),
+                host_op_trampoline::<F>,
+                host_free_cb,
+                (&mut handler as *mut F).cast::<c_void>(),
+                input.as_ptr(),
+                input.len(),
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        if rc == -2 {
+            return Err(LeanFacultyError::UnknownExport(export_name.to_owned()));
+        }
+        let result = if out_len == 0 || out_ptr.is_null() {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec()
+        };
+        if !out_ptr.is_null() {
+            unsafe { (self.free_fn)(out_ptr) };
+        }
+        if rc == -4 {
+            let message = String::from_utf8_lossy(&result).into_owned();
+            return Err(LeanFacultyError::HostError {
+                symbol: export_name.to_owned(),
+                message,
+            });
+        }
+        if rc != 0 {
+            return Err(LeanFacultyError::InvokeFailed {
+                symbol: export_name.to_owned(),
+                code: rc,
+            });
+        }
+        Ok(result)
     }
 
     fn invoke_raw(
@@ -1948,9 +2228,8 @@ end GoalsOrder
         let art_c_bytes = art_c.bytes.clone();
         let art_c_res = art_c.artifact_resource;
         let rev_c_fresh_thread = std::thread::spawn(move || {
-            let loaded =
-                LoadedLeanFaculty::load_verified_bytes(inputs_c, art_c_res, &art_c_bytes)
-                    .expect("load Rev C on fresh OS thread after dropping Rev A must succeed");
+            let loaded = LoadedLeanFaculty::load_verified_bytes(inputs_c, art_c_res, &art_c_bytes)
+                .expect("load Rev C on fresh OS thread after dropping Rev A must succeed");
             #[cfg(target_os = "linux")]
             assert_ne!(
                 loaded.staged_fd(),
