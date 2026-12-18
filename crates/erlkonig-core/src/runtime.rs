@@ -58,7 +58,7 @@ pub fn run_zooid_command(args: &[std::ffi::OsString]) -> Result<()> {
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
 mod wemm_upkeep;
-pub use wemm_upkeep::WemmUpkeepConfig;
+pub use wemm_upkeep::{DEFAULT_VOICE_YIELD_QUIET, WemmUpkeepConfig};
 mod discord_live;
 pub use discord_live::{DiscordLiveConfig, run_command as run_discord_live_command};
 mod shared_pile;
@@ -372,7 +372,7 @@ impl Runtime {
         };
         #[cfg(feature = "wemm")]
         let prepared_wemm = match control.wemm_upkeep() {
-            Some(config) => match wemm_upkeep::PreparedWemmUpkeep::prepare(&binding.pile, &config) {
+            Some(config) => match wemm_upkeep::PreparedWemmUpkeep::prepare(&shared_storage, &config) {
                 Ok(prepared) => Some(prepared),
                 Err(error) => {
                     let closed = node
@@ -463,11 +463,26 @@ impl Runtime {
             lock: Some(lock),
             startup_notice: control.notice(),
         };
+        let (prepared_discord_live, voice_activity) = match prepared_discord_live {
+            Some((discord_cfg, initial_live)) => {
+                let activity = Arc::new(faculties::discord::live::VoiceActivity::new());
+                (
+                    Some((discord_cfg, initial_live.with_voice_activity(Arc::clone(&activity)))),
+                    Some(activity),
+                )
+            }
+            None => (None, None),
+        };
+        #[cfg(not(feature = "wemm"))]
+        let _ = &voice_activity;
         #[cfg(feature = "wemm")]
         if let Some(prepared_wemm) = prepared_wemm {
             let wemm_stop = app.stop.subscribe();
-            app.workers
-                .push(prepared_wemm.start(shared_storage.clone(), wemm_stop)?);
+            app.workers.push(prepared_wemm.start(
+                shared_storage.clone(),
+                voice_activity,
+                wemm_stop,
+            )?);
         }
         let profile_dir = provisioned.then(|| layout.dir.clone());
         let profile_signer = app.binding.signer;
