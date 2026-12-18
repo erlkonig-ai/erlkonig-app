@@ -4,6 +4,7 @@ mod active_work;
 pub mod config;
 mod config_mcp;
 pub mod credentials;
+pub(crate) mod faculty_mcp;
 mod fd_diagnostics;
 mod immune_mcp;
 pub mod init;

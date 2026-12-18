@@ -20,6 +20,7 @@ use serde_json::{Value, json, value::RawValue};
 use triblespace::core::id::Id;
 
 use crate::config::NodeBinding;
+use crate::faculty_mcp;
 use crate::loaded_faculty::{self, LoadedFacultyRuntime};
 use crate::node_store::ConfigView;
 use crate::protected_access::ProtectedAccessBridge;
@@ -155,6 +156,24 @@ impl WorkspaceDispatch {
             FULFIL_REQUEST_LOCAL.input_schema,
         )?;
         register_tool(&mut tools, &mut schemas, &IMPORT_LOCAL, IMPORT_LOCAL.input_schema)?;
+        register_tool(
+            &mut tools,
+            &mut schemas,
+            &faculty_mcp::FACULTY_LIST,
+            faculty_mcp::FACULTY_LIST.input_schema,
+        )?;
+        register_tool(
+            &mut tools,
+            &mut schemas,
+            &faculty_mcp::FACULTY_COMPILE_PUBLISH,
+            faculty_mcp::FACULTY_COMPILE_PUBLISH.input_schema,
+        )?;
+        register_tool(
+            &mut tools,
+            &mut schemas,
+            &faculty_mcp::FACULTY_SELECT,
+            faculty_mcp::FACULTY_SELECT.input_schema,
+        )?;
         Ok(Self {
             node,
             storage,
@@ -376,6 +395,7 @@ impl Faculty for WorkspaceDispatch {
                     || name == ENTER_LOCAL.name
                     || name == FULFIL_REQUEST_LOCAL.name
                     || name == IMPORT_LOCAL.name
+                    || faculty_mcp::is_reserved_faculty_tool(&name)
                 {
                     bail!(
                         "loaded workspace faculty tool {name:?} collides with reserved host tool"
@@ -560,7 +580,38 @@ impl Faculty for WorkspaceDispatch {
         }
         let is_reserved_host_tool = name == ENTER_LOCAL.name
             || name == FULFIL_REQUEST_LOCAL.name
-            || name == IMPORT_LOCAL.name;
+            || name == IMPORT_LOCAL.name
+            || faculty_mcp::is_reserved_faculty_tool(name);
+        if faculty_mcp::is_reserved_faculty_tool(name) {
+            let workspace_storage = {
+                let owner = self.workspace_owner(&workspace)?;
+                owner.storage.clone()
+            };
+            let trusted = (self.config)()
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "node configuration is unavailable; native data recovery is required"
+                    )
+                })?
+                .trusted_faculty_collections()?;
+            let reserved = BTreeSet::from([
+                LIST.name,
+                ENTER_LOCAL.name,
+                FULFIL_REQUEST_LOCAL.name,
+                IMPORT_LOCAL.name,
+                faculty_mcp::FACULTY_LIST.name,
+                faculty_mcp::FACULTY_COMPILE_PUBLISH.name,
+                faculty_mcp::FACULTY_SELECT.name,
+            ]);
+            return faculty_mcp::call_faculty_tool(
+                name,
+                selected.arguments,
+                &workspace_storage,
+                &trusted,
+                &reserved,
+                out,
+            );
+        }
         if !is_reserved_host_tool && let Some(runtime) = &self.loaded_faculty {
             if workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID) {
                 // Clone workspace storage and drop `owner` borrow before invoking

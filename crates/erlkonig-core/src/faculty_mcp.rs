@@ -1,0 +1,862 @@
+//! Host-owned workspace substrate MCP tools for inspecting, compiling,
+//! publishing, pinning, rolling back, and withdrawing loaded Lean 4 faculties
+//! over live Streamable HTTP MCP (`b246c8b1`).
+//!
+//! These tools belong strictly to the host substrate (never overridable by
+//! loaded faculties) and enforce host trust consent (`trusted_faculty_collections`)
+//! and collection WRITE admission BEFORE invoking `lean` or `cc`.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, anyhow, bail};
+use faculties::mcp::{self, Bytes, Tool};
+use faculties::out::Out;
+use faculties::storage::Storage;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use triblespace::core::blob::IntoBlob;
+use triblespace::core::collection::{
+    Collection, CollectionHandle, CollectionSnapshotExt, CollectionStoreExt,
+};
+use triblespace::core::metadata;
+use triblespace::core::query::register::{ObservationOrder, maximal};
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
+use triblespace::prelude::*;
+
+use crate::lean_faculty::{
+    LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, build_input_resource,
+    compile_verified_sources,
+};
+use crate::loaded_faculty::{
+    self, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, FacultyToolRevision, TOOL_REVISION_TAG,
+    TOOL_SELECTION_TAG, active_workspace_tools, publish_tool_revision_with_roles,
+    select_workspace_tool, select_workspace_tool_pinned_with_roles,
+};
+use crate::workspace;
+
+pub(crate) const FACULTY_LIST: Tool = Tool {
+    name: "faculty_list",
+    description: "Inspect loaded workspace faculty tools, host trust consent, active revisions, and all stored tool revisions (including historical revisions available for rollback) in this workspace's routed faculty collections. Read-only; works on shared read-only faculty collections without executing any native code.",
+    input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+};
+
+pub(crate) const FACULTY_COMPILE_PUBLISH: Tool = Tool {
+    name: "faculty_compile_publish",
+    description: "Compile and typecheck/prove one or more Lean 4 modules using the local Lean toolchain and publish the resulting content-addressed native faculty tool revision(s) into this workspace's faculty collection. Requires the workspace's faculty collection to be BOTH host-trusted (via config_set_trusted_faculty_collection) AND WRITE-admitted before invoking Lean or the C compiler. Failed proofs or compilation errors publish nothing and leave active revisions serving undisturbed. When activate=true (default) and the workspace also routes a host-trusted writable faculty-selection collection, updates the workspace selection pin atomically after publication.",
+    input_schema: r#"{"type":"object","properties":{"entry_module":{"type":"string","minLength":1},"modules":{"type":"array","minItems":1,"items":{"type":"object","properties":{"module_name":{"type":"string","minLength":1},"source":{"type":"string","minLength":1}},"required":["module_name","source"],"additionalProperties":false}},"tools":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"description":{"type":"string","minLength":1},"input_schema":{"type":"string","minLength":1},"entry_symbol":{"type":"string","minLength":1},"required_roles":{"type":"array","items":{"type":"string"},"default":[]},"optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"write_roles":{"type":"array","items":{"type":"string"},"default":[]},"supersedes":{"type":"array","items":{"type":"string"}}},"required":["name","description","input_schema","entry_symbol"],"additionalProperties":false}},"activate":{"type":"boolean","default":true}},"required":["entry_module","modules","tools"],"additionalProperties":false}"#,
+};
+
+pub(crate) const FACULTY_SELECT: Tool = Tool {
+    name: "faculty_select",
+    description: "Activate, roll back, pin, or withdraw one loaded faculty tool in this workspace without restarting Erlkonig. With active=true, pins one exact revision ID from the workspace's faculty collection inside faculty-selection (requiring exact build_input_digest and artifact_digest when the faculty collection itself is untrusted/shared) with explicit allowed_optional_roles and allowed_write_roles (default read-only). With active=false, withdraws the tool immediately from tools/list and tools/call.",
+    input_schema: r#"{"type":"object","properties":{"tool":{"type":"string","minLength":1},"active":{"type":"boolean"},"revision":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$"},"build_input_digest":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"artifact_digest":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"allowed_optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"allowed_write_roles":{"type":"array","items":{"type":"string"},"default":[]}},"required":["tool","active"],"additionalProperties":false}"#,
+};
+
+pub(crate) fn is_reserved_faculty_tool(name: &str) -> bool {
+    name == FACULTY_LIST.name || name == FACULTY_COMPILE_PUBLISH.name || name == FACULTY_SELECT.name
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModuleArg {
+    module_name: String,
+    source: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolArg {
+    name: String,
+    description: String,
+    input_schema: String,
+    entry_symbol: String,
+    #[serde(default)]
+    required_roles: Vec<String>,
+    #[serde(default)]
+    optional_roles: Vec<String>,
+    #[serde(default)]
+    write_roles: Vec<String>,
+    supersedes: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompilePublishArgs {
+    entry_module: String,
+    modules: Vec<ModuleArg>,
+    tools: Vec<ToolArg>,
+    #[serde(default = "default_true")]
+    activate: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectArgs {
+    tool: String,
+    active: bool,
+    revision: Option<String>,
+    build_input_digest: Option<String>,
+    artifact_digest: Option<String>,
+    #[serde(default)]
+    allowed_optional_roles: Vec<String>,
+    #[serde(default)]
+    allowed_write_roles: Vec<String>,
+}
+
+fn format_handle(handle: CollectionHandle) -> String {
+    format!("blake3:{}", hex::encode(handle.raw))
+}
+
+fn format_role(role: Id) -> Value {
+    json!({
+        "role": workspace::role_name(role),
+        "role_id": format!("{role:X}"),
+    })
+}
+
+fn parse_role_list(specs: &[String]) -> Result<Vec<Id>> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let (id, _) = workspace::parse_role(spec)?;
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_id_hex(hex_str: &str, label: &str) -> Result<Id> {
+    if hex_str.len() != 32 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(mcp::invalid_arguments(format!(
+            "{label} must be an exact 32-hex ID"
+        )));
+    }
+    Id::from_hex(hex_str).with_context(|| format!("invalid {label}"))
+}
+
+fn is_consented(
+    revision: &FacultyToolRevision,
+    trusted: &BTreeSet<CollectionHandle>,
+) -> bool {
+    match &revision.pinned_selection {
+        Some(pin) => {
+            trusted.contains(&pin.selection_collection)
+                && (trusted.contains(&revision.faculty_collection)
+                    || (pin.build_input_digest.is_some() && pin.artifact_digest.is_some()))
+        }
+        None => trusted.contains(&revision.faculty_collection),
+    }
+}
+
+fn read_text(
+    snapshot: &impl BlobStoreGet,
+    handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+) -> Result<String> {
+    let text: View<str> = snapshot
+        .get(handle)
+        .map_err(|error| anyhow!("read UTF-8 text blob: {error:?}"))?;
+    Ok(text.to_string())
+}
+
+fn read_fact_collection(
+    collection: Collection<blobencodings::SimpleArchive>,
+    snapshot: &triblespace::core::repo::pile::PileSnapshot,
+) -> Result<TribleSet> {
+    let observed = snapshot
+        .collection(collection)
+        .map_err(|error| anyhow!("observe collection: {error:?}"))?;
+    observed
+        .view::<TribleSet>()
+        .map_err(|error| anyhow!("materialize collection facts: {error:?}"))
+}
+
+struct RevisionSummary {
+    revision_id: Id,
+    tool_name: String,
+    description: String,
+    entry_symbol: String,
+    enabled: bool,
+    build_input_digest: Option<String>,
+    artifact_digest: Option<String>,
+    required_roles: Vec<Id>,
+    optional_roles: Vec<Id>,
+    write_roles: Vec<Id>,
+    is_maximal: bool,
+}
+
+fn list_all_revisions(storage: &Storage) -> Result<Vec<RevisionSummary>> {
+    let Some(_) = storage
+        .collection_routes()
+        .and_then(|routes| routes.get(&FACULTY_SCOPE_ID).copied())
+    else {
+        return Ok(Vec::new());
+    };
+    storage.with_store(|store, signer, runtime| {
+        let faculty_col = storage.open_collection_read(
+            store,
+            FACULTY_SCOPE_ID,
+            signer.verifying_key(),
+            runtime,
+        )?;
+        let snapshot = store.snapshot()?;
+        let facts = read_fact_collection(faculty_col, &snapshot)?;
+        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+        let maximal_ids: BTreeSet<Id> = find!(
+            rev_id: Id,
+            and!(
+                pattern!(&facts, [{ ?rev_id @ metadata::tag: TOOL_REVISION_TAG }]),
+                maximal(rev_id, &order),
+            )
+        )
+        .collect();
+        let all_ids: BTreeSet<Id> = find!(
+            rev_id: Id,
+            pattern!(&facts, [{ ?rev_id @ metadata::tag: TOOL_REVISION_TAG }])
+        )
+        .collect();
+
+        let mut rows = Vec::new();
+        for rev_id in all_ids {
+            let Some(name_h) = find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::tool_name: ?h }])
+            )
+            .next() else {
+                continue;
+            };
+            let tool_name = read_text(&snapshot, name_h)?;
+            let enabled = find!(
+                flag: bool,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::enabled: ?flag }])
+            )
+            .next()
+            .unwrap_or(false);
+            let description = match find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::description: ?h }])
+            )
+            .next()
+            {
+                Some(h) => read_text(&snapshot, h)?,
+                None => String::new(),
+            };
+            let entry_symbol = match find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::entry_symbol: ?h }])
+            )
+            .next()
+            {
+                Some(h) => read_text(&snapshot, h)?,
+                None => String::new(),
+            };
+            let build_input_digest = match find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::build_input_digest: ?h }])
+            )
+            .next()
+            {
+                Some(h) => Some(read_text(&snapshot, h)?),
+                None => None,
+            };
+            let artifact_digest = match find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::artifact_digest: ?h }])
+            )
+            .next()
+            {
+                Some(h) => Some(read_text(&snapshot, h)?),
+                None => None,
+            };
+            let required_roles: Vec<Id> = find!(
+                role: Id,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::required_role: ?role }])
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+            let optional_roles: Vec<Id> = find!(
+                role: Id,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::optional_role: ?role }])
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+            let write_roles: Vec<Id> = find!(
+                role: Id,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::write_role: ?role }])
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+            rows.push(RevisionSummary {
+                revision_id: rev_id,
+                tool_name,
+                description,
+                entry_symbol,
+                enabled,
+                build_input_digest,
+                artifact_digest,
+                required_roles,
+                optional_roles,
+                write_roles,
+                is_maximal: maximal_ids.contains(&rev_id),
+            });
+        }
+        Ok(rows)
+    })
+}
+
+fn maximal_revision_heads_for_tool(storage: &Storage, tool_name: &str) -> Result<Vec<Id>> {
+    storage.with_store(|store, signer, runtime| {
+        let faculty_col = storage.open_collection_read(
+            store,
+            FACULTY_SCOPE_ID,
+            signer.verifying_key(),
+            runtime,
+        )?;
+        let snapshot = store.snapshot()?;
+        let facts = read_fact_collection(faculty_col, &snapshot)?;
+        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+        let mut heads = Vec::new();
+        for (rev_id, name_h) in find!(
+            (rev_id: Id, name_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
+            and!(
+                pattern!(&facts, [{ ?rev_id @
+                    metadata::tag: TOOL_REVISION_TAG,
+                    loaded_faculty::schema::tool_name: ?name_h,
+                }]),
+                maximal(rev_id, &order),
+            )
+        ) {
+            if read_text(&snapshot, name_h)? == tool_name {
+                heads.push(rev_id);
+            }
+        }
+        heads.sort_unstable();
+        heads.dedup();
+        Ok(heads)
+    })
+}
+
+fn maximal_selection_heads_for_tool(storage: &Storage, tool_name: &str) -> Result<Vec<Id>> {
+    storage.with_store(|store, signer, runtime| {
+        let sel_col = storage.open_collection_read(
+            store,
+            FACULTY_SELECTION_SCOPE_ID,
+            signer.verifying_key(),
+            runtime,
+        )?;
+        let snapshot = store.snapshot()?;
+        let facts = read_fact_collection(sel_col, &snapshot)?;
+        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+        let mut heads = Vec::new();
+        for (sel_id, name_h) in find!(
+            (sel_id: Id, name_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
+            and!(
+                pattern!(&facts, [{ ?sel_id @
+                    metadata::tag: TOOL_SELECTION_TAG,
+                    loaded_faculty::schema::tool_name: ?name_h,
+                }]),
+                maximal(sel_id, &order),
+            )
+        ) {
+            if read_text(&snapshot, name_h)? == tool_name {
+                heads.push(sel_id);
+            }
+        }
+        heads.sort_unstable();
+        heads.dedup();
+        Ok(heads)
+    })
+}
+
+pub(crate) fn call_faculty_tool(
+    name: &str,
+    arguments: Bytes,
+    storage: &Storage,
+    trusted_collections: &BTreeSet<CollectionHandle>,
+    reserved_names: &BTreeSet<&str>,
+    out: &mut Out<'_>,
+) -> Result<()> {
+    let result = match name {
+        "faculty_list" => {
+            let _: Empty = mcp::decode_arguments(arguments)?;
+            let faculty_handle = storage
+                .collection_routes()
+                .and_then(|routes| routes.get(&FACULTY_SCOPE_ID).copied());
+            let selection_handle = storage
+                .collection_routes()
+                .and_then(|routes| routes.get(&FACULTY_SELECTION_SCOPE_ID).copied());
+            let active = active_workspace_tools(storage)?;
+            let revisions = list_all_revisions(storage)?;
+            let active_json: Vec<Value> = active
+                .values()
+                .map(|rev| {
+                    json!({
+                        "tool": rev.tool_name,
+                        "revision": format!("{:X}", rev.revision_id),
+                        "description": rev.description,
+                        "entry_symbol": rev.entry_symbol,
+                        "build_input_digest": rev.build_input_digest,
+                        "artifact_digest": rev.artifact_digest,
+                        "required_roles": rev.required_roles.iter().copied().map(format_role).collect::<Vec<_>>(),
+                        "optional_roles": rev.optional_roles.iter().copied().map(format_role).collect::<Vec<_>>(),
+                        "write_roles": rev.write_roles.iter().copied().map(format_role).collect::<Vec<_>>(),
+                        "consented": is_consented(rev, trusted_collections),
+                        "pinned_selection": rev.pinned_selection.as_ref().map(|pin| json!({
+                            "selection_collection": format_handle(pin.selection_collection),
+                            "build_input_digest": pin.build_input_digest,
+                            "artifact_digest": pin.artifact_digest,
+                            "allowed_optional_roles": pin.allowed_optional_roles.iter().copied().map(format_role).collect::<Vec<_>>(),
+                            "allowed_write_roles": pin.allowed_write_roles.iter().copied().map(format_role).collect::<Vec<_>>(),
+                        })),
+                    })
+                })
+                .collect();
+            let revisions_json: Vec<Value> = revisions
+                .into_iter()
+                .map(|rev| {
+                    json!({
+                        "revision": format!("{:X}", rev.revision_id),
+                        "tool": rev.tool_name,
+                        "enabled": rev.enabled,
+                        "maximal": rev.is_maximal,
+                        "description": rev.description,
+                        "entry_symbol": rev.entry_symbol,
+                        "build_input_digest": rev.build_input_digest,
+                        "artifact_digest": rev.artifact_digest,
+                        "required_roles": rev.required_roles.into_iter().map(format_role).collect::<Vec<_>>(),
+                        "optional_roles": rev.optional_roles.into_iter().map(format_role).collect::<Vec<_>>(),
+                        "write_roles": rev.write_roles.into_iter().map(format_role).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            json!({
+                "faculty_collection": faculty_handle.map(format_handle),
+                "faculty_collection_trusted": faculty_handle.is_some_and(|h| trusted_collections.contains(&h)),
+                "selection_collection": selection_handle.map(format_handle),
+                "selection_collection_trusted": selection_handle.is_some_and(|h| trusted_collections.contains(&h)),
+                "active_tools": active_json,
+                "revisions": revisions_json,
+            })
+        }
+        "faculty_compile_publish" => {
+            let args: CompilePublishArgs = mcp::decode_arguments(arguments)?;
+            let faculty_handle = storage
+                .collection_routes()
+                .and_then(|routes| routes.get(&FACULTY_SCOPE_ID).copied())
+                .ok_or_else(|| {
+                    mcp::invalid_arguments(
+                        "workspace has no faculty role; add one via config_edit_workspace(add_private_role: \"faculty\")",
+                    )
+                })?;
+
+            // Host consent gate BEFORE invoking Lean or C compiler (`c4bffb47`).
+            if !trusted_collections.contains(&faculty_handle) {
+                bail!(
+                    "host has not consented to compile or publish native Lean faculties into untrusted collection {}; trust it first via config_set_trusted_faculty_collection",
+                    format_handle(faculty_handle)
+                );
+            }
+
+            // Verify WRITE admission on `faculty` (and on `faculty-selection` if activating there)
+            // BEFORE touching the toolchain or filesystem.
+            let selection_handle = storage
+                .collection_routes()
+                .and_then(|routes| routes.get(&FACULTY_SELECTION_SCOPE_ID).copied());
+            let (faculty_col, selection_col) = storage.with_store(|store, signer, runtime| {
+                let fac = storage.open_collection_write(
+                    store,
+                    FACULTY_SCOPE_ID,
+                    signer.verifying_key(),
+                    runtime,
+                )?;
+                let sel = if args.activate && selection_handle.is_some() {
+                    let sel_h = selection_handle.unwrap();
+                    if !trusted_collections.contains(&sel_h) {
+                        bail!(
+                            "host has not consented to activate native Lean faculties in untrusted faculty-selection collection {}; trust it via config_set_trusted_faculty_collection or pass activate=false",
+                            format_handle(sel_h)
+                        );
+                    }
+                    Some(storage.open_collection_write(
+                        store,
+                        FACULTY_SELECTION_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )?)
+                } else {
+                    None
+                };
+                Ok((fac, sel))
+            })?;
+
+            // Validate tool definitions, JSON schemas, roles, and unique names/exports.
+            let mut seen_tools = BTreeSet::new();
+            let mut seen_exports = BTreeSet::new();
+            struct PreparedTool {
+                name: String,
+                description: String,
+                input_schema: String,
+                entry_symbol: String,
+                required_roles: Vec<Id>,
+                optional_roles: Vec<Id>,
+                write_roles: Vec<Id>,
+                explicit_supersedes: Option<Vec<Id>>,
+            }
+            let mut prepared_tools = Vec::with_capacity(args.tools.len());
+            for tool in &args.tools {
+                if reserved_names.contains(tool.name.as_str()) {
+                    return Err(mcp::invalid_arguments(format!(
+                        "loaded faculty tool {:?} cannot collide with reserved host tool",
+                        tool.name
+                    )));
+                }
+                if !seen_tools.insert(tool.name.clone()) {
+                    return Err(mcp::invalid_arguments(format!(
+                        "duplicate tool name {:?} in compile request",
+                        tool.name
+                    )));
+                }
+                let schema_val: Value = serde_json::from_str(&tool.input_schema)
+                    .map_err(|e| mcp::invalid_arguments(format!("invalid input_schema JSON for {:?}: {e}", tool.name)))?;
+                if !schema_val.is_object() {
+                    return Err(mcp::invalid_arguments(format!(
+                        "input_schema for {:?} must be a JSON object",
+                        tool.name
+                    )));
+                }
+                seen_exports.insert(tool.entry_symbol.clone());
+                let required_roles = parse_role_list(&tool.required_roles)?;
+                let optional_roles = parse_role_list(&tool.optional_roles)?;
+                let write_roles = parse_role_list(&tool.write_roles)?;
+                let explicit_supersedes = match &tool.supersedes {
+                    Some(list) => Some(
+                        list.iter()
+                            .map(|id| parse_id_hex(id, "supersedes"))
+                            .collect::<Result<Vec<_>>>()?,
+                    ),
+                    None => None,
+                };
+                prepared_tools.push(PreparedTool {
+                    name: tool.name.clone(),
+                    description: tool.description.clone(),
+                    input_schema: tool.input_schema.clone(),
+                    entry_symbol: tool.entry_symbol.clone(),
+                    required_roles,
+                    optional_roles,
+                    write_roles,
+                    explicit_supersedes,
+                });
+            }
+
+            // Compute pure content-addressed source handles in memory BEFORE compiling
+            // so a failed Lean proof writes zero bytes to the pile.
+            let tc = LeanToolchain::discover()
+                .map_err(|e| anyhow!("discover Lean 4 toolchain: {e}"))?;
+            let mut module_specs = Vec::with_capacity(args.modules.len());
+            let mut module_sources = Vec::with_capacity(args.modules.len());
+            for m in &args.modules {
+                let blob_handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+                    IntoBlob::<blobencodings::UTF8String>::to_blob(m.source.clone())
+                        .get_handle()
+                        .into();
+                module_specs.push(LeanModuleSource {
+                    module_name: m.module_name.as_str(),
+                    blob_handle,
+                });
+                module_sources.push((m.module_name.as_str(), m.source.clone()));
+            }
+            let export_names: Vec<&str> = seen_exports.iter().map(String::as_str).collect();
+            let exports: Vec<LeanExportSpec> =
+                export_names.iter().copied().map(LeanExportSpec::utf8).collect();
+            let spec = LeanBuildSpec {
+                entry_module: args.entry_module.as_str(),
+                modules: module_specs,
+                exports,
+            };
+            let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec)
+                .map_err(|e| anyhow!("compute Lean build input digest: {e}"))?;
+
+            // Compile & typecheck/prove into a private 0700 scratch directory
+            // that is removed automatically on both success and failure.
+            struct ScratchBuildDir(PathBuf);
+            impl Drop for ScratchBuildDir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let scratch_path =
+                std::env::temp_dir().join(format!("erlkonig-lean-build-{:X}", genid().id));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&scratch_path)
+                    .context("create temporary Lean build directory")?;
+            }
+            #[cfg(not(unix))]
+            std::fs::create_dir(&scratch_path).context("create temporary Lean build directory")?;
+            let temp_dir = ScratchBuildDir(scratch_path);
+            let compiled = compile_verified_sources(
+                &tc,
+                build_inputs,
+                &spec,
+                &module_sources,
+                &temp_dir.0,
+            )
+            .map_err(|e| anyhow!("Lean compile/proof failed (nothing published): {e}"))?;
+            drop(temp_dir);
+
+            let build_input_hex = hex::encode(compiled.build_inputs.as_bytes());
+            let artifact_hex = hex::encode(compiled.artifact_resource.as_bytes());
+            // Keep the entry module's exact source beside each tool revision for "view source".
+            let entry_source = args
+                .modules
+                .iter()
+                .find(|m| m.module_name == args.entry_module)
+                .map(|m| m.source.as_bytes())
+                .unwrap_or_else(|| args.modules[0].source.as_bytes());
+
+            let mut published = Vec::with_capacity(prepared_tools.len());
+            for tool in prepared_tools {
+                let supersedes = match tool.explicit_supersedes {
+                    Some(ids) => ids,
+                    None => maximal_revision_heads_for_tool(storage, &tool.name)?,
+                };
+                let rev_id = publish_tool_revision_with_roles(
+                    storage,
+                    faculty_col,
+                    &tool.name,
+                    &tool.description,
+                    &tool.input_schema,
+                    &tool.required_roles,
+                    &tool.optional_roles,
+                    &tool.write_roles,
+                    &tool.entry_symbol,
+                    Some(entry_source),
+                    Some(&compiled.bytes),
+                    Some(&build_input_hex),
+                    Some(&artifact_hex),
+                    &supersedes,
+                )?;
+                let selection_id = if let Some(sel_col) = selection_col {
+                    let prev_sel = maximal_selection_heads_for_tool(storage, &tool.name)?;
+                    let sel = select_workspace_tool_pinned_with_roles(
+                        storage,
+                        sel_col,
+                        &tool.name,
+                        rev_id,
+                        &build_input_hex,
+                        &artifact_hex,
+                        &tool.optional_roles,
+                        &tool.write_roles,
+                        &prev_sel,
+                    )?;
+                    Some(format!("{sel:X}"))
+                } else {
+                    None
+                };
+                published.push(json!({
+                    "tool": tool.name,
+                    "revision": format!("{rev_id:X}"),
+                    "superseded": supersedes.iter().map(|id| format!("{id:X}")).collect::<Vec<_>>(),
+                    "selection": selection_id,
+                }));
+            }
+
+            json!({
+                "toolchain": tc.version,
+                "target_triple": tc.target_triple,
+                "build_input_digest": build_input_hex,
+                "artifact_digest": artifact_hex,
+                "artifact_bytes": compiled.bytes.len(),
+                "activated": args.activate,
+                "published": published,
+            })
+        }
+        "faculty_select" => {
+            let args: SelectArgs = mcp::decode_arguments(arguments)?;
+            if reserved_names.contains(args.tool.as_str()) {
+                return Err(mcp::invalid_arguments(format!(
+                    "cannot select or withdraw reserved host tool {:?}",
+                    args.tool
+                )));
+            }
+            let faculty_handle = storage
+                .collection_routes()
+                .and_then(|routes| routes.get(&FACULTY_SCOPE_ID).copied())
+                .ok_or_else(|| {
+                    mcp::invalid_arguments(
+                        "workspace has no faculty role; add one via config_edit_workspace(add_private_role: \"faculty\")",
+                    )
+                })?;
+            let selection_handle = storage
+                .collection_routes()
+                .and_then(|routes| routes.get(&FACULTY_SELECTION_SCOPE_ID).copied());
+
+            if args.active {
+                let Some(_) = selection_handle else {
+                    return Err(mcp::invalid_arguments(
+                        "pinning or rolling back a specific revision requires a workspace faculty-selection role; add one via config_edit_workspace(add_private_role: \"faculty-selection\")",
+                    ));
+                };
+                let rev_hex = args.revision.as_deref().ok_or_else(|| {
+                    mcp::invalid_arguments("revision (32-hex) is required when active=true")
+                })?;
+                let rev_id = parse_id_hex(rev_hex, "revision")?;
+                let revisions = list_all_revisions(storage)?;
+                let target = revisions
+                    .into_iter()
+                    .find(|r| r.revision_id == rev_id)
+                    .ok_or_else(|| {
+                        mcp::invalid_arguments(format!(
+                            "revision {rev_id:X} not found in workspace faculty collection"
+                        ))
+                    })?;
+                if target.tool_name != args.tool {
+                    return Err(mcp::invalid_arguments(format!(
+                        "revision {rev_id:X} belongs to tool {:?}, not {:?}",
+                        target.tool_name, args.tool
+                    )));
+                }
+                let faculty_is_trusted = trusted_collections.contains(&faculty_handle);
+                let build_digest = match (&args.build_input_digest, &target.build_input_digest) {
+                    (Some(given), Some(actual)) => {
+                        if !given.eq_ignore_ascii_case(actual) {
+                            bail!(
+                                "build_input_digest mismatch for revision {rev_id:X}: supplied {given}, revision carries {actual}"
+                            );
+                        }
+                        actual.clone()
+                    }
+                    (Some(_), None) => {
+                        bail!("revision {rev_id:X} carries no build_input_digest")
+                    }
+                    (None, Some(actual)) if faculty_is_trusted => actual.clone(),
+                    (None, _) => {
+                        return Err(mcp::invalid_arguments(
+                            "build_input_digest is required when pinning a revision from an untrusted/shared faculty collection",
+                        ));
+                    }
+                };
+                let artifact_digest = match (&args.artifact_digest, &target.artifact_digest) {
+                    (Some(given), Some(actual)) => {
+                        if !given.eq_ignore_ascii_case(actual) {
+                            bail!(
+                                "artifact_digest mismatch for revision {rev_id:X}: supplied {given}, revision carries {actual}"
+                            );
+                        }
+                        actual.clone()
+                    }
+                    (Some(_), None) => {
+                        bail!("revision {rev_id:X} carries no artifact_digest")
+                    }
+                    (None, Some(actual)) if faculty_is_trusted => actual.clone(),
+                    (None, _) => {
+                        return Err(mcp::invalid_arguments(
+                            "artifact_digest is required when pinning a revision from an untrusted/shared faculty collection",
+                        ));
+                    }
+                };
+                let allowed_optional = parse_role_list(&args.allowed_optional_roles)?;
+                let allowed_write = parse_role_list(&args.allowed_write_roles)?;
+                let sel_col = storage.with_store(|store, signer, runtime| {
+                    storage.open_collection_write(
+                        store,
+                        FACULTY_SELECTION_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )
+                })?;
+                let prev_sel = maximal_selection_heads_for_tool(storage, &args.tool)?;
+                let sel_id = select_workspace_tool_pinned_with_roles(
+                    storage,
+                    sel_col,
+                    &args.tool,
+                    rev_id,
+                    &build_digest,
+                    &artifact_digest,
+                    &allowed_optional,
+                    &allowed_write,
+                    &prev_sel,
+                )?;
+                json!({
+                    "tool": args.tool,
+                    "active": true,
+                    "selection": format!("{sel_id:X}"),
+                    "revision": format!("{rev_id:X}"),
+                    "build_input_digest": build_digest,
+                    "artifact_digest": artifact_digest,
+                    "allowed_optional_roles": allowed_optional.into_iter().map(format_role).collect::<Vec<_>>(),
+                    "allowed_write_roles": allowed_write.into_iter().map(format_role).collect::<Vec<_>>(),
+                    "superseded": prev_sel.iter().map(|id| format!("{id:X}")).collect::<Vec<_>>(),
+                })
+            } else if selection_handle.is_some() {
+                let sel_col = storage.with_store(|store, signer, runtime| {
+                    storage.open_collection_write(
+                        store,
+                        FACULTY_SELECTION_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )
+                })?;
+                let prev_sel = maximal_selection_heads_for_tool(storage, &args.tool)?;
+                let sel_id =
+                    select_workspace_tool(storage, sel_col, &args.tool, None, &prev_sel)?;
+                json!({
+                    "tool": args.tool,
+                    "active": false,
+                    "selection": format!("{sel_id:X}"),
+                    "superseded": prev_sel.iter().map(|id| format!("{id:X}")).collect::<Vec<_>>(),
+                })
+            } else {
+                // Single-collection private workspace: withdraw by superseding
+                // maximal revisions of `tool` with a disabled tombstone revision.
+                let prev_revs = maximal_revision_heads_for_tool(storage, &args.tool)?;
+                let rev_id = genid();
+                let rev_raw = *rev_id;
+                storage.with_store(|store, signer, runtime| {
+                    let fac_col = storage.open_collection_write(
+                        store,
+                        FACULTY_SCOPE_ID,
+                        signer.verifying_key(),
+                        runtime,
+                    )?;
+                    let frag = entity! { &rev_id @
+                        metadata::tag: TOOL_REVISION_TAG,
+                        loaded_faculty::schema::tool_name: args.tool.as_str(),
+                        loaded_faculty::schema::enabled: false,
+                        metadata::supersedes*: prev_revs.iter().copied(),
+                    };
+                    store
+                        .commit(fac_col, signer, frag)
+                        .map_err(|e| anyhow!("commit faculty tool withdrawal: {e:?}"))?;
+                    store
+                        .flush()
+                        .map_err(|e| anyhow!("flush faculty tool withdrawal: {e:?}"))?;
+                    Ok(())
+                })?;
+                json!({
+                    "tool": args.tool,
+                    "active": false,
+                    "withdrawal": format!("{rev_raw:X}"),
+                    "superseded": prev_revs.iter().map(|id| format!("{id:X}")).collect::<Vec<_>>(),
+                })
+            }
+        }
+        _ => bail!("unknown faculty substrate tool {name:?}"),
+    };
+    out.text(serde_json::to_string(&result)?)
+}

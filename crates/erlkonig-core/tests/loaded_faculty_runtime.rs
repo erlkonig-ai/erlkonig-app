@@ -673,3 +673,293 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
 
     runtime.finish().unwrap();
 }
+
+#[test]
+fn runtime_faculty_mcp_compiles_proves_hotswaps_rolls_back_and_withdraws_live() {
+    let _tc = LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for live faculty_mcp HTTP E2E test");
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir).unwrap();
+    let signer = init::prepare(&layout.bootstrap()).unwrap();
+
+    // Start completely blank ordinary Runtime — zero Rust compile/publish helpers!
+    {
+        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+            },
+        )
+        .unwrap();
+        node.close().unwrap();
+    }
+
+    let mut runtime = Runtime::start(&layout).unwrap();
+    let mut http = McpHttpSession::open(&runtime, &layout);
+
+    // 1. Create workspace with "faculty" + "faculty-selection" purely over HTTP ConfigMcp.
+    let inspect0: Value =
+        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let ws0 = serde_json::from_str::<Value>(&call_text(&http.call(
+        "config_create_workspace",
+        json!({"observation": inspect0["observation"], "label": "Self-Hosted Lean Workshop"}),
+    )))
+    .unwrap()["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let inspect1: Value =
+        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let ws1 = serde_json::from_str::<Value>(&call_text(&http.call(
+        "config_edit_workspace",
+        json!({"observation": inspect1["observation"], "workspace": ws0, "add_private_role": "faculty"}),
+    )))
+    .unwrap()["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let inspect2: Value =
+        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let ws = serde_json::from_str::<Value>(&call_text(&http.call(
+        "config_edit_workspace",
+        json!({"observation": inspect2["observation"], "workspace": ws1, "add_private_role": "faculty-selection"}),
+    )))
+    .unwrap()["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let inspect3: Value =
+        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let ws_obj = inspect3["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws.as_str()))
+        .unwrap();
+    let faculty_root = ws_obj["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"].as_str() == Some("faculty"))
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let selection_root = ws_obj["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"].as_str() == Some("faculty-selection"))
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let lean_v1 = r#"namespace WorkshopCalc
+def tag : String := "calc-v1"
+theorem tag_ok : tag.length = 7 := by decide
+
+@[export erlkonig_calc]
+def run (envelope : String) : String :=
+  tag ++ ":" ++ toString envelope.length
+end WorkshopCalc
+"#;
+    let lean_broken = r#"namespace WorkshopCalc
+def tag : String := "calc-broken"
+theorem tag_ok : tag.length = 7 := by decide
+
+@[export erlkonig_calc]
+def run (envelope : String) : String :=
+  tag
+end WorkshopCalc
+"#;
+    let lean_v2 = r#"namespace WorkshopCalc
+def tag : String := "calc-v2"
+theorem tag_ok : tag.length = 7 := by decide
+
+@[export erlkonig_calc]
+def run (envelope : String) : String :=
+  tag ++ ":" ++ toString envelope.length
+end WorkshopCalc
+"#;
+    let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+
+    // 2. Before host trust: faculty_compile_publish refuses BEFORE invoking Lean!
+    let untrusted_compile = http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "entry_module": "WorkshopCalc",
+            "modules": [{"module_name": "WorkshopCalc", "source": lean_v1}],
+            "tools": [{
+                "name": "workshop_calc",
+                "description": "Live Lean calculator v1",
+                "input_schema": schema,
+                "entry_symbol": "erlkonig_calc",
+            }],
+        }),
+    );
+    assert_eq!(
+        untrusted_compile["result"]["isError"],
+        Value::Bool(true),
+        "{untrusted_compile}"
+    );
+    assert!(
+        untrusted_compile.to_string().contains("host has not consented"),
+        "{untrusted_compile}"
+    );
+
+    // 3. Trust both faculty and faculty-selection via ConfigMcp.
+    let obs = serde_json::from_str::<Value>(&call_text(&http.call("config_inspect", json!({}))))
+        .unwrap()["observation"]
+        .clone();
+    call_text(&http.call(
+        "config_set_trusted_faculty_collection",
+        json!({"observation": obs, "root": faculty_root, "trusted": true}),
+    ));
+    let obs = serde_json::from_str::<Value>(&call_text(&http.call("config_inspect", json!({}))))
+        .unwrap()["observation"]
+        .clone();
+    call_text(&http.call(
+        "config_set_trusted_faculty_collection",
+        json!({"observation": obs, "root": selection_root, "trusted": true}),
+    ));
+
+    // 4. Broken Lean proof is rejected and publishes ZERO revisions.
+    let broken_reply = http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "entry_module": "WorkshopCalc",
+            "modules": [{"module_name": "WorkshopCalc", "source": lean_broken}],
+            "tools": [{
+                "name": "workshop_calc",
+                "description": "Broken Lean calculator",
+                "input_schema": schema,
+                "entry_symbol": "erlkonig_calc",
+            }],
+        }),
+    );
+    assert_eq!(
+        broken_reply["result"]["isError"],
+        Value::Bool(true),
+        "{broken_reply}"
+    );
+    assert!(
+        broken_reply.to_string().contains("Lean compile/proof failed"),
+        "{broken_reply}"
+    );
+    let listed_empty: Value = serde_json::from_str(&call_text(
+        &http.call("faculty_list", json!({"workspace": ws})),
+    ))
+    .unwrap();
+    assert_eq!(listed_empty["revisions"], json!([]));
+    assert_eq!(listed_empty["active_tools"], json!([]));
+
+    // 5. Compile & publish proved Lean v1 purely over HTTP MCP -> appears live and executes!
+    let pub_v1: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "entry_module": "WorkshopCalc",
+            "modules": [{"module_name": "WorkshopCalc", "source": lean_v1}],
+            "tools": [{
+                "name": "workshop_calc",
+                "description": "Live Lean calculator v1",
+                "input_schema": schema,
+                "entry_symbol": "erlkonig_calc",
+            }],
+        }),
+    )))
+    .unwrap();
+    let rev_v1 = pub_v1["published"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let build_v1 = pub_v1["build_input_digest"].as_str().unwrap().to_owned();
+    let art_v1 = pub_v1["artifact_digest"].as_str().unwrap().to_owned();
+
+    assert!(http.tool_names().iter().any(|n| n == "workshop_calc"));
+    let out_v1 = call_text(&http.call("workshop_calc", json!({"workspace": ws})));
+    assert!(out_v1.starts_with("calc-v1:"), "{out_v1}");
+
+    // 6. Hot-swap to proved Lean v2 on the exact same open HTTP session!
+    let pub_v2: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "entry_module": "WorkshopCalc",
+            "modules": [{"module_name": "WorkshopCalc", "source": lean_v2}],
+            "tools": [{
+                "name": "workshop_calc",
+                "description": "Live Lean calculator v2",
+                "input_schema": schema,
+                "entry_symbol": "erlkonig_calc",
+            }],
+        }),
+    )))
+    .unwrap();
+    let rev_v2 = pub_v2["published"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rev_v1, rev_v2);
+    let out_v2 = call_text(&http.call("workshop_calc", json!({"workspace": ws})));
+    assert!(out_v2.starts_with("calc-v2:"), "{out_v2}");
+
+    // 7. faculty_list shows BOTH historical v1 and active v2, with consented=true.
+    let listed: Value = serde_json::from_str(&call_text(
+        &http.call("faculty_list", json!({"workspace": ws})),
+    ))
+    .unwrap();
+    assert_eq!(listed["faculty_collection_trusted"], json!(true));
+    assert_eq!(listed["selection_collection_trusted"], json!(true));
+    assert_eq!(listed["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["active_tools"][0]["revision"], json!(rev_v2));
+    assert_eq!(listed["active_tools"][0]["consented"], json!(true));
+
+    // 8. Roll back live to v1 via faculty_select!
+    let rolled: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_select",
+        json!({
+            "workspace": ws,
+            "tool": "workshop_calc",
+            "active": true,
+            "revision": rev_v1,
+            "build_input_digest": build_v1,
+            "artifact_digest": art_v1,
+        }),
+    )))
+    .unwrap();
+    assert_eq!(rolled["revision"], json!(rev_v1));
+    let out_back = call_text(&http.call("workshop_calc", json!({"workspace": ws})));
+    assert!(out_back.starts_with("calc-v1:"), "{out_back}");
+
+    // 9. Withdraw live via faculty_select(active: false) -> gone from tools/list and calls refused!
+    let withdrawn: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_select",
+        json!({
+            "workspace": ws,
+            "tool": "workshop_calc",
+            "active": false,
+        }),
+    )))
+    .unwrap();
+    assert_eq!(withdrawn["active"], json!(false));
+    assert!(!http.tool_names().iter().any(|n| n == "workshop_calc"));
+    let refused_after = http.call("workshop_calc", json!({"workspace": ws}));
+    assert!(
+        refused_after["error"].is_object()
+            || refused_after["result"]["isError"] == Value::Bool(true),
+        "{refused_after}"
+    );
+
+    runtime.finish().unwrap();
+}

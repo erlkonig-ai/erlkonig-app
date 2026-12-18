@@ -85,6 +85,7 @@ pub fn is_effectful_tool(name: &str) -> bool {
     if matches!(
         name,
         "list_workspaces"
+            | "faculty_list"
             | "search"
             | "web_search"
             | "web_fetch"
