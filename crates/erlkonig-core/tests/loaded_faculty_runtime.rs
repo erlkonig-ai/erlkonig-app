@@ -168,6 +168,28 @@ impl McpHttpSession {
     fn call(&mut self, name: &str, args: Value) -> Value {
         self.request("tools/call", json!({"name": name, "arguments": args}))
     }
+
+    /// Execute a `config_*` mutation taking an `observation` token, re-inspecting
+    /// if background node startup (`write_sync_addresses`) advances `config`
+    /// between `config_inspect` and the mutation call.
+    fn call_config_mut(&mut self, name: &str, mut args: Value) -> Value {
+        for attempt in 0..4 {
+            let inspect: Value =
+                serde_json::from_str(&call_text(&self.call("config_inspect", json!({})))).unwrap();
+            args["observation"] = inspect["observation"].clone();
+            let reply = self.call(name, args.clone());
+            if reply["result"]["isError"] == Value::Bool(true)
+                && reply
+                    .to_string()
+                    .contains("node configuration changed since inspection")
+                && attempt < 3
+            {
+                continue;
+            }
+            return serde_json::from_str(&call_text(&reply)).unwrap();
+        }
+        unreachable!()
+    }
 }
 
 fn call_text(reply: &Value) -> String {
@@ -488,31 +510,27 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
 
     let inspect0: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
     assert_eq!(inspect0["trusted_faculty_collections"], json!([]));
-    let ws0 = serde_json::from_str::<Value>(&call_text(&http.call(
-        "config_create_workspace",
-        json!({"observation": inspect0["observation"], "label": "Pottery Studio"}),
-    )))
-    .unwrap()["workspace"]
+    let ws0 = http
+        .call_config_mut("config_create_workspace", json!({"label": "Pottery Studio"}))
+        ["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    let inspect1: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
-    let ws1 = serde_json::from_str::<Value>(&call_text(&http.call(
-        "config_edit_workspace",
-        json!({"observation": inspect1["observation"], "workspace": ws0, "add_private_role": "faculty"}),
-    )))
-    .unwrap()["workspace"]
+    let ws1 = http
+        .call_config_mut(
+            "config_edit_workspace",
+            json!({"workspace": ws0, "add_private_role": "faculty"}),
+        )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    let inspect2: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
-    let ws2 = serde_json::from_str::<Value>(&call_text(&http.call(
-        "config_edit_workspace",
-        json!({"observation": inspect2["observation"], "workspace": ws1, "add_private_role": custom_role_hex}),
-    )))
-    .unwrap()["workspace"]
+    let ws2 = http
+        .call_config_mut(
+            "config_edit_workspace",
+            json!({"workspace": ws1, "add_private_role": custom_role_hex}),
+        )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -647,24 +665,20 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
     assert!(refused.to_string().contains("host has not consented"), "{refused}");
 
     // 4. Trust live via ConfigMcp (`config_set_trusted_faculty_collection`) -> immediate execution!
-    let inspect4: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
-    let trust_ok: Value = serde_json::from_str(&call_text(&http.call(
+    let trust_ok = http.call_config_mut(
         "config_set_trusted_faculty_collection",
-        json!({"observation": inspect4["observation"], "root": faculty_root_str, "trusted": true}),
-    )))
-    .unwrap();
+        json!({"root": faculty_root_str, "trusted": true}),
+    );
     assert_eq!(trust_ok["trusted_faculty_collections"], json!([faculty_root_str]));
 
     let ok = call_text(&http.call("kiln_status", json!({"workspace": ws2})));
     assert_eq!(ok, "kiln-read-verified:Kiln Blue @ 1220C", "{ok}");
 
     // 5. Revoke live via ConfigMcp -> immediate refusal on the next call!
-    let inspect5: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
-    let revoke_ok: Value = serde_json::from_str(&call_text(&http.call(
+    let revoke_ok = http.call_config_mut(
         "config_set_trusted_faculty_collection",
-        json!({"observation": inspect5["observation"], "root": faculty_root_str, "trusted": false}),
-    )))
-    .unwrap();
+        json!({"root": faculty_root_str, "trusted": false}),
+    );
     assert_eq!(revoke_ok["trusted_faculty_collections"], json!([]));
 
     let revoked = http.call("kiln_status", json!({"workspace": ws2}));
@@ -702,35 +716,29 @@ fn runtime_faculty_mcp_compiles_proves_hotswaps_rolls_back_and_withdraws_live() 
     let mut http = McpHttpSession::open(&runtime, &layout);
 
     // 1. Create workspace with "faculty" + "faculty-selection" purely over HTTP ConfigMcp.
-    let inspect0: Value =
-        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
-    let ws0 = serde_json::from_str::<Value>(&call_text(&http.call(
-        "config_create_workspace",
-        json!({"observation": inspect0["observation"], "label": "Self-Hosted Lean Workshop"}),
-    )))
-    .unwrap()["workspace"]
+    let ws0 = http
+        .call_config_mut(
+            "config_create_workspace",
+            json!({"label": "Self-Hosted Lean Workshop"}),
+        )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    let inspect1: Value =
-        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
-    let ws1 = serde_json::from_str::<Value>(&call_text(&http.call(
-        "config_edit_workspace",
-        json!({"observation": inspect1["observation"], "workspace": ws0, "add_private_role": "faculty"}),
-    )))
-    .unwrap()["workspace"]
+    let ws1 = http
+        .call_config_mut(
+            "config_edit_workspace",
+            json!({"workspace": ws0, "add_private_role": "faculty"}),
+        )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    let inspect2: Value =
-        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
-    let ws = serde_json::from_str::<Value>(&call_text(&http.call(
-        "config_edit_workspace",
-        json!({"observation": inspect2["observation"], "workspace": ws1, "add_private_role": "faculty-selection"}),
-    )))
-    .unwrap()["workspace"]
+    let ws = http
+        .call_config_mut(
+            "config_edit_workspace",
+            json!({"workspace": ws1, "add_private_role": "faculty-selection"}),
+        )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -817,20 +825,14 @@ end WorkshopCalc
     );
 
     // 3. Trust both faculty and faculty-selection via ConfigMcp.
-    let obs = serde_json::from_str::<Value>(&call_text(&http.call("config_inspect", json!({}))))
-        .unwrap()["observation"]
-        .clone();
-    call_text(&http.call(
+    http.call_config_mut(
         "config_set_trusted_faculty_collection",
-        json!({"observation": obs, "root": faculty_root, "trusted": true}),
-    ));
-    let obs = serde_json::from_str::<Value>(&call_text(&http.call("config_inspect", json!({}))))
-        .unwrap()["observation"]
-        .clone();
-    call_text(&http.call(
+        json!({"root": faculty_root, "trusted": true}),
+    );
+    http.call_config_mut(
         "config_set_trusted_faculty_collection",
-        json!({"observation": obs, "root": selection_root, "trusted": true}),
-    ));
+        json!({"root": selection_root, "trusted": true}),
+    );
 
     // 4. Broken Lean proof is rejected and publishes ZERO revisions.
     let broken_reply = http.call(
