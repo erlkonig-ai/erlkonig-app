@@ -1,7 +1,9 @@
 import Lean.Data.Json
+import TribleSpace
 import GoalsList
 
 open Lean
+open TribleSpace
 open GoalsListFaculty
 
 namespace GoalsReadFaculty
@@ -9,137 +11,6 @@ namespace GoalsReadFaculty
 def ATTR_BY : String := "34718cdc13d0e3d8750db58105390ab3"
 def ATTR_NOTE : String := "47351df00b3dda96cb305157cd53d781"
 def ATTR_REFERENCE : String := "fd59b704d0f1d06af14102adcb5f6ff0"
-def ATTR_SUPERSEDES : String := "ea5308c6296520a185de4e5019f779fb"
-
-def NS_PER_SEC : Int := 1000000000
-def NS_PER_MIN : Int := 60000000000
-def NS_PER_HOUR : Int := 3600000000000
-def NS_PER_DAY : Int := 86400000000000
-def DAYS_1900_TO_1970 : Int := 25567
-def SIGN_BIT_128 : Int := Int.ofNat (2 ^ 127)
-
-def isHexChar (c : Char) : Bool :=
-  (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-
-def hexDigitVal (c : Char) : Nat :=
-  if c >= '0' && c <= '9' then c.toNat - '0'.toNat
-  else if c >= 'a' && c <= 'f' then 10 + (c.toNat - 'a'.toNat)
-  else if c >= 'A' && c <= 'F' then 10 + (c.toNat - 'A'.toNat)
-  else 0
-
-def parseHexNat (s : String) : Nat :=
-  s.toList.foldl (fun acc c => acc * 16 + hexDigitVal c) 0
-
-def decodeOrderedBeI128 (hex32 : String) : Int :=
-  Int.ofNat (parseHexNat hex32) - SIGN_BIT_128
-
-def padZero (width : Nat) (n : Nat) : String :=
-  let s := toString n
-  if s.length >= width then s
-  else charsToString (List.replicate (width - s.length) '0') ++ s
-
-/-- Proleptic Gregorian civil date from days since 1970-01-01 (Howard Hinnant's algorithm). -/
-def civilFromUnixDays (z0 : Int) : Int × Nat × Nat :=
-  let z := z0 + 719468
-  let era := Int.ediv z 146097
-  let doe := (z - era * 146097).toNat
-  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-  let y := Int.ofNat yoe + era * 400
-  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
-  let mp := (5 * doy + 2) / 153
-  let d := doy - (153 * mp + 2) / 5 + 1
-  let m := if mp < 10 then mp + 3 else mp - 9
-  let year := if m <= 2 then y + 1 else y
-  (year, m, d)
-
-/-- Format TAI nanoseconds since 1900-01-01T00:00:00 TAI identically to `hifitime::Epoch`'s TAI Display. -/
-def formatTaiNanos (nanos : Int) : String :=
-  let days1900 := Int.ediv nanos NS_PER_DAY
-  let remNs := (Int.emod nanos NS_PER_DAY).toNat
-  let unixDays := days1900 - DAYS_1900_TO_1970
-  let (year, month, day) := civilFromUnixDays unixDays
-  let secs := remNs / 1000000000
-  let subNs := remNs % 1000000000
-  let hour := secs / 3600
-  let minute := (secs % 3600) / 60
-  let second := secs % 60
-  let yearStr :=
-    if year < 0 then "-" ++ padZero 4 (-year).toNat
-    else padZero 4 year.toNat
-  let fracStr :=
-    if subNs == 0 then ""
-    else "." ++ padZero 9 subNs
-  s!"{yearStr}-{padZero 2 month}-{padZero 2 day}T{padZero 2 hour}:{padZero 2 minute}:{padZero 2 second}{fracStr} TAI"
-
-theorem formatTaiNanos_1900 :
-    formatTaiNanos 0 = "1900-01-01T00:00:00 TAI" := by decide
-
-theorem formatTaiNanos_1970 :
-    formatTaiNanos (25567 * 86400000000000) = "1970-01-01T00:00:00 TAI" := by decide
-
-theorem formatTaiNanos_2026_frac :
-    formatTaiNanos ((25567 + 20805) * 86400000000000 + 123456789) =
-      "2026-12-18T00:00:00.123456789 TAI" := by decide
-
-def formatIntervalValue (v : String) : Option String :=
-  match decodeIntervalLower v with
-  | none => none
-  | some lo => some (formatTaiNanos (decodeOrderedBeI128 lo))
-
-def startsWithStr (s pfx : String) : Bool :=
-  takeStr s pfx.length == pfx
-
-/-- Resolve a goal ID or unique hex prefix against `candidates`, matching `faculties::resolve_id_prefix`. -/
-def resolveIdPrefix (input : String) (candidates : List String) : Except String String :=
-  let trimmed := (trimStr input).toLower
-  if trimmed.isEmpty then
-    .error "empty id"
-  else if trimmed.length == 32 then
-    if trimmed.toList.all isHexChar && trimmed != ZEROS32 then
-      .ok trimmed
-    else
-      .error s!"invalid id '{trimmed}'"
-  else
-    let hits := sortDedupStrings (candidates.filter fun id => startsWithStr id trimmed)
-    match hits with
-    | [] => .error s!"no id starts with '{trimmed}'"
-    | [single] => .ok single
-    | many => .error s!"{many.length} matches for prefix '{trimmed}'; provide a longer prefix"
-
-theorem startsWith_filter_mem (pfx : String) :
-    ∀ (xs : List String) (id : String),
-      id ∈ xs.filter (fun c => startsWithStr c pfx) →
-      id ∈ xs ∧ startsWithStr id pfx = true
-  | [], _, h => by cases h
-  | x :: xs, id, h => by
-    simp only [List.filter] at h
-    cases hp : startsWithStr x pfx with
-    | false =>
-      rw [hp] at h
-      have ⟨hmem, hst⟩ := startsWith_filter_mem pfx xs id h
-      exact ⟨List.mem_cons_of_mem x hmem, hst⟩
-    | true =>
-      rw [hp] at h
-      cases h with
-      | head => exact ⟨List.mem_cons_self .., hp⟩
-      | tail _ htail =>
-        have ⟨hmem, hst⟩ := startsWith_filter_mem pfx xs id htail
-        exact ⟨List.mem_cons_of_mem x hmem, hst⟩
-
-def okEnvelope (text : String) (notes : List String := []) : String :=
-  let j := Json.mkObj [
-    ("erlkonig_result", Json.bool true),
-    ("text", Json.str text),
-    ("notes", Json.arr (notes.map Json.str).toArray)
-  ]
-  j.compress
-
-def errEnvelope (msg : String) : String :=
-  let j := Json.mkObj [
-    ("erlkonig_result", Json.bool true),
-    ("error", Json.str msg)
-  ]
-  j.compress
 
 -- ============================================================================
 -- 1. goals_resolve

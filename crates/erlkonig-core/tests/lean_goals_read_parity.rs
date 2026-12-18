@@ -35,6 +35,7 @@ use triblespace::core::collection::{
 use triblespace::core::repo::{BlobStorePut, CapabilityProofStore, StorageFlush};
 use triblespace::prelude::*;
 
+const TRIBLESPACE_SRC: &str = include_str!("../lean/TribleSpace.lean");
 const GOALS_LIST_SRC: &str = include_str!("../lean/GoalsList.lean");
 const GOALS_READ_SRC: &str = include_str!("../lean/GoalsRead.lean");
 
@@ -189,11 +190,14 @@ fn multi_module_lean_goals_read_suite_matches_builtin_byte_for_byte() {
     let goals_a = f.private_collection("lean-goals-read-a");
     let goals_b = f.private_collection("lean-goals-read-b");
 
-    // 1. Compile multi-module Lean graph (GoalsList + GoalsRead importing GoalsList)
+    // 1. Compile multi-module Lean graph (TribleSpace + GoalsList + GoalsRead)
     // exporting all 4 read-only Goals tools into ONE shared library, then delete build dir.
-    let (h_list, h_read) = f
+    let (h_ts, h_list, h_read) = f
         .storage
         .with_store(|store, _signer, _runtime| {
+            let ht: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(TRIBLESPACE_SRC.to_owned())
+                .map_err(|e| anyhow!("put TribleSpace.lean: {e:?}"))?;
             let hl: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
                 .put(GOALS_LIST_SRC.to_owned())
                 .map_err(|e| anyhow!("put GoalsList.lean: {e:?}"))?;
@@ -201,13 +205,17 @@ fn multi_module_lean_goals_read_suite_matches_builtin_byte_for_byte() {
                 .put(GOALS_READ_SRC.to_owned())
                 .map_err(|e| anyhow!("put GoalsRead.lean: {e:?}"))?;
             store.flush().map_err(|e| anyhow!("flush sources: {e:?}"))?;
-            Ok((hl, hr))
+            Ok((ht, hl, hr))
         })
         .unwrap();
 
     let spec = LeanBuildSpec {
         entry_module: "GoalsRead",
         modules: vec![
+            LeanModuleSource {
+                module_name: "TribleSpace",
+                blob_handle: h_ts,
+            },
             LeanModuleSource {
                 module_name: "GoalsList",
                 blob_handle: h_list,

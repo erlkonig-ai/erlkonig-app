@@ -1,12 +1,8 @@
 import Lean.Data.Json
-import GoalsList
-import GoalsRead
-import GoalsWrite
+import TribleSpace
 
 open Lean
-open GoalsListFaculty
-open GoalsReadFaculty
-open GoalsWriteFaculty
+open TribleSpace
 
 namespace DecisionsFaculty
 
@@ -20,9 +16,6 @@ def KIND_PRO : String := "01c453f122a83e6255618dfe26984e53"
 def KIND_CON : String := "bbd13287e7151b254b49d49a6f11dafd"
 
 def RESULT_BENIGN : String := "0d9e3d34cc9107372c0ae255c599e424"
-
-def ATTR_DESCRIPTION : String := "ae94660a55d2ee3c428d2bb299e02ec3"
-def ATTR_FINISHED_AT : String := "9b06aa4060ef9928a923fc7e6a6b6438"
 
 def ATTR_DECIDE_ABOUT : String := "ccb764c79c22f45f11141912c50695d0"
 def ATTR_DECIDE_OUTCOME : String := "384e8074db17ffe12faffb4344a6d196"
@@ -181,16 +174,6 @@ theorem classifyLiveHeads_pair (a b : ResolutionSnapshot) :
 -- Helpers: parsing, encoding, validation, presentation
 -- ============================================================================
 
-def encodeBoolHex (flag : Bool) : String :=
-  if flag then BOOL_TRUE_HEX else BOOL_FALSE_HEX
-
-def isPointInterval (v : String) : Bool :=
-  if v.length == 64 then
-    let lo := takeStr v 32
-    let hi := dropStr v 32
-    lo == hi
-  else false
-
 def canonicalRequiredProse (value : String) (field : String) : Except String String :=
   let trimmed := trimStr value
   if trimmed.isEmpty then .error s!"{field} is empty"
@@ -226,29 +209,8 @@ def fmtResult (id : String) : String :=
   | some name => s!"{name} ({id})"
   | none => id
 
-def parseOptBoolField (obj : Json) (field : String) : Except String Bool :=
-  match obj.getObjVal? field with
-  | .error _ => pure false
-  | .ok .null => pure false
-  | .ok (.bool b) => pure b
-  | .ok _ => throw s!"expected boolean for `{field}`"
-
-def getFreshId (env : Json) (idx : Nat) : Except String String := do
-  match env.getObjVal? "fresh_ids" with
-  | .ok (.arr arr) =>
-    match arr.toList[idx]? with
-    | some (.str s) =>
-      let norm := toLowerAscii (trimStr s)
-      if norm.length == 32 && norm.toList.all isHexChar && norm != ZEROS32 then pure norm
-      else throw s!"invalid fresh_ids[{idx}] '{s}'"
-    | _ => throw s!"missing fresh_ids[{idx}] in Lean faculty envelope"
-  | _ => throw "missing host `fresh_ids` array in Lean faculty envelope"
-
 def mkDecisionsCommit (entities : List Json) : Json :=
-  Json.mkObj [
-    ("role", Json.str DECISIONS_ROLE),
-    ("entities", Json.arr entities.toArray)
-  ]
+  mkRoleCommit DECISIONS_ROLE entities
 
 def truncateStr (s : String) (maxChars : Nat) : String :=
   let cs := s.toList

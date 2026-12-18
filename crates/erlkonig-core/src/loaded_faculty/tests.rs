@@ -702,6 +702,7 @@ fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
     use triblespace::core::capability::{CapabilityProof, CapabilityResource, capability_action};
     use triblespace::core::repo::{BlobStorePut, CapabilityProofStore};
 
+    const TRIBLESPACE_LEAN: &str = include_str!("../../lean/TribleSpace.lean");
     const LEAN_GOALS_LIST_V1: &str = include_str!("../../lean/GoalsList.lean");
     let lean_goals_list_v2 = format!(
         "{}\n\
@@ -846,22 +847,31 @@ fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
                                grant_load: bool,
                                supersedes: &[Id]|
      -> Id {
-        let src_handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = f
+        let (ts_handle, src_handle) = f
             .storage
             .with_store(|store, _signer, _runtime| {
-                let h = store
+                let ht: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(TRIBLESPACE_LEAN.to_owned())
+                    .map_err(|e| anyhow!("put TribleSpace.lean: {e:?}"))?;
+                let h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
                     .put(source.to_owned())
                     .map_err(|e| anyhow!("put Lean source: {e:?}"))?;
                 store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
-                Ok(h)
+                Ok((ht, h))
             })
             .unwrap();
         let spec = LeanBuildSpec {
             entry_module: module_name,
-            modules: vec![LeanModuleSource {
-                module_name,
-                blob_handle: src_handle,
-            }],
+            modules: vec![
+                LeanModuleSource {
+                    module_name: "TribleSpace",
+                    blob_handle: ts_handle,
+                },
+                LeanModuleSource {
+                    module_name,
+                    blob_handle: src_handle,
+                },
+            ],
             exports: vec![LeanExportSpec::utf8(export_sym)],
         };
         let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
@@ -1121,16 +1131,19 @@ fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
 
 #[test]
 fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact_pinned_bytes() {
-    use std::num::NonZeroUsize;
-    use triblespace::core::blob::IntoBlob;
-    use triblespace::core::capability::{CapabilityProof, capability_action};
-    use triblespace::core::collection::grant_collection_read;
-    use triblespace::core::repo::{BlobStoreGet, BlobStorePut, CapabilityProofStore, SnapshotSource};
     use crate::lean_faculty::{
         ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanBuildSpec, LeanExportSpec,
         LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
     };
+    use std::num::NonZeroUsize;
+    use triblespace::core::blob::IntoBlob;
+    use triblespace::core::capability::{CapabilityProof, capability_action};
+    use triblespace::core::collection::grant_collection_read;
+    use triblespace::core::repo::{
+        BlobStoreGet, BlobStorePut, CapabilityProofStore, SnapshotSource,
+    };
 
+    const TRIBLESPACE_LEAN: &str = include_str!("../../lean/TribleSpace.lean");
     const GOALS_LIST_LEAN: &str = include_str!("../../lean/GoalsList.lean");
     let tc = LeanToolchain::discover()
         .expect("Lean 4 toolchain must be installed for host-trusted selection test");
@@ -1147,7 +1160,10 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         .storage
         .with_store(|store, _signer, _runtime| {
             let col = store
-                .collection("publisher-shared-faculties", private_policy(k_pub.verifying_key()))
+                .collection(
+                    "publisher-shared-faculties",
+                    private_policy(k_pub.verifying_key()),
+                )
                 .map_err(|e| anyhow!("create shared col: {e:?}"))?;
             grant_collection_read(store, col.handle(), &k_pub, host_pub)
                 .map_err(|e| anyhow!("grant READ to host: {e:?}"))?;
@@ -1158,22 +1174,31 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
 
     // Compile real GoalsList.lean under K_pub's own authority and attach K_pub's own LOAD proof
     // for host_pub (proving a publisher's own LOAD proof can NEVER establish host consent!).
-    let src_handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = f
+    let (ts_handle, src_handle) = f
         .storage
         .with_store(|store, _signer, _runtime| {
-            let h = store
+            let ht: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(TRIBLESPACE_LEAN.to_owned())
+                .map_err(|e| anyhow!("put TribleSpace.lean: {e:?}"))?;
+            let h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
                 .put(GOALS_LIST_LEAN.to_owned())
                 .map_err(|e| anyhow!("put Lean source: {e:?}"))?;
             store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
-            Ok(h)
+            Ok((ht, h))
         })
         .unwrap();
     let spec = LeanBuildSpec {
         entry_module: "GoalsList",
-        modules: vec![LeanModuleSource {
-            module_name: "GoalsList",
-            blob_handle: src_handle,
-        }],
+        modules: vec![
+            LeanModuleSource {
+                module_name: "TribleSpace",
+                blob_handle: ts_handle,
+            },
+            LeanModuleSource {
+                module_name: "GoalsList",
+                blob_handle: src_handle,
+            },
+        ],
         exports: vec![LeanExportSpec::utf8("erlkonig_goals_list")],
     };
     let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
@@ -1186,7 +1211,12 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
             );
             let cap_c_h = store.put(cap_c).map_err(|e| anyhow!("{e:?}"))?;
             store
-                .insert_proof(CapabilityProof::new(inputs, &k_pub, cap_c_h, k_pub.verifying_key()))
+                .insert_proof(CapabilityProof::new(
+                    inputs,
+                    &k_pub,
+                    cap_c_h,
+                    k_pub.verifying_key(),
+                ))
                 .map_err(|e| anyhow!("{e:?}"))?;
             store.flush().map_err(|e| anyhow!("{e:?}"))?;
             Ok(())
@@ -1305,10 +1335,9 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         ],
     );
 
-    let runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections([
-        sel_host.handle(),
-        private_faculties.handle(),
-    ]));
+    let runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
+        [sel_host.handle(), private_faculties.handle()],
+    ));
     let dispatch = f.dispatch(runtime, &["goals_list"]);
     let mut server = open_session(&dispatch);
 
@@ -1347,7 +1376,9 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         "{refused_no_sel}"
     );
     assert!(
-        refused_no_sel.to_string().contains("host has not consented"),
+        refused_no_sel
+            .to_string()
+            .contains("host has not consented"),
         "{refused_no_sel}"
     );
 
@@ -1366,7 +1397,9 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         "{refused_unpinned}"
     );
     assert!(
-        refused_unpinned.to_string().contains("host has not consented"),
+        refused_unpinned
+            .to_string()
+            .contains("host has not consented"),
         "{refused_unpinned}"
     );
 
@@ -1397,8 +1430,14 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         "goals_list",
         json!({"workspace": format!("{ws_private:X}")}),
     ));
-    assert!(ok_private.contains("Private-tool host goal"), "{ok_private}");
-    assert!(!ok_private.contains("Shared-tool host goal"), "{ok_private}");
+    assert!(
+        ok_private.contains("Private-tool host goal"),
+        "{ok_private}"
+    );
+    assert!(
+        !ok_private.contains("Shared-tool host goal"),
+        "{ok_private}"
+    );
 
     // 4. Open-world tampering control: publisher attaches a second artifact_blob onto rev_pub ->
     // fails closed cleanly without loading the tampered bytes.

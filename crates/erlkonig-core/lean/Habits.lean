@@ -1,12 +1,8 @@
 import Lean.Data.Json
-import GoalsList
-import GoalsRead
-import GoalsWrite
+import TribleSpace
 
 open Lean
-open GoalsListFaculty
-open GoalsReadFaculty
-open GoalsWriteFaculty
+open TribleSpace
 
 namespace HabitsFaculty
 
@@ -152,9 +148,6 @@ def parseHhmm (text : String) : Except String (Nat × Nat) :=
         .error s!"\"{text}\" is not a valid time of day"
       else
         .ok (h, m)
-
-def stripPrefixOpt (s pfx : String) : Option String :=
-  if startsWithStr s pfx then some (dropStr s pfx.length) else none
 
 /-- Find the last occurrence of `"cooldown "` in `s` as `(before, after)`. -/
 def rsplitLastCooldown (s : String) : Option (String × String) :=
@@ -412,184 +405,11 @@ theorem evalPureHabit_every_due_iff
     simp [hproto]
 
 -- ============================================================================
--- Pure Lean 4 BLAKE3 (for content-addressed script digest parity)
--- ============================================================================
-
-private def B3_IV : Array UInt32 := #[
-  0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-  0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
-]
-
-private def B3_MSG_PERM : Array Nat := #[2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
-
-private def rotr32 (x : UInt32) (n : UInt32) : UInt32 :=
-  (x >>> n) ||| (x <<< (32 - n))
-
-private def b3G (st : Array UInt32) (a b c d : Nat) (mx my : UInt32) : Array UInt32 :=
-  let sa := st.getD a 0
-  let sb := st.getD b 0
-  let sc := st.getD c 0
-  let sd := st.getD d 0
-  let sa := sa + sb + mx
-  let sd := rotr32 (sd ^^^ sa) 16
-  let sc := sc + sd
-  let sb := rotr32 (sb ^^^ sc) 12
-  let sa := sa + sb + my
-  let sd := rotr32 (sd ^^^ sa) 8
-  let sc := sc + sd
-  let sb := rotr32 (sb ^^^ sc) 7
-  (((st.set! a sa).set! b sb).set! c sc).set! d sd
-
-private def b3Round (st : Array UInt32) (m : Array UInt32) : Array UInt32 :=
-  let st := b3G st 0 4  8 12 (m.getD 0 0)  (m.getD 1 0)
-  let st := b3G st 1 5  9 13 (m.getD 2 0)  (m.getD 3 0)
-  let st := b3G st 2 6 10 14 (m.getD 4 0)  (m.getD 5 0)
-  let st := b3G st 3 7 11 15 (m.getD 6 0)  (m.getD 7 0)
-  let st := b3G st 0 5 10 15 (m.getD 8 0)  (m.getD 9 0)
-  let st := b3G st 1 6 11 12 (m.getD 10 0) (m.getD 11 0)
-  let st := b3G st 2 7  8 13 (m.getD 12 0) (m.getD 13 0)
-  b3G st 3 4  9 14 (m.getD 14 0) (m.getD 15 0)
-
-private def b3Permute (m : Array UInt32) : Array UInt32 :=
-  B3_MSG_PERM.map fun idx => m.getD idx 0
-
-private def b3Compress (cv : Array UInt32) (blockWords : Array UInt32) (counter : UInt64) (blockLen : UInt32) (flags : UInt32) : Array UInt32 :=
-  let init : Array UInt32 := #[
-    cv.getD 0 0, cv.getD 1 0, cv.getD 2 0, cv.getD 3 0,
-    cv.getD 4 0, cv.getD 5 0, cv.getD 6 0, cv.getD 7 0,
-    B3_IV.getD 0 0, B3_IV.getD 1 0, B3_IV.getD 2 0, B3_IV.getD 3 0,
-    counter.toUInt32, (counter >>> 32).toUInt32, blockLen, flags
-  ]
-  let st0 := b3Round init blockWords
-  let m1 := b3Permute blockWords
-  let st1 := b3Round st0 m1
-  let m2 := b3Permute m1
-  let st2 := b3Round st1 m2
-  let m3 := b3Permute m2
-  let st3 := b3Round st2 m3
-  let m4 := b3Permute m3
-  let st4 := b3Round st3 m4
-  let m5 := b3Permute m4
-  let st5 := b3Round st4 m5
-  let m6 := b3Permute m5
-  let st6 := b3Round st5 m6
-  Id.run do
-    let mut out := st6
-    for i in [0:8] do
-      let lo := out.getD i 0
-      let hi := out.getD (i + 8) 0
-      out := out.set! i (lo ^^^ hi)
-      out := out.set! (i + 8) (hi ^^^ cv.getD i 0)
-    pure out
-
-private def b3First8 (st : Array UInt32) : Array UInt32 :=
-  #[st.getD 0 0, st.getD 1 0, st.getD 2 0, st.getD 3 0,
-    st.getD 4 0, st.getD 5 0, st.getD 6 0, st.getD 7 0]
-
-private def b3LoadWords (bytes : ByteArray) (offset len : Nat) : Array UInt32 := Id.run do
-  let mut words : Array UInt32 := #[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-  for w in [0:16] do
-    let base := w * 4
-    let b0 : UInt32 := if base < len then (bytes.get! (offset + base)).toUInt32 else 0
-    let b1 : UInt32 := if base + 1 < len then (bytes.get! (offset + base + 1)).toUInt32 else 0
-    let b2 : UInt32 := if base + 2 < len then (bytes.get! (offset + base + 2)).toUInt32 else 0
-    let b3 : UInt32 := if base + 3 < len then (bytes.get! (offset + base + 3)).toUInt32 else 0
-    words := words.set! w (b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24))
-  pure words
-
-private def b3Chunk (bytes : ByteArray) (chunkOffset chunkLen : Nat) (chunkCounter : UInt64) (isRoot : Bool) : Array UInt32 := Id.run do
-  let mut cv := B3_IV
-  let numBlocks := if chunkLen == 0 then 1 else (chunkLen + 63) / 64
-  for b in [0:numBlocks] do
-    let off := chunkOffset + b * 64
-    let rem := if chunkLen > b * 64 then chunkLen - b * 64 else 0
-    let blen := if rem > 64 then 64 else rem
-    let words := b3LoadWords bytes off blen
-    let mut fl : UInt32 := 0
-    if b == 0 then fl := fl ||| 1           -- CHUNK_START
-    if b + 1 == numBlocks then fl := fl ||| 2 -- CHUNK_END
-    if isRoot && b + 1 == numBlocks then fl := fl ||| 8 -- ROOT
-    let st := b3Compress cv words chunkCounter (UInt32.ofNat blen) fl
-    cv := b3First8 st
-  pure cv
-
-private def b3ParentWords (left right : Array UInt32) : Array UInt32 :=
-  #[left.getD 0 0, left.getD 1 0, left.getD 2 0, left.getD 3 0,
-    left.getD 4 0, left.getD 5 0, left.getD 6 0, left.getD 7 0,
-    right.getD 0 0, right.getD 1 0, right.getD 2 0, right.getD 3 0,
-    right.getD 4 0, right.getD 5 0, right.getD 6 0, right.getD 7 0]
-
-private def hexDigitChar (n : Nat) : Char :=
-  match n with
-  | 0 => '0' | 1 => '1' | 2 => '2' | 3 => '3'
-  | 4 => '4' | 5 => '5' | 6 => '6' | 7 => '7'
-  | 8 => '8' | 9 => '9' | 10 => 'a' | 11 => 'b'
-  | 12 => 'c' | 13 => 'd' | 14 => 'e' | _ => 'f'
-
-private def b3WordsToHex (words : Array UInt32) : String := Id.run do
-  let mut cs : List Char := []
-  for i in [0:8] do
-    let w := words.getD i 0
-    for shift in [0, 8, 16, 24] do
-      let byte := ((w >>> UInt32.ofNat shift) &&& 0xff).toNat
-      cs := cs ++ [hexDigitChar (byte / 16), hexDigitChar (byte % 16)]
-  pure (charsToString cs)
-
-def blake3Hex (bytes : ByteArray) : String := Id.run do
-  let total := bytes.size
-  if total <= 1024 then
-    return b3WordsToHex (b3Chunk bytes 0 total 0 true)
-  let numChunks := (total + 1023) / 1024
-  let mut stack : List (Array UInt32) := []
-  for c in [0:numChunks] do
-    let off := c * 1024
-    let len := if total - off > 1024 then 1024 else total - off
-    let cv := b3Chunk bytes off len (UInt64.ofNat c) false
-    let mut newCv := cv
-    if c + 1 < numChunks then
-      let mut totalChunks := c + 1
-      while totalChunks % 2 == 0 do
-        match stack with
-        | prev :: rest =>
-          stack := rest
-          let st := b3Compress B3_IV (b3ParentWords prev newCv) 0 64 4 -- PARENT
-          newCv := b3First8 st
-          totalChunks := totalChunks / 2
-        | [] => break
-    stack := newCv :: stack
-  match stack with
-  | [] => b3WordsToHex B3_IV
-  | [only] => b3WordsToHex only
-  | top :: rest =>
-    let mut cur := top
-    let mut rem := rest
-    while rem.length > 1 do
-      match rem with
-      | prev :: tail =>
-        let st := b3Compress B3_IV (b3ParentWords prev cur) 0 64 4
-        cur := b3First8 st
-        rem := tail
-      | [] => break
-    match rem with
-    | [last] =>
-      let st := b3Compress B3_IV (b3ParentWords last cur) 0 64 (4 ||| 8) -- PARENT | ROOT
-      b3WordsToHex (b3First8 st)
-    | _ => b3WordsToHex cur
-
--- ============================================================================
 -- Habit Graph Queries
 -- ============================================================================
 
 def mkHabitCommit (entities : List Json) : Json :=
-  Json.mkObj [
-    ("role", Json.str HABIT_ROLE),
-    ("entities", Json.arr entities.toArray)
-  ]
-
-def padRight (s : String) (width : Nat) : String :=
-  let len := s.toList.length
-  if len >= width then s
-  else s ++ charsToString (List.replicate (width - len) ' ')
+  mkRoleCommit HABIT_ROLE entities
 
 def canonicalHabitText (raw : String) (field : String) : Except String String :=
   let t := trimStr raw
@@ -714,13 +534,6 @@ def standingHabitFamily (tribles : List Trible) (knownDefs : List String) (habit
         let nexts := edges.filterMap fun p => if p.1 == node then some p.2 else none
         go fuel (node :: visited) (nexts ++ rest)
   sortDedupStrings (go (edges.length + knownDefs.length + 16) [] [habitId])
-
-def intervalSeconds (v : String) : Option Int :=
-  match decodeIntervalLower v with
-  | none => none
-  | some lo =>
-    let ns := decodeOrderedBeI128 lo
-    some (Int.tdiv ns NS_PER_SEC)
 
 def standingCompletionSeconds
     (tribles : List Trible)

@@ -1,45 +1,19 @@
 import Lean.Data.Json
+import TribleSpace
 import GoalsList
 import GoalsRead
 
 open Lean
+open TribleSpace
 open GoalsListFaculty
 open GoalsReadFaculty
 
 namespace GoalsWriteFaculty
 
-def ATTR_NAME : String := "7fb28c0b48e1924687857310ee230414"
 /-- Derived attribute ID for `faculties::schemas::compass::board::mention`. -/
 def ATTR_MENTION : String := "d3b5e2ec7766e853c38f2bd4b428021b"
 def KIND_PRIORITIZE_ID : String := "6907a81922da6df79966616ea60dec70"
 def KIND_DEPRIORITIZE_ID : String := "86c4621538fb0e30cd63bb7a3b847e8b"
-
-/-- Relations collection role ID (`faculties::schemas::relations::DEFAULT_SCOPE_ID`). -/
-def RELATIONS_ROLE : String := "a36ab53b3f9b4d52ac6bd473c1f8c4f1"
-def KIND_PERSON_ID : String := "d8adde47121f4e7868017463ec860726"
-def KIND_GROUP_ID : String := "2cee877c6c996ce66b4572ce8863df04"
-def KIND_PERSON_PROFILE_ID : String := "beff639d71f2af70bc01e0dbe99c0304"
-def KIND_PERSON_LIFECYCLE_ID : String := "717dced8539a871037affc7893f6ff9f"
-def KIND_GROUP_SNAPSHOT_ID : String := "a42e379e89d2f3a52eea7a40771b51bf"
-def ATTR_PROFILE_OF : String := "6bb0306aa13b62f7e5490aeb255430e3"
-def ATTR_PROFILE_ALIAS : String := "8663728605f1212e3b454d0e7f09fb76"
-def ATTR_GROUP_SNAPSHOT_OF : String := "d944552b560826095bceafdaace6df66"
-def ATTR_LIFECYCLE_OF : String := "36e4966da6704aa84c44a3e4e8deb70f"
-def ATTR_LIFECYCLE_RETIRED : String := "639bd621c86b6b6c39f08d6e97026988"
-def BOOL_TRUE_HEX : String := "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-def BOOL_FALSE_HEX : String := "0000000000000000000000000000000000000000000000000000000000000000"
-
-def lowerAsciiChar (c : Char) : Char :=
-  if c >= 'A' && c <= 'Z' then Char.ofNat (c.toNat + 32) else c
-
-def toLowerAscii (s : String) : String :=
-  charsToString (s.toList.map lowerAsciiChar)
-
-def encodeGenId (idHex32 : String) : String :=
-  ZEROS32 ++ toLowerAscii idHex32
-
-theorem decodeGenId_encodeGenId_example :
-    decodeGenId (encodeGenId KIND_GOAL_ID) = some KIND_GOAL_ID := by decide
 
 def canonicalStatus (s : String) : Except String String :=
   let v := normalizeStatus s
@@ -102,43 +76,8 @@ theorem partitionTags_complete (existing requested : List String) (t : String) :
     have hnot : (!existing.any (· == t)) = true := by simp [h]
     exact List.mem_filter.mpr ⟨hmem, hnot⟩
 
-def jsonPair (a b : String) : Json :=
-  Json.arr #[Json.str a, Json.str b]
-
-def mkEntitySpec
-    (aliasName : Option String)
-    (existingId : Option String)
-    (facts : List (String × String))
-    (textFacts : List (String × String)) : Json :=
-  let base : List (String × Json) := []
-  let base := match aliasName with
-    | some a => base ++ [("alias", Json.str a)]
-    | none => base
-  let base := match existingId with
-    | some i => base ++ [("id", Json.str i)]
-    | none => base
-  let base := if facts.isEmpty then base
-    else base ++ [("facts", Json.arr (facts.map fun p => jsonPair p.1 p.2).toArray)]
-  let base := if textFacts.isEmpty then base
-    else base ++ [("text_facts", Json.arr (textFacts.map fun p => jsonPair p.1 p.2).toArray)]
-  Json.mkObj base
-
 def mkGoalsCommit (entities : List Json) : Json :=
-  Json.mkObj [
-    ("role", Json.str GOALS_ROLE),
-    ("entities", Json.arr entities.toArray)
-  ]
-
-def outputId (name : String) : Json := Json.mkObj [("alias", Json.str name)]
-
-def okCommitEnvelope (text : Json) (commits : List Json) (notes : List String := []) : String :=
-  let j := Json.mkObj [
-    ("erlkonig_result", Json.bool true),
-    ("text", text),
-    ("notes", Json.arr (notes.map Json.str).toArray),
-    ("commits", Json.arr commits.toArray)
-  ]
-  j.compress
+  mkRoleCommit GOALS_ROLE entities
 
 def kindCatalogEntities : List Json :=
   let specs : List (String × String) := [
@@ -151,17 +90,6 @@ def kindCatalogEntities : List Json :=
   ]
   specs.map fun (kid, label) =>
     mkEntitySpec none (some kid) [] [(ATTR_NAME, label)]
-
-def isAsciiAlnumOrUnderscore (c : Char) : Bool :=
-  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-
-def splitAtChar (c : Char) (cs : List Char) : Option (List Char × List Char) :=
-  let rec go (acc : List Char) : List Char → Option (List Char × List Char)
-    | [] => none
-    | x :: xs =>
-      if x == c then some (acc.reverse, xs)
-      else go (x :: acc) xs
-  go [] cs
 
 /-- Extract `[text](faculty:<hex>)` references from note text, matching `extract_reference_values`. -/
 def extractReferenceValues (text : String) : List String :=
@@ -192,282 +120,9 @@ theorem extractReferenceValues_example :
     extractReferenceValues "[wiki](wiki:ABcd1234) [again](wiki:ABcd1234) [git](git:DEADBEEF)" =
       ["git:DEADBEEF", "wiki:ABcd1234"] := by decide
 
-def parseOptStringField (obj : Json) (field : String) : Except String (Option String) :=
-  match obj.getObjVal? field with
-  | .error _ => pure none
-  | .ok .null => pure none
-  | .ok (.str s) => pure (some s)
-  | .ok _ => throw s!"expected string for `{field}`"
-
-def parseReqStringField (obj : Json) (field : String) : Except String String :=
-  match obj.getObjVal? field with
-  | .ok (.str s) => pure s
-  | _ => throw s!"missing required string field `{field}`"
-
-def parseOptStringArrayField (obj : Json) (field : String) : Except String (List String) :=
-  match obj.getObjVal? field with
-  | .error _ => pure []
-  | .ok .null => pure []
-  | .ok (.arr arr) =>
-    arr.toList.mapM fun
-      | .str s => pure s
-      | _ => throw s!"expected string element in `{field}`"
-  | .ok _ => throw s!"expected array of strings for `{field}`"
-
-def parseReqStringArrayField (obj : Json) (field : String) : Except String (List String) :=
-  match obj.getObjVal? field with
-  | .ok (.arr arr) =>
-    arr.toList.mapM fun
-      | .str s => pure s
-      | _ => throw s!"expected string element in `{field}`"
-  | _ => throw s!"missing required array field `{field}`"
-
-def checkAllowedKeys (obj : Json) (allowed : List String) : Except String Unit := do
-  let entries ← jsonObjToList obj
-  for (k, _) in entries do
-    if !allowed.any (· == k) then
-      throw s!"unknown field `{k}`"
-
-def lookupKey (s : String) : String :=
-  toLowerAscii (trimStr s)
-
-def isAsciiAlnum (c : Char) : Bool :=
-  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-
-def isWordAlnum (c : Char) : Bool :=
-  isAsciiAlnum c || c.toNat >= 128
-
-def isMentionBodyChar (c : Char) : Bool :=
-  isAsciiAlnum c || c == '_' || c == '.' || c == '-'
-
-def isMentionTrailChar (c : Char) : Bool :=
-  c == '_' || c == '.' || c == '-'
-
-/-- Extract `@label` mention tokens in first-seen order, deduplicated by `lookupKey`,
-    matching `faculties::goals::mention_labels`. -/
-def mentionLabels (text : String) : List String :=
-  let rec go (fuel : Nat) (prev : Option Char) (cs : List Char) (acc : List String) : List String :=
-    match fuel, cs with
-    | 0, _ => acc
-    | _, [] => acc
-    | fuel + 1, ch :: rest =>
-      let prevAlnum := match prev with | some p => isWordAlnum p | none => false
-      let acc' :=
-        if ch == '@' && !prevAlnum then
-          let rawCs := rest.takeWhile isMentionBodyChar
-          let trimmedCs := (rawCs.reverse.dropWhile isMentionTrailChar).reverse
-          if trimmedCs.isEmpty then acc
-          else
-            let label := charsToString trimmedCs
-            let key := lookupKey label
-            if acc.any (fun seen => lookupKey seen == key) then acc
-            else acc ++ [label]
-        else acc
-      go fuel (some ch) rest acc'
-  let cs := text.toList
-  go (cs.length + 1) none cs []
-
-theorem mentionLabels_skips_email_and_dedups :
-    mentionLabels "ping @Ada. and @ada, not ada@example.org, plus @liora-astra!" =
-      ["Ada", "liora-astra"] := by decide
-
-def maximalHeads (ids : List String) (tribles : List Trible) : List String :=
-  let superseded := sortDedupStrings <| tribles.filterMap fun t =>
-    if ids.any (· == t.e) && t.a == ATTR_SUPERSEDES then decodeGenId t.v else none
-  ids.filter fun id => !superseded.any (· == id)
-
-theorem maximalHeads_subset (ids : List String) (tribles : List Trible) (id : String) :
-    id ∈ maximalHeads ids tribles → id ∈ ids := by
-  unfold maximalHeads
-  intro h
-  exact (List.mem_filter.mp h).1
-
-def decodeBoolHex (v : String) : Option Bool :=
-  if v == BOOL_TRUE_HEX then some true
-  else if v == BOOL_FALSE_HEX then some false
-  else none
-
-def parseOptionalRelationsBundle (rolesJson : Json) :
-    Except String (Option (List Trible × List (String × String))) :=
-  match rolesJson.getObjVal? RELATIONS_ROLE with
-  | .error _ => pure none
-  | .ok relJson => do
-    let bundle ← parseRoleBundle relJson
-    pure (some bundle)
-
-def personAnchorsOf (tribles : List Trible) : List String :=
-  sortDedupStrings <| tribles.filterMap fun t =>
-    if t.a == ATTR_TAG && decodeGenId t.v == some KIND_PERSON_ID then some t.e else none
-
-def groupAnchorsOf (tribles : List Trible) : List String :=
-  sortDedupStrings <| tribles.filterMap fun t =>
-    if t.a == ATTR_TAG && decodeGenId t.v == some KIND_GROUP_ID then some t.e else none
-
-def personProfileHeads (tribles : List Trible) (person : String) : List String :=
-  let ids := sortDedupStrings <| tribles.filterMap fun t =>
-    if t.a == ATTR_TAG && decodeGenId t.v == some KIND_PERSON_PROFILE_ID then some t.e else none
-  let complete := ids.filter fun sid =>
-    tribles.any (fun t => t.e == sid && t.a == ATTR_PROFILE_OF && decodeGenId t.v == some person) &&
-    tribles.any (fun t => t.e == sid && t.a == ATTR_NAME)
-  maximalHeads complete tribles
-
-def personLifecycleHeads (tribles : List Trible) (person : String) : List String :=
-  let ids := sortDedupStrings <| tribles.filterMap fun t =>
-    if t.a == ATTR_TAG && decodeGenId t.v == some KIND_PERSON_LIFECYCLE_ID then some t.e else none
-  let complete := ids.filter fun sid =>
-    tribles.any (fun t => t.e == sid && t.a == ATTR_LIFECYCLE_OF && decodeGenId t.v == some person) &&
-    tribles.any (fun t => t.e == sid && t.a == ATTR_LIFECYCLE_RETIRED)
-  maximalHeads complete tribles
-
-def groupSnapshotHeads (tribles : List Trible) (groupId : String) : List String :=
-  let ids := sortDedupStrings <| tribles.filterMap fun t =>
-    if t.a == ATTR_TAG && decodeGenId t.v == some KIND_GROUP_SNAPSHOT_ID then some t.e else none
-  let complete := ids.filter fun sid =>
-    tribles.any (fun t => t.e == sid && t.a == ATTR_GROUP_SNAPSHOT_OF && decodeGenId t.v == some groupId) &&
-    tribles.any (fun t => t.e == sid && t.a == ATTR_NAME)
-  maximalHeads complete tribles
-
-def profileHeadMatches
-    (tribles : List Trible)
-    (blobs : List (String × String))
-    (headId : String)
-    (key : String) : Bool :=
-  let handles := tribles.filterMap fun t =>
-    if t.e == headId && (t.a == ATTR_NAME || t.a == ATTR_PROFILE_ALIAS) then some t.v else none
-  handles.any fun h =>
-    match lookupBlob blobs h with
-    | some txt => lookupKey txt == key
-    | none => false
-
-def groupHeadMatches
-    (tribles : List Trible)
-    (blobs : List (String × String))
-    (headId : String)
-    (key : String) : Bool :=
-  let handles := tribles.filterMap fun t =>
-    if t.e == headId && t.a == ATTR_NAME then some t.v else none
-  handles.any fun h =>
-    match lookupBlob blobs h with
-    | some txt => lookupKey txt == key
-    | none => false
-
-def lifecycleHeadRetired (tribles : List Trible) (headId : String) : Option Bool :=
-  let vals := tribles.filterMap fun t =>
-    if t.e == headId && t.a == ATTR_LIFECYCLE_RETIRED then some t.v else none
-  let decoded := vals.filterMap decodeBoolHex
-  match decoded with
-  | [] => none
-  | b :: rest => if rest.all (· == b) then some b else none
-
-def personRetiredVerdict (tribles : List Trible) (person : String) : Option Bool :=
-  let heads := personLifecycleHeads tribles person
-  if heads.isEmpty then some false
-  else
-    let verdicts := heads.map (lifecycleHeadRetired tribles)
-    if verdicts.all (· == some true) then some true
-    else if verdicts.all (· == some false) then some false
-    else none
-
-def resolvePersonaId
-    (persona : Option String)
-    (relOpt : Option (List Trible × List (String × String))) : Except String (Option String) := do
-  match persona with
-  | none => pure none
-  | some raw =>
-    let trimmed := trimStr raw
-    if trimmed.isEmpty then
-      throw "persona must not be empty"
-    let norm := toLowerAscii trimmed
-    match relOpt with
-    | none =>
-      if norm.length == 32 && norm.toList.all isHexChar && norm != ZEROS32 then
-        pure (some norm)
-      else
-        throw s!"persona '{raw}' requires a full 32-character hex id when Relations is not mounted"
-    | some (relTribles, relBlobs) =>
-      let anchors := personAnchorsOf relTribles
-      let allHex := norm.toList.all isHexChar
-      let exactId := allHex && norm.length == 32
-      let idMatches :=
-        if !allHex then []
-        else if norm.length == 32 then
-          if anchors.any (· == norm) then [norm] else []
-        else if norm.length < 32 then
-          anchors.filter (fun a => startsWithStr a norm)
-        else []
-      if exactId && idMatches.isEmpty then
-        throw s!"unknown persona '{trimmed}'"
-      let key := lookupKey trimmed
-      let mut settled : List String := []
-      let mut forked : List String := []
-      let mut retired : List String := []
-      for p in anchors do
-        if exactId && !idMatches.any (· == p) then
-          continue
-        let pHeads := personProfileHeads relTribles p
-        if pHeads.isEmpty then
-          throw s!"person {p} has no profile snapshot"
-        let idHit := idMatches.any (· == p)
-        let labelHit := !exactId && pHeads.any (fun h => profileHeadMatches relTribles relBlobs h key)
-        if !idHit && !labelHit then
-          continue
-        let ret := personRetiredVerdict relTribles p
-        if ret == some true then
-          retired := retired ++ [p]
-          continue
-        if pHeads.length > 1 || ret == none then
-          forked := forked ++ [p]
-          continue
-        settled := settled ++ [p]
-      if !forked.isEmpty then
-        throw s!"persona '{trimmed}' has forked Relations state"
-      match settled with
-      | [single] => pure (some single)
-      | [] =>
-        if !retired.isEmpty then
-          throw s!"persona '{trimmed}' is retired"
-        else
-          throw s!"unknown persona '{trimmed}'"
-      | many =>
-        throw s!"ambiguous persona '{trimmed}' ({many.length} matches)"
-
-def resolveMentionTargetsForText
-    (text : String)
-    (relOpt : Option (List Trible × List (String × String))) : List String :=
-  match relOpt with
-  | none => []
-  | some (relTribles, relBlobs) =>
-    let labels := mentionLabels text
-    if labels.isEmpty then []
-    else
-      let persons := personAnchorsOf relTribles
-      let groups := groupAnchorsOf relTribles
-      let hits := labels.flatMap fun label =>
-        let key := lookupKey label
-        let pHits := persons.filter fun p =>
-          let pHeads := personProfileHeads relTribles p
-          let matched := pHeads.any (fun h => profileHeadMatches relTribles relBlobs h key)
-          if !matched then false
-          else
-            let lHeads := personLifecycleHeads relTribles p
-            let allRetired := !lHeads.isEmpty && lHeads.all (fun h => lifecycleHeadRetired relTribles h == some true)
-            !allRetired
-        let gHits := groups.filter fun g =>
-          let gHeads := groupSnapshotHeads relTribles g
-          gHeads.any (fun h => groupHeadMatches relTribles relBlobs h key)
-        pHits ++ gHits
-      sortDedupStrings hits
-
 def mentionAnnotationEntities (entityRef : String) (targets : List String) : List Json :=
   if targets.isEmpty then []
   else [mkEntitySpec none (some entityRef) (targets.map fun tid => (ATTR_MENTION, encodeGenId tid)) []]
-
-def getNowTaiInterval (env : Json) : Except String String := do
-  match env.getObjVal? "now_tai_interval" with
-  | .ok (.str s) =>
-    if s.length == 64 && s.toList.all isHexChar then pure s.toLower
-    else throw s!"invalid now_tai_interval '{s}'"
-  | _ => throw "missing host `now_tai_interval` in Lean faculty envelope"
 
 def allGoalIdsOf (tribles : List Trible) : List String :=
   sortDedupStrings <| tribles.filterMap fun t =>

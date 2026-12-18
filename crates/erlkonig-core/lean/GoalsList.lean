@@ -1,14 +1,14 @@
 import Lean.Data.Json
+import TribleSpace
 
 open Lean
+open TribleSpace
 
 namespace GoalsListFaculty
 
 /-- Compass collection role ID (`faculties::schemas::compass::DEFAULT_SCOPE_ID`). -/
 def GOALS_ROLE : String := "b9566cf892c55ccb0e58411e1b18cd7f"
 
-def ATTR_TAG : String := "91c50e9fbb1f73e892ebd5ffde46c251"
-def ATTR_CREATED_AT : String := "9b1e79dfd065f643954141593cd8b9e0"
 def KIND_GOAL_ID : String := "83476541420f46402a6a9911f46fba3b"
 def KIND_STATUS_ID : String := "89602b3277495f4e214d4a417c8cf260"
 def KIND_NOTE_ID : String := "d4e49a6f02a14e66b62076ae4c01715f"
@@ -28,20 +28,10 @@ def ATTR_PRIORITY_OF : String := "8a5784709e448467986d8386f108caa2"
 /-- Derived attribute ID for `faculties::schemas::compass::board::over`. -/
 def ATTR_OVER : String := "58a4b186c608c28e45cee093bb63aa29"
 
-def ZEROS32 : String := "00000000000000000000000000000000"
-/-- Offset big-endian encoding of `0i128` in `NsTAIInterval` (`0 ^ SIGN_BIT`). -/
-def TAI_ZERO : String := "80000000000000000000000000000000"
-
 def defaultStatuses : List String := ["todo", "doing", "blocked", "done"]
 
 theorem defaultStatuses_order :
     defaultStatuses = ["todo", "doing", "blocked", "done"] := rfl
-
-structure Trible where
-  e : String
-  a : String
-  v : String
-  deriving BEq, Repr
 
 structure GoalRow where
   id : String
@@ -58,28 +48,6 @@ structure FilterSpec where
   tagFilter : List String
   showDone : Bool
   deriving Repr
-
-/-- Pure sorting primitive with a machine-checked length preservation theorem. -/
-def insertBy {α : Type} (before : α → α → Bool) (x : α) : List α → List α
-  | [] => [x]
-  | y :: ys => if before x y then x :: y :: ys else y :: insertBy before x ys
-
-def sortBy {α : Type} (before : α → α → Bool) : List α → List α
-  | [] => []
-  | x :: xs => insertBy before x (sortBy before xs)
-
-theorem insertBy_length {α : Type} (before : α → α → Bool) (x : α) :
-    ∀ xs, (insertBy before x xs).length = xs.length + 1
-  | [] => rfl
-  | y :: ys => by
-    unfold insertBy
-    cases before x y <;> simp [insertBy_length before x ys]
-
-theorem sortBy_length {α : Type} (before : α → α → Bool) :
-    ∀ xs, (sortBy before xs).length = xs.length
-  | [] => rfl
-  | x :: xs => by
-    simp [sortBy, insertBy_length, sortBy_length before xs]
 
 /-- Whether a goal row satisfies the user's `goals_list` filter criteria. -/
 def matchesFilter (spec : FilterSpec) (row : GoalRow) : Bool :=
@@ -116,75 +84,8 @@ theorem filterRows_sound (spec : FilterSpec) :
       | head => exact hm
       | tail _ htail => exact filterRows_sound spec xs r htail
 
-def dedupSorted {α : Type} [BEq α] : List α → List α
-  | [] => []
-  | [x] => [x]
-  | x :: y :: rest =>
-    if x == y then dedupSorted (y :: rest) else x :: dedupSorted (y :: rest)
-
-def sortDedupStrings (xs : List String) : List String :=
-  dedupSorted (sortBy (fun a b => decide (a <= b)) xs)
-
-def charsToString (cs : List Char) : String :=
-  cs.foldl String.push ""
-
-def takeStr (s : String) (n : Nat) : String :=
-  charsToString (s.toList.take n)
-
-def dropStr (s : String) (n : Nat) : String :=
-  charsToString (s.toList.drop n)
-
-def trimStr (s : String) : String :=
-  let cs := s.toList.dropWhile Char.isWhitespace
-  charsToString (cs.reverse.dropWhile Char.isWhitespace).reverse
-
-/-- Decode a 64-hex `GenId` value (16 leading zero bytes + 16 non-zero ID bytes). -/
-def decodeGenId (v : String) : Option String :=
-  if v.length == 64 then
-    let hi := takeStr v 32
-    let lo := dropStr v 32
-    if hi == ZEROS32 && lo != ZEROS32 then some lo else none
-  else
-    none
-
-/-- Decode a 64-hex `NsTAIInterval` value, returning its 32-hex offset-BE lower bound iff valid (`lower <= upper`). -/
-def decodeIntervalLower (v : String) : Option String :=
-  if v.length == 64 then
-    let lo := takeStr v 32
-    let hi := dropStr v 32
-    if decide (lo <= hi) then some lo else none
-  else
-    none
-
-def lookupBlob (blobs : List (String × String)) (h : String) : Option String :=
-  match blobs.find? (fun p => p.1 == h) with
-  | some p => some p.2
-  | none => none
-
 def normalizeStatus (s : String) : String :=
   (trimStr s).toLower
-
-def hasNul (s : String) : Bool :=
-  s.any (fun c => c.toNat == 0)
-
-def pairMax (a b : Option String × String) : Option String × String :=
-  match a.1, b.1 with
-  | none, some _ => b
-  | some _, none => a
-  | some ta, some tb =>
-    if decide (ta < tb) then b
-    else if ta == tb then
-      if decide (a.2 < b.2) then b else a
-    else a
-  | none, none =>
-    if decide (a.2 < b.2) then b else a
-
-def maxByTimeAndKey (items : List (Option String × String)) : Option (Option String × String) :=
-  items.foldl (fun acc x =>
-    match acc with
-    | none => some x
-    | some best => some (pairMax best x)
-  ) none
 
 /-- Resolve the latest status event for `goalId`, matching `compass::latest_status_event`. -/
 def resolveGoalStatus
@@ -232,22 +133,6 @@ def resolveGoalStatus
     | some (lo, sh) =>
       let word := (lookupBlob blobs sh).getD sh
       (word, lo)
-
-/-- Check if `start` reaches `target` in directed graph `overEdges` (bounded fuel). -/
-def reachesFrom (overEdges : List (String × String)) (starts : List String) (target : String) : Bool :=
-  let rec go (fuel : Nat) (visited : List String) (pending : List String) : Bool :=
-    match fuel, pending with
-    | 0, _ => false
-    | _, [] => false
-    | fuel + 1, node :: rest =>
-      if node == target then true
-      else if visited.any (· == node) then go fuel visited rest
-      else
-        let nexts := overEdges.filterMap fun p => if p.1 == node then some p.2 else none
-        go fuel (node :: visited) (nexts ++ rest)
-  let init := starts.flatMap fun s =>
-    overEdges.filterMap fun p => if p.1 == s then some p.2 else none
-  go (overEdges.length + starts.length + 16) [] init
 
 /-- Compute active priority edges (explicit snapshots + child-before-parent) and priority notes. -/
 def computePriorityEdgesAndNotes
@@ -422,24 +307,6 @@ def formatRow (row : GoalRow) (depth : Nat) : String :=
     else s!" ({row.noteCount} notes)"
   s!"{indent}- [{row.id}] {row.title}{tagSuffix}{noteSuffix}\n"
 
-def parseStringListField (obj : Json) (key : String) : Except String (List String) :=
-  match obj.getObjVal? key with
-  | .error _ => .ok []
-  | .ok (.arr arr) =>
-    arr.toList.mapM fun item =>
-      match item.getStr? with
-      | .ok s => .ok s
-      | .error e => .error s!"field '{key}' items must be strings: {e}"
-  | .ok _ => .error s!"field '{key}' must be an array"
-
-def jsonObjToList (j : Json) : Except String (List (String × Json)) :=
-  match j with
-  | .obj m =>
-    .ok (by first
-      | exact m.toList
-      | exact m.revFold (fun acc k v => (k, v) :: acc) [])
-  | _ => .error "expected JSON object"
-
 def parseArgs (argsJson : Json) : Except String FilterSpec := do
   let entries ← match jsonObjToList argsJson with
     | .ok kvs => pure kvs
@@ -458,26 +325,6 @@ def parseArgs (argsJson : Json) : Except String FilterSpec := do
     if hasNul s then
       throw s!"status contains NUL bytes: {s}"
   pure { statusFilter := statuses, tagFilter := tags, showDone := showDone }
-
-def parseRoleBundle (roleJson : Json) : Except String (List Trible × List (String × String)) := do
-  let tribles ← match roleJson.getObjVal? "tribles" with
-    | .ok (.arr arr) =>
-      arr.toList.mapM fun item =>
-        match item with
-        | .arr #[.str e, .str a, .str v] => pure (Trible.mk e a v)
-        | _ => throw "each trible must be [e, a, v]"
-    | _ => throw "role bundle missing 'tribles' array"
-  let blobs ← match roleJson.getObjVal? "utf8_blobs" with
-    | .ok obj =>
-      match jsonObjToList obj with
-      | .ok kvs =>
-        kvs.mapM fun (k, v) =>
-          match v.getStr? with
-          | .ok s => pure (k, s)
-          | .error e => throw s!"utf8_blobs[{k}] must be string: {e}"
-      | .error _ => throw "role bundle missing 'utf8_blobs' object"
-    | _ => throw "role bundle missing 'utf8_blobs' object"
-  pure (tribles, blobs)
 
 def runGoalsList (envelopeStr : String) : Except String (String × List String) := do
   let env ← Json.parse envelopeStr
