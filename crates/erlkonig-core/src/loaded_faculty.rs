@@ -69,6 +69,10 @@ pub mod schema {
         "767BEE9C6B99EE179C47F53F68635766" as pub input_schema: inlineencodings::Handle<blobencodings::UTF8String>;
         /// Collection role scope ID required from the calling workspace for READ (0..N).
         "275C108A0963235DFAF79C7D110CD429" as pub required_role: inlineencodings::GenId;
+        /// Collection role scope ID optionally read from the calling workspace when
+        /// routed, READ-admitted, and (under a host-trusted selection pin) authorized
+        /// by that selection (0..N).
+        "5F29C94CE1EC73EC4AF67D29636FBE8A" as pub optional_role: inlineencodings::GenId;
         /// Collection role scope ID required from the calling workspace for WRITE (0..N).
         /// Kept distinct from `required_role` so read-only tools cannot commit even when
         /// the host holds WRITE capability on the underlying collection.
@@ -100,6 +104,10 @@ pub struct HostSelectionPin {
     pub selection_collection: CollectionHandle,
     pub build_input_digest: Option<String>,
     pub artifact_digest: Option<String>,
+    /// Explicit optional READ roles authorized by the host-trusted selection.
+    /// Open-world `optional_role` annotations on a shared revision cannot grant
+    /// read access unless also present here.
+    pub allowed_optional_roles: BTreeSet<Id>,
     /// Explicit writable roles authorized by the host-trusted selection.
     /// Open-world `write_role` annotations on a shared revision cannot grant
     /// write access unless also present here.
@@ -116,6 +124,7 @@ pub struct FacultyToolRevision {
     pub description: String,
     pub input_schema: String,
     pub required_roles: Vec<Id>,
+    pub optional_roles: Vec<Id>,
     pub write_roles: Vec<Id>,
     pub entry_symbol: String,
     pub source_blob: Option<BlobDigest>,
@@ -327,6 +336,44 @@ pub fn publish_tool_revision_with_writes(
     artifact_digest: Option<&str>,
     supersedes: &[Id],
 ) -> Result<Id> {
+    publish_tool_revision_with_roles(
+        storage,
+        collection,
+        tool_name,
+        description,
+        input_schema,
+        required_roles,
+        &[],
+        write_roles,
+        entry_symbol,
+        source_bytes,
+        artifact_bytes,
+        build_input_digest,
+        artifact_digest,
+        supersedes,
+    )
+}
+
+/// Author one versioned faculty tool revision into `collection` with explicit
+/// `required_roles` (mandatory READ), `optional_roles` (optional READ when
+/// routed and authorized), and `write_roles` (WRITE).
+#[allow(clippy::too_many_arguments)]
+pub fn publish_tool_revision_with_roles(
+    storage: &Storage,
+    collection: Collection<blobencodings::SimpleArchive>,
+    tool_name: &str,
+    description: &str,
+    input_schema: &str,
+    required_roles: &[Id],
+    optional_roles: &[Id],
+    write_roles: &[Id],
+    entry_symbol: &str,
+    source_bytes: Option<&[u8]>,
+    artifact_bytes: Option<&[u8]>,
+    build_input_digest: Option<&str>,
+    artifact_digest: Option<&str>,
+    supersedes: &[Id],
+) -> Result<Id> {
     let rev_id = genid();
     let rev_raw = *rev_id;
     storage.with_store(|store, signer, _runtime| {
@@ -337,6 +384,7 @@ pub fn publish_tool_revision_with_writes(
             schema::input_schema: input_schema,
             schema::entry_symbol: entry_symbol,
             schema::required_role*: required_roles.iter().copied(),
+            schema::optional_role*: optional_roles.iter().copied(),
             schema::write_role*: write_roles.iter().copied(),
             schema::enabled: true,
             metadata::supersedes*: supersedes.iter().copied(),
@@ -389,6 +437,7 @@ pub fn select_workspace_tool(
         None,
         None,
         &[],
+        &[],
         supersedes,
     )
 }
@@ -399,8 +448,9 @@ pub fn select_workspace_tool(
 /// from a shared/third-party [`FACULTY_SCOPE_ID`] collection so open-world
 /// annotations on `revision_id` can never swap executed bytes.
 ///
-/// Defaults to read-only (`allowed_write_roles = []`); use
-/// [`select_workspace_tool_pinned_with_writes`] to authorize writes.
+/// Defaults to read-only (`allowed_optional_roles = []`, `allowed_write_roles = []`);
+/// use [`select_workspace_tool_pinned_with_writes`] or
+/// [`select_workspace_tool_pinned_with_roles`] to authorize optional reads or writes.
 pub fn select_workspace_tool_pinned(
     storage: &Storage,
     selection_collection: Collection<blobencodings::SimpleArchive>,
@@ -410,13 +460,14 @@ pub fn select_workspace_tool_pinned(
     artifact_digest: &str,
     supersedes: &[Id],
 ) -> Result<Id> {
-    select_workspace_tool_pinned_with_writes(
+    select_workspace_tool_pinned_with_roles(
         storage,
         selection_collection,
         tool_name,
         selected_revision,
         build_input_digest,
         artifact_digest,
+        &[],
         &[],
         supersedes,
     )
@@ -436,6 +487,34 @@ pub fn select_workspace_tool_pinned_with_writes(
     allowed_write_roles: &[Id],
     supersedes: &[Id],
 ) -> Result<Id> {
+    select_workspace_tool_pinned_with_roles(
+        storage,
+        selection_collection,
+        tool_name,
+        selected_revision,
+        build_input_digest,
+        artifact_digest,
+        &[],
+        allowed_write_roles,
+        supersedes,
+    )
+}
+
+/// Author one per-workspace tool selection observation pinning exact
+/// `(build_input_digest, artifact_digest)`, explicit host-authorized
+/// `allowed_optional_roles`, and explicit host-authorized `allowed_write_roles`.
+#[allow(clippy::too_many_arguments)]
+pub fn select_workspace_tool_pinned_with_roles(
+    storage: &Storage,
+    selection_collection: Collection<blobencodings::SimpleArchive>,
+    tool_name: &str,
+    selected_revision: Id,
+    build_input_digest: &str,
+    artifact_digest: &str,
+    allowed_optional_roles: &[Id],
+    allowed_write_roles: &[Id],
+    supersedes: &[Id],
+) -> Result<Id> {
     select_workspace_tool_with_pin(
         storage,
         selection_collection,
@@ -443,6 +522,7 @@ pub fn select_workspace_tool_pinned_with_writes(
         Some(selected_revision),
         Some(build_input_digest),
         Some(artifact_digest),
+        allowed_optional_roles,
         allowed_write_roles,
         supersedes,
     )
@@ -456,6 +536,7 @@ fn select_workspace_tool_with_pin(
     selected_revision: Option<Id>,
     build_input_digest: Option<&str>,
     artifact_digest: Option<&str>,
+    allowed_optional_roles: &[Id],
     allowed_write_roles: &[Id],
     supersedes: &[Id],
 ) -> Result<Id> {
@@ -466,6 +547,7 @@ fn select_workspace_tool_with_pin(
             metadata::tag: TOOL_SELECTION_TAG,
             schema::tool_name: tool_name,
             schema::enabled: selected_revision.is_some(),
+            schema::optional_role*: allowed_optional_roles.iter().copied(),
             schema::write_role*: allowed_write_roles.iter().copied(),
             metadata::supersedes*: supersedes.iter().copied(),
         };
@@ -602,6 +684,14 @@ fn parse_revision<R: BlobStoreGet>(
     required_roles.sort();
     required_roles.dedup();
 
+    let mut optional_roles: Vec<Id> = find!(
+        r: Id,
+        pattern!(facts, [{ rev_id @ schema::optional_role: ?r }])
+    )
+    .collect();
+    optional_roles.sort();
+    optional_roles.dedup();
+
     let mut write_roles: Vec<Id> = find!(
         r: Id,
         pattern!(facts, [{ rev_id @ schema::write_role: ?r }])
@@ -652,6 +742,7 @@ fn parse_revision<R: BlobStoreGet>(
         description,
         input_schema,
         required_roles,
+        optional_roles,
         write_roles,
         entry_symbol,
         source_blob,
@@ -765,6 +856,11 @@ pub fn active_workspace_tools(storage: &Storage) -> Result<BTreeMap<String, Facu
                     sel_id,
                     "selection.artifact_digest",
                 )?;
+                let allowed_optional_roles: BTreeSet<Id> = find!(
+                    role: Id,
+                    pattern!(&sel_facts, [{ sel_id @ schema::optional_role: ?role }])
+                )
+                .collect();
                 let allowed_write_roles: BTreeSet<Id> = find!(
                     role: Id,
                     pattern!(&sel_facts, [{ sel_id @ schema::write_role: ?role }])
@@ -774,6 +870,7 @@ pub fn active_workspace_tools(storage: &Storage) -> Result<BTreeMap<String, Facu
                     selection_collection: sel_collection_handle,
                     build_input_digest: pinned_build_inputs,
                     artifact_digest: pinned_artifact,
+                    allowed_optional_roles,
                     allowed_write_roles,
                 };
                 let rev = parse_revision(&snapshot, &def_facts, faculty_handle, rev_id, Some(pin))?
@@ -859,6 +956,32 @@ pub fn prepare_scoped_host(
         })?;
         allowed_roles.insert(role);
         scoped_routes.insert(role, handle);
+    }
+    for &role in &revision.optional_roles {
+        if let Some(pin) = &revision.pinned_selection
+            && !pin.allowed_optional_roles.contains(&role)
+        {
+            // Host-trusted selection did not authorize optional READ for this role;
+            // open-world annotations on a shared revision cannot escalate reads.
+            continue;
+        }
+        let Some(handle) = workspace_storage
+            .collection_routes()
+            .and_then(|routes| routes.get(&role).copied())
+        else {
+            continue;
+        };
+        let read_ok = workspace_storage
+            .with_store(|store, signer, runtime| {
+                workspace_storage
+                    .open_collection_read(store, role, signer.verifying_key(), runtime)
+                    .map(|_| ())
+            })
+            .is_ok();
+        if read_ok {
+            allowed_roles.insert(role);
+            scoped_routes.insert(role, handle);
+        }
     }
     for &role in &revision.write_roles {
         if let Some(pin) = &revision.pinned_selection
