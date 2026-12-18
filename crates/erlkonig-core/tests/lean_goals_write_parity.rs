@@ -790,10 +790,7 @@ fn full_lean_goals_faculty_write_and_read_parity_and_capability_enforcement() {
         "goals_prioritize",
         json!({ "workspace": ws_a_hex, "higher": &goal_d_hex[..8], "over": parent_prefix, "persona": actor_b }),
     );
-    assert_eq!(
-        prio_flip,
-        "Document hot-swap > Ship $snapshots and $snap\n"
-    );
+    assert_eq!(prio_flip, "Document hot-swap > Ship $snapshots and $snap\n");
 
     let (prio_pc, _) = call_mcp_text(
         &mut server,

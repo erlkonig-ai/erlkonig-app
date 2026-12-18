@@ -1175,16 +1175,26 @@ impl LoadedToolHandler for LeanToolHandler {
             if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
                 bail!("{err}");
             }
-            let aliases = apply_lean_commits(host, &value)?;
-            if let Some(notes) = value.get("notes").and_then(|v| v.as_array()) {
-                for note in notes {
-                    if let Some(s) = note.as_str() {
-                        out.note(substitute_aliases(s, &aliases))?;
-                    }
-                }
+            let mut aliases = BTreeMap::new();
+            let commits = prepare_lean_commits(host, &value, &mut aliases)?;
+            // Resolve every reference before publishing any writes.
+            let notes = value
+                .get("notes")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .map(|note| render_lean_text(note, &aliases))
+                .collect::<Result<Vec<_>>>()?;
+            let text = value
+                .get("text")
+                .map(|v| render_lean_text(v, &aliases))
+                .transpose()?;
+            for (role, fragment) in commits {
+                host.commit_role_fragment(role, fragment)?;
             }
-            if let Some(text) = value.get("text").and_then(|v| v.as_str()) {
-                out.text(substitute_aliases(text, &aliases))?;
+            out.notes(&notes)?;
+            if let Some(text) = text {
+                out.text(text)?;
             }
             return Ok(());
         }
@@ -1235,37 +1245,47 @@ fn resolve_inline_value(raw: &str, aliases: &BTreeMap<String, Id>) -> Result<[u8
         .map_err(|_| anyhow!("Lean commit trible value must be 32 bytes (64 hex): {raw:?}"))
 }
 
-fn substitute_aliases(text: &str, aliases: &BTreeMap<String, Id>) -> String {
-    if aliases.is_empty() {
-        return text.to_owned();
+/// Strings are literal, including dollar signs. A result that needs generated IDs
+/// can interleave literal strings with explicit {"alias": "name"} parts.
+fn render_lean_text(value: &serde_json::Value, aliases: &BTreeMap<String, Id>) -> Result<String> {
+    use serde_json::Value;
+    if let Value::String(text) = value {
+        return Ok(text.clone());
     }
-    let mut keys: Vec<&String> = aliases.keys().collect();
-    keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    let mut out = text.to_owned();
-    for key in keys {
-        let needle = format!("${key}");
-        let replacement = format!("{:x}", aliases[key]);
-        out = out.replace(&needle, &replacement);
+    let parts = value
+        .as_array()
+        .context("expected Lean text or an array of text parts")?;
+    let mut text = String::new();
+    for part in parts {
+        if let Value::String(literal) = part {
+            text.push_str(literal);
+        } else {
+            let name = part
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("alias"))
+                .and_then(Value::as_str)
+                .context("expected a literal string or Lean alias part")?;
+            let id = aliases
+                .get(name)
+                .with_context(|| format!("unknown Lean output alias {name:?}"))?;
+            text.push_str(&format!("{id:x}"));
+        }
     }
-    out
+    Ok(text)
 }
 
-fn apply_lean_commits(
+fn prepare_lean_commits(
     host: &ScopedWorkspaceHost,
     result_value: &serde_json::Value,
-) -> Result<BTreeMap<String, Id>> {
+    aliases: &mut BTreeMap<String, Id>,
+) -> Result<Vec<(Id, Fragment)>> {
     let Some(commits_val) = result_value.get("commits") else {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     };
     let commits: Vec<LeanCommitSpec> =
         serde_json::from_value(commits_val.clone()).context("decode Lean faculty commits array")?;
-    if commits.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-
-    // Validate every target role is declared writable BEFORE building or committing anything.
-    let mut prepared: Vec<(Id, Fragment)> = Vec::with_capacity(commits.len());
-    let mut aliases: BTreeMap<String, Id> = BTreeMap::new();
+    let mut prepared = Vec::with_capacity(commits.len());
     for commit in commits {
         let role = parse_id_hex(&commit.role, "commit role")?;
         if !host.allowed_write_roles().contains(&role) {
@@ -1281,7 +1301,7 @@ fn apply_lean_commits(
                 Vec::with_capacity(ent.facts.len() + ent.text_facts.len());
             for [attr_hex, val_spec] in &ent.facts {
                 let attr = parse_id_hex(attr_hex, "fact attribute")?;
-                let raw_val = resolve_inline_value(val_spec, &aliases)?;
+                let raw_val = resolve_inline_value(val_spec, aliases)?;
                 rows.push((attr, raw_val));
             }
             for [attr_hex, text] in &ent.text_facts {
@@ -1328,10 +1348,7 @@ fn apply_lean_commits(
         prepared.push((role, fragment));
     }
 
-    for (role, fragment) in prepared {
-        host.commit_role_fragment(role, fragment)?;
-    }
-    Ok(aliases)
+    Ok(prepared)
 }
 
 impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {

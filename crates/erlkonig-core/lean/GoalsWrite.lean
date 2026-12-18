@@ -112,10 +112,12 @@ def mkGoalsCommit (entities : List Json) : Json :=
     ("entities", Json.arr entities.toArray)
   ]
 
-def okCommitEnvelope (text : String) (commits : List Json) (notes : List String := []) : String :=
+def outputId (name : String) : Json := Json.mkObj [("alias", Json.str name)]
+
+def okCommitEnvelope (text : Json) (commits : List Json) (notes : List String := []) : String :=
   let j := Json.mkObj [
     ("erlkonig_result", Json.bool true),
-    ("text", Json.str text),
+    ("text", text),
     ("notes", Json.arr (notes.map Json.str).toArray),
     ("commits", Json.arr commits.toArray)
   ]
@@ -259,7 +261,7 @@ def goalTitleOf (tribles : List Trible) (blobs : List (String × String)) (gid :
 -- 1. goals_add
 -- ============================================================================
 
-def runGoalsAdd (envelopeStr : String) : Except String (String × List Json) := do
+def runGoalsAdd (envelopeStr : String) : Except String (Json × List Json) := do
   let env ← Json.parse envelopeStr
   let nowTai ← getNowTaiInterval env
   let argsJson ← env.getObjVal? "arguments"
@@ -298,9 +300,10 @@ def runGoalsAdd (envelopeStr : String) : Except String (String × List Json) := 
     (match byId with | some bid => [(ATTR_BY, encodeGenId bid)] | none => [])
   let statusEnt := mkEntitySpec (some "status_event") none statusFacts [(ATTR_STATUS, status)]
 
-  let (noteEnts, text) :=
+  let added := #[Json.str "Added goal ", outputId "goal", Json.str "\n"]
+  let (noteEnts, text) : List Json × Json :=
     match noteOpt with
-    | none => ([], "Added goal $goal\n")
+    | none => ([], Json.arr added)
     | some noteBody =>
       let refs := extractReferenceValues noteBody
       let noteFacts : List (String × String) :=
@@ -311,7 +314,8 @@ def runGoalsAdd (envelopeStr : String) : Except String (String × List Json) := 
       let noteTextFacts : List (String × String) :=
         [(ATTR_NOTE, noteBody)] ++ refs.map (fun r => (ATTR_REFERENCE, r))
       let noteEnt := mkEntitySpec (some "note") none noteFacts noteTextFacts
-      ([noteEnt], "Added goal $goal\nAdded note $note to goal $goal\n")
+      ([noteEnt], Json.arr (added ++ #[Json.str "Added note ", outputId "note",
+        Json.str " to goal ", outputId "goal", Json.str "\n"]))
 
   let entities := kindCatalogEntities ++ [goalEnt, statusEnt] ++ noteEnts
   pure (text, [mkGoalsCommit entities])
@@ -356,7 +360,7 @@ def runGoalsMove (envelopeStr : String) : Except String (String × List Json) :=
 @[export erlkonig_goals_move]
 def goalsMoveEntry (envelopeStr : String) : String :=
   match runGoalsMove envelopeStr with
-  | .ok (text, commits) => okCommitEnvelope text commits
+  | .ok (text, commits) => okCommitEnvelope (Json.str text) commits
   | .error msg => errEnvelope msg
 
 -- ============================================================================
@@ -403,14 +407,14 @@ def runGoalsTag (envelopeStr : String) : Except String (String × List Json) := 
 @[export erlkonig_goals_tag]
 def goalsTagEntry (envelopeStr : String) : String :=
   match runGoalsTag envelopeStr with
-  | .ok (text, commits) => okCommitEnvelope text commits
+  | .ok (text, commits) => okCommitEnvelope (Json.str text) commits
   | .error msg => errEnvelope msg
 
 -- ============================================================================
 -- 4. goals_note
 -- ============================================================================
 
-def runGoalsNote (envelopeStr : String) : Except String (String × List Json) := do
+def runGoalsNote (envelopeStr : String) : Except String (Json × List Json) := do
   let env ← Json.parse envelopeStr
   let nowTai ← getNowTaiInterval env
   let argsJson ← env.getObjVal? "arguments"
@@ -451,7 +455,7 @@ def runGoalsNote (envelopeStr : String) : Except String (String × List Json) :=
     refs.map (fun r => (ATTR_REFERENCE, r))
   let noteEnt := mkEntitySpec (some "note") none noteFacts noteTextFacts
   let entities := kindCatalogEntities ++ [noteEnt]
-  pure (s!"Added note $note to goal {goalId}\n", [mkGoalsCommit entities])
+  pure (Json.arr #[Json.str "Added note ", outputId "note", Json.str s!" to goal {goalId}\n"], [mkGoalsCommit entities])
 
 @[export erlkonig_goals_note]
 def goalsNoteEntry (envelopeStr : String) : String :=
@@ -652,7 +656,7 @@ def runGoalsPrioritize (envelopeStr : String) : Except String (String × List Js
 @[export erlkonig_goals_prioritize]
 def goalsPrioritizeEntry (envelopeStr : String) : String :=
   match runGoalsPrioritize envelopeStr with
-  | .ok (text, commits) => okCommitEnvelope text commits
+  | .ok (text, commits) => okCommitEnvelope (Json.str text) commits
   | .error msg => errEnvelope msg
 
 def runGoalsDeprioritize (envelopeStr : String) : Except String (String × List Json) := do
@@ -690,7 +694,7 @@ def runGoalsDeprioritize (envelopeStr : String) : Except String (String × List 
 @[export erlkonig_goals_deprioritize]
 def goalsDeprioritizeEntry (envelopeStr : String) : String :=
   match runGoalsDeprioritize envelopeStr with
-  | .ok (text, commits) => okCommitEnvelope text commits
+  | .ok (text, commits) => okCommitEnvelope (Json.str text) commits
   | .error msg => errEnvelope msg
 
 end GoalsWriteFaculty
