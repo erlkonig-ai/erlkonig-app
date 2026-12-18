@@ -89,6 +89,15 @@ pub mod schema {
 /// Content-addressed blob handle (BLAKE3 digest).
 pub type BlobDigest = [u8; 32];
 
+/// Content-addressed artifact pin recorded in a host-trusted
+/// [`FACULTY_SELECTION_SCOPE_ID`] collection (`b246c8b1`, notes `a91c24fe` + `0ee5a3c7`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostSelectionPin {
+    pub selection_collection: CollectionHandle,
+    pub build_input_digest: Option<String>,
+    pub artifact_digest: Option<String>,
+}
+
 /// One immutable faculty tool revision observed in a workspace's routed
 /// faculty-definitions collection.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -104,6 +113,7 @@ pub struct FacultyToolRevision {
     pub artifact_blob: Option<BlobDigest>,
     pub build_input_digest: Option<String>,
     pub artifact_digest: Option<String>,
+    pub pinned_selection: Option<HostSelectionPin>,
 }
 
 /// Scoped, workspace-isolated host view passed to one loaded faculty call.
@@ -273,13 +283,58 @@ pub fn publish_tool_revision(
 }
 
 /// Author one per-workspace tool selection observation into `selection_collection`.
-/// Passing `selected_revision: Some(rev_id)` pins that exact revision for `tool_name`;
+/// Passing `selected_revision: Some(rev_id)` selects that revision for `tool_name`;
 /// passing `None` disables `tool_name` in this workspace without affecting others.
 pub fn select_workspace_tool(
     storage: &Storage,
     selection_collection: Collection<blobencodings::SimpleArchive>,
     tool_name: &str,
     selected_revision: Option<Id>,
+    supersedes: &[Id],
+) -> Result<Id> {
+    select_workspace_tool_with_pin(
+        storage,
+        selection_collection,
+        tool_name,
+        selected_revision,
+        None,
+        None,
+        supersedes,
+    )
+}
+
+/// Author one per-workspace tool selection observation explicitly pinning exact
+/// content-addressed `(build_input_digest, artifact_digest)` inside the
+/// host-trusted `selection_collection`. Required for loading native artifacts
+/// from a shared/third-party [`FACULTY_SCOPE_ID`] collection so open-world
+/// annotations on `revision_id` can never swap executed bytes.
+pub fn select_workspace_tool_pinned(
+    storage: &Storage,
+    selection_collection: Collection<blobencodings::SimpleArchive>,
+    tool_name: &str,
+    selected_revision: Id,
+    build_input_digest: &str,
+    artifact_digest: &str,
+    supersedes: &[Id],
+) -> Result<Id> {
+    select_workspace_tool_with_pin(
+        storage,
+        selection_collection,
+        tool_name,
+        Some(selected_revision),
+        Some(build_input_digest),
+        Some(artifact_digest),
+        supersedes,
+    )
+}
+
+fn select_workspace_tool_with_pin(
+    storage: &Storage,
+    selection_collection: Collection<blobencodings::SimpleArchive>,
+    tool_name: &str,
+    selected_revision: Option<Id>,
+    build_input_digest: Option<&str>,
+    artifact_digest: Option<&str>,
     supersedes: &[Id],
 ) -> Result<Id> {
     let sel_id = genid();
@@ -294,6 +349,16 @@ pub fn select_workspace_tool(
         if let Some(rev) = selected_revision {
             frag += entity! { &sel_id @
                 schema::selects_revision: rev,
+            };
+        }
+        if let Some(digest) = build_input_digest {
+            frag += entity! { &sel_id @
+                schema::build_input_digest: digest,
+            };
+        }
+        if let Some(digest) = artifact_digest {
+            frag += entity! { &sel_id @
+                schema::artifact_digest: digest,
             };
         }
         store
@@ -316,37 +381,93 @@ fn read_text<R: BlobStoreGet>(
     Ok(view.to_string())
 }
 
+fn unique_text_field<R: BlobStoreGet>(
+    snapshot: &R,
+    values: impl IntoIterator<Item = Inline<inlineencodings::Handle<blobencodings::UTF8String>>>,
+    rev_id: Id,
+    field: &str,
+) -> Result<Option<String>> {
+    let mut distinct: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut first = None;
+    for h in values {
+        if distinct.insert(h.raw) && first.is_none() {
+            first = Some(h);
+        }
+    }
+    if distinct.len() > 1 {
+        bail!(
+            "conflicting {field} values ({} distinct) on faculty entity {rev_id:X}",
+            distinct.len()
+        );
+    }
+    first.map(|h| read_text(snapshot, h)).transpose()
+}
+
+fn unique_blob_field(
+    values: impl IntoIterator<Item = Inline<inlineencodings::Handle<blobencodings::RawBytes>>>,
+    rev_id: Id,
+    field: &str,
+) -> Result<Option<BlobDigest>> {
+    let mut distinct: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for h in values {
+        distinct.insert(h.raw);
+    }
+    if distinct.len() > 1 {
+        bail!(
+            "conflicting {field} handles ({} distinct) on faculty entity {rev_id:X}",
+            distinct.len()
+        );
+    }
+    Ok(distinct.into_iter().next())
+}
+
 fn parse_revision<R: BlobStoreGet>(
     snapshot: &R,
     facts: &TribleSet,
     faculty_collection: CollectionHandle,
     rev_id: Id,
+    pinned_selection: Option<HostSelectionPin>,
 ) -> Result<Option<FacultyToolRevision>> {
-    let name_h = find!(
-        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
-        pattern!(facts, [{ rev_id @ schema::tool_name: ?h }])
-    )
-    .next();
-    let Some(name_h) = name_h else {
+    let Some(tool_name) = unique_text_field(
+        snapshot,
+        find!(
+            h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            pattern!(facts, [{ rev_id @ schema::tool_name: ?h }])
+        ),
+        rev_id,
+        "tool_name",
+    )? else {
         return Ok(None);
     };
-    let desc_h = find!(
-        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
-        pattern!(facts, [{ rev_id @ schema::description: ?h }])
-    )
-    .next()
+    let description = unique_text_field(
+        snapshot,
+        find!(
+            h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            pattern!(facts, [{ rev_id @ schema::description: ?h }])
+        ),
+        rev_id,
+        "description",
+    )?
     .with_context(|| format!("faculty revision {rev_id:X} missing description"))?;
-    let schema_h = find!(
-        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
-        pattern!(facts, [{ rev_id @ schema::input_schema: ?h }])
-    )
-    .next()
+    let input_schema = unique_text_field(
+        snapshot,
+        find!(
+            h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            pattern!(facts, [{ rev_id @ schema::input_schema: ?h }])
+        ),
+        rev_id,
+        "input_schema",
+    )?
     .with_context(|| format!("faculty revision {rev_id:X} missing input_schema"))?;
-    let entry_h = find!(
-        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
-        pattern!(facts, [{ rev_id @ schema::entry_symbol: ?h }])
-    )
-    .next()
+    let entry_symbol = unique_text_field(
+        snapshot,
+        find!(
+            h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            pattern!(facts, [{ rev_id @ schema::entry_symbol: ?h }])
+        ),
+        rev_id,
+        "entry_symbol",
+    )?
     .with_context(|| format!("faculty revision {rev_id:X} missing entry_symbol"))?;
 
     let mut required_roles: Vec<Id> = find!(
@@ -357,45 +478,54 @@ fn parse_revision<R: BlobStoreGet>(
     required_roles.sort();
     required_roles.dedup();
 
-    let source_blob = find!(
-        h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
-        pattern!(facts, [{ rev_id @ schema::source_blob: ?h }])
-    )
-    .next()
-    .map(|h| h.raw);
-    let artifact_blob = find!(
-        h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
-        pattern!(facts, [{ rev_id @ schema::artifact_blob: ?h }])
-    )
-    .next()
-    .map(|h| h.raw);
-    let build_input_digest = find!(
-        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
-        pattern!(facts, [{ rev_id @ schema::build_input_digest: ?h }])
-    )
-    .next()
-    .map(|h| read_text(snapshot, h))
-    .transpose()?;
-    let artifact_digest = find!(
-        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
-        pattern!(facts, [{ rev_id @ schema::artifact_digest: ?h }])
-    )
-    .next()
-    .map(|h| read_text(snapshot, h))
-    .transpose()?;
+    let source_blob = unique_blob_field(
+        find!(
+            h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+            pattern!(facts, [{ rev_id @ schema::source_blob: ?h }])
+        ),
+        rev_id,
+        "source_blob",
+    )?;
+    let artifact_blob = unique_blob_field(
+        find!(
+            h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+            pattern!(facts, [{ rev_id @ schema::artifact_blob: ?h }])
+        ),
+        rev_id,
+        "artifact_blob",
+    )?;
+    let build_input_digest = unique_text_field(
+        snapshot,
+        find!(
+            h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            pattern!(facts, [{ rev_id @ schema::build_input_digest: ?h }])
+        ),
+        rev_id,
+        "build_input_digest",
+    )?;
+    let artifact_digest = unique_text_field(
+        snapshot,
+        find!(
+            h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            pattern!(facts, [{ rev_id @ schema::artifact_digest: ?h }])
+        ),
+        rev_id,
+        "artifact_digest",
+    )?;
 
     Ok(Some(FacultyToolRevision {
         revision_id: rev_id,
         faculty_collection,
-        tool_name: read_text(snapshot, name_h)?,
-        description: read_text(snapshot, desc_h)?,
-        input_schema: read_text(snapshot, schema_h)?,
+        tool_name,
+        description,
+        input_schema,
         required_roles,
-        entry_symbol: read_text(snapshot, entry_h)?,
+        entry_symbol,
         source_blob,
         artifact_blob,
         build_input_digest,
         artifact_digest,
+        pinned_selection,
     }))
 }
 
@@ -482,7 +612,32 @@ pub fn active_workspace_tools(storage: &Storage) -> Result<BTreeMap<String, Facu
                 .with_context(|| {
                     format!("enabled selection {sel_id:X} for {name:?} names no revision")
                 })?;
-                let rev = parse_revision(&snapshot, &def_facts, faculty_handle, rev_id)?
+                let sel_collection_handle =
+                    selection_handle.expect("selection_col implies selection_handle");
+                let pinned_build_inputs = unique_text_field(
+                    &snapshot,
+                    find!(
+                        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                        pattern!(&sel_facts, [{ sel_id @ schema::build_input_digest: ?h }])
+                    ),
+                    sel_id,
+                    "selection.build_input_digest",
+                )?;
+                let pinned_artifact = unique_text_field(
+                    &snapshot,
+                    find!(
+                        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                        pattern!(&sel_facts, [{ sel_id @ schema::artifact_digest: ?h }])
+                    ),
+                    sel_id,
+                    "selection.artifact_digest",
+                )?;
+                let pin = HostSelectionPin {
+                    selection_collection: sel_collection_handle,
+                    build_input_digest: pinned_build_inputs,
+                    artifact_digest: pinned_artifact,
+                };
+                let rev = parse_revision(&snapshot, &def_facts, faculty_handle, rev_id, Some(pin))?
                     .with_context(|| {
                         format!(
                             "selected revision {rev_id:X} for {name:?} not found in faculty collection"
@@ -519,7 +674,9 @@ pub fn active_workspace_tools(storage: &Storage) -> Result<BTreeMap<String, Facu
             if !enabled {
                 continue;
             }
-            if let Some(rev) = parse_revision(&snapshot, &def_facts, faculty_handle, rev_id)? {
+            if let Some(rev) =
+                parse_revision(&snapshot, &def_facts, faculty_handle, rev_id, None)?
+            {
                 if active.contains_key(&rev.tool_name) {
                     bail!(
                         "conflicting maximal faculty definitions for tool {:?}",
@@ -693,26 +850,60 @@ impl LoadedFacultyRuntime for MigratedGoalsListRuntime {
     }
 }
 
+/// How the host decides whether it consents to `dlopen` a compiled native
+/// Lean artifact (`b246c8b1`, notes `a91c24fe` + `0ee5a3c7`).
+#[derive(Clone, Debug)]
+pub enum HostLoadConsent {
+    /// Explicit capability-quorum mode: requires `ACTION_FACULTY_LOAD` proof
+    /// over `artifact_resource(build_inputs, artifact_bytes)` from `trust_roots`.
+    CapabilityQuorum {
+        trust_roots: Vec<VerifyingKey>,
+        threshold: NonZeroUsize,
+    },
+    /// Unified host-trusted selection path (Astra `88af81b6`, JP `4090c363`):
+    /// only collections whose handles appear in this set are trusted by the
+    /// host to authorize native execution in this process.
+    /// - Private workspace: `FACULTY_SCOPE_ID` itself is in the set (zero extra
+    ///   `LOAD` ceremony).
+    /// - Shared/third-party definitions: `FACULTY_SCOPE_ID` is NOT in the set
+    ///   ("view source" readable only); loading requires a selection record in a
+    ///   trusted `FACULTY_SELECTION_SCOPE_ID` collection pinning exact
+    ///   `(build_input_digest, artifact_digest)`.
+    HostTrustedCollections(BTreeSet<CollectionHandle>),
+}
+
 /// Capability-gated Lean 4 `.dylib`/`.so` runtime bridging
 /// [`crate::lean_faculty::LoadedLeanFaculty`] directly into
 /// [`WorkspaceDispatch`].
 ///
 /// Each revision's compiled artifact bytes are read directly from the pile,
-/// verified against `build_input_digest`, `artifact_digest`, and
-/// `ACTION_FACULTY_LOAD` capability proofs in the pile before immutable
-/// staging and `dlopen`, then cached per immutable `revision_id` and invoked
-/// strictly over the calling workspace's [`ScopedWorkspaceHost`].
+/// verified against `build_input_digest`, `artifact_digest`, and the host's
+/// [`HostLoadConsent`] policy before immutable staging and `dlopen`, then
+/// cached per `(revision_id, artifact_resource)` and invoked strictly over the
+/// calling workspace's [`ScopedWorkspaceHost`].
 pub struct LeanWorkspaceFacultyRuntime {
-    trust_roots: Vec<VerifyingKey>,
-    threshold: NonZeroUsize,
-    cache: Mutex<BTreeMap<Id, Arc<dyn LoadedToolHandler>>>,
+    consent: HostLoadConsent,
+    cache: Mutex<BTreeMap<(Id, [u8; 32]), Arc<dyn LoadedToolHandler>>>,
 }
 
 impl LeanWorkspaceFacultyRuntime {
     pub fn new(trust_roots: Vec<VerifyingKey>, threshold: NonZeroUsize) -> Self {
         Self {
-            trust_roots,
-            threshold,
+            consent: HostLoadConsent::CapabilityQuorum {
+                trust_roots,
+                threshold,
+            },
+            cache: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Construct a runtime using the unified host-trusted selection consent
+    /// path (`b246c8b1`, notes `a91c24fe` + `0ee5a3c7`).
+    pub fn with_host_trusted_collections(
+        trusted: impl IntoIterator<Item = CollectionHandle>,
+    ) -> Self {
+        Self {
+            consent: HostLoadConsent::HostTrustedCollections(trusted.into_iter().collect()),
             cache: Mutex::new(BTreeMap::new()),
         }
     }
@@ -823,9 +1014,6 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
         revision: &FacultyToolRevision,
         storage: &Storage,
     ) -> Result<Arc<dyn LoadedToolHandler>> {
-        if let Some(existing) = self.cache.lock().unwrap().get(&revision.revision_id) {
-            return Ok(Arc::clone(existing));
-        }
         let artifact_raw = revision.artifact_blob.with_context(|| {
             format!(
                 "Lean faculty revision {:X} is missing artifact_blob",
@@ -845,49 +1033,135 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
             .map(|h| parse_digest_resource(h, "artifact_digest"))
             .transpose()?;
 
-        let loaded = storage.with_store(|store, signer, _runtime| {
+        // Check host selection pin digests upfront when present.
+        if let Some(pin) = &revision.pinned_selection {
+            if let Some(pinned_bi_hex) = &pin.build_input_digest {
+                let pinned_bi =
+                    parse_digest_resource(pinned_bi_hex, "selection.build_input_digest")?;
+                if pinned_bi != build_inputs {
+                    bail!(
+                        "Lean faculty revision {:X} build_input_digest does not match host selection pin",
+                        revision.revision_id
+                    );
+                }
+            }
+            if let Some(pinned_art_hex) = &pin.artifact_digest {
+                let pinned_art =
+                    parse_digest_resource(pinned_art_hex, "selection.artifact_digest")?;
+                if let Some(expected) = expected_art
+                    && expected != pinned_art
+                {
+                    bail!(
+                        "Lean faculty revision {:X} artifact_digest does not match host selection pin",
+                        revision.revision_id
+                    );
+                }
+            }
+        }
+
+        let (loaded, actual_art) = storage.with_store(|store, signer, _runtime| {
             let snapshot = store.snapshot()?;
             let artifact_handle =
                 Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(artifact_raw);
             let artifact_bytes: Bytes = BlobStoreGet::get(&snapshot, artifact_handle)
                 .map_err(|error| anyhow!("read Lean artifact blob from pile: {error:?}"))?;
-            if let Some(expected) = expected_art {
-                let actual =
-                    crate::lean_faculty::artifact_resource(build_inputs, artifact_bytes.as_ref());
-                if actual != expected {
+            let actual =
+                crate::lean_faculty::artifact_resource(build_inputs, artifact_bytes.as_ref());
+            if let Some(expected) = expected_art
+                && actual != expected
+            {
+                bail!(
+                    "Lean faculty revision {:X} artifact_digest mismatch (expected {}, got {})",
+                    revision.revision_id,
+                    hex::encode(expected.as_bytes()),
+                    hex::encode(actual.as_bytes()),
+                );
+            }
+            if let Some(pin) = &revision.pinned_selection
+                && let Some(pinned_art_hex) = &pin.artifact_digest
+            {
+                let pinned_art =
+                    parse_digest_resource(pinned_art_hex, "selection.artifact_digest")?;
+                if actual != pinned_art {
                     bail!(
-                        "Lean faculty revision {:X} artifact_digest mismatch (expected {}, got {})",
-                        revision.revision_id,
-                        hex::encode(expected.as_bytes()),
-                        hex::encode(actual.as_bytes()),
+                        "Lean faculty revision {:X} artifact bytes do not match host selection pin",
+                        revision.revision_id
                     );
                 }
             }
-            LoadedLeanFaculty::load_authorized(
-                &snapshot,
-                &self.trust_roots,
-                signer.verifying_key(),
-                self.threshold,
-                build_inputs,
-                artifact_bytes.as_ref(),
-            )
-            .map_err(|error| {
-                anyhow!(
-                    "authorize/load Lean faculty {:X}: {error}",
-                    revision.revision_id
+
+            if let Some(existing) = self
+                .cache
+                .lock()
+                .unwrap()
+                .get(&(revision.revision_id, *actual.as_bytes()))
+            {
+                return Ok((None, (Arc::clone(existing), actual)));
+            }
+
+            let loaded = match &self.consent {
+                HostLoadConsent::CapabilityQuorum {
+                    trust_roots,
+                    threshold,
+                } => LoadedLeanFaculty::load_authorized(
+                    &snapshot,
+                    trust_roots,
+                    signer.verifying_key(),
+                    *threshold,
+                    build_inputs,
+                    artifact_bytes.as_ref(),
                 )
-            })
+                .map_err(|error| {
+                    anyhow!(
+                        "authorize/load Lean faculty {:X}: {error}",
+                        revision.revision_id
+                    )
+                })?,
+                HostLoadConsent::HostTrustedCollections(trusted) => {
+                    let consented = match &revision.pinned_selection {
+                        Some(pin) => {
+                            trusted.contains(&pin.selection_collection)
+                                && (trusted.contains(&revision.faculty_collection)
+                                    || (pin.build_input_digest.is_some()
+                                        && pin.artifact_digest.is_some()))
+                        }
+                        None => trusted.contains(&revision.faculty_collection),
+                    };
+                    if !consented {
+                        bail!(
+                            "host has not consented to load native Lean faculty {:X} from untrusted collection blake3:{}; pin exact build_input_digest and artifact_digest in a host-trusted selection collection",
+                            revision.revision_id,
+                            hex::encode(revision.faculty_collection.raw)
+                        );
+                    }
+                    LoadedLeanFaculty::load_verified_bytes(
+                        build_inputs,
+                        actual,
+                        artifact_bytes.as_ref(),
+                    )
+                    .map_err(|error| {
+                        anyhow!(
+                            "stage/load host-consented Lean faculty {:X}: {error}",
+                            revision.revision_id
+                        )
+                    })?
+                }
+            };
+            let handler: Arc<dyn LoadedToolHandler> = Arc::new(LeanToolHandler {
+                revision_id: revision.revision_id,
+                entry_symbol: revision.entry_symbol.clone(),
+                loaded,
+            });
+            Ok((Some(()), (handler, actual)))
         })?;
 
-        let handler: Arc<dyn LoadedToolHandler> = Arc::new(LeanToolHandler {
-            revision_id: revision.revision_id,
-            entry_symbol: revision.entry_symbol.clone(),
-            loaded,
-        });
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(revision.revision_id, Arc::clone(&handler));
+        let (handler, actual) = actual_art;
+        if loaded.is_some() {
+            self.cache
+                .lock()
+                .unwrap()
+                .insert((revision.revision_id, *actual.as_bytes()), Arc::clone(&handler));
+        }
         Ok(handler)
     }
 }

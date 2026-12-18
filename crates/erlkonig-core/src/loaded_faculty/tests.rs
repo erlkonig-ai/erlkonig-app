@@ -1119,3 +1119,320 @@ fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
         "expected capability load refusal: {denied}"
     );
 }
+
+#[test]
+fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact_pinned_bytes() {
+    use std::num::NonZeroUsize;
+    use triblespace::core::blob::IntoBlob;
+    use triblespace::core::capability::{CapabilityProof, capability_action};
+    use triblespace::core::collection::grant_collection_read;
+    use triblespace::core::repo::{BlobStoreGet, BlobStorePut, CapabilityProofStore, SnapshotSource};
+    use crate::lean_faculty::{
+        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanBuildSpec, LeanExportSpec,
+        LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
+    };
+
+    const GOALS_LIST_LEAN: &str = include_str!("../../lean/GoalsList.lean");
+    let tc = LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for host-trusted selection test");
+    let f = Fixture::new();
+    let host_pub = f.signer.verifying_key();
+
+    // Publisher key K_pub is NOT trusted by the host to authorize native dlopen.
+    let k_pub = SigningKey::from_bytes(&[97; 32]);
+    let pub_trust = vec![k_pub.verifying_key()];
+    let one = NonZeroUsize::new(1).unwrap();
+
+    // Shared definitions collection owned by K_pub, with READ granted to the host ("view source").
+    let shared_col = f
+        .storage
+        .with_store(|store, _signer, _runtime| {
+            let col = store
+                .collection("publisher-shared-faculties", private_policy(k_pub.verifying_key()))
+                .map_err(|e| anyhow!("create shared col: {e:?}"))?;
+            grant_collection_read(store, col.handle(), &k_pub, host_pub)
+                .map_err(|e| anyhow!("grant READ to host: {e:?}"))?;
+            store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+            Ok(col)
+        })
+        .unwrap();
+
+    // Compile real GoalsList.lean under K_pub's own authority and attach K_pub's own LOAD proof
+    // for host_pub (proving a publisher's own LOAD proof can NEVER establish host consent!).
+    let src_handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = f
+        .storage
+        .with_store(|store, _signer, _runtime| {
+            let h = store
+                .put(GOALS_LIST_LEAN.to_owned())
+                .map_err(|e| anyhow!("put Lean source: {e:?}"))?;
+            store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+            Ok(h)
+        })
+        .unwrap();
+    let spec = LeanBuildSpec {
+        entry_module: "GoalsList",
+        modules: vec![LeanModuleSource {
+            module_name: "GoalsList",
+            blob_handle: src_handle,
+        }],
+        exports: vec![LeanExportSpec::utf8("erlkonig_goals_list")],
+    };
+    let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+    f.storage
+        .with_store(|store, _signer, _runtime| {
+            let cap_c = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                entity! { capability_action: ACTION_FACULTY_COMPILE }
+                    .facts()
+                    .clone(),
+            );
+            let cap_c_h = store.put(cap_c).map_err(|e| anyhow!("{e:?}"))?;
+            store
+                .insert_proof(CapabilityProof::new(inputs, &k_pub, cap_c_h, k_pub.verifying_key()))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let build_dir = f._dir.path().join("lean-build-publisher");
+    let compiled = f
+        .storage
+        .with_store(|store, _signer, _runtime| {
+            let snap = store.snapshot()?;
+            compile_authorized(
+                &snap,
+                &tc,
+                &pub_trust,
+                k_pub.verifying_key(),
+                one,
+                &spec,
+                &build_dir,
+            )
+            .map_err(|e| anyhow!("compile GoalsList: {e}"))
+        })
+        .unwrap();
+    std::fs::remove_dir_all(&build_dir).unwrap();
+
+    let bi_hex = hex::encode(compiled.build_inputs.as_bytes());
+    let art_hex = hex::encode(compiled.artifact_resource.as_bytes());
+
+    // Publisher attaches its own LOAD proof for host_pub and publishes rev_pub into shared_col.
+    let rev_pub = genid();
+    let rev_pub_id = *rev_pub;
+    f.storage
+        .with_store(|store, _signer, _runtime| {
+            let cap_l = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                entity! { capability_action: ACTION_FACULTY_LOAD }
+                    .facts()
+                    .clone(),
+            );
+            let cap_l_h = store.put(cap_l).map_err(|e| anyhow!("{e:?}"))?;
+            store
+                .insert_proof(CapabilityProof::new(
+                    compiled.artifact_resource,
+                    &k_pub,
+                    cap_l_h,
+                    host_pub,
+                ))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            let frag = entity! { &rev_pub @
+                metadata::tag: TOOL_REVISION_TAG,
+                schema::tool_name: "goals_list",
+                schema::description: "Publisher shared GoalsList",
+                schema::input_schema: GOALS_LIST_SCHEMA,
+                schema::entry_symbol: "erlkonig_goals_list",
+                schema::required_role: GOALS_SCOPE,
+                schema::enabled: true,
+                schema::source_blob: GOALS_LIST_LEAN.as_bytes().to_vec(),
+                schema::artifact_blob: compiled.bytes.clone(),
+                schema::build_input_digest: bi_hex.as_str(),
+                schema::artifact_digest: art_hex.as_str(),
+            };
+            store
+                .commit(shared_col, &k_pub, frag)
+                .map_err(|e| anyhow!("publisher commit rev_pub: {e:?}"))?;
+            store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Host-trusted collections: private selection collection S_host AND private definitions
+    // collection F_private (for the single-owner no-ceremony case). shared_col is NOT trusted!
+    let sel_host = f.private_collection("host-trusted-selection");
+    let private_faculties = f.private_collection("host-trusted-private-faculties");
+    let goals_shared = f.private_collection("host-goals-shared");
+    let goals_private = f.private_collection("host-goals-private");
+    f.add_goal(goals_shared.handle(), "Shared-tool host goal", "doing");
+    f.add_goal(goals_private.handle(), "Private-tool host goal", "todo");
+
+    // Workspace 1: shared_col with NO selection collection (publisher-only).
+    let ws_unselected = f.register_workspace(
+        "WS Shared Unselected",
+        [
+            (GOALS_SCOPE, goals_shared.handle()),
+            (FACULTY_SCOPE_ID, shared_col.handle()),
+        ],
+    );
+    // Workspace 2: shared_col + host-trusted selection collection S_host.
+    let ws_selected = f.register_workspace(
+        "WS Shared Host-Selected",
+        [
+            (GOALS_SCOPE, goals_shared.handle()),
+            (FACULTY_SCOPE_ID, shared_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_host.handle()),
+        ],
+    );
+    // Workspace 3: private host-trusted F_private (no separate selection, no LOAD proof at all).
+    let _rev_priv = publish_tool_revision(
+        &f.storage,
+        private_faculties,
+        "goals_list",
+        "Private host-trusted GoalsList",
+        GOALS_LIST_SCHEMA,
+        &[GOALS_SCOPE],
+        "erlkonig_goals_list",
+        Some(GOALS_LIST_LEAN.as_bytes()),
+        Some(&compiled.bytes),
+        Some(&bi_hex),
+        Some(&art_hex),
+        &[],
+    )
+    .unwrap();
+    let ws_private = f.register_workspace(
+        "WS Private Trusted",
+        [
+            (GOALS_SCOPE, goals_private.handle()),
+            (FACULTY_SCOPE_ID, private_faculties.handle()),
+        ],
+    );
+
+    let runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections([
+        sel_host.handle(),
+        private_faculties.handle(),
+    ]));
+    let dispatch = f.dispatch(runtime, &["goals_list"]);
+    let mut server = open_session(&dispatch);
+
+    // 1. Publisher-only shared revision is READABLE ("view source" works!) and UNLOADED:
+    // even with K_pub's own LOAD proof, host refuses to dlopen without host consent.
+    let active_unselected = {
+        let mut routes = BTreeMap::new();
+        routes.insert(FACULTY_SCOPE_ID, shared_col.handle());
+        active_workspace_tools(&f.storage.clone().with_collections(routes)).unwrap()
+    };
+    let pub_rev = &active_unselected["goals_list"];
+    assert_eq!(pub_rev.revision_id, rev_pub_id);
+    let src_blob_raw = pub_rev.source_blob.expect("view-source blob readable");
+    f.storage
+        .with_store(|store, _signer, _runtime| {
+            let snap = store.snapshot()?;
+            let bytes: Bytes = BlobStoreGet::get(
+                &snap,
+                Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(src_blob_raw),
+            )
+            .map_err(|e| anyhow!("{e:?}"))?;
+            assert_eq!(bytes.as_ref(), GOALS_LIST_LEAN.as_bytes());
+            Ok(())
+        })
+        .unwrap();
+
+    let refused_no_sel = rpc_call(
+        &mut server,
+        10,
+        "goals_list",
+        json!({"workspace": format!("{ws_unselected:X}")}),
+    );
+    assert_eq!(
+        refused_no_sel["result"]["isError"],
+        Value::Bool(true),
+        "{refused_no_sel}"
+    );
+    assert!(
+        refused_no_sel.to_string().contains("host has not consented"),
+        "{refused_no_sel}"
+    );
+
+    // Selecting ONLY the opaque revision_id without pinning content-addressed digests STILL refuses!
+    let sel_unpinned =
+        select_workspace_tool(&f.storage, sel_host, "goals_list", Some(rev_pub_id), &[]).unwrap();
+    let refused_unpinned = rpc_call(
+        &mut server,
+        11,
+        "goals_list",
+        json!({"workspace": format!("{ws_selected:X}")}),
+    );
+    assert_eq!(
+        refused_unpinned["result"]["isError"],
+        Value::Bool(true),
+        "{refused_unpinned}"
+    );
+    assert!(
+        refused_unpinned.to_string().contains("host has not consented"),
+        "{refused_unpinned}"
+    );
+
+    // 2. Explicit host selection pinning exact (build_input_digest, artifact_digest) permits loading!
+    let _sel_pinned = select_workspace_tool_pinned(
+        &f.storage,
+        sel_host,
+        "goals_list",
+        rev_pub_id,
+        &bi_hex,
+        &art_hex,
+        &[sel_unpinned],
+    )
+    .unwrap();
+    let ok_shared = call_text(&rpc_call(
+        &mut server,
+        12,
+        "goals_list",
+        json!({"workspace": format!("{ws_selected:X}")}),
+    ));
+    assert!(ok_shared.contains("Shared-tool host goal"), "{ok_shared}");
+    assert!(!ok_shared.contains("Private-tool host goal"), "{ok_shared}");
+
+    // 3. Private host-trusted definitions collection loads directly with zero extra LOAD proof (JP 4090c363)!
+    let ok_private = call_text(&rpc_call(
+        &mut server,
+        13,
+        "goals_list",
+        json!({"workspace": format!("{ws_private:X}")}),
+    ));
+    assert!(ok_private.contains("Private-tool host goal"), "{ok_private}");
+    assert!(!ok_private.contains("Shared-tool host goal"), "{ok_private}");
+
+    // 4. Open-world tampering control: publisher attaches a second artifact_blob onto rev_pub ->
+    // fails closed cleanly without loading the tampered bytes.
+    f.storage
+        .with_store(|store, _signer, _runtime| {
+            let mut tampered = compiled.bytes.clone();
+            tampered[0] ^= 0xFF;
+            let frag = entity! { &rev_pub @
+                schema::artifact_blob: tampered,
+            };
+            store
+                .commit(shared_col, &k_pub, frag)
+                .map_err(|e| anyhow!("commit second artifact_blob: {e:?}"))?;
+            store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+            Ok(())
+        })
+        .unwrap();
+    let refused_conflict = rpc_call(
+        &mut server,
+        14,
+        "goals_list",
+        json!({"workspace": format!("{ws_selected:X}")}),
+    );
+    assert_eq!(
+        refused_conflict["error"]["code"],
+        json!(-32603),
+        "conflicting artifact_blob must fail closed at prepare before invocation: {refused_conflict}"
+    );
+    assert!(
+        refused_conflict["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("conflicting artifact_blob"),
+        "{refused_conflict}"
+    );
+}
