@@ -19,7 +19,6 @@ pub(crate) struct NativeMenu {
     cowork: MenuItem,
     refresh_plugins: MenuItem,
     pub(crate) login: CheckMenuItem,
-    pause_sync: MenuItem,
     retry_services: MenuItem,
     storage_folder: MenuItem,
     browse_faculties: MenuItem,
@@ -89,7 +88,6 @@ impl NativeMenu {
             cowork: item(&items.cowork),
             refresh_plugins: item(&items.refresh_plugins),
             login: check_item(&items.login),
-            pause_sync: item(&items.pause_sync),
             retry_services: item(&items.retry_services),
             storage_folder: item(&items.storage_folder),
             browse_faculties: item(&items.browse_faculties),
@@ -104,8 +102,6 @@ impl NativeMenu {
         native
             .menu
             .append_items(&[
-                &native.pause_sync,
-                &PredefinedMenuItem::separator(),
                 &native.integrations,
                 &native.browse_faculties,
                 &native.storage_folder,
@@ -130,13 +126,12 @@ impl NativeMenu {
         }
         let before = self.applied.take();
         let before = before.as_ref();
-        let plain: [(&MenuItem, fn(&Items) -> &Control); 11] = [
+        let plain: [(&MenuItem, fn(&Items) -> &Control); 10] = [
             (&self.status, |i| &i.status),
             (&self.no_clients, |i| &i.no_clients),
             (&self.openai_manual, |i| &i.openai_manual),
             (&self.cowork, |i| &i.cowork),
             (&self.refresh_plugins, |i| &i.refresh_plugins),
-            (&self.pause_sync, |i| &i.pause_sync),
             (&self.retry_services, |i| &i.retry_services),
             (&self.storage_folder, |i| &i.storage_folder),
             (&self.browse_faculties, |i| &i.browse_faculties),
@@ -161,7 +156,7 @@ impl NativeMenu {
         if integrations.is_none_or(|b| b.enabled != items.integrations.enabled) {
             self.integrations.set_enabled(items.integrations.enabled);
         }
-        // The attention item is always first; Retry follows Pause sync.
+        // Retry follows the optional attention item.
         if items.status_visible != self.status_shown {
             if items.status_visible {
                 self.menu
@@ -177,7 +172,7 @@ impl NativeMenu {
         if items.retry_visible != self.retry_shown {
             if items.retry_visible {
                 self.menu
-                    .insert(&self.retry_services, 1 + usize::from(self.status_shown))
+                    .insert(&self.retry_services, usize::from(self.status_shown))
                     .expect("insert retry item");
             } else {
                 self.menu

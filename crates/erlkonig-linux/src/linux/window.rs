@@ -206,9 +206,8 @@ fn draw(ui: &mut egui::Ui, view: &View, actions: &mut Vec<Action>) {
                     egui::Label::new(RichText::new(details).monospace().small()).selectable(true),
                 );
             }
-            ui.separator();
-            control(ui, &view.sync, actions);
             if let Some(retry) = &view.retry {
+                ui.separator();
                 control(ui, retry, actions);
             }
             ui.separator();

@@ -84,7 +84,7 @@ else:
         // Only operator-visible fields leave the scratch test, never a token,
         // grant, report, or synthetic pile.
         json!({"attention":view.attention.map(|a| a.label), "details":view.details,
-            "sync":view.sync.label, "retry":view.retry.map(|r| r.label)})
+            "retry":view.retry.map(|r| r.label)})
     };
     wait(&|| app.runtime.as_ref().unwrap().status().node.sync_running);
     let before = refresh(&mut app);

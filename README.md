@@ -538,8 +538,7 @@ port; if the port itself is missing or conflicting, the app uses local port
 services remain stopped until explicitly reconciled. A busy recovery port or
 damaged/unreadable store still requires local operator recovery.
 Fresh nodes enable sync of locally selected, permitted collections
-and maintenance of their supported attached collections. **Pause sync / Resume sync**
-is also available from the crown menu; it leaves maintenance settings alone.
+and maintenance of their supported attached collections. Use `config_set_settings` to change background sync and maintenance independently.
 There is no active-workspace selector, keyring or per-workspace service mode.
 
 Native swarm-health reporting starts disabled. To enable it, call
