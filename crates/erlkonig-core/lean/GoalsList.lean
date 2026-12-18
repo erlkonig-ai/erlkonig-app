@@ -125,15 +125,18 @@ def dedupSorted {α : Type} [BEq α] : List α → List α
 def sortDedupStrings (xs : List String) : List String :=
   dedupSorted (sortBy (fun a b => decide (a <= b)) xs)
 
+def charsToString (cs : List Char) : String :=
+  cs.foldl String.push ""
+
 def takeStr (s : String) (n : Nat) : String :=
-  String.ofList (s.toList.take n)
+  charsToString (s.toList.take n)
 
 def dropStr (s : String) (n : Nat) : String :=
-  String.ofList (s.toList.drop n)
+  charsToString (s.toList.drop n)
 
 def trimStr (s : String) : String :=
   let cs := s.toList.dropWhile Char.isWhitespace
-  String.ofList (cs.reverse.dropWhile Char.isWhitespace).reverse
+  charsToString (cs.reverse.dropWhile Char.isWhitespace).reverse
 
 /-- Decode a 64-hex `GenId` value (16 leading zero bytes + 16 non-zero ID bytes). -/
 def decodeGenId (v : String) : Option String :=
@@ -429,11 +432,19 @@ def parseStringListField (obj : Json) (key : String) : Except String (List Strin
       | .error e => .error s!"field '{key}' items must be strings: {e}"
   | .ok _ => .error s!"field '{key}' must be an array"
 
+def jsonObjToList (j : Json) : Except String (List (String × Json)) :=
+  match j with
+  | .obj m =>
+    .ok (by first
+      | exact m.toList
+      | exact m.revFold (fun acc k v => (k, v) :: acc) [])
+  | _ => .error "expected JSON object"
+
 def parseArgs (argsJson : Json) : Except String FilterSpec := do
-  let obj ← match argsJson with
-    | .obj m => pure m
-    | _ => throw "arguments must be a JSON object"
-  for (k, _) in obj.toList do
+  let entries ← match jsonObjToList argsJson with
+    | .ok kvs => pure kvs
+    | .error _ => throw "arguments must be a JSON object"
+  for (k, _) in entries do
     if k != "all" && k != "tags" && k != "statuses" then
       throw s!"unknown field `{k}`, expected one of `all`, `tags`, `statuses`"
   let showDone ← match argsJson.getObjVal? "all" with
@@ -457,11 +468,14 @@ def parseRoleBundle (roleJson : Json) : Except String (List Trible × List (Stri
         | _ => throw "each trible must be [e, a, v]"
     | _ => throw "role bundle missing 'tribles' array"
   let blobs ← match roleJson.getObjVal? "utf8_blobs" with
-    | .ok (.obj m) =>
-      m.toList.mapM fun (k, v) =>
-        match v.getStr? with
-        | .ok s => pure (k, s)
-        | .error e => throw s!"utf8_blobs[{k}] must be string: {e}"
+    | .ok obj =>
+      match jsonObjToList obj with
+      | .ok kvs =>
+        kvs.mapM fun (k, v) =>
+          match v.getStr? with
+          | .ok s => pure (k, s)
+          | .error e => throw s!"utf8_blobs[{k}] must be string: {e}"
+      | .error _ => throw "role bundle missing 'utf8_blobs' object"
     | _ => throw "role bundle missing 'utf8_blobs' object"
   pure (tribles, blobs)
 
