@@ -197,6 +197,13 @@ fn authenticated_native_mcp_quit_and_restart() {
     assert_eq!(client.post(&url).json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":inspect})).send().unwrap().status(),401);
     assert_eq!(client.post(&url).bearer_auth(&token).header("Origin","https://untrusted.invalid")
         .json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":inspect})).send().unwrap().status(),403);
+    // The peer publishes its bound addresses to Config on startup. Observe
+    // them before taking the revision used to create the first workspace.
+    let signer = ed25519_dalek::VerifyingKey::from_bytes(&app.binding().signer).unwrap();
+    wait_for_stage(&app, "initial address publication", |_| {
+        let facts = app.config().unwrap().facts().unwrap();
+        !triblespace::core::collection::selection::sync_addresses(&facts, signer).is_empty()
+    });
     let inspected: Value = request("tools/call",inspect).json().unwrap();
     let inspected: Value = serde_json::from_str(inspected["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(inspected["workspaces"],json!([]));
@@ -204,6 +211,7 @@ fn authenticated_native_mcp_quit_and_restart() {
     assert!(!inspected.to_string().contains(&token));
     let created: Value = request("tools/call",json!({"name":"config_create_workspace","arguments":{
         "observation":inspected["observation"],"label":"First through MCP"}})).json().unwrap();
+    assert_ne!(created["result"]["isError"], true, "{created}");
     let created: Value = serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let usable: Value = request("tools/call",json!({"name":"goals_list","arguments":{
         "workspace":created["workspace"]}})).json().unwrap();
