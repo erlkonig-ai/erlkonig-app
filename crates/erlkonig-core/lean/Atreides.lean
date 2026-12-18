@@ -85,6 +85,20 @@ theorem Binding.extends_trans {α : Type} {b₁ b₂ b₃ : Binding α}
     (h12 : b₁.extends b₂) (h23 : b₂.extends b₃) : b₁.extends b₃ :=
   fun v x h => h23 v x (h12 v x h)
 
+theorem Binding.beqOn_eq_true_iff {α : Type} [BEq α] [LawfulBEq α]
+    (vs : List VarId) (b₁ b₂ : Binding α) :
+    Binding.beqOn vs b₁ b₂ = true ↔ b₁.agreeOn vs b₂ := by
+  simp only [Binding.beqOn, Binding.agreeOn, List.all_eq_true, beq_iff_eq]
+
+theorem Binding.eq_of_agreeOn_boundedBy {α : Type}
+    (vs : List VarId) {b₁ b₂ : Binding α}
+    (hb1 : b₁.boundedBy vs) (hb2 : b₂.boundedBy vs)
+    (hagree : b₁.agreeOn vs b₂) : b₁ = b₂ := by
+  funext v
+  by_cases hv : v ∈ vs
+  · exact hagree v hv
+  · rw [hb1 v hv, hb2 v hv]
+
 /-- Deduplicate a list structurally (`Nodup` and membership-exact). -/
 def dedup {α : Type} [BEq α] : List α → List α
   | [] => []
@@ -96,6 +110,68 @@ def dedupByVars {α : Type} [BEq α] (vs : List VarId) : List (Binding α) → L
   | b :: bs =>
     if bs.any (fun other => Binding.beqOn vs other b) then dedupByVars vs bs
     else b :: dedupByVars vs bs
+
+theorem mem_dedupByVars_of_mem {α : Type} [BEq α] (vs : List VarId)
+    (xs : List (Binding α)) (b : Binding α) :
+    b ∈ dedupByVars vs xs → b ∈ xs := by
+  induction xs with
+  | nil => intro h; cases h
+  | cons x xs ih =>
+    unfold dedupByVars
+    split
+    · intro h; exact List.mem_cons_of_mem x (ih h)
+    · intro h
+      cases List.mem_cons.mp h with
+      | inl heq => exact heq ▸ List.mem_cons_self ..
+      | inr hrest => exact List.mem_cons_of_mem x (ih hrest)
+
+theorem mem_dedupByVars_iff {α : Type} [BEq α] [LawfulBEq α]
+    (vs : List VarId) (xs : List (Binding α))
+    (hbdd : ∀ b ∈ xs, b.boundedBy vs) (a : Binding α) :
+    a ∈ dedupByVars vs xs ↔ a ∈ xs := by
+  induction xs with
+  | nil => simp [dedupByVars]
+  | cons x xs ih =>
+    have hxBdd : x.boundedBy vs := hbdd x (List.mem_cons_self ..)
+    have hxsBdd : ∀ b ∈ xs, b.boundedBy vs := fun b hb => hbdd b (List.mem_cons_of_mem x hb)
+    unfold dedupByVars
+    cases h : xs.any (fun other => Binding.beqOn vs other x) with
+    | true =>
+      simp only [↓reduceIte, ih hxsBdd, List.mem_cons]
+      have hxIn : x ∈ xs := by
+        have ⟨y, hyMem, hyEq⟩ := List.any_eq_true.mp h
+        have hagree := (Binding.beqOn_eq_true_iff vs y x).mp hyEq
+        have heq : y = x := Binding.eq_of_agreeOn_boundedBy vs (hxsBdd y hyMem) hxBdd hagree
+        exact heq ▸ hyMem
+      constructor
+      · intro hm; exact Or.inr hm
+      · intro hm; cases hm with
+        | inl heq => exact heq ▸ hxIn
+        | inr hrest => exact hrest
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, List.mem_cons, ih hxsBdd]
+
+theorem nodup_dedupByVars {α : Type} [BEq α] [LawfulBEq α]
+    (vs : List VarId) (xs : List (Binding α))
+    (hbdd : ∀ b ∈ xs, b.boundedBy vs) :
+    (dedupByVars vs xs).Nodup := by
+  induction xs with
+  | nil => simp [dedupByVars]
+  | cons x xs ih =>
+    have hxsBdd : ∀ b ∈ xs, b.boundedBy vs := fun b hb => hbdd b (List.mem_cons_of_mem x hb)
+    unfold dedupByVars
+    cases h : xs.any (fun other => Binding.beqOn vs other x) with
+    | true => simp [ih hxsBdd]
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, List.nodup_cons]
+      constructor
+      · intro hmem
+        have hxIn : x ∈ xs := (mem_dedupByVars_iff vs xs hxsBdd x).mp hmem
+        have htrue : xs.any (fun other => Binding.beqOn vs other x) = true :=
+          List.any_eq_true.mpr ⟨x, hxIn, (Binding.beqOn_eq_true_iff vs x x).mpr (fun _ _ => rfl)⟩
+        rw [htrue] at h
+        cases h
+      · exact ih hxsBdd
 
 theorem mem_dedup_iff {α : Type} [DecidableEq α] (xs : List α) (a : α) :
     a ∈ dedup xs ↔ a ∈ xs := by
@@ -141,6 +217,7 @@ theorem nodup_dedup {α : Type} [DecidableEq α] (xs : List α) :
 -- Core Constraint Interface (mirror of `triblespace_core::query::Constraint`)
 -- ============================================================================
 
+set_option genSizeOf false in
 structure Constraint (α : Type) where
   vars : List VarId
   /-- `none` means `v` is NOT eligible to be proposed under `b` (e.g. `eq 0 1`
@@ -150,10 +227,12 @@ structure Constraint (α : Type) where
   propose : VarId → Binding α → List α
   confirm : VarId → Binding α → α → Bool
   satisfied : Binding α → Bool := fun _ => true
-  /-- Optional union arms, used to branch when no single remaining variable is
-      universally eligible across all arms (e.g. `or [const 0 7 ∧ eq 0 1, const 1 8 ∧ eq 0 1]`). -/
-  unionArms : List (Constraint α) := []
-  /-- Nesting depth of union branches, used to size `solve` termination fuel cleanly. -/
+  /-- Deferred union split, evaluated ONLY when `pickBestVar` finds no
+      universally eligible variable (avoiding exponential upfront expansion
+      when a shared variable is already eligible, e.g. Astra's `Branches.lean`). -/
+  splitUnion : Unit → List (Constraint α) := fun () => []
+  /-- Structural upper bound on union-split nesting depth (computed directly
+      from child depths without evaluating `splitUnion`). -/
   unionDepth : Nat := 0
 
 /-- Replace numeric costs while strictly preserving eligibility (`none` stays
@@ -393,27 +472,28 @@ theorem nodup_eraseVar (target : VarId) :
     - When `pickBestVar c b rem = some chosen`: expand `chosen` via `c.propose`.
     - When `pickBestVar c b rem = none` (no single variable is universally
       eligible across a union's arms, e.g. `or [const 0 7 ∧ eq 0 1, const 1 8 ∧ eq 0 1]`):
-      branch over `c.unionArms` and deduplicate by `c.vars`! -/
+      lazily invoke `c.splitUnion ()`, solve each arm, and deduplicate by `allVars`! -/
 def solveAux {α : Type} [BEq α] (c : Constraint α) :
-    (fuel : Nat) → List VarId → Binding α → List (Binding α)
-  | 0, _, _ => []
-  | _ + 1, [], b => if c.satisfied b then [b] else []
-  | fuel + 1, v :: vs, b =>
+    (fuel : Nat) → (allVars : List VarId) → List VarId → Binding α → List (Binding α)
+  | 0, _, _, _ => []
+  | _ + 1, _, [], b => if c.satisfied b then [b] else []
+  | fuel + 1, allVars, v :: vs, b =>
     match pickBestVar c b (v :: vs) with
     | some chosen =>
       let rest := eraseVar chosen (v :: vs)
       let cands := c.propose chosen b
       cands.flatMap fun x =>
-        solveAux c fuel rest (b.set chosen x)
+        solveAux c fuel allVars rest (b.set chosen x)
     | none =>
-      if c.unionArms.isEmpty then []
+      let arms := c.splitUnion ()
+      if arms.isEmpty then []
       else
-        let raw := c.unionArms.flatMap fun arm =>
-          solveAux arm fuel (v :: vs) b
-        dedupByVars c.vars raw
+        let raw := arms.flatMap fun arm =>
+          solveAux arm fuel allVars (v :: vs) b
+        dedupByVars allVars raw
 
 def solve {α : Type} [BEq α] (c : Constraint α) (vars : List VarId) : List (Binding α) :=
-  solveAux c (vars.length + 1 + c.unionDepth) vars Binding.empty
+  solveAux c (vars.length + 1 + c.unionDepth) vars vars Binding.empty
 
 -- ============================================================================
 -- Standard Combinators: Constant, Set/LwwQuery, Equality, Intersection, Union
@@ -529,50 +609,52 @@ theorem pickTightestChild_mem {α : Type} (v : VarId) (b : Binding α)
           exact ⟨hxs x (List.mem_cons_self ..), by simp [hest]⟩
         · exact hacc p hp
 
-/-- Split a list of constraints at the first element carrying non-empty `unionArms`. -/
+/-- Split a list of constraints at the first element with `unionDepth > 0`
+    (purely structural — never forces `splitUnion`). -/
 def splitFirstUnion {α : Type} :
     List (Constraint α) → Option (List (Constraint α) × Constraint α × List (Constraint α))
   | [] => none
   | c :: rest =>
-    if !c.unionArms.isEmpty then some ([], c, rest)
+    if c.unionDepth > 0 then some ([], c, rest)
     else
       match splitFirstUnion rest with
       | none => none
       | some (pre, u, post) => some (c :: pre, u, post)
 
-/-- Build an intersection with `unionArms` distributed lazily over any nested
-    union child (preserving all sibling constraints on every branch), bounded
-    by `fuel` equal to the total `unionDepth` across `cs`. -/
+/-- Build an intersection with **deferred** union distribution: construction is
+    `O(|cs|)` and never forces child `splitUnion` thunks. `splitUnion ()` only
+    expands one blocked union child on demand, with fuel strictly decreasing at
+    each split. -/
 def andWithFuel {α : Type} : Nat → List (Constraint α) → Constraint α
   | fuel, cs =>
-    let base : Constraint α :=
-      { vars := dedup (cs.flatMap (·.vars))
-      , estimate := fun v b =>
-          cs.foldl (fun (acc : Option Nat) (c : Constraint α) =>
-            match acc, c.estimate v b with
-            | none, e => e
-            | some a, none => some a
-            | some a, some n => some (min a n)
-          ) none
-      , propose := fun v b =>
-          match pickTightestChild v b cs with
+    let totalDepth := cs.foldl (fun acc c => acc + c.unionDepth) 0
+    { vars := dedup (cs.flatMap (·.vars))
+    , estimate := fun v b =>
+        cs.foldl (fun (acc : Option Nat) (c : Constraint α) =>
+          match acc, c.estimate v b with
+          | none, e => e
+          | some a, none => some a
+          | some a, some n => some (min a n)
+        ) none
+    , propose := fun v b =>
+        match pickTightestChild v b cs with
+        | none => []
+        | some proposer =>
+          (proposer.propose v b).filter fun x =>
+            cs.all fun c => c.confirm v b x
+    , confirm := fun v b x =>
+        cs.all fun c => c.confirm v b x
+    , satisfied := fun b =>
+        cs.all fun c => c.satisfied b
+    , splitUnion := fun () =>
+        match fuel with
+        | 0 => []
+        | fuel' + 1 =>
+          match splitFirstUnion cs with
           | none => []
-          | some proposer =>
-            (proposer.propose v b).filter fun x =>
-              cs.all fun c => c.confirm v b x
-      , confirm := fun v b x =>
-          cs.all fun c => c.confirm v b x
-      , satisfied := fun b =>
-          cs.all fun c => c.satisfied b }
-    match fuel with
-    | 0 => base
-    | fuel' + 1 =>
-      match splitFirstUnion cs with
-      | none => base
-      | some (pre, u, post) =>
-        let arms := u.unionArms.map fun arm => andWithFuel fuel' (pre ++ arm :: post)
-        let depth := 1 + arms.foldl (fun acc a => max acc a.unionDepth) 0
-        { base with unionArms := arms, unionDepth := depth }
+          | some (pre, u, post) =>
+            (u.splitUnion ()).map fun arm => andWithFuel fuel' (pre ++ arm :: post)
+    , unionDepth := min fuel totalDepth }
 
 theorem andWithFuel_propose {α : Type} (fuel : Nat) (cs : List (Constraint α)) (v : VarId) (b : Binding α) :
     (andWithFuel fuel cs).propose v b =
@@ -581,15 +663,12 @@ theorem andWithFuel_propose {α : Type} (fuel : Nat) (cs : List (Constraint α))
       | some proposer =>
         (proposer.propose v b).filter fun x =>
           cs.all fun c => c.confirm v b x := by
-  cases fuel with
-  | zero => rfl
-  | succ f =>
-    unfold andWithFuel
-    dsimp only
-    cases splitFirstUnion cs <;> rfl
+  unfold andWithFuel
+  rfl
 
 /-- Atreides `IntersectionConstraint`: logical AND of constraints.
-    Preserves all sibling constraints when branching a blocked nested `or`. -/
+    Construction is `O(|cs|)` (zero eager union branching); preserves all sibling
+    constraints on demand if a nested `or` blocks variable selection. -/
 def Constraint.and {α : Type} (cs : List (Constraint α)) : Constraint α :=
   let totalUnionDepth := cs.foldl (fun acc c => acc + c.unionDepth) 0
   andWithFuel totalUnionDepth cs
@@ -598,7 +677,7 @@ def Constraint.and {α : Type} (cs : List (Constraint α)) : Constraint α :=
     Sound eligibility rule (matching Astra's `c7f7becb` catch & `triblespace-core`):
     `or` may propose `v` ONLY when **EVERY** arm can estimate `v` (`all isSome`).
     Otherwise `estimate` returns `none`, so `solveAux` either defers `v` to a
-    universally eligible variable or branches over `unionArms` cleanly! -/
+    universally eligible variable or lazily branches via `splitUnion ()`! -/
 def Constraint.or {α : Type} [DecidableEq α] (cs : List (Constraint α)) : Constraint α :=
   { vars := dedup (cs.flatMap (·.vars))
   , estimate := fun v b =>
@@ -615,38 +694,49 @@ def Constraint.or {α : Type} [DecidableEq α] (cs : List (Constraint α)) : Con
       cs.any fun c => c.confirm v b x
   , satisfied := fun b =>
       cs.any fun c => c.satisfied b
-  , unionArms := cs
-  , unionDepth := 1 + cs.foldl (fun acc c => max acc c.unionDepth) 0 }
+  , splitUnion := fun () => cs
+  , unionDepth := if cs.isEmpty then 0 else 1 + cs.foldl (fun acc c => max acc c.unionDepth) 0 }
 
 -- ============================================================================
--- Realizable WCOJ Soundness & Exact Estimate-Invariance Proofs
+-- Realizable WCOJ Soundness & Exact Estimate-Invariance Proofs (with Blocked-OR!)
 -- ============================================================================
 
 /-- What it means for a constraint `c` to be **sound and complete** for a
-    relation `R : Binding α → Prop` — WITHOUT requiring global lookahead in
-    `propose`!
+    relation `R : Binding α → Prop` over query variables `allVars` — WITHOUT
+    requiring global lookahead in `propose` AND covering deferred blocked-OR
+    splitting (`splitUnion`) inside the theorem (zero `hnoUnion` restriction)!
+    - `vars_nodup`: `allVars` has no duplicate variable IDs.
     - `propose_nodup`: proposals contain no duplicates.
     - `satisfied_iff`: at complete bindings, `c.satisfied b = true ↔ R b`.
     - `propose_complete`: for any **eligible** unbound variable `v` (`isSome`),
       every value `x` that has a full extension satisfying `R` MUST be proposed
       (dead-end extra proposals are allowed — `satisfied` filters them out!).
-    - `hasEligible`: whenever `b` has a satisfying extension and `rem` is
-      non-empty, at least one `v ∈ rem` is eligible (`isSome`). -/
-structure SoundConstraint {α : Type} (c : Constraint α) (R : Binding α → Prop) : Prop where
-  vars_nodup : c.vars.Nodup
-  propose_nodup : ∀ v b, (c.propose v b).Nodup
-  satisfied_iff : ∀ b, b.covers c.vars → (c.satisfied b = true ↔ R b)
-  propose_complete :
-    ∀ v b x, v ∈ c.vars → b v = none → (c.estimate v b).isSome = true →
-      (∃ full, (b.set v x).extends full ∧ full.covers c.vars ∧ R full) →
-      x ∈ c.propose v b
-  hasEligible :
-    ∀ rem b, rem.Nodup →
-      (∀ v ∈ rem, v ∈ c.vars ∧ b v = none) →
-      (∀ v ∈ c.vars, v ∉ rem → (b v).isSome = true) →
-      (∃ full, b.extends full ∧ full.covers c.vars ∧ R full) →
-      rem ≠ [] →
-      ∃ v ∈ rem, (c.estimate v b).isSome = true
+    - `arms_sound`: every deferred split arm `a ∈ c.splitUnion ()` strictly
+      decreases `unionDepth` and is itself sound for a sub-relation `armRel a ⊆ R`.
+    - `progress`: whenever `b` has a satisfying extension `full` and `rem ≠ []`,
+      either some `v ∈ rem` is eligible (`isSome`) OR some split arm `a` covers `full`. -/
+inductive SoundConstraint {α : Type} : Constraint α → List VarId → (Binding α → Prop) → Prop where
+  | mk (c : Constraint α) (allVars : List VarId) (R : Binding α → Prop)
+      (vars_nodup : allVars.Nodup)
+      (propose_nodup : ∀ v b, (c.propose v b).Nodup)
+      (satisfied_iff : ∀ b, b.covers allVars → (c.satisfied b = true ↔ R b))
+      (propose_complete :
+        ∀ v b x, v ∈ allVars → b v = none → (c.estimate v b).isSome = true →
+          (∃ full, (b.set v x).extends full ∧ full.covers allVars ∧ R full) →
+          x ∈ c.propose v b)
+      (armRel : Constraint α → Binding α → Prop)
+      (arms_depth : ∀ a ∈ c.splitUnion (), a.unionDepth < c.unionDepth)
+      (arms_sound : ∀ a ∈ c.splitUnion (), SoundConstraint a allVars (armRel a))
+      (arms_imp : ∀ a ∈ c.splitUnion (), ∀ b, b.covers allVars → armRel a b → R b)
+      (progress :
+        ∀ rem b, rem.Nodup →
+          (∀ v ∈ rem, v ∈ allVars ∧ b v = none) →
+          (∀ v ∈ allVars, v ∉ rem → (b v).isSome = true) →
+          ∀ full, b.extends full → full.covers allVars → R full →
+          rem ≠ [] →
+          (∃ v ∈ rem, (c.estimate v b).isSome = true) ∨
+          (∃ a ∈ c.splitUnion (), armRel a full))
+      : SoundConstraint c allVars R
 
 /-- Helper for `IntersectionConstraint`: when each child's `propose` matches
     its `confirm` on eligible variables, `Constraint.and` proposes the exact
@@ -756,314 +846,441 @@ theorem and_propose_estimate_invariant {α : Type} [DecidableEq α]
   · have hx2 : x ∉ (Constraint.and cs₂).propose v b := fun h => hx ((hiff x).mpr h)
     rw [List.count_eq_zero.mpr hx, List.count_eq_zero.mpr hx2]
 
-/-- Soundness of `solveAux` (needs ZERO lookahead on `propose` — dead-end
-    proposals are filtered at the leaf by `c.satisfied b`!). -/
-theorem solveAux_sound {α : Type} [BEq α] (c : Constraint α) (R : Binding α → Prop)
-    (hnoUnion : c.unionArms = [])
-    (hsatIff : ∀ b, b.covers c.vars → (c.satisfied b = true ↔ R b)) :
-    ∀ (fuel : Nat) (rem : List VarId) (b : Binding α),
-      rem.Nodup →
-      (∀ v ∈ rem, v ∈ c.vars ∧ b v = none) →
-      (∀ v ∈ c.vars, v ∉ rem → (b v).isSome = true) →
-      (∀ v, v ∉ c.vars → b v = none) →
-      ∀ target, target ∈ solveAux c fuel rem b →
-        b.extends target ∧ target.covers c.vars ∧ target.boundedBy c.vars ∧ R target := by
+/-- Every binding emitted by `solveAux` stays bounded by `allVars` (unconditionally,
+    even through arbitrary `splitUnion` branches). -/
+theorem solveAux_boundedBy {α : Type} [BEq α] :
+    ∀ (fuel : Nat) (c : Constraint α) (allVars rem : List VarId) (b : Binding α),
+      (∀ v ∈ rem, v ∈ allVars) →
+      b.boundedBy allVars →
+      ∀ target, target ∈ solveAux c fuel allVars rem b → target.boundedBy allVars := by
   intro fuel
   induction fuel with
   | zero => intro _ _ _ _ _ _ _ h; cases h
   | succ fuel ih =>
-    intro rem b hnd hrem hcov hbdd target ht
+    intro c allVars rem b hrem hbdd target ht
     cases rem with
     | nil =>
-      have hb_cov : b.covers c.vars := fun v hv => hcov v hv (by simp)
       simp only [solveAux] at ht
-      cases hsb : c.satisfied b with
-      | false => rw [hsb] at ht; cases ht
-      | true =>
-        rw [hsb] at ht
-        simp only [↓reduceIte, List.mem_singleton] at ht
-        subst ht
-        exact ⟨Binding.extends_refl _, hb_cov, hbdd, (hsatIff _ hb_cov).mp hsb⟩
+      split at ht
+      · simp only [List.mem_singleton] at ht; subst ht; exact hbdd
+      · cases ht
     | cons v0 vs =>
       simp only [solveAux] at ht
       cases hpick : pickBestVar c b (v0 :: vs) with
-      | none =>
-        rw [hpick, hnoUnion] at ht
-        simp at ht
       | some chosen =>
         rw [hpick] at ht
         simp only [List.mem_flatMap] at ht
         have ⟨x, _, htIn⟩ := ht
         have ⟨hchMem, _⟩ := pickBestVar_spec c b (v0 :: vs) chosen hpick
-        have ⟨hchInC, hchUnb⟩ := hrem chosen hchMem
-        let rest := eraseVar chosen (v0 :: vs)
-        have hrestNd : rest.Nodup := nodup_eraseVar chosen (v0 :: vs) hnd
-        have hrem' : ∀ w ∈ rest, w ∈ c.vars ∧ (b.set chosen x) w = none := by
-          intro w hw
-          have ⟨hwMem, hwNe⟩ := (mem_eraseVar_iff chosen (v0 :: vs) hnd w).mp hw
-          have ⟨hwInC, hwUnb⟩ := hrem w hwMem
-          exact ⟨hwInC, by rw [Binding.set_other b chosen w x hwNe, hwUnb]⟩
-        have hcov' : ∀ w ∈ c.vars, w ∉ rest → ((b.set chosen x) w).isSome = true := by
-          intro w hwInC hwNotRest
-          by_cases hwc : w = chosen
-          · subst hwc; simp [Binding.set_self]
-          · have hwNotAll : w ∉ v0 :: vs := by
-              intro hmem
-              exact hwNotRest ((mem_eraseVar_iff chosen (v0 :: vs) hnd w).mpr ⟨hmem, hwc⟩)
-            rw [Binding.set_other b chosen w x hwc]
-            exact hcov w hwInC hwNotAll
-        have hbdd' : ∀ w, w ∉ c.vars → (b.set chosen x) w = none := by
+        have hchInAll : chosen ∈ allVars := hrem chosen hchMem
+        have hrem' : ∀ w ∈ eraseVar chosen (v0 :: vs), w ∈ allVars :=
+          fun w hw => hrem w (eraseVar_mem_subset chosen (v0 :: vs) w hw)
+        have hbdd' : (b.set chosen x).boundedBy allVars := by
           intro w hwNot
-          have hwc : w ≠ chosen := fun heq => hwNot (heq ▸ hchInC)
+          have hwc : w ≠ chosen := fun heq => hwNot (heq ▸ hchInAll)
           rw [Binding.set_other b chosen w x hwc]
           exact hbdd w hwNot
-        have ⟨hext', htcov, htbdd, htR⟩ :=
-          ih rest (b.set chosen x) hrestNd hrem' hcov' hbdd' target htIn
-        exact ⟨Binding.extends_trans (Binding.extends_set b chosen x hchUnb) hext', htcov, htbdd, htR⟩
-
-/-- Completeness of `solveAux` (under weakened `SoundConstraint`: `propose` only
-    needs to include all valid extensions on eligible variables!). -/
-theorem solveAux_complete {α : Type} [BEq α] (c : Constraint α) (R : Binding α → Prop)
-    (hsnd : SoundConstraint c R) :
-    ∀ (fuel : Nat) (rem : List VarId) (b : Binding α),
-      rem.length < fuel →
-      rem.Nodup →
-      (∀ v ∈ rem, v ∈ c.vars ∧ b v = none) →
-      (∀ v ∈ c.vars, v ∉ rem → (b v).isSome = true) →
-      (∀ v, v ∉ c.vars → b v = none) →
-      ∀ target,
-        b.extends target → target.covers c.vars → target.boundedBy c.vars → R target →
-        target ∈ solveAux c fuel rem b := by
-  intro fuel
-  induction fuel with
-  | zero => intro rem _ hlen; omega
-  | succ fuel ih =>
-    intro rem b hlen hnd hrem hcov hbdd target hext htcov htbdd htR
-    cases rem with
-    | nil =>
-      have hb_cov : b.covers c.vars := fun v hv => hcov v hv (by simp)
-      have hEq : target = b := by
-        funext v
-        by_cases hv : v ∈ c.vars
-        · have hsome := hb_cov v hv
-          cases hbv : b v with
-          | none => rw [hbv] at hsome; cases hsome
-          | some x => exact hext v x hbv
-        · rw [htbdd v hv, hbdd v hv]
-      subst hEq
-      have hsb : c.satisfied target = true := (hsnd.satisfied_iff target hb_cov).mpr htR
-      simp [solveAux, hsb]
-    | cons v0 vs =>
-      have helig := hsnd.hasEligible (v0 :: vs) b hnd hrem hcov ⟨target, hext, htcov, htR⟩ (by simp)
-      have ⟨chosen, hpick⟩ := pickBestVar_isSome_of_exists c b (v0 :: vs) helig
-      have ⟨hchMem, hchElig⟩ := pickBestVar_spec c b (v0 :: vs) chosen hpick
-      have ⟨hchInC, hchUnb⟩ := hrem chosen hchMem
-      have hchSome : (target chosen).isSome = true := htcov chosen hchInC
-      cases htch : target chosen with
-      | none => rw [htch] at hchSome; cases hchSome
-      | some x =>
-        have hext' : (b.set chosen x).extends target := by
-          intro w y hw
-          by_cases hwc : w = chosen
-          · subst hwc
-            rw [Binding.set_self] at hw
-            injection hw with hxy
-            subst hxy
-            exact htch
-          · rw [Binding.set_other b chosen w x hwc] at hw
-            exact hext w y hw
-        have hxProp : x ∈ c.propose chosen b :=
-          hsnd.propose_complete chosen b x hchInC hchUnb hchElig ⟨target, hext', htcov, htR⟩
-        let rest := eraseVar chosen (v0 :: vs)
-        have hrestLen : rest.length < fuel := by
-          have hlt := eraseVar_length_lt chosen (v0 :: vs) hchMem
-          dsimp only [rest]
-          simp only [List.length_cons] at hlen hlt
-          omega
-        have hrestNd : rest.Nodup := nodup_eraseVar chosen (v0 :: vs) hnd
-        have hrem' : ∀ w ∈ rest, w ∈ c.vars ∧ (b.set chosen x) w = none := by
-          intro w hw
-          have ⟨hwMem, hwNe⟩ := (mem_eraseVar_iff chosen (v0 :: vs) hnd w).mp hw
-          have ⟨hwInC, hwUnb⟩ := hrem w hwMem
-          exact ⟨hwInC, by rw [Binding.set_other b chosen w x hwNe, hwUnb]⟩
-        have hcov' : ∀ w ∈ c.vars, w ∉ rest → ((b.set chosen x) w).isSome = true := by
-          intro w hwInC hwNotRest
-          by_cases hwc : w = chosen
-          · subst hwc; simp [Binding.set_self]
-          · have hwNotAll : w ∉ v0 :: vs := by
-              intro hmem
-              exact hwNotRest ((mem_eraseVar_iff chosen (v0 :: vs) hnd w).mpr ⟨hmem, hwc⟩)
-            rw [Binding.set_other b chosen w x hwc]
-            exact hcov w hwInC hwNotAll
-        have hbdd' : ∀ w, w ∉ c.vars → (b.set chosen x) w = none := by
-          intro w hwNot
-          have hwc : w ≠ chosen := fun heq => hwNot (heq ▸ hchInC)
-          rw [Binding.set_other b chosen w x hwc]
-          exact hbdd w hwNot
-        simp only [solveAux, hpick, List.mem_flatMap]
-        exact ⟨x, hxProp, ih rest (b.set chosen x) hrestLen hrestNd hrem' hcov' hbdd' target hext' htcov htbdd htR⟩
-
-/-- Every binding returned by `solveAux` (when `unionArms = []`) is unique (`Nodup`). -/
-theorem solveAux_nodup {α : Type} [BEq α] (c : Constraint α)
-    (hnoUnion : c.unionArms = [])
-    (hndProp : ∀ v b, (c.propose v b).Nodup) :
-    ∀ (fuel : Nat) (rem : List VarId) (b : Binding α),
-      rem.Nodup →
-      (∀ v ∈ rem, b v = none) →
-      (solveAux c fuel rem b).Nodup := by
-  intro fuel
-  induction fuel with
-  | zero => intro _ _ _ _; exact List.nodup_nil
-  | succ fuel ih =>
-    intro rem b hnd hrem
-    cases rem with
-    | nil =>
-      simp only [solveAux]
-      split <;> simp
-    | cons v0 vs =>
-      simp only [solveAux]
-      cases hpick : pickBestVar c b (v0 :: vs) with
+        exact ih c allVars (eraseVar chosen (v0 :: vs)) (b.set chosen x) hrem' hbdd' target htIn
       | none =>
-        rw [hnoUnion]; simp
-      | some chosen =>
-        have ⟨hchMem, _⟩ := pickBestVar_spec c b (v0 :: vs) chosen hpick
-        let rest := eraseVar chosen (v0 :: vs)
-        have hrestNd : rest.Nodup := nodup_eraseVar chosen (v0 :: vs) hnd
-        have hsub : ∀ x, (solveAux c fuel rest (b.set chosen x)).Nodup := by
-          intro x
-          apply ih rest (b.set chosen x) hrestNd
-          intro w hw
-          have ⟨hwMem, hwNe⟩ := (mem_eraseVar_iff chosen (v0 :: vs) hnd w).mp hw
-          rw [Binding.set_other b chosen w x hwNe]
-          exact hrem w hwMem
-        have hpreserves : ∀ (f : Nat) (rm : List VarId) (b0 : Binding α) (x : α),
-            chosen ∉ rm → b0 chosen = some x →
-            ∀ t ∈ solveAux c f rm b0, t chosen = some x := by
-          intro f
-          induction f with
-          | zero => intro _ _ _ _ _ _ h; cases h
-          | succ f ihp =>
-            intro rm b0 x hnot hb0 t ht
-            cases rm with
-            | nil =>
-              simp only [solveAux] at ht
-              split at ht
-              · simp only [List.mem_singleton] at ht; subst ht; exact hb0
-              · cases ht
-            | cons r0 rs =>
-              simp only [solveAux] at ht
-              cases hp : pickBestVar c b0 (r0 :: rs) with
-              | none =>
-                rw [hp, hnoUnion] at ht; simp at ht
-              | some ch =>
-                rw [hp] at ht
-                simp only [List.mem_flatMap] at ht
-                have ⟨y, _, htin⟩ := ht
-                have ⟨hchIn, _⟩ := pickBestVar_spec c b0 (r0 :: rs) ch hp
-                have hne : chosen ≠ ch := fun heq => hnot (heq ▸ hchIn)
-                have hnot' : chosen ∉ eraseVar ch (r0 :: rs) :=
-                  fun hm => hnot (eraseVar_mem_subset ch (r0 :: rs) chosen hm)
-                exact ihp (eraseVar ch (r0 :: rs)) (b0.set ch y) x hnot'
-                  (by rw [Binding.set_other b0 ch chosen y hne, hb0]) t htin
-        have hchNotRest : chosen ∉ rest := by
-          intro hmem
-          exact (mem_eraseVar_iff chosen (v0 :: vs) hnd chosen).mp hmem |>.2 rfl
-        have hflat : ∀ (xs : List α), xs.Nodup →
-            (xs.flatMap fun x => solveAux c fuel rest (b.set chosen x)).Nodup := by
-          intro xs hxs
-          induction xs with
-          | nil => exact List.nodup_nil
-          | cons x xs ihx =>
-            have ⟨hxnot, hxsnd⟩ := List.nodup_cons.mp hxs
-            simp only [List.flatMap_cons]
-            apply List.nodup_append.mpr
-            refine ⟨hsub x, ihx hxsnd, ?_⟩
-            intro t₁ ht₁ t₂ ht₂ heq
-            subst heq
-            have h1 := hpreserves fuel rest (b.set chosen x) x hchNotRest (Binding.set_self b chosen x) t₁ ht₁
-            simp only [List.mem_flatMap] at ht₂
-            have ⟨y, hyIn, ht₂y⟩ := ht₂
-            have h2 := hpreserves fuel rest (b.set chosen y) y hchNotRest (Binding.set_self b chosen y) t₁ ht₂y
-            rw [h1] at h2
-            injection h2 with hxy
-            subst hxy
-            exact hxnot hyIn
-        exact hflat (c.propose chosen b) (hndProp chosen b)
+        rw [hpick] at ht
+        dsimp only at ht
+        split at ht
+        · cases ht
+        · have htRaw := mem_dedupByVars_of_mem allVars _ target ht
+          simp only [List.mem_flatMap] at htRaw
+          have ⟨arm, _, htArm⟩ := htRaw
+          exact ih arm allVars (v0 :: vs) b hrem hbdd target htArm
 
-/-- **Theorem 2 (Realizable WCOJ Soundness, Completeness & Multiplicity = 1):**
-    Under weakened `SoundConstraint c R` (no global lookahead required!),
-    `solve c c.vars` is `Nodup` and returns the exact relation `R`. -/
-theorem solve_sound_and_complete {α : Type} [BEq α] (c : Constraint α) (R : Binding α → Prop)
-    (hnoUnion : c.unionArms = [])
-    (hsnd : SoundConstraint c R) :
-    (solve c c.vars).Nodup ∧
-    ∀ target, target ∈ solve c c.vars ↔
-      (target.covers c.vars ∧ target.boundedBy c.vars ∧ R target) := by
-  have hnd : (solve c c.vars).Nodup :=
-    solveAux_nodup c hnoUnion hsnd.propose_nodup (c.vars.length + 1 + c.unionDepth) c.vars Binding.empty
-      hsnd.vars_nodup (fun _ _ => rfl)
+/-- Any variable already bound outside `rem` keeps its value across `solveAux`
+    (including through arbitrary `splitUnion` branches). -/
+theorem solveAux_preserves_bound {α : Type} [BEq α] :
+    ∀ (fuel : Nat) (c : Constraint α) (allVars rem : List VarId) (b : Binding α)
+      (v : VarId) (x : α),
+      v ∉ rem → b v = some x →
+      ∀ target, target ∈ solveAux c fuel allVars rem b → target v = some x := by
+  intro fuel
+  induction fuel with
+  | zero => intro _ _ _ _ _ _ _ _ _ h; cases h
+  | succ fuel ih =>
+    intro c allVars rem b v x hnot hbv target ht
+    cases rem with
+    | nil =>
+      simp only [solveAux] at ht
+      split at ht
+      · simp only [List.mem_singleton] at ht; subst ht; exact hbv
+      · cases ht
+    | cons v0 vs =>
+      simp only [solveAux] at ht
+      cases hpick : pickBestVar c b (v0 :: vs) with
+      | some chosen =>
+        rw [hpick] at ht
+        simp only [List.mem_flatMap] at ht
+        have ⟨y, _, htIn⟩ := ht
+        have ⟨hchMem, _⟩ := pickBestVar_spec c b (v0 :: vs) chosen hpick
+        have hne : v ≠ chosen := fun heq => hnot (heq ▸ hchMem)
+        have hnot' : v ∉ eraseVar chosen (v0 :: vs) :=
+          fun hm => hnot (eraseVar_mem_subset chosen (v0 :: vs) v hm)
+        exact ih c allVars (eraseVar chosen (v0 :: vs)) (b.set chosen y) v x hnot'
+          (by rw [Binding.set_other b chosen v y hne, hbv]) target htIn
+      | none =>
+        rw [hpick] at ht
+        dsimp only at ht
+        split at ht
+        · cases ht
+        · have htRaw := mem_dedupByVars_of_mem allVars _ target ht
+          simp only [List.mem_flatMap] at htRaw
+          have ⟨arm, _, htArm⟩ := htRaw
+          exact ih arm allVars (v0 :: vs) b v x hnot hbv target htArm
+
+/-- Soundness of `solveAux` (needs ZERO lookahead on `propose` AND covers
+    deferred `splitUnion` branches inside the theorem!). -/
+theorem solveAux_sound {α : Type} [BEq α] :
+    ∀ (fuel : Nat) (c : Constraint α) (allVars : List VarId) (R : Binding α → Prop),
+      SoundConstraint c allVars R →
+      ∀ (rem : List VarId) (b : Binding α),
+        rem.Nodup →
+        (∀ v ∈ rem, v ∈ allVars ∧ b v = none) →
+        (∀ v ∈ allVars, v ∉ rem → (b v).isSome = true) →
+        b.boundedBy allVars →
+        ∀ target, target ∈ solveAux c fuel allVars rem b →
+          b.extends target ∧ target.covers allVars ∧ target.boundedBy allVars ∧ R target := by
+  intro fuel
+  induction fuel with
+  | zero => intro _ _ _ _ _ _ _ _ _ _ _ h; cases h
+  | succ fuel ih =>
+    intro c allVars R hsnd rem b hnd hrem hcov hbdd target ht
+    cases hsnd with
+    | mk _ _ _ _ _ hsatIff _ armRel harmsDepth harmsSound harmsImp _ =>
+      cases rem with
+      | nil =>
+        have hb_cov : b.covers allVars := fun v hv => hcov v hv (by simp)
+        simp only [solveAux] at ht
+        cases hsb : c.satisfied b with
+        | false => rw [hsb] at ht; cases ht
+        | true =>
+          rw [hsb] at ht
+          simp only [↓reduceIte, List.mem_singleton] at ht
+          subst ht
+          exact ⟨Binding.extends_refl _, hb_cov, hbdd, (hsatIff _ hb_cov).mp hsb⟩
+      | cons v0 vs =>
+        simp only [solveAux] at ht
+        cases hpick : pickBestVar c b (v0 :: vs) with
+        | none =>
+          rw [hpick] at ht
+          dsimp only at ht
+          split at ht
+          · cases ht
+          · have htRaw := mem_dedupByVars_of_mem allVars _ target ht
+            simp only [List.mem_flatMap] at htRaw
+            have ⟨arm, harmMem, htArm⟩ := htRaw
+            have harmSnd := harmsSound arm harmMem
+            have harmImp := harmsImp arm harmMem
+            have ⟨hext, htcov, htbdd, htRa⟩ :=
+              ih arm allVars (armRel arm) harmSnd (v0 :: vs) b hnd hrem hcov hbdd target htArm
+            exact ⟨hext, htcov, htbdd, harmImp target htcov htRa⟩
+        | some chosen =>
+          rw [hpick] at ht
+          simp only [List.mem_flatMap] at ht
+          have ⟨x, _, htIn⟩ := ht
+          have ⟨hchMem, _⟩ := pickBestVar_spec c b (v0 :: vs) chosen hpick
+          have ⟨hchInC, hchUnb⟩ := hrem chosen hchMem
+          let rest := eraseVar chosen (v0 :: vs)
+          have hrestNd : rest.Nodup := nodup_eraseVar chosen (v0 :: vs) hnd
+          have hrem' : ∀ w ∈ rest, w ∈ allVars ∧ (b.set chosen x) w = none := by
+            intro w hw
+            have ⟨hwMem, hwNe⟩ := (mem_eraseVar_iff chosen (v0 :: vs) hnd w).mp hw
+            have ⟨hwInC, hwUnb⟩ := hrem w hwMem
+            exact ⟨hwInC, by rw [Binding.set_other b chosen w x hwNe, hwUnb]⟩
+          have hcov' : ∀ w ∈ allVars, w ∉ rest → ((b.set chosen x) w).isSome = true := by
+            intro w hwInC hwNotRest
+            by_cases hwc : w = chosen
+            · subst hwc; simp [Binding.set_self]
+            · have hwNotAll : w ∉ v0 :: vs := by
+                intro hmem
+                exact hwNotRest ((mem_eraseVar_iff chosen (v0 :: vs) hnd w).mpr ⟨hmem, hwc⟩)
+              rw [Binding.set_other b chosen w x hwc]
+              exact hcov w hwInC hwNotAll
+          have hbdd' : (b.set chosen x).boundedBy allVars := by
+            intro w hwNot
+            have hwc : w ≠ chosen := fun heq => hwNot (heq ▸ hchInC)
+            rw [Binding.set_other b chosen w x hwc]
+            exact hbdd w hwNot
+          have hsndAgain : SoundConstraint c allVars R :=
+            SoundConstraint.mk c allVars R ‹_› ‹_› hsatIff ‹_› armRel harmsDepth harmsSound harmsImp ‹_›
+          have ⟨hext', htcov, htbdd, htR⟩ :=
+            ih c allVars R hsndAgain rest (b.set chosen x) hrestNd hrem' hcov' hbdd' target htIn
+          exact ⟨Binding.extends_trans (Binding.extends_set b chosen x hchUnb) hext', htcov, htbdd, htR⟩
+
+/-- Completeness of `solveAux` (under weakened `SoundConstraint`, covering
+    BOTH eligible variable expansion AND deferred blocked-OR `splitUnion`!). -/
+theorem solveAux_complete {α : Type} [BEq α] [LawfulBEq α] :
+    ∀ (fuel : Nat) (c : Constraint α) (allVars : List VarId) (R : Binding α → Prop),
+      SoundConstraint c allVars R →
+      ∀ (rem : List VarId) (b : Binding α),
+        rem.length + c.unionDepth < fuel →
+        rem.Nodup →
+        (∀ v ∈ rem, v ∈ allVars ∧ b v = none) →
+        (∀ v ∈ allVars, v ∉ rem → (b v).isSome = true) →
+        b.boundedBy allVars →
+        ∀ target,
+          b.extends target → target.covers allVars → target.boundedBy allVars → R target →
+          target ∈ solveAux c fuel allVars rem b := by
+  intro fuel
+  induction fuel with
+  | zero => intro _ _ _ _ _ _ hlen; omega
+  | succ fuel ih =>
+    intro c allVars R hsnd rem b hlen hnd hrem hcov hbdd target hext htcov htbdd htR
+    cases hsnd with
+    | mk _ _ _ _ _ hsatIff hpropComp armRel harmsDepth harmsSound harmsImp hprog =>
+      cases rem with
+      | nil =>
+        have hb_cov : b.covers allVars := fun v hv => hcov v hv (by simp)
+        have hEq : target = b := by
+          funext v
+          by_cases hv : v ∈ allVars
+          · have hsome := hb_cov v hv
+            cases hbv : b v with
+            | none => rw [hbv] at hsome; cases hsome
+            | some x => exact hext v x hbv
+          · rw [htbdd v hv, hbdd v hv]
+        subst hEq
+        have hsb : c.satisfied target = true := (hsatIff target hb_cov).mpr htR
+        simp [solveAux, hsb]
+      | cons v0 vs =>
+        simp only [solveAux]
+        cases hpick : pickBestVar c b (v0 :: vs) with
+        | some chosen =>
+          have ⟨hchMem, hchElig⟩ := pickBestVar_spec c b (v0 :: vs) chosen hpick
+          have ⟨hchInC, hchUnb⟩ := hrem chosen hchMem
+          have hchSome : (target chosen).isSome = true := htcov chosen hchInC
+          cases htch : target chosen with
+          | none => rw [htch] at hchSome; cases hchSome
+          | some x =>
+            have hext' : (b.set chosen x).extends target := by
+              intro w y hw
+              by_cases hwc : w = chosen
+              · subst hwc
+                rw [Binding.set_self] at hw
+                injection hw with hxy
+                subst hxy
+                exact htch
+              · rw [Binding.set_other b chosen w x hwc] at hw
+                exact hext w y hw
+            have hxProp : x ∈ c.propose chosen b :=
+              hpropComp chosen b x hchInC hchUnb hchElig ⟨target, hext', htcov, htR⟩
+            let rest := eraseVar chosen (v0 :: vs)
+            have hrestLen : rest.length + c.unionDepth < fuel := by
+              have hlt := eraseVar_length_lt chosen (v0 :: vs) hchMem
+              dsimp only [rest]
+              simp only [List.length_cons] at hlen hlt
+              omega
+            have hrestNd : rest.Nodup := nodup_eraseVar chosen (v0 :: vs) hnd
+            have hrem' : ∀ w ∈ rest, w ∈ allVars ∧ (b.set chosen x) w = none := by
+              intro w hw
+              have ⟨hwMem, hwNe⟩ := (mem_eraseVar_iff chosen (v0 :: vs) hnd w).mp hw
+              have ⟨hwInC, hwUnb⟩ := hrem w hwMem
+              exact ⟨hwInC, by rw [Binding.set_other b chosen w x hwNe, hwUnb]⟩
+            have hcov' : ∀ w ∈ allVars, w ∉ rest → ((b.set chosen x) w).isSome = true := by
+              intro w hwInC hwNotRest
+              by_cases hwc : w = chosen
+              · subst hwc; simp [Binding.set_self]
+              · have hwNotAll : w ∉ v0 :: vs := by
+                  intro hmem
+                  exact hwNotRest ((mem_eraseVar_iff chosen (v0 :: vs) hnd w).mpr ⟨hmem, hwc⟩)
+                rw [Binding.set_other b chosen w x hwc]
+                exact hcov w hwInC hwNotAll
+            have hbdd' : (b.set chosen x).boundedBy allVars := by
+              intro w hwNot
+              have hwc : w ≠ chosen := fun heq => hwNot (heq ▸ hchInC)
+              rw [Binding.set_other b chosen w x hwc]
+              exact hbdd w hwNot
+            have hsndAgain : SoundConstraint c allVars R :=
+              SoundConstraint.mk c allVars R ‹_› ‹_› hsatIff hpropComp armRel harmsDepth harmsSound harmsImp hprog
+            simp only [List.mem_flatMap]
+            exact ⟨x, hxProp, ih c allVars R hsndAgain rest (b.set chosen x) hrestLen hrestNd hrem' hcov' hbdd' target hext' htcov htbdd htR⟩
+        | none =>
+          have hstep := hprog (v0 :: vs) b hnd hrem hcov target hext htcov htR (by simp)
+          cases hstep with
+          | inl helig =>
+            have ⟨chosen, hsome⟩ := pickBestVar_isSome_of_exists c b (v0 :: vs) helig
+            rw [hpick] at hsome; cases hsome
+          | inr harmEx =>
+            have ⟨arm, harmMem, harmR⟩ := harmEx
+            have harmDepthLt := harmsDepth arm harmMem
+            have harmSnd := harmsSound arm harmMem
+            have hnotEmpty : (c.splitUnion ()).isEmpty = false := by
+              cases hsp : c.splitUnion () with
+              | nil => rw [hsp] at harmMem; cases harmMem
+              | cons _ _ => rfl
+            dsimp only
+            rw [hnotEmpty]
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            have hrawBdd : ∀ t ∈ (c.splitUnion ()).flatMap (fun a => solveAux a fuel allVars (v0 :: vs) b),
+                t.boundedBy allVars := by
+              intro t ht
+              simp only [List.mem_flatMap] at ht
+              have ⟨a, _, htA⟩ := ht
+              exact solveAux_boundedBy fuel a allVars (v0 :: vs) b (fun v hv => (hrem v hv).1) hbdd t htA
+            rw [mem_dedupByVars_iff allVars _ hrawBdd target]
+            simp only [List.mem_flatMap]
+            refine ⟨arm, harmMem, ?_⟩
+            exact ih arm allVars (armRel arm) harmSnd (v0 :: vs) b (by omega) hnd hrem hcov hbdd target hext htcov htbdd harmR
+
+/-- Every binding returned by `solveAux` is unique (`Nodup`), including across
+    arbitrary deferred `splitUnion` branches! -/
+theorem solveAux_nodup {α : Type} [BEq α] [LawfulBEq α] :
+    ∀ (fuel : Nat) (c : Constraint α) (allVars : List VarId) (R : Binding α → Prop),
+      SoundConstraint c allVars R →
+      ∀ (rem : List VarId) (b : Binding α),
+        rem.Nodup →
+        (∀ v ∈ rem, v ∈ allVars ∧ b v = none) →
+        b.boundedBy allVars →
+        (solveAux c fuel allVars rem b).Nodup := by
+  intro fuel
+  induction fuel with
+  | zero => intro _ _ _ _ _ _ _ _ _; exact List.nodup_nil
+  | succ fuel ih =>
+    intro c allVars R hsnd rem b hnd hrem hbdd
+    cases hsnd with
+    | mk _ _ _ _ hndProp _ _ _ _ _ _ _ =>
+      cases rem with
+      | nil =>
+        simp only [solveAux]
+        split <;> simp
+      | cons v0 vs =>
+        simp only [solveAux]
+        cases hpick : pickBestVar c b (v0 :: vs) with
+        | none =>
+          dsimp only
+          split
+          · exact List.nodup_nil
+          · apply nodup_dedupByVars allVars
+            intro t ht
+            simp only [List.mem_flatMap] at ht
+            have ⟨a, _, htA⟩ := ht
+            exact solveAux_boundedBy fuel a allVars (v0 :: vs) b (fun v hv => (hrem v hv).1) hbdd t htA
+        | some chosen =>
+          have ⟨hchMem, _⟩ := pickBestVar_spec c b (v0 :: vs) chosen hpick
+          have ⟨hchInAll, _⟩ := hrem chosen hchMem
+          let rest := eraseVar chosen (v0 :: vs)
+          have hrestNd : rest.Nodup := nodup_eraseVar chosen (v0 :: vs) hnd
+          have hsndAgain : SoundConstraint c allVars R :=
+            SoundConstraint.mk c allVars R ‹_› hndProp ‹_› ‹_› ‹_› ‹_› ‹_› ‹_› ‹_›
+          have hsub : ∀ x, (solveAux c fuel allVars rest (b.set chosen x)).Nodup := by
+            intro x
+            apply ih c allVars R hsndAgain rest (b.set chosen x) hrestNd
+            · intro w hw
+              have ⟨hwMem, hwNe⟩ := (mem_eraseVar_iff chosen (v0 :: vs) hnd w).mp hw
+              have ⟨hwInAll, hwUnb⟩ := hrem w hwMem
+              exact ⟨hwInAll, by rw [Binding.set_other b chosen w x hwNe, hwUnb]⟩
+            · intro w hwNot
+              have hwc : w ≠ chosen := fun heq => hwNot (heq ▸ hchInAll)
+              rw [Binding.set_other b chosen w x hwc]
+              exact hbdd w hwNot
+          have hchNotRest : chosen ∉ rest := by
+            intro hmem
+            exact (mem_eraseVar_iff chosen (v0 :: vs) hnd chosen).mp hmem |>.2 rfl
+          have hflat : ∀ (xs : List α), xs.Nodup →
+              (xs.flatMap fun x => solveAux c fuel allVars rest (b.set chosen x)).Nodup := by
+            intro xs hxs
+            induction xs with
+            | nil => exact List.nodup_nil
+            | cons x xs ihx =>
+              have ⟨hxnot, hxsnd⟩ := List.nodup_cons.mp hxs
+              simp only [List.flatMap_cons]
+              apply List.nodup_append.mpr
+              refine ⟨hsub x, ihx hxsnd, ?_⟩
+              intro t₁ ht₁ t₂ ht₂ heq
+              subst heq
+              have h1 := solveAux_preserves_bound fuel c allVars rest (b.set chosen x) chosen x hchNotRest (Binding.set_self b chosen x) t₁ ht₁
+              simp only [List.mem_flatMap] at ht₂
+              have ⟨y, hyIn, ht₂y⟩ := ht₂
+              have h2 := solveAux_preserves_bound fuel c allVars rest (b.set chosen y) chosen y hchNotRest (Binding.set_self b chosen y) t₁ ht₂y
+              rw [h1] at h2
+              injection h2 with hxy
+              subst hxy
+              exact hxnot hyIn
+          exact hflat (c.propose chosen b) (hndProp chosen b)
+
+/-- **Theorem 2 (Realizable WCOJ Soundness, Completeness & Multiplicity = 1 — WITH Blocked-OR!):**
+    Under `SoundConstraint c vars R` (no global lookahead AND no `hnoUnion`
+    restriction!), `solve c vars` is `Nodup` and returns the exact relation `R`. -/
+theorem solve_sound_and_complete {α : Type} [BEq α] [LawfulBEq α]
+    (c : Constraint α) (vars : List VarId) (R : Binding α → Prop)
+    (hsnd : SoundConstraint c vars R) :
+    (solve c vars).Nodup ∧
+    ∀ target, target ∈ solve c vars ↔
+      (target.covers vars ∧ target.boundedBy vars ∧ R target) := by
+  have hvarsNd : vars.Nodup := by cases hsnd; assumption
+  have hnd : (solve c vars).Nodup :=
+    solveAux_nodup (vars.length + 1 + c.unionDepth) c vars R hsnd vars Binding.empty
+      hvarsNd (fun v hv => ⟨hv, rfl⟩) (fun _ _ => rfl)
   refine ⟨hnd, ?_⟩
   intro target
   constructor
   · intro hmem
     have ⟨_, htcov, htbdd, htR⟩ :=
-      solveAux_sound c R hnoUnion hsnd.satisfied_iff (c.vars.length + 1 + c.unionDepth) c.vars Binding.empty
-        hsnd.vars_nodup (fun v hv => ⟨hv, rfl⟩) (fun v hv hnot => absurd hv hnot)
+      solveAux_sound (vars.length + 1 + c.unionDepth) c vars R hsnd vars Binding.empty
+        hvarsNd (fun v hv => ⟨hv, rfl⟩) (fun v hv hnot => absurd hv hnot)
         (fun _ _ => rfl) target hmem
     exact ⟨htcov, htbdd, htR⟩
   · intro ⟨htcov, htbdd, htR⟩
-    exact solveAux_complete c R hsnd (c.vars.length + 1 + c.unionDepth) c.vars Binding.empty
-      (by omega) hsnd.vars_nodup (fun v hv => ⟨hv, rfl⟩)
+    exact solveAux_complete (vars.length + 1 + c.unionDepth) c vars R hsnd vars Binding.empty
+      (by omega) hvarsNd (fun v hv => ⟨hv, rfl⟩)
       (fun v hv hnot => absurd hv hnot) (fun _ _ => rfl)
       target (fun _ _ h => nomatch h) htcov htbdd htR
 
-/-- **Theorem 3 (Eligibility-Preserving Estimate-Invariance):**
+/-- **Theorem 3 (Eligibility-Preserving Estimate-Invariance — WITH Blocked-OR!):**
     Replacing `c.estimate` with ANY two eligibility-preserving estimates `est₁`
     and `est₂` (e.g. via `Constraint.reweight`) yields `Nodup` binding lists
-    with identical membership — hence exact permutations! -/
-theorem solve_estimate_invariant {α : Type} [BEq α] (c : Constraint α) (R : Binding α → Prop)
+    with identical membership — hence exact permutations — with ZERO `hnoUnion`
+    restriction! -/
+theorem solve_estimate_invariant {α : Type} [BEq α] [LawfulBEq α]
+    (c : Constraint α) (vars : List VarId) (R : Binding α → Prop)
     (est₁ est₂ : VarId → Binding α → Option Nat)
-    (hnoUnion : c.unionArms = [])
-    (hsnd : SoundConstraint c R)
+    (hsnd : SoundConstraint c vars R)
     (he1 : sameEligibility c.estimate est₁)
     (he2 : sameEligibility c.estimate est₂) :
-    let s₁ := solve (c.withEstimate est₁) c.vars
-    let s₂ := solve (c.withEstimate est₂) c.vars
+    let s₁ := solve (c.withEstimate est₁) vars
+    let s₂ := solve (c.withEstimate est₂) vars
     s₁.Nodup ∧ s₂.Nodup ∧ (∀ target, target ∈ s₁ ↔ target ∈ s₂) := by
-  have mkSnd : ∀ est, sameEligibility c.estimate est → SoundConstraint (c.withEstimate est) R := by
+  have mkSnd : ∀ est, sameEligibility c.estimate est → SoundConstraint (c.withEstimate est) vars R := by
     intro est he
-    exact
-      { vars_nodup := hsnd.vars_nodup
-      , propose_nodup := hsnd.propose_nodup
-      , satisfied_iff := hsnd.satisfied_iff
-      , propose_complete := fun v b x hv hbu hel hfull =>
-          hsnd.propose_complete v b x hv hbu (by dsimp only [Constraint.withEstimate] at hel; rw [he v b]; exact hel) hfull
-      , hasEligible := fun rem b hnd hrem hcov hsat hne => by
-          have ⟨v, hvMem, hvEl⟩ := hsnd.hasEligible rem b hnd hrem hcov hsat hne
-          exact ⟨v, hvMem, by dsimp only [Constraint.withEstimate]; rw [← he v b]; exact hvEl⟩ }
-  have h1 := solve_sound_and_complete (c.withEstimate est₁) R hnoUnion (mkSnd est₁ he1)
-  have h2 := solve_sound_and_complete (c.withEstimate est₂) R hnoUnion (mkSnd est₂ he2)
+    cases hsnd with
+    | mk _ _ _ hnd hpn hsat hpc armRel harmsDepth harmsSound harmsImp hprog =>
+      exact SoundConstraint.mk (c.withEstimate est) vars R hnd hpn hsat
+        (fun v b x hv hbu hel hfull =>
+          hpc v b x hv hbu (by dsimp only [Constraint.withEstimate] at hel; rw [he v b]; exact hel) hfull)
+        armRel harmsDepth harmsSound harmsImp
+        (fun rem b hremNd hrem hcov full hext hfcov hfR hne => by
+          cases hprog rem b hremNd hrem hcov full hext hfcov hfR hne with
+          | inl hel =>
+            have ⟨v, hvMem, hvEl⟩ := hel
+            exact Or.inl ⟨v, hvMem, by dsimp only [Constraint.withEstimate]; rw [← he v b]; exact hvEl⟩
+          | inr harm => exact Or.inr harm)
+  have h1 := solve_sound_and_complete (c.withEstimate est₁) vars R (mkSnd est₁ he1)
+  have h2 := solve_sound_and_complete (c.withEstimate est₂) vars R (mkSnd est₂ he2)
   dsimp only [Constraint.withEstimate] at h1 h2 ⊢
   refine ⟨h1.1, h2.1, ?_⟩
   intro target
   rw [h1.2 target, h2.2 target]
 
-/-- **Theorem 4 (Astra's Projected Multiplicity Invariance):**
+/-- **Theorem 4 (Astra's Projected Multiplicity Invariance — WITH Blocked-OR!):**
     For ANY projection `p : Binding α → Option β` (including projections that
     discard variables and create duplicate output rows!), reweighting estimates
     with `cost₁` vs `cost₂` produces a **permutation** of the exact same
-    projected multiset (every output row appears the exact same number of times)! -/
-theorem projected_estimate_invariant {α β : Type} [BEq α] (c : Constraint α) (R : Binding α → Prop)
+    projected multiset — even in the presence of blocked ORs! -/
+theorem projected_estimate_invariant {α β : Type} [BEq α] [LawfulBEq α]
+    (c : Constraint α) (vars : List VarId) (R : Binding α → Prop)
     (cost₁ cost₂ : VarId → Binding α → Nat)
-    (hnoUnion : c.unionArms = [])
-    (hsnd : SoundConstraint c R)
+    (hsnd : SoundConstraint c vars R)
     (p : Binding α → Option β) :
-    ((solve (c.reweight cost₁) c.vars).filterMap p).Perm
-      ((solve (c.reweight cost₂) c.vars).filterMap p) := by
+    ((solve (c.reweight cost₁) vars).filterMap p).Perm
+      ((solve (c.reweight cost₂) vars).filterMap p) := by
   have ⟨h1, h2, hm⟩ :=
-    solve_estimate_invariant c R
+    solve_estimate_invariant c vars R
       (c.reweight cost₁).estimate (c.reweight cost₂).estimate
-      hnoUnion hsnd
+      hsnd
       (reweight_sameEligibility c cost₁)
       (reweight_sameEligibility c cost₂)
   exact List.Perm.filterMap p ((List.perm_ext_iff_of_nodup h1 h2).mpr hm)
