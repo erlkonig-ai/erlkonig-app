@@ -33,8 +33,9 @@ use erlkonig_core::lean_faculty::{
 };
 use erlkonig_core::loaded_faculty::{
     FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
-    LoadedFacultyRuntime, publish_tool_revision, publish_tool_revision_with_writes,
-    select_workspace_tool_pinned, select_workspace_tool_pinned_with_writes,
+    LoadedFacultyRuntime, publish_tool_revision, publish_tool_revision_with_roles,
+    publish_tool_revision_with_writes, select_workspace_tool_pinned,
+    select_workspace_tool_pinned_with_roles, select_workspace_tool_pinned_with_writes,
 };
 use erlkonig_core::node_store::NodeStore;
 use erlkonig_core::paths::Layout;
@@ -42,7 +43,9 @@ use erlkonig_core::workspace::Workspace;
 use erlkonig_core::workspace_dispatch::WorkspaceDispatch;
 use faculties::goals::{self, Goals, ListOptions};
 use faculties::mcp::{self, Bytes};
+use faculties::relations::{ProfileInput, Relations};
 use faculties::schemas::compass::{self, DEFAULT_SCOPE_ID as GOALS_SCOPE};
+use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS_SCOPE;
 use faculties::storage::{Storage, read_fact_collection};
 use serde_json::{Value, json};
 use triblespace::core::capability::{CapabilityProof, capability_action};
@@ -966,4 +969,523 @@ fn full_lean_goals_faculty_write_and_read_parity_and_capability_enforcement() {
             "expected Lean-loaded tool {tool_name} in tools/list"
         );
     }
+}
+
+#[test]
+fn lean_goals_write_optional_relations_persona_and_mentions() {
+    let mention_attr_hex = format!("{:x}", compass::board::mention.id());
+    assert!(
+        GOALS_WRITE_SRC.contains(&mention_attr_hex),
+        "GoalsWrite.lean ATTR_MENTION must match derived board::mention.id() = {mention_attr_hex}"
+    );
+
+    let tc = LeanToolchain::discover().expect("Lean 4 toolchain required on test host");
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[101; 32]);
+    let trust = vec![k_root.verifying_key()];
+    let one = NonZeroUsize::new(1).unwrap();
+    let node_pub = f.signer.verifying_key();
+
+    // Compile the 3-module Lean Goals faculty once.
+    let (h_list, h_read, h_write) = f
+        .storage
+        .with_store(|store, _signer, _runtime| {
+            let hl: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(GOALS_LIST_SRC.to_owned())
+                .map_err(|e| anyhow!("put GoalsList.lean: {e:?}"))?;
+            let hr: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(GOALS_READ_SRC.to_owned())
+                .map_err(|e| anyhow!("put GoalsRead.lean: {e:?}"))?;
+            let hw: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(GOALS_WRITE_SRC.to_owned())
+                .map_err(|e| anyhow!("put GoalsWrite.lean: {e:?}"))?;
+            store.flush().map_err(|e| anyhow!("flush sources: {e:?}"))?;
+            Ok((hl, hr, hw))
+        })
+        .unwrap();
+
+    let spec = LeanBuildSpec {
+        entry_module: "GoalsWrite",
+        modules: vec![
+            LeanModuleSource {
+                module_name: "GoalsList",
+                blob_handle: h_list,
+            },
+            LeanModuleSource {
+                module_name: "GoalsRead",
+                blob_handle: h_read,
+            },
+            LeanModuleSource {
+                module_name: "GoalsWrite",
+                blob_handle: h_write,
+            },
+        ],
+        exports: vec![
+            LeanExportSpec::utf8("erlkonig_goals_list"),
+            LeanExportSpec::utf8("erlkonig_goals_show"),
+            LeanExportSpec::utf8("erlkonig_goals_add"),
+            LeanExportSpec::utf8("erlkonig_goals_move"),
+            LeanExportSpec::utf8("erlkonig_goals_note"),
+            LeanExportSpec::utf8("erlkonig_goals_prioritize"),
+        ],
+    };
+    let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+    f.storage
+        .with_store(|store, _signer, _runtime| {
+            let cap_blob = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                entity! { capability_action: ACTION_FACULTY_COMPILE }
+                    .facts()
+                    .clone(),
+            );
+            let cap_h = store
+                .put(cap_blob)
+                .map_err(|e| anyhow!("put compile cap: {e:?}"))?;
+            store
+                .insert_proof(CapabilityProof::new(build_inputs, &k_root, cap_h, node_pub))
+                .map_err(|e| anyhow!("insert compile proof: {e:?}"))?;
+            store.flush().map_err(|e| anyhow!("flush proof: {e:?}"))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let build_dir = f._dir.path().join("lean-build-goals-relations");
+    let compiled = f
+        .storage
+        .with_store(|store, _signer, _runtime| {
+            let snap = store.snapshot()?;
+            compile_authorized(&snap, &tc, &trust, node_pub, one, &spec, &build_dir)
+                .map_err(|e| anyhow!("compile Lean Goals+Relations faculty: {e}"))
+        })
+        .unwrap();
+    std::fs::remove_dir_all(&build_dir).unwrap();
+    let build_hex = hex::encode(compiled.build_inputs.as_bytes());
+    let art_hex = hex::encode(compiled.artifact_resource.as_bytes());
+
+    let goals_rel = f.private_collection("goals-with-relations");
+    let goals_only = f.private_collection("goals-only");
+    let rel_col = f.private_collection("relations-private");
+    let fac_col = f.private_collection("fac-defs-relations");
+    let sel_rel_unauth = f.private_collection("sel-rel-unauth");
+    let sel_rel_auth = f.private_collection("sel-rel-auth");
+    let sel_goals_only = f.private_collection("sel-goals-only");
+
+    // Seed Goals' LWW status register on `goals_rel` so built-in `Goals::show`/`board` stay live.
+    f.storage
+        .with_store(|store, signer, runtime| {
+            store.commit(goals_rel, signer, goals::kind_catalog_fragment())?;
+            let status = store.attach(
+                goals_rel,
+                triblespace::core::collection::lww_register::register_coordinates(
+                    compass::board::status_of.id(),
+                    metadata::created_at.id(),
+                ),
+            )?;
+            runtime.block_on(faculties::storage::seed_attached(store, status, signer))?;
+            store.flush()?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Populate real Relations collection: active ada (alias lovelace), active sol (alias liora-gpt),
+    // retired ghost, and active group colony.
+    let mut rel_routes = BTreeMap::new();
+    rel_routes.insert(RELATIONS_SCOPE, rel_col.handle());
+    let rel_ops = Relations::with_storage(f.storage.clone().with_collections(rel_routes));
+    let ada_id = rel_ops
+        .add(
+            ProfileInput {
+                label: "ada".to_owned(),
+                aliases: vec!["lovelace".to_owned()],
+                ..Default::default()
+            },
+            None,
+            &[],
+        )
+        .unwrap()
+        .value
+        .person;
+    let sol_id = rel_ops
+        .add(
+            ProfileInput {
+                label: "sol".to_owned(),
+                aliases: vec!["liora-gpt".to_owned()],
+                ..Default::default()
+            },
+            None,
+            &[],
+        )
+        .unwrap()
+        .value
+        .person;
+    let ghost_id = rel_ops
+        .add(
+            ProfileInput {
+                label: "ghost".to_owned(),
+                ..Default::default()
+            },
+            None,
+            &[],
+        )
+        .unwrap()
+        .value
+        .person;
+    rel_ops.retire(&format!("{ghost_id:x}")).unwrap();
+    let colony_id = rel_ops.group_create("colony").unwrap().group;
+
+    // Publish read + write tools with `optional_roles = [RELATIONS_SCOPE]` on write tools.
+    let mut rev_ids = BTreeMap::new();
+    for (name, schema, sym) in [
+        ("goals_list", GOALS_LIST_SCHEMA, "erlkonig_goals_list"),
+        ("goals_show", GOALS_SHOW_SCHEMA, "erlkonig_goals_show"),
+    ] {
+        let rev = publish_tool_revision(
+            &f.storage,
+            fac_col,
+            name,
+            &format!("Lean {name}"),
+            schema,
+            &[GOALS_SCOPE],
+            sym,
+            Some(GOALS_WRITE_SRC.as_bytes()),
+            Some(&compiled.bytes),
+            Some(&build_hex),
+            Some(&art_hex),
+            &[],
+        )
+        .unwrap();
+        rev_ids.insert(name, rev);
+        for sel in [sel_rel_unauth, sel_rel_auth, sel_goals_only] {
+            select_workspace_tool_pinned(&f.storage, sel, name, rev, &build_hex, &art_hex, &[])
+                .unwrap();
+        }
+    }
+    for (name, schema, sym) in [
+        ("goals_add", GOALS_ADD_SCHEMA, "erlkonig_goals_add"),
+        ("goals_move", GOALS_MOVE_SCHEMA, "erlkonig_goals_move"),
+        ("goals_note", GOALS_NOTE_SCHEMA, "erlkonig_goals_note"),
+        (
+            "goals_prioritize",
+            GOALS_PRIORITY_SCHEMA,
+            "erlkonig_goals_prioritize",
+        ),
+    ] {
+        let rev = publish_tool_revision_with_roles(
+            &f.storage,
+            fac_col,
+            name,
+            &format!("Lean {name}"),
+            schema,
+            &[GOALS_SCOPE],
+            &[RELATIONS_SCOPE],
+            &[GOALS_SCOPE],
+            sym,
+            Some(GOALS_WRITE_SRC.as_bytes()),
+            Some(&compiled.bytes),
+            Some(&build_hex),
+            Some(&art_hex),
+            &[],
+        )
+        .unwrap();
+        rev_ids.insert(name, rev);
+        // `sel_rel_unauth` authorizes write on GOALS but NOT optional read on RELATIONS!
+        select_workspace_tool_pinned_with_writes(
+            &f.storage,
+            sel_rel_unauth,
+            name,
+            rev,
+            &build_hex,
+            &art_hex,
+            &[GOALS_SCOPE],
+            &[],
+        )
+        .unwrap();
+        // `sel_rel_auth` and `sel_goals_only` authorize BOTH optional read on RELATIONS and write on GOALS.
+        for sel in [sel_rel_auth, sel_goals_only] {
+            select_workspace_tool_pinned_with_roles(
+                &f.storage,
+                sel,
+                name,
+                rev,
+                &build_hex,
+                &art_hex,
+                &[RELATIONS_SCOPE],
+                &[GOALS_SCOPE],
+                &[],
+            )
+            .unwrap();
+        }
+    }
+
+    // Workspace 1: Goals-only (no RELATIONS route) — optional_roles must NOT block execution.
+    let ws_goals_only = f.register_workspace(
+        "Goals Only WS",
+        [
+            (GOALS_SCOPE, goals_only.handle()),
+            (FACULTY_SCOPE_ID, fac_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_goals_only.handle()),
+        ],
+    );
+    // Workspace 2: Routes RELATIONS, but selection pin did NOT authorize RELATIONS optional_role.
+    let ws_rel_unauth = f.register_workspace(
+        "Relations Unauth Pin WS",
+        [
+            (GOALS_SCOPE, goals_rel.handle()),
+            (RELATIONS_SCOPE, rel_col.handle()),
+            (FACULTY_SCOPE_ID, fac_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_rel_unauth.handle()),
+        ],
+    );
+    // Workspace 3: Routes RELATIONS AND selection pin authorizes RELATIONS optional_role.
+    let ws_rel_auth = f.register_workspace(
+        "Relations Authorized WS",
+        [
+            (GOALS_SCOPE, goals_rel.handle()),
+            (RELATIONS_SCOPE, rel_col.handle()),
+            (FACULTY_SCOPE_ID, fac_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_rel_auth.handle()),
+        ],
+    );
+
+    let trusted = BTreeSet::from([
+        sel_rel_unauth.handle(),
+        sel_rel_auth.handle(),
+        sel_goals_only.handle(),
+    ]);
+    let runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
+        trusted,
+    ));
+    let dispatch = f.dispatch(runtime, ALL_TEN_GOALS_TOOLS);
+    let mut server = open_session(&dispatch);
+
+    // 1. Goals-only workspace works seamlessly without Relations mounted.
+    let (only_out, _) = call_mcp_text(
+        &mut server,
+        "goals_add",
+        json!({ "workspace": format!("{ws_goals_only:X}"), "title": "Works without Relations" }),
+    );
+    assert!(only_out.starts_with("Added goal "), "{only_out}");
+    let only_err = call_mcp_raw(
+        &mut server,
+        "goals_add",
+        json!({
+            "workspace": format!("{ws_goals_only:X}"),
+            "title": "Label without Relations",
+            "persona": "ada",
+        }),
+    )
+    .expect_err("label persona without Relations must fail cleanly");
+    assert!(
+        only_err.contains("when Relations is not mounted"),
+        "{only_err}"
+    );
+
+    // 2. Host-trusted selection pin gating: Relations is routed, revision asked for it,
+    //    but selection did NOT authorize `optional_role = RELATIONS` -> zero leak!
+    let unauth_err = call_mcp_raw(
+        &mut server,
+        "goals_add",
+        json!({
+            "workspace": format!("{ws_rel_unauth:X}"),
+            "title": "Should not read Relations",
+            "persona": "ada",
+        }),
+    )
+    .expect_err("unapproved optional_role must not expose Relations");
+    assert!(
+        unauth_err.contains("when Relations is not mounted"),
+        "{unauth_err}"
+    );
+
+    // 3. Authorized Relations workspace: alias persona + @mentions for persons/groups + retired filtering!
+    let ws_auth_hex = format!("{ws_rel_auth:X}");
+    let title = "Coordinate with @sol and @colony (not ada@example.org)";
+    let init_note = "Ping @Ada. and @ghost and @nobody";
+    let (add_out, _) = call_mcp_text(
+        &mut server,
+        "goals_add",
+        json!({
+            "workspace": ws_auth_hex,
+            "title": title,
+            "status": "doing",
+            "note": init_note,
+            "persona": "lovelace", // alias of `ada`!
+        }),
+    );
+    let lines: Vec<&str> = add_out.lines().collect();
+    assert_eq!(lines.len(), 2, "{add_out}");
+    let goal_hex = lines[0].strip_prefix("Added goal ").unwrap().to_owned();
+    let goal_id = Id::from_hex(&goal_hex).unwrap();
+    let note_hex = lines[1]
+        .strip_prefix("Added note ")
+        .unwrap()
+        .strip_suffix(&format!(" to goal {goal_hex}"))
+        .unwrap()
+        .to_owned();
+    let note_id = Id::from_hex(&note_hex).unwrap();
+
+    // Add a second goal & exercise `goals_move`, `goals_note`, `goals_prioritize` with persona labels.
+    let (add2_out, _) = call_mcp_text(
+        &mut server,
+        "goals_add",
+        json!({
+            "workspace": ws_auth_hex,
+            "title": "Second goal",
+            "persona": "liora-gpt", // alias of `sol`!
+        }),
+    );
+    let goal2_hex = add2_out
+        .trim()
+        .strip_prefix("Added goal ")
+        .unwrap()
+        .to_owned();
+
+    let (move_out, _) = call_mcp_text(
+        &mut server,
+        "goals_move",
+        json!({
+            "workspace": ws_auth_hex,
+            "id": &goal_hex[..8],
+            "status": "blocked",
+            "persona": "sol",
+        }),
+    );
+    assert_eq!(move_out, format!("Moved goal {goal_hex} to blocked\n"));
+
+    let (note2_out, _) = call_mcp_text(
+        &mut server,
+        "goals_note",
+        json!({
+            "workspace": ws_auth_hex,
+            "id": &goal_hex[..8],
+            "note": "Review with @colony and @lovelace",
+            "persona": "ada",
+        }),
+    );
+    let note2_hex = note2_out
+        .trim()
+        .strip_prefix("Added note ")
+        .unwrap()
+        .strip_suffix(&format!(" to goal {goal_hex}"))
+        .unwrap()
+        .to_owned();
+    let note2_id = Id::from_hex(&note2_hex).unwrap();
+
+    // Retired persona MUST be rejected!
+    let retired_err = call_mcp_raw(
+        &mut server,
+        "goals_prioritize",
+        json!({
+            "workspace": ws_auth_hex,
+            "higher": &goal_hex[..8],
+            "over": &goal2_hex[..8],
+            "persona": "ghost",
+        }),
+    )
+    .expect_err("retired persona must fail");
+    assert!(retired_err.contains("is retired"), "{retired_err}");
+
+    // Active persona label succeeds!
+    let (prio_out, _) = call_mcp_text(
+        &mut server,
+        "goals_prioritize",
+        json!({
+            "workspace": ws_auth_hex,
+            "higher": &goal_hex[..8],
+            "over": &goal2_hex[..8],
+            "persona": "sol",
+        }),
+    );
+    assert_eq!(prio_out, format!("{title} > Second goal\n"));
+
+    // Inspect exact stored tribles: verify `board::mention` targets, `board::by` attribution,
+    // AND exact intrinsic goal/note ID parity (proving mentions never entered the entity core)!
+    let (goal_mentions, note_mentions, note2_mentions, goal_at, note_at) = f
+        .storage_for_goals(goals_rel.handle())
+        .with_store(|store, signer, runtime| {
+            let col = f
+                .storage_for_goals(goals_rel.handle())
+                .open_collection_read(store, GOALS_SCOPE, signer.verifying_key(), runtime)?;
+            let snap = store.snapshot()?;
+            let (facts, _) = read_fact_collection(col, &snap)?;
+            let gm: BTreeSet<Id> = find!(
+                m: Id,
+                pattern!(&facts, [{ goal_id @ compass::board::mention: ?m }])
+            )
+            .collect();
+            let nm: BTreeSet<Id> = find!(
+                m: Id,
+                pattern!(&facts, [{ note_id @ compass::board::mention: ?m }])
+            )
+            .collect();
+            let n2m: BTreeSet<Id> = find!(
+                m: Id,
+                pattern!(&facts, [{ note2_id @ compass::board::mention: ?m }])
+            )
+            .collect();
+            let g_at = find!(
+                at: compass::IntervalValue,
+                pattern!(&facts, [{ goal_id @ metadata::created_at: ?at }])
+            )
+            .next()
+            .unwrap();
+            let n_at = find!(
+                at: compass::IntervalValue,
+                pattern!(&facts, [{ note_id @ metadata::created_at: ?at }])
+            )
+            .next()
+            .unwrap();
+            Ok((gm, nm, n2m, g_at, n_at))
+        })
+        .unwrap();
+
+    assert_eq!(
+        goal_mentions,
+        BTreeSet::from([sol_id, colony_id]),
+        "goal title mentions must resolve @sol and @colony and skip email ada@example.org"
+    );
+    assert_eq!(
+        note_mentions,
+        BTreeSet::from([ada_id]),
+        "note mentions must resolve @Ada. and skip retired @ghost and unknown @nobody"
+    );
+    assert_eq!(
+        note2_mentions,
+        BTreeSet::from([ada_id, colony_id]),
+        "goals_note mentions must resolve @colony and alias @lovelace"
+    );
+
+    let (_, expected_goal_id) = goals::goal_fragment(title, vec![], None, goal_at).unwrap();
+    assert_eq!(
+        goal_id, expected_goal_id,
+        "mentions are post-core annotations and must preserve exact intrinsic goal ID"
+    );
+    let (_, expected_note_id) = goals::note_fragment(
+        goal_id,
+        init_note,
+        vec![],
+        vec![],
+        vec![],
+        Some(ada_id),
+        note_at,
+    )
+    .unwrap();
+    assert_eq!(
+        note_id, expected_note_id,
+        "resolved persona alias must produce exact intrinsic note ID with ada_id"
+    );
+
+    // Byte-for-byte read parity with built-in Rust `Goals::show` (confirming `by` attribution lines match!).
+    let rust_goals = Goals::with_storage(f.storage_for_goals(goals_rel.handle()));
+    let (lean_show, _) = call_mcp_text(
+        &mut server,
+        "goals_show",
+        json!({ "workspace": ws_auth_hex, "id": &goal_hex[..8] }),
+    );
+    let rust_show = rust_goals.show(&goal_hex[..8]).unwrap();
+    assert_eq!(lean_show, rust_show.text);
+    assert!(
+        lean_show.contains(&format!("by {ada_id:x}"))
+            && lean_show.contains(&format!("by {sol_id:x}")),
+        "expected resolved ada + sol attribution in goals_show:\n{lean_show}"
+    );
 }
