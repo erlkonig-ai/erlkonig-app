@@ -1,5 +1,7 @@
-//! Optional in-node declared WeMM upkeep and query responder sharing the
-//! node's single `Storage` (zero second pile open, zero duplicate Archive BM25).
+//! Optional in-node declared WeMM upkeep and query responder borrowing the
+//! node's single `SharedPile` through its own dedicated `Storage` session
+//! (zero second pile open, zero outer session-mutex contention with MCP,
+//! Discord, or delivery, and zero duplicate Archive BM25).
 
 use anyhow::{Result, bail};
 use std::time::Duration;
@@ -73,6 +75,7 @@ mod enabled {
 
     pub(crate) struct PreparedWemmUpkeep {
         pile: PathBuf,
+        storage: Storage,
         poll_interval: Duration,
         voice_yield_quiet: Duration,
         declared: Config,
@@ -81,7 +84,7 @@ mod enabled {
     }
 
     impl PreparedWemmUpkeep {
-        pub(crate) fn prepare(storage: &Storage, config: &WemmUpkeepConfig) -> Result<Self> {
+        pub(crate) fn prepare(storage: Storage, config: &WemmUpkeepConfig) -> Result<Self> {
             config.validate_basic()?;
             let max_bound = OsString::from(config.max_bound.to_string());
             let models = OsString::from(config.models.clone());
@@ -104,8 +107,10 @@ mod enabled {
             let sink: Sink = Arc::new(|line| eprintln!("{line}"));
             // Validate residence/model constraints synchronously before spawning.
             let _check = declared.check_residence(binder.keeps_every_bind())?;
+            let pile = storage.path().to_path_buf();
             Ok(Self {
-                pile: storage.path().to_path_buf(),
+                pile,
+                storage,
                 poll_interval: config.poll_interval,
                 voice_yield_quiet: config.voice_yield_quiet,
                 declared,
@@ -116,16 +121,14 @@ mod enabled {
 
         pub(crate) fn start(
             self,
-            storage: Storage,
             voice_activity: Option<Arc<VoiceActivity>>,
             stop: watch::Receiver<bool>,
         ) -> Result<JoinHandle<Result<()>>> {
-            self.start_with_serve_poll(storage, SERVE_POLL, voice_activity, stop)
+            self.start_with_serve_poll(SERVE_POLL, voice_activity, stop)
         }
 
         pub(crate) fn start_with_serve_poll(
             self,
-            storage: Storage,
             serve_poll: Duration,
             voice_activity: Option<Arc<VoiceActivity>>,
             stop: watch::Receiver<bool>,
@@ -134,6 +137,7 @@ mod enabled {
                 Registration::checked(self.declared, self.binder, self.sink.clone())?;
             let upkeep = Upkeep::alone(registration, self.sink);
             let pile = self.pile;
+            let storage = self.storage;
             let poll_interval = self.poll_interval;
             let voice_yield_quiet = self.voice_yield_quiet;
             thread::Builder::new()
@@ -310,7 +314,7 @@ mod tests {
             max_bound: 1,
             voice_yield_quiet: DEFAULT_VOICE_YIELD_QUIET,
         };
-        assert!(PreparedWemmUpkeep::prepare(&storage, &bad_spec).is_err());
+        assert!(PreparedWemmUpkeep::prepare(storage.clone(), &bad_spec).is_err());
 
         let multi_aliased = WemmUpkeepConfig {
             models: "25A3305015AC1B827E7856DE37DBF723/w4a4-vw4a16,11111111111111111111111111111111/w4a4-vw4a16".into(),
@@ -320,7 +324,7 @@ mod tests {
             max_bound: 1,
             voice_yield_quiet: DEFAULT_VOICE_YIELD_QUIET,
         };
-        assert!(PreparedWemmUpkeep::prepare(&storage, &multi_aliased).is_err());
+        assert!(PreparedWemmUpkeep::prepare(storage, &multi_aliased).is_err());
     }
 
     #[cfg(feature = "wemm")]
@@ -348,10 +352,10 @@ mod tests {
             max_bound: 1,
             voice_yield_quiet: DEFAULT_VOICE_YIELD_QUIET,
         };
-        let prepared = PreparedWemmUpkeep::prepare(&storage, &config).unwrap();
+        let prepared = PreparedWemmUpkeep::prepare(storage.clone(), &config).unwrap();
         let (stop_tx, stop_rx) = watch::channel(false);
         let handle = prepared
-            .start_with_serve_poll(storage.clone(), Duration::from_secs(5), None, stop_rx)
+            .start_with_serve_poll(Duration::from_secs(5), None, stop_rx)
             .unwrap();
         std::thread::sleep(Duration::from_millis(150));
         let t0 = Instant::now();
@@ -459,5 +463,218 @@ mod tests {
             t0.elapsed() < Duration::from_secs(2),
             "yielding wemm worker must exit immediately on shutdown"
         );
+    }
+
+    #[cfg(feature = "wemm")]
+    #[test]
+    fn wemm_worker_dedicated_session_does_not_block_main_session_during_bind() {
+        use faculties::{
+            maintenance::{Sink, Upkeep},
+            storage::Storage,
+            wemm::{
+                Derivation, Target,
+                declared::{Binder, Config, Registration},
+                resident,
+            },
+        };
+        use std::{
+            ffi::OsString,
+            sync::{Arc, mpsc},
+            time::Instant,
+        };
+        use tokio::sync::watch;
+        use triblespace::core::{
+            budget::{Budget, Progress},
+            collection::CollectionHandle,
+            id::Id,
+            repo::{
+                SnapshotSource, StorageClose, Store, StoreRead,
+                async_store::AsyncBlobStoreAcquire, pile::Pile,
+            },
+        };
+        use triblespace_search::semantic_wemm::{WemmIdentity, WemmProfile};
+
+        struct BlockingBinder {
+            entered: Option<mpsc::SyncSender<()>>,
+            release: Option<mpsc::Receiver<()>>,
+        }
+
+        impl Binder for BlockingBinder {
+            type Model = WemmIdentity;
+
+            fn bind(
+                &mut self,
+                identity: WemmIdentity,
+                _snapshot: &impl StoreRead,
+                _subject: ed25519_dalek::VerifyingKey,
+            ) -> anyhow::Result<Self::Model> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.take() {
+                    let _ = rx.recv();
+                }
+                Ok(identity)
+            }
+
+            fn maintain<'a, S>(
+                &self,
+                _model: &Self::Model,
+                pile: &'a mut S,
+                _target: Target,
+                _backlog: usize,
+                _signer: &'a ed25519_dalek::SigningKey,
+                _budget: Budget,
+            ) -> Derivation<'a, S>
+            where
+                S: Store + AsyncBlobStoreAcquire + Send,
+            {
+                Box::pin(async move { Ok((pile.snapshot().unwrap(), Progress::Complete)) })
+            }
+
+            fn embed_text(
+                &self,
+                _model: &Self::Model,
+                _text: &str,
+            ) -> anyhow::Result<std::result::Result<Vec<f32>, String>> {
+                Ok(Ok(vec![0.25, 0.5, 0.75, 1.0]))
+            }
+
+            fn embed_content(
+                &self,
+                _model: &Self::Model,
+                _bytes: &[u8],
+            ) -> anyhow::Result<std::result::Result<Vec<f32>, String>> {
+                Ok(Ok(vec![0.25, 0.5, 0.75, 1.0]))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pile_path = dir.path().join("concurrent.pile");
+        let key_path = dir.path().join("concurrent.key");
+        let signer = triblespace::core::signing_key_file::init(&key_path).unwrap();
+        std::fs::File::create(&pile_path).unwrap();
+        let opened = Pile::open_as(&pile_path, signer.verifying_key()).unwrap();
+        let shared_pile = faculties::storage::SharedPile::new(opened);
+
+        let main_storage = Storage::shared_from_pile(
+            pile_path.clone(),
+            Some(key_path.clone()),
+            None,
+            shared_pile.clone(),
+            signer.verifying_key(),
+        );
+        let wemm_storage = Storage::shared_from_pile(
+            pile_path.clone(),
+            Some(key_path),
+            None,
+            shared_pile.clone(),
+            signer.verifying_key(),
+        );
+
+        let raw_collection: [u8; 32] = hex::decode(
+            "a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let model_collection = CollectionHandle::new(raw_collection);
+        let model_root = Id::from_hex("25A3305015AC1B827E7856DE37DBF723").unwrap();
+        let identity = WemmIdentity {
+            model_collection,
+            model_root,
+            kernel_profile: WemmProfile::W4a4Vw4a16.id(),
+        };
+        let models_spec = OsString::from(
+            "a03d075c3cc31e5644b80dda054d0d59ec5b6c898cae1305143de055b0fb75e7/25A3305015AC1B827E7856DE37DBF723/w4a4-vw4a16",
+        );
+        let declared = Config::from_env_values(None, Some(models_spec.as_os_str()), None, || Ok(None))
+            .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let binder = BlockingBinder {
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+        };
+        let sink: Sink = Arc::new(|_| {});
+        let registration = Registration::checked(declared, binder, sink.clone()).unwrap();
+        let upkeep = Upkeep::alone(registration, sink);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let worker_pile = pile_path.clone();
+        let worker_storage = wemm_storage.clone();
+        let worker = std::thread::spawn(move || {
+            enabled::run_loop(
+                &worker_pile,
+                worker_storage,
+                upkeep,
+                Duration::from_secs(60),
+                Duration::from_millis(20),
+                None,
+                Duration::ZERO,
+                stop_rx,
+            )
+        });
+
+        let asker_storage = main_storage.clone();
+        let asker = std::thread::spawn(move || {
+            resident::text_embedding(
+                &asker_storage,
+                identity,
+                "dedicated-session-concurrency-probe",
+                Duration::from_secs(10),
+            )
+        });
+
+        // Wait until the WeMM worker holds its dedicated session mutex inside
+        // Binder::bind (right after store.snapshot()).
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("WeMM worker must enter Binder::bind for pending query");
+
+        // While WeMM is parked inside bind, an independent main-session snapshot
+        // must complete promptly without blocking on the WeMM session mutex.
+        let read_start = Instant::now();
+        main_storage
+            .with_store(|store, _signer, _rt| {
+                let _snap = store.snapshot()?;
+                Ok(())
+            })
+            .expect("main_storage snapshot must succeed while WeMM worker is blocked in bind");
+        assert!(
+            read_start.elapsed() < Duration::from_secs(1),
+            "main_storage read stalled for {:?} while WeMM held its dedicated session",
+            read_start.elapsed()
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let canonical = std::fs::canonicalize(&pile_path).unwrap();
+            let fd_count = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+                .filter(|target| *target == canonical)
+                .count();
+            assert_eq!(
+                fd_count, 1,
+                "dedicated WeMM session must borrow the single SharedPile FD (found {fd_count})"
+            );
+        }
+
+        // Release bind and confirm the live query receives its embedding.
+        release_tx.send(()).unwrap();
+        let embedding = asker
+            .join()
+            .unwrap()
+            .expect("resident query must receive embedding after bind completes");
+        assert_eq!(embedding, vec![0.25, 0.5, 0.75, 1.0]);
+
+        stop_tx.send_replace(true);
+        worker.join().unwrap().unwrap();
+        wemm_storage.close().unwrap();
+        main_storage.close().unwrap();
+        shared_pile.close().unwrap();
     }
 }
