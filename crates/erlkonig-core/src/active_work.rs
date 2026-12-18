@@ -116,6 +116,10 @@ impl ScopedFaculty for WorkingScopedFaculty<'_> {
         self.inner.check(grant)
     }
 
+    fn dynamic_tools(&self, grant: Id) -> Result<Vec<faculties::mcp::DynamicTool>> {
+        self.inner.dynamic_tools(grant)
+    }
+
     fn prepare_host_input(
         &self,
         grant: Id,

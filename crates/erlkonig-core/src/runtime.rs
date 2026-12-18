@@ -529,13 +529,14 @@ impl Runtime {
                         .with_secret_entry(secret_entry)
                         .with_protected_access(protected_access)
                         .with_local_import(local_import)
-                        .with_loaded_faculty_runtime(lean_runtime);
+                        .with_loaded_faculty_runtime(lean_runtime.clone());
                         let mut hosted = hosted_mcp::HostedDispatch::new(
                             binding,
                             hosted_storage,
                             hosted_authority,
                             move || with_node(&node, NodeStore::config),
-                        );
+                        )
+                        .with_loaded_faculty_runtime(lean_runtime);
                         let immune = tool_gate.as_ref().map(|gate| ImmuneMcp::new(gate.clone()));
                         if let Some(gate) = tool_gate {
                             dispatch = dispatch.with_tool_gate(gate.clone());

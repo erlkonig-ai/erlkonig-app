@@ -14,6 +14,8 @@
 
 use crate::{
     config::NodeBinding,
+    faculty_mcp,
+    loaded_faculty::{self, LoadedFacultyRuntime},
     node_store::ConfigView,
     paths::ensure_private_dir,
     status::write_atomic,
@@ -261,6 +263,7 @@ pub(super) struct HostedDispatch {
     schema: SchemaOnlyCatalog,
     owners: RefCell<BTreeMap<Id, HostedOwner>>,
     tool_gate: Option<ToolBoundaryGate>,
+    loaded_faculty: Option<Arc<dyn LoadedFacultyRuntime>>,
 }
 
 impl HostedDispatch {
@@ -278,11 +281,20 @@ impl HostedDispatch {
             schema: SchemaOnlyCatalog::new(),
             owners: RefCell::new(BTreeMap::new()),
             tool_gate: None,
+            loaded_faculty: None,
         }
     }
 
     pub(super) fn with_tool_gate(mut self, tool_gate: ToolBoundaryGate) -> Self {
         self.tool_gate = Some(tool_gate);
+        self
+    }
+
+    pub(super) fn with_loaded_faculty_runtime(
+        mut self,
+        runtime: Arc<dyn LoadedFacultyRuntime>,
+    ) -> Self {
+        self.loaded_faculty = Some(runtime);
         self
     }
 
@@ -384,6 +396,44 @@ impl ScopedFaculty for HostedDispatch {
         self.verify_grant(grant).map(|_| ())
     }
 
+    fn dynamic_tools(&self, grant: Id) -> Result<Vec<mcp::DynamicTool>> {
+        let Some(_) = &self.loaded_faculty else {
+            return Ok(Vec::new());
+        };
+        let (workspace, signer) = self.verify_grant(grant)?;
+        if !workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID) {
+            return Ok(Vec::new());
+        }
+        let storage = {
+            let owner = self.owner_for(grant, &workspace, signer)?;
+            owner.storage.clone()
+        };
+        let active = loaded_faculty::active_workspace_tools(&storage)?;
+        let mut tools = Vec::new();
+        for (name, revision) in active {
+            if name == "list_workspaces"
+                || name.starts_with("config_")
+                || name == "secrets_enter_local"
+                || name == "secrets_fulfil_request_local"
+                || name == "secrets_import_1password_local"
+                || faculty_mcp::is_reserved_faculty_tool(&name)
+            {
+                bail!(
+                    "loaded hosted workspace faculty tool {name:?} collides with reserved host tool"
+                );
+            }
+            if self.schema.schemas.contains_key(name.as_str()) {
+                continue;
+            }
+            tools.push(mcp::DynamicTool {
+                name,
+                description: revision.description,
+                input_schema: revision.input_schema,
+            });
+        }
+        Ok(tools)
+    }
+
     fn prepare_host_input(
         &self,
         grant: Id,
@@ -452,6 +502,24 @@ impl ScopedFaculty for HostedDispatch {
         if let Some(gate) = &self.tool_gate {
             let label = self.subject_label(grant, &workspace);
             gate.check_boundary(grant, &label, name, arguments.as_ref())?;
+        }
+        if let Some(runtime) = &self.loaded_faculty
+            && workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID)
+        {
+            let workspace_storage = {
+                let owner = self.owner_for(grant, &workspace, signer)?;
+                owner.storage.clone()
+            };
+            let active = loaded_faculty::active_workspace_tools(&workspace_storage)?;
+            if let Some(revision) = active.get(name) {
+                let scoped_host = loaded_faculty::prepare_scoped_host(
+                    workspace.id,
+                    &workspace_storage,
+                    revision,
+                )?;
+                let handler = runtime.load(revision, &workspace_storage)?;
+                return handler.invoke(&scoped_host, arguments, out);
+            }
         }
         let owner = self.owner_for(grant, &workspace, signer)?;
         let faculty = owner
