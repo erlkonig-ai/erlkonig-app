@@ -555,7 +555,7 @@ fn full_lean_goals_faculty_write_and_read_parity_and_capability_enforcement() {
         "goals_add",
         json!({
             "workspace": ws_a_hex,
-            "title": "Ship Lean-native faculties",
+            "title": "Ship $snapshots and $snap",
             "status": "DOING",
             "tags": ["lean", "  architecture ", "lean"],
             "note": "Initial plan see [spec](wiki:deadbeef) and [code](git:cafe1234)",
@@ -611,7 +611,7 @@ fn full_lean_goals_faculty_write_and_read_parity_and_capability_enforcement() {
         .unwrap();
 
     let (_, expected_parent_id) = goals::goal_fragment(
-        "Ship Lean-native faculties",
+        "Ship $snapshots and $snap",
         vec![
             "lean".to_owned(),
             "  architecture ".to_owned(),
@@ -783,7 +783,7 @@ fn full_lean_goals_faculty_write_and_read_parity_and_capability_enforcement() {
         "goals_prioritize",
         json!({ "workspace": ws_a_hex, "higher": parent_prefix, "over": &goal_d_hex[..8], "persona": actor_a }),
     );
-    assert_eq!(prio_1, "Ship Lean-native faculties > Document hot-swap\n");
+    assert_eq!(prio_1, "Ship $snapshots and $snap > Document hot-swap\n");
 
     let (prio_flip, _) = call_mcp_text(
         &mut server,
@@ -792,7 +792,7 @@ fn full_lean_goals_faculty_write_and_read_parity_and_capability_enforcement() {
     );
     assert_eq!(
         prio_flip,
-        "Document hot-swap > Ship Lean-native faculties\n"
+        "Document hot-swap > Ship $snapshots and $snap\n"
     );
 
     let (prio_pc, _) = call_mcp_text(
@@ -802,7 +802,7 @@ fn full_lean_goals_faculty_write_and_read_parity_and_capability_enforcement() {
     );
     assert_eq!(
         prio_pc,
-        "Ship Lean-native faculties > Design write envelope\n"
+        "Ship $snapshots and $snap > Design write envelope\n"
     );
 
     let cycle_err = call_mcp_raw(
@@ -824,7 +824,7 @@ fn full_lean_goals_faculty_write_and_read_parity_and_capability_enforcement() {
     );
     assert_eq!(
         deprio_out,
-        "Removed: Document hot-swap > Ship Lean-native faculties\n"
+        "Removed: Document hot-swap > Ship $snapshots and $snap\n"
     );
 
     let deprio_err = call_mcp_raw(
