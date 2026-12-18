@@ -1,13 +1,11 @@
 use anyhow::{Context, Result, bail};
-use erlkonig_core::transport::client::Tool;
-use serde::Deserialize;
-use serde_json::Value;
+use erlkonig_core::transport::client_cli::{self, ClientArgs, ClientCommand};
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
-pub const INPUT_LIMIT: usize = 1024 * 1024;
 pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
 
   erlkonig erp --help
+  erlkonig zooid --help
   erlkonig discord-live --help
   erlkonig mcp-stdio --data-dir DIR --url LOOPBACK [--delivery-credential-file PRIVATE_PATH]
   erlkonig delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING]
@@ -16,10 +14,8 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
   erlkonig cutover project-config --data-dir ABSOLUTE_PATH --manifest FILE [--mint] [--apply]
       The /38 cutover (C6) on a stopped, switched node: project its legacy
       configuration into its keyed configuration. Dry run unless --apply.
-  erlkonig cutover serve-held --data-dir ABSOLUTE_PATH --manifest FILE
-      The /38 cutover (C7) held owner: verify P_old and H against the frozen
-      manifest and require sync=off, maintenance=off in keyed config before
-      touching the pile; release via ordinary config_set_settings.
+  erlkonig cutover serve --data-dir ABSOLUTE_PATH --manifest FILE
+      Verify the switched identity before starting the /38 peer with maintenance off.
   erlkonig serve [--data-dir ABSOLUTE_PATH]
       [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
        [--local-mind ABSOLUTE_JSON_PATH]]
@@ -52,17 +48,12 @@ pub enum Command {
     Help,
     Version,
     Serve,
-    Workspaces,
-    Tools,
-    Call(String),
+    Client(ClientArgs),
 }
+
 pub struct Args {
     pub command: Command,
     pub data_dir: Option<PathBuf>,
-    pub url: Option<String>,
-    pub workspace: Option<String>,
-    pub json: Option<String>,
-    pub output_json: bool,
     pub zooids: Option<Zooids>,
     pub wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
     pub tier1_watcher_socket: Option<PathBuf>,
@@ -76,38 +67,81 @@ pub struct Zooids {
     pub local_mind: Option<PathBuf>,
 }
 
+fn bare(command: Command) -> Args {
+    Args {
+        command,
+        data_dir: None,
+        zooids: None,
+        wemm: None,
+        tier1_watcher_socket: None,
+        discord_live_config: None,
+    }
+}
+
+fn has_client_version_flag(raw: &[OsString]) -> bool {
+    let mut iter = raw.iter();
+    while let Some(arg) = iter.next() {
+        let Some(word) = arg.to_str() else {
+            continue;
+        };
+        if matches!(
+            word,
+            "--data-dir" | "--url" | "--workspace" | "--json" | "--output"
+        ) {
+            let _ = iter.next();
+            continue;
+        }
+        if word == "--version" {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
-    let mut args = args.into_iter();
+    let raw: Vec<OsString> = args.into_iter().collect();
+    if client_cli::is_client_command(&raw) {
+        if has_client_version_flag(&raw) {
+            return Ok(bare(Command::Version));
+        }
+        let client = client_cli::parse(raw)?;
+        if client.command == ClientCommand::Help {
+            return Ok(bare(Command::Help));
+        }
+        return Ok(bare(Command::Client(client)));
+    }
+
+    let mut args = raw.into_iter();
     let mut words = Vec::new();
     let mut options = BTreeMap::new();
     while let Some(arg) = args.next() {
         let word = arg.to_str().context("command option is not UTF-8")?;
         if word == "--help" || word == "-h" || word == "--version" {
-            return Ok(Args {
-                command: if word == "--version" {
-                    Command::Version
-                } else {
-                    Command::Help
-                },
-                data_dir: None,
-                url: None,
-                workspace: None,
-                json: None,
-                output_json: false,
-                zooids: None,
-                wemm: None,
-                tier1_watcher_socket: None,
-                discord_live_config: None,
-            });
+            return Ok(bare(if word == "--version" {
+                Command::Version
+            } else {
+                Command::Help
+            }));
         }
         if word.starts_with('-') {
             if !matches!(
                 word,
-                "--data-dir" | "--url" | "--workspace" | "--json" | "--output"
-                    | "--zooid-workspace" | "--zooid-provider" | "--zooid-workdir" | "--local-mind"
-                    | "--wemm-models" | "--wemm-copy-weights" | "--wemm-poll"
-                    | "--wemm-max-bound" | "--wemm-copy-min-free"
-                    | "--tier1-watcher-socket" | "--discord-live-config"
+                "--data-dir"
+                    | "--url"
+                    | "--workspace"
+                    | "--json"
+                    | "--output"
+                    | "--zooid-workspace"
+                    | "--zooid-provider"
+                    | "--zooid-workdir"
+                    | "--local-mind"
+                    | "--wemm-models"
+                    | "--wemm-copy-weights"
+                    | "--wemm-poll"
+                    | "--wemm-max-bound"
+                    | "--wemm-copy-min-free"
+                    | "--tier1-watcher-socket"
+                    | "--discord-live-config"
             ) {
                 bail!("unknown option; use --help");
             }
@@ -125,11 +159,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        [] => Command::Help,
+        [] => return Ok(bare(Command::Help)),
         ["serve"] => Command::Serve,
-        ["workspaces", "list"] => Command::Workspaces,
-        ["tools", "list"] => Command::Tools,
-        ["call", name] => Command::Call((*name).to_owned()),
         _ => bail!("unknown command; use --help"),
     };
     let data_dir = options.remove("--data-dir").map(PathBuf::from);
@@ -167,7 +198,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         options.remove("--local-mind"),
     ) {
         (None, None, None, None) => None,
-        (Some(workspace), Some(provider), Some(workdir), local_mind) if command == Command::Serve => Some(Zooids {
+        (Some(workspace), Some(provider), Some(workdir), local_mind) => Some(Zooids {
             workspace,
             provider,
             workdir: workdir.into(),
@@ -175,28 +206,37 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         }),
         _ => bail!("serve requires all three --zooid-* options to provision placement"),
     };
-    if !matches!(command, Command::Call(_)) && (workspace.is_some() || json.is_some()) {
+    if workspace.is_some() || json.is_some() {
         bail!("--workspace and --json apply only to call");
     }
     let wemm = match wemm_raw {
         (None, None, None, None, None) => None,
-        (Some(models), copy_weights, poll, max_bound, copy_min_free) if command == Command::Serve => {
+        (Some(models), copy_weights, poll, max_bound, copy_min_free) => {
             let copy_weights = match copy_weights.as_deref() {
                 None | Some("0") | Some("false") => false,
                 Some("1") | Some("true") => true,
-                Some(other) => bail!("--wemm-copy-weights must be 0, 1, false, or true; got {other:?}"),
+                Some(other) => {
+                    bail!("--wemm-copy-weights must be 0, 1, false, or true; got {other:?}")
+                }
             };
             let poll_secs = match poll {
                 None => 60u64,
-                Some(v) => v.parse::<u64>().context("--wemm-poll must be a positive integer number of seconds")?,
+                Some(v) => v
+                    .parse::<u64>()
+                    .context("--wemm-poll must be a positive integer number of seconds")?,
             };
             let max_bound = match max_bound {
                 None => 1usize,
-                Some(v) => v.parse::<usize>().context("--wemm-max-bound must be a positive integer")?,
+                Some(v) => v
+                    .parse::<usize>()
+                    .context("--wemm-max-bound must be a positive integer")?,
             };
             let copy_min_free_bytes = match copy_min_free {
                 None => None,
-                Some(v) => Some(v.parse::<u64>().context("--wemm-copy-min-free must be a decimal byte count")?),
+                Some(v) => Some(
+                    v.parse::<u64>()
+                        .context("--wemm-copy-min-free must be a decimal byte count")?,
+                ),
             };
             let cfg = erlkonig_core::runtime::WemmUpkeepConfig {
                 models,
@@ -212,32 +252,22 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
     };
     let tier1_watcher_socket = options.remove("--tier1-watcher-socket").map(PathBuf::from);
     if let Some(path) = &tier1_watcher_socket {
-        if command != Command::Serve {
-            bail!("--tier1-watcher-socket applies only to serve");
-        }
         if !path.is_absolute() {
             bail!("--tier1-watcher-socket must be an absolute path");
         }
     }
     let discord_live_config = options.remove("--discord-live-config").map(PathBuf::from);
     if let Some(path) = &discord_live_config {
-        if command != Command::Serve {
-            bail!("--discord-live-config applies only to serve");
-        }
         if !path.is_absolute() {
             bail!("--discord-live-config must be an absolute path");
         }
     }
-    if command == Command::Serve && (url.is_some() || output_json) {
+    if url.is_some() || output_json {
         bail!("serve uses the configured endpoint and prints its actual URL");
     }
     Ok(Args {
         command,
         data_dir,
-        url,
-        workspace,
-        json,
-        output_json,
         zooids,
         wemm,
         tier1_watcher_socket,
@@ -245,109 +275,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
     })
 }
 
-#[derive(Deserialize)]
-pub struct Workspace {
-    pub workspace: String,
-    pub label: String,
-}
-
-pub fn workspace_report(result: &Value) -> Result<Value> {
-    if result.get("isError").and_then(Value::as_bool) == Some(true) {
-        bail!("list_workspaces failed; inspect the running owner's configuration");
-    }
-    let content = result
-        .get("content")
-        .and_then(Value::as_array)
-        .context("invalid workspace response")?;
-    let [item] = content.as_slice() else {
-        bail!("unexpected workspace response");
-    };
-    if item["type"] != "text" {
-        bail!("unexpected workspace response type");
-    }
-    serde_json::from_str(item["text"].as_str().context("missing workspace report")?)
-        .map_err(|_| anyhow::anyhow!("invalid workspace report"))
-}
-
-pub fn workspaces(report: &Value) -> Result<Vec<Workspace>> {
-    serde_json::from_value(
-        report
-            .get("workspaces")
-            .cloned()
-            .context("missing workspaces")?,
-    )
-    .map_err(|_| anyhow::anyhow!("invalid workspace rows"))
-}
-
-pub fn selected_workspace(report: &Value) -> Result<&str> {
-    report["selected_workspace"].as_str()
-        .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        .context("owner did not resolve an exact workspace revision")
-}
-
-pub fn validate_workspace_option(tool: &Tool, arguments: &Value) -> Result<()> {
-    if tool
-        .input_schema
-        .pointer("/properties/workspace/type")
-        .and_then(Value::as_str)
-        != Some("string")
-    {
-        bail!("this tool does not advertise a string workspace argument");
-    }
-    if arguments.get("workspace").is_some_and(|v| !v.is_string()) {
-        bail!("JSON workspace must be a string");
-    }
-    Ok(())
-}
-
-pub fn insert_workspace(arguments: &mut Value, workspace: &str) -> Result<()> {
-    let object = arguments
-        .as_object_mut()
-        .context("arguments must be an object")?;
-    if object
-        .get("workspace")
-        .is_some_and(|value| value.as_str() != Some(workspace))
-    {
-        bail!("--workspace conflicts with the JSON workspace argument");
-    }
-    object.insert("workspace".into(), Value::String(workspace.into()));
-    Ok(())
-}
-
-pub fn require_workspace(tool: &Tool, arguments: &Value) -> Result<()> {
-    let required = tool
-        .input_schema
-        .get("required")
-        .and_then(Value::as_array)
-        .is_some_and(|values| values.iter().any(|value| value == "workspace"));
-    if required && !arguments.get("workspace").is_some_and(Value::is_string) {
-        bail!("this tool requires --workspace or an explicit JSON workspace argument");
-    }
-    Ok(())
-}
-
-/// Prevent terminal control sequences from owner-authored human text. JSON
-/// output preserves content with JSON's escaping for machine consumers.
-pub fn visible(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
     fn args(text: &[&str]) -> Result<Args> {
         parse(text.iter().map(|word| OsString::from(*word)))
     }
-    fn tool(schema: Value) -> Tool {
-        Tool {
-            name: "anything".into(),
-            description: None,
-            input_schema: schema,
-        }
-    }
+
     #[test]
     fn explicit_ownership_and_bounded_command_surface() {
         assert_eq!(args(&[]).unwrap().command, Command::Help);
@@ -360,7 +295,7 @@ mod tests {
             vec!["call", "knowledge_list", "--json", "{}", "--json", "{}"],
             vec!["daemon"],
         ] {
-            assert!(args(&words).is_err());
+            assert!(args(&words).is_err(), "{words:?}");
         }
         let parsed = args(&[
             "call",
@@ -373,8 +308,17 @@ mod tests {
             "json",
         ])
         .unwrap();
-        assert_eq!(parsed.workspace.as_deref(), Some("My work"));
-        assert!(parsed.output_json);
+        assert_eq!(
+            parsed.command,
+            Command::Client(ClientArgs {
+                command: ClientCommand::Call("knowledge_list".into()),
+                data_dir: None,
+                url: None,
+                workspace: Some("My work".into()),
+                json: Some("-".into()),
+                output_json: true,
+            })
+        );
 
         let options = [
             "--zooid-workspace",
@@ -389,8 +333,16 @@ mod tests {
         assert_eq!(zooids.workspace, "workspace");
         assert_eq!(zooids.provider, "codex");
         assert_eq!(zooids.workdir, PathBuf::from("/work"));
-        let with_mind = [&["serve"][..], &options, &["--local-mind", "/provision/mini.json"]].concat();
-        assert_eq!(args(&with_mind).unwrap().zooids.unwrap().local_mind, Some(PathBuf::from("/provision/mini.json")));
+        let with_mind = [
+            &["serve"][..],
+            &options,
+            &["--local-mind", "/provision/mini.json"],
+        ]
+        .concat();
+        assert_eq!(
+            args(&with_mind).unwrap().zooids.unwrap().local_mind,
+            Some(PathBuf::from("/provision/mini.json"))
+        );
         assert!(args(&["serve", "--local-mind", "/provision/mini.json"]).is_err());
         assert!(args(&[&["tools", "list"][..], &options].concat()).is_err());
 
@@ -411,7 +363,8 @@ mod tests {
         assert!(args(&["serve", "--wemm-copy-weights", "1"]).is_err());
         assert!(args(&["tools", "list", "--wemm-models", "root/profile"]).is_err());
 
-        let parsed = args(&["serve", "--tier1-watcher-socket", "/run/user/1000/tier1.sock"]).unwrap();
+        let parsed =
+            args(&["serve", "--tier1-watcher-socket", "/run/user/1000/tier1.sock"]).unwrap();
         assert_eq!(
             parsed.tier1_watcher_socket,
             Some(PathBuf::from("/run/user/1000/tier1.sock"))
@@ -426,31 +379,5 @@ mod tests {
         );
         assert!(args(&["serve", "--discord-live-config", "relative.json"]).is_err());
         assert!(args(&["tools", "list", "--discord-live-config", "/etc/discord.json"]).is_err());
-    }
-    #[test]
-    fn require_authoritative_owner_resolution() {
-        let id = "0123456789ABCDEF0123456789ABCDEF";
-        assert_eq!(selected_workspace(&json!({"selected_workspace":id})).unwrap(), id);
-        assert!(selected_workspace(&json!({"workspaces":[{"workspace":id,"label":"same"}]})).is_err());
-        assert!(selected_workspace(&json!({"selected_workspace":"same"})).is_err());
-    }
-    #[test]
-    fn schema_drives_selection_and_conflicting_json_is_never_overwritten() {
-        let schema = json!({"properties":{"workspace":{"type":"string"}},"required":["workspace"]});
-        let tool = tool(schema);
-        assert!(validate_workspace_option(&tool, &json!({})).is_ok());
-        assert!(require_workspace(&tool, &json!({})).is_err());
-        let mut arguments = json!({"workspace":"A","other":12});
-        assert!(insert_workspace(&mut arguments, "B").is_err());
-        assert_eq!(arguments["workspace"], "A");
-        insert_workspace(&mut arguments, "A").unwrap();
-        assert!(require_workspace(&tool, &arguments).is_ok());
-        let tool = Tool {
-            name: "node_tool".into(),
-            description: None,
-            input_schema: json!({"properties":{}}),
-        };
-        assert!(validate_workspace_option(&tool, &json!({})).is_err());
-        assert!(require_workspace(&tool, &json!({})).is_ok());
     }
 }

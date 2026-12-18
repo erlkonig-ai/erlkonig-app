@@ -61,7 +61,6 @@ fn prepare_synthetic_node(
             &view,
             &NodeSettings {
                 mcp_port,
-                sync_enabled: false,
                 maintenance_enabled: false,
             },
         )

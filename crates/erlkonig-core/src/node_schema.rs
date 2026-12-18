@@ -26,8 +26,6 @@ attributes! {
     "1174FD9344FA43249919BC7A25471781" as pile_path: inlineencodings::Handle<blobencodings::UTF8String>;
     /// Explicit path to a key, never secret key bytes.
     "ACE310E14E0F6E3252CBF161BDCE597B" as key_path: inlineencodings::Handle<blobencodings::UTF8String>;
-    /// Desired replication state. Absence is not permission to start.
-    "BD42BDE1DA2C76EF7A388966D8990863" as sync_enabled: inlineencodings::Boolean;
     /// Desired maintenance state, independent of replication.
     "7EFEF8B8D2A71A97F8363EDD889D1EE9" as maintenance_enabled: inlineencodings::Boolean;
     /// Exact collection descriptors explicitly selected for replication.

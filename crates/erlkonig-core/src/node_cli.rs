@@ -73,7 +73,8 @@ pub fn run(args: &[OsString]) -> Result<bool> {
     };
     if command == "--help" {
         println!(
-            "erlkonig erp --help\nerlkonig cutover project-config --data-dir APP_DIR --manifest FILE [--mint] [--apply]\nerlkonig public-key --key EXISTING_KEY\nerlkonig inspect-node --pile EXISTING_PILE --public PUBLIC_HEX\nerlkonig inspect-fd-events --pile EXISTING_PILE --public PUBLIC_HEX|keyed:HANDLE_HEX [--collection OBSERVED_METRICS_HANDLE]\n  Without --collection: list accessible recorded metrics descriptors only.\nerlkonig bind-node --data-dir APP_DIR --pile EXISTING_PILE --key EXISTING_KEY --expect-public PUBLIC_HEX\nerlkonig migration-plan --request REQUEST_JSON\nerlkonig migrate-settings --request REQUEST_JSON\nerlkonig mcp-stdio --data-dir APP_DIR --url http://127.0.0.1:PORT/"
+            "erlkonig erp --help\nerlkonig zooid --help\nerlkonig cutover --help\nerlkonig public-key --key EXISTING_KEY\nerlkonig inspect-node --pile EXISTING_PILE --public PUBLIC_HEX\nerlkonig inspect-fd-events --pile EXISTING_PILE --public PUBLIC_HEX|keyed:HANDLE_HEX [--collection OBSERVED_METRICS_HANDLE]\n  Without --collection: list accessible recorded metrics descriptors only.\nerlkonig bind-node --data-dir APP_DIR --pile EXISTING_PILE --key EXISTING_KEY --expect-public PUBLIC_HEX\nerlkonig migration-plan --request REQUEST_JSON\nerlkonig migrate-settings --request REQUEST_JSON\nerlkonig delivery-bind --data-dir APP_DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING]\nerlkonig mcp-stdio --data-dir APP_DIR --url http://127.0.0.1:PORT/\n{}",
+            crate::transport::client_cli::USAGE
         );
         return Ok(true);
     }
@@ -151,7 +152,6 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                 )).map(|state|json!({
                     "revision":format!("{state:X}"),
                     "ports":find!(port:u16,pattern!(&facts,[{state @ attrs::mcp_port:?port}])).collect::<Vec<_>>(),
-                    "sync":find!(value:bool,pattern!(&facts,[{state @ attrs::sync_enabled:?value}])).collect::<Vec<_>>(),
                     "maintenance":find!(value:bool,pattern!(&facts,[{state @ attrs::maintenance_enabled:?value}])).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>();
                 seeds.extend(find!(root: CollectionHandle, pattern!(&facts, [
@@ -172,7 +172,7 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                 config_report = json!({"handle":hex::encode(config_handle.raw),"resident":true,
                     "has_settings":has_settings,"settings_heads":settings_heads,
                     "settings":match view.settings() {Ok(value)=>json!({"port":value.mcp_port,
-                        "sync":value.sync_enabled,"maintenance":value.maintenance_enabled}),
+                        "maintenance":value.maintenance_enabled}),
                         Err(error)=>json!({"problem":format!("{error:#}")})},
                     "workspaces":workspaces});
             }
@@ -239,7 +239,6 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                 .collect::<Result<Vec<_>>>()?;
             let defaults = NodeSettings {
                 mcp_port: request.mcp_port,
-                sync_enabled: request.sync_enabled,
                 maintenance_enabled: request.maintenance_enabled,
             };
             let mut plan = crate::migration::MigrationPlan::prepare(
@@ -310,7 +309,6 @@ pub struct MigrationRequest {
     #[serde(default)]
     pub accepted_workspace_sources: Vec<NodeLocator>,
     pub mcp_port: u16,
-    pub sync_enabled: bool,
     pub maintenance_enabled: bool,
     #[serde(default)]
     pub workspaces: Vec<ExistingWorkspace>,
@@ -334,7 +332,7 @@ mod tests {
         let mut request = json!({
             "source_pile":"source.pile","source_public":"public","source_config":"config",
             "target":{"pile":"target.pile","key":"target.key","expected_signer":"public"},
-            "mcp_port":0,"sync_enabled":false,"maintenance_enabled":false,
+            "mcp_port":0,"maintenance_enabled":false,
         });
         assert!(serde_json::from_value::<MigrationRequest>(request.clone()).is_ok());
         request["peers"] = json!([]);

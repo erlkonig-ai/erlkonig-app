@@ -79,7 +79,7 @@ def exercise(name, configured):
         protocol.text_result(client.call('goals_list',{'workspace':created['workspace']}))
     if configured:
         assert node == fixture['node_id']
-        assert not inspected['settings']['sync_enabled'] and not inspected['settings']['maintenance_enabled']
+        assert 'sync_enabled' not in inspected['settings'] and not inspected['settings']['maintenance_enabled']
         protocol.check_public_catalog(client,fixture['workspace'])
         listing = json.loads(protocol.text_result(client.call('list_workspaces',{})))
         assert any(row['workspace']==fixture['workspace'] for row in listing['workspaces'])

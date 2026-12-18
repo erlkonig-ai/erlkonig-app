@@ -49,7 +49,7 @@ fn old_peer_annotations_are_inert_and_new_settings_do_not_emit_them() {
     for peer in [SigningKey::from_bytes(&[40; 32]), SigningKey::from_bytes(&[41; 32])] {
         node.pile.commit(node.config, &signer, entity! {
             config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: 41773_u16,
-            attrs::sync_enabled: true, attrs::maintenance_enabled: true,
+            attrs::maintenance_enabled: true,
             v5::peer: peer.verifying_key(),
         }).unwrap();
     }
@@ -233,7 +233,7 @@ fn unknown_known_commit_bytes_are_not_a_known_empty_configuration() {
             &node.writer.compat_signer().unwrap(),
             entity! {
                 config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: 0_u16,
-                attrs::sync_enabled: false, attrs::maintenance_enabled: false,
+                attrs::maintenance_enabled: false,
             },
         )
         .unwrap();
@@ -298,7 +298,7 @@ fn defaults_are_one_node_on_with_no_implicit_workspace() {
     let (_dir, _path, _signer, mut node) = scratch();
     let view = node.config().unwrap();
     assert_eq!(view.settings().unwrap(), NodeSettings::default());
-    assert!(view.settings().unwrap().sync_enabled);
+    assert!(view.settings().unwrap().maintenance_enabled);
     assert!(view.workspace_ids().unwrap().is_empty());
     node.close().unwrap();
 }
@@ -387,7 +387,7 @@ fn opaque_concurrent_settings_preserve_equal_values_and_conflicting_heads() {
                 &node.writer.compat_signer().unwrap(),
                 entity! { &revision @
                     config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: 123_u16,
-                    attrs::sync_enabled: true, attrs::maintenance_enabled: false,
+                    attrs::maintenance_enabled: false,
                     metadata::description: "unmodeled annotation",
                 },
             )
@@ -400,7 +400,7 @@ fn opaque_concurrent_settings_preserve_equal_values_and_conflicting_heads() {
             &node.writer.compat_signer().unwrap(),
             entity! {
                 config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: 124_u16,
-                attrs::sync_enabled: true, attrs::maintenance_enabled: false,
+                attrs::maintenance_enabled: false,
             },
         )
         .unwrap();
@@ -428,7 +428,7 @@ fn keyed_config_distinguishes_unrelated_blobs_from_stale_edits_and_late_text() -
     let edit = node.config()?;
     node.pile.put::<blobencodings::UTF8String, _>("unrelated telemetry")?;
     assert!(!node.config_changed(&edit)?);
-    node.put_settings(&edit, &NodeSettings { sync_enabled: false, ..Default::default() })?;
+    node.put_settings(&edit, &NodeSettings { maintenance_enabled: false, ..Default::default() })?;
     assert!(node.config_changed(&edit)?);
     assert!(node.put_settings(&edit, &NodeSettings::default()).is_err());
 
@@ -482,10 +482,10 @@ fn missing_text_remains_pending_and_arrival_invalidates_observation() {
 fn recovery_endpoint_uses_only_an_agreed_port_not_a_settings_fork() {
     let (_dir, _path, _signer, mut node) = scratch();
     assert_eq!(node.config().unwrap().mcp_port().unwrap(),41773);
-    for sync in [true,false] {
+    for maintain in [true,false] {
         node.pile.commit(node.config,&node.writer.compat_signer().unwrap(),entity! {
             config::anchor:attrs::NODE_SETTINGS,attrs::mcp_port:0_u16,
-            attrs::sync_enabled:sync,attrs::maintenance_enabled:false,
+            attrs::maintenance_enabled:maintain,
         }).unwrap();
     }
     let view = node.config().unwrap();

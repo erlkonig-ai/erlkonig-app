@@ -47,7 +47,6 @@ fn provisioned_delivery_continues_across_profile_changes_and_replacement() {
             &config,
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled: true,
                 maintenance_enabled: false,
             },
         )

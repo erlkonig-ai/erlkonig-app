@@ -42,6 +42,11 @@ pub fn transport_command(args: &[std::ffi::OsString]) -> Result<bool, String> {
             .map_err(|error| format!("{error:#}"))?;
         return Ok(true);
     }
+    if let Some(success) = erlkonig_core::transport::client_cli::try_run(args)
+        .map_err(|error| format!("{error:#}"))?
+    {
+        return Ok(success);
+    }
     erlkonig_core::transport::stdio_command(args)?;
     Ok(true)
 }
@@ -64,3 +69,29 @@ mod tests {
 }
 
 mod update_notice;
+
+#[cfg(test)]
+mod transport_command_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn os(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn transport_command_routes_client_help_and_errors_without_mcp_stdio_fallback() {
+        assert_eq!(transport_command(&os(&["call", "--help"])), Ok(true));
+        assert_eq!(transport_command(&os(&["tools", "--help"])), Ok(true));
+        assert_eq!(transport_command(&os(&["workspaces", "--help"])), Ok(true));
+
+        let err = transport_command(&os(&["tools", "list", "--data-dir", "/tmp/nonexistent"]))
+            .unwrap_err();
+        assert!(err.contains("require --url"), "{err}");
+        assert!(!err.contains("mcp-stdio"), "{err}");
+
+        let err = transport_command(&os(&["call", "goals_list", "--unknown", "x"])).unwrap_err();
+        assert!(err.contains("unknown option"), "{err}");
+        assert!(!err.contains("mcp-stdio"), "{err}");
+    }
+}

@@ -2,6 +2,8 @@
 //! limit. Raw charged room and estimated clean file credit stay distinct.
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+use std::io::Write;
+use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -287,6 +289,36 @@ fn pressure(text: &str) -> Result<f64> {
 
 fn observed<T>(errors: &mut Vec<String>, label: &str, read: impl FnOnce() -> Result<T>) -> Option<T> {
     match read() { Ok(value) => Some(value), Err(e) => { errors.push(format!("{label}: {e:#}")); None } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReclaimOutcome {
+    Complete,
+    Partial,
+}
+
+fn write_reclaim_once<W: Write>(writer: &mut W, bytes: NonZeroU64) -> Result<ReclaimOutcome> {
+    let payload = format!("{bytes} swappiness=0\n");
+    match writer.write(payload.as_bytes()) {
+        Ok(n) if n == payload.len() => Ok(ReclaimOutcome::Complete),
+        Ok(n) => anyhow::bail!(
+            "short write to memory.reclaim ({n} of {} bytes)",
+            payload.len()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(ReclaimOutcome::Partial),
+        Err(err) => Err(err).context("write memory.reclaim"),
+    }
+}
+
+/// Request bounded file-only reclaim on the owner's existing cgroup `memory.reclaim`
+/// without creating or truncating it. Only EAGAIN from the single write is partial reclaim.
+pub(super) fn reclaim_file_bytes(cgroup_path: &Path, bytes: NonZeroU64) -> Result<ReclaimOutcome> {
+    let path = cgroup_path.join("memory.reclaim");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    write_reclaim_once(&mut file, bytes)
 }
 
 pub(super) fn sample() -> Result<Reading> {
@@ -618,5 +650,72 @@ mod tests {
         assert!(ancestry("0::/node", "1 0 0:1 /delegated /cg rw - cgroup2 cgroup rw").is_err());
         assert!(ancestry("0::/../escape", "1 0 0:1 / /cg rw - cgroup2 cgroup rw").is_err());
         assert!(ancestry("0::/", "1 0 0:1 / /cg rw - cgroup2 cgroup rw").is_err());
+    }
+
+    #[test]
+    fn reclaim_write_once_handles_complete_eagain_short_and_errors() {
+        struct MockWriter(std::io::Result<usize>);
+        impl Write for MockWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                std::mem::replace(&mut self.0, Ok(0))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let bytes = NonZeroU64::new(25_769_803_776).unwrap();
+        let expected = format!("{bytes} swappiness=0\n");
+
+        let mut buf = Vec::new();
+        assert_eq!(
+            write_reclaim_once(&mut buf, bytes).unwrap(),
+            ReclaimOutcome::Complete
+        );
+        assert_eq!(buf, expected.as_bytes());
+
+        let mut eagain = MockWriter(Err(std::io::Error::from_raw_os_error(11)));
+        assert_eq!(
+            write_reclaim_once(&mut eagain, bytes).unwrap(),
+            ReclaimOutcome::Partial
+        );
+
+        let mut short = MockWriter(Ok(expected.len() - 1));
+        assert!(
+            write_reclaim_once(&mut short, bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("short write")
+        );
+
+        let mut einval = MockWriter(Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bad spec",
+        )));
+        assert!(write_reclaim_once(&mut einval, bytes).is_err());
+    }
+
+    #[test]
+    fn reclaim_file_bytes_opens_existing_write_only_without_create_or_truncate() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = NonZeroU64::new(1024).unwrap();
+        let reclaim_path = dir.path().join("memory.reclaim");
+
+        // Missing file must fail and must NOT be created.
+        assert!(reclaim_file_bytes(dir.path(), bytes).is_err());
+        assert!(!reclaim_path.exists());
+
+        // Existing file must be written without truncating trailing bytes.
+        let initial = vec![b'x'; 64];
+        std::fs::write(&reclaim_path, &initial).unwrap();
+        assert_eq!(
+            reclaim_file_bytes(dir.path(), bytes).unwrap(),
+            ReclaimOutcome::Complete
+        );
+        let after = std::fs::read(&reclaim_path).unwrap();
+        let expected = b"1024 swappiness=0\n";
+        assert_eq!(after.len(), 64);
+        assert_eq!(&after[..expected.len()], expected);
+        assert!(after[expected.len()..].iter().all(|&b| b == b'x'));
     }
 }

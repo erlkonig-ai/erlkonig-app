@@ -283,9 +283,9 @@ impl Scratch {
         policy: CollectionPolicy,
         person: Id,
         history: &Fragment,
-        sync_enabled: bool,
+        maintenance_enabled: bool,
     ) -> Result<Self> {
-        Self::configure_with(layout, signer, policy, None, person, history, sync_enabled)
+        Self::configure_with(layout, signer, policy, None, person, history, maintenance_enabled)
     }
 
     /// A switched node alone, with its own key on every migrated route.
@@ -295,10 +295,10 @@ impl Scratch {
         policy: CollectionPolicy,
         person: Id,
         history: &Fragment,
-        sync_enabled: bool,
+        maintenance_enabled: bool,
     ) -> Result<Self> {
         let roots = [typed_key(&layout)?];
-        Self::configure_with(layout, signer, policy, Some(&roots), person, history, sync_enabled)
+        Self::configure_with(layout, signer, policy, Some(&roots), person, history, maintenance_enabled)
     }
 
     fn configure_with(
@@ -308,7 +308,7 @@ impl Scratch {
         roots: Option<&[triblespace::core::blob::Blob<SigningPublicKey>]>,
         person: Id,
         history: &Fragment,
-        sync_enabled: bool,
+        maintenance_enabled: bool,
     ) -> Result<Self> {
         let typed = roots.is_some();
         // A switched node's configuration is its keyed successor.
@@ -322,8 +322,7 @@ impl Scratch {
             &view,
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled,
-                maintenance_enabled: sync_enabled,
+                maintenance_enabled,
             },
         )?;
         let mut workspace = crate::workspace::Workspace::new("Placement fixture");

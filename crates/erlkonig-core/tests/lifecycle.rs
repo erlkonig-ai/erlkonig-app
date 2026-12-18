@@ -38,7 +38,6 @@ fn fixture() -> (tempfile::TempDir, Layout) {
         &view,
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: false,
         },
     )
@@ -59,7 +58,6 @@ fn switched_fixture() -> (tempfile::TempDir, Layout) {
         &view,
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: false,
         },
     )
@@ -521,26 +519,24 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
 }
 
 #[test]
-fn pause_changes_do_not_change_identity_or_store_and_restart_preserves_settings() {
-    let (_dir, layout) = fixture();
+fn maintenance_changes_do_not_change_identity_or_store_and_restart_preserves_settings() {
+    let (_dir, layout) = switched_fixture();
     let mut app = Runtime::start(&layout).unwrap();
     let identity = app.status().node_id;
     app.put_settings(
         &app.config().unwrap(),
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: true,
         },
     )
     .unwrap();
     wait_for(&app, |s| s.node.maintenance_running);
-    assert!(!app.status().node.sync_running);
+    assert!(app.status().node.sync_running);
     app.put_settings(
         &app.config().unwrap(),
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: false,
         },
     )
@@ -570,7 +566,6 @@ fn two_app_directories_cannot_start_two_endpoints_for_one_identity() {
             &first.config().unwrap(),
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled: true,
                 maintenance_enabled: false,
             },
         )
@@ -593,13 +588,12 @@ fn two_app_directories_cannot_start_two_endpoints_for_one_identity() {
 #[test]
 fn unreadable_config_stops_the_owned_session() {
     use std::io::Write;
-    let (_dir, layout) = fixture();
+    let (_dir, layout) = switched_fixture();
     let mut app = Runtime::start(&layout).unwrap();
     app.put_settings(
         &app.config().unwrap(),
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: true,
         },
     )
@@ -635,7 +629,6 @@ fn gui_fixture() {
         &view,
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: false,
         },
     )
@@ -680,7 +673,6 @@ fn force_quit_fixture() {
             &expected,
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled: false,
                 maintenance_enabled: false,
             },
         )
@@ -744,7 +736,7 @@ mod rules {
     use triblespace::core::repo::pile::Pile;
     use triblespace::core::repo::{SnapshotSource, StorageFlush};
     use triblespace::core::trible::Trible;
-    use triblespace::core::{metadata, signing_key_file};
+    use triblespace::core::metadata;
     use triblespace::prelude::*;
 
     type Root = Collection<blobencodings::SimpleArchive>;
@@ -822,13 +814,12 @@ mod rules {
         }
     }
 
-    fn start(layout: &Layout, sync_enabled: bool, maintenance_enabled: bool) -> Runtime {
+    fn start(layout: &Layout, maintenance_enabled: bool) -> Runtime {
         let app = Runtime::start(layout).unwrap();
         app.put_settings(
             &app.config().unwrap(),
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled,
                 maintenance_enabled,
             },
         )
@@ -845,20 +836,21 @@ mod rules {
 
     #[test]
     fn workspace_rules_run_in_the_node_session_catch_up_after_restart_and_stop_promptly() {
-        let (_dir, layout) = fixture();
+        let (_dir, layout) = switched_fixture();
         // Maintenance off: routed rules are not evaluated.
-        let mut app = start(&layout, false, false);
+        let mut app = start(&layout, false);
         app.create_workspace(&app.config().unwrap(), "Rules").unwrap();
         let handle = rules_root(&app);
-        let signer = signing_key_file::load_existing(&layout.default_key()).unwrap();
-        let mut external =
-            faculties::storage::open_pile_strict_as(&layout.default_pile(), signer.verifying_key())
-                .unwrap();
+        use triblespace::core::collection::KeyedCommitStoreExt;
+        let signer = typed_signer(&layout);
+        let mut external = faculties::storage::open_pile_strict_as_keyed(
+            &layout.default_pile(), signer.public_key().get_handle(),
+        ).unwrap();
         let root: Root = Collection::open(&external.snapshot().unwrap(), handle).unwrap();
         let (input, output) = (*genid(), *genid());
         let (revision, x, y) = (*genid(), *genid(), *genid());
         external
-            .commit(
+            .commit_keyed_fragment(
                 root,
                 &signer,
                 program(revision, (x, input, y), None, (x, output, y)).into(),
@@ -866,11 +858,11 @@ mod rules {
             .unwrap();
         let first = select(&[revision], &[]);
         let first_id = first.root().unwrap();
-        external.commit(root, &signer, first).unwrap();
+        external.commit_keyed_fragment(root, &signer, first).unwrap();
         let (x1, x2, y1) = (*genid(), *genid(), *genid());
         let mut fact = TribleSet::new();
         link(&mut fact, x1, input, y1);
-        external.commit(root, &signer, fact.into()).unwrap();
+        external.commit_keyed_fragment(root, &signer, fact.into()).unwrap();
         external.flush().unwrap();
         thread::sleep(Duration::from_secs(3));
         assert_eq!(
@@ -881,7 +873,7 @@ mod rules {
         app.finish().unwrap();
 
         // Maintenance on: new input concludes, through the ordinary session.
-        let mut app = start(&layout, false, true);
+        let mut app = start(&layout, true);
         wait_for(&app, |s| s.rule_roots == 1 && s.rule_publications >= 1);
         assert!(has(&mut external, root, x1, output, y1));
         let status = app.status();
@@ -895,9 +887,9 @@ mod rules {
         // Input arriving while stopped is evaluated by the next session.
         let mut fact = TribleSet::new();
         link(&mut fact, x2, input, y1);
-        external.commit(root, &signer, fact.into()).unwrap();
+        external.commit_keyed_fragment(root, &signer, fact.into()).unwrap();
         external.flush().unwrap();
-        let mut app = start(&layout, false, true);
+        let mut app = start(&layout, true);
         wait_until(|| has(&mut external, root, x2, output, y1));
         wait_for(&app, |s| s.rule_publications >= 1);
 
@@ -907,18 +899,18 @@ mod rules {
         let (next, prev, chained) = (*genid(), *genid(), *genid());
         let (a, b, c) = (*genid(), *genid(), *genid());
         external
-            .commit(
+            .commit_keyed_fragment(
                 root,
                 &signer,
                 program(chained, (a, next, b), Some((c, prev, b)), (b, next, c)).into(),
             )
             .unwrap();
         external
-            .commit(root, &signer, select(&[revision, chained], &[first_id]))
+            .commit_keyed_fragment(root, &signer, select(&[revision, chained], &[first_id]))
             .unwrap();
         let mut seed = TribleSet::new();
         link(&mut seed, *genid(), next, *genid());
-        external.commit(root, &signer, seed.into()).unwrap();
+        external.commit_keyed_fragment(root, &signer, seed.into()).unwrap();
         external.flush().unwrap();
         let before = app.status().rule_publications;
         wait_for(&app, |s| s.rule_publications >= before + 3);
@@ -936,19 +928,10 @@ mod rules {
 
     #[test]
     fn workspace_rules_run_on_shared_pile_worker_when_sync_and_maintenance_are_enabled() {
-        switched_rules(true);
-    }
-
-    #[test]
-    fn workspace_rules_run_on_local_maintenance_without_sync() {
-        switched_rules(false);
-    }
-
-    fn switched_rules(sync: bool) {
         use triblespace::core::collection::KeyedCommitStoreExt;
         use triblespace::core::repo::KeyedCommitRead;
         let (_dir, layout) = switched_fixture();
-        let mut app = start(&layout, sync, true);
+        let mut app = start(&layout, true);
         app.create_workspace(&app.config().unwrap(), "Sync Rules")
             .unwrap();
         let handle = rules_root(&app);

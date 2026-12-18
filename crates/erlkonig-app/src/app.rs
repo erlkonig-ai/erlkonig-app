@@ -86,7 +86,6 @@ pub(crate) struct Items {
     pub(crate) cowork: Control,
     pub(crate) refresh_plugins: Control,
     pub(crate) login: Control,
-    pub(crate) pause_sync: Control,
     pub(crate) retry_services: Control,
     pub(crate) storage_folder: Control,
     pub(crate) browse_faculties: Control,
@@ -95,7 +94,7 @@ pub(crate) struct Items {
     pub(crate) update_visible: bool,
     /// The attention item is shown, first in the menu.
     pub(crate) status_visible: bool,
-    /// The retry item is shown, after Pause sync.
+    /// Show Retry services when a failed service can be restarted.
     pub(crate) retry_visible: bool,
     /// The Integrations submenu's rows, in order.
     pub(crate) rows: Vec<Row>,
@@ -154,7 +153,6 @@ impl Items {
                 None,
             ),
             login: entry("erlkonig.login", "Open at login", true, Some(false)),
-            pause_sync: entry("erlkonig.sync", "Pause sync", false, None),
             retry_services: entry("erlkonig.retry", "Retry services", false, None),
             storage_folder: entry("erlkonig.storage", "Show storage folder", false, None),
             browse_faculties: entry("erlkonig.faculties", "View data", false, None),
@@ -221,7 +219,6 @@ pub struct Control {
 pub struct View {
     pub attention: Option<Control>,
     pub details: String,
-    pub sync: Control,
     pub retry: Option<Control>,
     pub integrations: Vec<Control>,
     pub storage: Control,
@@ -575,7 +572,6 @@ impl<S: Shell> App<S> {
         View {
             attention: items.status_visible.then(|| items.status.clone()),
             details: self.details(),
-            sync: items.pause_sync.clone(),
             retry: items.retry_visible.then(|| items.retry_services.clone()),
             integrations: items
                 .rows
@@ -811,13 +807,6 @@ impl<S: Shell> App<S> {
             .as_ref()
             .and_then(|runtime| runtime.binding().storage_folder())
             .is_some();
-        self.items.pause_sync.enabled = status.as_ref().is_some_and(|s| s.config_problem.is_none());
-        self.items.pause_sync.label = if status.as_ref().is_some_and(|s| s.node.sync_enabled) {
-            "Pause sync"
-        } else {
-            "Resume sync"
-        }
-        .into();
         self.update_plugin_items();
         self.items.login.checked = Some(self.shell.displayed_login() != Login::Off);
         let now = self.origin.elapsed();
@@ -859,7 +848,6 @@ impl<S: Shell> App<S> {
             &mut items.get_update,
             &mut items.login,
             &mut items.status,
-            &mut items.pause_sync,
             &mut items.retry_services,
             &mut items.integrations,
         ] {
@@ -1365,24 +1353,6 @@ impl<S: Shell> App<S> {
         }
     }
 
-    fn toggle_sync(&mut self) {
-        let Some(runtime) = &self.runtime else {
-            return;
-        };
-        let result = (|| {
-            let expected = runtime.config().map_err(|error| error.to_string())?;
-            let mut settings = expected.settings().map_err(|error| error.to_string())?;
-            settings.sync_enabled = !settings.sync_enabled;
-            runtime
-                .put_settings(&expected, &settings)
-                .map_err(|error| error.to_string())?;
-            Ok::<(), String>(())
-        })();
-        if let Err(error) = result {
-            self.ask("Sync setting unchanged", &error, &["OK"], Then::Nothing);
-        }
-    }
-
     fn show_storage_folder(&mut self) {
         if self.quitting.is_some() {
             return;
@@ -1413,8 +1383,6 @@ impl<S: Shell> App<S> {
             if self.quitting.is_none() && self.items.update_visible {
                 self.shell.open_url(erlkonig_core::update_catalog::DOWNLOAD_URL);
             }
-        } else if id == &self.items.pause_sync.id {
-            self.toggle_sync();
         } else if id == &self.items.retry_services.id {
             if let Some(Err(error)) = self.runtime.as_ref().map(Runtime::retry_services) {
                 self.ask(
@@ -1525,7 +1493,7 @@ mod tests {
 
     // These enter App::start, the same startup thread used by the Linux GUI,
     // but do not poll client discovery, updates or native display/hardware.
-    // The tiny scratch node explicitly disables sync and maintenance.
+    // The tiny scratch node disables maintenance.
     #[cfg(target_os = "linux")]
     struct GuiNode {
         _temp: tempfile::TempDir,
@@ -1560,7 +1528,6 @@ mod tests {
                 &view,
                 &NodeSettings {
                     mcp_port: 0,
-                    sync_enabled: false,
                     maintenance_enabled: false,
                 },
             )
@@ -1947,8 +1914,6 @@ mod tests {
         let attention = view.attention.expect("attention shown");
         assert_eq!(attention.label, "Attention needed");
         assert_eq!(view.details, "Cannot create menu: no host");
-        assert_eq!(view.sync.label, "Resume sync");
-        assert!(!view.sync.enabled);
         assert_eq!(view.retry, None);
         assert_eq!(
             view.integrations
@@ -2102,8 +2067,6 @@ mod tests {
         assert_eq!(
             native_rows(&menu.items()),
             [
-                row("Pause sync", false, None),
-                sep(),
                 row("Integrations", true, None),
                 row("View data", false, None),
                 row("Show storage folder", false, None),
@@ -2126,8 +2089,8 @@ mod tests {
         assert!(!app.tick());
         let top = native_rows(&menu.items());
         assert_eq!(top[0], row("Attention needed", true, None));
-        assert_eq!(top[1], row("Resume sync", false, None));
-        assert_eq!(top[7], row("Open at login", true, Some(true)));
+        assert_eq!(top[1], row("Integrations", true, None));
+        assert_eq!(top[5], row("Open at login", true, Some(true)));
         assert_eq!(
             native_rows(&integrations_submenu(&menu).items())[1],
             row("Refresh plugin status…", true, None)
@@ -2206,8 +2169,8 @@ mod tests {
             native_rows(&menu.items())[..3],
             [
                 row("Attention needed", true, None),
-                row("Resume sync", false, None),
                 row("Retry services", true, None),
+                row("Integrations", true, None),
             ]
         );
         app.items.status_visible = false;
@@ -2215,14 +2178,14 @@ mod tests {
         assert_eq!(
             native_rows(&menu.items())[..2],
             [
-                row("Resume sync", false, None),
                 row("Retry services", true, None),
+                row("Integrations", true, None),
             ]
         );
         app.items.status_visible = true;
         app.sync_native();
         assert_eq!(native_rows(&menu.items())[0].0, "Attention needed");
-        assert_eq!(native_rows(&menu.items())[2].0, "Retry services");
+        assert_eq!(native_rows(&menu.items())[1].0, "Retry services");
 
         // Quit relabels Quit and disables every entry, retry included.
         app.on_menu(MenuEvent {

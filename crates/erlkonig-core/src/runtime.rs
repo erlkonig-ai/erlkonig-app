@@ -222,8 +222,8 @@ impl Runtime {
         let lock = lease(&layout.lock()).context(
             "another Erlkonig owner is using this data directory; stop it before starting this app",
         )?;
-        let cutover_hold = control.cutover_hold();
-        if cutover_hold.is_some() {
+        let manifest_path = control.cutover_manifest();
+        if manifest_path.is_some() {
             let has_local_mind = {
                 #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
                 {
@@ -239,10 +239,10 @@ impl Runtime {
                 || control.discord_live().is_some()
                 || control.wemm_upkeep().is_some()
             {
-                bail!("cutover hold cannot run with placement, local mind, discord live, or wemm upkeep");
+                bail!("cutover cannot run with placement, local mind, discord live, or wemm upkeep");
             }
         }
-        let cutover_manifest = cutover_hold
+        let cutover_manifest = manifest_path
             .map(crate::config_projection::load_manifest)
             .transpose()?;
         let (bootstrap, expected_signer) = layout.selected_node()?;
@@ -261,7 +261,7 @@ impl Runtime {
                 }
             }
             let _ = crate::config_projection::verify_manifest_identity(manifest, &writer)?;
-            crate::config_projection::verify_paused_keyed_settings(&bootstrap.pile, &writer)?;
+            crate::config_projection::verify_cutover_maintenance_off(&bootstrap.pile, &writer)?;
             writer
         } else if let Some(expected) = expected_signer {
             init::ensure_pile(&bootstrap.pile, false).map_err(anyhow::Error::msg)?;
@@ -330,7 +330,7 @@ impl Runtime {
                 http::BearerToken::new(&token)?,
             );
             let injected = control.delivery_authority();
-            let provisioned = injected.is_none() && cutover_hold.is_none();
+            let provisioned = injected.is_none() && manifest_path.is_none();
             let (profiles, profile_problems) = if provisioned {
                 delivery_policy::Provisioned::discover(&layout.dir, binding.signer)
             } else {
@@ -1151,8 +1151,7 @@ fn controller(
                 // Workspaces select views: changing their facts must not reopen
                 // the node endpoint or alter what it is allowed to synchronize.
                 let unchanged = settings.as_ref().is_some_and(|old| {
-                    old.sync_enabled == next.sync_enabled
-                        && old.maintenance_enabled == next.maintenance_enabled
+                    old.maintenance_enabled == next.maintenance_enabled
                 });
                 if !unchanged {
                     if let Some(old) = task.take() {
@@ -1164,7 +1163,6 @@ fn controller(
                 update(&status, |s| {
                     s.config_generation += 1;
                     s.config_problem = None;
-                    s.node.sync_enabled = next.sync_enabled;
                     s.node.maintenance_enabled = next.maintenance_enabled;
                     s.warnings = if next.mcp_port != initial_port {
                         vec!["Restart Erlkonig to use the changed MCP port.".into()]
@@ -1197,9 +1195,7 @@ fn controller(
             waiting_for_footprint = false;
             if let Some(settings) = settings.as_ref() {
                 let attempt = Attempt::new(writer.author());
-                if !settings.sync_enabled && !settings.maintenance_enabled {
-                    update(&status, |s| s.node.services = ServiceState::Disabled);
-                } else if let Err(error) = guard() {
+                if let Err(error) = guard() {
                     let cause = StopCause::guard(&error);
                     waiting_for_footprint = cause.resume_after_pressure();
                     attempt.event(&node, &status, ServicePhase::Stop, cause.code);
@@ -1351,8 +1347,7 @@ fn sample(session: Id, role: &str, elapsed: Duration) -> Option<Sample> {
     Sample::now(None, "native", role, session, elapsed).ok()
 }
 
-// Both service modes use the same executable Faculty mappings. Discovery
-// selects requested indexes; their sources are driver dependencies.
+// Discovery selects requested indexes. Their sources are driver dependencies.
 pub(crate) fn maintenance_driver<R: StoreSnapshot>(
     targets: impl IntoIterator<Item = Target>,
 ) -> Result<Driver<R, ((), faculties::maintenance::CpuMappings)>> {
@@ -1500,17 +1495,6 @@ fn apply_rule_roots<R: triblespace::core::repo::StoreRead + triblespace::core::r
     }
 }
 
-fn retarget_rules<R: triblespace::core::repo::StoreRead + triblespace::core::repo::KeyedProofRead>(
-    rules: &mut crate::rule_evaluation::Evaluators<impl StoreSnapshot>,
-    snapshot: &R,
-    node: &SharedNode,
-    status: &Arc<Mutex<Status>>,
-) {
-    let routed = with_node(node, |node| crate::rule_evaluation::routed_roots(&node.config()?))
-        .map_err(|error| format!("{error:#}"));
-    apply_rule_roots(rules, snapshot, routed, status);
-}
-
 fn report_rules(
     rules: &crate::rule_evaluation::Evaluators<impl StoreSnapshot>,
     round: crate::rule_evaluation::Round,
@@ -1525,19 +1509,6 @@ fn report_rules(
 // A local-only handle needs the file index, without a hydration observation.
 fn replay_local(
     pile: &mut Pile,
-    budget: Budget,
-    mut running: impl FnMut() -> bool,
-) -> Result<bool, ReadError> {
-    while running() {
-        if pile.refresh_step(budget)?.is_complete() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn refresh_until_stopped(
-    pile: &shared_pile::SharedPile,
     budget: Budget,
     mut running: impl FnMut() -> bool,
 ) -> Result<bool, ReadError> {
@@ -1593,11 +1564,7 @@ fn node_session(
     }
     // This lock guards endpoint identity, NEVER exclusive access to the pile.
     // Other native appenders and readers are legitimate concurrent users.
-    let _endpoint_lease = if settings.sync_enabled {
-        Some(lease(identity_lock)?)
-    } else {
-        None
-    };
+    let _endpoint_lease = lease(identity_lock)?;
     // The key directory must still hold the node this owner started as.
     if binding.writer()?.id() != writer.id() {
         bail!("node identity changed");
@@ -1609,17 +1576,12 @@ fn node_session(
         .build()?;
     let (metrics_root, mut store) = with_node(&node, |node| Ok((node.metrics.handle(), node.pile.clone())))?;
     let mut hydration = None;
-    let replay = if settings.sync_enabled {
-        runtime.block_on(climb_until_stopped(
-            &store, writer, stop.clone(), CLIMB_STEP,
-        )).map(|climbed| {
-            hydration = climbed;
-            hydration.is_some()
-        })
-    } else {
-        refresh_until_stopped(&store, CLIMB_STEP, || stop.borrow().is_none())
-            .map_err(anyhow::Error::from)
-    };
+    let replay = runtime.block_on(climb_until_stopped(
+        &store, writer, stop.clone(), CLIMB_STEP,
+    )).map(|climbed| {
+        hydration = climbed;
+        hydration.is_some()
+    });
     match replay {
         Ok(true) if stop.borrow().is_none() => {}
         result => {
@@ -1638,7 +1600,7 @@ fn node_session(
             };
         }
     };
-    let result = if settings.sync_enabled {
+    let result = {
         let (maintenance_targets, targets) =
             watch::channel(maintenance_worker::WorkerDemand::default());
         let maintenance_wake = Arc::new(tokio::sync::Notify::new());
@@ -1909,99 +1871,6 @@ fn node_session(
             attempt,
             stop.borrow().as_ref(),
         )
-    } else {
-        let mut metrics_targets = PATCH::new();
-        metrics_targets.insert(&Entry::new(&metrics_root.raw));
-        let mut observer = maintenance_observer(
-            writer.place(),
-            session,
-            status,
-            activity,
-            metrics,
-            diagnostics,
-        );
-        let mut driver = maintenance_driver([])?;
-        let mut rules = crate::rule_evaluation::Evaluators::new(writer.faculty_key()?);
-        let mut previous_snapshot = None;
-        *entered = true;
-        update(status, |s| {
-            s.node.services = if stop.borrow().is_some() {
-                ServiceState::Stopping
-            } else {
-                s.node.problem = None;
-                s.node.stop_reason = None;
-                s.node.retry_stop_reason = None;
-                s.node.cleanup_failures.clear();
-                ServiceState::Running
-            };
-            s.node.maintenance_running = true;
-            s.node.sessions_started += 1;
-        });
-        let stop_check = stop.clone();
-        let driven: Result<()> = runtime.block_on(async {
-            let stopped = session_stopping(stop.clone()); tokio::pin!(stopped);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut stopped => break,
-                    result = async {
-                        store.refresh()?;
-                        let snapshot = store.snapshot()?;
-                        if discovery_due(&snapshot, previous_snapshot.as_ref())? {
-                            metrics_targets = metrics_maintenance_targets(&snapshot, metrics_root)?;
-                            let observed = triblespace::core::collection::observed_store::ObservedStore::new(snapshot);
-                            let view = ConfigView::from_snapshot(observed.clone().into_inner(),
-                                triblespace::core::collection::Collection::open(&observed, writer.config_handle()?)?)?;
-                            // Track the exact config payloads consulted by the view as well.
-                            writer.config_facts(&observed)?;
-                            let mut next = AllAccessible::discover(&observed, writer, view.workspace_roots()?)?;
-                            let routes = view.maintenance_routes()?;
-                            {
-                                let mut tracked = triblespace::core::collection::observed_store::ObservedStore::with_tracker(
-                                    &mut store, observed.tracker());
-                                register_workspace_targets(&mut tracked, writer, &mut next, routes)?;
-                            }
-                            driver.retarget(next.maintenance.iter().copied().map(Target::Handle));
-                            retarget_rules(&mut rules, &observed, &node, status);
-                            update(status, |s| { s.maintenance_targets = next.maintenance.len(); s.warnings = next.pending.clone(); });
-                            let mut discovery = Discovery::observed(observed, writer)?;
-                            discovery.add_dependencies(view.text_dependencies());
-                            previous_snapshot = Some(discovery);
-                        }
-                        match writer {
-                            crate::node_keys::NodeWriter::Legacy(signer) => {
-                                driver.tick(&mut store, signer, &mut |event| observer(event, &metrics_targets)).await?;
-                            }
-                            crate::node_keys::NodeWriter::Keyed(keyed) => {
-                                driver
-                                    .tick_keyed(
-                                        &mut store,
-                                        keyed.signer(),
-                                        &mut |event| observer(event, &metrics_targets),
-                                    )
-                                    .await?;
-                            }
-                        }
-                        // Sample once across all roots. Count evaluation time
-                        // against the wait without reading wall time a second time.
-                        let started = tokio::time::Instant::now();
-                        let now = crate::node_metrics::now_tai_ns()?;
-                        if stop_check.borrow().is_none() {
-                            let round = rules.poll_at(&mut store, now);
-                            report_rules(&rules, round, status);
-                        }
-                        tokio::time::sleep(rules.wait_after(now, started.elapsed())).await;
-                        Ok::<(), anyhow::Error>(())
-                    } => result?,
-                }
-            }
-            Ok(())
-        });
-        drop(rules);
-        drop(driver);
-        drop(previous_snapshot);
-        session_result(driven, [(CleanupFailure::StoreCloseFailed,
-            store.flush().context("flush local maintenance handle"))], status, &node, attempt, stop.borrow().as_ref())
     };
     if let Some(mut value) = sample(session, "session", started.elapsed()) {
         value.failed = Some(u128::from(result.is_err()));
@@ -2237,7 +2106,7 @@ mod tests {
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
-            sync_enabled: true, maintenance_enabled: false }).unwrap();
+            maintenance_enabled: false }).unwrap();
         let writer = node.writer.clone();
         let crate::node_keys::NodeWriter::Keyed(active) = &writer else {
             panic!("expected switched fixture");
@@ -2287,7 +2156,7 @@ mod tests {
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
-            sync_enabled: true, maintenance_enabled: false }).unwrap();
+            maintenance_enabled: false }).unwrap();
         node.close().unwrap();
         let identity = std::env::temp_dir().join(format!("erlkonig-endpoint-{}.lock", hex::encode(signer.verifying_key().as_bytes())));
         let competing = lease(&identity).unwrap();
@@ -2338,7 +2207,7 @@ mod tests {
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
-            sync_enabled: true, maintenance_enabled: false }).unwrap();
+            maintenance_enabled: false }).unwrap();
         node.close().unwrap();
         let mode = Arc::new(AtomicUsize::new(0));
         let guard = {
@@ -2394,7 +2263,7 @@ mod tests {
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings {
-            mcp_port: 0, sync_enabled: true, maintenance_enabled: false,
+            mcp_port: 0, maintenance_enabled: false,
         }).unwrap();
         node.close().unwrap();
 
@@ -2430,7 +2299,7 @@ mod tests {
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings { mcp_port: 0,
-            sync_enabled: true, maintenance_enabled: false }).unwrap();
+            maintenance_enabled: false }).unwrap();
         node.close().unwrap();
         let pressure = Arc::new(AtomicBool::new(false));
         let samples = Arc::new(AtomicUsize::new(0));
@@ -2489,7 +2358,7 @@ mod tests {
         assert!(Runtime::start(&layout).is_err());
         pressure.store(true, Ordering::SeqCst);
         wait_for(&app, |s| s.node.services == ServiceState::Stopped);
-        // Admit a retry and a settings stop under the same node lock. The
+        // Admit a retry and a maintenance change under the same node lock. The
         // controller must use the new settings, not the old stopped task's.
         let mut node = app.node.lock().unwrap();
         pressure.store(false, Ordering::SeqCst);
@@ -2497,21 +2366,18 @@ mod tests {
         let node_store = node.as_mut().unwrap();
         let view = node_store.config().unwrap();
         let mut settings = view.settings().unwrap();
-        settings.sync_enabled = false;
+        settings.maintenance_enabled = true;
         node_store.put_settings(&view, &settings).unwrap();
         drop(node);
-        let disabled = wait_for(&app, |s| s.node.services == ServiceState::Disabled && !s.node.retry_pending);
-        assert_eq!(disabled.node.sessions_started, 2);
+        let resumed = wait_for(&app, |s| s.node.maintenance_running && !s.node.retry_pending);
+        assert!(resumed.node.sync_running);
+        assert_eq!(resumed.node.sessions_started, 3);
         app.begin_shutdown();
         assert!(app.retry_services().is_err());
         app.finish().unwrap();
         assert!(app.is_finished());
         let mut next = Runtime::start(&layout).unwrap();
-        let view = next.config().unwrap();
-        let mut settings = view.settings().unwrap();
-        settings.sync_enabled = true;
-        next.put_settings(&view, &settings).unwrap();
-        wait_for(&next, |s| s.node.services == ServiceState::Running);
+        wait_for(&next, |s| s.node.sync_running && s.node.maintenance_running);
         next.finish().unwrap();
     }
 
@@ -2614,7 +2480,7 @@ mod tests {
         let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings {
-            mcp_port: 0, sync_enabled: false, maintenance_enabled: false,
+            mcp_port: 0, maintenance_enabled: false,
         }).unwrap();
         node.close().unwrap();
         let mut runtime = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
@@ -2891,11 +2757,11 @@ mod tests {
         std::fs::create_dir(&layout.dir).unwrap();
         let signer = init::prepare(&layout.bootstrap()).unwrap();
         let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
-        for sync in [true,false] {
+        for maintain in [true,false] {
             let key = node.writer.compat_signer().unwrap();
             node.pile.commit(node.config,&key,entity! {
                 config::anchor:attrs::NODE_SETTINGS,attrs::mcp_port:0_u16,
-                attrs::sync_enabled:sync,attrs::maintenance_enabled:false,
+                attrs::maintenance_enabled:maintain,
             }).unwrap();
         }
         node.close().unwrap();
@@ -2936,7 +2802,7 @@ mod tests {
         assert!(!status.node.sync_running && !status.node.maintenance_running);
         assert_eq!(status.node.sessions_started,0);
         let saved = request("config_set_settings",json!({"observation":inspected["observation"],
-            "mcp_port":0,"sync_enabled":false,"maintenance_enabled":false}));
+            "mcp_port":0,"maintenance_enabled":false}));
         assert_eq!(saved["port_restart_required"],false);
         assert_eq!(saved["mcp_url"],url);
         assert!(request("config_inspect",json!({}))["settings_problem"].is_null());
@@ -2980,7 +2846,7 @@ mod tests {
 
     #[test]
     fn guard_cancellation_before_startup_status_keeps_its_explanation() {
-        for sync_enabled in [true, false] {
+        for maintenance_enabled in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let bootstrap = crate::config::Bootstrap::new(dir.path());
             let signer = init::prepare(&bootstrap).unwrap();
@@ -2993,7 +2859,7 @@ mod tests {
                 signer: signer.verifying_key().to_bytes(),
             };
             let settings = NodeSettings {
-                sync_enabled,
+                maintenance_enabled,
                 ..NodeSettings::default()
             };
             let status = Arc::new(Mutex::new(Status::default()));
@@ -3031,7 +2897,7 @@ mod tests {
             assert_eq!(
                 state.node.stop_reason.as_deref(),
                 Some(reason.as_str()),
-                "startup must retain the guard explanation (sync={sync_enabled})"
+                "startup must retain the guard explanation (maintenance={maintenance_enabled})"
             );
             assert!(cancel.borrow().is_some(), "startup must not undo cancellation");
             assert_eq!(activity.count(), 0, "stopped sessions never start a pass");
@@ -3052,7 +2918,6 @@ mod tests {
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings {
             mcp_port: 0,
-            sync_enabled: true,
             maintenance_enabled: true,
         })
         .unwrap();
@@ -3142,7 +3007,6 @@ mod tests {
         let view = node.config().unwrap();
         node.put_settings(&view, &NodeSettings {
             mcp_port: 0,
-            sync_enabled: true,
             maintenance_enabled: true,
         })
         .unwrap();
@@ -3353,7 +3217,6 @@ mod tests {
             &view,
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled: false,
                 maintenance_enabled: false,
             },
         )

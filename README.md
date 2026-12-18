@@ -504,9 +504,8 @@ Manual native selections outside workspace grouping remain authoritative.
 Removing a workspace withdraws routing, not grants or native sync selections.
 
 Maintenance retains its independently all-accessible policy, including local
-Config, metrics and admitted attached targets. With sync enabled, it may fetch
+Config, metrics and admitted attached targets. It may fetch
 exact missing payloads for admitted roots outside the native sync selection.
-This is not global resource gating. With sync paused, maintenance stays local-only.
 
 Share/enroll responses mean **local publication**, not multi-replica sync
 completion or payload hydration. Enrollment keeps node service settings unchanged.
@@ -520,10 +519,11 @@ publications are not a rollback transaction. A selection error leaves the
 workspace published; reinspect before retrying. Interrupted I/O may leave
 valid evidence resident. No remote-delivery or revocation receipt is implied.
 
-`config_set_settings` saves the complete typed port, sync and maintenance settings.
-The obsolete bootstrap-peer setting has been removed. Historical peer facts
-stay inert in the append-only pile; old JSON requests containing `peers` are
-unsupported, not silently accepted as no-ops. At the coordinated upgrade,
+`config_set_settings` saves the complete typed port and maintenance settings.
+The desktop node starts its peer even when older settings recorded a global
+pause. Check the selected collections before upgrading a previously paused node.
+Old sync and bootstrap-peer facts stay in the pile. Settings requests containing
+`sync_enabled` or `peers` are rejected. At the coordinated upgrade,
 refresh the client package/schema and reload the client (or upload the refreshed
 Cowork archive) before using the new settings tools.
 Port changes require an app restart; service settings apply while running.
@@ -538,8 +538,7 @@ port; if the port itself is missing or conflicting, the app uses local port
 services remain stopped until explicitly reconciled. A busy recovery port or
 damaged/unreadable store still requires local operator recovery.
 Fresh nodes enable sync of locally selected, permitted collections
-and maintenance of their supported attached collections. **Pause sync / Resume sync**
-is also available from the crown menu; it leaves maintenance settings alone.
+and maintenance of their supported attached collections.
 There is no active-workspace selector, keyring or per-workspace service mode.
 
 Native swarm-health reporting starts disabled. To enable it, call
@@ -603,9 +602,8 @@ catch-up pass cannot occupy the sync, health or telemetry loop. The sync owner
 supplies the latest discovered targets; it stops and joins the worker before
 closing the session. Maintenance does not start another endpoint: sync supplies
 missing source payloads, and local maintenance retries when its inputs change.
-With sync paused, maintenance is local-only and starts no acquisition networking.
 An explicit workspace Faculty operation may acquire exact missing payloads,
-independently of background sync and maintenance settings. Each used workspace
+independently of collection selection and maintenance settings. Each used workspace
 retains one lazy, non-serving client: resident operations start no endpoint;
 a cold read contacts the bound node first and may follow authenticated provider
 and discovery hints. It neither selects collections nor activates replication.
@@ -1003,7 +1001,7 @@ source/dependency closure, then run `python3 scripts/accept/isolated_app.py
 --root /absolute/new-fixture-directory`. This directly executes the candidate,
 never `open -n` or an installed app. The new fixture has its own HOME, client
 profiles, temporary directory and inventory-only fake CLIs; native settings are
-port 0, sync off and maintenance off before launch. It checks authenticated MCP,
+port 0 and maintenance off. The peer starts normally. Use an isolated network for this check. It checks authenticated MCP,
 explicit workspace routing, forwarding without another owner, Quit/drain and
 relaunch with the same fixture identity, then stops all fixture processes.
 It does not open credential-entry UI: invented native Save/Cancel and plaintext

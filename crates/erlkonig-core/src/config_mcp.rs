@@ -94,8 +94,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "config_set_settings",
-        description: "Save the complete typed port, sync and maintenance settings after config_inspect. Explicitly supersedes observed settings forks; never guesses a winner. Native collection selection and participant discovery are independent; no peer bootstrap setting exists. Sync/maintenance apply while running; a changed MCP port takes effect after restarting Erlkonig and refreshing client integration. Port 0 requests an ephemeral local port. No keys, tokens, arbitrary paths or collection capabilities are accepted.",
-        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"mcp_port":{"type":"integer","minimum":0,"maximum":65535},"sync_enabled":{"type":"boolean"},"maintenance_enabled":{"type":"boolean"}},"required":["observation","mcp_port","sync_enabled","maintenance_enabled"],"additionalProperties":false}"#,
+        description: "Save the complete typed port and maintenance settings after config_inspect. Explicitly supersedes observed settings forks; never guesses a winner. Native collection selection and participant discovery are independent; no peer bootstrap setting exists. Maintenance changes apply while running; a changed MCP port takes effect after restarting Erlkonig and refreshing client integration. Port 0 requests an ephemeral local port. No keys, tokens, arbitrary paths or collection capabilities are accepted.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"mcp_port":{"type":"integer","minimum":0,"maximum":65535},"maintenance_enabled":{"type":"boolean"}},"required":["observation","mcp_port","maintenance_enabled"],"additionalProperties":false}"#,
     },
 ];
 
@@ -195,7 +195,6 @@ fn telemetry_json(target: Option<&crate::sync_telemetry::Destination>) -> Value 
 struct Settings {
     observation: String,
     mcp_port: u16,
-    sync_enabled: bool,
     maintenance_enabled: bool,
 }
 
@@ -303,7 +302,7 @@ pub(crate) fn workspace_json(workspace: &Workspace) -> Value {
 }
 
 fn settings_json(value: &NodeSettings) -> Value {
-    json!({"mcp_port":value.mcp_port, "sync_enabled":value.sync_enabled,
+    json!({"mcp_port":value.mcp_port,
         "maintenance_enabled":value.maintenance_enabled})
 }
 
@@ -366,7 +365,6 @@ impl ConfigMcp {
                 )).map(|state| json!({
                     "revision":format!("{state:X}"),
                     "mcp_ports":find!(port: u16, pattern!(&facts,[{state @ attrs::mcp_port: ?port}])).collect::<Vec<_>>(),
-                    "sync_enabled":find!(value: bool, pattern!(&facts,[{state @ attrs::sync_enabled: ?value}])).collect::<Vec<_>>(),
                     "maintenance_enabled":find!(value: bool, pattern!(&facts,[{state @ attrs::maintenance_enabled: ?value}])).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>();
                 let health_reporting = match view.health_destination() {
@@ -715,7 +713,6 @@ impl ConfigMcp {
                 current(&view, &args.observation)?;
                 let value = NodeSettings {
                     mcp_port: args.mcp_port,
-                    sync_enabled: args.sync_enabled,
                     maintenance_enabled: args.maintenance_enabled,
                 };
                 let id = node.put_settings(&view, &value)?;

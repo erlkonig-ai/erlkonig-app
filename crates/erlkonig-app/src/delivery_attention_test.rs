@@ -27,7 +27,7 @@ fn terminal_codex_failure_survives_refresh_and_clears_on_owner_reopen() {
     let layout = Layout::new(&data).with_node(seed["pile"].as_str().unwrap(), seed["key"].as_str().unwrap());
     let signer = init::prepare(&layout.bootstrap()).unwrap();
     let mut node = NodeStore::open(&layout.bootstrap().pile, signer).unwrap();
-    let settings = NodeSettings { mcp_port: 0, sync_enabled: true, maintenance_enabled: false };
+    let settings = NodeSettings { mcp_port: 0, maintenance_enabled: false };
     let view = node.config().unwrap();
     node.put_settings(&view, &settings).unwrap();
     node.close().unwrap();
@@ -84,7 +84,7 @@ else:
         // Only operator-visible fields leave the scratch test, never a token,
         // grant, report, or synthetic pile.
         json!({"attention":view.attention.map(|a| a.label), "details":view.details,
-            "sync":view.sync.label, "retry":view.retry.map(|r| r.label)})
+            "retry":view.retry.map(|r| r.label)})
     };
     wait(&|| app.runtime.as_ref().unwrap().status().node.sync_running);
     let before = refresh(&mut app);

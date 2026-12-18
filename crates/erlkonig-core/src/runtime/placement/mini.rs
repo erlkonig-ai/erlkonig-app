@@ -70,6 +70,11 @@ struct Provision {
     /// Defaults to `nvfp4` (token-block-16 V^T NVFP4 SageAttention3).
     #[serde(default)]
     global_kv_format: GlobalKvFormat,
+    /// Optional bounded file-only cgroup reclaim (`<bytes> swappiness=0`) requested
+    /// on the owner's own cgroup right before CUDA pool install. Absence preserves
+    /// existing behavior; zero is invalid.
+    #[serde(default)]
+    bind_file_reclaim_bytes: Option<NonZeroU64>,
 }
 
 #[derive(Clone)]
@@ -275,6 +280,32 @@ impl Mini {
             .check(&before, true, None)
             .map_err(|why| anyhow::anyhow!("{why}"))?;
         stop.reads().check()?;
+        if let Some(reclaim_bytes) = p.bind_file_reclaim_bytes {
+            let owner = before
+                .charges
+                .first()
+                .context("missing owner cgroup for bind file reclaim")?;
+            let outcome = resource::reclaim_file_bytes(&owner.path, reclaim_bytes)?;
+            let after = resource::sample()?;
+            let file_before = owner.files.map(|f| f.file);
+            let file_after = after.charges.first().and_then(|c| c.files).map(|f| f.file);
+            eprintln!(
+                "Mini bind file reclaim: requested={reclaim_bytes} outcome={outcome:?} cgroup={} file={file_before:?}->{file_after:?} available={:?}->{:?}",
+                owner.path.display(),
+                before.available,
+                after.available,
+            );
+            ensure!(
+                after
+                    .available
+                    .is_some_and(|bytes| bytes >= p.required_available_bytes.get()),
+                "insufficient or unknown available bytes after bind file reclaim"
+            );
+            p.resource_policy
+                .check(&after, true, Some(&before))
+                .map_err(|why| anyhow::anyhow!("{why}"))?;
+            stop.reads().check()?;
+        }
         host::serve_in_process_with_host_upload_limit(
             self.options.clone(),
             self.slots(),
@@ -285,6 +316,18 @@ impl Mini {
             stop.flag(),
             ready,
         )
+    }
+}
+
+fn check_initial_token_price(prompt: usize, floor: usize, limit: usize) -> Result<()> {
+    match prompt.checked_add(floor) {
+        Some(total) if total <= limit => Ok(()),
+        Some(total) => anyhow::bail!(
+            "initial prompt plus floor exceeds operator price (prompt={prompt}, floor={floor}, total={total}, limit={limit})"
+        ),
+        None => anyhow::bail!(
+            "initial prompt plus floor exceeds operator price (prompt={prompt}, floor={floor}, total=overflow, limit={limit})"
+        ),
     }
 }
 
@@ -305,13 +348,9 @@ impl ResidentSessions for Sessions {
             "prepared release differs from the declared model"
         );
         let (prompt, floor) = admitted.initial_token_counts();
-        ensure!(
-            prompt
-                .checked_add(floor)
-                .is_some_and(|n| n <= self.mini.provision.initial_token_price_limit.get()),
-            "initial prompt plus floor exceeds operator price"
-        );
-        eprintln!("Mini initial tokens: prompt={prompt} floor={floor}");
+        let limit = self.mini.provision.initial_token_price_limit.get();
+        check_initial_token_price(prompt, floor, limit)?;
+        eprintln!("Mini initial tokens: prompt={prompt} floor={floor} limit={limit}");
         let sessions = self.owner(&stop)?;
         stop.reads().check()?;
         admitted.attach_in_process(&sessions, move || stop.flag().load(Ordering::Acquire))
@@ -382,8 +421,41 @@ mod tests {
             let parsed: Provision = serde_json::from_value(v).unwrap();
             assert_eq!(KvFormat::from(parsed.global_kv_format), expected);
         }
-        let mut bad = base;
+        let mut bad = base.clone();
         bad["global_kv_format"] = "int2".into();
         assert!(serde_json::from_value::<Provision>(bad).is_err());
+
+        assert_eq!(omitted.bind_file_reclaim_bytes, None);
+        let mut with_reclaim = base.clone();
+        with_reclaim["bind_file_reclaim_bytes"] = 25_769_803_776u64.into();
+        let parsed_reclaim: Provision = serde_json::from_value(with_reclaim).unwrap();
+        assert_eq!(
+            parsed_reclaim.bind_file_reclaim_bytes.map(NonZeroU64::get),
+            Some(25_769_803_776)
+        );
+        let mut zero_reclaim = base;
+        zero_reclaim["bind_file_reclaim_bytes"] = 0u64.into();
+        assert!(serde_json::from_value::<Provision>(zero_reclaim).is_err());
+    }
+
+    #[test]
+    fn initial_token_price_refusal_reports_prompt_floor_total_and_limit() {
+        check_initial_token_price(850_944, 1_024, 851_968).unwrap();
+
+        let err = check_initial_token_price(850_945, 1_024, 851_968)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("initial prompt plus floor exceeds operator price"));
+        assert!(err.contains("prompt=850945"));
+        assert!(err.contains("floor=1024"));
+        assert!(err.contains("total=851969"));
+        assert!(err.contains("limit=851968"));
+
+        let overflow = check_initial_token_price(usize::MAX, 1_024, 851_968)
+            .unwrap_err()
+            .to_string();
+        assert!(overflow.contains("initial prompt plus floor exceeds operator price"));
+        assert!(overflow.contains("total=overflow"));
+        assert!(overflow.contains("limit=851968"));
     }
 }

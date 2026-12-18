@@ -228,7 +228,6 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
             &key,
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled: true,
                 maintenance_enabled: true,
             },
             &identity,

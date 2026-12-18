@@ -2103,7 +2103,6 @@ fn cold_message_fixture(provider_has_foundation: bool, test_fetch_budget: bool) 
         for record in snapshot.records().unwrap() { node.pile.insert(record.unwrap()).unwrap(); }
         let view = node.config().unwrap();
         let mut settings = view.settings().unwrap();
-        settings.sync_enabled = false;
         settings.maintenance_enabled = false;
         node.put_settings(&view, &settings).unwrap();
     }
@@ -2250,7 +2249,7 @@ fn cold_message_fixture(provider_has_foundation: bool, test_fetch_budget: bool) 
     }).unwrap();
     let mut guard = f.node.lock().unwrap();
     let settings = guard.as_mut().unwrap().config().unwrap().settings().unwrap();
-    assert!(!settings.sync_enabled && !settings.maintenance_enabled);
+    assert!(!settings.maintenance_enabled);
 }
 
 #[test]

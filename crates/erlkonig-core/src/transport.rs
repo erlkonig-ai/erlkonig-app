@@ -19,6 +19,7 @@
 
 mod unix_io;
 pub mod client;
+pub mod client_cli;
 pub mod channel;
 
 use crate::{credentials, paths::Layout};

@@ -1,4 +1,4 @@
-//! CPU-only driver and scope tests shared by both service modes.
+//! CPU-only driver and maintenance scope tests.
 //! Scope invalidation uses scratch native piles for precise dependency comparison.
 
 use super::{

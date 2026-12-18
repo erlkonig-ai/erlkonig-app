@@ -49,7 +49,6 @@ fn scheduled_turns(provider: Provider, name: &str) -> Result<()> {
         &config,
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: true,
             maintenance_enabled: true,
         },
     )?;

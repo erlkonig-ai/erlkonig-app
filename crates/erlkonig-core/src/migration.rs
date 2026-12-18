@@ -74,7 +74,6 @@ impl MigrationPlan {
         if heads.is_empty() && !any_settings {
             fragment += entity! {
                 config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: defaults.mcp_port,
-                attrs::sync_enabled: defaults.sync_enabled,
                 attrs::maintenance_enabled: defaults.maintenance_enabled,
             };
             plan.settings_successors += 1;
@@ -82,13 +81,7 @@ impl MigrationPlan {
         for state in heads {
             let ports: Vec<u16> =
                 find!(port: u16, pattern!(&facts, [{state @ attrs::mcp_port: ?port}])).collect();
-            let mut sync: Vec<bool> =
-                find!(value: bool, pattern!(&facts, [{state @ attrs::sync_enabled: ?value}]))
-                    .collect();
             let mut maintain: Vec<bool> = find!(value: bool, pattern!(&facts, [{state @ attrs::maintenance_enabled: ?value}])).collect();
-            if sync.is_empty() {
-                sync.push(defaults.sync_enabled);
-            }
             if maintain.is_empty() {
                 maintain.push(defaults.maintenance_enabled);
             }
@@ -98,15 +91,13 @@ impl MigrationPlan {
                 ));
             }
             for port in ports {
-                for sync in &sync {
-                    for maintain in &maintain {
-                        fragment += entity! {
-                            config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: port,
-                            attrs::sync_enabled: *sync, attrs::maintenance_enabled: *maintain,
-                            metadata::supersedes: state,
-                        };
-                        plan.settings_successors += 1;
-                    }
+                for maintain in &maintain {
+                    fragment += entity! {
+                        config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: port,
+                        attrs::maintenance_enabled: *maintain,
+                        metadata::supersedes: state,
+                    };
+                    plan.settings_successors += 1;
                 }
             }
         }
