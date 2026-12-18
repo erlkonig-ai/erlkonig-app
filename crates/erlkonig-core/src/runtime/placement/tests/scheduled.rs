@@ -311,3 +311,140 @@ exit 63
     restarted.finish()?;
     Ok(())
 }
+
+#[test]
+fn scheduled_occurrence_rule_fires_with_auto_provider_through_real_node_clock() -> Result<()> {
+    use faculties::quota::{operations::Quota, Observation};
+    use faculties::rules::schedule::{self, Cadence, ScheduleSpec};
+    use faculties::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
+
+    let dir = tempfile::tempdir()?;
+    let mut fixture = hosted_live_scratch(dir.path())?;
+    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let config = node.config()?;
+    node.put_settings(
+        &config,
+        &NodeSettings {
+            mcp_port: 0,
+            maintenance_enabled: true,
+        },
+    )?;
+    for role in ["orient-receipts", "rules", "quota"] {
+        let view = node.config()?;
+        let mut ws = view.workspace(fixture.provision.workspace)?.unwrap();
+        let staging = node.add_private_role(&mut ws, role)?;
+        fixture.provision.workspace = node.publish_workspace(&view, &ws, staging)?;
+    }
+    node.close()?;
+
+    let script = dir.path().join("bin/fake-claude");
+    fixture.provision.launch.codex = script.clone();
+    fixture.provision.launch.codex_auth.clear();
+    std::fs::write(
+        &script,
+        r#"#!/bin/bash
+set -eu
+d=$(dirname "$0")
+while [[ $# -gt 0 && "$1" != --session-id ]]; do shift; done
+session="$2"
+cat > "$d/last-wake"
+echo started >> "$d/starts"
+n=$(wc -l < "$d/starts" | tr -d '[:space:]')
+folder="$HOME/.claude/projects/scratch"
+mkdir -p "$folder"
+cat > "$folder/$session.jsonl" <<EOF
+{"type":"user","sessionId":"$session","uuid":"u$n","parentUuid":null,"timestamp":"2026-12-18T00:00:01Z","message":{"role":"user","content":"run scheduled turn"}}
+{"type":"assistant","sessionId":"$session","uuid":"a$n","parentUuid":"u$n","timestamp":"2026-12-18T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}
+EOF
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
+"#,
+    )?;
+
+    let mut runtime = fixture.start()?;
+    let storage = fixture.provision.open(&runtime.node, runtime.binding())?;
+    let publisher = fixture
+        .provision
+        .spawn(storage.clone(), fixture.provision.launch.clone());
+
+    // Record fresh quota headroom (Claude 80% left, Codex 10% left) so provider="auto" resolves to Claude.
+    let now_s = faculties::clock::now()?.to_unix_seconds().floor() as i64;
+    let quota_fac = Quota::with_storage(storage.clone());
+    quota_fac.record(Observation {
+        provider: PROVIDER_CLAUDE,
+        account: "sched-claude".into(),
+        window_secs: 604_800,
+        bucket: None,
+        used_percent: 20.0,
+        resets_at: now_s + 3_600,
+        observed_at: now_s,
+        host: "test".into(),
+    })?;
+    quota_fac.record(Observation {
+        provider: PROVIDER_CODEX,
+        account: "sched-codex".into(),
+        window_secs: 604_800,
+        bucket: None,
+        used_percent: 90.0,
+        resets_at: now_s + 3_600,
+        observed_at: now_s,
+        host: "test".into(),
+    })?;
+
+    let brief = format!("Scheduled clock-driven turn. {}", dir.path().display());
+    let name = faculties::spawn::name_for(faculties::spawn::text_handle(&brief));
+    let host = fixture.signer.verifying_key().to_inline();
+    schedule::install(
+        &storage,
+        &ScheduleSpec {
+            key: "clock-auto".into(),
+            cadence: Cadence::Every { seconds: 2 },
+            host,
+            spawner: PUBLISHER.into(),
+            name: None,
+            brief: Some(brief),
+            provider: Provider::Auto,
+            effort: Some("medium".into()),
+            relative_workdir: Some("scratch/clock-auto".into()),
+            scheduled: true,
+            reason: Some("clock-driven scheduled test".into()),
+        },
+    )?;
+
+    let listed = schedule::list(&storage, faculties::clock::now()?)?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].provider, Provider::Auto);
+    let zooid = listed[0].zooid;
+
+    // Wait for two real clock-driven scheduled runs to complete.
+    let finished_two = observed(|| {
+        let Ok(view) = publisher.show(&name) else {
+            return Ok(None);
+        };
+        let done: Vec<_> = view
+            .runs
+            .iter()
+            .filter(|r| r.ended() && r.exit_code == vec![0] && !r.archive_imported.is_empty())
+            .collect();
+        Ok((done.len() >= 2).then_some(view))
+    })?;
+    assert!(finished_two.runs.len() >= 2);
+    assert!(finished_two
+        .runs
+        .iter()
+        .all(|r| r.provider == vec!["claude".to_owned()]));
+    let occs_before_disable = publisher.occurrences(zooid)?.len();
+    assert!(occs_before_disable >= 2);
+
+    // Disable the schedule and verify no further occurrences are submitted.
+    assert!(schedule::disable(&storage, host, "clock-auto")?);
+    assert!(schedule::list(&storage, faculties::clock::now()?)?.is_empty());
+    let settled_occs = publisher.occurrences(zooid)?.len();
+    thread::sleep(Duration::from_secs(4));
+    assert_eq!(publisher.occurrences(zooid)?.len(), settled_occs);
+
+    drop(quota_fac);
+    drop(publisher);
+    drop(storage);
+    runtime.finish()?;
+    Ok(())
+}
