@@ -36,6 +36,7 @@ def OP_ROLE_PRESENT           : UInt32 := 13
 def OP_ARG_GET                : UInt32 := 14
 def OP_EMIT_NOTE              : UInt32 := 15
 def OP_LEAF_PATTERN_SATISFIED : UInt32 := 16
+def OP_ARG_KEYS               : UInt32 := 17
 
 -- ============================================================================
 -- Binary Packing Helpers (Fixed-Width LE, Zero JSON, Zero Hex)
@@ -547,5 +548,140 @@ def argStrList (key : String) : IO (List String) := do
     pure out
   else
     throw (IO.userError s!"argument '{key}' must be an array of strings")
+
+def argKeys : IO (List String) := do
+  let resp ← hostOp OP_ARG_KEYS ByteArray.empty
+  if resp.size < 4 then
+    pure []
+  else
+    let cnt := readU32LE resp 0
+    let mut off := 4
+    let mut out : List String := []
+    for _ in [0:cnt] do
+      let slen := readU32LE resp off
+      off := off + 4
+      let payload := sliceBytes resp off slen
+      off := off + slen
+      match String.fromUTF8? payload with
+      | some s => out := out ++ [s]
+      | none => throw (IO.userError "argument key is not valid UTF-8")
+    pure out
+
+def checkAllowedArgs (allowed : List String) : IO Unit := do
+  let keys ← argKeys
+  for k in keys do
+    if !allowed.any (· == k) then
+      throw (IO.userError s!"unknown field `{k}`")
+
+/-- True iff `raw32` is a 32-byte `GenId` (upper 16 bytes all zero, lower 16 non-zero). -/
+def decodeGenId16? (raw32 : ByteArray) : Option ByteArray := Id.run do
+  if raw32.size != 32 then
+    return none
+  for i in [0:16] do
+    if raw32.get! i != 0 then
+      return none
+  let mut anyNonZero := false
+  for i in [16:32] do
+    if raw32.get! i != 0 then
+      anyNonZero := true
+  if anyNonZero then
+    return some (sliceBytes raw32 16 16)
+  else
+    return none
+
+def encodeBool32 (flag : Bool) : ByteArray := Id.run do
+  let fill : UInt8 := if flag then 0xFF else 0x00
+  let mut out := newBuffer 32
+  for _ in [0:32] do
+    out := out.push fill
+  pure out
+
+def decodeBool32? (raw32 : ByteArray) : Option Bool := Id.run do
+  if raw32.size != 32 then
+    return none
+  let mut allZero := true
+  let mut allFF := true
+  for i in [0:32] do
+    let b := raw32.get! i
+    if b != 0x00 then allZero := false
+    if b != 0xFF then allFF := false
+  if allZero then return some false
+  if allFF then return some true
+  return none
+
+/-- Unsigned 16-byte big-endian comparison (`raw[aOff..aOff+16] <= raw[bOff..bOff+16]`). -/
+private def slice16Le (raw : ByteArray) (aOff bOff : Nat) : Bool := Id.run do
+  for i in [0:16] do
+    let a := (raw.get! (aOff + i)).toNat
+    let b := (raw.get! (bOff + i)).toNat
+    if a < b then return true
+    if a > b then return false
+  return true
+
+/-- Check whether `raw32` is a valid `NsTAIInterval` (`lower <= upper` in offset-BE). -/
+def isValidTaiInterval32 (raw32 : ByteArray) : Bool :=
+  raw32.size == 32 && slice16Le raw32 0 16
+
+/-- Check whether `raw32` is a point `NsTAIInterval` (`lower == upper`). -/
+def isPointTaiInterval32 (raw32 : ByteArray) : Bool := Id.run do
+  if raw32.size != 32 then
+    return false
+  for i in [0:16] do
+    if raw32.get! i != raw32.get! (16 + i) then
+      return false
+  return true
+
+/-- Decode offset-BE signed 128-bit TAI nanoseconds from `raw32[0..16]` (`NsTAIInterval` lower bound). -/
+def taiOrderedLowerNs (raw32 : ByteArray) : Int := Id.run do
+  if raw32.size < 16 then
+    return 0
+  let mut acc : Nat := 0
+  for i in [0:16] do
+    acc := acc * 256 + (raw32.get! i).toNat
+  (acc : Int) - ((Nat.pow 2 127 : Nat) : Int)
+
+private def padZeroNat (width n : Nat) : String :=
+  let s := toString n
+  if s.length >= width then s
+  else charsToStr (List.replicate (width - s.length) '0') ++ s
+
+private def civilFromUnixDays (z0 : Int) : Int × Nat × Nat :=
+  let z := z0 + 719468
+  let era := Int.ediv z 146097
+  let doe := (z - era * 146097).toNat
+  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y := Int.ofNat yoe + era * 400
+  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp := (5 * doy + 2) / 153
+  let d := doy - (153 * mp + 2) / 5 + 1
+  let m := if mp < 10 then mp + 3 else mp - 9
+  let year := if m <= 2 then y + 1 else y
+  (year, m, d)
+
+/-- Format TAI nanoseconds since 1900-01-01T00:00:00 TAI identically to `hifitime::Epoch` Display. -/
+def formatTaiNanos (nanos : Int) : String :=
+  let nsPerDay : Int := 86400000000000
+  let days1900 := Int.ediv nanos nsPerDay
+  let remNs := (Int.emod nanos nsPerDay).toNat
+  let unixDays := days1900 - 25567
+  let (year, month, day) := civilFromUnixDays unixDays
+  let secs := remNs / 1000000000
+  let subNs := remNs % 1000000000
+  let hour := secs / 3600
+  let minute := (secs % 3600) / 60
+  let second := secs % 60
+  let yearStr :=
+    if year < 0 then "-" ++ padZeroNat 4 (-year).toNat
+    else padZeroNat 4 year.toNat
+  let fracStr :=
+    if subNs == 0 then ""
+    else "." ++ padZeroNat 9 subNs
+  s!"{yearStr}-{padZeroNat 2 month}-{padZeroNat 2 day}T{padZeroNat 2 hour}:{padZeroNat 2 minute}:{padZeroNat 2 second}{fracStr} TAI"
+
+def formatTaiInterval32? (raw32 : ByteArray) : Option String :=
+  if isValidTaiInterval32 raw32 then
+    some (formatTaiNanos (taiOrderedLowerNs raw32))
+  else
+    none
 
 end AtreidesHost

@@ -63,6 +63,7 @@ pub const OP_ROLE_PRESENT: u32 = 13;
 pub const OP_ARG_GET: u32 = 14;
 pub const OP_EMIT_NOTE: u32 = 15;
 pub const OP_LEAF_PATTERN_SATISFIED: u32 = 16;
+pub const OP_ARG_KEYS: u32 = 17;
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
@@ -712,6 +713,15 @@ pub(super) fn invoke_host_bytes(
                     .map_err(|_| "OP_EMIT_NOTE payload must be valid UTF-8".to_owned())?;
                 notes.push(note.to_owned());
                 Ok(Vec::new())
+            }
+            OP_ARG_KEYS => {
+                let mut out = Vec::new();
+                out.extend_from_slice(&(args_map.len() as u32).to_le_bytes());
+                for k in args_map.keys() {
+                    out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                    out.extend_from_slice(k.as_bytes());
+                }
+                Ok(out)
             }
             other => Err(format!("unknown ABI v2 host op {other}")),
         })
