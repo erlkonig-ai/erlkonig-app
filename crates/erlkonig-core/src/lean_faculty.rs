@@ -35,6 +35,7 @@ use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -70,7 +71,10 @@ type CallFn =
 type FreeFn = unsafe extern "C" fn(*mut u8);
 
 static RUNTIME_INIT_LOCK: Mutex<bool> = Mutex::new(false);
+#[cfg(target_os = "macos")]
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static PINNED_LINUX_MEMFDS: Mutex<Vec<File>> = Mutex::new(Vec::new());
 
 struct LeanThreadGuard {
     finalize: Option<ThreadVoidFn>,
@@ -543,7 +547,7 @@ fn generate_abi_trampoline_c(
     c.push_str("#include <stdint.h>\n");
     c.push_str("#include <stdlib.h>\n");
     c.push_str("#include <string.h>\n\n");
-    c.push_str("extern void lean_initialize_runtime_module(void);\n");
+    c.push_str("extern void lean_initialize(void);\n");
     c.push_str("extern void lean_initialize_thread(void);\n");
     c.push_str("extern void lean_finalize_thread(void);\n");
     if init_takes_world {
@@ -570,7 +574,7 @@ fn generate_abi_trampoline_c(
     );
     c.push_str("LEAN_EXPORT int32_t erlkonig_faculty_init(int32_t init_runtime) {\n");
     c.push_str("    if (init_runtime) {\n");
-    c.push_str("        lean_initialize_runtime_module();\n");
+    c.push_str("        lean_initialize();\n");
     c.push_str("    }\n");
     if init_takes_world {
         c.push_str(&format!(
@@ -580,13 +584,11 @@ fn generate_abi_trampoline_c(
         c.push_str(&format!("    lean_object* res = {init_sym}(1);\n"));
     }
     c.push_str("    if (lean_io_result_is_error(res)) {\n");
+    c.push_str("        lean_io_result_show_error(res);\n");
     c.push_str("        lean_dec_ref(res);\n");
     c.push_str("        return 1;\n");
     c.push_str("    }\n");
     c.push_str("    lean_dec_ref(res);\n");
-    c.push_str("    if (init_runtime) {\n");
-    c.push_str("        lean_io_mark_end_initialization();\n");
-    c.push_str("    }\n");
     c.push_str("    return 0;\n");
     c.push_str("}\n\n");
 
@@ -829,6 +831,11 @@ pub fn compile_verified_sources(
 
 struct StagedArtifact {
     dlopen_path: CString,
+    #[cfg(target_os = "linux")]
+    fd: Option<File>,
+    #[cfg(target_os = "linux")]
+    raw_fd: std::os::fd::RawFd,
+    #[cfg(target_os = "macos")]
     fd: File,
     #[cfg(target_os = "macos")]
     staged_path: PathBuf,
@@ -886,11 +893,13 @@ fn stage_immutable_artifact(
         });
     }
 
-    let dlopen_path = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    let raw_fd = file.as_raw_fd();
+    let dlopen_path = CString::new(format!("/proc/self/fd/{raw_fd}"))
         .map_err(|e| LeanFacultyError::ImmutableStageFailed(e.to_string()))?;
     Ok(StagedArtifact {
         dlopen_path,
-        fd: file,
+        fd: Some(file),
+        raw_fd,
     })
 }
 
@@ -1094,6 +1103,10 @@ impl LoadedLeanFaculty {
             });
         }
         let artifact_blake3 = *blake3::hash(artifact_bytes).as_bytes();
+        #[cfg(target_os = "linux")]
+        let mut staged =
+            stage_immutable_artifact(build_inputs, expected_artifact_resource, artifact_bytes)?;
+        #[cfg(not(target_os = "linux"))]
         let staged =
             stage_immutable_artifact(build_inputs, expected_artifact_resource, artifact_bytes)?;
 
@@ -1105,6 +1118,20 @@ impl LoadedLeanFaculty {
         };
         if handle.is_null() {
             return Err(LeanFacultyError::DlopenFailed(dlerror_string()));
+        }
+
+        // On Linux, `dlclose` is intentionally omitted, so glibc retains the
+        // loaded `link_map` with `l_name = "/proc/self/fd/<fd>"` for the
+        // lifetime of the process. Keep the sealed memfd open for the same
+        // lifetime so the kernel never reassigns `<fd>` to a later memfd (which
+        // would cause glibc's `dlopen` to match `l_name` and silently return
+        // the previously loaded revision's handle).
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = staged.fd.take() {
+            PINNED_LINUX_MEMFDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(fd);
         }
 
         let abi_version_fn: AbiVersionFn =
@@ -1130,6 +1157,12 @@ impl LoadedLeanFaculty {
             let mut runtime_initialized =
                 RUNTIME_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let init_runtime = if *runtime_initialized { 0 } else { 1 };
+            if init_runtime == 0 {
+                // Any OS thread other than the one initializing the Lean runtime
+                // must initialize its thread-local Lean heap before running
+                // `initialize_<Mod>`, which allocates Lean objects.
+                ensure_lean_thread(thread_init, thread_finalize);
+            }
             let rc = unsafe { init_fn(init_runtime) };
             if rc != 0 {
                 return Err(LeanFacultyError::ModuleInitFailed(rc));
@@ -1166,6 +1199,11 @@ impl LoadedLeanFaculty {
     #[cfg(target_os = "macos")]
     pub fn staged_path(&self) -> &Path {
         &self._staged.staged_path
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn staged_fd(&self) -> std::os::fd::RawFd {
+        self._staged.raw_fd
     }
 
     /// Invoke an exported `String -> String` Lean function.
@@ -1637,6 +1675,27 @@ end GoalsOrder
             );
         }
 
+        // On Linux, verify the staged memfd carries all four seals and rejects writes with EPERM.
+        #[cfg(target_os = "linux")]
+        {
+            let fd = rev_a.staged_fd();
+            let expected_seals =
+                libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+            let actual_seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+            assert!(
+                actual_seals >= 0 && (actual_seals & expected_seals) == expected_seals,
+                "staged Linux memfd missing expected seals: got {actual_seals:#x}, expected {expected_seals:#x}"
+            );
+            let byte = [0u8; 1];
+            let wr = unsafe { libc::write(fd, byte.as_ptr().cast::<c_void>(), byte.len()) };
+            assert_eq!(wr, -1, "write to sealed Linux memfd must fail");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EPERM),
+                "write to sealed Linux memfd must fail with EPERM"
+            );
+        }
+
         let json_a = rev_a
             .call_json("erlkonig_order_json", &serde_json::json!({"ws": "A"}))
             .expect("call_json Rev A");
@@ -1866,20 +1925,54 @@ end GoalsOrder
             j.join().expect("worker thread must succeed");
         }
 
+        // Drop Rev A and load Rev C again on a freshly spawned OS thread:
+        // - verifies non-initial OS threads initialize Lean's thread-local heap
+        //   before running `initialize_<Mod>` (no SIGSEGV across threads);
+        // - on Linux, verifies dropping Rev A does not let the kernel reuse
+        //   Rev A's memfd fd number and trick glibc `dlopen("/proc/self/fd/N")`
+        //   into silently returning Rev A's stale handle.
+        #[cfg(target_os = "linux")]
+        let fd_a = rev_a.staged_fd();
         #[cfg(target_os = "macos")]
-        {
-            let path_a = rev_a.staged_path().to_path_buf();
-            let path_c = rev_c.staged_path().to_path_buf();
-            drop(rev_a);
-            drop(rev_c);
-            assert!(
-                !path_a.exists(),
-                "Drop must clear UF_IMMUTABLE and remove staged Rev A dylib"
+        let path_a = rev_a.staged_path().to_path_buf();
+        #[cfg(target_os = "macos")]
+        let path_c = rev_c.staged_path().to_path_buf();
+
+        drop(rev_a);
+        #[cfg(target_os = "macos")]
+        assert!(
+            !path_a.exists(),
+            "Drop must clear UF_IMMUTABLE and remove staged Rev A dylib"
+        );
+
+        let art_c_bytes = art_c.bytes.clone();
+        let art_c_res = art_c.artifact_resource;
+        let rev_c_fresh_thread = std::thread::spawn(move || {
+            let loaded =
+                LoadedLeanFaculty::load_verified_bytes(inputs_c, art_c_res, &art_c_bytes)
+                    .expect("load Rev C on fresh OS thread after dropping Rev A must succeed");
+            #[cfg(target_os = "linux")]
+            assert_ne!(
+                loaded.staged_fd(),
+                fd_a,
+                "pinned Linux memfd must prevent fd reuse after dropping Rev A"
             );
-            assert!(
-                !path_c.exists(),
-                "Drop must clear UF_IMMUTABLE and remove staged Rev C dylib"
-            );
-        }
+            let jc = loaded
+                .call_json("erlkonig_order_json", &serde_json::json!({"fresh": true}))
+                .expect("call_json on fresh-thread Rev C");
+            assert_eq!(jc["mode"], "desc");
+            assert_eq!(jc["order"], serde_json::json!([30, 20, 10]));
+            loaded
+        })
+        .join()
+        .expect("fresh-thread load + call must succeed");
+
+        drop(rev_c);
+        drop(rev_c_fresh_thread);
+        #[cfg(target_os = "macos")]
+        assert!(
+            !path_c.exists(),
+            "Drop must clear UF_IMMUTABLE and remove staged Rev C dylib"
+        );
     }
 }
