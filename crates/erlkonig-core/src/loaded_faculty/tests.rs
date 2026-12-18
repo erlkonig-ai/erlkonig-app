@@ -1435,3 +1435,15 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         "{refused_conflict}"
     );
 }
+
+#[test]
+fn lean_output_resolves_only_explicit_alias_parts() {
+    let aliases = BTreeMap::from([("goal".to_owned(), GOALS_SCOPE)]);
+    let mixed = json!(["$goal and $goals: ", {"alias": "goal"}, "."]);
+    assert_eq!(
+        render_lean_text(&mixed, &aliases).unwrap(),
+        format!("$goal and $goals: {GOALS_SCOPE:x}.")
+    );
+    assert!(render_lean_text(&json!([{"alias": "missing"}]), &aliases).is_err());
+    assert!(render_lean_text(&json!([{"alias": "goal", "other": 1}]), &aliases).is_err());
+}

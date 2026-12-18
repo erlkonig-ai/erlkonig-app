@@ -67,8 +67,12 @@ pub mod schema {
         /// Plain JSON object input schema for the tool's own arguments (before
         /// `WorkspaceDispatch` wraps the reserved `workspace` field).
         "767BEE9C6B99EE179C47F53F68635766" as pub input_schema: inlineencodings::Handle<blobencodings::UTF8String>;
-        /// Collection role scope ID required from the calling workspace (0..N).
+        /// Collection role scope ID required from the calling workspace for READ (0..N).
         "275C108A0963235DFAF79C7D110CD429" as pub required_role: inlineencodings::GenId;
+        /// Collection role scope ID required from the calling workspace for WRITE (0..N).
+        /// Kept distinct from `required_role` so read-only tools cannot commit even when
+        /// the host holds WRITE capability on the underlying collection.
+        "CDE21F2C9BBF279DE4F62A1D32605A21" as pub write_role: inlineencodings::GenId;
         /// Entry symbol / handler identifier within the loaded module.
         "6D4173AC88D94C003549510B86EA6A68" as pub entry_symbol: inlineencodings::Handle<blobencodings::UTF8String>;
         /// Optional content-addressed source blob handle (e.g. Lean 4 source, "view source").
@@ -96,6 +100,10 @@ pub struct HostSelectionPin {
     pub selection_collection: CollectionHandle,
     pub build_input_digest: Option<String>,
     pub artifact_digest: Option<String>,
+    /// Explicit writable roles authorized by the host-trusted selection.
+    /// Open-world `write_role` annotations on a shared revision cannot grant
+    /// write access unless also present here.
+    pub allowed_write_roles: BTreeSet<Id>,
 }
 
 /// One immutable faculty tool revision observed in a workspace's routed
@@ -108,6 +116,7 @@ pub struct FacultyToolRevision {
     pub description: String,
     pub input_schema: String,
     pub required_roles: Vec<Id>,
+    pub write_roles: Vec<Id>,
     pub entry_symbol: String,
     pub source_blob: Option<BlobDigest>,
     pub artifact_blob: Option<BlobDigest>,
@@ -124,6 +133,7 @@ pub struct FacultyToolRevision {
 pub struct ScopedWorkspaceHost {
     workspace_id: Id,
     allowed_roles: BTreeSet<Id>,
+    allowed_write_roles: BTreeSet<Id>,
     scoped_storage: Storage,
 }
 
@@ -134,6 +144,10 @@ impl ScopedWorkspaceHost {
 
     pub fn allowed_roles(&self) -> &BTreeSet<Id> {
         &self.allowed_roles
+    }
+
+    pub fn allowed_write_roles(&self) -> &BTreeSet<Id> {
+        &self.allowed_write_roles
     }
 
     /// Return a `Storage` restricted strictly to one declared role in the
@@ -200,6 +214,45 @@ impl ScopedWorkspaceHost {
             Ok((facts, utf8_blobs))
         })
     }
+
+    /// Commit a fragment atomically to one declared writable role in the calling
+    /// workspace. Refuses any role not explicitly listed in `write_roles`.
+    pub fn commit_role_fragment(&self, role: Id, fragment: Fragment) -> Result<()> {
+        if !self.allowed_write_roles.contains(&role) {
+            bail!(
+                "loaded faculty attempted to write undeclared write_role {:X} in workspace {:X}",
+                role,
+                self.workspace_id
+            );
+        }
+        let handle = self
+            .scoped_storage
+            .collection_routes()
+            .and_then(|routes| routes.get(&role).copied())
+            .with_context(|| {
+                format!(
+                    "write role {:X} is not configured in workspace {:X}",
+                    role, self.workspace_id
+                )
+            })?;
+        let mut routes = BTreeMap::new();
+        routes.insert(role, handle);
+        let storage = self.scoped_storage.clone().with_collections(routes);
+        storage.with_store(|store, signer, runtime| {
+            let collection =
+                storage.open_collection_write(store, role, signer.verifying_key(), runtime)?;
+            store
+                .commit(collection, signer, fragment)
+                .map_err(|error| anyhow!("commit loaded faculty fragment: {error:?}"))?;
+            runtime.block_on(faculties::storage::ensure_downstream(
+                store, collection, signer,
+            ))?;
+            store
+                .flush()
+                .map_err(|error| anyhow!("flush loaded faculty fragment: {error:?}"))?;
+            Ok(())
+        })
+    }
 }
 
 /// One loaded, pinned revision handler. Cloned as an `Arc` before invocation so
@@ -223,7 +276,7 @@ pub trait LoadedFacultyRuntime: Send + Sync {
     ) -> Result<Arc<dyn LoadedToolHandler>>;
 }
 
-/// Author one versioned faculty tool revision into `collection`.
+/// Author one versioned read-only faculty tool revision into `collection`.
 #[allow(clippy::too_many_arguments)]
 pub fn publish_tool_revision(
     storage: &Storage,
@@ -232,6 +285,41 @@ pub fn publish_tool_revision(
     description: &str,
     input_schema: &str,
     required_roles: &[Id],
+    entry_symbol: &str,
+    source_bytes: Option<&[u8]>,
+    artifact_bytes: Option<&[u8]>,
+    build_input_digest: Option<&str>,
+    artifact_digest: Option<&str>,
+    supersedes: &[Id],
+) -> Result<Id> {
+    publish_tool_revision_with_writes(
+        storage,
+        collection,
+        tool_name,
+        description,
+        input_schema,
+        required_roles,
+        &[],
+        entry_symbol,
+        source_bytes,
+        artifact_bytes,
+        build_input_digest,
+        artifact_digest,
+        supersedes,
+    )
+}
+
+/// Author one versioned faculty tool revision into `collection` with explicit
+/// `required_roles` (READ) and `write_roles` (WRITE).
+#[allow(clippy::too_many_arguments)]
+pub fn publish_tool_revision_with_writes(
+    storage: &Storage,
+    collection: Collection<blobencodings::SimpleArchive>,
+    tool_name: &str,
+    description: &str,
+    input_schema: &str,
+    required_roles: &[Id],
+    write_roles: &[Id],
     entry_symbol: &str,
     source_bytes: Option<&[u8]>,
     artifact_bytes: Option<&[u8]>,
@@ -249,6 +337,7 @@ pub fn publish_tool_revision(
             schema::input_schema: input_schema,
             schema::entry_symbol: entry_symbol,
             schema::required_role*: required_roles.iter().copied(),
+            schema::write_role*: write_roles.iter().copied(),
             schema::enabled: true,
             metadata::supersedes*: supersedes.iter().copied(),
         };
@@ -299,6 +388,7 @@ pub fn select_workspace_tool(
         selected_revision,
         None,
         None,
+        &[],
         supersedes,
     )
 }
@@ -308,6 +398,9 @@ pub fn select_workspace_tool(
 /// host-trusted `selection_collection`. Required for loading native artifacts
 /// from a shared/third-party [`FACULTY_SCOPE_ID`] collection so open-world
 /// annotations on `revision_id` can never swap executed bytes.
+///
+/// Defaults to read-only (`allowed_write_roles = []`); use
+/// [`select_workspace_tool_pinned_with_writes`] to authorize writes.
 pub fn select_workspace_tool_pinned(
     storage: &Storage,
     selection_collection: Collection<blobencodings::SimpleArchive>,
@@ -317,6 +410,32 @@ pub fn select_workspace_tool_pinned(
     artifact_digest: &str,
     supersedes: &[Id],
 ) -> Result<Id> {
+    select_workspace_tool_pinned_with_writes(
+        storage,
+        selection_collection,
+        tool_name,
+        selected_revision,
+        build_input_digest,
+        artifact_digest,
+        &[],
+        supersedes,
+    )
+}
+
+/// Author one per-workspace tool selection observation pinning exact
+/// `(build_input_digest, artifact_digest)` AND explicit host-authorized
+/// `allowed_write_roles`.
+#[allow(clippy::too_many_arguments)]
+pub fn select_workspace_tool_pinned_with_writes(
+    storage: &Storage,
+    selection_collection: Collection<blobencodings::SimpleArchive>,
+    tool_name: &str,
+    selected_revision: Id,
+    build_input_digest: &str,
+    artifact_digest: &str,
+    allowed_write_roles: &[Id],
+    supersedes: &[Id],
+) -> Result<Id> {
     select_workspace_tool_with_pin(
         storage,
         selection_collection,
@@ -324,10 +443,12 @@ pub fn select_workspace_tool_pinned(
         Some(selected_revision),
         Some(build_input_digest),
         Some(artifact_digest),
+        allowed_write_roles,
         supersedes,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_workspace_tool_with_pin(
     storage: &Storage,
     selection_collection: Collection<blobencodings::SimpleArchive>,
@@ -335,6 +456,7 @@ fn select_workspace_tool_with_pin(
     selected_revision: Option<Id>,
     build_input_digest: Option<&str>,
     artifact_digest: Option<&str>,
+    allowed_write_roles: &[Id],
     supersedes: &[Id],
 ) -> Result<Id> {
     let sel_id = genid();
@@ -344,6 +466,7 @@ fn select_workspace_tool_with_pin(
             metadata::tag: TOOL_SELECTION_TAG,
             schema::tool_name: tool_name,
             schema::enabled: selected_revision.is_some(),
+            schema::write_role*: allowed_write_roles.iter().copied(),
             metadata::supersedes*: supersedes.iter().copied(),
         };
         if let Some(rev) = selected_revision {
@@ -436,7 +559,8 @@ fn parse_revision<R: BlobStoreGet>(
         ),
         rev_id,
         "tool_name",
-    )? else {
+    )?
+    else {
         return Ok(None);
     };
     let description = unique_text_field(
@@ -477,6 +601,14 @@ fn parse_revision<R: BlobStoreGet>(
     .collect();
     required_roles.sort();
     required_roles.dedup();
+
+    let mut write_roles: Vec<Id> = find!(
+        r: Id,
+        pattern!(facts, [{ rev_id @ schema::write_role: ?r }])
+    )
+    .collect();
+    write_roles.sort();
+    write_roles.dedup();
 
     let source_blob = unique_blob_field(
         find!(
@@ -520,6 +652,7 @@ fn parse_revision<R: BlobStoreGet>(
         description,
         input_schema,
         required_roles,
+        write_roles,
         entry_symbol,
         source_blob,
         artifact_blob,
@@ -632,10 +765,16 @@ pub fn active_workspace_tools(storage: &Storage) -> Result<BTreeMap<String, Facu
                     sel_id,
                     "selection.artifact_digest",
                 )?;
+                let allowed_write_roles: BTreeSet<Id> = find!(
+                    role: Id,
+                    pattern!(&sel_facts, [{ sel_id @ schema::write_role: ?role }])
+                )
+                .collect();
                 let pin = HostSelectionPin {
                     selection_collection: sel_collection_handle,
                     build_input_digest: pinned_build_inputs,
                     artifact_digest: pinned_artifact,
+                    allowed_write_roles,
                 };
                 let rev = parse_revision(&snapshot, &def_facts, faculty_handle, rev_id, Some(pin))?
                     .with_context(|| {
@@ -700,6 +839,7 @@ pub fn prepare_scoped_host(
     revision: &FacultyToolRevision,
 ) -> Result<ScopedWorkspaceHost> {
     let mut allowed_roles = BTreeSet::new();
+    let mut allowed_write_roles = BTreeSet::new();
     let mut scoped_routes = BTreeMap::new();
     for &role in &revision.required_roles {
         let handle = workspace_storage
@@ -720,10 +860,37 @@ pub fn prepare_scoped_host(
         allowed_roles.insert(role);
         scoped_routes.insert(role, handle);
     }
+    for &role in &revision.write_roles {
+        if let Some(pin) = &revision.pinned_selection
+            && !pin.allowed_write_roles.contains(&role)
+        {
+            // Host-trusted selection did not authorize writes to this role;
+            // open-world annotations on a shared revision cannot escalate it.
+            continue;
+        }
+        let handle = workspace_storage
+            .collection_routes()
+            .and_then(|routes| routes.get(&role).copied())
+            .ok_or_else(|| {
+                mcp::invalid_arguments(format!(
+                    "workspace {:X} does not configure writable collection role {:X} for tool {:?}",
+                    workspace_id, role, revision.tool_name
+                ))
+            })?;
+        // Verify WRITE admission in the calling workspace before handing off.
+        workspace_storage.with_store(|store, signer, runtime| {
+            workspace_storage
+                .open_collection_write(store, role, signer.verifying_key(), runtime)
+                .map(|_| ())
+        })?;
+        allowed_write_roles.insert(role);
+        scoped_routes.insert(role, handle);
+    }
     let scoped_storage = workspace_storage.clone().with_collections(scoped_routes);
     Ok(ScopedWorkspaceHost {
         workspace_id,
         allowed_roles,
+        allowed_write_roles,
         scoped_storage,
     })
 }
@@ -986,8 +1153,11 @@ impl LoadedToolHandler for LeanToolHandler {
             );
         }
 
+        let now_tai =
+            faculties::clock::point_now().context("read TAI clock for Lean faculty envelope")?;
         let envelope = serde_json::json!({
             "workspace": format!("{:x}", host.workspace_id()),
+            "now_tai_interval": hex::encode(now_tai.raw),
             "arguments": args_value,
             "roles": serde_json::Value::Object(roles_map),
         });
@@ -1005,15 +1175,26 @@ impl LoadedToolHandler for LeanToolHandler {
             if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
                 bail!("{err}");
             }
-            if let Some(notes) = value.get("notes").and_then(|v| v.as_array()) {
-                for note in notes {
-                    if let Some(s) = note.as_str() {
-                        out.note(s.to_owned())?;
-                    }
-                }
+            let mut aliases = BTreeMap::new();
+            let commits = prepare_lean_commits(host, &value, &mut aliases)?;
+            // Resolve every reference before publishing any writes.
+            let notes = value
+                .get("notes")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .map(|note| render_lean_text(note, &aliases))
+                .collect::<Result<Vec<_>>>()?;
+            let text = value
+                .get("text")
+                .map(|v| render_lean_text(v, &aliases))
+                .transpose()?;
+            for (role, fragment) in commits {
+                host.commit_role_fragment(role, fragment)?;
             }
-            if let Some(text) = value.get("text").and_then(|v| v.as_str()) {
-                out.text(text.to_owned())?;
+            out.notes(&notes)?;
+            if let Some(text) = text {
+                out.text(text)?;
             }
             return Ok(());
         }
@@ -1021,6 +1202,153 @@ impl LoadedToolHandler for LeanToolHandler {
         out.text(rendered)?;
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeanCommitSpec {
+    role: String,
+    #[serde(default)]
+    entities: Vec<LeanEntityCommitSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeanEntityCommitSpec {
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    facts: Vec<[String; 2]>,
+    #[serde(default)]
+    text_facts: Vec<[String; 2]>,
+}
+
+fn parse_id_hex(s: &str, label: &str) -> Result<Id> {
+    Id::from_hex(s.trim()).ok_or_else(|| anyhow!("invalid 32-hex {label}: {s:?}"))
+}
+
+fn resolve_inline_value(raw: &str, aliases: &BTreeMap<String, Id>) -> Result<[u8; 32]> {
+    if let Some(name) = raw.strip_prefix('$') {
+        let id = aliases
+            .get(name)
+            .copied()
+            .ok_or_else(|| anyhow!("unknown entity alias ${name} in Lean commit"))?;
+        let encoded: Inline<inlineencodings::GenId> = id.to_inline();
+        return Ok(encoded.raw);
+    }
+    let bytes = hex::decode(raw.trim())
+        .with_context(|| format!("invalid 64-hex trible value in Lean commit: {raw:?}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow!("Lean commit trible value must be 32 bytes (64 hex): {raw:?}"))
+}
+
+/// Strings are literal, including dollar signs. A result that needs generated IDs
+/// can interleave literal strings with explicit {"alias": "name"} parts.
+fn render_lean_text(value: &serde_json::Value, aliases: &BTreeMap<String, Id>) -> Result<String> {
+    use serde_json::Value;
+    if let Value::String(text) = value {
+        return Ok(text.clone());
+    }
+    let parts = value
+        .as_array()
+        .context("expected Lean text or an array of text parts")?;
+    let mut text = String::new();
+    for part in parts {
+        if let Value::String(literal) = part {
+            text.push_str(literal);
+        } else {
+            let name = part
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("alias"))
+                .and_then(Value::as_str)
+                .context("expected a literal string or Lean alias part")?;
+            let id = aliases
+                .get(name)
+                .with_context(|| format!("unknown Lean output alias {name:?}"))?;
+            text.push_str(&format!("{id:x}"));
+        }
+    }
+    Ok(text)
+}
+
+fn prepare_lean_commits(
+    host: &ScopedWorkspaceHost,
+    result_value: &serde_json::Value,
+    aliases: &mut BTreeMap<String, Id>,
+) -> Result<Vec<(Id, Fragment)>> {
+    let Some(commits_val) = result_value.get("commits") else {
+        return Ok(Vec::new());
+    };
+    let commits: Vec<LeanCommitSpec> =
+        serde_json::from_value(commits_val.clone()).context("decode Lean faculty commits array")?;
+    let mut prepared = Vec::with_capacity(commits.len());
+    for commit in commits {
+        let role = parse_id_hex(&commit.role, "commit role")?;
+        if !host.allowed_write_roles().contains(&role) {
+            bail!(
+                "loaded faculty attempted to commit to undeclared write_role {:X} in workspace {:X}",
+                role,
+                host.workspace_id()
+            );
+        }
+        let mut fragment = Fragment::empty();
+        for ent in commit.entities {
+            let mut rows: Vec<(Id, [u8; 32])> =
+                Vec::with_capacity(ent.facts.len() + ent.text_facts.len());
+            for [attr_hex, val_spec] in &ent.facts {
+                let attr = parse_id_hex(attr_hex, "fact attribute")?;
+                let raw_val = resolve_inline_value(val_spec, aliases)?;
+                rows.push((attr, raw_val));
+            }
+            for [attr_hex, text] in &ent.text_facts {
+                let attr = parse_id_hex(attr_hex, "text_fact attribute")?;
+                let handle = fragment.put::<blobencodings::UTF8String, _>(text.clone());
+                rows.push((attr, handle.raw));
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            if let Some(id_spec) = ent.id {
+                let existing_id = if let Some(name) = id_spec.strip_prefix('$') {
+                    aliases
+                        .get(name)
+                        .copied()
+                        .ok_or_else(|| anyhow!("unknown entity alias ${name} in Lean commit id"))?
+                } else {
+                    parse_id_hex(&id_spec, "entity id")?
+                };
+                let mut entity_facts = TribleSet::new();
+                for (attr, raw_val) in rows {
+                    let val = Inline::<inlineencodings::R256>::new(raw_val);
+                    entity_facts.insert(&Trible::force(&existing_id, &attr, &val));
+                }
+                fragment += Fragment::rooted(existing_id, entity_facts);
+                if let Some(alias) = ent.alias {
+                    aliases.insert(alias, existing_id);
+                }
+            } else {
+                let intrinsic_rows: Vec<triblespace::core::trible::IntrinsicEntityRow> = rows
+                    .into_iter()
+                    .map(|(attr, raw_val)| {
+                        triblespace::core::trible::IntrinsicEntityRow::new(attr, raw_val)
+                    })
+                    .collect();
+                let (derived_id, entity_facts) =
+                    triblespace::core::trible::build_intrinsic_entity(intrinsic_rows);
+                fragment += Fragment::rooted(derived_id, entity_facts);
+                if let Some(alias) = ent.alias {
+                    aliases.insert(alias, derived_id);
+                }
+            }
+        }
+        prepared.push((role, fragment));
+    }
+
+    Ok(prepared)
 }
 
 impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
@@ -1212,10 +1540,10 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
 
         let (handler, actual) = actual_art;
         if loaded.is_some() {
-            self.cache
-                .lock()
-                .unwrap()
-                .insert((revision.revision_id, *actual.as_bytes()), Arc::clone(&handler));
+            self.cache.lock().unwrap().insert(
+                (revision.revision_id, *actual.as_bytes()),
+                Arc::clone(&handler),
+            );
         }
         Ok(handler)
     }
