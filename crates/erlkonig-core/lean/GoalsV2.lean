@@ -314,7 +314,11 @@ def goalsV2BlobProbe (_input : ByteArray) : IO ByteArray := do
 @[export erlkonig_goals_v2_rollback_probe]
 def goalsV2RollbackProbe (_input : ByteArray) : IO ByteArray := do
   let now32 ← nowTaiInterval
-  let titleH ← putUtf8Blob "should never be committed"
+  let title := "should never be committed"
+  let titleH ← putUtf8Blob title
+  let staged ← hostOp OP_GET_BLOB titleH
+  unless String.fromUTF8? staged == some title do
+    throw (IO.userError "staged title did not round-trip")
   let _ ← stageIntrinsicEntity GOALS_ROLE
     [ (ATTR_META_TAG, genId32 KIND_GOAL_ID)
     , (ATTR_TITLE, titleH)
