@@ -36,7 +36,7 @@ def decodeOrderedBeI128 (hex32 : String) : Int :=
 def padZero (width : Nat) (n : Nat) : String :=
   let s := toString n
   if s.length >= width then s
-  else String.ofList (List.replicate (width - s.length) '0') ++ s
+  else charsToString (List.replicate (width - s.length) '0') ++ s
 
 /-- Proleptic Gregorian civil date from days since 1970-01-01 (Howard Hinnant's algorithm). -/
 def civilFromUnixDays (z0 : Int) : Int × Nat × Nat :=
@@ -148,10 +148,10 @@ def errEnvelope (msg : String) : String :=
 def runGoalsResolve (envelopeStr : String) : Except String String := do
   let env ← Json.parse envelopeStr
   let argsJson ← env.getObjVal? "arguments"
-  let obj ← match argsJson with
-    | .obj m => pure m
+  let obj ← match jsonObjToList argsJson with
+    | .ok m => pure m
     | _ => throw "arguments must be a JSON object"
-  for (k, _) in obj.toList do
+  for (k, _) in obj do
     if k != "prefix" then
       throw s!"unknown field `{k}`, expected `prefix`"
   let pfx ← match argsJson.getObjVal? "prefix" with
@@ -342,7 +342,7 @@ def extractInlineReferences (text : String) : List (String × String) :=
         | (facCs, ':' :: hexRest) =>
           let hexCs := hexRest.takeWhile isHexChar
           if hexCs.length >= 4 && !facCs.isEmpty && facCs.all isFacultyChar then
-            some (String.ofList facCs, String.ofList hexCs)
+            some (charsToString facCs, charsToString hexCs)
           else none
         | _ => none
       let acc1 := match found with | some p => p :: acc | none => acc
@@ -361,19 +361,19 @@ def rustLines (s : String) : List String :=
     match cs with
     | [] =>
       if cur.isEmpty then acc.reverse
-      else (String.ofList cur.reverse :: acc).reverse
-    | '\r' :: '\n' :: rest => go rest [] (String.ofList cur.reverse :: acc)
-    | '\n' :: rest => go rest [] (String.ofList cur.reverse :: acc)
+      else (charsToString cur.reverse :: acc).reverse
+    | '\r' :: '\n' :: rest => go rest [] (charsToString cur.reverse :: acc)
+    | '\n' :: rest => go rest [] (charsToString cur.reverse :: acc)
     | c :: rest => go rest (c :: cur) acc
   go s.toList [] []
 
 def runGoalsShow (envelopeStr : String) : Except String String := do
   let env ← Json.parse envelopeStr
   let argsJson ← env.getObjVal? "arguments"
-  let obj ← match argsJson with
-    | .obj m => pure m
+  let obj ← match jsonObjToList argsJson with
+    | .ok m => pure m
     | _ => throw "arguments must be a JSON object"
-  for (k, _) in obj.toList do
+  for (k, _) in obj do
     if k != "id" then
       throw s!"unknown field `{k}`, expected `id`"
   let idArg ← match argsJson.getObjVal? "id" with
