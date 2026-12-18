@@ -64,6 +64,7 @@ pub const OP_ARG_GET: u32 = 14;
 pub const OP_EMIT_NOTE: u32 = 15;
 pub const OP_LEAF_PATTERN_SATISFIED: u32 = 16;
 pub const OP_ARG_KEYS: u32 = 17;
+pub const OP_ROLE_COLLECTION: u32 = 18;
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
@@ -134,6 +135,7 @@ impl RoleFacts {
 }
 
 struct FrozenRoleView {
+    collection_handle: [u8; 32],
     facts: RoleFacts,
     lww_registers: BTreeMap<(Id, Id), LwwQuery>,
 }
@@ -235,6 +237,7 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
             roles.insert(
                 role,
                 FrozenRoleView {
+                    collection_handle: source.handle().raw,
                     facts,
                     lww_registers,
                 },
@@ -722,6 +725,16 @@ pub(super) fn invoke_host_bytes(
                     out.extend_from_slice(k.as_bytes());
                 }
                 Ok(out)
+            }
+            OP_ROLE_COLLECTION => {
+                if req.len() != 16 {
+                    return Err("OP_ROLE_COLLECTION requires 16-byte role".into());
+                }
+                let role = read_id16(req, 0)?;
+                match frozen.roles.get(&role) {
+                    Some(view) => Ok(view.collection_handle.to_vec()),
+                    None => Ok(Vec::new()),
+                }
             }
             other => Err(format!("unknown ABI v2 host op {other}")),
         })
