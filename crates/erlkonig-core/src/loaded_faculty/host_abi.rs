@@ -27,14 +27,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, anyhow};
 use faculties::mcp::Bytes;
 use faculties::out::Out;
-use faculties::storage::{FactArchive, FactRead, FacultyStore, read_fact_collection};
+use faculties::storage::{FactArchive, FacultyStore, stored_facts_read, unread_foundations_note};
 use triblespace::core::collection::derived::attached_to;
-use triblespace::core::collection::lww_register::{
-    LwwIndex, LwwQuery, LwwRegisterBlob, register_coordinates,
-};
-use triblespace::core::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
+use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery, LwwRegisterBlob};
 use triblespace::core::collection::{
-    Collection, CollectionAttachment, CollectionSnapshotExt, CollectionStoreExt,
+    Collection, CollectionAttachment, CollectionSnapshotExt, Support,
 };
 use triblespace::core::query::{
     Binding, Constraint, ContainsConstraint, Frontier, ProposalBuffer, Term, TriblePattern,
@@ -68,75 +65,10 @@ pub const OP_ROLE_COLLECTION: u32 = 18;
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
-enum RoleFacts {
-    Indexed(FactArchive),
-    Raw(TribleSet),
-}
-
-impl RoleFacts {
-    fn estimate(
-        &self,
-        e: Term<inlineencodings::GenId>,
-        a: Term<inlineencodings::GenId>,
-        v: Term<inlineencodings::R256>,
-    ) -> u64 {
-        match self {
-            Self::Indexed(f) => f
-                .pattern(e, a, v)
-                .estimate(0, &Binding::default())
-                .unwrap_or(0) as u64,
-            Self::Raw(f) => f
-                .pattern(e, a, v)
-                .estimate(0, &Binding::default())
-                .unwrap_or(0) as u64,
-        }
-    }
-
-    fn propose(
-        &self,
-        e: Term<inlineencodings::GenId>,
-        a: Term<inlineencodings::GenId>,
-        v: Term<inlineencodings::R256>,
-        frontier: &Frontier<'_>,
-        buf: &mut ProposalBuffer,
-    ) {
-        match self {
-            Self::Indexed(f) => f.pattern(e, a, v).propose(0, frontier, buf),
-            Self::Raw(f) => f.pattern(e, a, v).propose(0, frontier, buf),
-        }
-    }
-
-    fn confirm(
-        &self,
-        e: Term<inlineencodings::GenId>,
-        a: Term<inlineencodings::GenId>,
-        v: Term<inlineencodings::R256>,
-        frontier: &Frontier<'_>,
-        buf: &mut ProposalBuffer,
-    ) {
-        let mut cands = buf.region(0);
-        match self {
-            Self::Indexed(f) => f.pattern(e, a, v).confirm(0, frontier, &mut cands),
-            Self::Raw(f) => f.pattern(e, a, v).confirm(0, frontier, &mut cands),
-        }
-    }
-
-    fn satisfied(
-        &self,
-        e: Term<inlineencodings::GenId>,
-        a: Term<inlineencodings::GenId>,
-        v: Term<inlineencodings::R256>,
-    ) -> bool {
-        match self {
-            Self::Indexed(f) => f.pattern(e, a, v).satisfied(&Binding::default()),
-            Self::Raw(f) => f.pattern(e, a, v).satisfied(&Binding::default()),
-        }
-    }
-}
-
 struct FrozenRoleView {
     collection_handle: [u8; 32],
-    facts: RoleFacts,
+    facts: FactArchive,
+    unread: Support<blobencodings::SimpleArchive>,
     lww_registers: BTreeMap<(Id, Id), LwwQuery>,
 }
 
@@ -158,79 +90,45 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
             opened.push((role, collection));
         }
 
-        let mut rank9_handles = BTreeMap::new();
-        let mut lww_handles: BTreeMap<Id, Vec<(Id, Id, Collection<LwwRegisterBlob>)>> =
-            BTreeMap::new();
-        {
-            let pre_snap = store
-                .snapshot()
-                .context("inspect resident attachments for HostBytes Lean faculty")?;
-            for &(role, collection) in &opened {
-                if let Ok(succinct) = store.attach(collection, simple_to_succinct())
-                    && let Ok(rank9) = store.attach(collection, raw_to_rank9(succinct))
-                {
-                    rank9_handles.insert(role, rank9);
-                }
-                if let Ok(parent_facts) =
-                    BlobStoreGet::get::<TribleSet, _>(&pre_snap, collection.handle())
-                {
-                    let parent_frag = Fragment::from(parent_facts);
-                    if let Ok(attachments) = attached_to(&pre_snap, collection.handle()) {
-                        let mut role_lwws = Vec::new();
-                        for att in attachments {
-                            let Ok(target_facts) =
-                                BlobStoreGet::get::<TribleSet, _>(&pre_snap, att.handle)
-                            else {
-                                continue;
-                            };
-                            let target_frag = Fragment::from(target_facts);
-                            let Ok((identity_attr, orders_attr)) =
-                                LwwRegisterBlob::bind(&parent_frag, &target_frag)
-                            else {
-                                continue;
-                            };
-                            if let Ok(col) = store.attach(
-                                collection,
-                                register_coordinates(identity_attr, orders_attr),
-                            ) {
-                                role_lwws.push((identity_attr, orders_attr, col));
-                            }
-                        }
-                        if !role_lwws.is_empty() {
-                            lww_handles.insert(role, role_lwws);
-                        }
-                    }
-                }
-            }
-        }
-
         let snapshot = store
             .snapshot()
             .context("freeze snapshot for HostBytes Lean faculty invocation")?;
 
         let mut roles = BTreeMap::new();
         for (role, source) in opened {
-            let facts: RoleFacts = match rank9_handles
-                .get(&role)
-                .copied()
-                .and_then(|r9| snapshot.read_facts(r9).ok())
-            {
-                Some(archive) => RoleFacts::Indexed(archive),
-                None => {
-                    let (raw_facts, _support) = read_fact_collection(source, &snapshot)?;
-                    RoleFacts::Raw(raw_facts)
-                }
-            };
+            let (facts, unread) = stored_facts_read(&snapshot, source)
+                .context("read stored Rank9 fact cover for HostBytes Lean faculty")?;
 
             let mut lww_registers = BTreeMap::new();
-            if let Some(targets) = lww_handles.get(&role) {
-                for &(identity_attr, orders_attr, col) in targets {
-                    if let Ok(attached_snap) = snapshot.attached(col)
-                        && let Ok(index) = attached_snap.view::<LwwIndex>()
-                        && let Ok(query) = index.query()
-                    {
-                        lww_registers.insert((identity_attr, orders_attr), query);
-                    }
+            if let Ok(parent_facts) = BlobStoreGet::get::<TribleSet, _>(&snapshot, source.handle())
+            {
+                let parent_frag = Fragment::from(parent_facts);
+                for att in attached_to(&snapshot, source.handle())
+                    .map_err(|error| anyhow!("list attached collections: {error}"))?
+                {
+                    let Ok(target_facts) = BlobStoreGet::get::<TribleSet, _>(&snapshot, att.handle)
+                    else {
+                        continue;
+                    };
+                    let target_frag = Fragment::from(target_facts);
+                    let Ok((identity_attr, orders_attr)) =
+                        LwwRegisterBlob::bind(&parent_frag, &target_frag)
+                    else {
+                        continue;
+                    };
+                    let Ok(col) = Collection::<LwwRegisterBlob>::open(&snapshot, att.handle) else {
+                        continue;
+                    };
+                    let attached_snap = snapshot
+                        .attached(col)
+                        .context("read attached LWW register for HostBytes Lean faculty")?;
+                    let index = attached_snap
+                        .view::<LwwIndex>()
+                        .context("decode attached LWW index for HostBytes Lean faculty")?;
+                    let query = index
+                        .query()
+                        .context("open LWW query for HostBytes Lean faculty")?;
+                    lww_registers.insert((identity_attr, orders_attr), query);
                 }
             }
 
@@ -239,6 +137,7 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
                 FrozenRoleView {
                     collection_handle: source.handle().raw,
                     facts,
+                    unread,
                     lww_registers,
                 },
             );
@@ -347,6 +246,7 @@ pub(super) fn invoke_host_bytes(
         faculties::clock::point_now().context("read TAI clock for HostBytes Lean faculty")?;
 
     let mut projected_blobs: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut queried_roles: BTreeSet<Id> = BTreeSet::new();
     let mut staged_write_role: Option<Id> = None;
     let mut staged_fragment = Fragment::empty();
     let mut notes: Vec<String> = Vec::new();
@@ -369,6 +269,7 @@ pub(super) fn invoke_host_bytes(
                     .roles
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
                 let (e_t, a_t, v_t) = match slot {
                     0 => (
                         Term::Var(Variable::<inlineencodings::GenId>::new(0)),
@@ -387,7 +288,11 @@ pub(super) fn invoke_host_bytes(
                     ),
                     _ => return Err(format!("bad slot {slot}")),
                 };
-                let est = view.facts.estimate(e_t, a_t, v_t);
+                let est = view
+                    .facts
+                    .pattern(e_t, a_t, v_t)
+                    .estimate(0, &Binding::default())
+                    .unwrap_or(0) as u64;
                 Ok(est.to_le_bytes().to_vec())
             }
             OP_LEAF_PATTERN_PROPOSE => {
@@ -401,6 +306,7 @@ pub(super) fn invoke_host_bytes(
                     .roles
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
                 let mut off = 21;
                 let mut resp = Vec::new();
                 let frontier = Frontier::default();
@@ -428,7 +334,9 @@ pub(super) fn invoke_host_bytes(
                         _ => return Err(format!("bad slot {slot}")),
                     };
                     let mut buf = ProposalBuffer::new();
-                    view.facts.propose(e_t, a_t, v_t, &frontier, &mut buf);
+                    view.facts
+                        .pattern(e_t, a_t, v_t)
+                        .propose(0, &frontier, &mut buf);
                     let vals: Vec<[u8; 32]> = buf.live_values(0).copied().collect();
                     resp.extend_from_slice(&(vals.len() as u32).to_le_bytes());
                     for raw in vals {
@@ -451,6 +359,7 @@ pub(super) fn invoke_host_bytes(
                     .roles
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
                 let mut off = 21;
                 let mut resp = Vec::with_capacity(n);
                 let frontier = Frontier::default();
@@ -483,7 +392,10 @@ pub(super) fn invoke_host_bytes(
                     let mut buf = ProposalBuffer::new();
                     buf.open(0);
                     buf.push(cand);
-                    view.facts.confirm(e_t, a_t, v_t, &frontier, &mut buf);
+                    let mut cands = buf.region(0);
+                    view.facts
+                        .pattern(e_t, a_t, v_t)
+                        .confirm(0, &frontier, &mut cands);
                     let live = buf.count_live(0) > 0;
                     if live && slot == 2 {
                         projected_blobs.insert(cand);
@@ -504,11 +416,15 @@ pub(super) fn invoke_host_bytes(
                     .roles
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
-                let ok = view.facts.satisfied(
-                    term_for_genid(e_opt, 0)?,
-                    term_for_genid(a_opt, 1)?,
-                    term_for_r256(v_opt, 2),
-                );
+                queried_roles.insert(role);
+                let ok = view
+                    .facts
+                    .pattern(
+                        term_for_genid(e_opt, 0)?,
+                        term_for_genid(a_opt, 1)?,
+                        term_for_r256(v_opt, 2),
+                    )
+                    .satisfied(&Binding::default());
                 if ok && let Some(v_raw) = v_opt {
                     projected_blobs.insert(v_raw);
                 }
@@ -525,6 +441,7 @@ pub(super) fn invoke_host_bytes(
                     .roles
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
                 let est = match view.lww_registers.get(&(id_attr, ord_attr)) {
                     Some(lww) => {
                         let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
@@ -545,6 +462,7 @@ pub(super) fn invoke_host_bytes(
                     .roles
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
                 let Some(lww) = view.lww_registers.get(&(id_attr, ord_attr)) else {
                     return Ok(0u32.to_le_bytes().to_vec());
                 };
@@ -574,6 +492,7 @@ pub(super) fn invoke_host_bytes(
                     .roles
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
                 let Some(lww) = view.lww_registers.get(&(id_attr, ord_attr)) else {
                     return Ok(vec![0u8; n]);
                 };
@@ -743,6 +662,15 @@ pub(super) fn invoke_host_bytes(
     let rendered = String::from_utf8(output_bytes)
         .context("HostBytes Lean faculty returned non-UTF-8 output")?;
 
+    // Surface unread-foundation lag notes strictly for roles actually queried by this call.
+    for role in queried_roles {
+        if let Some(view) = frozen.roles.get(&role)
+            && let Some(note) = unread_foundations_note(&format!("role {role:X}"), &view.unread)
+        {
+            notes.push(note);
+        }
+    }
+
     // 3. Publish staged writes atomically ONLY after Lean returns Ok.
     if let Some(role) = staged_write_role {
         host.commit_role_fragment(role, staged_fragment)?;
@@ -754,4 +682,138 @@ pub(super) fn invoke_host_bytes(
         out.text(rendered)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use faculties::storage::Storage;
+    use triblespace::core::blob::encodings::succinctarchive::{
+        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
+    };
+    use triblespace::core::budget::{Budget, Progress};
+    use triblespace::core::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
+    use triblespace::core::collection::{CanonicalAttachment, CollectionStoreExt, private_policy};
+    use triblespace::core::repo::StorageFlush;
+
+    use super::*;
+
+    #[test]
+    fn freeze_invocation_visibility_is_monotonic_across_zero_partial_and_full_rank9_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::paths::Layout::new(dir.path().join("data"));
+        std::fs::create_dir_all(&layout.dir).unwrap();
+        let _signer = crate::init::prepare(&layout.bootstrap()).unwrap();
+
+        let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+        let role = genid().id;
+        let col = storage
+            .with_store(|store, signer, _| {
+                let col = store
+                    .collection(
+                        "monotonic-visibility",
+                        private_policy(signer.verifying_key()),
+                    )
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store
+                    .commit(
+                        col,
+                        signer,
+                        entity! { triblespace::core::metadata::description: "row-one" },
+                    )
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store
+                    .commit(
+                        col,
+                        signer,
+                        entity! { triblespace::core::metadata::description: "row-two" },
+                    )
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(col)
+            })
+            .unwrap();
+
+        let mut routes = BTreeMap::new();
+        routes.insert(role, col.handle());
+        let host = ScopedWorkspaceHost {
+            workspace_id: genid().id,
+            allowed_roles: BTreeSet::from([role]),
+            allowed_write_roles: BTreeSet::new(),
+            scoped_storage: storage.clone().with_collections(routes),
+        };
+
+        let count_visible = || -> (usize, usize) {
+            let frozen = freeze_invocation(&host).unwrap();
+            let view = &frozen.roles[&role];
+            let desc_inline: Inline<inlineencodings::GenId> =
+                triblespace::core::metadata::description.id().to_inline();
+            let a = Term::Const(desc_inline);
+            let mut buf = ProposalBuffer::new();
+            view.facts
+                .pattern(
+                    Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                    a,
+                    Term::Var(Variable::<inlineencodings::R256>::new(1)),
+                )
+                .propose(0, &Frontier::default(), &mut buf);
+            (buf.live_values(0).count(), view.unread.len())
+        };
+
+        // 0/2: no stored Rank9 index yet -> 0 visible facts, 2 unread foundations (and freeze_invocation attaches nothing).
+        assert_eq!(count_visible(), (0, 2));
+
+        // Attach Succinct + Rank9 and advance exactly 1/2 foundation.
+        let (succinct, rank9) = storage
+            .with_store(|store, signer, runtime| {
+                let succinct = store
+                    .attach(col, simple_to_succinct())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let rank9 = store
+                    .attach(col, raw_to_rank9(succinct))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let zero = Budget::Time(Duration::ZERO);
+                let (_, s_prog) = runtime
+                    .block_on(store.ensure_attached_limited_with::<CanonicalAttachment<SuccinctArchiveBlob>>(
+                        succinct, signer, zero,
+                    ))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                assert_eq!(s_prog, Progress::Partial);
+                let (_, r_prog) = runtime
+                    .block_on(store.ensure_attached_limited_with::<CanonicalAttachment<Rank9AcceleratedSuccinctArchiveBlob>>(
+                        rank9, signer, zero,
+                    ))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                // Rank9 sees only the 1/2 Succinct attachment built so far, so its step completes
+                // at 1/2 source coverage.
+                assert_eq!(r_prog, Progress::Complete);
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok((succinct, rank9))
+            })
+            .unwrap();
+        assert_eq!(count_visible(), (1, 1));
+
+        // Advance the remaining 2/2 foundation -> 2 visible facts (monotonic 0 -> 1 -> 2).
+        storage
+            .with_store(|store, signer, runtime| {
+                let zero = Budget::Time(Duration::ZERO);
+                let (_, s_prog) = runtime
+                    .block_on(store.ensure_attached_limited_with::<CanonicalAttachment<SuccinctArchiveBlob>>(
+                        succinct, signer, zero,
+                    ))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                assert_eq!(s_prog, Progress::Complete);
+                let (_, r_prog) = runtime
+                    .block_on(store.ensure_attached_limited_with::<CanonicalAttachment<Rank9AcceleratedSuccinctArchiveBlob>>(
+                        rank9, signer, zero,
+                    ))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                assert_eq!(r_prog, Progress::Complete);
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count_visible(), (2, 0));
+    }
 }

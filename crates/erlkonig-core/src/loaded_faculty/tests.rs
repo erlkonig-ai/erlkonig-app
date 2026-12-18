@@ -702,28 +702,20 @@ fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
     use triblespace::core::capability::{CapabilityProof, CapabilityResource, capability_action};
     use triblespace::core::repo::{BlobStorePut, CapabilityProofStore};
 
-    const TRIBLESPACE_LEAN: &str = include_str!("../../lean/TribleSpace.lean");
-    const LEAN_GOALS_LIST_V1: &str = include_str!("../../lean/GoalsList.lean");
-    let lean_goals_list_v2 = format!(
-        "{}\n\
-         @[export erlkonig_goals_list_v2]\n\
-         def goalsListV2Entry (envelopeStr : String) : String :=\n\
-         \x20 match GoalsListFaculty.runGoalsList envelopeStr with\n\
-         \x20 | .ok (text, notes) =>\n\
-         \x20   let j := Lean.Json.mkObj [\n\
-         \x20     (\"erlkonig_result\", Lean.Json.bool true),\n\
-         \x20     (\"text\", Lean.Json.str (\"lean-goals-v2\\n\" ++ text)),\n\
-         \x20     (\"notes\", Lean.Json.arr (notes.map Lean.Json.str).toArray)\n\
-         \x20   ]\n\
-         \x20   j.compress\n\
-         \x20 | .error msg =>\n\
-         \x20   let j := Lean.Json.mkObj [\n\
-         \x20     (\"erlkonig_result\", Lean.Json.bool true),\n\
-         \x20     (\"error\", Lean.Json.str msg)\n\
-         \x20   ]\n\
-         \x20   j.compress\n",
-        LEAN_GOALS_LIST_V1
-    );
+    const ATREIDES_LEAN: &str = include_str!("../../lean/Atreides.lean");
+    const BLAKE3_LEAN: &str = include_str!("../../lean/Blake3.lean");
+    const TRIBLE_ID_LEAN: &str = include_str!("../../lean/TribleId.lean");
+    const ATREIDES_HOST_LEAN: &str = include_str!("../../lean/AtreidesHost.lean");
+    const GOALS_V2_LEAN: &str = include_str!("../../lean/GoalsV2.lean");
+    const LEAN_GOALS_LIST_V2_WRAPPER: &str = "\
+import GoalsV2
+
+@[export erlkonig_goals_list_v2]
+def goalsListV2Entry (input : ByteArray) : IO ByteArray := do
+  let body ← GoalsV2.goalsV2List input
+  let text := (String.fromUTF8? body).getD \"\"
+  pure (\"lean-goals-v2\\n\" ++ text).toUTF8
+";
 
     let tc = LeanToolchain::discover()
         .expect("Lean 4 toolchain must be installed for live Lean dylib integration test");
@@ -839,40 +831,77 @@ fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
     }
     f.add_goal(goals_b.handle(), "Beta Lean-compiled goal", "todo");
 
-    // Helper: store Lean source blob, grant COMPILE, compile authorized .dylib,
+    // Helper: store Lean source blobs, grant COMPILE, compile authorized .dylib,
     // delete build directory, optionally grant LOAD, and publish revision into F.
-    let compile_and_publish = |module_name: &str,
+    let compile_and_publish = |entry_module: &str,
                                export_sym: &str,
-                               source: &str,
+                               extra_wrapper: Option<&str>,
                                grant_load: bool,
                                supersedes: &[Id]|
      -> Id {
-        let (ts_handle, src_handle) = f
+        let (atr_h, b3_h, tid_h, host_h, g_h, extra_h) = f
             .storage
             .with_store(|store, _signer, _runtime| {
-                let ht: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                    .put(TRIBLESPACE_LEAN.to_owned())
-                    .map_err(|e| anyhow!("put TribleSpace.lean: {e:?}"))?;
-                let h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                    .put(source.to_owned())
-                    .map_err(|e| anyhow!("put Lean source: {e:?}"))?;
+                let atr_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(ATREIDES_LEAN.to_owned())
+                    .map_err(|e| anyhow!("put Atreides.lean: {e:?}"))?;
+                let b3_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(BLAKE3_LEAN.to_owned())
+                    .map_err(|e| anyhow!("put Blake3.lean: {e:?}"))?;
+                let tid_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(TRIBLE_ID_LEAN.to_owned())
+                    .map_err(|e| anyhow!("put TribleId.lean: {e:?}"))?;
+                let host_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(ATREIDES_HOST_LEAN.to_owned())
+                    .map_err(|e| anyhow!("put AtreidesHost.lean: {e:?}"))?;
+                let g_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(GOALS_V2_LEAN.to_owned())
+                    .map_err(|e| anyhow!("put GoalsV2.lean: {e:?}"))?;
+                let extra_h: Option<Inline<inlineencodings::Handle<blobencodings::UTF8String>>> =
+                    match extra_wrapper {
+                        Some(src) => Some(
+                            store
+                                .put(src.to_owned())
+                                .map_err(|e| anyhow!("put {entry_module}: {e:?}"))?,
+                        ),
+                        None => None,
+                    };
                 store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
-                Ok((ht, h))
+                Ok((atr_h, b3_h, tid_h, host_h, g_h, extra_h))
             })
             .unwrap();
+        let mut modules = vec![
+            LeanModuleSource {
+                module_name: "Atreides",
+                blob_handle: atr_h,
+            },
+            LeanModuleSource {
+                module_name: "Blake3",
+                blob_handle: b3_h,
+            },
+            LeanModuleSource {
+                module_name: "TribleId",
+                blob_handle: tid_h,
+            },
+            LeanModuleSource {
+                module_name: "AtreidesHost",
+                blob_handle: host_h,
+            },
+            LeanModuleSource {
+                module_name: "GoalsV2",
+                blob_handle: g_h,
+            },
+        ];
+        if let Some(eh) = extra_h {
+            modules.push(LeanModuleSource {
+                module_name: entry_module,
+                blob_handle: eh,
+            });
+        }
         let spec = LeanBuildSpec {
-            entry_module: module_name,
-            modules: vec![
-                LeanModuleSource {
-                    module_name: "TribleSpace",
-                    blob_handle: ts_handle,
-                },
-                LeanModuleSource {
-                    module_name,
-                    blob_handle: src_handle,
-                },
-            ],
-            exports: vec![LeanExportSpec::utf8(export_sym)],
+            entry_module,
+            modules,
+            exports: vec![LeanExportSpec::host_bytes(export_sym)],
         };
         let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
         f.storage
@@ -893,13 +922,13 @@ fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
             })
             .unwrap();
 
-        let build_dir = f._dir.path().join(format!("lean-build-{module_name}"));
+        let build_dir = f._dir.path().join(format!("lean-build-{entry_module}"));
         let compiled = f
             .storage
             .with_store(|store, _signer, _runtime| {
                 let snap = store.snapshot()?;
                 compile_authorized(&snap, &tc, &trust, node_pub, one, &spec, &build_dir)
-                    .map_err(|e| anyhow!("compile {module_name}: {e}"))
+                    .map_err(|e| anyhow!("compile {entry_module}: {e}"))
             })
             .unwrap();
         // Delete build directory completely so runtime loads strictly from the pile.
@@ -926,11 +955,12 @@ fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
                 .unwrap();
         }
 
+        let source = extra_wrapper.unwrap_or(GOALS_V2_LEAN);
         publish_tool_revision(
             &f.storage,
             shared_faculties,
             "goals_list",
-            &format!("Lean 4 compiled {module_name}"),
+            &format!("Lean 4 compiled {entry_module}"),
             GOALS_LIST_SCHEMA,
             &[GOALS_SCOPE],
             export_sym,
@@ -943,24 +973,18 @@ fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
         .unwrap()
     };
 
-    let rev_v1 = compile_and_publish(
-        "GoalsList",
-        "erlkonig_goals_list",
-        LEAN_GOALS_LIST_V1,
-        true,
-        &[],
-    );
+    let rev_v1 = compile_and_publish("GoalsV2", "erlkonig_goals_v2_list", None, true, &[]);
     let rev_v2 = compile_and_publish(
         "GoalsListV2",
         "erlkonig_goals_list_v2",
-        &lean_goals_list_v2,
+        Some(LEAN_GOALS_LIST_V2_WRAPPER),
         true,
         &[rev_v1],
     );
     let rev_unauth = compile_and_publish(
         "GoalsListUnauth",
         "erlkonig_goals_list_v2",
-        &lean_goals_list_v2,
+        Some(LEAN_GOALS_LIST_V2_WRAPPER),
         false,
         &[rev_v2],
     );
@@ -1002,8 +1026,8 @@ fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
     );
     let mut server = open_session(&dispatch);
 
-    // 1. Exact byte-for-byte parity between built-in Rust `Goals::board` and the full-Lean
-    // `GoalsList.lean` `.dylib` running over the domain-agnostic raw-trible JSON envelope!
+    // 1. Exact byte-for-byte parity between built-in Rust `Goals::board` and the zero-JSON
+    // `GoalsV2.lean` `.dylib` running over the `HostBytes` ABI!
     let mut routes_a = BTreeMap::new();
     routes_a.insert(GOALS_SCOPE, goals_a.handle());
     let builtin_a = Goals::with_storage(f.storage.clone().with_collections(routes_a));
@@ -1143,8 +1167,11 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         BlobStoreGet, BlobStorePut, CapabilityProofStore, SnapshotSource,
     };
 
-    const TRIBLESPACE_LEAN: &str = include_str!("../../lean/TribleSpace.lean");
-    const GOALS_LIST_LEAN: &str = include_str!("../../lean/GoalsList.lean");
+    const ATREIDES_LEAN: &str = include_str!("../../lean/Atreides.lean");
+    const BLAKE3_LEAN: &str = include_str!("../../lean/Blake3.lean");
+    const TRIBLE_ID_LEAN: &str = include_str!("../../lean/TribleId.lean");
+    const ATREIDES_HOST_LEAN: &str = include_str!("../../lean/AtreidesHost.lean");
+    const GOALS_V2_LEAN: &str = include_str!("../../lean/GoalsV2.lean");
     let tc = LeanToolchain::discover()
         .expect("Lean 4 toolchain must be installed for host-trusted selection test");
     let f = Fixture::new();
@@ -1172,34 +1199,55 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         })
         .unwrap();
 
-    // Compile real GoalsList.lean under K_pub's own authority and attach K_pub's own LOAD proof
+    // Compile real GoalsV2.lean under K_pub's own authority and attach K_pub's own LOAD proof
     // for host_pub (proving a publisher's own LOAD proof can NEVER establish host consent!).
-    let (ts_handle, src_handle) = f
+    let (atr_h, b3_h, tid_h, host_h, g_h) = f
         .storage
         .with_store(|store, _signer, _runtime| {
-            let ht: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                .put(TRIBLESPACE_LEAN.to_owned())
-                .map_err(|e| anyhow!("put TribleSpace.lean: {e:?}"))?;
-            let h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                .put(GOALS_LIST_LEAN.to_owned())
-                .map_err(|e| anyhow!("put Lean source: {e:?}"))?;
+            let atr_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(ATREIDES_LEAN.to_owned())
+                .map_err(|e| anyhow!("put Atreides.lean: {e:?}"))?;
+            let b3_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(BLAKE3_LEAN.to_owned())
+                .map_err(|e| anyhow!("put Blake3.lean: {e:?}"))?;
+            let tid_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(TRIBLE_ID_LEAN.to_owned())
+                .map_err(|e| anyhow!("put TribleId.lean: {e:?}"))?;
+            let host_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(ATREIDES_HOST_LEAN.to_owned())
+                .map_err(|e| anyhow!("put AtreidesHost.lean: {e:?}"))?;
+            let g_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(GOALS_V2_LEAN.to_owned())
+                .map_err(|e| anyhow!("put GoalsV2.lean: {e:?}"))?;
             store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
-            Ok((ht, h))
+            Ok((atr_h, b3_h, tid_h, host_h, g_h))
         })
         .unwrap();
     let spec = LeanBuildSpec {
-        entry_module: "GoalsList",
+        entry_module: "GoalsV2",
         modules: vec![
             LeanModuleSource {
-                module_name: "TribleSpace",
-                blob_handle: ts_handle,
+                module_name: "Atreides",
+                blob_handle: atr_h,
             },
             LeanModuleSource {
-                module_name: "GoalsList",
-                blob_handle: src_handle,
+                module_name: "Blake3",
+                blob_handle: b3_h,
+            },
+            LeanModuleSource {
+                module_name: "TribleId",
+                blob_handle: tid_h,
+            },
+            LeanModuleSource {
+                module_name: "AtreidesHost",
+                blob_handle: host_h,
+            },
+            LeanModuleSource {
+                module_name: "GoalsV2",
+                blob_handle: g_h,
             },
         ],
-        exports: vec![LeanExportSpec::utf8("erlkonig_goals_list")],
+        exports: vec![LeanExportSpec::host_bytes("erlkonig_goals_v2_list")],
     };
     let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
     f.storage
@@ -1267,12 +1315,12 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
             let frag = entity! { &rev_pub @
                 metadata::tag: TOOL_REVISION_TAG,
                 schema::tool_name: "goals_list",
-                schema::description: "Publisher shared GoalsList",
+                schema::description: "Publisher shared GoalsV2",
                 schema::input_schema: GOALS_LIST_SCHEMA,
-                schema::entry_symbol: "erlkonig_goals_list",
+                schema::entry_symbol: "erlkonig_goals_v2_list",
                 schema::required_role: GOALS_SCOPE,
                 schema::enabled: true,
-                schema::source_blob: GOALS_LIST_LEAN.as_bytes().to_vec(),
+                schema::source_blob: GOALS_V2_LEAN.as_bytes().to_vec(),
                 schema::artifact_blob: compiled.bytes.clone(),
                 schema::build_input_digest: bi_hex.as_str(),
                 schema::artifact_digest: art_hex.as_str(),
@@ -1316,11 +1364,11 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         &f.storage,
         private_faculties,
         "goals_list",
-        "Private host-trusted GoalsList",
+        "Private host-trusted GoalsV2",
         GOALS_LIST_SCHEMA,
         &[GOALS_SCOPE],
-        "erlkonig_goals_list",
-        Some(GOALS_LIST_LEAN.as_bytes()),
+        "erlkonig_goals_v2_list",
+        Some(GOALS_V2_LEAN.as_bytes()),
         Some(&compiled.bytes),
         Some(&bi_hex),
         Some(&art_hex),
@@ -1359,7 +1407,7 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
                 Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(src_blob_raw),
             )
             .map_err(|e| anyhow!("{e:?}"))?;
-            assert_eq!(bytes.as_ref(), GOALS_LIST_LEAN.as_bytes());
+            assert_eq!(bytes.as_ref(), GOALS_V2_LEAN.as_bytes());
             Ok(())
         })
         .unwrap();
@@ -1473,16 +1521,4 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
             .contains("conflicting artifact_blob"),
         "{refused_conflict}"
     );
-}
-
-#[test]
-fn lean_output_resolves_only_explicit_alias_parts() {
-    let aliases = BTreeMap::from([("goal".to_owned(), GOALS_SCOPE)]);
-    let mixed = json!(["$goal and $goals: ", {"alias": "goal"}, "."]);
-    assert_eq!(
-        render_lean_text(&mixed, &aliases).unwrap(),
-        format!("$goal and $goals: {GOALS_SCOPE:x}.")
-    );
-    assert!(render_lean_text(&json!([{"alias": "missing"}]), &aliases).is_err());
-    assert!(render_lean_text(&json!([{"alias": "goal", "other": 1}]), &aliases).is_err());
 }

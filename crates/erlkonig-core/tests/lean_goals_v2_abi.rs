@@ -191,6 +191,7 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
             ),
         )?;
         runtime.block_on(faculties::storage::seed_attached(store, status, signer))?;
+        runtime.block_on(faculties::storage::ensure_downstream(store, goals, signer))?;
         store.commit(goals_b, signer, goals::kind_catalog_fragment())?;
         let status_b = store.attach(
             goals_b,
@@ -200,6 +201,9 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
             ),
         )?;
         runtime.block_on(faculties::storage::seed_attached(store, status_b, signer))?;
+        runtime.block_on(faculties::storage::ensure_downstream(
+            store, goals_b, signer,
+        ))?;
         let other = store
             .put::<blobencodings::UTF8String, _>("secret-other-collection-blob".to_owned())
             .map_err(|e| anyhow!("{e:?}"))?;
@@ -787,9 +791,13 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
         Ok(())
     })?;
 
-    // Before upkeep: maintained LwwQuery still holds `doing`!
+    // Before upkeep: maintained LwwQuery still holds `doing` AND unread-foundation lag note is surfaced!
     let list_lagging = call_mcp_raw(&mut server, &ws_hex, "goals_list", json!({ "all": true }))
         .map_err(|e| anyhow!("goals_list lagging failed: {e}"))?;
+    assert!(
+        list_lagging.contains("1 foundation(s) of role"),
+        "lagging read must transparently note unread foundations:\n{list_lagging}"
+    );
     assert!(
         list_lagging.contains("== DOING (2) =="),
         "lagging LwwQuery should still keep g1 in DOING before upkeep:\n{list_lagging}"

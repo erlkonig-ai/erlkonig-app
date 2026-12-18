@@ -748,8 +748,8 @@ def tag : String := "hosted-lean-v1"
 theorem tag_len : tag.length = 14 := by decide
 
 @[export erlkonig_hosted_calc]
-def run (envelope : String) : String :=
-  tag ++ ":" ++ toString envelope.length
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
 end HostedCalc
 "#;
     let lean_v2 = r#"namespace HostedCalc
@@ -757,8 +757,8 @@ def tag : String := "hosted-lean-v2"
 theorem tag_len : tag.length = 14 := by decide
 
 @[export erlkonig_hosted_calc]
-def run (envelope : String) : String :=
-  tag ++ ":" ++ toString envelope.length
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
 end HostedCalc
 "#;
     let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
