@@ -38,8 +38,11 @@ use triblespace::core::collection::{CollectionStoreExt, private_policy};
 use triblespace::core::repo::{BlobStorePut, CapabilityProofStore, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
-const TRIBLESPACE_LEAN: &str = include_str!("../lean/TribleSpace.lean");
-const GOALS_LIST_LEAN: &str = include_str!("../lean/GoalsList.lean");
+const ATREIDES_LEAN: &str = include_str!("../lean/Atreides.lean");
+const BLAKE3_LEAN: &str = include_str!("../lean/Blake3.lean");
+const TRIBLE_ID_LEAN: &str = include_str!("../lean/TribleId.lean");
+const ATREIDES_HOST_LEAN: &str = include_str!("../lean/AtreidesHost.lean");
+const GOALS_V2_LEAN: &str = include_str!("../lean/GoalsV2.lean");
 const GOALS_LIST_SCHEMA: &str = r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"tags":{"type":"array","items":{"type":"string"},"default":[]},"statuses":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#;
 
 const CUSTOM_LEAN: &str = r#"namespace CustomStatus
@@ -47,32 +50,42 @@ def banner : String := "custom-lean-runtime-ok"
 theorem banner_nonempty : banner.length > 0 := by decide
 
 @[export erlkonig_custom_status]
-def run (envelope : String) : String :=
-  banner ++ ":" ++ toString envelope.length
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (banner ++ ":" ++ toString wsInput.size).toUTF8
 end CustomStatus
 "#;
 
-const KILN_LEAN: &str = r#"namespace KilnStatus
-def hasSubstr (hay needle : List Char) : Bool :=
-  match needle with
-  | [] => true
-  | _ =>
-    let rec go : List Char -> Bool
-      | [] => false
-      | xs@(_ :: rest) =>
-        if xs.take needle.length == needle then true else go rest
-    go hay
+fn kiln_lean_source(custom_role_hex: &str, desc_attr_hex: &str) -> String {
+    format!(
+        r#"import Atreides
+import AtreidesHost
 
-theorem hasSubstr_hit : hasSubstr "abc".toList "b".toList = true := by decide
+open Atreides
+open AtreidesHost
+
+namespace KilnStatus
+def KILN_ROLE : ByteArray := idBytes "{custom_role_hex}"
+def ATTR_DESC : ByteArray := idBytes "{desc_attr_hex}"
 
 @[export erlkonig_kiln_status]
-def run (envelope : String) : String :=
-  if hasSubstr envelope.toList "Kiln Blue @ 1220C".toList then
-    "kiln-read-verified:Kiln Blue @ 1220C"
-  else
-    "kiln-missing-fact"
+def run (_wsInput : ByteArray) : IO ByteArray := do
+  let vE : VarId := 0
+  let vD : VarId := 1
+  let rows ← solveBatchedIO (leafPattern KILN_ROLE (.var vE) (.const (genId32 ATTR_DESC)) (.var vD))
+  for row in rows do
+    match row.get? vD with
+    | some h32 =>
+      match ← getUtf8Blob? h32 with
+      | some txt =>
+        if txt == "Kiln Blue @ 1220C" then
+          return "kiln-read-verified:Kiln Blue @ 1220C".toUTF8
+      | none => pure ()
+    | none => pure ()
+  pure "kiln-missing-fact".toUTF8
 end KilnStatus
-"#;
+"#
+    )
+}
 
 struct McpHttpSession {
     client: reqwest::blocking::Client,
@@ -286,30 +299,51 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
             .text
     };
 
-    // Compile real GoalsList.lean and CustomStatus.lean into .dylib/.so, store into faculty_a,
-    // and delete both build directories before Runtime ever starts!
+    // Compile real GoalsV2.lean and CustomStatus.lean into .dylib/.so (HostBytes ABI),
+    // store into faculty_a, and delete both build directories before Runtime ever starts!
     let compile_into = |module_name: &str,
                         export_sym: &str,
                         tool_name: &str,
                         schema_str: &str,
                         roles: &[Id],
                         source: &str| {
-        let (ts_h, src_h) = storage
+        let (atr_h, b3_h, tid_h, host_h, src_h) = storage
             .with_store(|store, _, _| {
-                let ht: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                    .put(TRIBLESPACE_LEAN.to_owned())
+                let atr_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(ATREIDES_LEAN.to_owned())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let b3_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(BLAKE3_LEAN.to_owned())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let tid_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(TRIBLE_ID_LEAN.to_owned())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let host_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(ATREIDES_HOST_LEAN.to_owned())
                     .map_err(|e| anyhow!("{e:?}"))?;
                 let h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
                     store.put(source.to_owned()).map_err(|e| anyhow!("{e:?}"))?;
                 store.flush().map_err(|e| anyhow!("{e:?}"))?;
-                Ok((ht, h))
+                Ok((atr_h, b3_h, tid_h, host_h, h))
             })
             .unwrap();
         let mut modules = Vec::new();
-        if module_name == "GoalsList" {
+        if module_name == "GoalsV2" {
             modules.push(LeanModuleSource {
-                module_name: "TribleSpace",
-                blob_handle: ts_h,
+                module_name: "Atreides",
+                blob_handle: atr_h,
+            });
+            modules.push(LeanModuleSource {
+                module_name: "Blake3",
+                blob_handle: b3_h,
+            });
+            modules.push(LeanModuleSource {
+                module_name: "TribleId",
+                blob_handle: tid_h,
+            });
+            modules.push(LeanModuleSource {
+                module_name: "AtreidesHost",
+                blob_handle: host_h,
             });
         }
         modules.push(LeanModuleSource {
@@ -319,7 +353,7 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
         let spec = LeanBuildSpec {
             entry_module: module_name,
             modules,
-            exports: vec![LeanExportSpec::utf8(export_sym)],
+            exports: vec![LeanExportSpec::host_bytes(export_sym)],
         };
         let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
         storage
@@ -365,12 +399,12 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
     };
 
     compile_into(
-        "GoalsList",
-        "erlkonig_goals_list",
+        "GoalsV2",
+        "erlkonig_goals_v2_list",
         "goals_list",
         GOALS_LIST_SCHEMA,
         &[GOALS_SCOPE],
-        GOALS_LIST_LEAN,
+        GOALS_V2_LEAN,
     );
     compile_into(
         "CustomStatus",
@@ -607,22 +641,39 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
         })
         .unwrap();
 
-    let src_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = storage
+    let desc_attr_hex = format!("{:X}", triblespace::core::metadata::description.id());
+    let kiln_lean = kiln_lean_source(&custom_role_hex, &desc_attr_hex);
+    let (atr_h, host_h, src_h) = storage
         .with_store(|store, _, _| {
-            let h = store
-                .put(KILN_LEAN.to_owned())
+            let atr_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(ATREIDES_LEAN.to_owned())
                 .map_err(|e| anyhow!("{e:?}"))?;
+            let host_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(ATREIDES_HOST_LEAN.to_owned())
+                .map_err(|e| anyhow!("{e:?}"))?;
+            let h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+                store.put(kiln_lean.clone()).map_err(|e| anyhow!("{e:?}"))?;
             store.flush().map_err(|e| anyhow!("{e:?}"))?;
-            Ok(h)
+            Ok((atr_h, host_h, h))
         })
         .unwrap();
     let spec = LeanBuildSpec {
         entry_module: "KilnStatus",
-        modules: vec![LeanModuleSource {
-            module_name: "KilnStatus",
-            blob_handle: src_h,
-        }],
-        exports: vec![LeanExportSpec::utf8("erlkonig_kiln_status")],
+        modules: vec![
+            LeanModuleSource {
+                module_name: "Atreides",
+                blob_handle: atr_h,
+            },
+            LeanModuleSource {
+                module_name: "AtreidesHost",
+                blob_handle: host_h,
+            },
+            LeanModuleSource {
+                module_name: "KilnStatus",
+                blob_handle: src_h,
+            },
+        ],
+        exports: vec![LeanExportSpec::host_bytes("erlkonig_kiln_status")],
     };
     let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
     storage
@@ -658,7 +709,7 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
         r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         &[custom_role_id],
         "erlkonig_kiln_status",
-        Some(KILN_LEAN.as_bytes()),
+        Some(kiln_lean.as_bytes()),
         Some(&compiled.bytes),
         Some(&hex::encode(compiled.build_inputs.as_bytes())),
         Some(&hex::encode(compiled.artifact_resource.as_bytes())),
@@ -790,8 +841,8 @@ def tag : String := "calc-v1"
 theorem tag_ok : tag.length = 7 := by decide
 
 @[export erlkonig_calc]
-def run (envelope : String) : String :=
-  tag ++ ":" ++ toString envelope.length
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
 end WorkshopCalc
 "#;
     let lean_broken = r#"namespace WorkshopCalc
@@ -799,8 +850,8 @@ def tag : String := "calc-broken"
 theorem tag_ok : tag.length = 7 := by decide
 
 @[export erlkonig_calc]
-def run (envelope : String) : String :=
-  tag
+def run (_wsInput : ByteArray) : IO ByteArray :=
+  pure tag.toUTF8
 end WorkshopCalc
 "#;
     let lean_v2 = r#"namespace WorkshopCalc
@@ -808,8 +859,8 @@ def tag : String := "calc-v2"
 theorem tag_ok : tag.length = 7 := by decide
 
 @[export erlkonig_calc]
-def run (envelope : String) : String :=
-  tag ++ ":" ++ toString envelope.length
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
 end WorkshopCalc
 "#;
     let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
@@ -1079,8 +1130,8 @@ def banner : String := "code-calc-v1"
 theorem banner_len : banner.length = 12 := by decide
 
 @[export erlkonig_code_calc]
-def run (envelope : String) : String :=
-  banner ++ ":" ++ toString envelope.length
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (banner ++ ":" ++ toString wsInput.size).toUTF8
 end CodeCalc
 "#;
     std::fs::write(repo_dir.join("lean/CodeCalc.lean"), lean_v1).unwrap();
@@ -1097,8 +1148,8 @@ def banner : String := "code-calc-v2"
 theorem banner_len : banner.length = 12 := by decide
 
 @[export erlkonig_code_calc]
-def run (envelope : String) : String :=
-  banner ++ ":" ++ toString envelope.length
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (banner ++ ":" ++ toString wsInput.size).toUTF8
 end CodeCalc
 "#;
     std::fs::write(repo_dir.join("lean/CodeCalc.lean"), lean_v2).unwrap();

@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, anyhow};
 use faculties::mcp::Bytes;
 use faculties::out::Out;
-use faculties::storage::{FactArchive, FactRead, FacultyStore, read_fact_collection};
+use faculties::storage::{FactArchive, FacultyStore, read_fact_collection};
 use triblespace::core::collection::derived::attached_to;
 use triblespace::core::collection::lww_register::{
     LwwIndex, LwwQuery, LwwRegisterBlob, register_coordinates,
@@ -210,11 +210,13 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
 
         let mut roles = BTreeMap::new();
         for (role, source) in opened {
-            let facts: RoleFacts = match rank9_handles
-                .get(&role)
-                .copied()
-                .and_then(|r9| snapshot.read_facts(r9).ok())
-            {
+            let facts: RoleFacts = match rank9_handles.get(&role).copied().and_then(|r9| {
+                let attached = snapshot.attached(r9).ok()?;
+                if attached.cover().is_empty() && !attached.residual().is_empty() {
+                    return None;
+                }
+                faculties::storage::attached_facts(&attached).ok()
+            }) {
                 Some(archive) => RoleFacts::Indexed(archive),
                 None => {
                     let (raw_facts, _support) = read_fact_collection(source, &snapshot)?;

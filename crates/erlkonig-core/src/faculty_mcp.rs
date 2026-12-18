@@ -6,7 +6,7 @@
 //! loaded faculties) and enforce host trust consent (`trusted_faculty_collections`)
 //! and collection WRITE admission BEFORE invoking `lean` or `cc`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -44,7 +44,7 @@ pub(crate) const FACULTY_LIST: Tool = Tool {
 pub(crate) const FACULTY_COMPILE_PUBLISH: Tool = Tool {
     name: "faculty_compile_publish",
     description: "Compile and typecheck/prove one or more Lean 4 modules using the local Lean toolchain and publish the resulting content-addressed native faculty tool revision(s) into this workspace's faculty collection. Each module supplies either inline source OR code={repo,revision,path} read directly from the workspace's routed Code collection (no git checkout on disk). Requires the workspace's faculty collection to be BOTH host-trusted (via config_set_trusted_faculty_collection) AND WRITE-admitted before invoking Lean or the C compiler. Failed proofs or compilation errors publish nothing and leave active revisions serving undisturbed. When activate=true (default) and the workspace also routes a host-trusted writable faculty-selection collection, updates the workspace selection pin atomically after publication.",
-    input_schema: r#"{"type":"object","properties":{"entry_module":{"type":"string","minLength":1},"modules":{"type":"array","minItems":1,"items":{"type":"object","properties":{"module_name":{"type":"string","minLength":1},"source":{"type":"string","minLength":1},"code":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"revision":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","revision","path"],"additionalProperties":false}},"required":["module_name"],"additionalProperties":false}},"tools":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"description":{"type":"string","minLength":1},"input_schema":{"type":"string","minLength":1},"entry_symbol":{"type":"string","minLength":1},"abi":{"type":"string","enum":["utf8","host_bytes"],"default":"utf8"},"required_roles":{"type":"array","items":{"type":"string"},"default":[]},"optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"write_roles":{"type":"array","items":{"type":"string"},"default":[]},"supersedes":{"type":"array","items":{"type":"string"}}},"required":["name","description","input_schema","entry_symbol"],"additionalProperties":false}},"activate":{"type":"boolean","default":true}},"required":["entry_module","modules","tools"],"additionalProperties":false}"#,
+    input_schema: r#"{"type":"object","properties":{"entry_module":{"type":"string","minLength":1},"modules":{"type":"array","minItems":1,"items":{"type":"object","properties":{"module_name":{"type":"string","minLength":1},"source":{"type":"string","minLength":1},"code":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"revision":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","revision","path"],"additionalProperties":false}},"required":["module_name"],"additionalProperties":false}},"tools":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"description":{"type":"string","minLength":1},"input_schema":{"type":"string","minLength":1},"entry_symbol":{"type":"string","minLength":1},"required_roles":{"type":"array","items":{"type":"string"},"default":[]},"optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"write_roles":{"type":"array","items":{"type":"string"},"default":[]},"supersedes":{"type":"array","items":{"type":"string"}}},"required":["name","description","input_schema","entry_symbol"],"additionalProperties":false}},"activate":{"type":"boolean","default":true}},"required":["entry_module","modules","tools"],"additionalProperties":false}"#,
 };
 
 pub(crate) const FACULTY_SELECT: Tool = Tool {
@@ -86,8 +86,6 @@ struct ToolArg {
     description: String,
     input_schema: String,
     entry_symbol: String,
-    #[serde(default)]
-    abi: Option<String>,
     #[serde(default)]
     required_roles: Vec<String>,
     #[serde(default)]
@@ -682,7 +680,7 @@ pub(crate) fn call_faculty_tool(
 
             // Validate tool definitions, JSON schemas, roles, and unique names/exports.
             let mut seen_tools = BTreeSet::new();
-            let mut seen_exports: BTreeMap<String, bool> = BTreeMap::new();
+            let mut seen_exports: BTreeSet<String> = BTreeSet::new();
             struct PreparedTool {
                 name: String,
                 description: String,
@@ -719,25 +717,7 @@ pub(crate) fn call_faculty_tool(
                         tool.name
                     )));
                 }
-                let is_host_bytes = match tool.abi.as_deref() {
-                    None | Some("utf8") => false,
-                    Some("host_bytes") => true,
-                    Some(other) => {
-                        return Err(mcp::invalid_arguments(format!(
-                            "unsupported abi {other:?} for tool {:?}; expected \"utf8\" or \"host_bytes\"",
-                            tool.name
-                        )));
-                    }
-                };
-                if let Some(&prev) = seen_exports.get(&tool.entry_symbol)
-                    && prev != is_host_bytes
-                {
-                    return Err(mcp::invalid_arguments(format!(
-                        "conflicting abi kinds for entry_symbol {:?}",
-                        tool.entry_symbol
-                    )));
-                }
-                seen_exports.insert(tool.entry_symbol.clone(), is_host_bytes);
+                seen_exports.insert(tool.entry_symbol.clone());
                 let required_roles = parse_role_list(&tool.required_roles)?;
                 let optional_roles = parse_role_list(&tool.optional_roles)?;
                 let write_roles = parse_role_list(&tool.write_roles)?;
@@ -802,13 +782,7 @@ pub(crate) fn call_faculty_tool(
             }
             let exports: Vec<LeanExportSpec> = seen_exports
                 .iter()
-                .map(|(sym, &is_host_bytes)| {
-                    if is_host_bytes {
-                        LeanExportSpec::host_bytes(sym.as_str())
-                    } else {
-                        LeanExportSpec::utf8(sym.as_str())
-                    }
-                })
+                .map(|sym| LeanExportSpec::host_bytes(sym.as_str()))
                 .collect();
             let spec = LeanBuildSpec {
                 entry_module: args.entry_module.as_str(),
