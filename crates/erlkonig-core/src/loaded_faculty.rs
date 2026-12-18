@@ -1278,9 +1278,11 @@ impl LoadedToolHandler for LeanToolHandler {
 
         let now_tai =
             faculties::clock::point_now().context("read TAI clock for Lean faculty envelope")?;
+        let fresh_ids: Vec<String> = (0..8).map(|_| format!("{:x}", genid().id)).collect();
         let envelope = serde_json::json!({
             "workspace": format!("{:x}", host.workspace_id()),
             "now_tai_interval": hex::encode(now_tai.raw),
+            "fresh_ids": fresh_ids,
             "arguments": args_value,
             "roles": serde_json::Value::Object(roles_map),
         });
