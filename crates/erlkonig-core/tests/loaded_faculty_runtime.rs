@@ -629,13 +629,17 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
         })
         .unwrap();
 
-    // Seed one fact in the custom domain collection (unknown to Rust).
+    // Seed one fact in the custom domain collection (unknown to Rust) and maintain
+    // its stored Rank9 fact index (matching every ordinary faculties writer).
     storage
-        .with_store(|store, signer, _| {
+        .with_store(|store, signer, runtime| {
             let frag = entity! { triblespace::core::metadata::description: "Kiln Blue @ 1220C" };
             store
                 .commit(custom_col, signer, frag)
                 .map_err(|e| anyhow!("{e:?}"))?;
+            runtime.block_on(faculties::storage::ensure_downstream(
+                store, custom_col, signer,
+            ))?;
             store.flush().map_err(|e| anyhow!("{e:?}"))?;
             Ok(())
         })
