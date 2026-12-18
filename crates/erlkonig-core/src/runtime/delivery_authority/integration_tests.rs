@@ -59,7 +59,6 @@ impl Fixture {
             &view,
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled: false,
                 maintenance_enabled: false,
             },
         )

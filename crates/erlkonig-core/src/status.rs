@@ -10,7 +10,6 @@ use std::path::Path;
 #[serde(rename_all = "snake_case")]
 pub enum ServiceState {
     #[default]
-    Disabled,
     Starting,
     Running,
     Stopping,
@@ -31,7 +30,6 @@ pub struct NodeStatus {
     pub key: String,
     pub node_id: Option<String>,
     pub bound_sockets: Vec<String>,
-    pub sync_enabled: bool,
     pub maintenance_enabled: bool,
     pub sync_running: bool,
     pub maintenance_running: bool,
@@ -128,13 +126,10 @@ pub struct ZooidStart {
 }
 
 impl Status {
-    /// Menu width must never depend on diagnostic text. Normal operation and
-    /// deliberately disabled services do not need a status row at all.
+    /// Menu width must never depend on diagnostic text.
     pub fn attention_label(&self) -> Option<&'static str> {
-        if self.node.services == ServiceState::Stopped
-            && (self.node.sync_enabled || self.node.maintenance_enabled)
-        {
-            return Some(if self.node.sync_enabled && !self.node.maintenance_enabled {
+        if self.node.services == ServiceState::Stopped {
+            return Some(if !self.node.maintenance_enabled {
                 "Sync paused"
             } else {
                 "Services paused"
@@ -161,9 +156,9 @@ impl Status {
         } else if self.node.services == ServiceState::Starting {
             "services starting"
         } else if self.node.sync_running {
-            "syncing accessible collections"
+            "syncing selected collections"
         } else {
-            "sync paused"
+            "sync inactive"
         };
         let mut text = if self.running {
             format!("Running · {sync} · {}", if self.problem.is_none() && self.mcp_url.is_some() {
@@ -220,13 +215,11 @@ mod tests {
     #[test]
     fn menu_attention_is_short_and_absent_during_normal_operation() {
         let mut status = Status::default();
-        for services in [ServiceState::Disabled, ServiceState::Starting, ServiceState::Running] {
+        for services in [ServiceState::Starting, ServiceState::Running] {
             status.node.services = services;
             assert_eq!(status.attention_label(), None);
         }
         status.node.services = ServiceState::Stopped;
-        assert_eq!(status.attention_label(), None, "disabled is not an error");
-        status.node.sync_enabled = true;
         status.node.problem = Some("a very long diagnostic that must not be a menu title".into());
         assert_eq!(status.attention_label(), Some("Sync paused"));
         status.node.maintenance_enabled = true;

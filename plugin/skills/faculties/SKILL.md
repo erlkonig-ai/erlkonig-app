@@ -24,8 +24,8 @@ role/root choices. Explain ambiguous choices in ordinary language; use returned
 IDs yourself. `config_edit_workspace` preserves omitted routes; supplied routes
 replace the entire bundle. `config_remove_workspace` withdraws one exact
 revision without deleting its collections or choosing a concurrent winner.
-`config_set_settings` takes complete typed port, sync and maintenance settings.
-There is no peer-bootstrap field. Old requests containing `peers` are unsupported;
+`config_set_settings` takes complete typed port and maintenance settings.
+There is no peer-bootstrap field. Old requests containing `peers` or `sync_enabled` are unsupported;
 at the coordinated upgrade refresh the client package/schema and reload the
 client (or upload the refreshed Cowork archive). A port change also requires
 app restart and integration refresh.
@@ -157,10 +157,10 @@ can change the value resolved under an existing ID on later calls.
 Omitted roles are unavailable, including auxiliary roles a tool needs. Report
 the missing configuration; do not synthesize a private root or switch
 workspaces silently. An explicit Faculty operation may acquire exact missing
-payloads through a lazy, non-serving client, even with background sync paused.
+payloads through a lazy, non-serving client.
 The bound node is its first contact; authenticated discovery can lead to other
 providers. It creates no collection selection or replication interest. Workspace
-selection does not change sync or maintenance settings or start a second sync
+selection does not change collection selections or maintenance settings or start a second sync
 service. Node synchronization follows native-selected collections independently
 of the current request's workspace.
 

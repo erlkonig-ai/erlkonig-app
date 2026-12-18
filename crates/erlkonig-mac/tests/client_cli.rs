@@ -56,7 +56,6 @@ fn start_synthetic_owner(prefix: &str) -> (Scratch, PathBuf, Runtime, String) {
             &view,
             &NodeSettings {
                 mcp_port: port,
-                sync_enabled: false,
                 maintenance_enabled: false,
             },
         )

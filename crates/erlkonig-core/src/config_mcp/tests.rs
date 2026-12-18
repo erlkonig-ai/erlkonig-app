@@ -506,7 +506,7 @@ fn sharing_read_write_admits_authored_commit_and_opt_in_delegation_is_bounded() 
     let recipient_private = recipient.create("Recipient private");
     let recipient_private_routes = recipient.workspace(&recipient_private).routes;
     let settings = recipient.call("config_set_settings", json!({"observation":recipient.inspect()["observation"],
-        "mcp_port":0,"sync_enabled":false,"maintenance_enabled":false})).unwrap()["settings"].clone();
+        "mcp_port":0,"maintenance_enabled":false})).unwrap()["settings"].clone();
     let runtime = recipient.inspect()["runtime"].clone();
     let key_bytes = std::fs::read(&recipient.config.binding.key).unwrap();
     let id = owner.create("Collaboration");
@@ -534,7 +534,7 @@ fn sharing_read_write_admits_authored_commit_and_opt_in_delegation_is_bounded() 
     // The grantor already persisted recipient evidence; an imported recipient
     // foundation is admitted without re-signing or copying a key.
     recipient.replicate_to(&owner, &local);
-    assert!(!recipient.run_node_maintenance(), "explicitly disabled services remain disabled");
+    assert!(!recipient.run_node_maintenance(), "maintenance stays disabled");
     assert!(!call(&owner.dispatch, "goals_list", json!({"workspace":id})).unwrap().contains("Recipient authored"));
     assert!(owner.run_node_maintenance());
     assert!(call(&owner.dispatch, "goals_list", json!({"workspace":id})).unwrap().contains("Recipient authored"));
@@ -965,7 +965,7 @@ fn missing_config_payload_error_never_exposes_a_bearer_handle() {
                 &node.signer,
                 entity! {
                     config::anchor:attrs::NODE_SETTINGS,attrs::mcp_port:0_u16,
-                    attrs::sync_enabled:false,attrs::maintenance_enabled:false,
+                    attrs::maintenance_enabled:false,
                 },
             )
             .unwrap();
@@ -1080,7 +1080,7 @@ fn settings_conflicts_are_inspected_and_explicitly_reconciled() {
     for port in [12123_u16, 12124] {
         f.annotate(
             entity! { config::anchor:attrs::NODE_SETTINGS, attrs::mcp_port:port,
-            attrs::sync_enabled:true, attrs::maintenance_enabled:false },
+            attrs::maintenance_enabled:false },
         );
     }
     let inspected = f.inspect();
@@ -1093,19 +1093,22 @@ fn settings_conflicts_are_inspected_and_explicitly_reconciled() {
     );
     assert_eq!(inspected["settings_revisions"].as_array().unwrap().len(), 2);
     let before = std::fs::read(&f.config.binding.pile).unwrap();
-    let mut args = json!({"observation":inspected["observation"],"mcp_port":0,"sync_enabled":false,"maintenance_enabled":true,"peers":["invalid"]});
+    let mut args = json!({"observation":inspected["observation"],"mcp_port":0,"maintenance_enabled":true,"peers":["invalid"]});
     assert!(f.call("config_set_settings", args.clone()).is_err());
     assert_eq!(std::fs::read(&f.config.binding.pile).unwrap(), before);
     args["peers"] = json!([]);
     assert!(f.call("config_set_settings", args.clone()).is_err(), "removed peer fields are unsupported, not accepted as no-ops");
     assert_eq!(std::fs::read(&f.config.binding.pile).unwrap(), before);
     args.as_object_mut().unwrap().remove("peers");
+    args["sync_enabled"] = json!(false);
+    assert!(f.call("config_set_settings", args.clone()).is_err());
+    args.as_object_mut().unwrap().remove("sync_enabled");
     let saved = f.call("config_set_settings", args.clone()).unwrap();
     assert_eq!(saved["mcp_url"], "http://127.0.0.1:41773/");
     assert_eq!(saved["port_restart_required"], true);
     let now = f.inspect();
     assert!(now["settings_problem"].is_null());
-    assert_eq!(now["settings"]["sync_enabled"], false);
+    assert!(now["settings"].get("sync_enabled").is_none());
     assert_eq!(now["settings"]["maintenance_enabled"], true);
     assert!(now["settings"].get("peers").is_none());
     assert!(

@@ -63,7 +63,6 @@ impl Fixture {
             &view,
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled: false,
                 maintenance_enabled: false,
             },
         )
@@ -142,7 +141,6 @@ fn framing_upgrade_retains_source_identity_config_and_restart_selection() {
         view.settings().unwrap(),
         NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: false
         }
     );
@@ -692,7 +690,6 @@ fn historical_writer_config_and_workspace_survive_canonical_startup_and_restart(
         runtime.config().unwrap().settings().unwrap(),
         NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: false,
         }
     );

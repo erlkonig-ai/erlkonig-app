@@ -242,7 +242,7 @@ impl Scratch {
         policy: CollectionPolicy,
         person: Id,
         history: &Fragment,
-        sync_enabled: bool,
+        maintenance_enabled: bool,
     ) -> Result<Self> {
         let mut node = NodeStore::open(&layout.default_pile(), signer.clone())?;
         let view = node.config()?;
@@ -250,8 +250,7 @@ impl Scratch {
             &view,
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled,
-                maintenance_enabled: sync_enabled,
+                maintenance_enabled,
             },
         )?;
         let mut workspace = crate::workspace::Workspace::new("Placement fixture");

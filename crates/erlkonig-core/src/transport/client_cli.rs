@@ -609,7 +609,6 @@ mod tests {
                 &view,
                 &NodeSettings {
                     mcp_port: port,
-                    sync_enabled: false,
                     maintenance_enabled: false,
                 },
             )

@@ -41,7 +41,6 @@ fn fixture(dir: &Path) -> Result<Scratch> {
         &config,
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: true,
             maintenance_enabled: true,
         },
     )?;

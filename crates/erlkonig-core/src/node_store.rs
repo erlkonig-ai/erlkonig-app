@@ -30,7 +30,6 @@ use crate::workspace::Workspace;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeSettings {
     pub mcp_port: u16,
-    pub sync_enabled: bool,
     pub maintenance_enabled: bool,
 }
 
@@ -38,7 +37,6 @@ impl Default for NodeSettings {
     fn default() -> Self {
         Self {
             mcp_port: 41773,
-            sync_enabled: true,
             maintenance_enabled: true,
         }
     }
@@ -244,14 +242,13 @@ impl ConfigView {
         let mut candidates = Vec::new();
         for state in states {
             let before = candidates.len();
-            for (mcp_port, sync_enabled, maintenance_enabled) in find!(
-                (port: u16, sync: bool, maintain: bool),
+            for (mcp_port, maintenance_enabled) in find!(
+                (port: u16, maintain: bool),
                 pattern!(&facts, [{ state @ attrs::mcp_port: ?port,
-                    attrs::sync_enabled: ?sync, attrs::maintenance_enabled: ?maintain }])
+                    attrs::maintenance_enabled: ?maintain }])
             ) {
                 candidates.push(NodeSettings {
                     mcp_port,
-                    sync_enabled,
                     maintenance_enabled,
                 });
             }
@@ -545,7 +542,6 @@ impl NodeStore {
         let fragment = entity! {
             config::anchor: attrs::NODE_SETTINGS,
             attrs::mcp_port: value.mcp_port,
-            attrs::sync_enabled: value.sync_enabled,
             attrs::maintenance_enabled: value.maintenance_enabled,
             metadata::supersedes*: previous,
         };

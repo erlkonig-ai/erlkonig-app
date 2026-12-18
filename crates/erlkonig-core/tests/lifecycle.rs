@@ -25,7 +25,6 @@ fn fixture() -> (tempfile::TempDir, Layout) {
         &view,
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: false,
         },
     )
@@ -470,7 +469,7 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
 }
 
 #[test]
-fn pause_changes_do_not_change_identity_or_store_and_restart_preserves_settings() {
+fn maintenance_changes_do_not_change_identity_or_store_and_restart_preserves_settings() {
     let (_dir, layout) = fixture();
     let mut app = Runtime::start(&layout).unwrap();
     let identity = app.status().node_id;
@@ -478,18 +477,16 @@ fn pause_changes_do_not_change_identity_or_store_and_restart_preserves_settings(
         &app.config().unwrap(),
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: true,
         },
     )
     .unwrap();
     wait_for(&app, |s| s.node.maintenance_running);
-    assert!(!app.status().node.sync_running);
+    assert!(app.status().node.sync_running);
     app.put_settings(
         &app.config().unwrap(),
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: false,
         },
     )
@@ -519,7 +516,6 @@ fn two_app_directories_cannot_start_two_endpoints_for_one_identity() {
             &first.config().unwrap(),
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled: true,
                 maintenance_enabled: false,
             },
         )
@@ -548,7 +544,6 @@ fn unreadable_config_stops_the_owned_session() {
         &app.config().unwrap(),
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: true,
         },
     )
@@ -584,7 +579,6 @@ fn gui_fixture() {
         &view,
         &NodeSettings {
             mcp_port: 0,
-            sync_enabled: false,
             maintenance_enabled: false,
         },
     )
@@ -629,7 +623,6 @@ fn force_quit_fixture() {
             &expected,
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled: false,
                 maintenance_enabled: false,
             },
         )
@@ -771,13 +764,12 @@ mod rules {
         }
     }
 
-    fn start(layout: &Layout, sync_enabled: bool, maintenance_enabled: bool) -> Runtime {
+    fn start(layout: &Layout, maintenance_enabled: bool) -> Runtime {
         let app = Runtime::start(layout).unwrap();
         app.put_settings(
             &app.config().unwrap(),
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled,
                 maintenance_enabled,
             },
         )
@@ -796,7 +788,7 @@ mod rules {
     fn workspace_rules_run_in_the_node_session_catch_up_after_restart_and_stop_promptly() {
         let (_dir, layout) = fixture();
         // Maintenance off: routed rules are not evaluated.
-        let mut app = start(&layout, false, false);
+        let mut app = start(&layout, false);
         app.create_workspace(&app.config().unwrap(), "Rules").unwrap();
         let handle = rules_root(&app);
         let signer = signing_key_file::load_existing(&layout.default_key()).unwrap();
@@ -830,7 +822,7 @@ mod rules {
         app.finish().unwrap();
 
         // Maintenance on: new input concludes, through the ordinary session.
-        let mut app = start(&layout, false, true);
+        let mut app = start(&layout, true);
         wait_for(&app, |s| s.rule_roots == 1 && s.rule_publications >= 1);
         assert!(has(&mut external, root, x1, output, y1));
         let status = app.status();
@@ -846,7 +838,7 @@ mod rules {
         link(&mut fact, x2, input, y1);
         external.commit(root, &signer, fact.into()).unwrap();
         external.flush().unwrap();
-        let mut app = start(&layout, false, true);
+        let mut app = start(&layout, true);
         wait_until(|| has(&mut external, root, x2, output, y1));
         wait_for(&app, |s| s.rule_publications >= 1);
 
@@ -886,7 +878,7 @@ mod rules {
     #[test]
     fn workspace_rules_run_on_shared_pile_worker_when_sync_and_maintenance_are_enabled() {
         let (_dir, layout) = fixture();
-        let mut app = start(&layout, true, true);
+        let mut app = start(&layout, true);
         app.create_workspace(&app.config().unwrap(), "Sync Rules")
             .unwrap();
         let handle = rules_root(&app);

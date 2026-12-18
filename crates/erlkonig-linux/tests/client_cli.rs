@@ -44,7 +44,6 @@ fn start_synthetic_owner() -> (tempfile::TempDir, PathBuf, Runtime, String) {
             &view,
             &NodeSettings {
                 mcp_port: port,
-                sync_enabled: false,
                 maintenance_enabled: false,
             },
         )

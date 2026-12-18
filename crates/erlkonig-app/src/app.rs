@@ -1493,7 +1493,7 @@ mod tests {
 
     // These enter App::start, the same startup thread used by the Linux GUI,
     // but do not poll client discovery, updates or native display/hardware.
-    // The tiny scratch node explicitly disables sync and maintenance.
+    // The tiny scratch node disables maintenance.
     #[cfg(target_os = "linux")]
     struct GuiNode {
         _temp: tempfile::TempDir,
@@ -1528,7 +1528,6 @@ mod tests {
                 &view,
                 &NodeSettings {
                     mcp_port: 0,
-                    sync_enabled: false,
                     maintenance_enabled: false,
                 },
             )
