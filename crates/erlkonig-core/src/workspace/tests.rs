@@ -10,11 +10,22 @@ fn erp_role_extends_the_workspace_role_table() {
     let public = faculties::collection_names::table();
     let supported = roles();
     assert_eq!(&supported[..public.len()], &public);
-    assert_eq!(supported.len(), public.len() + 1);
+    assert_eq!(supported.len(), public.len() + 3);
     let erp = faculties_erp::bookkeeping::DEFAULT_SCOPE_ID;
+    let faculty = crate::loaded_faculty::FACULTY_SCOPE_ID;
+    let faculty_selection = crate::loaded_faculty::FACULTY_SELECTION_SCOPE_ID;
     assert!(!public.iter().any(|(role, name)| *role == erp || *name == "erp"));
-    assert_eq!(supported.last(), Some(&(erp, "erp")));
+    assert_eq!(
+        &supported[public.len()..],
+        &[
+            (erp, "erp"),
+            (faculty, "faculty"),
+            (faculty_selection, "faculty-selection"),
+        ]
+    );
     assert_eq!(role_name(erp), Some("erp"));
+    assert_eq!(role_name(faculty), Some("faculty"));
+    assert_eq!(role_name(faculty_selection), Some("faculty-selection"));
     for (role, name) in public {
         assert_eq!(role_name(role), Some(name));
     }
@@ -174,7 +185,15 @@ fn local_discovery_preserves_bytes_distinguishes_same_names_and_supports_exact_p
     assert!(discovery.select(erp, own.handle()).is_ok());
     assert!(discovery.select(erp, read_only.handle()).is_ok());
     assert!(discovery.select(erp, denied.handle()).is_err());
-    assert!(discovery.select(genid().id, own.handle()).is_err());
+    let custom_role = genid().id;
+    assert!(discovery.select(custom_role, own.handle()).is_ok());
+    assert!(discovery.select(custom_role, denied.handle()).is_err());
+    assert!(roles().iter().any(|(id, name)| {
+        *id == crate::loaded_faculty::FACULTY_SCOPE_ID && *name == "faculty"
+    }));
+    assert!(roles().iter().any(|(id, name)| {
+        *id == crate::loaded_faculty::FACULTY_SELECTION_SCOPE_ID && *name == "faculty-selection"
+    }));
     assert!(
         discovery
             .select(wiki, CollectionHandle::new([95; 32]))

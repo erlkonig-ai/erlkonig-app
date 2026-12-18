@@ -51,6 +51,28 @@ def run (envelope : String) : String :=
 end CustomStatus
 "#;
 
+const KILN_LEAN: &str = r#"namespace KilnStatus
+def hasSubstr (hay needle : List Char) : Bool :=
+  match needle with
+  | [] => true
+  | _ =>
+    let rec go : List Char -> Bool
+      | [] => false
+      | xs@(_ :: rest) =>
+        if xs.take needle.length == needle then true else go rest
+    go hay
+
+theorem hasSubstr_hit : hasSubstr "abc".toList "b".toList = true := by decide
+
+@[export erlkonig_kiln_status]
+def run (envelope : String) : String :=
+  if hasSubstr envelope.toList "Kiln Blue @ 1220C".toList then
+    "kiln-read-verified:Kiln Blue @ 1220C"
+  else
+    "kiln-missing-fact"
+end KilnStatus
+"#;
+
 struct McpHttpSession {
     client: reqwest::blocking::Client,
     url: String,
@@ -428,4 +450,226 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
     );
 
     runtime2.finish().unwrap();
+}
+
+#[test]
+fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() {
+    let tc = LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for Runtime ConfigMcp Lean E2E test");
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir).unwrap();
+    let signer = init::prepare(&layout.bootstrap()).unwrap();
+    let pub_key = signer.verifying_key();
+    let trust = vec![pub_key];
+    let one = NonZeroUsize::new(1).unwrap();
+
+    // Start ordinary Runtime with quiet settings (mcp_port=0, maintenance_enabled=false).
+    {
+        let mut node = NodeStore::open(&layout.default_pile(), signer.clone()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+            },
+        )
+        .unwrap();
+        node.close().unwrap();
+    }
+
+    let mut runtime = Runtime::start(&layout).unwrap();
+    let mut http = McpHttpSession::open(&runtime, &layout);
+
+    // 1. Create workspace + add "faculty" + open-world custom 32-hex domain role entirely via ConfigMcp!
+    let custom_role_id = genid().id;
+    let custom_role_hex = format!("{custom_role_id:X}");
+
+    let inspect0: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    assert_eq!(inspect0["trusted_faculty_collections"], json!([]));
+    let ws0 = serde_json::from_str::<Value>(&call_text(&http.call(
+        "config_create_workspace",
+        json!({"observation": inspect0["observation"], "label": "Pottery Studio"}),
+    )))
+    .unwrap()["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let inspect1: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let ws1 = serde_json::from_str::<Value>(&call_text(&http.call(
+        "config_edit_workspace",
+        json!({"observation": inspect1["observation"], "workspace": ws0, "add_private_role": "faculty"}),
+    )))
+    .unwrap()["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let inspect2: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let ws2 = serde_json::from_str::<Value>(&call_text(&http.call(
+        "config_edit_workspace",
+        json!({"observation": inspect2["observation"], "workspace": ws1, "add_private_role": custom_role_hex}),
+    )))
+    .unwrap()["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let inspect3: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let ws_obj = inspect3["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws2.as_str()))
+        .unwrap();
+    let faculty_root_str = ws_obj["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"].as_str() == Some("faculty"))
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let custom_root_str = ws_obj["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role_id"].as_str() == Some(custom_role_hex.as_str()))
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Publish one brand-new Lean 4 tool reading the custom 32-hex domain role into the workspace's faculty collection.
+    let faculty_handle = erlkonig_core::config::parse_handle(&faculty_root_str).unwrap();
+    let custom_handle = erlkonig_core::config::parse_handle(&custom_root_str).unwrap();
+    let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+    let faculty_col = storage
+        .with_store(|store, _, _| {
+            let snap = store.snapshot()?;
+            triblespace::core::collection::Collection::<blobencodings::SimpleArchive>::open(
+                &snap,
+                faculty_handle,
+            )
+            .map_err(|e| anyhow!("{e:?}"))
+        })
+        .unwrap();
+    let custom_col = storage
+        .with_store(|store, _, _| {
+            let snap = store.snapshot()?;
+            triblespace::core::collection::Collection::<blobencodings::SimpleArchive>::open(
+                &snap,
+                custom_handle,
+            )
+            .map_err(|e| anyhow!("{e:?}"))
+        })
+        .unwrap();
+
+    // Seed one fact in the custom domain collection (unknown to Rust).
+    storage
+        .with_store(|store, signer, _| {
+            let frag = entity! { triblespace::core::metadata::description: "Kiln Blue @ 1220C" };
+            store
+                .commit(custom_col, signer, frag)
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let src_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = storage
+        .with_store(|store, _, _| {
+            let h = store
+                .put(KILN_LEAN.to_owned())
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok(h)
+        })
+        .unwrap();
+    let spec = LeanBuildSpec {
+        entry_module: "KilnStatus",
+        modules: vec![LeanModuleSource {
+            module_name: "KilnStatus",
+            blob_handle: src_h,
+        }],
+        exports: vec![LeanExportSpec::utf8("erlkonig_kiln_status")],
+    };
+    let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+    storage
+        .with_store(|store, signer, _| {
+            let cap = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                entity! { capability_action: ACTION_FACULTY_COMPILE }
+                    .facts()
+                    .clone(),
+            );
+            let cap_h = store.put(cap).map_err(|e| anyhow!("{e:?}"))?;
+            store
+                .insert_proof(CapabilityProof::new(inputs, signer, cap_h, pub_key))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok(())
+        })
+        .unwrap();
+    let build_dir = dir.path().join("build-custom-config-mcp");
+    let compiled = storage
+        .with_store(|store, _, _| {
+            let snap = store.snapshot()?;
+            compile_authorized(&snap, &tc, &trust, pub_key, one, &spec, &build_dir)
+                .map_err(|e| anyhow!("{e}"))
+        })
+        .unwrap();
+    std::fs::remove_dir_all(&build_dir).unwrap();
+
+    publish_tool_revision(
+        &storage,
+        faculty_col,
+        "kiln_status",
+        "Unknown-domain kiln status over custom 32-hex role",
+        r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        &[custom_role_id],
+        "erlkonig_kiln_status",
+        Some(KILN_LEAN.as_bytes()),
+        Some(&compiled.bytes),
+        Some(&hex::encode(compiled.build_inputs.as_bytes())),
+        Some(&hex::encode(compiled.artifact_resource.as_bytes())),
+        &[],
+    )
+    .unwrap();
+    storage.close().unwrap();
+
+    // 3. Before trusting via ConfigMcp: appears in tools/list, refuses execution.
+    assert!(http.tool_names().iter().any(|n| n == "kiln_status"));
+    let refused = http.call("kiln_status", json!({"workspace": ws2}));
+    assert_eq!(refused["result"]["isError"], Value::Bool(true), "{refused}");
+    assert!(refused.to_string().contains("host has not consented"), "{refused}");
+
+    // 4. Trust live via ConfigMcp (`config_set_trusted_faculty_collection`) -> immediate execution!
+    let inspect4: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let trust_ok: Value = serde_json::from_str(&call_text(&http.call(
+        "config_set_trusted_faculty_collection",
+        json!({"observation": inspect4["observation"], "root": faculty_root_str, "trusted": true}),
+    )))
+    .unwrap();
+    assert_eq!(trust_ok["trusted_faculty_collections"], json!([faculty_root_str]));
+
+    let ok = call_text(&http.call("kiln_status", json!({"workspace": ws2})));
+    assert_eq!(ok, "kiln-read-verified:Kiln Blue @ 1220C", "{ok}");
+
+    // 5. Revoke live via ConfigMcp -> immediate refusal on the next call!
+    let inspect5: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let revoke_ok: Value = serde_json::from_str(&call_text(&http.call(
+        "config_set_trusted_faculty_collection",
+        json!({"observation": inspect5["observation"], "root": faculty_root_str, "trusted": false}),
+    )))
+    .unwrap();
+    assert_eq!(revoke_ok["trusted_faculty_collections"], json!([]));
+
+    let revoked = http.call("kiln_status", json!({"workspace": ws2}));
+    assert_eq!(revoked["result"]["isError"], Value::Bool(true), "{revoked}");
+    assert!(revoked.to_string().contains("host has not consented"), "{revoked}");
+
+    runtime.finish().unwrap();
 }

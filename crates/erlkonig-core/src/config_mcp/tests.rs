@@ -2658,3 +2658,195 @@ fn workspace_selector_follows_unmarked_additions_and_explicit_edits_only_on_new_
     assert_eq!(resolve("Sky CC").unwrap(), personal);
     assert_eq!(resolve("Personal").unwrap(), personal);
 }
+
+#[test]
+fn config_mcp_manages_trusted_faculty_collections_and_open_world_custom_roles() {
+    let f = Fixture::new();
+
+    // 1. config_list_collections advertises substrate "faculty" and "faculty-selection" roles.
+    let listed = f.call("config_list_collections", json!({})).unwrap();
+    let role_names: BTreeSet<&str> = listed["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["role"].as_str())
+        .collect();
+    assert!(role_names.contains("faculty"), "{role_names:?}");
+    assert!(role_names.contains("faculty-selection"), "{role_names:?}");
+
+    // 2. Create a workspace and add both "faculty" and an open-world 32-hex custom domain role ID.
+    let ws1 = f.create("Open-World Studio");
+    let obs = f.inspect()["observation"].clone();
+    let ws2 = f
+        .call(
+            "config_edit_workspace",
+            json!({
+                "observation": obs,
+                "workspace": ws1,
+                "add_private_role": "faculty",
+            }),
+        )
+        .unwrap()["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let custom_role = format!("{:X}", genid().id);
+    let obs = f.inspect()["observation"].clone();
+    let ws3 = f
+        .call(
+            "config_edit_workspace",
+            json!({
+                "observation": obs,
+                "workspace": ws2,
+                "add_private_role": custom_role,
+            }),
+        )
+        .unwrap()["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Inspect confirms both routes exist; custom role carries exact 32-hex role_id and role=null.
+    let inspected = f.inspect();
+    assert_eq!(inspected["trusted_faculty_collections"], json!([]));
+    assert_eq!(inspected["trusted_faculty_collection_conflicts"], json!([]));
+    let ws_obj = inspected["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws3.as_str()))
+        .unwrap();
+    let faculty_root = ws_obj["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"].as_str() == Some("faculty"))
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let custom_root = ws_obj["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role_id"].as_str() == Some(custom_role.as_str()))
+        .unwrap();
+    assert!(custom_root["role"].is_null());
+    let custom_root_handle = custom_root["root"].as_str().unwrap().to_owned();
+
+    // Also route a second workspace explicitly using "faculty" + the 32-hex custom role ID.
+    let obs = f.inspect()["observation"].clone();
+    let ws_explicit = f
+        .call(
+            "config_create_workspace",
+            json!({
+                "observation": obs,
+                "label": "Explicit Custom Role WS",
+                "routes": [
+                    {"role": "faculty", "root": faculty_root},
+                    {"role": custom_role, "root": custom_root_handle},
+                ]
+            }),
+        )
+        .unwrap()["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!ws_explicit.is_empty());
+
+    // 3. Trust refusals: unknown handle and foreign denied collection (READ=false).
+    let foreign = ed25519_dalek::SigningKey::from_bytes(&[91; 32]);
+    let denied_root = {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let col = node
+            .pile
+            .collection(
+                "foreign denied faculty",
+                faculties::collection_names::private_policy(foreign.verifying_key()),
+            )
+            .unwrap();
+        format!("blake3:{}", hex::encode(col.handle().raw))
+    };
+    let obs = f.inspect()["observation"].clone();
+    assert!(
+        f.call(
+            "config_set_trusted_faculty_collection",
+            json!({"observation": obs, "root": format!("blake3:{}", "ee".repeat(32)), "trusted": true}),
+        )
+        .is_err()
+    );
+    assert!(
+        f.call(
+            "config_set_trusted_faculty_collection",
+            json!({"observation": obs, "root": denied_root, "trusted": true}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("READ")
+    );
+
+    // 4. Trust faculty_root cleanly; stale observation is refused.
+    let stale_obs = f.inspect()["observation"].clone();
+    let trusted_reply = f
+        .call(
+            "config_set_trusted_faculty_collection",
+            json!({"observation": stale_obs, "root": faculty_root, "trusted": true}),
+        )
+        .unwrap();
+    assert_eq!(trusted_reply["trusted"], json!(true));
+    assert_eq!(
+        trusted_reply["trusted_faculty_collections"],
+        json!([faculty_root])
+    );
+    assert_eq!(trusted_reply["trusted_faculty_collection_conflicts"], json!([]));
+    assert!(
+        f.call(
+            "config_set_trusted_faculty_collection",
+            json!({"observation": stale_obs, "root": faculty_root, "trusted": false}),
+        )
+        .is_err()
+    );
+
+    // 5. Open-world conflicting maximal head (enrolled=false without superseding) fails closed AND is reported.
+    let faculty_handle = parse_handle(&faculty_root).unwrap();
+    f.annotate(entity! {
+        metadata::tag: attrs::TRUSTED_FACULTY_COLLECTION,
+        attrs::trusted_faculty_collection: faculty_handle,
+        attrs::enrolled: false,
+    });
+    let conflicted = f.inspect();
+    assert_eq!(conflicted["trusted_faculty_collections"], json!([]));
+    assert_eq!(
+        conflicted["trusted_faculty_collection_conflicts"],
+        json!([faculty_root])
+    );
+
+    // 6. Explicit revoke supersedes all maximal heads and clears the conflict.
+    let revoked = f
+        .call(
+            "config_set_trusted_faculty_collection",
+            json!({
+                "observation": conflicted["observation"],
+                "root": faculty_root,
+                "trusted": false,
+            }),
+        )
+        .unwrap();
+    assert_eq!(revoked["trusted"], json!(false));
+    assert_eq!(revoked["trusted_faculty_collections"], json!([]));
+    assert_eq!(revoked["trusted_faculty_collection_conflicts"], json!([]));
+
+    // 7. Revoking an unresident handle is still permitted.
+    let obs = f.inspect()["observation"].clone();
+    let unresident = format!("blake3:{}", "dd".repeat(32));
+    assert_eq!(
+        f.call(
+            "config_set_trusted_faculty_collection",
+            json!({"observation": obs, "root": unresident, "trusted": false}),
+        )
+        .unwrap()["trusted"],
+        json!(false)
+    );
+}

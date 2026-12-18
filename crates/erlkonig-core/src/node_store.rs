@@ -269,11 +269,15 @@ impl ConfigView {
     }
 
     /// Exact collection handles explicitly trusted by this host (in its private
-    /// `config` collection) to authorize native loaded-faculty execution.
-    /// Conflicting maximal heads for one handle fail closed (excluded).
-    pub fn trusted_faculty_collections(
+    /// `config` collection) to authorize native loaded-faculty execution, plus
+    /// any handles whose maximal trust observations conflict (excluded from
+    /// `trusted`, i.e. fail closed, while remaining visible for inspection).
+    pub fn trusted_faculty_collection_status(
         &self,
-    ) -> Result<std::collections::BTreeSet<CollectionHandle>> {
+    ) -> Result<(
+        std::collections::BTreeSet<CollectionHandle>,
+        std::collections::BTreeSet<CollectionHandle>,
+    )> {
         let facts = self.facts()?;
         let order = ObservationOrder::new(&facts, metadata::supersedes.id());
         let mut by_handle: BTreeMap<CollectionHandle, Vec<bool>> = BTreeMap::new();
@@ -291,12 +295,26 @@ impl ConfigView {
             by_handle.entry(handle).or_default().push(enrolled);
         }
         let mut trusted = std::collections::BTreeSet::new();
+        let mut conflicted = std::collections::BTreeSet::new();
         for (handle, flags) in by_handle {
-            if !flags.is_empty() && flags.iter().all(|flag| *flag) {
+            let has_true = flags.iter().any(|flag| *flag);
+            let has_false = flags.iter().any(|flag| !*flag);
+            if has_true && has_false {
+                conflicted.insert(handle);
+            } else if has_true {
                 trusted.insert(handle);
             }
         }
-        Ok(trusted)
+        Ok((trusted, conflicted))
+    }
+
+    /// Exact collection handles explicitly trusted by this host (in its private
+    /// `config` collection) to authorize native loaded-faculty execution.
+    /// Conflicting maximal heads for one handle fail closed (excluded).
+    pub fn trusted_faculty_collections(
+        &self,
+    ) -> Result<std::collections::BTreeSet<CollectionHandle>> {
+        Ok(self.trusted_faculty_collection_status()?.0)
     }
 
     /// Exact current revision IDs, never a global or per-session selection.
@@ -751,10 +769,7 @@ impl NodeStore {
         workspace: &mut Workspace,
         name: &str,
     ) -> Result<triblespace::core::repo::memoryrepo::MemoryStore> {
-        let (role, name) = crate::workspace::roles()
-            .into_iter()
-            .find(|(_, label)| *label == name)
-            .context("unknown faculty role; use config_list_collections")?;
+        let (role, name) = crate::workspace::parse_role(name)?;
         if workspace.routes.contains_key(&role) {
             bail!("workspace already has a {name} route; inspect the current binding");
         }

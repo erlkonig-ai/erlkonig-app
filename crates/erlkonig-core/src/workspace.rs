@@ -21,7 +21,30 @@ use crate::config::NodeBinding;
 pub fn roles() -> Vec<(Id, &'static str)> {
     let mut roles = faculties::collection_names::table();
     roles.push((faculties_erp::bookkeeping::DEFAULT_SCOPE_ID, "erp"));
+    roles.push((crate::loaded_faculty::FACULTY_SCOPE_ID, "faculty"));
+    roles.push((
+        crate::loaded_faculty::FACULTY_SELECTION_SCOPE_ID,
+        "faculty-selection",
+    ));
     roles
+}
+
+/// Resolve a role specifier: either a known role name (from [`roles`]) or an
+/// explicit 32-hex open-world custom domain role ID (`b246c8b1`).
+pub(crate) fn parse_role(spec: &str) -> Result<(Id, String)> {
+    if let Some((role, name)) = roles().into_iter().find(|(_, name)| *name == spec) {
+        return Ok((role, name.to_owned()));
+    }
+    if spec.len() == 32 && spec.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let role = Id::from_hex(spec).context("invalid 32-hex faculty role ID")?;
+        let label = role_name(role)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{role:X}"));
+        return Ok((role, label));
+    }
+    bail!(
+        "unknown faculty role; pass a role name from config_list_collections or an exact 32-hex role ID"
+    )
 }
 
 /// Report the names supported by the native workspace dispatcher.
@@ -170,10 +193,11 @@ impl Discovery {
         })
     }
 
-    /// A picker selection must name a root compatible with the selected role
-    /// and usable by this signer. This does not confer missing permissions.
-    pub fn select(&self, role: Id, handle: CollectionHandle) -> Result<RootChoice> {
-        role_name(role).context("unknown faculty role")?;
+    /// A picker selection must name a root usable by this signer. Role IDs are
+    /// open-world so user-defined loaded faculties can route custom domain
+    /// collections without hardcoding them in Rust (`b246c8b1`). This does not
+    /// confer missing permissions.
+    pub fn select(&self, _role: Id, handle: CollectionHandle) -> Result<RootChoice> {
         let root = self.probe(handle)?;
         if !root.read && !root.write {
             bail!("selected signer has neither READ nor WRITE admission to this exact root");
