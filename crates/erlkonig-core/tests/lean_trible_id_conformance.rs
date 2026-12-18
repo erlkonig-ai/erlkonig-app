@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+use erlkonig_core::lean_faculty::LeanToolchain;
 use faculties::mcp::Bytes;
 use faculties::schemas::compass::board;
 use tempfile::TempDir;
@@ -65,9 +66,10 @@ fn hex_upper(bytes: &[u8]) -> String {
 fn pure_lean_blake3_and_trible_id_match_rust_bit_for_bit() {
     let tmp = TempDir::new().expect("tempdir");
     let lean_root = lean_dir();
+    let lean = LeanToolchain::discover().expect("discover Lean toolchain");
 
     // 1. Compile Blake3.lean and TribleId.lean to .olean (kernel-checks all proofs).
-    let status = Command::new("lean")
+    let status = Command::new(&lean.lean_bin)
         .arg("-o")
         .arg(tmp.path().join("Blake3.olean"))
         .arg(lean_root.join("Blake3.lean"))
@@ -75,7 +77,7 @@ fn pure_lean_blake3_and_trible_id_match_rust_bit_for_bit() {
         .expect("invoke lean on Blake3.lean");
     assert!(status.success(), "Blake3.lean failed to compile");
 
-    let status = Command::new("lean")
+    let status = Command::new(&lean.lean_bin)
         .env("LEAN_PATH", tmp.path())
         .arg("-o")
         .arg(tmp.path().join("TribleId.olean"))
@@ -171,7 +173,7 @@ def main : IO Unit := do
 "#;
     std::fs::write(&driver_path, driver_src).expect("write Conformance.lean");
 
-    let output = Command::new("lean")
+    let output = Command::new(&lean.lean_bin)
         .env("LEAN_PATH", tmp.path())
         .arg("--run")
         .arg(&driver_path)
@@ -285,10 +287,11 @@ fn unarchive_err_tag(err: UnarchiveError) -> &'static str {
 fn pure_lean_simplearchive_exchanges_bidirectionally_with_rust_and_matches_error_order() {
     let tmp = TempDir::new().expect("tempdir");
     let lean_root = lean_dir();
+    let lean = LeanToolchain::discover().expect("discover Lean toolchain");
 
     // 1. Compile Blake3 -> TribleId -> SimpleArchive (kernel-checks all proofs).
     for module in ["Blake3", "TribleId", "SimpleArchive"] {
-        let status = Command::new("lean")
+        let status = Command::new(&lean.lean_bin)
             .env("LEAN_PATH", tmp.path())
             .arg("-o")
             .arg(tmp.path().join(format!("{module}.olean")))
@@ -437,7 +440,7 @@ def main : IO Unit := do
     );
     std::fs::write(&driver_path, driver_src).expect("write SAConformance.lean");
 
-    let output = Command::new("lean")
+    let output = Command::new(&lean.lean_bin)
         .env("LEAN_PATH", tmp.path())
         .arg("--run")
         .arg(&driver_path)
