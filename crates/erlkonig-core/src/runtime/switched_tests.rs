@@ -40,10 +40,9 @@ fn switched_node(
     (layout, legacy, typed)
 }
 
-fn settings(sync_enabled: bool, maintenance_enabled: bool) -> NodeSettings {
+fn settings(maintenance_enabled: bool) -> NodeSettings {
     NodeSettings {
         mcp_port: 0,
-        sync_enabled,
         maintenance_enabled,
     }
 }
@@ -66,7 +65,7 @@ fn switched_config_keeps_unset_and_unselected_across_reopen_and_controller_poll(
         "a switched node's configuration is its keyed successor"
     );
     let view = node.config().unwrap();
-    node.put_settings(&view, &settings(false, false)).unwrap();
+    node.put_settings(&view, &settings(false)).unwrap();
     let writer = node.writer.clone();
     let unset = writer.private_collection(&mut node.pile, "unset root").unwrap();
     let unselected = writer
@@ -120,11 +119,11 @@ fn switched_config_keeps_unset_and_unselected_across_reopen_and_controller_poll(
         let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
         let first = wait_for(&app, |s| s.config_generation >= 1).config_generation;
         thread::sleep(Duration::from_millis(1200));
-        app.put_settings(&app.config().unwrap(), &settings(false, true))
+        app.put_settings(&app.config().unwrap(), &settings(true))
             .unwrap();
         wait_for(&app, |s| s.config_generation > first && s.node.maintenance_running);
         thread::sleep(Duration::from_millis(600));
-        app.put_settings(&app.config().unwrap(), &settings(false, false))
+        app.put_settings(&app.config().unwrap(), &settings(false))
             .unwrap();
         wait_for(&app, |s| !s.node.maintenance_running);
         app.finish().unwrap();
@@ -208,7 +207,7 @@ fn a_switched_node_reports_its_typed_handle_in_status_config_inspect_and_health_
         .private_collection(&mut node.pile, "health fixture")
         .unwrap();
     let view = node.config().unwrap();
-    node.put_settings(&view, &settings(true, false)).unwrap();
+    node.put_settings(&view, &settings(false)).unwrap();
     let view = node.config().unwrap();
     node.set_health_destination(&view, Some(destination.handle()))
         .unwrap();
@@ -308,7 +307,7 @@ fn a_switched_node_appends_no_legacy_record_while_it_syncs_and_maintains() {
         .private_collection(&mut node.pile, "health fixture")
         .unwrap();
     let view = node.config().unwrap();
-    node.put_settings(&view, &settings(true, true)).unwrap();
+    node.put_settings(&view, &settings(true)).unwrap();
     let view = node.config().unwrap();
     node.set_health_destination(&view, Some(destination.handle()))
         .unwrap();
@@ -381,7 +380,7 @@ fn legacy_content_stays_readable_on_a_switched_node() {
     let legacy = init::prepare(&layout.bootstrap()).unwrap();
     let mut before = NodeStore::open(&layout.default_pile(), legacy.clone()).unwrap();
     let view = before.config().unwrap();
-    before.put_settings(&view, &settings(false, true)).unwrap();
+    before.put_settings(&view, &settings(false)).unwrap();
     let old = before
         .writer
         .clone()
@@ -415,8 +414,8 @@ fn legacy_content_stays_readable_on_a_switched_node() {
     )
     .unwrap();
     let history = crate::node_store::ConfigView::from_snapshot(snapshot.clone(), history).unwrap();
-    assert!(history.settings().unwrap().maintenance_enabled);
-    assert!(!history.settings().unwrap().sync_enabled);
+    assert!(!history.settings().unwrap().maintenance_enabled);
+    assert_eq!(history.settings().unwrap().mcp_port, 0);
     assert_ne!(node.config.handle(), faculties::config::handle(legacy.verifying_key()));
     assert_eq!(node.config().unwrap().settings().unwrap(), NodeSettings::default());
     node.close().unwrap();
@@ -439,7 +438,7 @@ fn a_switched_node_keyed_maintenance_merges_roots_and_compresses_rank9_cover() {
     let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
     let writer = node.writer.clone();
     let view = node.config().unwrap();
-    node.put_settings(&view, &settings(false, true)).unwrap();
+    node.put_settings(&view, &settings(true)).unwrap();
     let view = node.config().unwrap();
     let revision = node.create_workspace(&view, "Keyed merge bundle").unwrap();
     let workspace = node.config().unwrap().workspace(revision).unwrap().unwrap();
@@ -561,7 +560,7 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let writer = node.writer.clone();
         let view = node.config().unwrap();
-        node.put_settings(&view, &settings(false, true)).unwrap();
+        node.put_settings(&view, &settings(true)).unwrap();
         let view = node.config().unwrap();
         let revision = node.create_workspace(&view, "Switched reindex bundle").unwrap();
         let workspace = node.config().unwrap().workspace(revision).unwrap().unwrap();
@@ -878,22 +877,18 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
     assert_eq!(other_word_att.residual().len(), 10);
 }
 
-/// Cutover C7 manifest-checked hold and release via ordinary settings:
+/// Cutover C7 manifest-checked startup:
 /// 1. Explicit missing key refuses without creating a key or touching the pile.
 /// 2. Same retained P_old with a different valid ML-DSA-44 H_wrong (empty keyed
-///    config, where NodeSettings::default() would otherwise start sync) refuses
-///    before touching the pile, naming expected and found H, leaving pile bytes
-///    unchanged.
-/// 3. Matched H_A whose keyed config still has sync_enabled=true refuses before
-///    opening writable, leaving pile bytes unchanged.
-/// 4. Matched H_A with explicit sync_enabled=false, maintenance_enabled=false
-///    starts offline across config polls and retries (zero remote commits from
-///    live Peer B), then releases into live /38 sync in-process on the same
-///    checked writer via ordinary config_set_settings(sync_enabled: true,
-///    maintenance_enabled: false) and replicates Peer B's keyed commit while
-///    maintenance stays off.
+///    config) refuses before touching the pile, naming expected and found H,
+///    leaving pile bytes unchanged.
+/// 3. Matched H_A whose keyed config still has maintenance_enabled=true refuses
+///    before opening writable, leaving pile bytes unchanged.
+/// 4. Matched H_A with explicit maintenance_enabled=false starts peer sync
+///    normally with maintenance off and replicates Peer B's keyed commit over
+///    real /38 sync.
 #[test]
-fn cutover_c7_hold_refuses_mismatch_stays_offline_and_releases_into_live_pq38_sync() {
+fn cutover_c7_serve_refuses_mismatch_or_maintenance_on_and_syncs_with_maintenance_off() {
     use crate::config_projection::Manifest;
     use crate::transport::client::Client;
     use std::net::SocketAddr;
@@ -903,8 +898,8 @@ fn cutover_c7_hold_refuses_mismatch_stays_offline_and_releases_into_live_pq38_sy
         ACTION_READ, ACTION_WRITE, Collection, CollectionStoreExt, descriptor,
     };
     use triblespace::core::metadata;
-    use triblespace::core::signing::{SCHEME_ML_DSA_44, SigningPublicKey};
     use triblespace::core::repo::BlobStorePut;
+    use triblespace::core::signing::{SCHEME_ML_DSA_44, SigningPublicKey};
 
     let dir = tempfile::tempdir().unwrap();
     let dir_a = dir.path().join("peer-a");
@@ -936,12 +931,12 @@ fn cutover_c7_hold_refuses_mismatch_stays_offline_and_releases_into_live_pq38_sy
         shared_policy,
     );
 
-    // Seed Peer B with the shared collection, a keyed commit from H_B, and sync ON.
+    // Seed Peer B with the shared collection, a keyed commit from H_B, and maintenance off.
     let shared_handle = {
         let mut node_b =
             NodeStore::open_node(&layout_b.default_pile(), &layout_b.default_key()).unwrap();
         let view = node_b.config().unwrap();
-        node_b.put_settings(&view, &settings(true, false)).unwrap();
+        node_b.put_settings(&view, &settings(false)).unwrap();
         let shared = node_b
             .pile
             .register_collection::<blobencodings::SimpleArchive>(shared_desc.clone())
@@ -984,13 +979,13 @@ fn cutover_c7_hold_refuses_mismatch_stays_offline_and_releases_into_live_pq38_sy
         .map(|s| s.parse::<SocketAddr>().unwrap())
         .collect();
 
-    // Seed Peer A with sync_enabled=true, maintenance_enabled=false, shared selected,
-    // and Peer B's live bound address — so if hold fails, sync would start immediately.
+    // Seed Peer A with maintenance_enabled=true first, shared selected, and Peer B's live
+    // bound address, so step 3 tests the read-only maintenance-off refusal before step 4 runs.
     {
         let mut node_a =
             NodeStore::open_node(&layout_a.default_pile(), &layout_a.default_key()).unwrap();
         let view = node_a.config().unwrap();
-        node_a.put_settings(&view, &settings(true, false)).unwrap();
+        node_a.put_settings(&view, &settings(true)).unwrap();
         let shared = node_a
             .pile
             .register_collection::<blobencodings::SimpleArchive>(shared_desc)
@@ -1043,7 +1038,7 @@ fn cutover_c7_hold_refuses_mismatch_stays_offline_and_releases_into_live_pq38_sy
     let missing_err = Runtime::start_controlled_with_guard(
         &layout_a,
         &crate::pile_upgrade::StartupControl::new(false)
-            .with_cutover_hold(manifest_path.clone()),
+            .with_cutover_manifest(manifest_path.clone()),
         Arc::new(|| Ok(())),
     )
     .err()
@@ -1056,8 +1051,7 @@ fn cutover_c7_hold_refuses_mismatch_stays_offline_and_releases_into_live_pq38_sy
     );
 
     // 2. W14 mismatch: same retained P_old_A, different valid ML-DSA-44 H_wrong with empty
-    //    keyed config (where NodeSettings::default() has sync_enabled=true). Must refuse
-    //    before opening the pile, naming both expected H_A and found H_wrong.
+    //    keyed config. Must refuse before opening the pile, naming expected H_A and found H_wrong.
     signing_key_file::init_typed(&key_a_path, SCHEME_ML_DSA_44).unwrap();
     let LoadedKey::Typed(wrong_signer) = signing_key_file::load_any(&key_a_path).unwrap() else {
         panic!("expected typed wrong key");
@@ -1067,7 +1061,7 @@ fn cutover_c7_hold_refuses_mismatch_stays_offline_and_releases_into_live_pq38_sy
     let mismatch_err = Runtime::start_controlled_with_guard(
         &layout_a,
         &crate::pile_upgrade::StartupControl::new(false)
-            .with_cutover_hold(manifest_path.clone()),
+            .with_cutover_manifest(manifest_path.clone()),
         Arc::new(|| Ok(())),
     )
     .err()
@@ -1083,112 +1077,68 @@ fn cutover_c7_hold_refuses_mismatch_stays_offline_and_releases_into_live_pq38_sy
         "mismatch refusal must leave pile bytes unchanged"
     );
 
-    // 3. Restore H_A while sync_enabled=true: cutover hold must refuse before opening writable.
+    // 3. Restore H_A while maintenance_enabled=true: cutover serve must refuse read-only.
     std::fs::write(&key_a_path, &valid_key_bytes).unwrap();
-    let sync_on_err = Runtime::start_controlled_with_guard(
+    let maint_on_err = Runtime::start_controlled_with_guard(
         &layout_a,
         &crate::pile_upgrade::StartupControl::new(false)
-            .with_cutover_hold(manifest_path.clone()),
+            .with_cutover_manifest(manifest_path.clone()),
         Arc::new(|| Ok(())),
     )
     .err()
-    .expect("matched H with sync_enabled=true must be refused in C7 hold");
+    .expect("matched H with maintenance_enabled=true must be refused in C7 serve");
     assert!(
-        format!("{sync_on_err:#}").contains("sync_enabled=false"),
-        "expected paused-settings error: {sync_on_err:#}"
+        format!("{maint_on_err:#}").contains("maintenance_enabled=false"),
+        "expected maintenance-off error: {maint_on_err:#}"
     );
     assert_eq!(
         std::fs::read(&layout_a.default_pile()).unwrap(),
         pile_before_refusals,
-        "sync-on refusal must leave pile bytes unchanged"
+        "maintenance-on refusal must leave pile bytes unchanged"
     );
 
-    // 4. Project explicit sync_enabled=false, maintenance_enabled=false into H_A's keyed config
-    //    and start Peer A in matched cutover hold.
+    // 4. Project explicit maintenance_enabled=false into H_A's keyed config and start
+    //    Peer A via cutover serve: starts peer sync normally with maintenance off and
+    //    replicates Peer B's keyed commit over real /38 sync.
     {
         let mut node_a =
             NodeStore::open_node(&layout_a.default_pile(), &layout_a.default_key()).unwrap();
         let view = node_a.config().unwrap();
-        node_a.put_settings(&view, &settings(false, false)).unwrap();
+        node_a.put_settings(&view, &settings(false)).unwrap();
         node_a.pile.flush().unwrap();
         node_a.close().unwrap();
     }
     let mut app_a = Runtime::start_controlled_with_guard(
         &layout_a,
         &crate::pile_upgrade::StartupControl::new(false)
-            .with_cutover_hold(manifest_path),
+            .with_cutover_manifest(manifest_path),
         Arc::new(|| Ok(())),
     )
     .unwrap();
-    let held_status = wait_for(&app_a, |s| s.config_generation >= 1);
-    assert!(!held_status.node.sync_running);
-    assert!(!held_status.node.maintenance_running);
-    assert_eq!(held_status.node.services, ServiceState::Disabled);
-    let url_a = held_status.mcp_url.clone().unwrap();
+    let live_status = wait_for(&app_a, |s| s.config_generation >= 1 && s.node.sync_running);
+    assert!(!live_status.node.maintenance_running);
+    let url_a = live_status.mcp_url.clone().unwrap();
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let mcp_call = |tool: &str, args: serde_json::Value| -> Result<serde_json::Value> {
-        rt.block_on(async {
-            let mut client = Client::connect(&layout_a, &url_a).await?;
-            let result = client.call(tool, args).await;
-            client.close().await;
-            let value = result?;
-            let text = value["content"][0]["text"]
-                .as_str()
-                .context("expected text MCP content")?;
-            serde_json::from_str(text).map_err(Into::into)
-        })
-    };
-
-    // Inspect while held offline: node_id == H_A, place == P_old_A, services disabled.
-    let inspected = mcp_call("config_inspect", serde_json::json!({})).unwrap();
+    let inspected: Result<serde_json::Value> = rt.block_on(async {
+        let mut client = Client::connect(&layout_a, &url_a).await?;
+        let result = client.call("config_inspect", serde_json::json!({})).await;
+        client.close().await;
+        let value = result?;
+        let text = value["content"][0]["text"]
+            .as_str()
+            .context("expected text MCP content")?;
+        serde_json::from_str(text).map_err(Into::into)
+    });
+    let inspected = inspected.unwrap();
     assert_eq!(inspected["node_id"], h_a_hex);
     assert_eq!(inspected["place"], place_a_hex);
-    assert_eq!(inspected["runtime"]["services"], "disabled");
-    assert_eq!(inspected["runtime"]["sync_running"], false);
+    assert_eq!(inspected["runtime"]["sync_running"], true);
     assert_eq!(inspected["runtime"]["maintenance_running"], false);
-    assert_eq!(inspected["runtime"]["retry_available"], false);
 
-    // Stays offline across config polls and config_retry_services (refused when disabled).
-    thread::sleep(Duration::from_millis(600));
-    assert!(
-        mcp_call("config_retry_services", serde_json::json!({})).is_err(),
-        "retry must be refused while services are disabled"
-    );
-    let still_held = app_a.status();
-    assert!(!still_held.node.sync_running);
-    assert_eq!(still_held.transfer_bytes, 0);
-    {
-        let snap_a = crate::node_store::read_only_snapshot_as(
-            &layout_a.default_pile(),
-            faculties::storage::Host::Keyed(h_a),
-        )
-        .unwrap();
-        assert_eq!(
-            snap_a.keyed_commits(shared_handle).unwrap().len(),
-            0,
-            "zero remote commits may arrive while sync is off"
-        );
-    }
-
-    // Release via ordinary config_set_settings(sync_enabled: true, maintenance_enabled: false)
-    // on the exact same checked writer H_A and confirm real /38 peer replication from Peer B.
-    let inspected2 = mcp_call("config_inspect", serde_json::json!({})).unwrap();
-    let _ = mcp_call(
-        "config_set_settings",
-        serde_json::json!({
-            "observation": inspected2["observation"],
-            "mcp_port": 0,
-            "sync_enabled": true,
-            "maintenance_enabled": false,
-        }),
-    )
-    .unwrap();
-
-    wait_for(&app_a, |s| s.node.sync_running);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let snap_a = crate::node_store::read_only_snapshot_as(
@@ -1209,14 +1159,18 @@ fn cutover_c7_hold_refuses_mismatch_stays_offline_and_releases_into_live_pq38_sy
                         .get::<View<str>, _>(h)
                         .is_ok_and(|n| n.as_ref() == "from-peer-b-c7")
                 }),
-                "expected Peer B's keyed commit to replicate after release"
+                "expected Peer B's keyed commit to replicate over /38"
             );
             break;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for Peer B commit to replicate onto Peer A");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Peer B commit to replicate onto Peer A"
+        );
         thread::sleep(Duration::from_millis(100));
     }
     let after_sync = app_a.status();
+    assert!(after_sync.node.sync_running);
     assert!(!after_sync.node.maintenance_running);
 
     app_a.finish().unwrap();

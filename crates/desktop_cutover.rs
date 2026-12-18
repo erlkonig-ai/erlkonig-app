@@ -118,6 +118,7 @@ fn desktop_executable_dispatches_cutover_help_error_refusal_and_projection() -> 
     );
     let help_stdout = String::from_utf8_lossy(&help.stdout);
     assert!(help_stdout.contains("project-config"), "{help_stdout}");
+    assert!(help_stdout.contains("cutover serve"), "{help_stdout}");
     assert!(
         help.stderr.is_empty(),
         "unexpected stderr: {}",
@@ -149,7 +150,6 @@ fn desktop_executable_dispatches_cutover_help_error_refusal_and_projection() -> 
             &view,
             &NodeSettings {
                 mcp_port: 0,
-                sync_enabled: true,
                 maintenance_enabled: true,
             },
         )?;
