@@ -320,6 +320,7 @@ fn live(
         config.recall_budget_chars = Some(chars);
         config.wake_selection.about = view.briefed.current_text.clone();
         config.wake_selection.preferred_author = existing.as_ref().map(|state| state.person);
+        config.wake_selection.neutral_sealed_min_level = Some(1);
         config
     });
     ensure!(
