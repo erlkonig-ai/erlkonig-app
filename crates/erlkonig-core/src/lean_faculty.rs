@@ -64,7 +64,7 @@ pub const ACTION_FACULTY_LOAD: Id = id_hex!("2948C2F3DC9A820EFF29094D0EB79F4D");
 ///   `erlkonig_host_op` for native Lean `Constraint`/leaf/blob/write invocations.
 pub const LEAN_FACULTY_ABI_VERSION: u32 = 2;
 
-const BUILD_INPUT_DOMAIN: &[u8] = b"lean-faculty-build-inputs-v2\0";
+const BUILD_INPUT_DOMAIN: &[u8] = b"lean-faculty-build-inputs-v3\0";
 const ARTIFACT_DOMAIN: &[u8] = b"lean-faculty-artifact-v1\0";
 
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
@@ -85,6 +85,7 @@ type CallHostFn = unsafe extern "C" fn(
     *mut *mut u8,
     *mut usize,
 ) -> c_int;
+type ExportKindFn = unsafe extern "C" fn(*const c_char) -> c_int;
 type FreeFn = unsafe extern "C" fn(*mut u8);
 
 static RUNTIME_INIT_LOCK: Mutex<bool> = Mutex::new(false);
@@ -642,6 +643,20 @@ fn generate_abi_trampoline_c(
          }\n\n",
     );
     c.push_str("\nLEAN_EXPORT uint32_t erlkonig_faculty_abi_version(void) { return 2u; }\n");
+    c.push_str("LEAN_EXPORT int32_t erlkonig_faculty_export_kind(const char* name) {\n");
+    c.push_str("    if (!name) return 0;\n");
+    for e in exports {
+        let code = match e.kind {
+            LeanExportKind::Utf8 => 1,
+            LeanExportKind::Bytes => 2,
+            LeanExportKind::HostBytes => 3,
+        };
+        c.push_str(&format!(
+            "    if (strcmp(name, \"{}\") == 0) return {code};\n",
+            e.symbol
+        ));
+    }
+    c.push_str("    return 0;\n}\n");
     c.push_str(
         "LEAN_EXPORT void erlkonig_faculty_thread_init(void) { lean_initialize_thread(); }\n",
     );
@@ -1191,6 +1206,7 @@ pub struct LoadedLeanFaculty {
     call_utf8_fn: CallFn,
     call_bytes_fn: CallFn,
     call_host_fn: Option<CallHostFn>,
+    export_kind_fn: Option<ExportKindFn>,
     free_fn: FreeFn,
 }
 
@@ -1313,6 +1329,15 @@ impl LoadedLeanFaculty {
         } else {
             None
         };
+        let export_kind_fn: Option<ExportKindFn> = unsafe {
+            let cname = CString::new("erlkonig_faculty_export_kind").unwrap();
+            let ptr = libc::dlsym(handle, cname.as_ptr());
+            if ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute_copy(&ptr))
+            }
+        };
         let free_fn: FreeFn = unsafe { load_symbol(handle, "erlkonig_faculty_free")? };
 
         {
@@ -1343,6 +1368,7 @@ impl LoadedLeanFaculty {
             call_utf8_fn,
             call_bytes_fn,
             call_host_fn,
+            export_kind_fn,
             free_fn,
         }))
     }
@@ -1367,6 +1393,20 @@ impl LoadedLeanFaculty {
     #[cfg(target_os = "linux")]
     pub fn staged_fd(&self) -> std::os::fd::RawFd {
         self._staged.raw_fd
+    }
+
+    /// Inspect the declared calling convention of an exported symbol in this
+    /// loaded artifact (`None` if unknown or if the artifact predates
+    /// `erlkonig_faculty_export_kind`).
+    pub fn export_kind(&self, export_name: &str) -> Option<LeanExportKind> {
+        let kind_fn = self.export_kind_fn?;
+        let c_name = CString::new(export_name).ok()?;
+        match unsafe { kind_fn(c_name.as_ptr()) } {
+            1 => Some(LeanExportKind::Utf8),
+            2 => Some(LeanExportKind::Bytes),
+            3 => Some(LeanExportKind::HostBytes),
+            _ => None,
+        }
     }
 
     /// Invoke an exported `String -> String` Lean function.

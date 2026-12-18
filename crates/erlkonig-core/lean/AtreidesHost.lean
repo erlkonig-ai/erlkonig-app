@@ -20,21 +20,28 @@ namespace AtreidesHost
 @[extern "erlkonig_host_op"]
 opaque hostOp (op : UInt32) (req : @& ByteArray) : IO ByteArray
 
-def OP_LEAF_PATTERN_ESTIMATE : UInt32 := 1
-def OP_LEAF_PATTERN_PROPOSE  : UInt32 := 2
-def OP_LEAF_PATTERN_CONFIRM  : UInt32 := 3
-def OP_LEAF_LWW_ESTIMATE     : UInt32 := 4
-def OP_LEAF_LWW_PROPOSE      : UInt32 := 5
-def OP_LEAF_LWW_CONFIRM      : UInt32 := 6
-def OP_GET_BLOB              : UInt32 := 7
-def OP_PUT_BLOB              : UInt32 := 8
-def OP_STAGE_INTRINSIC       : UInt32 := 9
+def OP_LEAF_PATTERN_ESTIMATE  : UInt32 := 1
+def OP_LEAF_PATTERN_PROPOSE   : UInt32 := 2
+def OP_LEAF_PATTERN_CONFIRM   : UInt32 := 3
+def OP_LEAF_LWW_ESTIMATE      : UInt32 := 4
+def OP_LEAF_LWW_PROPOSE       : UInt32 := 5
+def OP_LEAF_LWW_CONFIRM       : UInt32 := 6
+def OP_GET_BLOB               : UInt32 := 7
+def OP_PUT_BLOB               : UInt32 := 8
+def OP_STAGE_INTRINSIC        : UInt32 := 9
+def OP_STAGE_ROOTED           : UInt32 := 10
+def OP_NOW_TAI                : UInt32 := 11
+def OP_FRESH_ID               : UInt32 := 12
+def OP_ROLE_PRESENT           : UInt32 := 13
+def OP_ARG_GET                : UInt32 := 14
+def OP_EMIT_NOTE              : UInt32 := 15
+def OP_LEAF_PATTERN_SATISFIED : UInt32 := 16
 
 -- ============================================================================
 -- Binary Packing Helpers (Fixed-Width LE, Zero JSON, Zero Hex)
 -- ============================================================================
 
-private def newBuffer : Nat → ByteArray := by
+def newBuffer : Nat → ByteArray := by
   first | exact ByteArray.emptyWithCapacity | exact ByteArray.mkEmpty
 
 def pushU32LE (buf : ByteArray) (n : Nat) : ByteArray :=
@@ -420,5 +427,125 @@ def writeProbeEntry (input : ByteArray) : IO ByteArray := do
     throw (IO.userError "intentional rollback after staging")
   else
     pure id16
+
+-- ============================================================================
+-- Typed Zero-JSON MCP Faculty Helpers (Opcodes 7..=16, Portable 4.15 & 4.37)
+-- ============================================================================
+
+def nibbleToHexChar (n : Nat) : Char :=
+  if n < 10 then Char.ofNat ('0'.toNat + n)
+  else Char.ofNat ('a'.toNat + (n - 10))
+
+def charsToStr (cs : List Char) : String :=
+  cs.foldl (fun acc c => acc.push c) ""
+
+def bytesToHex (bs : ByteArray) : String := Id.run do
+  let mut out := ""
+  for i in [0:bs.size] do
+    let b := (bs.get! i).toNat
+    out := out.push (nibbleToHexChar (b / 16))
+    out := out.push (nibbleToHexChar (b % 16))
+  pure out
+
+def trimStr (s : String) : String :=
+  let isWs (c : Char) := c == ' ' || c == '\t' || c == '\n' || c == '\r'
+  let dropped := s.toList.dropWhile isWs
+  let rev := dropped.reverse.dropWhile isWs
+  charsToStr rev.reverse
+
+def toLowerStr (s : String) : String :=
+  charsToStr (s.toList.map fun c =>
+    if 'A' ≤ c && c ≤ 'Z' then Char.ofNat (c.toNat + 32) else c)
+
+/-- Decode big-endian signed 128-bit TAI nanosecond lower bound from a 32-byte `NsTAIInterval`. -/
+def taiLowerNs (raw32 : ByteArray) : Int := Id.run do
+  if raw32.size < 16 then
+    return 0
+  let mut acc : Nat := 0
+  for i in [0:16] do
+    acc := acc * 256 + (raw32.get! i).toNat
+  let signBit : Nat := Nat.pow 2 127
+  if acc ≥ signBit then
+    (acc : Int) - ((Nat.pow 2 128 : Nat) : Int)
+  else
+    (acc : Int)
+
+def getUtf8Blob? (handle32 : ByteArray) : IO (Option String) := do
+  try
+    let bs ← hostOp OP_GET_BLOB handle32
+    pure (String.fromUTF8? bs)
+  catch _ =>
+    pure none
+
+def putUtf8Blob (text : String) : IO ByteArray :=
+  hostOp OP_PUT_BLOB text.toUTF8
+
+def nowTaiInterval : IO ByteArray :=
+  hostOp OP_NOW_TAI ByteArray.empty
+
+def freshId16 : IO ByteArray :=
+  hostOp OP_FRESH_ID ByteArray.empty
+
+def isRolePresent (role16 : ByteArray) : IO Bool := do
+  let resp ← hostOp OP_ROLE_PRESENT role16
+  pure (resp.size > 0 && resp.get! 0 != 0)
+
+def emitHostNote (note : String) : IO Unit := do
+  let _ ← hostOp OP_EMIT_NOTE note.toUTF8
+  pure ()
+
+def stageIntrinsicEntity (role16 : ByteArray) (rows : List (ByteArray × ByteArray)) : IO ByteArray := do
+  let mut req := appendBytes role16 (pushU32LE ByteArray.empty rows.length)
+  for (attr16, val32) in rows do
+    req := appendBytes (appendBytes req attr16) val32
+  hostOp OP_STAGE_INTRINSIC req
+
+def stageRootedFacts (role16 entity16 : ByteArray) (rows : List (ByteArray × ByteArray)) : IO Unit := do
+  let mut req := appendBytes (appendBytes role16 entity16) (pushU32LE ByteArray.empty rows.length)
+  for (attr16, val32) in rows do
+    req := appendBytes (appendBytes req attr16) val32
+  let _ ← hostOp OP_STAGE_ROOTED req
+  pure ()
+
+def argStr? (key : String) : IO (Option String) := do
+  let resp ← hostOp OP_ARG_GET key.toUTF8
+  if resp.size == 0 || resp.get! 0 == 0 then
+    pure none
+  else if resp.get! 0 == 2 then
+    let payload := sliceBytes resp 1 (resp.size - 1)
+    match String.fromUTF8? payload with
+    | some s => pure (some s)
+    | none => throw (IO.userError s!"argument '{key}' is not valid UTF-8")
+  else
+    throw (IO.userError s!"argument '{key}' must be a string")
+
+def argBool? (key : String) : IO (Option Bool) := do
+  let resp ← hostOp OP_ARG_GET key.toUTF8
+  if resp.size == 0 || resp.get! 0 == 0 then
+    pure none
+  else if resp.get! 0 == 1 && resp.size >= 2 then
+    pure (some (resp.get! 1 != 0))
+  else
+    throw (IO.userError s!"argument '{key}' must be a boolean")
+
+def argStrList (key : String) : IO (List String) := do
+  let resp ← hostOp OP_ARG_GET key.toUTF8
+  if resp.size == 0 || resp.get! 0 == 0 then
+    pure []
+  else if resp.get! 0 == 3 && resp.size >= 5 then
+    let cnt := readU32LE resp 1
+    let mut off := 5
+    let mut out : List String := []
+    for _ in [0:cnt] do
+      let slen := readU32LE resp off
+      off := off + 4
+      let payload := sliceBytes resp off slen
+      off := off + slen
+      match String.fromUTF8? payload with
+      | some s => out := out ++ [s]
+      | none => throw (IO.userError s!"argument '{key}' item is not valid UTF-8")
+    pure out
+  else
+    throw (IO.userError s!"argument '{key}' must be an array of strings")
 
 end AtreidesHost

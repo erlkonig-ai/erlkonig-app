@@ -34,7 +34,7 @@ use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::macros::id_hex;
 use triblespace::prelude::*;
 
-use crate::lean_faculty::LoadedLeanFaculty;
+use crate::lean_faculty::{LeanExportKind, LoadedLeanFaculty};
 
 /// Workspace route role for the collection holding versioned faculty tool
 /// definitions (shareable across workspaces via ordinary READ grants).
@@ -1247,10 +1247,20 @@ impl LoadedToolHandler for LeanToolHandler {
                 mcp::invalid_arguments(format!("invalid JSON arguments: {error}"))
             })?
         };
-        if !args_value.is_object() {
+        let Some(args_map) = args_value.as_object() else {
             return Err(mcp::invalid_arguments(
                 "tool arguments must be a JSON object",
             ));
+        };
+
+        if self.loaded.export_kind(&self.entry_symbol) == Some(LeanExportKind::HostBytes) {
+            return host_abi::invoke_host_bytes(
+                &self.loaded,
+                &self.entry_symbol,
+                host,
+                args_map,
+                out,
+            );
         }
 
         let mut roles_map = serde_json::Map::new();
@@ -1673,6 +1683,8 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
         Ok(handler)
     }
 }
+
+pub mod host_abi;
 
 #[cfg(test)]
 mod tests;
