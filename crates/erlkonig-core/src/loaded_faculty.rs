@@ -16,20 +16,25 @@
 //! collections for the tool revision's declared `required_roles`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
+use ed25519_dalek::VerifyingKey;
 use faculties::goals::{Goals, ListOptions};
 use faculties::mcp::{self, Bytes};
 use faculties::out::Out;
 use faculties::storage::{Storage, read_fact_collection};
 use serde::Deserialize;
+use triblespace::core::capability::CapabilityResource;
 use triblespace::core::collection::{Collection, CollectionHandle, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::query::register::{ObservationOrder, maximal};
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::macros::id_hex;
 use triblespace::prelude::*;
+
+use crate::lean_faculty::LoadedLeanFaculty;
 
 /// Workspace route role for the collection holding versioned faculty tool
 /// definitions (shareable across workspaces via ordinary READ grants).
@@ -656,6 +661,158 @@ impl LoadedFacultyRuntime for MigratedGoalsListRuntime {
                 other
             ),
         };
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(revision.revision_id, Arc::clone(&handler));
+        Ok(handler)
+    }
+}
+
+/// Capability-gated Lean 4 `.dylib`/`.so` runtime bridging
+/// [`crate::lean_faculty::LoadedLeanFaculty`] directly into
+/// [`WorkspaceDispatch`].
+///
+/// Each revision's compiled artifact bytes are read directly from the pile,
+/// verified against `build_input_digest`, `artifact_digest`, and
+/// `ACTION_FACULTY_LOAD` capability proofs in the pile before immutable
+/// staging and `dlopen`, then cached per immutable `revision_id` and invoked
+/// strictly over the calling workspace's [`ScopedWorkspaceHost`].
+pub struct LeanWorkspaceFacultyRuntime {
+    trust_roots: Vec<VerifyingKey>,
+    threshold: NonZeroUsize,
+    cache: Mutex<BTreeMap<Id, Arc<dyn LoadedToolHandler>>>,
+}
+
+impl LeanWorkspaceFacultyRuntime {
+    pub fn new(trust_roots: Vec<VerifyingKey>, threshold: NonZeroUsize) -> Self {
+        Self {
+            trust_roots,
+            threshold,
+            cache: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+fn parse_digest_resource(hex_str: &str, label: &str) -> Result<CapabilityResource> {
+    let raw = hex::decode(hex_str)
+        .with_context(|| format!("invalid hex for {label}: {hex_str:?}"))?;
+    let bytes: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| anyhow!("{label} must be 32 bytes (64 hex chars)"))?;
+    Ok(CapabilityResource::new(bytes))
+}
+
+struct LeanToolHandler {
+    revision_id: Id,
+    entry_symbol: String,
+    loaded: Arc<LoadedLeanFaculty>,
+}
+
+impl LoadedToolHandler for LeanToolHandler {
+    fn revision_id(&self) -> Id {
+        self.revision_id
+    }
+
+    fn invoke(
+        &self,
+        host: &ScopedWorkspaceHost,
+        arguments: Bytes,
+        out: &mut Out<'_>,
+    ) -> Result<()> {
+        let input = if host
+            .allowed_roles()
+            .contains(&faculties::schemas::compass::DEFAULT_SCOPE_ID)
+        {
+            let args: GoalsListArgs = mcp::decode_arguments(arguments)?;
+            let goals_storage =
+                host.storage_for_role(faculties::schemas::compass::DEFAULT_SCOPE_ID)?;
+            let goals = Goals::with_storage(goals_storage);
+            let board = goals.board(ListOptions {
+                statuses: &args.statuses,
+                tags: &args.tags,
+                all: args.all,
+            })?;
+            for note in board.notes {
+                out.note(note)?;
+            }
+            board.text
+        } else {
+            std::str::from_utf8(arguments.as_ref())
+                .context("loaded Lean tool arguments must be UTF-8")?
+                .to_owned()
+        };
+        let rendered = self
+            .loaded
+            .call_utf8(&self.entry_symbol, &input)
+            .map_err(|error| anyhow!("Lean faculty invocation failed: {error}"))?;
+        out.text(rendered)?;
+        Ok(())
+    }
+}
+
+impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
+    fn load(
+        &self,
+        revision: &FacultyToolRevision,
+        storage: &Storage,
+    ) -> Result<Arc<dyn LoadedToolHandler>> {
+        if let Some(existing) = self.cache.lock().unwrap().get(&revision.revision_id) {
+            return Ok(Arc::clone(existing));
+        }
+        let artifact_raw = revision.artifact_blob.with_context(|| {
+            format!(
+                "Lean faculty revision {:X} is missing artifact_blob",
+                revision.revision_id
+            )
+        })?;
+        let build_inputs_hex = revision.build_input_digest.as_deref().with_context(|| {
+            format!(
+                "Lean faculty revision {:X} is missing build_input_digest",
+                revision.revision_id
+            )
+        })?;
+        let build_inputs = parse_digest_resource(build_inputs_hex, "build_input_digest")?;
+        let expected_art = revision
+            .artifact_digest
+            .as_deref()
+            .map(|h| parse_digest_resource(h, "artifact_digest"))
+            .transpose()?;
+
+        let loaded = storage.with_store(|store, signer, _runtime| {
+            let snapshot = store.snapshot()?;
+            let artifact_handle =
+                Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(artifact_raw);
+            let artifact_bytes: Bytes = BlobStoreGet::get(&snapshot, artifact_handle)
+                .map_err(|error| anyhow!("read Lean artifact blob from pile: {error:?}"))?;
+            if let Some(expected) = expected_art {
+                let actual =
+                    crate::lean_faculty::artifact_resource(build_inputs, artifact_bytes.as_ref());
+                if actual != expected {
+                    bail!(
+                        "Lean faculty revision {:X} artifact_digest mismatch (expected {}, got {})",
+                        revision.revision_id,
+                        hex::encode(expected.as_bytes()),
+                        hex::encode(actual.as_bytes()),
+                    );
+                }
+            }
+            LoadedLeanFaculty::load_authorized(
+                &snapshot,
+                &self.trust_roots,
+                signer.verifying_key(),
+                self.threshold,
+                build_inputs,
+                artifact_bytes.as_ref(),
+            )
+            .map_err(|error| anyhow!("authorize/load Lean faculty {:X}: {error}", revision.revision_id))
+        })?;
+
+        let handler: Arc<dyn LoadedToolHandler> = Arc::new(LeanToolHandler {
+            revision_id: revision.revision_id,
+            entry_symbol: revision.entry_symbol.clone(),
+            loaded,
+        });
         self.cache
             .lock()
             .unwrap()

@@ -690,3 +690,259 @@ fn undeclared_role_is_refused_and_unknown_domain_tool_runs_without_host_knowledg
         "expected undeclared role refusal: {denied}"
     );
 }
+
+#[test]
+fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
+    use std::num::NonZeroUsize;
+    use triblespace::core::blob::IntoBlob;
+    use triblespace::core::capability::{
+        CapabilityProof, CapabilityResource, capability_action,
+    };
+    use triblespace::core::repo::{BlobStorePut, CapabilityProofStore};
+    use crate::lean_faculty::{
+        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanBuildSpec, LeanExportSpec,
+        LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
+    };
+
+    const LEAN_V1: &str = r#"namespace GoalsListV1
+def tagPrefix : String := "lean-goals-v1"
+theorem tagPrefix_nonempty : tagPrefix.length > 0 := by decide
+
+@[export erlkonig_goals_list_v1]
+def renderGoals (boardText : String) : String :=
+  tagPrefix ++ "\n" ++ boardText
+end GoalsListV1
+"#;
+
+    const LEAN_V2: &str = r#"namespace GoalsListV2
+def tagPrefix : String := "lean-goals-v2"
+theorem tagPrefix_nonempty : tagPrefix.length > 0 := by decide
+
+@[export erlkonig_goals_list_v2]
+def renderGoals (boardText : String) : String :=
+  tagPrefix ++ "\n" ++ boardText
+end GoalsListV2
+"#;
+
+    let tc = LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for live Lean dylib integration test");
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[91; 32]);
+    let trust = vec![k_root.verifying_key()];
+    let one = NonZeroUsize::new(1).unwrap();
+    let node_pub = f.signer.verifying_key();
+
+    let shared_faculties = f.private_collection("lean-shared-faculties");
+    let sel_a = f.private_collection("lean-sel-a");
+    let sel_b = f.private_collection("lean-sel-b");
+    let goals_a = f.private_collection("lean-goals-a");
+    let goals_b = f.private_collection("lean-goals-b");
+    f.add_goal(goals_a.handle(), "Alpha Lean-compiled goal", "doing");
+    f.add_goal(goals_b.handle(), "Beta Lean-compiled goal", "todo");
+
+    // Helper: store Lean source blob, grant COMPILE, compile authorized .dylib,
+    // delete build directory, optionally grant LOAD, and publish revision into F.
+    let compile_and_publish = |module_name: &str,
+                               export_sym: &str,
+                               source: &str,
+                               grant_load: bool,
+                               supersedes: &[Id]|
+     -> Id {
+        let src_handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = f
+            .storage
+            .with_store(|store, _signer, _runtime| {
+                let h = store
+                    .put(source.to_owned())
+                    .map_err(|e| anyhow!("put Lean source: {e:?}"))?;
+                store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+                Ok(h)
+            })
+            .unwrap();
+        let spec = LeanBuildSpec {
+            entry_module: module_name,
+            modules: vec![LeanModuleSource {
+                module_name,
+                blob_handle: src_handle,
+            }],
+            exports: vec![LeanExportSpec::utf8(export_sym)],
+        };
+        let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+        f.storage
+            .with_store(|store, _signer, _runtime| {
+                let cap_blob =
+                    IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                        entity! { capability_action: ACTION_FACULTY_COMPILE }
+                            .facts()
+                            .clone(),
+                    );
+                let cap_h = store
+                    .put(cap_blob)
+                    .map_err(|e| anyhow!("put compile cap: {e:?}"))?;
+                store
+                    .insert_proof(CapabilityProof::new(inputs, &k_root, cap_h, node_pub))
+                    .map_err(|e| anyhow!("insert compile proof: {e:?}"))?;
+                store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let build_dir = f._dir.path().join(format!("lean-build-{module_name}"));
+        let compiled = f
+            .storage
+            .with_store(|store, _signer, _runtime| {
+                let snap = store.snapshot()?;
+                compile_authorized(&snap, &tc, &trust, node_pub, one, &spec, &build_dir)
+                    .map_err(|e| anyhow!("compile {module_name}: {e}"))
+            })
+            .unwrap();
+        // Delete build directory completely so runtime loads strictly from the pile.
+        std::fs::remove_dir_all(&build_dir).unwrap();
+
+        if grant_load {
+            let art_res: CapabilityResource = compiled.artifact_resource;
+            f.storage
+                .with_store(|store, _signer, _runtime| {
+                    let cap_blob = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                        entity! { capability_action: ACTION_FACULTY_LOAD }
+                            .facts()
+                            .clone(),
+                    );
+                    let cap_h = store
+                        .put(cap_blob)
+                        .map_err(|e| anyhow!("put load cap: {e:?}"))?;
+                    store
+                        .insert_proof(CapabilityProof::new(art_res, &k_root, cap_h, node_pub))
+                        .map_err(|e| anyhow!("insert load proof: {e:?}"))?;
+                    store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        publish_tool_revision(
+            &f.storage,
+            shared_faculties,
+            "goals_list",
+            &format!("Lean 4 compiled {module_name}"),
+            GOALS_LIST_SCHEMA,
+            &[GOALS_SCOPE],
+            export_sym,
+            Some(source.as_bytes()),
+            Some(&compiled.bytes),
+            Some(&hex::encode(compiled.build_inputs.as_bytes())),
+            Some(&hex::encode(compiled.artifact_resource.as_bytes())),
+            supersedes,
+        )
+        .unwrap()
+    };
+
+    let rev_v1 = compile_and_publish("GoalsListV1", "erlkonig_goals_list_v1", LEAN_V1, true, &[]);
+    let rev_v2 = compile_and_publish(
+        "GoalsListV2",
+        "erlkonig_goals_list_v2",
+        LEAN_V2,
+        true,
+        &[rev_v1],
+    );
+    let rev_unauth = compile_and_publish(
+        "GoalsListUnauth",
+        "erlkonig_goals_list_v2",
+        LEAN_V2,
+        false,
+        &[rev_v2],
+    );
+
+    let sel_a1 =
+        select_workspace_tool(&f.storage, sel_a, "goals_list", Some(rev_v1), &[]).unwrap();
+    let _sel_b1 =
+        select_workspace_tool(&f.storage, sel_b, "goals_list", Some(rev_v1), &[]).unwrap();
+
+    let ws_a = f.register_workspace(
+        "Lean WS A",
+        [
+            (GOALS_SCOPE, goals_a.handle()),
+            (FACULTY_SCOPE_ID, shared_faculties.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_a.handle()),
+        ],
+    );
+    let ws_b = f.register_workspace(
+        "Lean WS B",
+        [
+            (GOALS_SCOPE, goals_b.handle()),
+            (FACULTY_SCOPE_ID, shared_faculties.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_b.handle()),
+        ],
+    );
+
+    let dispatch = f.dispatch(
+        Arc::new(LeanWorkspaceFacultyRuntime::new(trust, one)),
+        &["goals_list"],
+    );
+    let mut server = open_session(&dispatch);
+
+    // 1. Both workspaces run real compiled Lean 4 rev_v1 from the shared pile collection,
+    // strictly isolated to their own goals collections.
+    let a1 = call_text(&rpc_call(
+        &mut server,
+        2,
+        "goals_list",
+        json!({"workspace": format!("{ws_a:X}")}),
+    ));
+    assert!(a1.starts_with("lean-goals-v1\n"), "{a1}");
+    assert!(a1.contains("Alpha Lean-compiled goal"), "{a1}");
+    assert!(!a1.contains("Beta Lean-compiled goal"), "{a1}");
+
+    let b1 = call_text(&rpc_call(
+        &mut server,
+        3,
+        "goals_list",
+        json!({"workspace": format!("{ws_b:X}")}),
+    ));
+    assert!(b1.starts_with("lean-goals-v1\n"), "{b1}");
+    assert!(b1.contains("Beta Lean-compiled goal"), "{b1}");
+    assert!(!b1.contains("Alpha Lean-compiled goal"), "{b1}");
+
+    // 2. Hot-swap Workspace A alone to Lean 4 rev_v2 on the SAME live MCP session:
+    // A immediately runs Lean rev_v2 while B stays pinned on Lean rev_v1!
+    let sel_a2 =
+        select_workspace_tool(&f.storage, sel_a, "goals_list", Some(rev_v2), &[sel_a1]).unwrap();
+    let a2 = call_text(&rpc_call(
+        &mut server,
+        4,
+        "goals_list",
+        json!({"workspace": format!("{ws_a:X}")}),
+    ));
+    assert!(a2.starts_with("lean-goals-v2\n"), "{a2}");
+    assert!(a2.contains("Alpha Lean-compiled goal"), "{a2}");
+    assert!(!a2.contains("Beta Lean-compiled goal"), "{a2}");
+
+    let b2 = call_text(&rpc_call(
+        &mut server,
+        5,
+        "goals_list",
+        json!({"workspace": format!("{ws_b:X}")}),
+    ));
+    assert!(b2.starts_with("lean-goals-v1\n"), "{b2}");
+    assert!(b2.contains("Beta Lean-compiled goal"), "{b2}");
+
+    // 3. Selecting a Lean revision lacking ACTION_FACULTY_LOAD proof is refused cleanly before dlopen.
+    let _sel_a3 = select_workspace_tool(
+        &f.storage,
+        sel_a,
+        "goals_list",
+        Some(rev_unauth),
+        &[sel_a2],
+    )
+    .unwrap();
+    let denied = rpc_call(
+        &mut server,
+        6,
+        "goals_list",
+        json!({"workspace": format!("{ws_a:X}")}),
+    );
+    assert_eq!(denied["result"]["isError"], Value::Bool(true), "{denied}");
+    assert!(
+        denied.to_string().contains("refused") || denied.to_string().contains("LOAD"),
+        "expected capability load refusal: {denied}"
+    );
+}
