@@ -965,3 +965,219 @@ end WorkshopCalc
 
     runtime.finish().unwrap();
 }
+
+#[test]
+fn runtime_faculty_mcp_compiles_from_code_collection_and_views_source_without_checkout() {
+    let _tc = LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for Code-backed faculty_mcp E2E test");
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir).unwrap();
+    let signer = init::prepare(&layout.bootstrap()).unwrap();
+
+    {
+        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+            },
+        )
+        .unwrap();
+        node.close().unwrap();
+    }
+
+    let mut runtime = Runtime::start(&layout).unwrap();
+    let mut http = McpHttpSession::open(&runtime, &layout);
+
+    // 1. Create workspace (which already includes a private `code` role) + add `faculty`.
+    let ws0 = http
+        .call_config_mut("config_create_workspace", json!({"label": "Code-Backed Lean"}))
+        ["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws = http
+        .call_config_mut(
+            "config_edit_workspace",
+            json!({"workspace": ws0, "add_private_role": "faculty"}),
+        )["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let inspect: Value =
+        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let faculty_root = inspect["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws.as_str()))
+        .unwrap()["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"].as_str() == Some("faculty"))
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    http.call_config_mut(
+        "config_set_trusted_faculty_collection",
+        json!({"root": faculty_root, "trusted": true}),
+    );
+
+    // 2. Build a scratch git repo `demo-lean` with v1 & v2 of `lean/CodeCalc.lean`,
+    //    ingest BOTH commits into `Code` purely over HTTP MCP (`code_ingest`), then
+    //    DELETE the git repository completely from disk!
+    let repo_dir = dir.path().join("demo-lean");
+    std::fs::create_dir_all(repo_dir.join("lean")).unwrap();
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Sol")
+            .env("GIT_AUTHOR_EMAIL", "sol@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Sol")
+            .env("GIT_COMMITTER_EMAIL", "sol@example.invalid")
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&["init", "-b", "main"]);
+
+    let lean_v1 = r#"namespace CodeCalc
+def banner : String := "code-calc-v1"
+theorem banner_len : banner.length = 12 := by decide
+
+@[export erlkonig_code_calc]
+def run (envelope : String) : String :=
+  banner ++ ":" ++ toString envelope.length
+end CodeCalc
+"#;
+    std::fs::write(repo_dir.join("lean/CodeCalc.lean"), lean_v1).unwrap();
+    run_git(&["add", "lean/CodeCalc.lean"]);
+    run_git(&["commit", "-m", "v1"]);
+    let sha_v1 = run_git(&["rev-parse", "HEAD"]);
+    call_text(&http.call(
+        "code_ingest",
+        json!({"workspace": ws, "dirs": [repo_dir.to_str().unwrap()], "refs": ["main"]}),
+    ));
+
+    let lean_v2 = r#"namespace CodeCalc
+def banner : String := "code-calc-v2"
+theorem banner_len : banner.length = 12 := by decide
+
+@[export erlkonig_code_calc]
+def run (envelope : String) : String :=
+  banner ++ ":" ++ toString envelope.length
+end CodeCalc
+"#;
+    std::fs::write(repo_dir.join("lean/CodeCalc.lean"), lean_v2).unwrap();
+    run_git(&["add", "lean/CodeCalc.lean"]);
+    run_git(&["commit", "-m", "v2"]);
+    let sha_v2 = run_git(&["rev-parse", "HEAD"]);
+    call_text(&http.call(
+        "code_ingest",
+        json!({"workspace": ws, "dirs": [repo_dir.to_str().unwrap()], "refs": ["main"]}),
+    ));
+
+    // Delete the git checkout completely before compiling anything!
+    std::fs::remove_dir_all(&repo_dir).unwrap();
+    assert!(!repo_dir.exists());
+
+    let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+
+    // 3. Compile & publish v1 strictly from the workspace Code collection (zero inline source, zero checkout)!
+    let pub_v1: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "entry_module": "CodeCalc",
+            "modules": [{
+                "module_name": "CodeCalc",
+                "code": {
+                    "repo": "demo-lean",
+                    "revision": sha_v1,
+                    "path": "lean/CodeCalc.lean",
+                }
+            }],
+            "tools": [{
+                "name": "code_calc",
+                "description": "Code-backed Lean calc v1",
+                "input_schema": schema,
+                "entry_symbol": "erlkonig_code_calc",
+            }],
+        }),
+    )))
+    .unwrap();
+    let rev_v1 = pub_v1["published"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 4. "View source" via faculty_list(revision: rev_v1) returns exact v1 Lean source & schema!
+    let view_v1: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_list",
+        json!({"workspace": ws, "revision": rev_v1}),
+    )))
+    .unwrap();
+    assert_eq!(view_v1["source"].as_str(), Some(lean_v1));
+    assert_eq!(view_v1["input_schema"].as_str(), Some(schema));
+    assert_eq!(view_v1["active"], json!(true));
+    assert_eq!(view_v1["consented"], json!(true));
+
+    let out_v1 = call_text(&http.call("code_calc", json!({"workspace": ws})));
+    assert!(out_v1.starts_with("code-calc-v1:"), "{out_v1}");
+
+    // 5. Live hot-swap to v2 strictly from the workspace Code collection (still zero checkout on disk)!
+    let pub_v2: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "entry_module": "CodeCalc",
+            "modules": [{
+                "module_name": "CodeCalc",
+                "code": {
+                    "repo": "demo-lean",
+                    "revision": sha_v2,
+                    "path": "lean/CodeCalc.lean",
+                }
+            }],
+            "tools": [{
+                "name": "code_calc",
+                "description": "Code-backed Lean calc v2",
+                "input_schema": schema,
+                "entry_symbol": "erlkonig_code_calc",
+            }],
+        }),
+    )))
+    .unwrap();
+    let rev_v2 = pub_v2["published"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rev_v1, rev_v2);
+
+    let view_v2: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_list",
+        json!({"workspace": ws, "revision": rev_v2}),
+    )))
+    .unwrap();
+    assert_eq!(view_v2["source"].as_str(), Some(lean_v2));
+    assert_eq!(view_v2["active"], json!(true));
+
+    let out_v2 = call_text(&http.call("code_calc", json!({"workspace": ws})));
+    assert!(out_v2.starts_with("code-calc-v2:"), "{out_v2}");
+
+    runtime.finish().unwrap();
+}
