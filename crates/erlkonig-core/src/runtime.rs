@@ -497,6 +497,15 @@ impl Runtime {
                     let result = (|| {
                         let config = ConfigMcp::new(binding.clone(), node.clone(), mcp_url, port, services);
                         let node_dispatch = node.clone();
+                        let node_trust = node.clone();
+                        let lean_runtime = Arc::new(
+                            crate::loaded_faculty::LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(
+                                Arc::new(move || {
+                                    with_node(&node_trust, NodeStore::config)?
+                                        .trusted_faculty_collections()
+                                }),
+                            ),
+                        );
                         let mut dispatch = WorkspaceDispatch::with_shared_storage(
                             binding.clone(),
                             hosted_storage.clone(),
@@ -504,7 +513,8 @@ impl Runtime {
                         )?
                         .with_secret_entry(secret_entry)
                         .with_protected_access(protected_access)
-                        .with_local_import(local_import);
+                        .with_local_import(local_import)
+                        .with_loaded_faculty_runtime(lean_runtime);
                         let mut hosted = hosted_mcp::HostedDispatch::new(
                             binding,
                             hosted_storage,
@@ -688,6 +698,20 @@ impl Runtime {
         }
         with_node(&self.node, |node| {
             node.put_settings(expected, value).map(|_| ())
+        })
+    }
+
+    pub fn set_trusted_faculty_collection(
+        &self,
+        expected: &ConfigView,
+        collection: triblespace::core::collection::CollectionHandle,
+        trusted: bool,
+    ) -> Result<Id> {
+        if *self.stop.borrow() {
+            bail!("application is shutting down");
+        }
+        with_node(&self.node, |node| {
+            node.set_trusted_faculty_collection(expected, collection, trusted)
         })
     }
 

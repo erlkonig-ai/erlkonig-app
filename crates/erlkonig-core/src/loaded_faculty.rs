@@ -852,7 +852,7 @@ impl LoadedFacultyRuntime for MigratedGoalsListRuntime {
 
 /// How the host decides whether it consents to `dlopen` a compiled native
 /// Lean artifact (`b246c8b1`, notes `a91c24fe` + `0ee5a3c7`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum HostLoadConsent {
     /// Explicit capability-quorum mode: requires `ACTION_FACULTY_LOAD` proof
     /// over `artifact_resource(build_inputs, artifact_bytes)` from `trust_roots`.
@@ -870,6 +870,11 @@ pub enum HostLoadConsent {
     ///   trusted `FACULTY_SELECTION_SCOPE_ID` collection pinning exact
     ///   `(build_input_digest, artifact_digest)`.
     HostTrustedCollections(BTreeSet<CollectionHandle>),
+    /// Live host-trusted selection resolver queried on every `load()` (e.g.
+    /// reading the node's private `config` collection via `ConfigView`), so
+    /// granting or revoking trust takes effect immediately without restarting
+    /// `Runtime` or evicting unrelated work.
+    DynamicHostTrusted(Arc<dyn Fn() -> Result<BTreeSet<CollectionHandle>> + Send + Sync>),
 }
 
 /// Capability-gated Lean 4 `.dylib`/`.so` runtime bridging
@@ -878,9 +883,8 @@ pub enum HostLoadConsent {
 ///
 /// Each revision's compiled artifact bytes are read directly from the pile,
 /// verified against `build_input_digest`, `artifact_digest`, and the host's
-/// [`HostLoadConsent`] policy before immutable staging and `dlopen`, then
-/// cached per `(revision_id, artifact_resource)` and invoked strictly over the
-/// calling workspace's [`ScopedWorkspaceHost`].
+/// [`HostLoadConsent`] policy on EVERY `load()` before returning a cached or
+/// newly staged handler.
 pub struct LeanWorkspaceFacultyRuntime {
     consent: HostLoadConsent,
     cache: Mutex<BTreeMap<(Id, [u8; 32]), Arc<dyn LoadedToolHandler>>>,
@@ -904,6 +908,17 @@ impl LeanWorkspaceFacultyRuntime {
     ) -> Self {
         Self {
             consent: HostLoadConsent::HostTrustedCollections(trusted.into_iter().collect()),
+            cache: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Construct a runtime whose host-trusted collection set is queried live on
+    /// every invocation (e.g. from the node's private `config` collection).
+    pub fn with_dynamic_host_trusted(
+        resolver: Arc<dyn Fn() -> Result<BTreeSet<CollectionHandle>> + Send + Sync>,
+    ) -> Self {
+        Self {
+            consent: HostLoadConsent::DynamicHostTrusted(resolver),
             cache: Mutex::new(BTreeMap::new()),
         }
     }
@@ -1090,12 +1105,69 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                 }
             }
 
+            // Evaluate host consent BEFORE consulting the loaded-handler cache so
+            // live trust revocation takes effect immediately on the next call.
+            let check_host_trusted = |trusted: &BTreeSet<CollectionHandle>| -> Result<()> {
+                let consented = match &revision.pinned_selection {
+                    Some(pin) => {
+                        trusted.contains(&pin.selection_collection)
+                            && (trusted.contains(&revision.faculty_collection)
+                                || (pin.build_input_digest.is_some()
+                                    && pin.artifact_digest.is_some()))
+                    }
+                    None => trusted.contains(&revision.faculty_collection),
+                };
+                if !consented {
+                    bail!(
+                        "host has not consented to load native Lean faculty {:X} from untrusted collection blake3:{}; pin exact build_input_digest and artifact_digest in a host-trusted selection collection",
+                        revision.revision_id,
+                        hex::encode(revision.faculty_collection.raw)
+                    );
+                }
+                Ok(())
+            };
+
+            match &self.consent {
+                HostLoadConsent::HostTrustedCollections(trusted) => check_host_trusted(trusted)?,
+                HostLoadConsent::DynamicHostTrusted(resolver) => {
+                    let trusted = resolver()?;
+                    check_host_trusted(&trusted)?;
+                }
+                HostLoadConsent::CapabilityQuorum { .. } => {}
+            }
+
             if let Some(existing) = self
                 .cache
                 .lock()
                 .unwrap()
                 .get(&(revision.revision_id, *actual.as_bytes()))
             {
+                if let HostLoadConsent::CapabilityQuorum {
+                    trust_roots,
+                    threshold,
+                } = &self.consent
+                {
+                    let decision = crate::lean_faculty::decide_capability_quorum(
+                        &snapshot,
+                        trust_roots,
+                        signer.verifying_key(),
+                        actual,
+                        crate::lean_faculty::ACTION_FACULTY_LOAD,
+                        *threshold,
+                    )
+                    .map_err(|error| {
+                        anyhow!(
+                            "re-check capability quorum for Lean faculty {:X}: {error}",
+                            revision.revision_id
+                        )
+                    })?;
+                    if decision != triblespace::core::capability::QuorumOutcome::Met {
+                        bail!(
+                            "authorize/load Lean faculty {:X}: LoadRefused({decision:?})",
+                            revision.revision_id
+                        );
+                    }
+                }
                 return Ok((None, (Arc::clone(existing), actual)));
             }
 
@@ -1117,35 +1189,18 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                         revision.revision_id
                     )
                 })?,
-                HostLoadConsent::HostTrustedCollections(trusted) => {
-                    let consented = match &revision.pinned_selection {
-                        Some(pin) => {
-                            trusted.contains(&pin.selection_collection)
-                                && (trusted.contains(&revision.faculty_collection)
-                                    || (pin.build_input_digest.is_some()
-                                        && pin.artifact_digest.is_some()))
-                        }
-                        None => trusted.contains(&revision.faculty_collection),
-                    };
-                    if !consented {
-                        bail!(
-                            "host has not consented to load native Lean faculty {:X} from untrusted collection blake3:{}; pin exact build_input_digest and artifact_digest in a host-trusted selection collection",
-                            revision.revision_id,
-                            hex::encode(revision.faculty_collection.raw)
-                        );
-                    }
-                    LoadedLeanFaculty::load_verified_bytes(
-                        build_inputs,
-                        actual,
-                        artifact_bytes.as_ref(),
+                HostLoadConsent::HostTrustedCollections(_)
+                | HostLoadConsent::DynamicHostTrusted(_) => LoadedLeanFaculty::load_verified_bytes(
+                    build_inputs,
+                    actual,
+                    artifact_bytes.as_ref(),
+                )
+                .map_err(|error| {
+                    anyhow!(
+                        "stage/load host-consented Lean faculty {:X}: {error}",
+                        revision.revision_id
                     )
-                    .map_err(|error| {
-                        anyhow!(
-                            "stage/load host-consented Lean faculty {:X}: {error}",
-                            revision.revision_id
-                        )
-                    })?
-                }
+                })?,
             };
             let handler: Arc<dyn LoadedToolHandler> = Arc::new(LeanToolHandler {
                 revision_id: revision.revision_id,

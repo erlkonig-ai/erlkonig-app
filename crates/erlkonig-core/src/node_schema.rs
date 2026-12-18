@@ -20,6 +20,10 @@ pub const MANAGED_PILE: Id = id_hex!("55BCBF80A24F613FF984BD79DF1D6360");
 /// An explicit query workspace revision, separate from service enrollment.
 /// Minted with `trible genid` on 2026-10-08.
 pub const WORKSPACE: Id = id_hex!("F4D15E6C2AA3263C1B6DBDD0D5880539");
+/// A node-local observation recording whether one collection handle is trusted
+/// by this host to authorize native loaded-faculty execution (`b246c8b1`).
+/// Minted with `trible genid` on 2026-12-18.
+pub const TRUSTED_FACULTY_COLLECTION: Id = id_hex!("D99CD10ACD5CE8FFB27D5DF887FA75B0");
 
 attributes! {
     /// Explicit local path to an existing managed pile; not an ownership claim.
@@ -51,4 +55,8 @@ attributes! {
     /// or a selection; readers without it fall back to the descriptor name.
     /// Minted with `trible genid` on 2026-10-13.
     "DDE29291E38207495A90FE4FF1204DB4" as collection_role: inlineencodings::GenId;
+    /// Exact collection descriptor handle trusted (when `enrolled == true`) by
+    /// this host to authorize native loaded-faculty execution (`b246c8b1`).
+    /// Minted with `trible genid` on 2026-12-18.
+    "76E6976DBDB5951F60B2E30D739EDFFB" as trusted_faculty_collection: inlineencodings::Handle<blobencodings::SimpleArchive>;
 }

@@ -1,0 +1,431 @@
+//! End-to-end integration test for `b246c8b1` wired into ordinary `Runtime`
+//! startup over real Streamable HTTP MCP:
+//! - Before trusting `F_A`, Workspace A's loaded Lean `goals_list` refuses
+//!   while unmigrated Workspace B still runs built-in `goals_list`.
+//! - Trusting `F_A` live (`Runtime::set_trusted_faculty_collection`) enables
+//!   both Workspace A's per-workspace Lean `goals_list` override (with exact
+//!   parity against built-in `Goals::board`) AND a brand-new unknown-domain
+//!   Lean tool appearing live in HTTP `tools/list` and executing via HTTP
+//!   `tools/call` on the same open session.
+//! - Cold restart (`Runtime::finish()` -> `Runtime::start()`) preserves the
+//!   loaded Lean tools strictly from the pile with zero build directory on disk.
+//! - Revoking trust live immediately refuses the next HTTP `tools/call` even
+//!   though the loaded handler was already cached.
+
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+
+use anyhow::anyhow;
+use erlkonig_core::{
+    credentials, init,
+    lean_faculty::{
+        ACTION_FACULTY_COMPILE, LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain,
+        build_input_resource, compile_authorized,
+    },
+    loaded_faculty::{FACULTY_SCOPE_ID, publish_tool_revision},
+    node_store::{NodeSettings, NodeStore},
+    paths::Layout,
+    runtime::Runtime,
+    workspace::Workspace,
+};
+use faculties::goals::{AddOptions, Goals, ListOptions};
+use faculties::schemas::compass::DEFAULT_SCOPE_ID as GOALS_SCOPE;
+use faculties::storage::Storage;
+use serde_json::{Value, json};
+use triblespace::core::blob::IntoBlob;
+use triblespace::core::capability::{CapabilityProof, capability_action};
+use triblespace::core::collection::{CollectionStoreExt, private_policy};
+use triblespace::core::repo::{BlobStorePut, CapabilityProofStore, SnapshotSource, StorageFlush};
+use triblespace::prelude::*;
+
+const GOALS_LIST_LEAN: &str = include_str!("../lean/GoalsList.lean");
+const GOALS_LIST_SCHEMA: &str = r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"tags":{"type":"array","items":{"type":"string"},"default":[]},"statuses":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#;
+
+const CUSTOM_LEAN: &str = r#"namespace CustomStatus
+def banner : String := "custom-lean-runtime-ok"
+theorem banner_nonempty : banner.length > 0 := by decide
+
+@[export erlkonig_custom_status]
+def run (envelope : String) : String :=
+  banner ++ ":" ++ toString envelope.length
+end CustomStatus
+"#;
+
+struct McpHttpSession {
+    client: reqwest::blocking::Client,
+    url: String,
+    token: String,
+    session_id: String,
+    next_id: u64,
+}
+
+impl McpHttpSession {
+    fn open(runtime: &Runtime, layout: &Layout) -> Self {
+        let url = runtime.status().mcp_url.expect("runtime HTTP MCP url");
+        let token = credentials::load(&layout.dir.join("mcp.token")).unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream".parse().unwrap(),
+        );
+        let client = reqwest::blocking::Client::builder()
+            .default_headers(headers)
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let init_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "loaded-faculty-runtime-test", "version": "1"}
+            }
+        });
+        let resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&init_body)
+            .send()
+            .unwrap();
+        assert!(resp.status().is_success(), "init HTTP {}", resp.status());
+        let session_id = resp.headers()["mcp-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let notif = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("mcp-session-id", &session_id)
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .send()
+            .unwrap();
+        assert!(notif.status().is_success());
+        Self {
+            client,
+            url,
+            token,
+            session_id,
+            next_id: 2,
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let resp = self
+            .client
+            .post(&self.url)
+            .bearer_auth(&self.token)
+            .header("mcp-session-id", &self.session_id)
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }))
+            .send()
+            .unwrap();
+        assert!(resp.status().is_success(), "HTTP {}", resp.status());
+        resp.json().unwrap()
+    }
+
+    fn tool_names(&mut self) -> Vec<String> {
+        let listed = self.request("tools/list", json!({}));
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected tools array, got {listed}"))
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn call(&mut self, name: &str, args: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": args}))
+    }
+}
+
+fn call_text(reply: &Value) -> String {
+    assert_eq!(
+        reply["result"]["isError"],
+        Value::Bool(false),
+        "expected success reply, got {reply}"
+    );
+    reply["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_live_revocation() {
+    let tc = LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for Runtime Lean faculty E2E test");
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir).unwrap();
+    let signer = init::prepare(&layout.bootstrap()).unwrap();
+    let pub_key = signer.verifying_key();
+    let trust = vec![pub_key];
+    let one = NonZeroUsize::new(1).unwrap();
+
+    // Put settings with mcp_port=0, maintenance_enabled=false so test stays fast and quiet.
+    {
+        let mut node = NodeStore::open(&layout.default_pile(), signer.clone()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+            },
+        )
+        .unwrap();
+        node.close().unwrap();
+    }
+
+    let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+    let make_col = |name: &str| {
+        storage
+            .with_store(|store, signer, _| {
+                let col = store
+                    .collection(name, private_policy(signer.verifying_key()))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(col)
+            })
+            .unwrap()
+    };
+
+    let faculty_a = make_col("runtime-lean-faculties-a");
+    let goals_a = make_col("runtime-goals-a");
+    let goals_b = make_col("runtime-goals-b");
+
+    // Seed distinct goals in Workspace A and Workspace B.
+    let add_goal = |handle, title, status| {
+        let mut routes = BTreeMap::new();
+        routes.insert(GOALS_SCOPE, handle);
+        let g = Goals::with_storage(storage.clone().with_collections(routes));
+        g.add(
+            title,
+            AddOptions {
+                status,
+                parent: None,
+                tags: &[],
+                note: None,
+                persona: None,
+            },
+        )
+        .unwrap();
+    };
+    add_goal(goals_a.handle(), "Runtime Lean A goal", "doing");
+    add_goal(goals_b.handle(), "Runtime Builtin B goal", "todo");
+
+    // Compute exact expected goals_list board for Workspace A from built-in Rust Goals::board.
+    let expected_a = {
+        let mut routes = BTreeMap::new();
+        routes.insert(GOALS_SCOPE, goals_a.handle());
+        Goals::with_storage(storage.clone().with_collections(routes))
+            .board(ListOptions {
+                statuses: &[],
+                tags: &[],
+                all: false,
+            })
+            .unwrap()
+            .text
+    };
+
+    // Compile real GoalsList.lean and CustomStatus.lean into .dylib/.so, store into faculty_a,
+    // and delete both build directories before Runtime ever starts!
+    let compile_into = |module_name: &str,
+                        export_sym: &str,
+                        tool_name: &str,
+                        schema_str: &str,
+                        roles: &[Id],
+                        source: &str| {
+        let src_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = storage
+            .with_store(|store, _, _| {
+                let h = store.put(source.to_owned()).map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(h)
+            })
+            .unwrap();
+        let spec = LeanBuildSpec {
+            entry_module: module_name,
+            modules: vec![LeanModuleSource {
+                module_name,
+                blob_handle: src_h,
+            }],
+            exports: vec![LeanExportSpec::utf8(export_sym)],
+        };
+        let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+        storage
+            .with_store(|store, signer, _| {
+                let cap = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                    entity! { capability_action: ACTION_FACULTY_COMPILE }
+                        .facts()
+                        .clone(),
+                );
+                let cap_h = store.put(cap).map_err(|e| anyhow!("{e:?}"))?;
+                store
+                    .insert_proof(CapabilityProof::new(inputs, signer, cap_h, pub_key))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(())
+            })
+            .unwrap();
+        let build_dir = dir.path().join(format!("build-{module_name}"));
+        let compiled = storage
+            .with_store(|store, _, _| {
+                let snap = store.snapshot()?;
+                compile_authorized(&snap, &tc, &trust, pub_key, one, &spec, &build_dir)
+                    .map_err(|e| anyhow!("compile {module_name}: {e}"))
+            })
+            .unwrap();
+        std::fs::remove_dir_all(&build_dir).unwrap();
+
+        publish_tool_revision(
+            &storage,
+            faculty_a,
+            tool_name,
+            &format!("Runtime Lean {module_name}"),
+            schema_str,
+            roles,
+            export_sym,
+            Some(source.as_bytes()),
+            Some(&compiled.bytes),
+            Some(&hex::encode(compiled.build_inputs.as_bytes())),
+            Some(&hex::encode(compiled.artifact_resource.as_bytes())),
+            &[],
+        )
+        .unwrap();
+    };
+
+    compile_into(
+        "GoalsList",
+        "erlkonig_goals_list",
+        "goals_list",
+        GOALS_LIST_SCHEMA,
+        &[GOALS_SCOPE],
+        GOALS_LIST_LEAN,
+    );
+    compile_into(
+        "CustomStatus",
+        "erlkonig_custom_status",
+        "custom_lean_status",
+        r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        &[],
+        CUSTOM_LEAN,
+    );
+
+    // Register Workspace A (routed to faculty_a + goals_a) and Workspace B (built-in goals_b only).
+    let (ws_a, ws_b) = {
+        let mut node = NodeStore::open(&layout.default_pile(), signer.clone()).unwrap();
+        let mut a = Workspace::new("Runtime WS A (Lean)");
+        a.routes.insert(GOALS_SCOPE, goals_a.handle());
+        a.routes.insert(FACULTY_SCOPE_ID, faculty_a.handle());
+        let view = node.config().unwrap();
+        let ws_a = node.put_workspace(&view, &a).unwrap();
+
+        let mut b = Workspace::new("Runtime WS B (Builtin)");
+        b.routes.insert(GOALS_SCOPE, goals_b.handle());
+        let view = node.config().unwrap();
+        let ws_b = node.put_workspace(&view, &b).unwrap();
+        node.close().unwrap();
+        (ws_a, ws_b)
+    };
+    storage.close().unwrap();
+
+    // 1. Start ordinary Runtime: faculty_a is NOT yet host-trusted.
+    let mut runtime1 = Runtime::start(&layout).unwrap();
+    let mut http1 = McpHttpSession::open(&runtime1, &layout);
+
+    // Brand-new tool appears in live HTTP tools/list alongside built-in goals_list (no duplicate!).
+    let names = http1.tool_names();
+    assert!(names.iter().any(|n| n == "custom_lean_status"), "{names:?}");
+    assert_eq!(
+        names.iter().filter(|n| n.as_str() == "goals_list").count(),
+        1
+    );
+
+    // Before trusting faculty_a: Workspace A's loaded Lean goals_list refuses; unmigrated B succeeds!
+    let refused_a = http1.call("goals_list", json!({"workspace": format!("{ws_a:X}")}));
+    assert_eq!(
+        refused_a["result"]["isError"],
+        Value::Bool(true),
+        "{refused_a}"
+    );
+    assert!(
+        refused_a.to_string().contains("host has not consented"),
+        "{refused_a}"
+    );
+    let ok_b = call_text(&http1.call("goals_list", json!({"workspace": format!("{ws_b:X}")})));
+    assert!(ok_b.contains("Runtime Builtin B goal"), "{ok_b}");
+    assert!(!ok_b.contains("Runtime Lean A goal"), "{ok_b}");
+
+    // 2. Trust faculty_a LIVE on the running Runtime (zero restart!):
+    let view = runtime1.config().unwrap();
+    runtime1
+        .set_trusted_faculty_collection(&view, faculty_a.handle(), true)
+        .unwrap();
+
+    let ok_a = call_text(&http1.call("goals_list", json!({"workspace": format!("{ws_a:X}")})));
+    assert_eq!(
+        ok_a, expected_a,
+        "Runtime Lean goals_list must match built-in Goals::board byte-for-byte"
+    );
+    let ok_custom = call_text(&http1.call(
+        "custom_lean_status",
+        json!({"workspace": format!("{ws_a:X}")}),
+    ));
+    assert!(
+        ok_custom.starts_with("custom-lean-runtime-ok:"),
+        "{ok_custom}"
+    );
+
+    // 3. Cold restart: stop Runtime completely, start a brand-new Runtime with no build dirs on disk.
+    runtime1.finish().unwrap();
+    let mut runtime2 = Runtime::start(&layout).unwrap();
+    let mut http2 = McpHttpSession::open(&runtime2, &layout);
+
+    assert!(
+        http2
+            .tool_names()
+            .iter()
+            .any(|n| n == "custom_lean_status")
+    );
+    let cold_a = call_text(&http2.call("goals_list", json!({"workspace": format!("{ws_a:X}")})));
+    assert_eq!(cold_a, expected_a);
+    let cold_custom = call_text(&http2.call(
+        "custom_lean_status",
+        json!({"workspace": format!("{ws_a:X}")}),
+    ));
+    assert!(
+        cold_custom.starts_with("custom-lean-runtime-ok:"),
+        "{cold_custom}"
+    );
+
+    // 4. Live trust revocation: revoking faculty_a immediately refuses even the cached handler!
+    let view2 = runtime2.config().unwrap();
+    runtime2
+        .set_trusted_faculty_collection(&view2, faculty_a.handle(), false)
+        .unwrap();
+    let revoked_a = http2.call("goals_list", json!({"workspace": format!("{ws_a:X}")}));
+    assert_eq!(
+        revoked_a["result"]["isError"],
+        Value::Bool(true),
+        "{revoked_a}"
+    );
+    assert!(
+        revoked_a.to_string().contains("host has not consented"),
+        "{revoked_a}"
+    );
+
+    runtime2.finish().unwrap();
+}

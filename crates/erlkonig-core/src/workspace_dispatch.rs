@@ -372,8 +372,21 @@ impl Faculty for WorkspaceDispatch {
             };
             let active = loaded_faculty::active_workspace_tools(&storage)?;
             for (name, revision) in active {
-                if name == LIST.name || self.schemas.contains_key(name.as_str()) {
-                    bail!("loaded workspace faculty tool {name:?} collides with built-in tool");
+                if name == LIST.name
+                    || name == ENTER_LOCAL.name
+                    || name == FULFIL_REQUEST_LOCAL.name
+                    || name == IMPORT_LOCAL.name
+                {
+                    bail!(
+                        "loaded workspace faculty tool {name:?} collides with reserved host tool"
+                    );
+                }
+                // A workspace may override an ordinary built-in tool (such as
+                // `goals_list`) per-workspace while unmigrated workspaces keep
+                // using the built-in; `tools/list` already advertises the name
+                // once from `self.tools`, so omit a duplicate dynamic entry.
+                if self.schemas.contains_key(name.as_str()) {
+                    continue;
                 }
                 let wrapped = wrapped_schema(&revision.input_schema)
                     .with_context(|| format!("wrap loaded MCP tool {name:?}"))?;
@@ -545,29 +558,37 @@ impl Faculty for WorkspaceDispatch {
                 selected.arguments.as_ref(),
             )?;
         }
-        if !is_builtin {
-            let runtime = self
-                .loaded_faculty
-                .as_ref()
-                .expect("checked loaded_faculty is Some");
-            // Clone workspace storage and drop `owner` borrow before invoking
-            // the loaded handler so concurrent calls / hot-swaps never collide
-            // on `self.owners`.
-            let workspace_storage = {
-                let owner = self.workspace_owner(&workspace)?;
-                owner.storage.clone()
-            };
-            let active = loaded_faculty::active_workspace_tools(&workspace_storage)?;
-            let revision = active.get(name).ok_or_else(|| {
-                mcp::invalid_arguments(format!(
+        let is_reserved_host_tool = name == ENTER_LOCAL.name
+            || name == FULFIL_REQUEST_LOCAL.name
+            || name == IMPORT_LOCAL.name;
+        if !is_reserved_host_tool && let Some(runtime) = &self.loaded_faculty {
+            if workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID) {
+                // Clone workspace storage and drop `owner` borrow before invoking
+                // the loaded handler so concurrent calls / hot-swaps never collide
+                // on `self.owners`.
+                let workspace_storage = {
+                    let owner = self.workspace_owner(&workspace)?;
+                    owner.storage.clone()
+                };
+                let active = loaded_faculty::active_workspace_tools(&workspace_storage)?;
+                if let Some(revision) = active.get(name) {
+                    let scoped_host = loaded_faculty::prepare_scoped_host(
+                        workspace.id,
+                        &workspace_storage,
+                        revision,
+                    )?;
+                    let handler = runtime.load(revision, &workspace_storage)?;
+                    return handler.invoke(&scoped_host, selected.arguments, out);
+                }
+            }
+            if !is_builtin {
+                return Err(mcp::invalid_arguments(format!(
                     "loaded tool {name:?} is not enabled in workspace {:X}",
                     workspace.id
-                ))
-            })?;
-            let scoped_host =
-                loaded_faculty::prepare_scoped_host(workspace.id, &workspace_storage, revision)?;
-            let handler = runtime.load(revision, &workspace_storage)?;
-            return handler.invoke(&scoped_host, selected.arguments, out);
+                )));
+            }
+        } else if !is_builtin {
+            bail!("unknown workspace MCP tool {name:?}");
         }
         if (name == ENTER_LOCAL.name
             || name == FULFIL_REQUEST_LOCAL.name
