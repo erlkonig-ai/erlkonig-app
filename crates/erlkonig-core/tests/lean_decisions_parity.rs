@@ -39,9 +39,7 @@ use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStorePut, CapabilityProofStore, StorageFlush};
 use triblespace::prelude::*;
 
-const GOALS_LIST_SRC: &str = include_str!("../lean/GoalsList.lean");
-const GOALS_READ_SRC: &str = include_str!("../lean/GoalsRead.lean");
-const GOALS_WRITE_SRC: &str = include_str!("../lean/GoalsWrite.lean");
+const TRIBLESPACE_SRC: &str = include_str!("../lean/TribleSpace.lean");
 const DECISIONS_SRC: &str = include_str!("../lean/Decisions.lean");
 
 const PROPOSE_SCHEMA: &str = r#"{"type":"object","properties":{"title":{"type":"string","minLength":1},"context":{"type":"string","minLength":1},"about":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
@@ -249,19 +247,15 @@ fn full_lean_decisions_faculty_matches_builtin_byte_for_byte() {
     let one = NonZeroUsize::new(1).unwrap();
     let node_pub = f.signer.verifying_key();
 
-    let (h_list, h_read, h_write, h_dec) = f
+    let (h_ts, h_dec) = f
         .storage
         .with_store(|store, _signer, _runtime| {
-            let hl: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
-                store.put(GOALS_LIST_SRC.to_owned()).unwrap();
-            let hr: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
-                store.put(GOALS_READ_SRC.to_owned()).unwrap();
-            let hw: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
-                store.put(GOALS_WRITE_SRC.to_owned()).unwrap();
+            let ht: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+                store.put(TRIBLESPACE_SRC.to_owned()).unwrap();
             let hd: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
                 store.put(DECISIONS_SRC.to_owned()).unwrap();
             store.flush().unwrap();
-            Ok((hl, hr, hw, hd))
+            Ok((ht, hd))
         })
         .unwrap();
 
@@ -269,16 +263,8 @@ fn full_lean_decisions_faculty_matches_builtin_byte_for_byte() {
         entry_module: "Decisions",
         modules: vec![
             LeanModuleSource {
-                module_name: "GoalsList",
-                blob_handle: h_list,
-            },
-            LeanModuleSource {
-                module_name: "GoalsRead",
-                blob_handle: h_read,
-            },
-            LeanModuleSource {
-                module_name: "GoalsWrite",
-                blob_handle: h_write,
+                module_name: "TribleSpace",
+                blob_handle: h_ts,
             },
             LeanModuleSource {
                 module_name: "Decisions",

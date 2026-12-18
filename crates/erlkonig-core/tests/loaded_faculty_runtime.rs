@@ -38,6 +38,7 @@ use triblespace::core::collection::{CollectionStoreExt, private_policy};
 use triblespace::core::repo::{BlobStorePut, CapabilityProofStore, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
+const TRIBLESPACE_LEAN: &str = include_str!("../lean/TribleSpace.lean");
 const GOALS_LIST_LEAN: &str = include_str!("../lean/GoalsList.lean");
 const GOALS_LIST_SCHEMA: &str = r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"tags":{"type":"array","items":{"type":"string"},"default":[]},"statuses":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#;
 
@@ -293,19 +294,31 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
                         schema_str: &str,
                         roles: &[Id],
                         source: &str| {
-        let src_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = storage
+        let (ts_h, src_h) = storage
             .with_store(|store, _, _| {
-                let h = store.put(source.to_owned()).map_err(|e| anyhow!("{e:?}"))?;
+                let ht: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(TRIBLESPACE_LEAN.to_owned())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+                    store.put(source.to_owned()).map_err(|e| anyhow!("{e:?}"))?;
                 store.flush().map_err(|e| anyhow!("{e:?}"))?;
-                Ok(h)
+                Ok((ht, h))
             })
             .unwrap();
+        let mut modules = Vec::new();
+        if module_name == "GoalsList" {
+            modules.push(LeanModuleSource {
+                module_name: "TribleSpace",
+                blob_handle: ts_h,
+            });
+        }
+        modules.push(LeanModuleSource {
+            module_name,
+            blob_handle: src_h,
+        });
         let spec = LeanBuildSpec {
             entry_module: module_name,
-            modules: vec![LeanModuleSource {
-                module_name,
-                blob_handle: src_h,
-            }],
+            modules,
             exports: vec![LeanExportSpec::utf8(export_sym)],
         };
         let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
@@ -438,12 +451,7 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
     let mut runtime2 = Runtime::start(&layout).unwrap();
     let mut http2 = McpHttpSession::open(&runtime2, &layout);
 
-    assert!(
-        http2
-            .tool_names()
-            .iter()
-            .any(|n| n == "custom_lean_status")
-    );
+    assert!(http2.tool_names().iter().any(|n| n == "custom_lean_status"));
     let cold_a = call_text(&http2.call("goals_list", json!({"workspace": format!("{ws_a:X}")})));
     assert_eq!(cold_a, expected_a);
     let cold_custom = call_text(&http2.call(
@@ -508,34 +516,35 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
     let custom_role_id = genid().id;
     let custom_role_hex = format!("{custom_role_id:X}");
 
-    let inspect0: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let inspect0: Value =
+        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
     assert_eq!(inspect0["trusted_faculty_collections"], json!([]));
-    let ws0 = http
-        .call_config_mut("config_create_workspace", json!({"label": "Pottery Studio"}))
-        ["workspace"]
+    let ws0 = http.call_config_mut(
+        "config_create_workspace",
+        json!({"label": "Pottery Studio"}),
+    )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    let ws1 = http
-        .call_config_mut(
-            "config_edit_workspace",
-            json!({"workspace": ws0, "add_private_role": "faculty"}),
-        )["workspace"]
+    let ws1 = http.call_config_mut(
+        "config_edit_workspace",
+        json!({"workspace": ws0, "add_private_role": "faculty"}),
+    )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    let ws2 = http
-        .call_config_mut(
-            "config_edit_workspace",
-            json!({"workspace": ws1, "add_private_role": custom_role_hex}),
-        )["workspace"]
+    let ws2 = http.call_config_mut(
+        "config_edit_workspace",
+        json!({"workspace": ws1, "add_private_role": custom_role_hex}),
+    )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    let inspect3: Value = serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let inspect3: Value =
+        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
     let ws_obj = inspect3["workspaces"]
         .as_array()
         .unwrap()
@@ -662,14 +671,20 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
     assert!(http.tool_names().iter().any(|n| n == "kiln_status"));
     let refused = http.call("kiln_status", json!({"workspace": ws2}));
     assert_eq!(refused["result"]["isError"], Value::Bool(true), "{refused}");
-    assert!(refused.to_string().contains("host has not consented"), "{refused}");
+    assert!(
+        refused.to_string().contains("host has not consented"),
+        "{refused}"
+    );
 
     // 4. Trust live via ConfigMcp (`config_set_trusted_faculty_collection`) -> immediate execution!
     let trust_ok = http.call_config_mut(
         "config_set_trusted_faculty_collection",
         json!({"root": faculty_root_str, "trusted": true}),
     );
-    assert_eq!(trust_ok["trusted_faculty_collections"], json!([faculty_root_str]));
+    assert_eq!(
+        trust_ok["trusted_faculty_collections"],
+        json!([faculty_root_str])
+    );
 
     let ok = call_text(&http.call("kiln_status", json!({"workspace": ws2})));
     assert_eq!(ok, "kiln-read-verified:Kiln Blue @ 1220C", "{ok}");
@@ -683,7 +698,10 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
 
     let revoked = http.call("kiln_status", json!({"workspace": ws2}));
     assert_eq!(revoked["result"]["isError"], Value::Bool(true), "{revoked}");
-    assert!(revoked.to_string().contains("host has not consented"), "{revoked}");
+    assert!(
+        revoked.to_string().contains("host has not consented"),
+        "{revoked}"
+    );
 
     runtime.finish().unwrap();
 }
@@ -716,29 +734,26 @@ fn runtime_faculty_mcp_compiles_proves_hotswaps_rolls_back_and_withdraws_live() 
     let mut http = McpHttpSession::open(&runtime, &layout);
 
     // 1. Create workspace with "faculty" + "faculty-selection" purely over HTTP ConfigMcp.
-    let ws0 = http
-        .call_config_mut(
-            "config_create_workspace",
-            json!({"label": "Self-Hosted Lean Workshop"}),
-        )["workspace"]
+    let ws0 = http.call_config_mut(
+        "config_create_workspace",
+        json!({"label": "Self-Hosted Lean Workshop"}),
+    )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    let ws1 = http
-        .call_config_mut(
-            "config_edit_workspace",
-            json!({"workspace": ws0, "add_private_role": "faculty"}),
-        )["workspace"]
+    let ws1 = http.call_config_mut(
+        "config_edit_workspace",
+        json!({"workspace": ws0, "add_private_role": "faculty"}),
+    )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    let ws = http
-        .call_config_mut(
-            "config_edit_workspace",
-            json!({"workspace": ws1, "add_private_role": "faculty-selection"}),
-        )["workspace"]
+    let ws = http.call_config_mut(
+        "config_edit_workspace",
+        json!({"workspace": ws1, "add_private_role": "faculty-selection"}),
+    )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -820,7 +835,9 @@ end WorkshopCalc
         "{untrusted_compile}"
     );
     assert!(
-        untrusted_compile.to_string().contains("host has not consented"),
+        untrusted_compile
+            .to_string()
+            .contains("host has not consented"),
         "{untrusted_compile}"
     );
 
@@ -855,7 +872,9 @@ end WorkshopCalc
         "{broken_reply}"
     );
     assert!(
-        broken_reply.to_string().contains("Lean compile/proof failed"),
+        broken_reply
+            .to_string()
+            .contains("Lean compile/proof failed"),
         "{broken_reply}"
     );
     let listed_empty: Value = serde_json::from_str(&call_text(
@@ -993,17 +1012,17 @@ fn runtime_faculty_mcp_compiles_from_code_collection_and_views_source_without_ch
     let mut http = McpHttpSession::open(&runtime, &layout);
 
     // 1. Create workspace (which already includes a private `code` role) + add `faculty`.
-    let ws0 = http
-        .call_config_mut("config_create_workspace", json!({"label": "Code-Backed Lean"}))
-        ["workspace"]
+    let ws0 = http.call_config_mut(
+        "config_create_workspace",
+        json!({"label": "Code-Backed Lean"}),
+    )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
-    let ws = http
-        .call_config_mut(
-            "config_edit_workspace",
-            json!({"workspace": ws0, "add_private_role": "faculty"}),
-        )["workspace"]
+    let ws = http.call_config_mut(
+        "config_edit_workspace",
+        json!({"workspace": ws0, "add_private_role": "faculty"}),
+    )["workspace"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1126,10 +1145,9 @@ end CodeCalc
         .to_owned();
 
     // 4. "View source" via faculty_list(revision: rev_v1) returns exact v1 Lean source & schema!
-    let view_v1: Value = serde_json::from_str(&call_text(&http.call(
-        "faculty_list",
-        json!({"workspace": ws, "revision": rev_v1}),
-    )))
+    let view_v1: Value = serde_json::from_str(&call_text(
+        &http.call("faculty_list", json!({"workspace": ws, "revision": rev_v1})),
+    ))
     .unwrap();
     assert_eq!(view_v1["source"].as_str(), Some(lean_v1));
     assert_eq!(view_v1["input_schema"].as_str(), Some(schema));
@@ -1168,10 +1186,9 @@ end CodeCalc
         .to_owned();
     assert_ne!(rev_v1, rev_v2);
 
-    let view_v2: Value = serde_json::from_str(&call_text(&http.call(
-        "faculty_list",
-        json!({"workspace": ws, "revision": rev_v2}),
-    )))
+    let view_v2: Value = serde_json::from_str(&call_text(
+        &http.call("faculty_list", json!({"workspace": ws, "revision": rev_v2})),
+    ))
     .unwrap();
     assert_eq!(view_v2["source"].as_str(), Some(lean_v2));
     assert_eq!(view_v2["active"], json!(true));

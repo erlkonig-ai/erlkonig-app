@@ -56,6 +56,7 @@ use triblespace::core::metadata;
 use triblespace::core::repo::{BlobStorePut, CapabilityProofStore, StorageFlush};
 use triblespace::prelude::*;
 
+const TRIBLESPACE_SRC: &str = include_str!("../lean/TribleSpace.lean");
 const GOALS_LIST_SRC: &str = include_str!("../lean/GoalsList.lean");
 const GOALS_READ_SRC: &str = include_str!("../lean/GoalsRead.lean");
 const GOALS_WRITE_SRC: &str = include_str!("../lean/GoalsWrite.lean");
@@ -239,11 +240,14 @@ fn full_lean_goals_faculty_write_and_read_parity_and_capability_enforcement() {
     let one = NonZeroUsize::new(1).unwrap();
     let node_pub = f.signer.verifying_key();
 
-    // Compile all 3 Lean modules (GoalsList + GoalsRead + GoalsWrite) into ONE
+    // Compile all 4 Lean modules (TribleSpace + GoalsList + GoalsRead + GoalsWrite) into ONE
     // single shared library exporting all 10 Goals MCP tools, then delete build dir.
-    let (h_list, h_read, h_write) = f
+    let (h_ts, h_list, h_read, h_write) = f
         .storage
         .with_store(|store, _signer, _runtime| {
+            let ht: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(TRIBLESPACE_SRC.to_owned())
+                .map_err(|e| anyhow!("put TribleSpace.lean: {e:?}"))?;
             let hl: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
                 .put(GOALS_LIST_SRC.to_owned())
                 .map_err(|e| anyhow!("put GoalsList.lean: {e:?}"))?;
@@ -254,13 +258,17 @@ fn full_lean_goals_faculty_write_and_read_parity_and_capability_enforcement() {
                 .put(GOALS_WRITE_SRC.to_owned())
                 .map_err(|e| anyhow!("put GoalsWrite.lean: {e:?}"))?;
             store.flush().map_err(|e| anyhow!("flush sources: {e:?}"))?;
-            Ok((hl, hr, hw))
+            Ok((ht, hl, hr, hw))
         })
         .unwrap();
 
     let spec = LeanBuildSpec {
         entry_module: "GoalsWrite",
         modules: vec![
+            LeanModuleSource {
+                module_name: "TribleSpace",
+                blob_handle: h_ts,
+            },
             LeanModuleSource {
                 module_name: "GoalsList",
                 blob_handle: h_list,
@@ -986,10 +994,13 @@ fn lean_goals_write_optional_relations_persona_and_mentions() {
     let one = NonZeroUsize::new(1).unwrap();
     let node_pub = f.signer.verifying_key();
 
-    // Compile the 3-module Lean Goals faculty once.
-    let (h_list, h_read, h_write) = f
+    // Compile the Lean Goals faculty once.
+    let (h_ts, h_list, h_read, h_write) = f
         .storage
         .with_store(|store, _signer, _runtime| {
+            let ht: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(TRIBLESPACE_SRC.to_owned())
+                .map_err(|e| anyhow!("put TribleSpace.lean: {e:?}"))?;
             let hl: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
                 .put(GOALS_LIST_SRC.to_owned())
                 .map_err(|e| anyhow!("put GoalsList.lean: {e:?}"))?;
@@ -1000,13 +1011,17 @@ fn lean_goals_write_optional_relations_persona_and_mentions() {
                 .put(GOALS_WRITE_SRC.to_owned())
                 .map_err(|e| anyhow!("put GoalsWrite.lean: {e:?}"))?;
             store.flush().map_err(|e| anyhow!("flush sources: {e:?}"))?;
-            Ok((hl, hr, hw))
+            Ok((ht, hl, hr, hw))
         })
         .unwrap();
 
     let spec = LeanBuildSpec {
         entry_module: "GoalsWrite",
         modules: vec![
+            LeanModuleSource {
+                module_name: "TribleSpace",
+                blob_handle: h_ts,
+            },
             LeanModuleSource {
                 module_name: "GoalsList",
                 blob_handle: h_list,
