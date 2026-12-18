@@ -15,7 +15,6 @@ use triblespace::core::collection::{
     Collection, CollectionHandle, CollectionStoreExt, private_policy,
 };
 use triblespace::core::repo::StorageFlush;
-use triblespace::prelude::*;
 
 use super::*;
 use crate::config::NodeBinding;
