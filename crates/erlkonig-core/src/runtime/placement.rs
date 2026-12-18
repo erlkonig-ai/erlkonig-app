@@ -521,6 +521,9 @@ pub(super) fn run(
                     && routes.contains_key(&faculties::schemas::swarm_health::DEFAULT_SCOPE_ID)
             })
             .map(|_| faculties::rules::peer_silence::Observer::default());
+        let mut schedule = spawn.storage().collection_routes()
+            .filter(|routes| routes.contains_key(&faculties::schemas::rules::DEFAULT_SCOPE_ID))
+            .map(|_| faculties::rules::schedule::Observer::default());
         let mut last_problem = None;
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops);
@@ -709,6 +712,10 @@ pub(super) fn run(
                     let now = faculties::clock::now()?;
                     observer.observe(&spawn, signer.to_inline(), now)
                 });
+                let schedule_result = schedule.as_mut().map_or(Ok(()), |observer| {
+                    let now = faculties::clock::now()?;
+                    observer.observe(&spawn, signer.to_inline(), now)
+                });
                 observe(
                     &spawn,
                     &provision,
@@ -721,15 +728,20 @@ pub(super) fn run(
                     #[cfg(feature = "embedded-drive")]
                     &mut residents,
                 )?;
-                match (
+                let mut rule_errors = Vec::new();
+                for res in [
                     idle_result.context("observing quiet goals"),
                     peer_silence_result.context("observing peer silence"),
-                ) {
-                    (Ok(()), Ok(())) => Ok(()),
-                    (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-                    (Err(idle_err), Err(peer_err)) => {
-                        Err(anyhow::anyhow!("{idle_err:#}; {peer_err:#}"))
+                    schedule_result.context("observing scheduled occurrences"),
+                ] {
+                    if let Err(err) = res {
+                        rule_errors.push(format!("{err:#}"));
                     }
+                }
+                if rule_errors.is_empty() {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("{}", rule_errors.join("; ")))
                 }
             })();
             let (problem, provision_lost) = match outcome {
