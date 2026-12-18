@@ -8,6 +8,7 @@ mod fd_diagnostics;
 mod immune_mcp;
 pub mod init;
 pub mod install;
+pub mod loaded_faculty;
 pub mod migration;
 pub mod node_cli;
 pub mod node_metrics;

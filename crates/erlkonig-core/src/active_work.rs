@@ -68,6 +68,10 @@ impl Faculty for WorkingFaculty<'_> {
         self.inner.tools()
     }
 
+    fn dynamic_tools(&self) -> Result<Vec<faculties::mcp::DynamicTool>> {
+        self.inner.dynamic_tools()
+    }
+
     fn input_schema<'a>(&'a self, tool: &'a Tool) -> &'a str {
         self.inner.input_schema(tool)
     }

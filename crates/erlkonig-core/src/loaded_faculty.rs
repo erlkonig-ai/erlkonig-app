@@ -1,0 +1,668 @@
+//! Pile-native workspace faculty definitions, revision selection, and
+//! workspace-scoped execution substrate (`b246c8b1`).
+//!
+//! A faculty-definitions collection is an ordinary TribleSpace collection
+//! (shareable across workspaces via ordinary capability grants, separate from
+//! every workspace's private domain data collections). Each workspace routes
+//! its faculty-definitions collection under [`FACULTY_SCOPE_ID`] and may
+//! optionally route an independent selection collection under
+//! [`FACULTY_SELECTION_SCOPE_ID`] to pin, hot-swap, roll back, or disable
+//! individual tool revisions without affecting other workspaces sharing the
+//! same definitions collection.
+//!
+//! No shadow model or global workspace cache is kept: active tool revisions are
+//! queried directly from the pile, and each invocation receives a
+//! [`ScopedWorkspaceHost`] bound strictly to the calling workspace's admitted
+//! collections for the tool revision's declared `required_roles`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, anyhow, bail};
+use faculties::goals::{Goals, ListOptions};
+use faculties::mcp::{self, Bytes};
+use faculties::out::Out;
+use faculties::storage::{Storage, read_fact_collection};
+use serde::Deserialize;
+use triblespace::core::collection::{Collection, CollectionHandle, CollectionStoreExt};
+use triblespace::core::metadata;
+use triblespace::core::query::register::{ObservationOrder, maximal};
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
+use triblespace::macros::id_hex;
+use triblespace::prelude::*;
+
+/// Workspace route role for the collection holding versioned faculty tool
+/// definitions (shareable across workspaces via ordinary READ grants).
+/// Minted verbatim with `trible genid` on 2026-12-18.
+pub const FACULTY_SCOPE_ID: Id = id_hex!("67F69E3DD1A8036E97A4A5123FF9454E");
+
+/// Optional workspace route role for an independent per-workspace selection
+/// register pinning/disabling exact revisions from [`FACULTY_SCOPE_ID`].
+/// Minted verbatim with `trible genid` on 2026-12-18.
+pub const FACULTY_SELECTION_SCOPE_ID: Id = id_hex!("7E9DF8B872FEBEDC172F1490DC40F475");
+
+/// Entity tag marking a versioned faculty tool definition revision.
+/// Minted verbatim with `trible genid` on 2026-12-18.
+pub const TOOL_REVISION_TAG: Id = id_hex!("B435C963EE8796F44603817656FFE0A4");
+
+/// Entity tag marking a workspace's per-tool selection observation.
+/// Minted verbatim with `trible genid` on 2026-12-18.
+pub const TOOL_SELECTION_TAG: Id = id_hex!("AF33226BA7FBD2302A77AE76BCC8E03A");
+
+/// TribleSpace attributes for versioned faculty definitions and workspace
+/// selections. All IDs minted verbatim with `trible genid` on 2026-12-18.
+pub mod schema {
+    use triblespace::prelude::*;
+
+    attributes! {
+        /// MCP tool name advertised by this faculty revision (e.g. `"goals_list"`).
+        "D4106EDA8F652CF64CA625D3C74B8432" as pub tool_name: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Tool description advertised in `tools/list`.
+        "A5113255CE2127122FFA65FEC4992B05" as pub description: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Plain JSON object input schema for the tool's own arguments (before
+        /// `WorkspaceDispatch` wraps the reserved `workspace` field).
+        "767BEE9C6B99EE179C47F53F68635766" as pub input_schema: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Collection role scope ID required from the calling workspace (0..N).
+        "275C108A0963235DFAF79C7D110CD429" as pub required_role: inlineencodings::GenId;
+        /// Entry symbol / handler identifier within the loaded module.
+        "6D4173AC88D94C003549510B86EA6A68" as pub entry_symbol: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Optional content-addressed source blob handle (e.g. Lean 4 source, "view source").
+        "6D0CF71D9616FED5F28C7EFA78D41393" as pub source_blob: inlineencodings::Handle<blobencodings::RawBytes>;
+        /// Optional content-addressed compiled artifact blob handle (`.dylib` / `.so`).
+        "15BC675CEE58599BACC641382ABA81D1" as pub artifact_blob: inlineencodings::Handle<blobencodings::RawBytes>;
+        /// Optional `build_input_resource` digest pinning source + toolchain inputs.
+        "E188C331EB8F6E69BA3BE134CED82CA0" as pub build_input_digest: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Optional `artifact_resource` digest pinning build inputs + artifact bytes.
+        "B5C5331A4BB82D303B6E30D2513FE0BB" as pub artifact_digest: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Exact tool revision entity ID selected by a workspace selection observation.
+        "5D95DABE05E3EFCD98EB14133026A2B1" as pub selects_revision: inlineencodings::GenId;
+        /// Explicit enable/disable state for a tool revision or workspace selection.
+        "6029BC6E30BF94DB16A5D4C96FF6B4E8" as pub enabled: inlineencodings::Boolean;
+    }
+}
+
+/// Content-addressed blob handle (BLAKE3 digest).
+pub type BlobDigest = [u8; 32];
+
+/// One immutable faculty tool revision observed in a workspace's routed
+/// faculty-definitions collection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FacultyToolRevision {
+    pub revision_id: Id,
+    pub faculty_collection: CollectionHandle,
+    pub tool_name: String,
+    pub description: String,
+    pub input_schema: String,
+    pub required_roles: Vec<Id>,
+    pub entry_symbol: String,
+    pub source_blob: Option<BlobDigest>,
+    pub artifact_blob: Option<BlobDigest>,
+    pub build_input_digest: Option<String>,
+    pub artifact_digest: Option<String>,
+}
+
+/// Scoped, workspace-isolated host view passed to one loaded faculty call.
+///
+/// Holds a `Storage` restricted strictly to the calling workspace's routes for
+/// the revision's declared `required_roles`. The handler cannot open or name
+/// any other workspace's collections or undeclared roles.
+pub struct ScopedWorkspaceHost {
+    workspace_id: Id,
+    allowed_roles: BTreeSet<Id>,
+    scoped_storage: Storage,
+}
+
+impl ScopedWorkspaceHost {
+    pub fn workspace_id(&self) -> Id {
+        self.workspace_id
+    }
+
+    pub fn allowed_roles(&self) -> &BTreeSet<Id> {
+        &self.allowed_roles
+    }
+
+    /// Return a `Storage` restricted strictly to one declared role in the
+    /// calling workspace. Refuses any undeclared role.
+    pub fn storage_for_role(&self, role: Id) -> Result<Storage> {
+        if !self.allowed_roles.contains(&role) {
+            bail!(
+                "loaded faculty attempted to access undeclared role {:X} in workspace {:X}",
+                role,
+                self.workspace_id
+            );
+        }
+        let handle = self
+            .scoped_storage
+            .collection_routes()
+            .and_then(|routes| routes.get(&role).copied())
+            .with_context(|| {
+                format!(
+                    "role {:X} is not configured in workspace {:X}",
+                    role, self.workspace_id
+                )
+            })?;
+        let mut routes = BTreeMap::new();
+        routes.insert(role, handle);
+        Ok(self.scoped_storage.clone().with_collections(routes))
+    }
+
+    /// Read admitted facts from one declared role in the calling workspace.
+    pub fn read_role_facts(&self, role: Id) -> Result<TribleSet> {
+        let storage = self.storage_for_role(role)?;
+        storage.with_store(|store, signer, runtime| {
+            let collection =
+                storage.open_collection_read(store, role, signer.verifying_key(), runtime)?;
+            let snapshot = store.snapshot()?;
+            let (facts, _support) = read_fact_collection(collection, &snapshot)?;
+            Ok(facts)
+        })
+    }
+}
+
+/// One loaded, pinned revision handler. Cloned as an `Arc` before invocation so
+/// in-flight calls complete on their pinned revision while newer calls hot-swap
+/// to a replacement revision without restarting the host or conversation.
+pub trait LoadedToolHandler: Send + Sync {
+    fn revision_id(&self) -> Id;
+    fn invoke(
+        &self,
+        host: &ScopedWorkspaceHost,
+        arguments: Bytes,
+        out: &mut Out<'_>,
+    ) -> Result<()>;
+}
+
+/// Runtime seam that verifies and loads a [`FacultyToolRevision`] into an
+/// executable [`LoadedToolHandler`] (for example, a Lean 4 `.dylib`/`.so`
+/// artifact loader verifying `build_input_digest` and `artifact_digest`, or a
+/// migrated native handler during Rust-to-Lean transition).
+pub trait LoadedFacultyRuntime: Send + Sync {
+    fn load(
+        &self,
+        revision: &FacultyToolRevision,
+        storage: &Storage,
+    ) -> Result<Arc<dyn LoadedToolHandler>>;
+}
+
+/// Author one versioned faculty tool revision into `collection`.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_tool_revision(
+    storage: &Storage,
+    collection: Collection<blobencodings::SimpleArchive>,
+    tool_name: &str,
+    description: &str,
+    input_schema: &str,
+    required_roles: &[Id],
+    entry_symbol: &str,
+    source_bytes: Option<&[u8]>,
+    artifact_bytes: Option<&[u8]>,
+    build_input_digest: Option<&str>,
+    artifact_digest: Option<&str>,
+    supersedes: &[Id],
+) -> Result<Id> {
+    let rev_id = genid();
+    let rev_raw = *rev_id;
+    storage.with_store(|store, signer, _runtime| {
+        let mut frag = entity! { &rev_id @
+            metadata::tag: TOOL_REVISION_TAG,
+            schema::tool_name: tool_name,
+            schema::description: description,
+            schema::input_schema: input_schema,
+            schema::entry_symbol: entry_symbol,
+            schema::required_role*: required_roles.iter().copied(),
+            schema::enabled: true,
+            metadata::supersedes*: supersedes.iter().copied(),
+        };
+        if let Some(bytes) = source_bytes {
+            frag += entity! { &rev_id @
+                schema::source_blob: bytes.to_vec(),
+            };
+        }
+        if let Some(bytes) = artifact_bytes {
+            frag += entity! { &rev_id @
+                schema::artifact_blob: bytes.to_vec(),
+            };
+        }
+        if let Some(digest) = build_input_digest {
+            frag += entity! { &rev_id @
+                schema::build_input_digest: digest,
+            };
+        }
+        if let Some(digest) = artifact_digest {
+            frag += entity! { &rev_id @
+                schema::artifact_digest: digest,
+            };
+        }
+        store
+            .commit(collection, signer, frag)
+            .map_err(|error| anyhow!("commit faculty tool revision: {error:?}"))?;
+        store
+            .flush()
+            .map_err(|error| anyhow!("flush faculty tool revision: {error:?}"))?;
+        Ok(rev_raw)
+    })
+}
+
+/// Author one per-workspace tool selection observation into `selection_collection`.
+/// Passing `selected_revision: Some(rev_id)` pins that exact revision for `tool_name`;
+/// passing `None` disables `tool_name` in this workspace without affecting others.
+pub fn select_workspace_tool(
+    storage: &Storage,
+    selection_collection: Collection<blobencodings::SimpleArchive>,
+    tool_name: &str,
+    selected_revision: Option<Id>,
+    supersedes: &[Id],
+) -> Result<Id> {
+    let sel_id = genid();
+    let sel_raw = *sel_id;
+    storage.with_store(|store, signer, _runtime| {
+        let mut frag = entity! { &sel_id @
+            metadata::tag: TOOL_SELECTION_TAG,
+            schema::tool_name: tool_name,
+            schema::enabled: selected_revision.is_some(),
+            metadata::supersedes*: supersedes.iter().copied(),
+        };
+        if let Some(rev) = selected_revision {
+            frag += entity! { &sel_id @
+                schema::selects_revision: rev,
+            };
+        }
+        store
+            .commit(selection_collection, signer, frag)
+            .map_err(|error| anyhow!("commit workspace faculty selection: {error:?}"))?;
+        store
+            .flush()
+            .map_err(|error| anyhow!("flush workspace faculty selection: {error:?}"))?;
+        Ok(sel_raw)
+    })
+}
+
+fn read_text<R: BlobStoreGet>(
+    snapshot: &R,
+    handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+) -> Result<String> {
+    let view: View<str> = snapshot
+        .get(handle)
+        .map_err(|error| anyhow!("read UTF-8 blob from faculty collection: {error:?}"))?;
+    Ok(view.to_string())
+}
+
+fn parse_revision<R: BlobStoreGet>(
+    snapshot: &R,
+    facts: &TribleSet,
+    faculty_collection: CollectionHandle,
+    rev_id: Id,
+) -> Result<Option<FacultyToolRevision>> {
+    let name_h = find!(
+        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+        pattern!(facts, [{ rev_id @ schema::tool_name: ?h }])
+    )
+    .next();
+    let Some(name_h) = name_h else {
+        return Ok(None);
+    };
+    let desc_h = find!(
+        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+        pattern!(facts, [{ rev_id @ schema::description: ?h }])
+    )
+    .next()
+    .with_context(|| format!("faculty revision {rev_id:X} missing description"))?;
+    let schema_h = find!(
+        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+        pattern!(facts, [{ rev_id @ schema::input_schema: ?h }])
+    )
+    .next()
+    .with_context(|| format!("faculty revision {rev_id:X} missing input_schema"))?;
+    let entry_h = find!(
+        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+        pattern!(facts, [{ rev_id @ schema::entry_symbol: ?h }])
+    )
+    .next()
+    .with_context(|| format!("faculty revision {rev_id:X} missing entry_symbol"))?;
+
+    let mut required_roles: Vec<Id> = find!(
+        r: Id,
+        pattern!(facts, [{ rev_id @ schema::required_role: ?r }])
+    )
+    .collect();
+    required_roles.sort();
+    required_roles.dedup();
+
+    let source_blob = find!(
+        h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+        pattern!(facts, [{ rev_id @ schema::source_blob: ?h }])
+    )
+    .next()
+    .map(|h| h.raw);
+    let artifact_blob = find!(
+        h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+        pattern!(facts, [{ rev_id @ schema::artifact_blob: ?h }])
+    )
+    .next()
+    .map(|h| h.raw);
+    let build_input_digest = find!(
+        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+        pattern!(facts, [{ rev_id @ schema::build_input_digest: ?h }])
+    )
+    .next()
+    .map(|h| read_text(snapshot, h))
+    .transpose()?;
+    let artifact_digest = find!(
+        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+        pattern!(facts, [{ rev_id @ schema::artifact_digest: ?h }])
+    )
+    .next()
+    .map(|h| read_text(snapshot, h))
+    .transpose()?;
+
+    Ok(Some(FacultyToolRevision {
+        revision_id: rev_id,
+        faculty_collection,
+        tool_name: read_text(snapshot, name_h)?,
+        description: read_text(snapshot, desc_h)?,
+        input_schema: read_text(snapshot, schema_h)?,
+        required_roles,
+        entry_symbol: read_text(snapshot, entry_h)?,
+        source_blob,
+        artifact_blob,
+        build_input_digest,
+        artifact_digest,
+    }))
+}
+
+/// Resolve all currently enabled [`FacultyToolRevision`]s for one workspace's
+/// `Storage` (reading directly from its routed `FACULTY_SCOPE_ID` and optional
+/// `FACULTY_SELECTION_SCOPE_ID` collections under the caller's READ authority).
+///
+/// Returns an empty map if the workspace routes no `FACULTY_SCOPE_ID`.
+pub fn active_workspace_tools(storage: &Storage) -> Result<BTreeMap<String, FacultyToolRevision>> {
+    let Some(faculty_handle) = storage
+        .collection_routes()
+        .and_then(|routes| routes.get(&FACULTY_SCOPE_ID).copied())
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let selection_handle = storage
+        .collection_routes()
+        .and_then(|routes| routes.get(&FACULTY_SELECTION_SCOPE_ID).copied());
+
+    storage.with_store(|store, signer, runtime| {
+        let faculty_col = storage.open_collection_read(
+            store,
+            FACULTY_SCOPE_ID,
+            signer.verifying_key(),
+            runtime,
+        )?;
+        let selection_col = if selection_handle.is_some() {
+            Some(storage.open_collection_read(
+                store,
+                FACULTY_SELECTION_SCOPE_ID,
+                signer.verifying_key(),
+                runtime,
+            )?)
+        } else {
+            None
+        };
+
+        let snapshot = store.snapshot()?;
+        let (def_facts, _) = read_fact_collection(faculty_col, &snapshot)?;
+
+        if let Some(sel_col) = selection_col {
+            // Explicit per-workspace selection register: each tool name's
+            // maximal selection head either pins one exact revision ID from
+            // `def_facts` or disables it (`enabled == false`).
+            let (sel_facts, _) = read_fact_collection(sel_col, &snapshot)?;
+            let sel_order = ObservationOrder::new(&sel_facts, metadata::supersedes.id());
+            let mut heads_by_name: BTreeMap<String, Vec<Id>> = BTreeMap::new();
+            for (sel_id, name_h) in find!(
+                (sel_id: Id, name_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
+                and!(
+                    pattern!(&sel_facts, [{ ?sel_id @
+                        metadata::tag: TOOL_SELECTION_TAG,
+                        schema::tool_name: ?name_h
+                    }]),
+                    maximal(sel_id, &sel_order),
+                )
+            ) {
+                let name = read_text(&snapshot, name_h)?;
+                heads_by_name.entry(name).or_default().push(sel_id);
+            }
+            let mut active = BTreeMap::new();
+            for (name, heads) in heads_by_name {
+                if heads.len() != 1 {
+                    bail!(
+                        "conflicting workspace faculty selections for tool {name:?} ({} maximal heads)",
+                        heads.len()
+                    );
+                }
+                let sel_id = heads[0];
+                let enabled = find!(
+                    flag: bool,
+                    pattern!(&sel_facts, [{ sel_id @ schema::enabled: ?flag }])
+                )
+                .next()
+                .unwrap_or(false);
+                if !enabled {
+                    continue;
+                }
+                let rev_id = find!(
+                    rev: Id,
+                    pattern!(&sel_facts, [{ sel_id @ schema::selects_revision: ?rev }])
+                )
+                .next()
+                .with_context(|| {
+                    format!("enabled selection {sel_id:X} for {name:?} names no revision")
+                })?;
+                let rev = parse_revision(&snapshot, &def_facts, faculty_handle, rev_id)?
+                    .with_context(|| {
+                        format!(
+                            "selected revision {rev_id:X} for {name:?} not found in faculty collection"
+                        )
+                    })?;
+                if rev.tool_name != name {
+                    bail!(
+                        "selection for {name:?} points to revision {rev_id:X} named {:?}",
+                        rev.tool_name
+                    );
+                }
+                active.insert(name, rev);
+            }
+            return Ok(active);
+        }
+
+        // No separate selection collection: maximal enabled revisions in the
+        // workspace's faculty collection are active.
+        let def_order = ObservationOrder::new(&def_facts, metadata::supersedes.id());
+        let mut active: BTreeMap<String, FacultyToolRevision> = BTreeMap::new();
+        for rev_id in find!(
+            rev_id: Id,
+            and!(
+                pattern!(&def_facts, [{ ?rev_id @ metadata::tag: TOOL_REVISION_TAG }]),
+                maximal(rev_id, &def_order),
+            )
+        ) {
+            let enabled = find!(
+                flag: bool,
+                pattern!(&def_facts, [{ rev_id @ schema::enabled: ?flag }])
+            )
+            .next()
+            .unwrap_or(true);
+            if !enabled {
+                continue;
+            }
+            if let Some(rev) = parse_revision(&snapshot, &def_facts, faculty_handle, rev_id)? {
+                if active.contains_key(&rev.tool_name) {
+                    bail!(
+                        "conflicting maximal faculty definitions for tool {:?}",
+                        rev.tool_name
+                    );
+                }
+                active.insert(rev.tool_name.clone(), rev);
+            }
+        }
+        Ok(active)
+    })
+}
+
+/// Build a strictly workspace-scoped host view for executing `revision` inside
+/// `workspace_id`, verifying upfront that every declared `required_role` is
+/// configured AND READ-admitted in `workspace_storage` (never caching across
+/// workspaces or leaking another workspace's handles).
+pub fn prepare_scoped_host(
+    workspace_id: Id,
+    workspace_storage: &Storage,
+    revision: &FacultyToolRevision,
+) -> Result<ScopedWorkspaceHost> {
+    let mut allowed_roles = BTreeSet::new();
+    let mut scoped_routes = BTreeMap::new();
+    for &role in &revision.required_roles {
+        let handle = workspace_storage
+            .collection_routes()
+            .and_then(|routes| routes.get(&role).copied())
+            .ok_or_else(|| {
+                mcp::invalid_arguments(format!(
+                    "workspace {:X} does not configure required collection role {:X} for tool {:?}",
+                    workspace_id, role, revision.tool_name
+                ))
+            })?;
+        // Verify READ admission in the calling workspace before handing off.
+        workspace_storage.with_store(|store, signer, runtime| {
+            workspace_storage
+                .open_collection_read(store, role, signer.verifying_key(), runtime)
+                .map(|_| ())
+        })?;
+        allowed_roles.insert(role);
+        scoped_routes.insert(role, handle);
+    }
+    let scoped_storage = workspace_storage.clone().with_collections(scoped_routes);
+    Ok(ScopedWorkspaceHost {
+        workspace_id,
+        allowed_roles,
+        scoped_storage,
+    })
+}
+
+/// First migrated existing faculty handler (`goals_list`), reading strictly
+/// through [`ScopedWorkspaceHost`] (zero access to other workspaces or roles).
+///
+/// Supports:
+/// - `entry_symbol == "goals_list_v1"`: exact parity with built-in `goals_list`
+///   via `faculties::goals::Goals::with_storage(host.storage_for_role(GOALS))`.
+/// - `entry_symbol == "goals_list_v2_tagged"`: versioned successor that appends
+///   a revision provenance footer (used to verify live hot-swap & pinning
+///   independently of equal output).
+/// - Any unknown or `"broken"` entry symbol is refused at `load()` time so a
+///   broken candidate never replaces an active working revision.
+pub struct MigratedGoalsListRuntime {
+    cache: Mutex<BTreeMap<Id, Arc<dyn LoadedToolHandler>>>,
+    /// Optional per-revision execution hook (for deterministic concurrent
+    /// in-flight pinning tests).
+    on_invoke: Option<Arc<dyn Fn(Id) + Send + Sync>>,
+}
+
+impl Default for MigratedGoalsListRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MigratedGoalsListRuntime {
+    pub fn new() -> Self {
+        Self {
+            cache: Mutex::new(BTreeMap::new()),
+            on_invoke: None,
+        }
+    }
+
+    pub fn with_invoke_hook(mut self, hook: Arc<dyn Fn(Id) + Send + Sync>) -> Self {
+        self.on_invoke = Some(hook);
+        self
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoalsListArgs {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    statuses: Vec<String>,
+}
+
+struct GoalsListHandler {
+    revision_id: Id,
+    footer: Option<String>,
+    on_invoke: Option<Arc<dyn Fn(Id) + Send + Sync>>,
+}
+
+impl LoadedToolHandler for GoalsListHandler {
+    fn revision_id(&self) -> Id {
+        self.revision_id
+    }
+
+    fn invoke(
+        &self,
+        host: &ScopedWorkspaceHost,
+        arguments: Bytes,
+        out: &mut Out<'_>,
+    ) -> Result<()> {
+        if let Some(hook) = &self.on_invoke {
+            hook(self.revision_id);
+        }
+        let args: GoalsListArgs = mcp::decode_arguments(arguments)?;
+        let goals_storage = host.storage_for_role(faculties::schemas::compass::DEFAULT_SCOPE_ID)?;
+        let goals = Goals::with_storage(goals_storage);
+        let board = goals.board(ListOptions {
+            statuses: &args.statuses,
+            tags: &args.tags,
+            all: args.all,
+        })?;
+        for note in board.notes {
+            out.note(note)?;
+        }
+        out.text(board.text)?;
+        if let Some(footer) = &self.footer {
+            out.text(footer.clone())?;
+        }
+        Ok(())
+    }
+}
+
+impl LoadedFacultyRuntime for MigratedGoalsListRuntime {
+    fn load(
+        &self,
+        revision: &FacultyToolRevision,
+        _storage: &Storage,
+    ) -> Result<Arc<dyn LoadedToolHandler>> {
+        if let Some(existing) = self.cache.lock().unwrap().get(&revision.revision_id) {
+            return Ok(Arc::clone(existing));
+        }
+        let handler: Arc<dyn LoadedToolHandler> = match revision.entry_symbol.as_str() {
+            "goals_list_v1" => Arc::new(GoalsListHandler {
+                revision_id: revision.revision_id,
+                footer: None,
+                on_invoke: self.on_invoke.clone(),
+            }),
+            "goals_list_v2_tagged" => Arc::new(GoalsListHandler {
+                revision_id: revision.revision_id,
+                footer: Some(format!("loaded_revision:{:X}", revision.revision_id)),
+                on_invoke: self.on_invoke.clone(),
+            }),
+            other => bail!(
+                "refusing to load faculty revision {:X}: unsupported entry symbol {:?}",
+                revision.revision_id,
+                other
+            ),
+        };
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(revision.revision_id, Arc::clone(&handler));
+        Ok(handler)
+    }
+}
+
+#[cfg(test)]
+mod tests;

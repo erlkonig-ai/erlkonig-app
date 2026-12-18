@@ -20,6 +20,7 @@ use serde_json::{Value, json, value::RawValue};
 use triblespace::core::id::Id;
 
 use crate::config::NodeBinding;
+use crate::loaded_faculty::{self, LoadedFacultyRuntime};
 use crate::node_store::ConfigView;
 use crate::protected_access::ProtectedAccessBridge;
 use crate::secret_entry::{
@@ -68,6 +69,7 @@ pub struct WorkspaceDispatch {
     protected_access: Option<ProtectedAccessBridge>,
     local_import: Option<LocalImport>,
     tool_gate: Option<ToolBoundaryGate>,
+    loaded_faculty: Option<Arc<dyn LoadedFacultyRuntime>>,
 }
 
 struct Owner {
@@ -165,7 +167,33 @@ impl WorkspaceDispatch {
             protected_access: None,
             local_import: None,
             tool_gate: None,
+            loaded_faculty: None,
         })
+    }
+
+    /// Attach a workspace-scoped loaded-faculty runtime (`b246c8b1`). When
+    /// present, `tools/list` and `tools/call` resolve active versioned faculty
+    /// revisions from each workspace's routed faculty collections without
+    /// restarting the MCP server or conversation.
+    pub fn with_loaded_faculty_runtime(
+        mut self,
+        runtime: Arc<dyn LoadedFacultyRuntime>,
+    ) -> Self {
+        self.loaded_faculty = Some(runtime);
+        self
+    }
+
+    /// Remove named built-in tools from static dispatch so they are served
+    /// strictly through workspace-loaded faculty revisions instead of
+    /// hardcoded Rust handlers.
+    pub fn with_excluded_builtin_tools<'a>(
+        mut self,
+        excluded: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let excluded: BTreeSet<&'a str> = excluded.into_iter().collect();
+        self.tools.retain(|tool| !excluded.contains(tool.name));
+        self.schemas.retain(|name, _| !excluded.contains(*name));
+        self
     }
 
     fn resolve_workspace(&self, id: Id) -> Result<Workspace> {
@@ -322,6 +350,52 @@ impl Faculty for WorkspaceDispatch {
         &self.tools
     }
 
+    fn dynamic_tools(&self) -> Result<Vec<mcp::DynamicTool>> {
+        let Some(_) = &self.loaded_faculty else {
+            return Ok(Vec::new());
+        };
+        let view = (self.config)().map_err(|_| {
+            anyhow::anyhow!("node configuration is unavailable; native data recovery is required")
+        })?;
+        self.retire(&view, None)?;
+        let mut discovered: BTreeMap<String, mcp::DynamicTool> = BTreeMap::new();
+        for id in view.workspace_ids()? {
+            let Ok(Some(workspace)) = view.workspace(id) else {
+                continue;
+            };
+            if !workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID) {
+                continue;
+            }
+            let storage = {
+                let owner = self.workspace_owner(&workspace)?;
+                owner.storage.clone()
+            };
+            let active = loaded_faculty::active_workspace_tools(&storage)?;
+            for (name, revision) in active {
+                if name == LIST.name || self.schemas.contains_key(name.as_str()) {
+                    bail!("loaded workspace faculty tool {name:?} collides with built-in tool");
+                }
+                let wrapped = wrapped_schema(&revision.input_schema)
+                    .with_context(|| format!("wrap loaded MCP tool {name:?}"))?;
+                let candidate = mcp::DynamicTool {
+                    name: name.clone(),
+                    description: revision.description,
+                    input_schema: wrapped,
+                };
+                if let Some(existing) = discovered.get(&name) {
+                    if existing.input_schema != candidate.input_schema {
+                        bail!(
+                            "workspaces advertise conflicting input schemas for loaded tool {name:?}"
+                        );
+                    }
+                } else {
+                    discovered.insert(name, candidate);
+                }
+            }
+        }
+        Ok(discovered.into_values().collect())
+    }
+
     fn input_schema<'a>(&'a self, tool: &'a Tool) -> &'a str {
         self.schemas
             .get(tool.name)
@@ -369,7 +443,9 @@ impl Faculty for WorkspaceDispatch {
         let Some(gate) = &self.tool_gate else {
             return Ok(None);
         };
-        if name == LIST.name || !self.schemas.contains_key(name) {
+        if name == LIST.name
+            || (!self.schemas.contains_key(name) && self.loaded_faculty.is_none())
+        {
             return Ok(None);
         }
         let selected: SelectedArguments = mcp::decode_arguments(arguments.clone()).map_err(|error| {
@@ -449,7 +525,8 @@ impl Faculty for WorkspaceDispatch {
                 "node_signer": hex::encode(self.node.signer), "workspaces": workspaces, "unavailable": unavailable,
             }))?);
         }
-        if !self.schemas.contains_key(name) {
+        let is_builtin = self.schemas.contains_key(name);
+        if !is_builtin && self.loaded_faculty.is_none() {
             bail!("unknown workspace MCP tool {name:?}");
         }
         let selected: SelectedArguments = mcp::decode_arguments(arguments).map_err(|error| {
@@ -467,6 +544,30 @@ impl Faculty for WorkspaceDispatch {
                 name,
                 selected.arguments.as_ref(),
             )?;
+        }
+        if !is_builtin {
+            let runtime = self
+                .loaded_faculty
+                .as_ref()
+                .expect("checked loaded_faculty is Some");
+            // Clone workspace storage and drop `owner` borrow before invoking
+            // the loaded handler so concurrent calls / hot-swaps never collide
+            // on `self.owners`.
+            let workspace_storage = {
+                let owner = self.workspace_owner(&workspace)?;
+                owner.storage.clone()
+            };
+            let active = loaded_faculty::active_workspace_tools(&workspace_storage)?;
+            let revision = active.get(name).ok_or_else(|| {
+                mcp::invalid_arguments(format!(
+                    "loaded tool {name:?} is not enabled in workspace {:X}",
+                    workspace.id
+                ))
+            })?;
+            let scoped_host =
+                loaded_faculty::prepare_scoped_host(workspace.id, &workspace_storage, revision)?;
+            let handler = runtime.load(revision, &workspace_storage)?;
+            return handler.invoke(&scoped_host, selected.arguments, out);
         }
         if (name == ENTER_LOCAL.name
             || name == FULFIL_REQUEST_LOCAL.name

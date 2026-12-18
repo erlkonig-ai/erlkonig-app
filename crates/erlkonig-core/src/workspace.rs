@@ -28,6 +28,10 @@ pub fn roles() -> Vec<(Id, &'static str)> {
 pub(crate) fn role_name(role: Id) -> Option<&'static str> {
     if role == faculties_erp::bookkeeping::DEFAULT_SCOPE_ID {
         Some("erp")
+    } else if role == crate::loaded_faculty::FACULTY_SCOPE_ID {
+        Some("faculty")
+    } else if role == crate::loaded_faculty::FACULTY_SELECTION_SCOPE_ID {
+        Some("faculty-selection")
     } else {
         faculties::collection_names::name_for(role)
     }
