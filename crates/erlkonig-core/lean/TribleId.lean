@@ -324,6 +324,7 @@ def ATTR_METADATA_TAG            : Id16 := fromHex! "91C50E9FBB1F73E892EBD5FFDE4
 def ENCODING_GENID  : Id16 := fromHex! "B08EE1D45EB081E8C47618178AFE0D81"
 def HASH_BLAKE3     : Id16 := fromHex! "4160218D6C8F620652ECFBD7FDC7BDB3"
 def BLOB_UTF8STRING : Id16 := fromHex! "8B173C65B7DB601A11E8A190BD774A79"
+def BLOB_RAWBYTES   : Id16 := fromHex! "4C1BA1EB2FDCC637C2F269A46FCA2398"
 
 -- ============================================================================
 -- Language-Neutral Derived Schema & Attribute IDs
@@ -341,6 +342,10 @@ def handleEncodingId (blobEncodingId : Id16) : Id16 :=
 /-- Derived inline encoding ID for `Handle<UTF8String>`. -/
 def ENCODING_HANDLE_UTF8STRING : Id16 :=
   handleEncodingId BLOB_UTF8STRING
+
+/-- Derived inline encoding ID for `Handle<RawBytes>`. -/
+def ENCODING_HANDLE_RAWBYTES : Id16 :=
+  handleEncodingId BLOB_RAWBYTES
 
 /-- Language-neutral anchored attribute ID (`attributes! { "HEX" as name: Ty; }`,
     `triblespace-macros-common/src/attributes.rs:203-216`).

@@ -37,6 +37,7 @@ def OP_ARG_GET                : UInt32 := 14
 def OP_EMIT_NOTE              : UInt32 := 15
 def OP_LEAF_PATTERN_SATISFIED : UInt32 := 16
 def OP_ARG_KEYS               : UInt32 := 17
+def OP_ROLE_COLLECTION        : UInt32 := 18
 
 -- ============================================================================
 -- Binary Packing Helpers (Fixed-Width LE, Zero JSON, Zero Hex)
@@ -490,6 +491,13 @@ def freshId16 : IO ByteArray :=
 def isRolePresent (role16 : ByteArray) : IO Bool := do
   let resp ← hostOp OP_ROLE_PRESENT role16
   pure (resp.size > 0 && resp.get! 0 != 0)
+
+def roleCollectionHex? (role16 : ByteArray) : IO (Option String) := do
+  let resp ← hostOp OP_ROLE_COLLECTION role16
+  if resp.size == 32 then
+    pure (some (bytesToHex resp))
+  else
+    pure none
 
 def emitHostNote (note : String) : IO Unit := do
   let _ ← hostOp OP_EMIT_NOTE note.toUTF8
