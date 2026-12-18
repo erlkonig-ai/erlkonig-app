@@ -162,6 +162,34 @@ impl ScopedWorkspaceHost {
             Ok(facts)
         })
     }
+
+    /// Read admitted facts AND any resolvable UTF-8 blobs referenced by 32-byte
+    /// values from one declared role in the calling workspace. Domain-agnostic:
+    /// the host never interprets schema attributes or entity kinds.
+    pub fn read_role_bundle(&self, role: Id) -> Result<(TribleSet, BTreeMap<String, String>)> {
+        let storage = self.storage_for_role(role)?;
+        storage.with_store(|store, signer, runtime| {
+            let collection =
+                storage.open_collection_read(store, role, signer.verifying_key(), runtime)?;
+            let snapshot = store.snapshot()?;
+            let (facts, _support) = read_fact_collection(collection, &snapshot)?;
+            let mut seen_values: BTreeSet<[u8; 32]> = BTreeSet::new();
+            let mut utf8_blobs = BTreeMap::new();
+            for trible in facts.iter() {
+                let raw = trible.v::<inlineencodings::R256>().raw;
+                if seen_values.insert(raw) {
+                    let handle =
+                        Inline::<inlineencodings::Handle<blobencodings::UTF8String>>::new(raw);
+                    if let Ok(view) =
+                        BlobStoreGet::get::<View<str>, blobencodings::UTF8String>(&snapshot, handle)
+                    {
+                        utf8_blobs.insert(hex::encode(raw), (*view).to_owned());
+                    }
+                }
+            }
+            Ok((facts, utf8_blobs))
+        })
+    }
 }
 
 /// One loaded, pinned revision handler. Cloned as an `Arc` before invocation so
@@ -169,12 +197,8 @@ impl ScopedWorkspaceHost {
 /// to a replacement revision without restarting the host or conversation.
 pub trait LoadedToolHandler: Send + Sync {
     fn revision_id(&self) -> Id;
-    fn invoke(
-        &self,
-        host: &ScopedWorkspaceHost,
-        arguments: Bytes,
-        out: &mut Out<'_>,
-    ) -> Result<()>;
+    fn invoke(&self, host: &ScopedWorkspaceHost, arguments: Bytes, out: &mut Out<'_>)
+    -> Result<()>;
 }
 
 /// Runtime seam that verifies and loads a [`FacultyToolRevision`] into an
@@ -695,8 +719,8 @@ impl LeanWorkspaceFacultyRuntime {
 }
 
 fn parse_digest_resource(hex_str: &str, label: &str) -> Result<CapabilityResource> {
-    let raw = hex::decode(hex_str)
-        .with_context(|| format!("invalid hex for {label}: {hex_str:?}"))?;
+    let raw =
+        hex::decode(hex_str).with_context(|| format!("invalid hex for {label}: {hex_str:?}"))?;
     let bytes: [u8; 32] = raw
         .try_into()
         .map_err(|_| anyhow!("{label} must be 32 bytes (64 hex chars)"))?;
@@ -720,32 +744,74 @@ impl LoadedToolHandler for LeanToolHandler {
         arguments: Bytes,
         out: &mut Out<'_>,
     ) -> Result<()> {
-        let input = if host
-            .allowed_roles()
-            .contains(&faculties::schemas::compass::DEFAULT_SCOPE_ID)
-        {
-            let args: GoalsListArgs = mcp::decode_arguments(arguments)?;
-            let goals_storage =
-                host.storage_for_role(faculties::schemas::compass::DEFAULT_SCOPE_ID)?;
-            let goals = Goals::with_storage(goals_storage);
-            let board = goals.board(ListOptions {
-                statuses: &args.statuses,
-                tags: &args.tags,
-                all: args.all,
-            })?;
-            for note in board.notes {
-                out.note(note)?;
-            }
-            board.text
+        let args_value: serde_json::Value = if arguments.is_empty() {
+            serde_json::json!({})
         } else {
-            std::str::from_utf8(arguments.as_ref())
-                .context("loaded Lean tool arguments must be UTF-8")?
-                .to_owned()
+            serde_json::from_slice(arguments.as_ref()).map_err(|error| {
+                mcp::invalid_arguments(format!("invalid JSON arguments: {error}"))
+            })?
         };
+        if !args_value.is_object() {
+            return Err(mcp::invalid_arguments(
+                "tool arguments must be a JSON object",
+            ));
+        }
+
+        let mut roles_map = serde_json::Map::new();
+        for &role in host.allowed_roles() {
+            let (facts, utf8_blobs) = host.read_role_bundle(role)?;
+            let mut tribles: Vec<[String; 3]> = facts
+                .iter()
+                .map(|trible| {
+                    [
+                        format!("{:x}", trible.e()),
+                        format!("{:x}", trible.a()),
+                        hex::encode(trible.v::<inlineencodings::R256>().raw),
+                    ]
+                })
+                .collect();
+            tribles.sort();
+            roles_map.insert(
+                format!("{role:x}"),
+                serde_json::json!({
+                    "tribles": tribles,
+                    "utf8_blobs": utf8_blobs,
+                }),
+            );
+        }
+
+        let envelope = serde_json::json!({
+            "workspace": format!("{:x}", host.workspace_id()),
+            "arguments": args_value,
+            "roles": serde_json::Value::Object(roles_map),
+        });
+        let input = serde_json::to_string(&envelope)
+            .context("serialize domain-agnostic Lean faculty envelope")?;
+
         let rendered = self
             .loaded
             .call_utf8(&self.entry_symbol, &input)
             .map_err(|error| anyhow!("Lean faculty invocation failed: {error}"))?;
+
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&rendered)
+            && value.get("erlkonig_result").and_then(|v| v.as_bool()) == Some(true)
+        {
+            if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
+                bail!("{err}");
+            }
+            if let Some(notes) = value.get("notes").and_then(|v| v.as_array()) {
+                for note in notes {
+                    if let Some(s) = note.as_str() {
+                        out.note(s.to_owned())?;
+                    }
+                }
+            }
+            if let Some(text) = value.get("text").and_then(|v| v.as_str()) {
+                out.text(text.to_owned())?;
+            }
+            return Ok(());
+        }
+
         out.text(rendered)?;
         Ok(())
     }
@@ -805,7 +871,12 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                 build_inputs,
                 artifact_bytes.as_ref(),
             )
-            .map_err(|error| anyhow!("authorize/load Lean faculty {:X}: {error}", revision.revision_id))
+            .map_err(|error| {
+                anyhow!(
+                    "authorize/load Lean faculty {:X}: {error}",
+                    revision.revision_id
+                )
+            })
         })?;
 
         let handler: Arc<dyn LoadedToolHandler> = Arc::new(LeanToolHandler {

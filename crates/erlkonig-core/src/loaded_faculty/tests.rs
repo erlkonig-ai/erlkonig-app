@@ -338,7 +338,10 @@ fn withheld_domain_collection_access_never_leaks_other_workspace_or_cached_outpu
             (FACULTY_SCOPE_ID, shared_faculties.handle()),
         ],
     );
-    let ws_c = f.register_workspace("Workspace C (no faculty)", [(GOALS_SCOPE, goals_c.handle())]);
+    let ws_c = f.register_workspace(
+        "Workspace C (no faculty)",
+        [(GOALS_SCOPE, goals_c.handle())],
+    );
 
     let dispatch = f.dispatch(Arc::new(MigratedGoalsListRuntime::new()), &["goals_list"]);
     let mut server = open_session(&dispatch);
@@ -437,8 +440,7 @@ fn hot_swap_pins_inflight_revision_rejects_broken_candidate_rolls_back_and_refus
     )
     .unwrap();
 
-    let sel1 =
-        select_workspace_tool(&f.storage, sel_col, "goals_list", Some(rev_v1), &[]).unwrap();
+    let sel1 = select_workspace_tool(&f.storage, sel_col, "goals_list", Some(rev_v1), &[]).unwrap();
     let ws_a = f.register_workspace(
         "Hot-swap WS",
         [
@@ -478,19 +480,16 @@ fn hot_swap_pins_inflight_revision_rejects_broken_candidate_rolls_back_and_refus
     let inflight = std::thread::spawn(move || {
         let pile_cfg = bg_pile.clone();
         let signer_cfg = bg_signer.clone();
-        let dispatch_bg = WorkspaceDispatch::with_shared_storage(
-            bg_binding,
-            bg_storage,
-            move || {
+        let dispatch_bg =
+            WorkspaceDispatch::with_shared_storage(bg_binding, bg_storage, move || {
                 let mut node = NodeStore::open(&pile_cfg, signer_cfg.clone())?;
                 let view = node.config()?;
                 node.close()?;
                 Ok(view)
-            },
-        )
-        .unwrap()
-        .with_excluded_builtin_tools(["goals_list"])
-        .with_loaded_faculty_runtime(bg_runtime);
+            })
+            .unwrap()
+            .with_excluded_builtin_tools(["goals_list"])
+            .with_loaded_faculty_runtime(bg_runtime);
         let mut bg_server = open_session(&dispatch_bg);
         rpc_call(&mut bg_server, 10, "goals_list", ws_arg)
     });
@@ -537,7 +536,9 @@ fn hot_swap_pins_inflight_revision_rejects_broken_candidate_rolls_back_and_refus
         "{broken_reply}"
     );
     assert!(
-        broken_reply.to_string().contains("unsupported entry symbol"),
+        broken_reply
+            .to_string()
+            .contains("unsupported entry symbol"),
         "{broken_reply}"
     );
 
@@ -693,36 +694,36 @@ fn undeclared_role_is_refused_and_unknown_domain_tool_runs_without_host_knowledg
 
 #[test]
 fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
-    use std::num::NonZeroUsize;
-    use triblespace::core::blob::IntoBlob;
-    use triblespace::core::capability::{
-        CapabilityProof, CapabilityResource, capability_action,
-    };
-    use triblespace::core::repo::{BlobStorePut, CapabilityProofStore};
     use crate::lean_faculty::{
         ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanBuildSpec, LeanExportSpec,
         LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
     };
+    use std::num::NonZeroUsize;
+    use triblespace::core::blob::IntoBlob;
+    use triblespace::core::capability::{CapabilityProof, CapabilityResource, capability_action};
+    use triblespace::core::repo::{BlobStorePut, CapabilityProofStore};
 
-    const LEAN_V1: &str = r#"namespace GoalsListV1
-def tagPrefix : String := "lean-goals-v1"
-theorem tagPrefix_nonempty : tagPrefix.length > 0 := by decide
-
-@[export erlkonig_goals_list_v1]
-def renderGoals (boardText : String) : String :=
-  tagPrefix ++ "\n" ++ boardText
-end GoalsListV1
-"#;
-
-    const LEAN_V2: &str = r#"namespace GoalsListV2
-def tagPrefix : String := "lean-goals-v2"
-theorem tagPrefix_nonempty : tagPrefix.length > 0 := by decide
-
-@[export erlkonig_goals_list_v2]
-def renderGoals (boardText : String) : String :=
-  tagPrefix ++ "\n" ++ boardText
-end GoalsListV2
-"#;
+    const LEAN_GOALS_LIST_V1: &str = include_str!("../../lean/GoalsList.lean");
+    let lean_goals_list_v2 = format!(
+        "{}\n\
+         @[export erlkonig_goals_list_v2]\n\
+         def goalsListV2Entry (envelopeStr : String) : String :=\n\
+         \x20 match GoalsListFaculty.runGoalsList envelopeStr with\n\
+         \x20 | .ok (text, notes) =>\n\
+         \x20   let j := Lean.Json.mkObj [\n\
+         \x20     (\"erlkonig_result\", Lean.Json.bool true),\n\
+         \x20     (\"text\", Lean.Json.str (\"lean-goals-v2\\n\" ++ text)),\n\
+         \x20     (\"notes\", Lean.Json.arr (notes.map Lean.Json.str).toArray)\n\
+         \x20   ]\n\
+         \x20   j.compress\n\
+         \x20 | .error msg =>\n\
+         \x20   let j := Lean.Json.mkObj [\n\
+         \x20     (\"erlkonig_result\", Lean.Json.bool true),\n\
+         \x20     (\"error\", Lean.Json.str msg)\n\
+         \x20   ]\n\
+         \x20   j.compress\n",
+        LEAN_GOALS_LIST_V1
+    );
 
     let tc = LeanToolchain::discover()
         .expect("Lean 4 toolchain must be installed for live Lean dylib integration test");
@@ -735,9 +736,107 @@ end GoalsListV2
     let shared_faculties = f.private_collection("lean-shared-faculties");
     let sel_a = f.private_collection("lean-sel-a");
     let sel_b = f.private_collection("lean-sel-b");
+    let sel_empty = f.private_collection("lean-sel-empty");
     let goals_a = f.private_collection("lean-goals-a");
     let goals_b = f.private_collection("lean-goals-b");
-    f.add_goal(goals_a.handle(), "Alpha Lean-compiled goal", "doing");
+    let goals_empty = f.private_collection("lean-goals-empty");
+
+    // Populate Workspace A with a rich Goals board: multiple statuses (incl. done + custom),
+    // tags, parent-child nesting, notes, and explicit priority ordering.
+    {
+        let mut routes = BTreeMap::new();
+        routes.insert(GOALS_SCOPE, goals_a.handle());
+        let g = Goals::with_storage(f.storage.clone().with_collections(routes));
+        let g_parent = g
+            .add(
+                "Alpha parent goal",
+                faculties::goals::AddOptions {
+                    status: "doing",
+                    parent: None,
+                    tags: &["urgent".to_owned(), "lean".to_owned()],
+                    note: Some("First note on parent"),
+                    persona: None,
+                },
+            )
+            .unwrap();
+        let parent_hex = format!("{:x}", g_parent.goal);
+        g.note(
+            &parent_hex,
+            "Second note on parent",
+            faculties::goals::NoteOptions {
+                tags: &[],
+                references: &[],
+                supersedes: &[],
+                persona: None,
+            },
+        )
+        .unwrap();
+        let g_child = g
+            .add(
+                "Alpha child goal",
+                faculties::goals::AddOptions {
+                    status: "doing",
+                    parent: Some(&parent_hex),
+                    tags: &["lean".to_owned()],
+                    note: Some("Single child note"),
+                    persona: None,
+                },
+            )
+            .unwrap();
+        let g_low = g
+            .add(
+                "Alpha lower-priority todo",
+                faculties::goals::AddOptions {
+                    status: "todo",
+                    parent: None,
+                    tags: &["backlog".to_owned()],
+                    note: None,
+                    persona: None,
+                },
+            )
+            .unwrap();
+        let g_high = g
+            .add(
+                "Alpha higher-priority todo",
+                faculties::goals::AddOptions {
+                    status: "todo",
+                    parent: None,
+                    tags: &["urgent".to_owned()],
+                    note: None,
+                    persona: None,
+                },
+            )
+            .unwrap();
+        g.prioritize(
+            &format!("{:x}", g_high.goal),
+            &format!("{:x}", g_low.goal),
+            None,
+        )
+        .unwrap();
+        g.add(
+            "Alpha finished goal",
+            faculties::goals::AddOptions {
+                status: "done",
+                parent: None,
+                tags: &["shipped".to_owned()],
+                note: None,
+                persona: None,
+            },
+        )
+        .unwrap();
+        g.add(
+            "Alpha review goal",
+            faculties::goals::AddOptions {
+                status: "review",
+                parent: None,
+                tags: &[],
+                note: None,
+                persona: None,
+            },
+        )
+        .unwrap();
+        let _ = g_child;
+    }
     f.add_goal(goals_b.handle(), "Beta Lean-compiled goal", "todo");
 
     // Helper: store Lean source blob, grant COMPILE, compile authorized .dylib,
@@ -769,12 +868,11 @@ end GoalsListV2
         let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
         f.storage
             .with_store(|store, _signer, _runtime| {
-                let cap_blob =
-                    IntoBlob::<blobencodings::SimpleArchive>::to_blob(
-                        entity! { capability_action: ACTION_FACULTY_COMPILE }
-                            .facts()
-                            .clone(),
-                    );
+                let cap_blob = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                    entity! { capability_action: ACTION_FACULTY_COMPILE }
+                        .facts()
+                        .clone(),
+                );
                 let cap_h = store
                     .put(cap_blob)
                     .map_err(|e| anyhow!("put compile cap: {e:?}"))?;
@@ -836,26 +934,33 @@ end GoalsListV2
         .unwrap()
     };
 
-    let rev_v1 = compile_and_publish("GoalsListV1", "erlkonig_goals_list_v1", LEAN_V1, true, &[]);
+    let rev_v1 = compile_and_publish(
+        "GoalsList",
+        "erlkonig_goals_list",
+        LEAN_GOALS_LIST_V1,
+        true,
+        &[],
+    );
     let rev_v2 = compile_and_publish(
         "GoalsListV2",
         "erlkonig_goals_list_v2",
-        LEAN_V2,
+        &lean_goals_list_v2,
         true,
         &[rev_v1],
     );
     let rev_unauth = compile_and_publish(
         "GoalsListUnauth",
         "erlkonig_goals_list_v2",
-        LEAN_V2,
+        &lean_goals_list_v2,
         false,
         &[rev_v2],
     );
 
-    let sel_a1 =
-        select_workspace_tool(&f.storage, sel_a, "goals_list", Some(rev_v1), &[]).unwrap();
+    let sel_a1 = select_workspace_tool(&f.storage, sel_a, "goals_list", Some(rev_v1), &[]).unwrap();
     let _sel_b1 =
         select_workspace_tool(&f.storage, sel_b, "goals_list", Some(rev_v1), &[]).unwrap();
+    let _sel_e1 =
+        select_workspace_tool(&f.storage, sel_empty, "goals_list", Some(rev_v1), &[]).unwrap();
 
     let ws_a = f.register_workspace(
         "Lean WS A",
@@ -873,6 +978,14 @@ end GoalsListV2
             (FACULTY_SELECTION_SCOPE_ID, sel_b.handle()),
         ],
     );
+    let ws_empty = f.register_workspace(
+        "Lean WS Empty",
+        [
+            (GOALS_SCOPE, goals_empty.handle()),
+            (FACULTY_SCOPE_ID, shared_faculties.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_empty.handle()),
+        ],
+    );
 
     let dispatch = f.dispatch(
         Arc::new(LeanWorkspaceFacultyRuntime::new(trust, one)),
@@ -880,63 +993,123 @@ end GoalsListV2
     );
     let mut server = open_session(&dispatch);
 
-    // 1. Both workspaces run real compiled Lean 4 rev_v1 from the shared pile collection,
-    // strictly isolated to their own goals collections.
-    let a1 = call_text(&rpc_call(
-        &mut server,
-        2,
-        "goals_list",
-        json!({"workspace": format!("{ws_a:X}")}),
-    ));
-    assert!(a1.starts_with("lean-goals-v1\n"), "{a1}");
-    assert!(a1.contains("Alpha Lean-compiled goal"), "{a1}");
-    assert!(!a1.contains("Beta Lean-compiled goal"), "{a1}");
+    // 1. Exact byte-for-byte parity between built-in Rust `Goals::board` and the full-Lean
+    // `GoalsList.lean` `.dylib` running over the domain-agnostic raw-trible JSON envelope!
+    let mut routes_a = BTreeMap::new();
+    routes_a.insert(GOALS_SCOPE, goals_a.handle());
+    let builtin_a = Goals::with_storage(f.storage.clone().with_collections(routes_a));
 
+    let parity_cases: Vec<(Value, Vec<String>, Vec<String>, bool)> = vec![
+        (
+            json!({"workspace": format!("{ws_a:X}")}),
+            vec![],
+            vec![],
+            false,
+        ),
+        (
+            json!({"workspace": format!("{ws_a:X}"), "all": true}),
+            vec![],
+            vec![],
+            true,
+        ),
+        (
+            json!({"workspace": format!("{ws_a:X}"), "statuses": ["doing"]}),
+            vec!["doing".to_owned()],
+            vec![],
+            false,
+        ),
+        (
+            json!({"workspace": format!("{ws_a:X}"), "statuses": ["done"]}),
+            vec!["done".to_owned()],
+            vec![],
+            false,
+        ),
+        (
+            json!({"workspace": format!("{ws_a:X}"), "tags": ["urgent"]}),
+            vec![],
+            vec!["urgent".to_owned()],
+            false,
+        ),
+    ];
+    for (idx, (rpc_args, statuses, tags, all)) in parity_cases.into_iter().enumerate() {
+        let expected = builtin_a
+            .board(ListOptions {
+                statuses: &statuses,
+                tags: &tags,
+                all,
+            })
+            .unwrap()
+            .text;
+        let actual = call_text(&rpc_call(
+            &mut server,
+            10 + idx as u64,
+            "goals_list",
+            rpc_args,
+        ));
+        assert_eq!(
+            actual, expected,
+            "full-Lean GoalsList must match built-in Goals::board byte-for-byte (case {idx})"
+        );
+    }
+
+    // Empty workspace parity ("No goals yet.\n").
+    let empty_actual = call_text(&rpc_call(
+        &mut server,
+        20,
+        "goals_list",
+        json!({"workspace": format!("{ws_empty:X}")}),
+    ));
+    assert_eq!(empty_actual, "No goals yet.\n");
+
+    // Unknown argument rejected inside Lean faculty.
+    let bad_arg = rpc_call(
+        &mut server,
+        21,
+        "goals_list",
+        json!({"workspace": format!("{ws_a:X}"), "bogus": 1}),
+    );
+    assert_eq!(bad_arg["result"]["isError"], Value::Bool(true), "{bad_arg}");
+
+    // 2. Workspace isolation between A and B on the same shared Lean rev_v1.
     let b1 = call_text(&rpc_call(
         &mut server,
-        3,
+        22,
         "goals_list",
         json!({"workspace": format!("{ws_b:X}")}),
     ));
-    assert!(b1.starts_with("lean-goals-v1\n"), "{b1}");
     assert!(b1.contains("Beta Lean-compiled goal"), "{b1}");
-    assert!(!b1.contains("Alpha Lean-compiled goal"), "{b1}");
+    assert!(!b1.contains("Alpha parent goal"), "{b1}");
 
-    // 2. Hot-swap Workspace A alone to Lean 4 rev_v2 on the SAME live MCP session:
+    // 3. Hot-swap Workspace A alone to Lean 4 rev_v2 on the SAME live MCP session:
     // A immediately runs Lean rev_v2 while B stays pinned on Lean rev_v1!
     let sel_a2 =
         select_workspace_tool(&f.storage, sel_a, "goals_list", Some(rev_v2), &[sel_a1]).unwrap();
     let a2 = call_text(&rpc_call(
         &mut server,
-        4,
+        23,
         "goals_list",
         json!({"workspace": format!("{ws_a:X}")}),
     ));
     assert!(a2.starts_with("lean-goals-v2\n"), "{a2}");
-    assert!(a2.contains("Alpha Lean-compiled goal"), "{a2}");
+    assert!(a2.contains("Alpha parent goal"), "{a2}");
     assert!(!a2.contains("Beta Lean-compiled goal"), "{a2}");
 
     let b2 = call_text(&rpc_call(
         &mut server,
-        5,
+        24,
         "goals_list",
         json!({"workspace": format!("{ws_b:X}")}),
     ));
-    assert!(b2.starts_with("lean-goals-v1\n"), "{b2}");
+    assert!(!b2.starts_with("lean-goals-v2\n"), "{b2}");
     assert!(b2.contains("Beta Lean-compiled goal"), "{b2}");
 
-    // 3. Selecting a Lean revision lacking ACTION_FACULTY_LOAD proof is refused cleanly before dlopen.
-    let _sel_a3 = select_workspace_tool(
-        &f.storage,
-        sel_a,
-        "goals_list",
-        Some(rev_unauth),
-        &[sel_a2],
-    )
-    .unwrap();
+    // 4. Selecting a Lean revision lacking ACTION_FACULTY_LOAD proof is refused cleanly before dlopen.
+    let _sel_a3 =
+        select_workspace_tool(&f.storage, sel_a, "goals_list", Some(rev_unauth), &[sel_a2])
+            .unwrap();
     let denied = rpc_call(
         &mut server,
-        6,
+        25,
         "goals_list",
         json!({"workspace": format!("{ws_a:X}")}),
     );
