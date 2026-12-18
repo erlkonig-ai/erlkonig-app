@@ -19,8 +19,8 @@
 //!      outer MCP wire edge (zero `Lean.Data.Json` inside Lean).
 //! 3. Only if Lean returns `Ok(utf8_bytes)`, publish the staged single-role
 //!    `Fragment` atomically via `ScopedWorkspaceHost::commit_role_fragment`
-//!    (which also runs `ensure_downstream` + `flush`). On error, drop the
-//!    staging buffer with zero bytes written.
+//!    (which also runs `ensure_downstream` + `flush`). A Lean error drops
+//!    staging. Upkeep and output can still fail after the commit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -342,7 +342,7 @@ pub(super) fn invoke_host_bytes(
     let now_tai =
         faculties::clock::point_now().context("read TAI clock for HostBytes Lean faculty")?;
 
-    let mut admitted_blobs: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut projected_blobs: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut staged_write_role: Option<Id> = None;
     let mut staged_fragment = Fragment::empty();
     let mut notes: Vec<String> = Vec::new();
@@ -429,7 +429,7 @@ pub(super) fn invoke_host_bytes(
                     resp.extend_from_slice(&(vals.len() as u32).to_le_bytes());
                     for raw in vals {
                         if slot == 2 {
-                            admitted_blobs.insert(raw);
+                            projected_blobs.insert(raw);
                         }
                         resp.extend_from_slice(&raw);
                     }
@@ -482,7 +482,7 @@ pub(super) fn invoke_host_bytes(
                     view.facts.confirm(e_t, a_t, v_t, &frontier, &mut buf);
                     let live = buf.count_live(0) > 0;
                     if live && slot == 2 {
-                        admitted_blobs.insert(cand);
+                        projected_blobs.insert(cand);
                     }
                     resp.push(u8::from(live));
                 }
@@ -506,7 +506,7 @@ pub(super) fn invoke_host_bytes(
                     term_for_r256(v_opt, 2),
                 );
                 if ok && let Some(v_raw) = v_opt {
-                    admitted_blobs.insert(v_raw);
+                    projected_blobs.insert(v_raw);
                 }
                 Ok(vec![u8::from(ok)])
             }
@@ -595,20 +595,27 @@ pub(super) fn invoke_host_bytes(
                     return Err("OP_GET_BLOB requires 32-byte handle".into());
                 }
                 let raw: [u8; 32] = req.try_into().unwrap();
-                if !admitted_blobs.contains(&raw) {
+                let handle = Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(raw);
+                // RawBytes decoding is infallible. A miss in this invocation's
+                // fragment may only fall through to a fact-projected handle.
+                if !staged_fragment.blobs().is_empty() {
+                    let staged = staged_fragment.blobs_mut().snapshot().unwrap();
+                    if let Ok(bytes) = BlobStoreGet::get::<Bytes, _>(&staged, handle) {
+                        return Ok(bytes.to_vec());
+                    }
+                }
+                if !projected_blobs.contains(&raw) {
                     return Err(format!(
                         "blob {} was not projected from any admitted role view",
                         hex::encode(raw)
                     ));
                 }
-                let handle = Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(raw);
                 let bytes: Bytes = BlobStoreGet::get(&frozen.snapshot, handle)
                     .map_err(|e| format!("read blob {}: {e:?}", hex::encode(raw)))?;
                 Ok(bytes.to_vec())
             }
             OP_PUT_BLOB => {
                 let handle = staged_fragment.put::<blobencodings::RawBytes, _>(req.to_vec());
-                admitted_blobs.insert(handle.raw);
                 Ok(handle.raw.to_vec())
             }
             OP_STAGE_INTRINSIC => {
