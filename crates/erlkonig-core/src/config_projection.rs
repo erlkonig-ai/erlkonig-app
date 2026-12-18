@@ -439,30 +439,30 @@ pub fn verify_manifest_identity<'a>(
 }
 
 /// Verify that `writer`'s keyed configuration already carries explicit
-/// `NODE_SETTINGS` with both `sync_enabled == false` and
-/// `maintenance_enabled == false`, using a read-only snapshot so nothing is
-/// opened writable or registered if the check fails.
-pub fn verify_paused_keyed_settings(pile: &Path, writer: &NodeWriter) -> Result<()> {
+/// `NODE_SETTINGS` with `maintenance_enabled == false`, using a read-only
+/// snapshot so nothing is opened writable or registered if the check fails.
+pub fn verify_cutover_maintenance_off(pile: &Path, writer: &NodeWriter) -> Result<()> {
     let keyed = writer
         .keyed()
-        .context("cutover hold requires a switched keyed writer")?;
+        .context("cutover serve requires a switched keyed writer")?;
     let snapshot = read_only_snapshot_as(pile, writer.host())?;
     let keyed_config = selection::keyed_config_handle(keyed.public_key())
         .map_err(|error| anyhow!("keyed configuration: {error}"))?;
     let Some(view) = view_at(&snapshot, keyed_config)? else {
-        bail!("keyed configuration is not resident; project paused settings (C6) before C7 startup");
+        bail!(
+            "keyed configuration is not resident; project maintenance=off settings (C6) before C7 startup"
+        );
     };
     let facts = view.facts()?;
     if !exists!(pattern!(&facts, [{ _?state @ config::anchor: attrs::NODE_SETTINGS }])) {
         bail!(
-            "keyed configuration has no explicit node settings (would default to sync on); project sync=off, maintenance=off before C7 startup"
+            "keyed configuration has no explicit node settings (would default to maintenance on); project maintenance=off before C7 startup"
         );
     }
     let settings = view.settings()?;
-    if settings.sync_enabled || settings.maintenance_enabled {
+    if settings.maintenance_enabled {
         bail!(
-            "cutover hold requires explicit sync_enabled=false and maintenance_enabled=false in keyed config (found sync={}, maintenance={})",
-            settings.sync_enabled,
+            "cutover serve requires explicit maintenance_enabled=false in keyed config (found maintenance={})",
             settings.maintenance_enabled
         );
     }
@@ -848,9 +848,8 @@ pub fn plan(
                 Err(error) => stops.push(format!("node settings: {error:#}")),
                 Ok(value) => {
                     let text = format!(
-                        "port {}, sync {}, maintenance {}",
+                        "port {}, maintenance {}",
                         value.mcp_port,
-                        if value.sync_enabled { "on" } else { "off" },
                         if value.maintenance_enabled {
                             "on"
                         } else {
@@ -1299,7 +1298,6 @@ fn settings_state(value: &NodeSettings) -> Fragment {
     entity! {
         config::anchor: attrs::NODE_SETTINGS,
         attrs::mcp_port: value.mcp_port,
-        attrs::sync_enabled: value.sync_enabled,
         attrs::maintenance_enabled: value.maintenance_enabled,
     }
 }
@@ -1874,15 +1872,15 @@ impl fmt::Display for Plan {
 pub const USAGE: &str =
     "erlkonig cutover project-config --data-dir ABSOLUTE_APP_DIR --manifest FILE [--mint] [--apply]
   Projects a switched node's legacy configuration into its keyed configuration
-  (cutover C6: the owner and every writer stopped, sync off). Dry run unless
-  --apply. --mint also registers the successor descriptors the manifest
-  describes. Refused on an unswitched or interrupted key layout.
+  (cutover C6: the owner and every writer stopped). Dry run unless --apply.
+  --mint also registers the successor descriptors the manifest describes.
+  Refused on an unswitched or interrupted key layout.
 
-erlkonig cutover serve-held --data-dir ABSOLUTE_APP_DIR --manifest FILE
+erlkonig cutover serve --data-dir ABSOLUTE_APP_DIR --manifest FILE
   Starts a cutover-only C7 owner: verifies P_old and H against the frozen
-  manifest and requires explicit sync=off, maintenance=off in H's keyed config
-  before touching the pile (without placement or ordinary writers). Release
-  sync through ordinary config_set_settings on the running owner.";
+  manifest and requires explicit maintenance=off in H's keyed config before
+  opening the pile writable, then starts peer sync normally with maintenance
+  off (without placement or ordinary writers).";
 
 /// `erlkonig cutover ...`: returns whether the run passed.
 pub fn command(args: &[OsString]) -> Result<bool> {
@@ -1927,7 +1925,7 @@ pub fn command(args: &[OsString]) -> Result<bool> {
             print!("{report}");
             Ok(passed)
         }
-        ["serve-held", ..] => {
+        ["serve", ..] => {
             let mut data_dir = None;
             let mut manifest = None;
             let mut rest = words[1..].iter();
@@ -1951,14 +1949,14 @@ pub fn command(args: &[OsString]) -> Result<bool> {
                 bail!("--data-dir must be an absolute path");
             }
             let manifest_path = manifest.context("--manifest is required")?;
-            serve_held(&data_dir, &manifest_path)?;
+            serve_cutover(&data_dir, &manifest_path)?;
             Ok(true)
         }
         _ => bail!("unknown cutover command\n{USAGE}"),
     }
 }
 
-mod hold_signal {
+mod serve_signal {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -1989,12 +1987,12 @@ mod hold_signal {
     }
 }
 
-fn serve_held(data_dir: &Path, manifest_path: &Path) -> Result<()> {
+fn serve_cutover(data_dir: &Path, manifest_path: &Path) -> Result<()> {
     use std::io::Write as _;
-    hold_signal::install()?;
+    serve_signal::install()?;
     let layout = crate::paths::Layout::application(data_dir)?;
     let control = crate::pile_upgrade::StartupControl::new(false)
-        .with_cutover_hold(manifest_path.to_path_buf());
+        .with_cutover_manifest(manifest_path.to_path_buf());
     let mut runtime = crate::runtime::Runtime::start_controlled(&layout, &control)?;
     let status = runtime.status();
     println!(
@@ -2004,7 +2002,7 @@ fn serve_held(data_dir: &Path, manifest_path: &Path) -> Result<()> {
         status.node.services,
     );
     let _ = std::io::stdout().flush();
-    while !hold_signal::requested() {
+    while !serve_signal::requested() {
         if let Some(prompt) = runtime.take_secret_prompt() {
             prompt.answer(crate::secret_entry::EntryAnswer::Unavailable);
         }

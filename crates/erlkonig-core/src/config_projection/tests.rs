@@ -171,7 +171,6 @@ impl Fixture {
 fn scratch_settings() -> NodeSettings {
     NodeSettings {
         mcp_port: 0,
-        sync_enabled: false,
         maintenance_enabled: false,
     }
 }
@@ -307,7 +306,7 @@ fn a_full_projection_round_trips_into_the_keyed_config() {
         "the legacy configuration stays as it was"
     );
 
-    let check = |f: &Fixture| {
+    let check = |f: &Fixture, before_runtime: bool| {
         let (mut node, facts) = keyed_facts(f);
         let view = node.config().unwrap();
         let s = |legacy| selection::sync_selection(&facts, f.successor(legacy));
@@ -387,17 +386,23 @@ fn a_full_projection_round_trips_into_the_keyed_config() {
         assert!(
             find!(e: Id, pattern!(&facts, [{ ?e @ selection::sync_endpoint: _?endpoint }]))
                 .next()
-                .is_none()
-                && find!(e: Id, pattern!(&facts, [{ ?e @ selection::sync_address: _?address }]))
+                .is_none(),
+            "legacy address registers are not carried"
+        );
+        if before_runtime {
+            assert!(
+                find!(e: Id, pattern!(&facts, [{ ?e @ selection::sync_address: _?address }]))
                     .next()
                     .is_none(),
-            "address registers are not carried"
-        );
+                "address registers are not carried by projection"
+            );
+        }
         node.close().unwrap();
     };
-    check(&f);
+    check(&f, true);
 
-    // The controller's actual polls on two cold starts change none of it.
+    // The controller's actual polls on two cold starts change none of it
+    // (live sync only records its own bound keyed addresses).
     for _ in 0..2 {
         let mut app = Runtime::start_with_guard(&f.layout, Arc::new(|| Ok(()))).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -407,7 +412,7 @@ fn a_full_projection_round_trips_into_the_keyed_config() {
         }
         std::thread::sleep(Duration::from_millis(1200));
         app.finish().unwrap();
-        check(&f);
+        check(&f, false);
     }
 }
 
@@ -1111,4 +1116,56 @@ fn a_keyed_direct_register_with_another_head_stops() {
         );
         assert_eq!(f.bytes(), before, "apply {apply}: a stop writes nothing");
     }
+}
+
+#[test]
+fn verify_cutover_maintenance_off_requires_explicit_false_read_only() {
+    let f = fixture();
+    let writer = NodeWriter::load(&f.key()).unwrap();
+
+    let before = f.bytes();
+    let err = verify_cutover_maintenance_off(&f.pile(), &writer).unwrap_err();
+    assert!(format!("{err:#}").contains("not resident"), "{err:#}");
+    assert_eq!(f.bytes(), before);
+
+    {
+        let node = NodeStore::open_node(&f.pile(), &f.key()).unwrap();
+        node.close().unwrap();
+    }
+    let before = f.bytes();
+    let err = verify_cutover_maintenance_off(&f.pile(), &writer).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no explicit node settings"),
+        "{err:#}"
+    );
+    assert_eq!(f.bytes(), before);
+
+    {
+        let mut node = NodeStore::open_node(&f.pile(), &f.key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: true,
+            },
+        )
+        .unwrap();
+        node.close().unwrap();
+    }
+    let before = f.bytes();
+    let err = verify_cutover_maintenance_off(&f.pile(), &writer).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("maintenance_enabled=false"),
+        "{err:#}"
+    );
+    assert_eq!(f.bytes(), before);
+
+    {
+        let mut node = NodeStore::open_node(&f.pile(), &f.key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(&view, &scratch_settings()).unwrap();
+        node.close().unwrap();
+    }
+    verify_cutover_maintenance_off(&f.pile(), &writer).unwrap();
 }
