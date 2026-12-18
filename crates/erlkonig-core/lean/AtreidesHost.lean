@@ -34,6 +34,9 @@ def OP_STAGE_INTRINSIC       : UInt32 := 9
 -- Binary Packing Helpers (Fixed-Width LE, Zero JSON, Zero Hex)
 -- ============================================================================
 
+private def newBuffer : Nat → ByteArray := by
+  first | exact ByteArray.emptyWithCapacity | exact ByteArray.mkEmpty
+
 def pushU32LE (buf : ByteArray) (n : Nat) : ByteArray :=
   let b0 : UInt8 := UInt8.ofNat (n % 256)
   let b1 : UInt8 := UInt8.ofNat ((n / 256) % 256)
@@ -51,13 +54,13 @@ def readU64LE (buf : ByteArray) (off : Nat) : Nat :=
   readU32LE buf off + readU32LE buf (off + 4) * 4294967296
 
 def sliceBytes (buf : ByteArray) (off len : Nat) : ByteArray := Id.run do
-  let mut out := ByteArray.emptyWithCapacity len
+  let mut out := newBuffer len
   for i in [0:len] do
     out := out.push (buf.get! (off + i))
   pure out
 
 def zeros32 : ByteArray := Id.run do
-  let mut out := ByteArray.emptyWithCapacity 32
+  let mut out := newBuffer 32
   for _ in [0:32] do
     out := out.push 0
   pure out
@@ -77,7 +80,7 @@ def hexNibble (c : Char) : Nat :=
 /-- Compile-time helper to turn a 32-hex attribute/role literal into 16 raw bytes. -/
 def idBytes (hex32 : String) : ByteArray := Id.run do
   let cs := hex32.toList
-  let mut out := ByteArray.emptyWithCapacity 16
+  let mut out := newBuffer 16
   for i in [0:16] do
     let hi := hexNibble (cs.getD (2 * i) '0')
     let lo := hexNibble (cs.getD (2 * i + 1) '0')
@@ -86,7 +89,7 @@ def idBytes (hex32 : String) : ByteArray := Id.run do
 
 /-- Convert 16-byte `Id` into 32-byte `GenId` (`[16 zero bytes ++ 16 id bytes]`). -/
 def genId32 (id16 : ByteArray) : ByteArray := Id.run do
-  let mut out := ByteArray.emptyWithCapacity 32
+  let mut out := newBuffer 32
   for _ in [0:16] do
     out := out.push 0
   for i in [0:16] do
@@ -370,7 +373,7 @@ def doingGoalsEntry (input : ByteArray) : IO ByteArray := do
       (cLww0, cStatus0, cGoal0)
   let query := andIO [cLww, cStatus, cGoal]
   let rows ← solveBatchedIO query
-  let mut out := ByteArray.emptyWithCapacity (rows.length * 32)
+  let mut out := newBuffer (rows.length * 32)
   for row in rows do
     let g32 := (row.get? varGoal).getD zeros32
     let ev32 := (row.get? varEv).getD zeros32

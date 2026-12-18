@@ -298,8 +298,9 @@ theorem pickBestVar_spec {α : Type} (c : Constraint α) (b : Binding α)
     | none => rw [hfold] at h; cases h
     | some r =>
       rw [hfold] at h
-      simp only [Option.map_some, Option.some.injEq] at h
-      subst h
+      change some r.1 = some chosen at h
+      injection h with heq
+      subst chosen
       exact this vs none (fun _ hp => by cases hp) (fun _ hw => hw) r hfold
   intro xs
   induction xs with
@@ -581,8 +582,9 @@ theorem pickTightestChild_mem {α : Type} (v : VarId) (b : Binding α)
     | none => rw [hfold] at h; cases h
     | some r =>
       rw [hfold] at h
-      simp only [Option.map_some, Option.some.injEq] at h
-      subst h
+      change some r.1 = some cStar at h
+      injection h with heq
+      subst cStar
       exact this cs none (fun _ hp => by cases hp) (fun _ hc => hc) r hfold
   intro xs
   induction xs with
@@ -818,6 +820,28 @@ theorem and_propose_nodup {α : Type} (cs : List (Constraint α))
     have ⟨hMem, _⟩ := pickTightestChild_mem v b cs cStar hp
     exact ((hchildren cStar hMem).propose_nodup v b).filter _
 
+/-- Equal membership suffices for permutation before projection. Lean 4.15
+    does not yet expose this direction of List.perm_ext_iff_of_nodup. -/
+private theorem permOfNodupMem {α : Type} {xs ys : List α}
+    (hx : xs.Nodup) (hy : ys.Nodup) (same : ∀ a, a ∈ xs ↔ a ∈ ys) : xs.Perm ys := by
+  induction xs generalizing ys with
+  | nil =>
+    have h : ys = [] := List.eq_nil_iff_forall_not_mem.mpr fun a ha =>
+      by have h := (same a).mpr ha; cases h
+    subst ys
+    exact .nil
+  | cons a xs ih =>
+    obtain ⟨l, r, rfl⟩ := List.mem_iff_append.mp ((same a).mp (List.mem_cons_self ..))
+    have move : (l ++ a :: r).Perm (a :: (l ++ r)) := List.perm_middle
+    obtain ⟨ha, hx'⟩ := List.nodup_cons.mp hx
+    obtain ⟨hb, hy'⟩ := List.nodup_cons.mp (move.nodup hy)
+    refine (List.Perm.cons a (ih hx' hy' ?_)).trans move.symm
+    intro b
+    by_cases h : b = a
+    · subst b
+      simp [ha, hb]
+    · simpa only [List.mem_cons, h, false_or] using ((same b).trans move.mem_iff)
+
 /-- **Theorem 1 (Proposer Estimate-Invariance):**
     Replacing child costs in an `IntersectionConstraint` produces the exact
     same surviving candidate set and multiplicity (`Nodup` on both sides). -/
@@ -839,12 +863,7 @@ theorem and_propose_estimate_invariant {α : Type} [DecidableEq α]
   intro x
   have hnd1 := and_propose_nodup cs₁ h1 v b
   have hnd2 := and_propose_nodup cs₂ h2 v b
-  by_cases hx : x ∈ (Constraint.and cs₁).propose v b
-  · have hx2 := (hiff x).mp hx
-    rw [List.Nodup.count hnd1, List.Nodup.count hnd2]
-    simp [hx, hx2]
-  · have hx2 : x ∉ (Constraint.and cs₂).propose v b := fun h => hx ((hiff x).mpr h)
-    rw [List.count_eq_zero.mpr hx, List.count_eq_zero.mpr hx2]
+  exact (permOfNodupMem hnd1 hnd2 hiff).count_eq x
 
 /-- Every binding emitted by `solveAux` stays bounded by `allVars` (unconditionally,
     even through arbitrary `splitUnion` branches). -/
@@ -1188,7 +1207,7 @@ theorem solveAux_nodup {α : Type} [BEq α] [LawfulBEq α] :
             | cons x xs ihx =>
               have ⟨hxnot, hxsnd⟩ := List.nodup_cons.mp hxs
               simp only [List.flatMap_cons]
-              apply List.nodup_append.mpr
+              apply List.pairwise_append.mpr
               refine ⟨hsub x, ihx hxsnd, ?_⟩
               intro t₁ ht₁ t₂ ht₂ heq
               subst heq
@@ -1283,6 +1302,6 @@ theorem projected_estimate_invariant {α β : Type} [BEq α] [LawfulBEq α]
       hsnd
       (reweight_sameEligibility c cost₁)
       (reweight_sameEligibility c cost₂)
-  exact List.Perm.filterMap p ((List.perm_ext_iff_of_nodup h1 h2).mpr hm)
+  exact List.Perm.filterMap p (permOfNodupMem h1 h2 hm)
 
 end Atreides
