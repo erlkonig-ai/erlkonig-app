@@ -1098,22 +1098,34 @@ fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) -> bool
 /// workspace(s).
 pub(crate) struct FacultyRouteObserver<R> {
     previous: Option<R>,
-    watched: std::collections::BTreeMap<Id, triblespace::core::repo::StoreDependencies>,
+    /// `None` before the first `refresh_routes` call (startup baseline).
+    /// `Some(map)` once initialized; empty means initialized with zero watched
+    /// workspaces, independent of `previous` or GUI viewer presence.
+    watched: Option<std::collections::BTreeMap<Id, triblespace::core::repo::StoreDependencies>>,
 }
 
 impl<R> Default for FacultyRouteObserver<R> {
     fn default() -> Self {
         Self {
             previous: None,
-            watched: std::collections::BTreeMap::new(),
+            watched: None,
         }
     }
 }
 
+impl<R> FacultyRouteObserver<R> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.watched
+            .as_ref()
+            .is_none_or(std::collections::BTreeMap::is_empty)
+    }
+}
+
 impl<R: triblespace::core::repo::StoreRead + Clone> FacultyRouteObserver<R> {
-    /// Update watched workspace faculty routes from `view`. When a baseline
-    /// snapshot is already established, notifies any workspace whose faculty or
-    /// faculty-selection route mapping changed.
+    /// Update watched workspace faculty routes from `view`. After the initial
+    /// baseline call, notifies any workspace whose faculty or faculty-selection
+    /// route mapping was added, changed, or removed — identically on headless
+    /// and GUI nodes.
     pub(crate) fn refresh_routes(
         &mut self,
         view: &ConfigView,
@@ -1142,10 +1154,9 @@ impl<R: triblespace::core::repo::StoreRead + Clone> FacultyRouteObserver<R> {
             }
         }
         let mut notified = Vec::new();
-        if self.previous.is_some() {
+        if let Some(prev_watched) = &self.watched {
             for (&ws_id, deps) in &next {
-                let changed = self
-                    .watched
+                let changed = prev_watched
                     .get(&ws_id)
                     .is_none_or(|prev| prev.records != deps.records);
                 if changed {
@@ -1153,15 +1164,15 @@ impl<R: triblespace::core::repo::StoreRead + Clone> FacultyRouteObserver<R> {
                     notified.push(ws_id);
                 }
             }
-            for &ws_id in self.watched.keys() {
+            for &ws_id in prev_watched.keys() {
                 if !next.contains_key(&ws_id) {
                     changes.notify_scope(ws_id);
                     notified.push(ws_id);
                 }
             }
         }
-        self.watched = next;
-        if self.watched.is_empty() {
+        self.watched = Some(next);
+        if self.is_empty() {
             self.previous = None;
         }
         Ok(notified)
@@ -1169,23 +1180,25 @@ impl<R: triblespace::core::repo::StoreRead + Clone> FacultyRouteObserver<R> {
 
     /// Compare `snapshot` against the previous observed snapshot for each
     /// watched workspace's `faculty` and `faculty-selection` foundations.
-    /// First call establishes the baseline without firing spurious startup
-    /// notifications.
+    /// First call while non-empty establishes the baseline without firing
+    /// spurious startup notifications.
     pub(crate) fn check(
         &mut self,
         snapshot: &R,
         changes: &faculties::mcp::notifications::ToolListChanges,
     ) -> Vec<Id> {
         let mut notified = Vec::new();
-        if let Some(prev) = &self.previous {
-            for (&ws_id, deps) in &self.watched {
+        if let (Some(prev), Some(watched)) = (&self.previous, &self.watched) {
+            for (&ws_id, deps) in watched {
                 if snapshot.changes_for(prev, deps) != StoreChanges::NONE {
                     changes.notify_scope(ws_id);
                     notified.push(ws_id);
                 }
             }
         }
-        self.previous = Some(snapshot.clone());
+        if !self.is_empty() {
+            self.previous = Some(snapshot.clone());
+        }
         notified
     }
 }
@@ -1260,15 +1273,17 @@ fn controller(
             if let Ok(Some(ref view)) = config {
                 let _ = faculty_observer.refresh_routes(view, &tool_list_changes);
             }
-            if interest.is_some() || !faculty_observer.watched.is_empty() {
+            if interest.is_some() || !faculty_observer.is_empty() {
                 // Reuse the existing owner refresh cycle. Native snapshots
                 // compare indexed roots; no second store or history rescan.
                 let snapshot = node.pile.snapshot();
                 if let Some(interest) = interest {
                     interest.check(snapshot.as_ref().ok(), config.is_err() || snapshot.is_err());
                 }
-                if let Ok(ref snap) = snapshot {
-                    faculty_observer.check(snap, &tool_list_changes);
+                if !faculty_observer.is_empty() {
+                    if let Ok(ref snap) = snapshot {
+                        faculty_observer.check(snap, &tool_list_changes);
+                    }
                 }
             }
             config?.map(|view| {
@@ -3722,8 +3737,86 @@ mod tests {
         let mut expected = vec![ws_a, ws_b];
         expected.sort();
         assert_eq!(removed, expected);
-        assert!(obs.watched.is_empty());
+        assert!(obs.is_empty());
         assert!(obs.previous.is_none());
+
+        node.close().unwrap();
+    }
+
+    #[test]
+    fn faculty_route_observer_notifies_headless_empty_to_nonempty_transitions() {
+        use triblespace::core::collection::{CollectionStoreExt, private_policy};
+        use triblespace::core::metadata;
+        use triblespace::core::repo::{SnapshotSource, StorageFlush};
+        use triblespace::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir_all(&layout.dir).unwrap();
+        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        let mut node = NodeStore::open(&layout.default_pile(), signer.clone()).unwrap();
+
+        let changes = faculties::mcp::notifications::ToolListChanges::new();
+        let mut obs: FacultyRouteObserver<PileSnapshot> = FacultyRouteObserver::default();
+
+        // Startup with zero faculty routes (headless: check() is never called while empty).
+        let empty_view0 = node.config().unwrap();
+        assert!(obs.refresh_routes(&empty_view0, &changes).unwrap().is_empty());
+        assert!(obs.is_empty());
+        assert!(obs.previous.is_none());
+
+        // Empty -> non-empty must notify even when `previous` was never seeded.
+        let fac_a = node
+            .pile
+            .collection("fac-a", private_policy(signer.verifying_key()))
+            .unwrap();
+        let mut ws_a_def = crate::workspace::Workspace::new("WS A");
+        ws_a_def
+            .routes
+            .insert(crate::loaded_faculty::FACULTY_SCOPE_ID, fac_a.handle());
+        let ws_a = node.put_workspace(&empty_view0, &ws_a_def).unwrap();
+        node.pile.flush().unwrap();
+
+        let view_a = node.config().unwrap();
+        assert_eq!(obs.refresh_routes(&view_a, &changes).unwrap(), vec![ws_a]);
+        let snap_a = node.pile.snapshot().unwrap();
+        assert!(
+            obs.check(&snap_a, &changes).is_empty(),
+            "first check after empty -> non-empty seeds baseline without double-notifying"
+        );
+
+        // Subsequent foundation commit notifies WS A.
+        node.pile
+            .commit(fac_a, &signer, entity! { metadata::name: "tool-1" })
+            .unwrap();
+        node.pile.flush().unwrap();
+        let snap_a2 = node.pile.snapshot().unwrap();
+        assert_eq!(obs.check(&snap_a2, &changes), vec![ws_a]);
+
+        // Drop back to empty (clears `previous`), then transition empty -> non-empty again.
+        node.remove_workspace_revision(&view_a, ws_a).unwrap();
+        node.pile.flush().unwrap();
+        let empty_view1 = node.config().unwrap();
+        assert_eq!(
+            obs.refresh_routes(&empty_view1, &changes).unwrap(),
+            vec![ws_a]
+        );
+        assert!(obs.is_empty());
+        assert!(obs.previous.is_none());
+
+        let fac_b = node
+            .pile
+            .collection("fac-b", private_policy(signer.verifying_key()))
+            .unwrap();
+        let mut ws_b_def = crate::workspace::Workspace::new("WS B");
+        ws_b_def
+            .routes
+            .insert(crate::loaded_faculty::FACULTY_SCOPE_ID, fac_b.handle());
+        let ws_b = node.put_workspace(&empty_view1, &ws_b_def).unwrap();
+        node.pile.flush().unwrap();
+
+        let view_b = node.config().unwrap();
+        assert_eq!(obs.refresh_routes(&view_b, &changes).unwrap(), vec![ws_b]);
 
         node.close().unwrap();
     }

@@ -843,6 +843,7 @@ async fn sse_stream_reconnects_after_unexpected_eof_on_live_session_and_stops_on
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let get_count = Arc::new(AtomicUsize::new(0));
         let get_count_s = Arc::clone(&get_count);
+        let (gap_seen_tx, gap_seen_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let server = tokio::spawn(async move {
@@ -899,7 +900,10 @@ async fn sse_stream_reconnects_after_unexpected_eof_on_live_session_and_stops_on
             sse1.get_mut().flush().await.unwrap();
             drop(sse1); // Unexpected EOF while primary RPC session is still live!
 
-            // Companion GET #2: must automatically reconnect with the EXACT same session id!
+            // Companion GET #2: must automatically reconnect with the EXACT same session id.
+            // Send ONLY HTTP headers first and wait for `gap_seen_rx` BEFORE writing any SSE
+            // frame, proving the bridge emits one synthetic invalidation immediately upon
+            // reconnect to cover changes inside the disconnect gap (zero server replay).
             let (sse2, _) = listener.accept().await.unwrap();
             let mut sse2 = BufReader::new(sse2);
             let g2 = post(&mut sse2).await;
@@ -908,15 +912,16 @@ async fn sse_stream_reconnects_after_unexpected_eof_on_live_session_and_stops_on
             get_count_s.fetch_add(1, Ordering::SeqCst);
             sse2.get_mut()
                 .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_frame}"
-                    )
-                    .as_bytes(),
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
                 )
                 .await
                 .unwrap();
             sse2.get_mut().flush().await.unwrap();
-            drop(sse2); // Drop again to test refusal stop on GET #3!
+            gap_seen_rx.await.unwrap();
+            // Then emit a real post-reconnect SSE frame and drop again to test refusal stop!
+            sse2.get_mut().write_all(sse_frame.as_bytes()).await.unwrap();
+            sse2.get_mut().flush().await.unwrap();
+            drop(sse2);
 
             // Companion GET #3: return 401 Unauthorized -> bridge must stop retrying immediately!
             let (sse3, _) = listener.accept().await.unwrap();
@@ -965,12 +970,17 @@ async fn sse_stream_reconnects_after_unexpected_eof_on_live_session_and_stops_on
         let init_reply = lines.next_line().await.unwrap().unwrap();
         assert!(init_reply.contains(r#""listChanged":true"#), "{init_reply}");
 
-        // Notification 1 from GET #1.
+        // Notification 1: real frame from GET #1 (no synthetic notification on initial connect).
         let n1 = lines.next_line().await.unwrap().unwrap();
         assert!(n1.contains("notifications/tools/list_changed"), "{n1}");
-        // Notification 2 from automatically reconnected GET #2 (no session renewal!).
+        // Notification 2: synthetic gap invalidation emitted immediately upon GET #2 reconnect,
+        // BEFORE the server sends any SSE frame on GET #2!
         let n2 = lines.next_line().await.unwrap().unwrap();
         assert!(n2.contains("notifications/tools/list_changed"), "{n2}");
+        gap_seen_tx.send(()).unwrap();
+        // Notification 3: real post-reconnect SSE frame from GET #2.
+        let n3 = lines.next_line().await.unwrap().unwrap();
+        assert!(n3.contains("notifications/tools/list_changed"), "{n3}");
 
         // Wait for GET #3 (401 refusal) + quiet check.
         done_rx.await.unwrap();
