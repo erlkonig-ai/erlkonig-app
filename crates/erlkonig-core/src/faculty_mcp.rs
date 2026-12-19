@@ -25,13 +25,14 @@ use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
 use crate::lean_faculty::{
-    LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, build_input_resource,
-    compile_verified_sources,
+    LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle,
+    build_input_resource, compile_verified_sources, source_bundle_digest,
 };
 use crate::loaded_faculty::{
-    self, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, FacultyToolRevision, TOOL_REVISION_TAG,
-    TOOL_SELECTION_TAG, active_workspace_tools, publish_tool_revision_with_roles,
-    select_workspace_tool, select_workspace_tool_pinned_with_roles,
+    self, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, FacultyToolRevision, SourceBundlePublish,
+    TOOL_REVISION_TAG, TOOL_SELECTION_TAG, active_workspace_tools,
+    publish_tool_revision_with_bundle, select_workspace_tool,
+    select_workspace_tool_pinned_with_source,
 };
 use crate::workspace;
 
@@ -49,8 +50,8 @@ pub(crate) const FACULTY_COMPILE_PUBLISH: Tool = Tool {
 
 pub(crate) const FACULTY_SELECT: Tool = Tool {
     name: "faculty_select",
-    description: "Activate, roll back, pin, or withdraw one loaded faculty tool in this workspace without restarting Erlkonig. With active=true, pins one exact revision ID from the workspace's faculty collection inside faculty-selection (requiring exact build_input_digest and artifact_digest when the faculty collection itself is untrusted/shared) with explicit allowed_optional_roles and allowed_write_roles (default read-only). With active=false, withdraws the tool immediately from tools/list and tools/call.",
-    input_schema: r#"{"type":"object","properties":{"tool":{"type":"string","minLength":1},"active":{"type":"boolean"},"revision":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$"},"build_input_digest":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"artifact_digest":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"allowed_optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"allowed_write_roles":{"type":"array","items":{"type":"string"},"default":[]}},"required":["tool","active"],"additionalProperties":false}"#,
+    description: "Activate, roll back, pin, or withdraw one loaded faculty tool in this workspace without restarting Erlkonig. With active=true, pins one exact revision ID from the workspace's faculty collection inside faculty-selection (requiring either exact build_input_digest+artifact_digest OR platform-independent source_digest when the faculty collection itself is untrusted/shared) with explicit allowed_optional_roles and allowed_write_roles (default read-only). With active=false, withdraws the tool immediately from tools/list and tools/call.",
+    input_schema: r#"{"type":"object","properties":{"tool":{"type":"string","minLength":1},"active":{"type":"boolean"},"revision":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$"},"build_input_digest":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"artifact_digest":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"source_digest":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"allowed_optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"allowed_write_roles":{"type":"array","items":{"type":"string"},"default":[]}},"required":["tool","active"],"additionalProperties":false}"#,
 };
 
 pub(crate) fn is_reserved_faculty_tool(name: &str) -> bool {
@@ -117,6 +118,7 @@ struct SelectArgs {
     revision: Option<String>,
     build_input_digest: Option<String>,
     artifact_digest: Option<String>,
+    source_digest: Option<String>,
     #[serde(default)]
     allowed_optional_roles: Vec<String>,
     #[serde(default)]
@@ -160,7 +162,8 @@ fn is_consented(revision: &FacultyToolRevision, trusted: &BTreeSet<CollectionHan
         Some(pin) => {
             trusted.contains(&pin.selection_collection)
                 && (trusted.contains(&revision.faculty_collection)
-                    || (pin.build_input_digest.is_some() && pin.artifact_digest.is_some()))
+                    || (pin.build_input_digest.is_some() && pin.artifact_digest.is_some())
+                    || pin.source_digest.is_some())
         }
         None => trusted.contains(&revision.faculty_collection),
     }
@@ -203,6 +206,9 @@ struct RevisionSummary {
     description: String,
     entry_symbol: String,
     enabled: bool,
+    source_digest: Option<String>,
+    artifact_target: Option<String>,
+    artifact_toolchain: Option<String>,
     build_input_digest: Option<String>,
     artifact_digest: Option<String>,
     required_roles: Vec<Id>,
@@ -276,6 +282,33 @@ fn list_all_revisions(storage: &Storage) -> Result<Vec<RevisionSummary>> {
                 Some(h) => read_text(&snapshot, h)?,
                 None => String::new(),
             };
+            let source_digest = match find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::source_digest: ?h }])
+            )
+            .next()
+            {
+                Some(h) => Some(read_text(&snapshot, h)?),
+                None => None,
+            };
+            let artifact_target = match find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::artifact_target: ?h }])
+            )
+            .next()
+            {
+                Some(h) => Some(read_text(&snapshot, h)?),
+                None => None,
+            };
+            let artifact_toolchain = match find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&facts, [{ rev_id @ loaded_faculty::schema::artifact_toolchain: ?h }])
+            )
+            .next()
+            {
+                Some(h) => Some(read_text(&snapshot, h)?),
+                None => None,
+            };
             let build_input_digest = match find!(
                 h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
                 pattern!(&facts, [{ rev_id @ loaded_faculty::schema::build_input_digest: ?h }])
@@ -321,6 +354,9 @@ fn list_all_revisions(storage: &Storage) -> Result<Vec<RevisionSummary>> {
                 description,
                 entry_symbol,
                 enabled,
+                source_digest,
+                artifact_target,
+                artifact_toolchain,
                 build_input_digest,
                 artifact_digest,
                 required_roles,
@@ -567,6 +603,9 @@ pub(crate) fn call_faculty_tool(
                     "description": target.description,
                     "entry_symbol": target.entry_symbol,
                     "input_schema": input_schema,
+                    "source_digest": target.source_digest,
+                    "artifact_target": target.artifact_target,
+                    "artifact_toolchain": target.artifact_toolchain,
                     "build_input_digest": target.build_input_digest,
                     "artifact_digest": target.artifact_digest,
                     "required_roles": target.required_roles.into_iter().map(format_role).collect::<Vec<_>>(),
@@ -583,6 +622,9 @@ pub(crate) fn call_faculty_tool(
                             "revision": format!("{:X}", rev.revision_id),
                             "description": rev.description,
                             "entry_symbol": rev.entry_symbol,
+                            "source_digest": rev.source_digest,
+                            "artifact_target": rev.artifact_target,
+                            "artifact_toolchain": rev.artifact_toolchain,
                             "build_input_digest": rev.build_input_digest,
                             "artifact_digest": rev.artifact_digest,
                             "required_roles": rev.required_roles.iter().copied().map(format_role).collect::<Vec<_>>(),
@@ -593,6 +635,7 @@ pub(crate) fn call_faculty_tool(
                                 "selection_collection": format_handle(pin.selection_collection),
                                 "build_input_digest": pin.build_input_digest,
                                 "artifact_digest": pin.artifact_digest,
+                                "source_digest": pin.source_digest,
                                 "allowed_optional_roles": pin.allowed_optional_roles.iter().copied().map(format_role).collect::<Vec<_>>(),
                                 "allowed_write_roles": pin.allowed_write_roles.iter().copied().map(format_role).collect::<Vec<_>>(),
                             })),
@@ -609,6 +652,9 @@ pub(crate) fn call_faculty_tool(
                             "maximal": rev.is_maximal,
                             "description": rev.description,
                             "entry_symbol": rev.entry_symbol,
+                            "source_digest": rev.source_digest,
+                            "artifact_target": rev.artifact_target,
+                            "artifact_toolchain": rev.artifact_toolchain,
                             "build_input_digest": rev.build_input_digest,
                             "artifact_digest": rev.artifact_digest,
                             "required_roles": rev.required_roles.into_iter().map(format_role).collect::<Vec<_>>(),
@@ -820,6 +866,21 @@ pub(crate) fn call_faculty_tool(
 
             let build_input_hex = hex::encode(compiled.build_inputs.as_bytes());
             let artifact_hex = hex::encode(compiled.artifact_resource.as_bytes());
+            let owned_bundle = OwnedLeanSourceBundle::from_spec(&spec)
+                .map_err(|e| anyhow!("encode Lean source bundle: {e}"))?;
+            let bundle_bytes = owned_bundle.encode();
+            let source_digest_hex = hex::encode(source_bundle_digest(&bundle_bytes));
+            let module_source_refs: Vec<&str> = resolved_modules
+                .iter()
+                .map(|(_, src)| src.as_str())
+                .collect();
+            let source_bundle_publish = SourceBundlePublish {
+                bundle_bytes: &bundle_bytes,
+                module_sources: &module_source_refs,
+                source_digest: &source_digest_hex,
+                artifact_target: Some(tc.target_triple.as_str()),
+                artifact_toolchain: Some(tc.version.as_str()),
+            };
             // Keep the entry module's exact source beside each tool revision for "view source".
             let entry_source = resolved_modules
                 .iter()
@@ -833,7 +894,7 @@ pub(crate) fn call_faculty_tool(
                     Some(ids) => ids,
                     None => maximal_revision_heads_for_tool(storage, &tool.name)?,
                 };
-                let rev_id = publish_tool_revision_with_roles(
+                let rev_id = publish_tool_revision_with_bundle(
                     storage,
                     faculty_col,
                     &tool.name,
@@ -844,6 +905,7 @@ pub(crate) fn call_faculty_tool(
                     &tool.write_roles,
                     &tool.entry_symbol,
                     Some(entry_source),
+                    Some(&source_bundle_publish),
                     Some(&compiled.bytes),
                     Some(&build_input_hex),
                     Some(&artifact_hex),
@@ -851,13 +913,14 @@ pub(crate) fn call_faculty_tool(
                 )?;
                 let selection_id = if let Some(sel_col) = selection_col {
                     let prev_sel = maximal_selection_heads_for_tool(storage, &tool.name)?;
-                    let sel = select_workspace_tool_pinned_with_roles(
+                    let sel = select_workspace_tool_pinned_with_source(
                         storage,
                         sel_col,
                         &tool.name,
                         rev_id,
-                        &build_input_hex,
-                        &artifact_hex,
+                        Some(&build_input_hex),
+                        Some(&artifact_hex),
+                        Some(&source_digest_hex),
                         &tool.optional_roles,
                         &tool.write_roles,
                         &prev_sel,
@@ -877,6 +940,8 @@ pub(crate) fn call_faculty_tool(
             json!({
                 "toolchain": tc.version,
                 "target_triple": tc.target_triple,
+                "source_digest": source_digest_hex,
+                "module_count": resolved_modules.len(),
                 "build_input_digest": build_input_hex,
                 "artifact_digest": artifact_hex,
                 "artifact_bytes": compiled.bytes.len(),
@@ -930,44 +995,57 @@ pub(crate) fn call_faculty_tool(
                     )));
                 }
                 let faculty_is_trusted = trusted_collections.contains(&faculty_handle);
-                let build_digest = match (&args.build_input_digest, &target.build_input_digest) {
+                let source_digest: Option<String> = match (&args.source_digest, &target.source_digest) {
+                    (Some(given), Some(actual)) => {
+                        if !given.eq_ignore_ascii_case(actual) {
+                            bail!(
+                                "source_digest mismatch for revision {rev_id:X}: supplied {given}, revision carries {actual}"
+                            );
+                        }
+                        Some(actual.clone())
+                    }
+                    (Some(_), None) => {
+                        bail!("revision {rev_id:X} carries no source_digest")
+                    }
+                    (None, Some(actual)) if faculty_is_trusted => Some(actual.clone()),
+                    (None, _) => None,
+                };
+                let build_digest: Option<String> = match (&args.build_input_digest, &target.build_input_digest) {
                     (Some(given), Some(actual)) => {
                         if !given.eq_ignore_ascii_case(actual) {
                             bail!(
                                 "build_input_digest mismatch for revision {rev_id:X}: supplied {given}, revision carries {actual}"
                             );
                         }
-                        actual.clone()
+                        Some(actual.clone())
                     }
                     (Some(_), None) => {
                         bail!("revision {rev_id:X} carries no build_input_digest")
                     }
-                    (None, Some(actual)) if faculty_is_trusted => actual.clone(),
-                    (None, _) => {
-                        return Err(mcp::invalid_arguments(
-                            "build_input_digest is required when pinning a revision from an untrusted/shared faculty collection",
-                        ));
-                    }
+                    (None, Some(actual)) if faculty_is_trusted => Some(actual.clone()),
+                    (None, _) => None,
                 };
-                let artifact_digest = match (&args.artifact_digest, &target.artifact_digest) {
+                let artifact_digest: Option<String> = match (&args.artifact_digest, &target.artifact_digest) {
                     (Some(given), Some(actual)) => {
                         if !given.eq_ignore_ascii_case(actual) {
                             bail!(
                                 "artifact_digest mismatch for revision {rev_id:X}: supplied {given}, revision carries {actual}"
                             );
                         }
-                        actual.clone()
+                        Some(actual.clone())
                     }
                     (Some(_), None) => {
                         bail!("revision {rev_id:X} carries no artifact_digest")
                     }
-                    (None, Some(actual)) if faculty_is_trusted => actual.clone(),
-                    (None, _) => {
-                        return Err(mcp::invalid_arguments(
-                            "artifact_digest is required when pinning a revision from an untrusted/shared faculty collection",
-                        ));
-                    }
+                    (None, Some(actual)) if faculty_is_trusted => Some(actual.clone()),
+                    (None, _) => None,
                 };
+                let has_binary_pin = build_digest.is_some() && artifact_digest.is_some();
+                if !faculty_is_trusted && !has_binary_pin && source_digest.is_none() {
+                    return Err(mcp::invalid_arguments(
+                        "pinning a revision from an untrusted/shared faculty collection requires either build_input_digest+artifact_digest OR source_digest",
+                    ));
+                }
                 let allowed_optional = parse_role_list(&args.allowed_optional_roles)?;
                 let allowed_write = parse_role_list(&args.allowed_write_roles)?;
                 let sel_col = storage.with_store(|store, signer, runtime| {
@@ -979,13 +1057,14 @@ pub(crate) fn call_faculty_tool(
                     )
                 })?;
                 let prev_sel = maximal_selection_heads_for_tool(storage, &args.tool)?;
-                let sel_id = select_workspace_tool_pinned_with_roles(
+                let sel_id = select_workspace_tool_pinned_with_source(
                     storage,
                     sel_col,
                     &args.tool,
                     rev_id,
-                    &build_digest,
-                    &artifact_digest,
+                    build_digest.as_deref(),
+                    artifact_digest.as_deref(),
+                    source_digest.as_deref(),
                     &allowed_optional,
                     &allowed_write,
                     &prev_sel,
@@ -995,6 +1074,7 @@ pub(crate) fn call_faculty_tool(
                     "active": true,
                     "selection": format!("{sel_id:X}"),
                     "revision": format!("{rev_id:X}"),
+                    "source_digest": source_digest,
                     "build_input_digest": build_digest,
                     "artifact_digest": artifact_digest,
                     "allowed_optional_roles": allowed_optional.into_iter().map(format_role).collect::<Vec<_>>(),
