@@ -317,7 +317,7 @@ theorem u256BEList_roundtrip_32768 :
 theorem validateRequiredTrimmed_empty_fails (field : String) :
     ∃ msg, validateRequiredTrimmed "" field = .error msg :=
   ⟨s!"Profiles {field} is empty, contains NUL, or has surrounding whitespace",
-    by simp [validateRequiredTrimmed]⟩
+    rfl⟩
 
 -- ============================================================================
 -- Pure Sorting, Dedup, and Presentation Helpers
@@ -341,7 +341,7 @@ private def sortBy (le : α → α → Bool) : List α → List α
   | [] => []
   | x :: xs => insertBy le x (sortBy le xs)
 
-private def optionalVariants [BEq α] (xs : List α) : List (Option α) :=
+private def optionalVariants (xs : List α) : List (Option α) :=
   if xs.isEmpty then [none]
   else xs.map some
 
