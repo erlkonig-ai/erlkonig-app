@@ -1087,10 +1087,10 @@ impl<'de> Deserialize<'de> for SelectedArguments {
 /// plaintext prompt. Writes zero bytes to the pile; the native Secrets write
 /// path rechecks admission again at its commit boundary.
 ///
-/// On switched or typed-only keyed nodes, unprotected shared colony writes
-/// (`protected == false`) are refused before prompting for plaintext because
-/// the switched Secrets backend only accepts protected publication until
-/// successor vault minting lands.
+/// Unprotected shared colony Secrets writes (`protected == false`) require a
+/// local encryption key for X25519 envelope wrapping (zero Ed25519 signing).
+/// A switched node has its retained encryption key and proceeds via ML-DSA-44;
+/// a typed-only node without an encryption key refuses before prompting.
 fn preflight_local_secrets_write(
     storage: &faculties::storage::Storage,
     protected: bool,
@@ -1102,10 +1102,10 @@ fn preflight_local_secrets_write(
     storage.with_authored(|writer, runtime| {
         let key = writer.key();
         if !protected && !matches!(key, faculties::storage::NodeKey::Legacy(_)) {
-            bail!(
-                "unprotected shared Secrets writes are not available on a switched keyed node; \
-                 use protected local entry (`protected: true`) instead"
-            );
+            storage.check_envelope_key(key).context(
+                "unprotected shared Secrets writes require a local encryption key; \
+                 use protected local entry (`protected: true`) on a typed-only node",
+            )?;
         }
         let node = key.id();
         match &node {

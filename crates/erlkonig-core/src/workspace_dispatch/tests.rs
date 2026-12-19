@@ -3476,26 +3476,33 @@ fn switched_node_local_secrets_preflights_and_erp_sign_with_active_key() {
     f.dispatch.secret_entry = Some(entry_bridge.clone());
     f.dispatch.local_import = Some(import_bridge.clone());
 
-    // 1. Unprotected shared ENTER_LOCAL must fail before opening any plaintext prompt.
-    let err = f
-        .call(
+    // 1. Unprotected shared ENTER_LOCAL succeeds on a switched node via the keyed colony vault
+    // (ML-DSA-44 KeyedCommit, zero legacy Ed25519 commits or proofs).
+    let eb = entry_bridge.clone();
+    let worker = std::thread::spawn(move || {
+        let prompt = take_local_prompt(&eb);
+        assert!(!prompt.request.protected);
+        prompt.answer(EntryAnswer::Submit(EntryValue::secret(Zeroizing::new(
+            "switched-shared-colony-secret".into(),
+        ))));
+    });
+    let shared_saved: Value = serde_json::from_str(
+        &f.call(
             ENTER_LOCAL.name,
             json!({
                 "workspace": ws_hex,
                 "service": "Synthetic switched service",
-                "name": "unprotected must fail",
+                "name": "shared switched secret",
+                "kind": "secret",
                 "protected": false,
             }),
         )
-        .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("unprotected shared Secrets writes"),
-        "{err:#}"
-    );
-    assert!(
-        entry_bridge.take_prompt().is_none(),
-        "unprotected ENTER_LOCAL must never open a plaintext prompt on a switched node"
-    );
+        .unwrap(),
+    )
+    .unwrap();
+    worker.join().unwrap();
+    assert_eq!(shared_saved["status"], "saved");
+    assert!(shared_saved["secret"].as_str().is_some(), "{shared_saved}");
 
     // 2. Protected ENTER_LOCAL opens prompt, saves an ML-DSA-44 KeyedCommit (zero legacy commits).
     let eb = entry_bridge.clone();
@@ -3524,12 +3531,25 @@ fn switched_node_local_secrets_preflights_and_erp_sign_with_active_key() {
     worker.join().unwrap();
     assert_eq!(saved["status"], "saved");
 
-    // 3. Declare a request on the switched workspace, then verify unprotected FULFIL fails
-    // before opening a prompt while protected FULFIL succeeds with an ML-DSA-44 commit.
+    // 3. Declare two requests on the switched workspace: one fulfilled shared (protected: false)
+    // via the keyed colony vault, and one fulfilled protected (protected: true), both ML-DSA-44.
     let requester = triblespace::core::id::fucid().forget();
     let recipient = triblespace::core::id::fucid().forget();
     let storage = f.dispatch.owners.borrow()[&ws.id].storage.clone();
     let secrets = faculties::secrets::Secrets::with_storage(storage);
+    let shared_req_id = secrets
+        .request_declare(
+            "Switched Shared API",
+            "Verify switched shared request fulfilment.",
+            requester,
+            recipient,
+            &[RequestedField {
+                name: "Token",
+                kind: FieldKind::CustomSecret,
+                required: true,
+            }],
+        )
+        .unwrap();
     let req_id = secrets
         .request_declare(
             "Switched Protected API",
@@ -3544,20 +3564,30 @@ fn switched_node_local_secrets_preflights_and_erp_sign_with_active_key() {
         )
         .unwrap();
 
-    let err = f
-        .call(
+    let eb = entry_bridge.clone();
+    let worker = std::thread::spawn(move || {
+        let prompt = take_local_prompt(&eb);
+        assert!(!prompt.request.protected);
+        let field = prompt.request.request_fields[0].id;
+        prompt.answer(EntryAnswer::Submit(EntryValue::request(
+            vec![ProvidedEntryField {
+                field,
+                value: Zeroizing::new("switched-shared-req-token".into()),
+            }],
+            Vec::new(),
+        )));
+    });
+    let shared_fulfilled: Value = serde_json::from_str(
+        &f.call(
             FULFIL_REQUEST_LOCAL.name,
-            json!({"workspace": ws_hex, "request": format!("{req_id:X}"), "protected": false}),
+            json!({"workspace": ws_hex, "request": format!("{shared_req_id:X}"), "protected": false}),
         )
-        .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("unprotected shared Secrets writes"),
-        "{err:#}"
-    );
-    assert!(
-        entry_bridge.take_prompt().is_none(),
-        "unprotected FULFIL_REQUEST_LOCAL must never open a plaintext prompt on a switched node"
-    );
+        .unwrap(),
+    )
+    .unwrap();
+    worker.join().unwrap();
+    assert_eq!(shared_fulfilled["status"], "saved");
+    assert_eq!(shared_fulfilled["protected"], false);
 
     let eb = entry_bridge.clone();
     let worker = std::thread::spawn(move || {
@@ -3672,6 +3702,12 @@ fn switched_node_local_secrets_preflights_and_erp_sign_with_active_key() {
         crate::node_keys::NodeWriter::Keyed(k) => k.handle(),
         crate::node_keys::NodeWriter::Legacy(_) => panic!("expected switched keyed node"),
     };
+    use triblespace::core::repo::CapabilityProofRead;
+    assert_eq!(
+        snap.proofs().unwrap().count(),
+        0,
+        "expected zero legacy Ed25519 proofs on switched node"
+    );
     for root in [secrets_root, erp_root] {
         let selection = [CollectionRecordSelector::Collection(root)]
             .into_iter()
