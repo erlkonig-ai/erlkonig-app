@@ -38,6 +38,8 @@ def OP_EMIT_NOTE              : UInt32 := 15
 def OP_LEAF_PATTERN_SATISFIED : UInt32 := 16
 def OP_ARG_KEYS               : UInt32 := 17
 def OP_ROLE_COLLECTION        : UInt32 := 18
+def OP_ARG_KEYS_PATH          : UInt32 := 19
+def OP_ARG_GET_PATH           : UInt32 := 20
 
 -- ============================================================================
 -- Binary Packing Helpers (Fixed-Width LE, Zero JSON, Zero Hex)
@@ -580,6 +582,96 @@ def checkAllowedArgs (allowed : List String) : IO Unit := do
   for k in keys do
     if !allowed.any (· == k) then
       throw (IO.userError s!"unknown field `{k}`")
+
+private def encodeArgPath (path : List String) : ByteArray := Id.run do
+  let mut buf := pushU32LE ByteArray.empty path.length
+  for seg in path do
+    let bytes := seg.toUTF8
+    buf := appendBytes (pushU32LE buf bytes.size) bytes
+  pure buf
+
+def argPathKeys? (path : List String) : IO (Option (List String)) := do
+  let resp ← hostOp OP_ARG_KEYS_PATH (encodeArgPath path)
+  if resp.size == 0 || resp.get! 0 == 0 then
+    pure none
+  else if resp.get! 0 == 1 && resp.size >= 5 then
+    let cnt := readU32LE resp 1
+    let mut off := 5
+    let mut out : List String := []
+    for _ in [0:cnt] do
+      let slen := readU32LE resp off
+      off := off + 4
+      let payload := sliceBytes resp off slen
+      off := off + slen
+      match String.fromUTF8? payload with
+      | some s => out := out ++ [s]
+      | none => throw (IO.userError "argument key is not valid UTF-8")
+    pure (some out)
+  else
+    throw (IO.userError "malformed OP_ARG_KEYS_PATH response")
+
+def checkAllowedPathArgs (path : List String) (allowed : List String) : IO Unit := do
+  match ← argPathKeys? path with
+  | none => pure ()
+  | some keys =>
+    for k in keys do
+      if !allowed.any (· == k) then
+        throw (IO.userError s!"unknown field `{k}`")
+
+def argPathStr? (path : List String) : IO (Option String) := do
+  let resp ← hostOp OP_ARG_GET_PATH (encodeArgPath path)
+  if resp.size == 0 || resp.get! 0 == 0 then
+    pure none
+  else if resp.get! 0 == 2 then
+    let payload := sliceBytes resp 1 (resp.size - 1)
+    match String.fromUTF8? payload with
+    | some s => pure (some s)
+    | none => throw (IO.userError s!"argument '{String.intercalate "." path}' is not valid UTF-8")
+  else
+    throw (IO.userError s!"argument '{String.intercalate "." path}' must be a string")
+
+def argPathBool? (path : List String) : IO (Option Bool) := do
+  let resp ← hostOp OP_ARG_GET_PATH (encodeArgPath path)
+  if resp.size == 0 || resp.get! 0 == 0 then
+    pure none
+  else if resp.get! 0 == 1 && resp.size >= 2 then
+    pure (some (resp.get! 1 != 0))
+  else
+    throw (IO.userError s!"argument '{String.intercalate "." path}' must be a boolean")
+
+def argPathInt? (path : List String) : IO (Option Int) := do
+  let resp ← hostOp OP_ARG_GET_PATH (encodeArgPath path)
+  if resp.size == 0 || resp.get! 0 == 0 then
+    pure none
+  else if resp.get! 0 == 4 && resp.size >= 9 then
+    let raw := readU64LE resp 1
+    let signBit : Nat := Nat.pow 2 63
+    if raw >= signBit then
+      pure (some ((raw : Int) - ((Nat.pow 2 64 : Nat) : Int)))
+    else
+      pure (some (raw : Int))
+  else
+    throw (IO.userError s!"argument '{String.intercalate "." path}' must be an integer")
+
+def argPathStrList? (path : List String) : IO (Option (List String)) := do
+  let resp ← hostOp OP_ARG_GET_PATH (encodeArgPath path)
+  if resp.size == 0 || resp.get! 0 == 0 then
+    pure none
+  else if resp.get! 0 == 3 && resp.size >= 5 then
+    let cnt := readU32LE resp 1
+    let mut off := 5
+    let mut out : List String := []
+    for _ in [0:cnt] do
+      let slen := readU32LE resp off
+      off := off + 4
+      let payload := sliceBytes resp off slen
+      off := off + slen
+      match String.fromUTF8? payload with
+      | some s => out := out ++ [s]
+      | none => throw (IO.userError s!"argument '{String.intercalate "." path}' item is not valid UTF-8")
+    pure (some out)
+  else
+    throw (IO.userError s!"argument '{String.intercalate "." path}' must be an array of strings")
 
 /-- True iff `raw32` is a 32-byte `GenId` (upper 16 bytes all zero, lower 16 non-zero). -/
 def decodeGenId16? (raw32 : ByteArray) : Option ByteArray := Id.run do
