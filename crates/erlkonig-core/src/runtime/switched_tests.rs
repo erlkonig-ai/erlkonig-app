@@ -1176,3 +1176,132 @@ fn cutover_c7_serve_refuses_mismatch_or_maintenance_on_and_syncs_with_maintenanc
     app_a.finish().unwrap();
     app_b.finish().unwrap();
 }
+
+/// On a switched ML-DSA-44 node, `FacultyRouteObserver` wakes strictly the
+/// affected workspace on keyed foundation commits, signs zero legacy Ed25519
+/// commits, and ignores keyed maintenance `MERGE` records.
+#[test]
+fn switched_faculty_route_observer_tracks_keyed_foundations_and_ignores_keyed_merges() {
+    use triblespace::core::collection::successor::keyed_private_descriptor;
+    use triblespace::core::collection::{CollectionStoreExt, KeyedCommitStoreExt};
+    use triblespace::core::metadata;
+    use triblespace::core::repo::{SnapshotSource, StorageFlush, StoreDependencies};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (layout, _, typed) = switched_node(dir.path());
+    let pk = typed.public_key();
+    let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+
+    let fac_a = node
+        .pile
+        .register_collection::<blobencodings::SimpleArchive>(
+            keyed_private_descriptor("fac-a-keyed", &pk).unwrap(),
+        )
+        .unwrap();
+    let sel_a = node
+        .pile
+        .register_collection::<blobencodings::SimpleArchive>(
+            keyed_private_descriptor("sel-a-keyed", &pk).unwrap(),
+        )
+        .unwrap();
+    let fac_b = node
+        .pile
+        .register_collection::<blobencodings::SimpleArchive>(
+            keyed_private_descriptor("fac-b-keyed", &pk).unwrap(),
+        )
+        .unwrap();
+
+    let mut ws_a_def = crate::workspace::Workspace::new("Keyed WS A");
+    ws_a_def
+        .routes
+        .insert(crate::loaded_faculty::FACULTY_SCOPE_ID, fac_a.handle());
+    ws_a_def.routes.insert(
+        crate::loaded_faculty::FACULTY_SELECTION_SCOPE_ID,
+        sel_a.handle(),
+    );
+    let view0 = node.config().unwrap();
+    let ws_a = node.put_workspace(&view0, &ws_a_def).unwrap();
+
+    let mut ws_b_def = crate::workspace::Workspace::new("Keyed WS B");
+    ws_b_def
+        .routes
+        .insert(crate::loaded_faculty::FACULTY_SCOPE_ID, fac_b.handle());
+    let view1 = node.config().unwrap();
+    let ws_b = node.put_workspace(&view1, &ws_b_def).unwrap();
+    node.pile.flush().unwrap();
+
+    let changes = faculties::mcp::notifications::ToolListChanges::new();
+    let mut obs: FacultyRouteObserver<PileSnapshot> = FacultyRouteObserver::default();
+    let view = node.config().unwrap();
+    assert!(obs.refresh_routes(&view, &changes).unwrap().is_empty());
+    let snap0 = node.pile.snapshot().unwrap();
+    assert!(obs.check(&snap0, &changes).is_empty());
+
+    for i in 0..9 {
+        node.pile
+            .commit_keyed_fragment(
+                fac_a,
+                &typed,
+                entity! { metadata::name: format!("keyed-tool-{i}") },
+            )
+            .unwrap();
+    }
+    node.pile.flush().unwrap();
+    let snap1 = node.pile.snapshot().unwrap();
+    assert_eq!(obs.check(&snap1, &changes), vec![ws_a]);
+    assert!(obs.check(&snap1, &changes).is_empty());
+
+    // Zero legacy Ed25519 commits on fac_a; 9 keyed commits present.
+    let legacy_commits = snap1
+        .select_records(&[CollectionRecordSelector::Collection(fac_a.handle())].into())
+        .unwrap()
+        .into_iter()
+        .filter(|r| matches!(r, CollectionRecord::Commit(_)))
+        .count();
+    assert_eq!(legacy_commits, 0);
+    assert_eq!(
+        snap1.keyed_commits(fac_a.handle()).unwrap().len(),
+        9,
+        "expected 9 keyed commits on fac_a"
+    );
+
+    // Keyed maintenance MERGE must append a non-foundation record and keep the
+    // faculty observer completely silent.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async { node.pile.maintain_keyed(fac_a, &typed).await })
+        .unwrap();
+    node.pile.flush().unwrap();
+    let snap_merged = node.pile.snapshot().unwrap();
+    let mut all_fac_a = StoreDependencies::default();
+    all_fac_a
+        .records
+        .insert(CollectionRecordSelector::Collection(fac_a.handle()));
+    assert_ne!(
+        snap_merged.changes_for(&snap1, &all_fac_a),
+        StoreChanges::NONE,
+        "non-vacuity: maintain_keyed() must have appended a non-foundation keyed MERGE record"
+    );
+    assert!(
+        obs.check(&snap_merged, &changes).is_empty(),
+        "keyed maintenance MERGE must not trigger tools/list_changed"
+    );
+
+    node.pile
+        .commit_keyed_fragment(sel_a, &typed, entity! { metadata::name: "keyed-pin-1" })
+        .unwrap();
+    node.pile.flush().unwrap();
+    let snap3 = node.pile.snapshot().unwrap();
+    assert_eq!(obs.check(&snap3, &changes), vec![ws_a]);
+
+    node.pile
+        .commit_keyed_fragment(fac_b, &typed, entity! { metadata::name: "keyed-tool-b" })
+        .unwrap();
+    node.pile.flush().unwrap();
+    let snap4 = node.pile.snapshot().unwrap();
+    assert_eq!(obs.check(&snap4, &changes), vec![ws_b]);
+
+    node.close().unwrap();
+}

@@ -1253,3 +1253,171 @@ end CodeCalc
 
     runtime.finish().unwrap();
 }
+
+#[test]
+fn runtime_controller_notifies_live_stdio_bridge_on_external_faculty_commit_without_mcp_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir).unwrap();
+    let signer = init::prepare(&layout.bootstrap()).unwrap();
+    let pile_path = layout.default_pile();
+    let key_path = layout.default_key();
+
+    // Configure mcp_port=0, maintenance_enabled=false before starting Runtime.
+    {
+        let mut node = NodeStore::open(&pile_path, signer.clone()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+            },
+        )
+        .unwrap();
+        node.close().unwrap();
+    }
+
+    let mut runtime = Runtime::start(&layout).unwrap();
+    let mcp_url = runtime.status().mcp_url.expect("runtime MCP url");
+
+    // Create a workspace with a private `faculty` collection via ConfigMcp.
+    let mut http = McpHttpSession::open(&runtime, &layout);
+    let created = http.call_config_mut("config_create_workspace", json!({"label": "Sync Notify WS"}));
+    let ws0 = created["workspace"].as_str().unwrap().to_owned();
+    let edited = http.call_config_mut(
+        "config_edit_workspace",
+        json!({"workspace": ws0, "add_private_role": "faculty"}),
+    );
+    let ws_hex = edited["workspace"].as_str().unwrap().to_owned();
+    let ws_id = Id::from_hex(&ws_hex).unwrap();
+    let inspect: Value =
+        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let fac_root_str = inspect["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws_hex.as_str()))
+        .unwrap()["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"].as_str() == Some("faculty"))
+        .unwrap()["root"]
+        .as_str()
+        .unwrap();
+    let fac_root_bytes: [u8; 32] = hex::decode(fac_root_str.strip_prefix("blake3:").unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let faculty_root = triblespace::core::collection::CollectionHandle::new(fac_root_bytes);
+
+    // Open a live `erlkonig mcp-stdio` bridge against the real Runtime HTTP server.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (mut client_in, bridge_in) = tokio::io::duplex(64 * 1024);
+        let (bridge_out, client_out) = tokio::io::duplex(64 * 1024);
+        let layout_c = layout.clone();
+        let url_c = mcp_url.clone();
+        let bridge = tokio::spawn(async move {
+            erlkonig_core::transport::forward(&layout_c, &url_c, bridge_in, bridge_out).await
+        });
+        let mut lines = BufReader::new(client_out).lines();
+
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"sync-notify-test","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+"#,
+            )
+            .await
+            .unwrap();
+        let init_line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(init_line.contains(r#""listChanged":true"#), "{init_line}");
+        let list_before =
+            tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert!(!list_before.contains("synced_external_tool"), "{list_before}");
+
+        // Wait briefly so controller has seeded its baseline snapshot and the
+        // companion GET SSE stream is registered before the external write lands.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        // Simulate a remote peer sync arriving directly into `faculty_root` on the
+        // pile (bypassing `faculty_compile_publish` / `WorkspaceDispatch` completely!).
+        let pile_c = pile_path.clone();
+        let key_c = key_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut routes = BTreeMap::new();
+            routes.insert(FACULTY_SCOPE_ID, faculty_root);
+            let storage = Storage::shared(pile_c, Some(key_c)).with_collections(routes);
+            let fac_col = storage
+                .with_authored(|writer, rt| {
+                    let id = writer.key().id();
+                    storage.open_collection_write_as(writer.store(), FACULTY_SCOPE_ID, &id, rt)
+                })
+                .unwrap();
+            let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+            publish_tool_revision(
+                &storage,
+                fac_col,
+                "synced_external_tool",
+                "Arrived via external pile append",
+                schema,
+                &[],
+                "erlkonig_synced_dummy",
+                None,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        })
+        .await
+        .unwrap();
+
+        // Controller's 200ms FacultyRouteObserver detects the new foundation on
+        // `faculty_root` and pushes `notifications/tools/list_changed` live to our bridge!
+        let notif = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("expected live notifications/tools/list_changed after external pile append")
+            .unwrap()
+            .unwrap();
+        assert!(notif.contains("notifications/tools/list_changed"), "{notif}");
+
+        // Re-listing tools on the exact same live bridge immediately shows the synced tool!
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let list_after =
+            tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert!(
+            list_after.contains("synced_external_tool")
+                && list_after.contains("Arrived via external pile append"),
+            "workspace {ws_id:X} synced tool missing: {list_after}"
+        );
+
+        drop(client_in);
+        bridge.await.unwrap().unwrap();
+    });
+
+    runtime.finish().unwrap();
+}

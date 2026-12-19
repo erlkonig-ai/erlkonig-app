@@ -9,8 +9,15 @@
 //! ignores cancellation; disconnecting never undoes an admitted call. An
 //! unexpected streaming POST response fails closed instead of dropping events.
 //!
-//! One TCP connection pins one owner. There is no DNS, proxy, redirect, retry,
-//! reconnect, app launch, token creation, pile access, or service ownership.
+//! One primary TCP connection pins one owner for RPC; when `initialize`
+//! advertises `capabilities.tools.listChanged: true`, one companion `GET /` SSE
+//! connection to the same pinned loopback address carries
+//! `notifications/tools/list_changed` (reconnecting automatically after an
+//! unexpected stream EOF while the session stays live, emitting one synthetic
+//! `notifications/tools/list_changed` on reconnect to cover changes inside the
+//! disconnect gap without server replay, and stopping immediately on
+//! `401`/`403`/`404`/`405` refusal). There is no DNS, proxy, redirect, RPC
+//! retry, app launch, token creation, pile access, or service ownership.
 //! An explicit HTTP 404 for an established session renews only that protocol
 //! session on the pinned connection. The rejected request receives an error;
 //! it is never replayed. Future requests may use the renewed session.
@@ -540,9 +547,22 @@ async fn receive_notifications(
     address: SocketAddr,
     authorization: HeaderValue,
 ) {
+    const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+    const MAX_BACKOFF: Duration = Duration::from_secs(2);
+    const SYNTHETIC_LIST_CHANGED: &[u8] =
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}";
+    let mut retry_delay = INITIAL_BACKOFF;
+    // True after an established SSE stream drops unexpectedly on the current
+    // live session. Re-opening `GET /` on the same session then emits one
+    // synthetic `notifications/tools/list_changed` so any catalog change that
+    // occurred entirely inside the disconnect gap is still observed without
+    // server-side replay. Never emitted on initial connect or session renewal.
+    let mut needs_reconnect_invalidation = false;
     loop {
         let session = { ready.borrow_and_update().clone() };
         let Some(session) = session else {
+            retry_delay = INITIAL_BACKOFF;
+            needs_reconnect_invalidation = false;
             if ready.changed().await.is_err() {
                 return;
             }
@@ -554,6 +574,8 @@ async fn receive_notifications(
                 if changed.is_err() {
                     return;
                 }
+                retry_delay = INITIAL_BACKOFF;
+                needs_reconnect_invalidation = false;
                 continue;
             }
             res = open_notification_stream(address, &authorization, &session) => res,
@@ -561,27 +583,41 @@ async fn receive_notifications(
         let (_sender, mut body, conn_task) = match connected {
             OpenNotification::Connected(sender, body, conn_task) => (sender, body, conn_task),
             OpenNotification::Retryable => {
+                let delay = retry_delay;
+                retry_delay = retry_delay.saturating_mul(2).min(MAX_BACKOFF);
                 tokio::select! {
                     biased;
                     changed = ready.changed() => {
                         if changed.is_err() {
                             return;
                         }
+                        retry_delay = INITIAL_BACKOFF;
+                        needs_reconnect_invalidation = false;
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                 }
                 continue;
             }
             OpenNotification::Refused => {
+                retry_delay = INITIAL_BACKOFF;
+                needs_reconnect_invalidation = false;
                 if ready.changed().await.is_err() {
                     return;
                 }
                 continue;
             }
         };
+        if needs_reconnect_invalidation {
+            needs_reconnect_invalidation = false;
+            if output.send(SYNTHETIC_LIST_CHANGED.to_vec()).await.is_err() {
+                conn_task.abort();
+                return;
+            }
+        }
         let mut sse = SseNotificationDecoder::new(Limits::default().response_bytes);
         let mut session_changed = false;
-        loop {
+        let mut received_frame = false;
+        'stream: loop {
             let next = tokio::select! {
                 biased;
                 changed = ready.changed() => {
@@ -590,12 +626,14 @@ async fn receive_notifications(
                         conn_task.abort();
                         return;
                     }
-                    break;
+                    retry_delay = INITIAL_BACKOFF;
+                    needs_reconnect_invalidation = false;
+                    break 'stream;
                 }
                 frame = body.frame() => frame,
             };
             let Some(Ok(frame)) = next else {
-                break;
+                break 'stream;
             };
             let Ok(bytes) = frame.into_data() else {
                 continue;
@@ -603,6 +641,8 @@ async fn receive_notifications(
             for &byte in bytes.as_ref() {
                 match sse.byte(byte) {
                     Ok(Some(payload)) => {
+                        received_frame = true;
+                        retry_delay = INITIAL_BACKOFF;
                         if let Ok(line) = validate_tools_list_changed(&payload) {
                             if output.send(line).await.is_err() {
                                 conn_task.abort();
@@ -613,18 +653,43 @@ async fn receive_notifications(
                     Ok(None) => {}
                     Err(_) => {
                         conn_task.abort();
+                        retry_delay = INITIAL_BACKOFF;
+                        needs_reconnect_invalidation = false;
                         if ready.changed().await.is_err() {
                             return;
                         }
                         session_changed = true;
-                        break;
+                        break 'stream;
                     }
                 }
             }
         }
         conn_task.abort();
-        if !session_changed && ready.changed().await.is_err() {
-            return;
+        if !session_changed {
+            // An established SSE stream dropped unexpectedly while the session
+            // is still live: wait briefly (capped backoff, raced against
+            // session renewal / EOF) and re-open `GET /` on the same session.
+            // Permanent refusals (`401`/`403`/`404`/`405`) return
+            // `OpenNotification::Refused` and park cleanly without looping.
+            needs_reconnect_invalidation = true;
+            let delay = if received_frame {
+                INITIAL_BACKOFF
+            } else {
+                let d = retry_delay;
+                retry_delay = retry_delay.saturating_mul(2).min(MAX_BACKOFF);
+                d
+            };
+            tokio::select! {
+                biased;
+                changed = ready.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    retry_delay = INITIAL_BACKOFF;
+                    needs_reconnect_invalidation = false;
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
         }
     }
 }

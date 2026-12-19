@@ -1529,24 +1529,14 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
             .is_some_and(|pin| pin.source_digest.is_some());
 
         // Determine whether the replicated precompiled artifact matches THIS host
-        // and satisfies host consent. When a revision came from another OS/arch
-        // (or another Lean toolchain, or carries source only, or an untrusted
-        // collection is pinned by platform-independent `source_digest`), fall
-        // through to the verified on-demand local compilation path.
+        // and satisfies host consent. Short-circuit BEFORE calling
+        // `discover_toolchain()` (which spawns `lean --version`) so untrusted
+        // revisions, mismatched targets, and source-only revisions never invoke
+        // the Lean binary before consent is established.
         let target_matches = revision
             .artifact_target
             .as_deref()
             .is_none_or(|t| t == self.host_target);
-        let toolchain_matches = match (
-            revision.artifact_toolchain.as_deref(),
-            revision.source_bundle_blob.is_some(),
-        ) {
-            (Some(art_tc), true) => self
-                .discover_toolchain()
-                .ok()
-                .is_some_and(|tc| tc.version == art_tc),
-            _ => true,
-        };
         let precompiled_allowed_by_consent = match &self.consent {
             HostLoadConsent::CapabilityQuorum { .. } => true,
             HostLoadConsent::HostTrustedCollections(_)
@@ -1558,8 +1548,17 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
         let can_use_precompiled = revision.artifact_blob.is_some()
             && revision.build_input_digest.is_some()
             && target_matches
-            && toolchain_matches
-            && precompiled_allowed_by_consent;
+            && precompiled_allowed_by_consent
+            && match (
+                revision.artifact_toolchain.as_deref(),
+                revision.source_bundle_blob.is_some(),
+            ) {
+                (Some(art_tc), true) => self
+                    .discover_toolchain()
+                    .ok()
+                    .is_some_and(|tc| tc.version == art_tc),
+                _ => true,
+            };
 
         if !can_use_precompiled && revision.source_bundle_blob.is_some() {
             return self.load_from_source_bundle(

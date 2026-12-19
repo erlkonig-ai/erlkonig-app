@@ -473,7 +473,9 @@ fn failed_orientation(both_fail: bool) -> Result<()> {
     }
     let mut runtime = f.start()?;
     let spawn = connect(&f, &runtime)?;
-    quota(&spawn, faculties::schemas::quota::PROVIDER_GEMINI, 5.0)?;
+    // install() records Claude at 20% used. Give Agy less headroom so it is
+    // available for failover without winning the initial placement.
+    quota(&spawn, faculties::schemas::quota::PROVIDER_GEMINI, 40.0)?;
     install(&f, &spawn, &brief)?;
     let quiet = goal(&spawn, "failure before presentation")?;
     let start = Instant::now();

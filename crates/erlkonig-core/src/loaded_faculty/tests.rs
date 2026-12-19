@@ -1970,3 +1970,170 @@ fn switched_keyed_node_publishes_selects_and_commits_loaded_faculty_with_zero_ed
         .unwrap();
     base_storage.close().unwrap();
 }
+
+#[test]
+fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
+    use crate::lean_faculty::LeanToolchain;
+
+    let _tc = LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for toolchain-discovery consent test");
+
+    let f = Fixture::new();
+    let fac_col = f.private_collection("consent-order-faculties");
+    let sel_col = f.private_collection("consent-order-selection");
+    let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+    let host_target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let fake_bundle_bytes = b"NOT-A-VALID-ELSB-BUNDLE";
+    let actual_bundle_digest = hex::encode(
+        triblespace::core::blob::IntoBlob::<blobencodings::RawBytes>::to_blob(
+            fake_bundle_bytes.to_vec(),
+        )
+        .get_handle()
+        .raw,
+    );
+
+    let same_target_bundle = SourceBundlePublish {
+        bundle_bytes: fake_bundle_bytes,
+        module_sources: &[],
+        source_digest: &actual_bundle_digest,
+        artifact_target: Some(&host_target),
+        artifact_toolchain: Some("Lean (version 0.0.0-different)"),
+    };
+    let rev_same_target = publish_tool_revision_with_bundle(
+        &f.storage,
+        fac_col,
+        "consent_order_tool",
+        "Consent-before-toolchain test tool",
+        schema,
+        &[],
+        &[],
+        &[],
+        "erlkonig_consent_order_dummy",
+        None,
+        Some(&same_target_bundle),
+        Some(b"FAKE-NATIVE-BYTES"),
+        Some(&hex::encode([0x11u8; 32])),
+        Some(&hex::encode([0x22u8; 32])),
+        &[],
+    )
+    .unwrap();
+
+    // 1. Untrusted collection with same target + artifact_toolchain + source_bundle_blob:
+    //    must refuse on host consent BEFORE calling `discover_toolchain()`.
+    let mut routes_untrusted = BTreeMap::new();
+    routes_untrusted.insert(FACULTY_SCOPE_ID, fac_col.handle());
+    let ws_untrusted = f.register_workspace("Untrusted", routes_untrusted);
+    let untrusted_runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections([]));
+    let dispatch_untrusted = f.dispatch(
+        Arc::clone(&untrusted_runtime) as Arc<dyn LoadedFacultyRuntime>,
+        &[],
+    );
+    let mut server_untrusted = open_session(&dispatch_untrusted);
+    let err1 = rpc_call(
+        &mut server_untrusted,
+        1,
+        "consent_order_tool",
+        json!({"workspace": format!("{ws_untrusted:X}")}),
+    );
+    assert_eq!(err1["result"]["isError"], Value::Bool(true), "{err1}");
+    assert!(
+        err1.to_string().contains("host has not consented"),
+        "{err1}"
+    );
+    assert!(
+        untrusted_runtime.toolchain.lock().unwrap().is_none(),
+        "untrusted revision must not discover Lean toolchain before consent refusal"
+    );
+
+    // 2. Trusted selection pinning a WRONG source_digest on a cross-target revision:
+    //    must short-circuit target_matches and fail on pin mismatch BEFORE discovering Lean.
+    let foreign_bundle = SourceBundlePublish {
+        bundle_bytes: fake_bundle_bytes,
+        module_sources: &[],
+        source_digest: &actual_bundle_digest,
+        artifact_target: Some("riscv64-plan9"),
+        artifact_toolchain: Some("Lean (version 0.0.0-foreign)"),
+    };
+    let rev_foreign = publish_tool_revision_with_bundle(
+        &f.storage,
+        fac_col,
+        "foreign_pin_tool",
+        "Foreign target bad pin tool",
+        schema,
+        &[],
+        &[],
+        &[],
+        "erlkonig_foreign_pin_dummy",
+        None,
+        Some(&foreign_bundle),
+        Some(b"FOREIGN-BYTES"),
+        Some(&hex::encode([0x33u8; 32])),
+        Some(&hex::encode([0x44u8; 32])),
+        &[],
+    )
+    .unwrap();
+    select_workspace_tool_pinned_with_source(
+        &f.storage,
+        sel_col,
+        "foreign_pin_tool",
+        rev_foreign,
+        None,
+        None,
+        Some(&hex::encode([0xFFu8; 32])),
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let mut routes_foreign = BTreeMap::new();
+    routes_foreign.insert(FACULTY_SCOPE_ID, fac_col.handle());
+    routes_foreign.insert(FACULTY_SELECTION_SCOPE_ID, sel_col.handle());
+    let ws_foreign = f.register_workspace("Foreign Pin", routes_foreign);
+    let foreign_runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections([
+        sel_col.handle(),
+    ]));
+    let dispatch_foreign = f.dispatch(
+        Arc::clone(&foreign_runtime) as Arc<dyn LoadedFacultyRuntime>,
+        &[],
+    );
+    let mut server_foreign = open_session(&dispatch_foreign);
+    let err2 = rpc_call(
+        &mut server_foreign,
+        2,
+        "foreign_pin_tool",
+        json!({"workspace": format!("{ws_foreign:X}")}),
+    );
+    assert_eq!(err2["result"]["isError"], Value::Bool(true), "{err2}");
+    assert!(
+        err2.to_string().contains("source_digest pin"),
+        "{err2}"
+    );
+    assert!(
+        foreign_runtime.toolchain.lock().unwrap().is_none(),
+        "mismatched target + bad source_digest pin must not discover Lean toolchain"
+    );
+
+    // 3. Non-vacuity positive control: trusted same-target revision carrying
+    //    `artifact_toolchain` + `source_bundle_blob` DOES invoke `discover_toolchain()`
+    //    once consent and target both pass (and then fails decoding our fake ELSB bytes).
+    let _ = rev_same_target;
+    let trusted_runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections([
+        fac_col.handle(),
+    ]));
+    let dispatch_trusted = f.dispatch(
+        Arc::clone(&trusted_runtime) as Arc<dyn LoadedFacultyRuntime>,
+        &[],
+    );
+    let mut server_trusted = open_session(&dispatch_trusted);
+    let err3 = rpc_call(
+        &mut server_trusted,
+        3,
+        "consent_order_tool",
+        json!({"workspace": format!("{ws_untrusted:X}")}),
+    );
+    assert_eq!(err3["result"]["isError"], Value::Bool(true), "{err3}");
+    assert!(
+        trusted_runtime.toolchain.lock().unwrap().is_some(),
+        "non-vacuity: trusted same-target revision must invoke discover_toolchain() after consent"
+    );
+}
