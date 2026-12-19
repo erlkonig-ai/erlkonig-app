@@ -2704,3 +2704,570 @@ fn native_guest_loaded_first_leaves_lean_runtime_init_to_lean_guest() {
         out.status
     );
 }
+
+// ---------------------------------------------------------------------------
+// Native Rust guest built from pile blobs by `rust_faculty::compile_authorized`.
+// ---------------------------------------------------------------------------
+
+/// Crate root of the two-file pile-built Rust guest. Only the exports and the
+/// tool logic live here; all ABI plumbing is in `abi.rs`.
+/// `__ERLKONIG_GUEST_VERSION__` is substituted to produce distinct revisions.
+const RUST_PILE_GUEST_LIB_RS: &str = r##"//! Erlkonig native faculty guest (ABI v2), built from pile blobs.
+mod abi;
+
+use std::ffi::{c_char, c_int, c_void};
+
+const VERSION: u32 = __ERLKONIG_GUEST_VERSION__;
+const EXPORT_HELLO: &[u8] = b"erlkonig_rust_hello";
+
+#[no_mangle]
+pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
+    abi::guard(0, || 2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn erlkonig_faculty_export_kind(name: *const c_char) -> c_int {
+    abi::guard(0, || match abi::export_name(name) {
+        Some(n) if n == EXPORT_HELLO => abi::KIND_HOST_BYTES,
+        _ => 0,
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn erlkonig_faculty_init(_init_runtime: c_int) -> c_int {
+    abi::guard(1, || 0)
+}
+
+#[no_mangle]
+pub extern "C" fn erlkonig_faculty_thread_init() {
+    abi::guard((), || ())
+}
+
+#[no_mangle]
+pub extern "C" fn erlkonig_faculty_thread_finalize() {
+    abi::guard((), || ())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn erlkonig_faculty_call_utf8(
+    name: *const c_char,
+    _in_ptr: *const u8,
+    _in_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    abi::no_such_export(name, out_ptr, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn erlkonig_faculty_call_bytes(
+    name: *const c_char,
+    _in_ptr: *const u8,
+    _in_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    abi::no_such_export(name, out_ptr, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn erlkonig_faculty_call_host(
+    name: *const c_char,
+    op_cb: Option<abi::HostOpCb>,
+    host_free: Option<abi::HostFreeCb>,
+    ctx: *mut c_void,
+    _in_ptr: *const u8,
+    _in_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    abi::call_host(name, op_cb, host_free, ctx, out_ptr, out_len, |export, host| {
+        if export != EXPORT_HELLO {
+            return None;
+        }
+        Some(hello(host))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn erlkonig_faculty_free(ptr: *mut u8) {
+    abi::guard((), || abi::release(ptr))
+}
+
+fn hello(host: &abi::Host) -> Result<String, String> {
+    let name = host
+        .arg_str("name")?
+        .ok_or_else(|| "argument name is required".to_owned())?;
+    if name == "panic" {
+        panic!("guest asked to panic");
+    }
+    if let Some(gate) = host.arg_str("gate")? {
+        wait_on_gate(&gate)?;
+    }
+    Ok(format!("rust-hello v{VERSION}: {name}"))
+}
+
+/// Test-only rendezvous: create `<gate>.entered`, then block on this calling
+/// thread until `<gate>.release` exists. Finishes before `_call_host` returns.
+fn wait_on_gate(gate: &str) -> Result<(), String> {
+    std::fs::write(format!("{gate}.entered"), b"")
+        .map_err(|e| format!("write gate marker: {e}"))?;
+    let release = format!("{gate}.release");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !std::path::Path::new(&release).exists() {
+        if std::time::Instant::now() > deadline {
+            return Err("gate was never released".to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
+}
+"##;
+
+/// Second module of the pile-built guest: C ABI types, guest-owned buffers,
+/// host callback round-trips and panic containment, with the same return
+/// codes and memory rules as the generated Lean trampoline.
+const RUST_PILE_GUEST_ABI_RS: &str = r##"//! Erlkonig faculty ABI v2 plumbing for a native guest.
+use std::ffi::{c_char, c_int, c_void, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+pub const KIND_HOST_BYTES: c_int = 3;
+pub const OP_ARG_GET: u32 = 14;
+pub const RC_BAD_ARGS: c_int = -1;
+pub const RC_UNKNOWN_EXPORT: c_int = -2;
+pub const RC_ALLOC: c_int = -3;
+pub const RC_GUEST_ERROR: c_int = -4;
+pub const RC_PANIC: c_int = -5;
+
+pub type HostOpCb =
+    unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, *mut *mut u8, *mut usize) -> c_int;
+pub type HostFreeCb = unsafe extern "C" fn(*mut u8);
+
+extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+
+/// Run `f`; a panic never unwinds across the C ABI and yields `on_panic`.
+pub fn guard<T>(on_panic: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(on_panic)
+}
+
+pub unsafe fn export_name<'a>(name: *const c_char) -> Option<&'a [u8]> {
+    if name.is_null() {
+        None
+    } else {
+        Some(CStr::from_ptr(name).to_bytes())
+    }
+}
+
+/// Release a buffer previously returned by [`emit`] (the guest's `_free`).
+pub unsafe fn release(ptr: *mut u8) {
+    if !ptr.is_null() {
+        free(ptr as *mut c_void);
+    }
+}
+
+/// Copy `bytes` into a guest-owned malloc buffer released only via `_free`.
+unsafe fn emit(bytes: &[u8], out_ptr: *mut *mut u8, out_len: *mut usize) -> bool {
+    let buf = malloc(bytes.len().max(1)) as *mut u8;
+    if buf.is_null() {
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+    *out_ptr = buf;
+    *out_len = bytes.len();
+    true
+}
+
+/// `_call_utf8` / `_call_bytes` for a guest with no pure exports.
+pub unsafe fn no_such_export(
+    name: *const c_char,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    guard(RC_PANIC, || {
+        if name.is_null() || out_ptr.is_null() || out_len.is_null() {
+            return RC_BAD_ARGS;
+        }
+        *out_ptr = std::ptr::null_mut();
+        *out_len = 0;
+        RC_UNKNOWN_EXPORT
+    })
+}
+
+/// The host vtable for one `_call_host` invocation. Only valid on the calling
+/// thread until `_call_host` returns; never stored.
+pub struct Host {
+    op_cb: HostOpCb,
+    host_free: HostFreeCb,
+    ctx: *mut c_void,
+}
+
+impl Host {
+    /// One synchronous host op. The host-allocated response is copied and
+    /// released through the host free callback before returning.
+    pub fn op(&self, op: u32, req: &[u8]) -> Result<Vec<u8>, String> {
+        let mut resp: *mut u8 = std::ptr::null_mut();
+        let mut resp_len: usize = 0;
+        let rc = unsafe {
+            (self.op_cb)(self.ctx, op, req.as_ptr(), req.len(), &mut resp, &mut resp_len)
+        };
+        let bytes = if resp.is_null() || resp_len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(resp, resp_len) }.to_vec()
+        };
+        if !resp.is_null() {
+            unsafe { (self.host_free)(resp) };
+        }
+        if rc != 0 {
+            return Err(format!(
+                "host op {op} failed ({rc}): {}",
+                String::from_utf8_lossy(&bytes)
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// `OP_ARG_GET` for a string argument: tag 0 = absent, tag 2 = UTF-8 string.
+    pub fn arg_str(&self, key: &str) -> Result<Option<String>, String> {
+        let bytes = self.op(OP_ARG_GET, key.as_bytes())?;
+        match bytes.split_first() {
+            Some((0, _)) => Ok(None),
+            Some((2, s)) => String::from_utf8(s.to_vec())
+                .map(Some)
+                .map_err(|_| format!("argument {key} is not UTF-8")),
+            Some((tag, _)) => Err(format!("argument {key} must be a string (tag {tag})")),
+            None => Err(format!("empty OP_ARG_GET({key}) response")),
+        }
+    }
+}
+
+/// Whole `_call_host` driver. `dispatch` returns `None` for an unknown export,
+/// `Some(Ok(text))` for success (0) and `Some(Err(msg))` for a guest error
+/// (-4 with a guest-owned message); a panic yields -5 with no output.
+pub unsafe fn call_host(
+    name: *const c_char,
+    op_cb: Option<HostOpCb>,
+    host_free: Option<HostFreeCb>,
+    ctx: *mut c_void,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+    dispatch: impl FnOnce(&[u8], &Host) -> Option<Result<String, String>>,
+) -> c_int {
+    guard(RC_PANIC, || {
+        if out_ptr.is_null() || out_len.is_null() {
+            return RC_BAD_ARGS;
+        }
+        *out_ptr = std::ptr::null_mut();
+        *out_len = 0;
+        let (Some(export), Some(op_cb), Some(host_free)) = (export_name(name), op_cb, host_free)
+        else {
+            return RC_BAD_ARGS;
+        };
+        let host = Host { op_cb, host_free, ctx };
+        let result = catch_unwind(AssertUnwindSafe(|| dispatch(export, &host)));
+        match result {
+            Ok(None) => RC_UNKNOWN_EXPORT,
+            Ok(Some(Ok(text))) => {
+                if emit(text.as_bytes(), out_ptr, out_len) {
+                    0
+                } else {
+                    RC_ALLOC
+                }
+            }
+            Ok(Some(Err(message))) => {
+                if !emit(message.as_bytes(), out_ptr, out_len) {
+                    *out_ptr = std::ptr::null_mut();
+                    *out_len = 0;
+                }
+                RC_GUEST_ERROR
+            }
+            Err(_) => {
+                *out_ptr = std::ptr::null_mut();
+                *out_len = 0;
+                RC_PANIC
+            }
+        }
+    })
+}
+"##;
+
+/// Write the two guest files as `UTF8String` blobs into the fixture pile,
+/// grant `ACTION_FACULTY_COMPILE` on the exact `rust_faculty` build inputs,
+/// and build through `rust_faculty::compile_authorized` reading the pile.
+fn compile_rust_guest_from_pile(
+    f: &Fixture,
+    version: u32,
+    k_root: &SigningKey,
+    scratch: &std::path::Path,
+) -> (String, crate::lean_faculty::CompiledLeanArtifact) {
+    use crate::lean_faculty::{ACTION_FACULTY_COMPILE, LeanExportSpec};
+    use crate::rust_faculty::{
+        RustBuildSpec, RustSourceFile, RustToolchain, build_input_resource, compile_authorized,
+    };
+    use std::num::NonZeroUsize;
+    use triblespace::core::blob::IntoBlob;
+    use triblespace::core::capability::{CapabilityProof, capability_action};
+    use triblespace::core::repo::{BlobStorePut, CapabilityProofStore};
+
+    let tc = RustToolchain::discover().expect("rustc for pile-built Rust guest");
+    let lib_rs = RUST_PILE_GUEST_LIB_RS.replace("__ERLKONIG_GUEST_VERSION__", &version.to_string());
+    let (h_lib, h_abi) = f
+        .storage
+        .with_store(|store, _signer, _runtime| {
+            let h_lib: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(lib_rs.clone())
+                .map_err(|e| anyhow!("put lib.rs: {e:?}"))?;
+            let h_abi: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(RUST_PILE_GUEST_ABI_RS.to_owned())
+                .map_err(|e| anyhow!("put abi.rs: {e:?}"))?;
+            store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+            Ok((h_lib, h_abi))
+        })
+        .unwrap();
+    let spec = RustBuildSpec {
+        crate_root: "lib.rs",
+        files: vec![
+            RustSourceFile {
+                path: "lib.rs",
+                blob_handle: h_lib,
+            },
+            RustSourceFile {
+                path: "abi.rs",
+                blob_handle: h_abi,
+            },
+        ],
+        exports: vec![LeanExportSpec::host_bytes(RUST_GUEST_EXPORT)],
+    };
+    let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+    let node_pub = f.signer.verifying_key();
+    f.storage
+        .with_store(|store, _signer, _runtime| {
+            let cap_blob = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                entity! { capability_action: ACTION_FACULTY_COMPILE }
+                    .facts()
+                    .clone(),
+            );
+            let cap_h = store
+                .put(cap_blob)
+                .map_err(|e| anyhow!("put compile cap: {e:?}"))?;
+            store
+                .insert_proof(CapabilityProof::new(inputs, k_root, cap_h, node_pub))
+                .map_err(|e| anyhow!("insert compile proof: {e:?}"))?;
+            store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+            Ok(())
+        })
+        .unwrap();
+    let trust = [k_root.verifying_key()];
+    let one = NonZeroUsize::new(1).unwrap();
+    let compiled = f
+        .storage
+        .with_store(|store, _signer, _runtime| {
+            let snap = store.snapshot()?;
+            compile_authorized(&snap, &tc, &trust, node_pub, one, &spec, scratch)
+                .map_err(|e| anyhow!("rust_faculty compile v{version}: {e}"))
+        })
+        .unwrap();
+    assert_eq!(compiled.build_inputs, inputs);
+    (lib_rs, compiled)
+}
+
+#[test]
+fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_back_through_mcp() {
+    use crate::lean_faculty::{
+        FacultyGuestRuntime, LeanExportKind, LoadedLeanFaculty, artifact_resource,
+    };
+
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[93; 32]);
+    let scratch_v1 = f._dir.path().join("rust-pile-build-v1");
+    let scratch_v2 = f._dir.path().join("rust-pile-build-v2");
+    let (src_v1, v1) = compile_rust_guest_from_pile(&f, 1, &k_root, &scratch_v1);
+    let (src_v2, v2) = compile_rust_guest_from_pile(&f, 2, &k_root, &scratch_v2);
+    assert_ne!(v1.bytes, v2.bytes, "v1/v2 must be distinct artifacts");
+    assert_ne!(v1.build_inputs, v2.build_inputs);
+    assert_eq!(
+        v1.artifact_resource,
+        artifact_resource(v1.build_inputs, &v1.bytes)
+    );
+    // Load strictly from the pile: no on-disk build products remain.
+    std::fs::remove_dir_all(&scratch_v1).unwrap();
+    std::fs::remove_dir_all(&scratch_v2).unwrap();
+
+    let faculty_col = f.private_collection("rust-pile-faculties");
+    let sel_col = f.private_collection("rust-pile-selection");
+    let publish = |src: &str,
+                   art: &crate::lean_faculty::CompiledLeanArtifact,
+                   version: u32,
+                   supersedes: &[Id]|
+     -> Id {
+        publish_tool_revision(
+            &f.storage,
+            faculty_col,
+            "rust_hello",
+            &format!("Pile-built two-file Rust guest v{version}"),
+            RUST_HELLO_SCHEMA,
+            &[],
+            RUST_GUEST_EXPORT,
+            Some(src.as_bytes()),
+            Some(&art.bytes),
+            Some(&hex::encode(art.build_inputs.as_bytes())),
+            Some(&hex::encode(art.artifact_resource.as_bytes())),
+            supersedes,
+        )
+        .unwrap()
+    };
+    let rev_v1 = publish(&src_v1, &v1, 1, &[]);
+    let rev_v2 = publish(&src_v2, &v2, 2, &[rev_v1]);
+
+    let sel1 = select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(rev_v1), &[]).unwrap();
+    let ws = f.register_workspace(
+        "Pile-built Rust guest WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+
+    // The selected revision's artifact read back from the pile loads as a
+    // Native guest whose declared HostBytes export resolves.
+    {
+        let mut routes = BTreeMap::new();
+        routes.insert(FACULTY_SCOPE_ID, faculty_col.handle());
+        routes.insert(FACULTY_SELECTION_SCOPE_ID, sel_col.handle());
+        let active = active_workspace_tools(&f.storage.clone().with_collections(routes)).unwrap();
+        let selected = &active["rust_hello"];
+        assert_eq!(selected.revision_id, rev_v1);
+        let pile_bytes: Bytes = f
+            .storage
+            .with_store(|store, _signer, _runtime| {
+                let snap = store.snapshot()?;
+                BlobStoreGet::get(
+                    &snap,
+                    Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(
+                        selected.artifact_blob.expect("artifact_blob"),
+                    ),
+                )
+                .map_err(|e| anyhow!("read artifact blob: {e:?}"))
+            })
+            .unwrap();
+        assert_eq!(pile_bytes.as_ref(), v1.bytes.as_slice());
+        let loaded = LoadedLeanFaculty::load_verified_bytes(
+            v1.build_inputs,
+            v1.artifact_resource,
+            pile_bytes.as_ref(),
+        )
+        .expect("load pile-built Rust guest");
+        assert_eq!(loaded.guest_runtime(), FacultyGuestRuntime::Native);
+        assert!(!loaded.resolves_lean_initialize());
+        assert!(!loaded.initialized_lean_runtime());
+        assert_eq!(
+            loaded.export_kind(RUST_GUEST_EXPORT),
+            Some(LeanExportKind::HostBytes)
+        );
+        assert_eq!(loaded.export_kind("erlkonig_not_exported"), None);
+    }
+
+    let runtime: Arc<dyn LoadedFacultyRuntime> =
+        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
+            [faculty_col.handle(), sel_col.handle()],
+        ));
+    let dispatch = f.dispatch(Arc::clone(&runtime), &[]);
+    let mut server = open_session(&dispatch);
+    assert!(
+        list_tool_names(&mut server, 2)
+            .iter()
+            .any(|n| n == "rust_hello")
+    );
+
+    // 1. v1 through the real precompiled path.
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            3,
+            "rust_hello",
+            json!({"workspace": ws_hex, "name": "Ada"}),
+        )),
+        "rust-hello v1: Ada"
+    );
+    let missing = rpc_call(&mut server, 4, "rust_hello", json!({"workspace": ws_hex}));
+    assert_eq!(missing["result"]["isError"], Value::Bool(true), "{missing}");
+    assert!(
+        missing.to_string().contains("argument name is required"),
+        "{missing}"
+    );
+    let panicked = rpc_call(
+        &mut server,
+        5,
+        "rust_hello",
+        json!({"workspace": ws_hex, "name": "panic"}),
+    );
+    assert_eq!(
+        panicked["result"]["isError"],
+        Value::Bool(true),
+        "{panicked}"
+    );
+    assert!(panicked.to_string().contains("code -5"), "{panicked}");
+
+    // 2. Pin an in-flight v1 call across the swap.
+    let gate = f._dir.path().join("rust-pile-gate");
+    let gate_str = gate.to_str().unwrap().to_owned();
+    let entered = std::path::PathBuf::from(format!("{gate_str}.entered"));
+    let release = std::path::PathBuf::from(format!("{gate_str}.release"));
+    let bg_binding = f.binding();
+    let bg_pile = f.layout.default_pile();
+    let bg_signer = f.signer.clone();
+    let bg_storage = f.storage.clone();
+    let bg_runtime = Arc::clone(&runtime);
+    let bg_args = json!({"workspace": ws_hex, "name": "pinned", "gate": gate_str});
+    let inflight = std::thread::spawn(move || {
+        let dispatch_bg =
+            WorkspaceDispatch::with_shared_storage(bg_binding, bg_storage, move || {
+                let mut node = NodeStore::open(&bg_pile, bg_signer.clone())?;
+                let view = node.config()?;
+                node.close()?;
+                Ok(view)
+            })
+            .unwrap()
+            .with_loaded_faculty_runtime(bg_runtime);
+        let mut bg_server = open_session(&dispatch_bg);
+        rpc_call(&mut bg_server, 10, "rust_hello", bg_args)
+    });
+    wait_for_path(&entered, "in-flight v1 guest to enter its gate");
+
+    // 3. Hot-swap to v2 while v1 is still executing inside the guest.
+    let sel2 =
+        select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(rev_v2), &[sel1]).unwrap();
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            11,
+            "rust_hello",
+            json!({"workspace": ws_hex, "name": "Grace"}),
+        )),
+        "rust-hello v2: Grace"
+    );
+    assert!(!inflight.is_finished(), "v1 call must still be in flight");
+    std::fs::write(&release, b"").unwrap();
+    assert_eq!(
+        call_text(&inflight.join().unwrap()),
+        "rust-hello v1: pinned",
+        "in-flight call must finish on its pinned v1 revision"
+    );
+
+    // 4. Roll back to v1 on the same open session.
+    let _sel_back =
+        select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(rev_v1), &[sel2]).unwrap();
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            12,
+            "rust_hello",
+            json!({"workspace": ws_hex, "name": "Ada"}),
+        )),
+        "rust-hello v1: Ada"
+    );
+}
