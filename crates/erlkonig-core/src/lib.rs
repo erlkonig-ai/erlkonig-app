@@ -24,6 +24,7 @@ pub mod protected_access;
 mod resource_guard;
 mod rule_evaluation;
 pub mod runtime;
+pub mod rust_faculty;
 pub mod secret_entry;
 pub mod status;
 mod swarm_health;
