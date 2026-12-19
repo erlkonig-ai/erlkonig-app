@@ -117,11 +117,11 @@ theorem validateDurationMs_zero :
 
 theorem validateDurationMs_neg (n : Nat) :
     validateDurationMs (Int.negSucc n) = .error "duration_ms must be greater than zero" := by
-  simp [validateDurationMs]
+  simp [validateDurationMs, Int.negSucc_le_zero]
 
 theorem validateDurationMs_pos (n : Nat) :
     validateDurationMs (Int.ofNat (n + 1)) = .ok (n + 1) := by
-  simp [validateDurationMs]
+  simp [validateDurationMs] <;> omega
 
 theorem timeoutExtensionCoreRows_length (req wrk : String) (ms : Nat) (at32 : ByteArray) :
     (timeoutExtensionCoreRows req wrk ms at32).length = 5 := rfl
