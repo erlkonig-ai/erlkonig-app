@@ -564,7 +564,8 @@ pub(crate) fn call_faculty_tool(
     trusted_collections: &BTreeSet<CollectionHandle>,
     reserved_names: &BTreeSet<&str>,
     out: &mut Out<'_>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut tools_changed = false;
     let result = match name {
         "faculty_list" => {
             let args: ListArgs = mcp::decode_arguments(arguments)?;
@@ -937,6 +938,7 @@ pub(crate) fn call_faculty_tool(
                 }));
             }
 
+            tools_changed = args.activate && !published.is_empty();
             json!({
                 "toolchain": tc.version,
                 "target_triple": tc.target_triple,
@@ -969,7 +971,7 @@ pub(crate) fn call_faculty_tool(
                 .collection_routes()
                 .and_then(|routes| routes.get(&FACULTY_SELECTION_SCOPE_ID).copied());
 
-            if args.active {
+            let sel_result = if args.active {
                 let Some(_) = selection_handle else {
                     return Err(mcp::invalid_arguments(
                         "pinning or rolling back a specific revision requires a workspace faculty-selection role; add one via config_edit_workspace(add_private_role: \"faculty-selection\")",
@@ -1131,9 +1133,12 @@ pub(crate) fn call_faculty_tool(
                     "withdrawal": format!("{rev_raw:X}"),
                     "superseded": prev_revs.iter().map(|id| format!("{id:X}")).collect::<Vec<_>>(),
                 })
-            }
+            };
+            tools_changed = true;
+            sel_result
         }
         _ => bail!("unknown faculty substrate tool {name:?}"),
     };
-    out.text(serde_json::to_string(&result)?)
+    out.text(serde_json::to_string(&result)?)?;
+    Ok(tools_changed)
 }

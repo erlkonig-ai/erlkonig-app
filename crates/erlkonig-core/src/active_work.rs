@@ -120,6 +120,10 @@ impl ScopedFaculty for WorkingScopedFaculty<'_> {
         self.inner.dynamic_tools(grant)
     }
 
+    fn notification_scope(&self, grant: Id) -> Option<Id> {
+        self.inner.notification_scope(grant)
+    }
+
     fn prepare_host_input(
         &self,
         grant: Id,
