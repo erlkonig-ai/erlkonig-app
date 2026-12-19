@@ -285,6 +285,7 @@ def bytesLe (a b : ByteArray) : Bool := Id.run do
   return a.size ≤ b.size
 
 def sortDedupBytes (xs : List ByteArray) : List ByteArray :=
+  letI : BEq ByteArray := ⟨TribleId.bytesEq⟩
   let sorted := sortBy bytesLe xs
   dedupSorted sorted
 

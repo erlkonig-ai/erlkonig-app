@@ -638,13 +638,13 @@ private def queryTiesTouching (anchorHex : String) : IO (List TieClaim) := do
   let sorted := sortBy (fun a b =>
     if a.id != b.id then decide (a.id < b.id)
     else if a.subject != b.subject then decide (a.subject < b.subject)
-    else if a.relation != b.relation then bytesLe a.relation b.relation
+    else if !(TribleId.bytesEq a.relation b.relation) then bytesLe a.relation b.relation
     else decide (a.object ≤ b.object)
   ) claims
   let mut deduped : List TieClaim := []
   for c in sorted do
     let dup := deduped.any fun prev =>
-      prev.id == c.id && prev.subject == c.subject && prev.relation == c.relation && prev.object == c.object
+      prev.id == c.id && prev.subject == c.subject && TribleId.bytesEq prev.relation c.relation && prev.object == c.object
     if !dup then
       deduped := deduped ++ [c]
   pure deduped
