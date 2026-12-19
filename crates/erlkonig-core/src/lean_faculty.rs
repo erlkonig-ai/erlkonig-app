@@ -1710,6 +1710,42 @@ impl LoadedLeanFaculty {
 
     /// Invoke an exported `ByteArray -> IO ByteArray` Lean function with a
     /// zero-JSON binary host-operation callback vtable (ABI v2).
+    ///
+    /// # Guest contract (v1), for Lean and native guests alike
+    ///
+    /// `erlkonig_faculty_call_host(name, op_cb, free_cb, ctx, in, in_len, out, out_len)`:
+    /// - **Synchronous, same thread.** `op_cb(ctx, ...)` may only be called on
+    ///   the thread that entered `_call_host`, and only before `_call_host`
+    ///   returns. `ctx` is a `&mut` to the host's handler for this one call; it
+    ///   is invalid afterwards and must not be stored.
+    /// - **Serial and non-reentrant per `ctx`.** At most one `op_cb` call per
+    ///   `ctx` is in progress at a time; the guest must not call `op_cb` from
+    ///   inside another `op_cb` (the host never calls back into the guest from
+    ///   `op_cb`).
+    /// - **Callback buffers.** Each `op_cb` response (`*resp_ptr`, also set on
+    ///   error with a UTF-8 message) is host-allocated and owned by the guest
+    ///   until it releases it with `free_cb`, exactly once, before `_call_host`
+    ///   returns.
+    /// - **Guest finishes its own work first.** Before `_call_host` returns, the
+    ///   guest must have completed everything it started for this call: freed
+    ///   or retained (in its own state) every buffer it owns, finished any
+    ///   callbacks into itself, and joined or detached-and-quiesced any thread
+    ///   it spawned, none of which may touch `op_cb`/`free_cb`/`ctx` again.
+    /// - **Output.** On `0` (success) or `-4` (guest error, UTF-8 message),
+    ///   `*out_ptr`/`*out_len` is a guest-allocated buffer (or null) that the
+    ///   host copies and then releases with this image's `erlkonig_faculty_free`.
+    ///   `-2` means unknown export; any other non-zero code is a failure with
+    ///   no meaningful output. Panics/exceptions must not unwind across the ABI.
+    /// - **Pinning.** The host holds this revision (`&self`, itself behind the
+    ///   caller's `Arc<LoadedLeanFaculty>` pin, and the image is never
+    ///   `dlclose`d) from before `_call_host` until after `erlkonig_faculty_free`
+    ///   of the output returns, so a concurrent hot-swap never unloads code or
+    ///   data the in-flight call is using.
+    /// - **Threads.** Native guests (see [`FacultyGuestRuntime`]) may be called
+    ///   from any host thread, concurrently on different threads with
+    ///   different `ctx`s; their `_thread_init`/`_thread_finalize` are not
+    ///   called by the host. Lean guests get `lean_initialize_thread()` on each
+    ///   calling thread first.
     pub fn call_host<F>(
         &self,
         export_name: &str,
