@@ -1522,3 +1522,326 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         "{refused_conflict}"
     );
 }
+
+#[test]
+fn cross_host_multi_module_source_bundle_compiles_on_demand_shares_module_and_survives_restart() {
+    use crate::lean_faculty::{
+        LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle,
+        source_bundle_digest,
+    };
+    use triblespace::core::blob::IntoBlob;
+
+    let _tc = LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for cross-host source-bundle test");
+
+    let helper_src = r#"namespace CrossHelper
+def banner : String := "cross-host-ok"
+theorem banner_len : banner.length = 13 := by decide
+end CrossHelper
+"#;
+    let app_src = r#"import CrossHelper
+namespace CrossHostApp
+@[export erlkonig_cross_one]
+def toolOne (wsInput : ByteArray) : IO ByteArray :=
+  pure (CrossHelper.banner ++ ":one:" ++ toString wsInput.size).toUTF8
+
+@[export erlkonig_cross_two]
+def toolTwo (wsInput : ByteArray) : IO ByteArray :=
+  pure (CrossHelper.banner ++ ":two:" ++ toString wsInput.size).toUTF8
+end CrossHostApp
+"#;
+
+    let helper_handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(helper_src.to_owned())
+            .get_handle()
+            .into();
+    let app_handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(app_src.to_owned())
+            .get_handle()
+            .into();
+    let spec = LeanBuildSpec {
+        entry_module: "CrossHostApp",
+        modules: vec![
+            LeanModuleSource {
+                module_name: "CrossHelper",
+                blob_handle: helper_handle,
+            },
+            LeanModuleSource {
+                module_name: "CrossHostApp",
+                blob_handle: app_handle,
+            },
+        ],
+        exports: vec![
+            LeanExportSpec::host_bytes("erlkonig_cross_one"),
+            LeanExportSpec::host_bytes("erlkonig_cross_two"),
+        ],
+    };
+
+    // 1. Canonical zero-JSON binary codec roundtrip + tamper refusal.
+    let bundle = OwnedLeanSourceBundle::from_spec(&spec).unwrap();
+    let bundle_bytes = bundle.encode();
+    assert_eq!(OwnedLeanSourceBundle::decode(&bundle_bytes).unwrap(), bundle);
+    let mut bad_magic = bundle_bytes.clone();
+    bad_magic[0] = b'X';
+    assert!(OwnedLeanSourceBundle::decode(&bad_magic).is_err());
+    let mut trailing = bundle_bytes.clone();
+    trailing.push(0);
+    assert!(OwnedLeanSourceBundle::decode(&trailing).is_err());
+    assert!(OwnedLeanSourceBundle::decode(&bundle_bytes[..bundle_bytes.len() - 1]).is_err());
+
+    let source_digest_hex = hex::encode(source_bundle_digest(&bundle_bytes));
+    let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+
+    let f = Fixture::new();
+    let shared_col = f.private_collection("shared-foreign-faculties");
+    let sel_host = f.private_collection("host-selection");
+    let private_source_only = f.private_collection("private-source-only");
+
+    // 2. Simulate a revision published on a DIFFERENT OS/arch (`riscv64-plan9`) with
+    //    unusable foreign binary bytes + canonical multi-module source bundle.
+    let foreign_bytes = b"FOREIGN-OS-BINARY-NOT-LOADABLE-HERE";
+    let foreign_bundle = SourceBundlePublish {
+        bundle_bytes: &bundle_bytes,
+        module_sources: &[helper_src, app_src],
+        source_digest: &source_digest_hex,
+        artifact_target: Some("riscv64-plan9"),
+        artifact_toolchain: Some("Lean (version 0.0.0-foreign)"),
+    };
+    let rev_one = publish_tool_revision_with_bundle(
+        &f.storage,
+        shared_col,
+        "cross_tool_one",
+        "Cross-host tool one",
+        schema,
+        &[],
+        &[],
+        &[],
+        "erlkonig_cross_one",
+        Some(app_src.as_bytes()),
+        Some(&foreign_bundle),
+        Some(foreign_bytes),
+        Some(&hex::encode([0xAAu8; 32])),
+        Some(&hex::encode([0xBBu8; 32])),
+        &[],
+    )
+    .unwrap();
+    let rev_two = publish_tool_revision_with_bundle(
+        &f.storage,
+        shared_col,
+        "cross_tool_two",
+        "Cross-host tool two",
+        schema,
+        &[],
+        &[],
+        &[],
+        "erlkonig_cross_two",
+        Some(app_src.as_bytes()),
+        Some(&foreign_bundle),
+        Some(foreign_bytes),
+        Some(&hex::encode([0xAAu8; 32])),
+        Some(&hex::encode([0xBBu8; 32])),
+        &[],
+    )
+    .unwrap();
+
+    // Also publish a pure source-only revision (artifact_blob = None) in a private trusted collection.
+    let source_only_bundle = SourceBundlePublish {
+        bundle_bytes: &bundle_bytes,
+        module_sources: &[helper_src, app_src],
+        source_digest: &source_digest_hex,
+        artifact_target: None,
+        artifact_toolchain: None,
+    };
+    let _rev_src_only = publish_tool_revision_with_bundle(
+        &f.storage,
+        private_source_only,
+        "cross_tool_one",
+        "Source-only trusted tool one",
+        schema,
+        &[],
+        &[],
+        &[],
+        "erlkonig_cross_one",
+        Some(app_src.as_bytes()),
+        Some(&source_only_bundle),
+        None,
+        None,
+        None,
+        &[],
+    )
+    .unwrap();
+
+    let ws_unselected = f.register_workspace(
+        "WS Shared Unselected",
+        [(FACULTY_SCOPE_ID, shared_col.handle())],
+    );
+    let ws_selected = f.register_workspace(
+        "WS Shared Source-Pinned",
+        [
+            (FACULTY_SCOPE_ID, shared_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_host.handle()),
+        ],
+    );
+    let ws_private_src = f.register_workspace(
+        "WS Private Source-Only",
+        [(FACULTY_SCOPE_ID, private_source_only.handle())],
+    );
+
+    let cache_dir = f.layout.dir.join("lean-local-cache");
+    let trusted_live = Arc::new(Mutex::new(BTreeSet::from([
+        sel_host.handle(),
+        private_source_only.handle(),
+    ])));
+    let trusted_for_rt = Arc::clone(&trusted_live);
+    let runtime1 = Arc::new(
+        LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
+            Ok(trusted_for_rt.lock().unwrap().clone())
+        }))
+        .with_local_cache_dir(cache_dir.clone()),
+    );
+    let dispatch1 = f.dispatch(Arc::clone(&runtime1) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server1 = open_session(&dispatch1);
+
+    // 3. Control 1: untrusted shared collection without host pin MUST refuse BEFORE compiling!
+    let refused_untrusted = rpc_call(
+        &mut server1,
+        10,
+        "cross_tool_one",
+        json!({"workspace": format!("{ws_unselected:X}")}),
+    );
+    assert_eq!(refused_untrusted["result"]["isError"], Value::Bool(true));
+    assert!(
+        refused_untrusted
+            .to_string()
+            .contains("host has not consented"),
+        "{refused_untrusted}"
+    );
+    assert!(!cache_dir.exists(), "refused compile must write zero cache files");
+
+    // 4. Control 2: wrong source_digest pin in host-trusted selection MUST refuse BEFORE compiling!
+    let bad_source_digest = hex::encode([0xCCu8; 32]);
+    let sel_bad = select_workspace_tool_pinned_with_source(
+        &f.storage,
+        sel_host,
+        "cross_tool_one",
+        rev_one,
+        None,
+        None,
+        Some(&bad_source_digest),
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let refused_bad_pin = rpc_call(
+        &mut server1,
+        11,
+        "cross_tool_one",
+        json!({"workspace": format!("{ws_selected:X}")}),
+    );
+    assert_eq!(refused_bad_pin["result"]["isError"], Value::Bool(true));
+    assert!(
+        refused_bad_pin
+            .to_string()
+            .contains("does not match host selection source_digest pin"),
+        "{refused_bad_pin}"
+    );
+    assert!(!cache_dir.exists(), "mismatched source_digest must write zero cache files");
+
+    // 5. Pin both tools by exact platform-independent `source_digest` (no binary pin!) ->
+    //    ignores foreign-OS binary, compiles multi-module bundle locally on demand ONCE,
+    //    and shares the loaded native library across both tools!
+    let _sel_one = select_workspace_tool_pinned_with_source(
+        &f.storage,
+        sel_host,
+        "cross_tool_one",
+        rev_one,
+        None,
+        None,
+        Some(&source_digest_hex),
+        &[],
+        &[],
+        &[sel_bad],
+    )
+    .unwrap();
+    let _sel_two = select_workspace_tool_pinned_with_source(
+        &f.storage,
+        sel_host,
+        "cross_tool_two",
+        rev_two,
+        None,
+        None,
+        Some(&source_digest_hex),
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap();
+
+    let out_one = call_text(&rpc_call(
+        &mut server1,
+        12,
+        "cross_tool_one",
+        json!({"workspace": format!("{ws_selected:X}")}),
+    ));
+    assert!(out_one.starts_with("cross-host-ok:one:"), "{out_one}");
+    assert_eq!(runtime1.loaded_modules.lock().unwrap().len(), 1);
+    assert!(cache_dir.exists(), "on-demand compile must populate local disk cache");
+
+    let out_two = call_text(&rpc_call(
+        &mut server1,
+        13,
+        "cross_tool_two",
+        json!({"workspace": format!("{ws_selected:X}")}),
+    ));
+    assert!(out_two.starts_with("cross-host-ok:two:"), "{out_two}");
+    assert_eq!(
+        runtime1.loaded_modules.lock().unwrap().len(),
+        1,
+        "second tool in same bundle must reuse the already-loaded native module"
+    );
+
+    // 6. Source-only revision (artifact_blob = None) in private trusted workspace also works!
+    let out_src_only = call_text(&rpc_call(
+        &mut server1,
+        14,
+        "cross_tool_one",
+        json!({"workspace": format!("{ws_private_src:X}")}),
+    ));
+    assert!(out_src_only.starts_with("cross-host-ok:one:"), "{out_src_only}");
+
+    // 7. Cold restart: brand-new LeanWorkspaceFacultyRuntime pointing at the same local_cache_dir
+    //    loads straight from verified disk cache cleanly!
+    let trusted_for_rt2 = Arc::clone(&trusted_live);
+    let runtime2 = Arc::new(
+        LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
+            Ok(trusted_for_rt2.lock().unwrap().clone())
+        }))
+        .with_local_cache_dir(cache_dir),
+    );
+    let dispatch2 = f.dispatch(Arc::clone(&runtime2) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server2 = open_session(&dispatch2);
+    let out_cached = call_text(&rpc_call(
+        &mut server2,
+        20,
+        "cross_tool_one",
+        json!({"workspace": format!("{ws_selected:X}")}),
+    ));
+    assert!(out_cached.starts_with("cross-host-ok:one:"), "{out_cached}");
+
+    // 8. Live trust revocation refuses IMMEDIATELY even with hot in-memory & disk caches!
+    trusted_live.lock().unwrap().remove(&sel_host.handle());
+    let refused_after_revoke = rpc_call(
+        &mut server2,
+        21,
+        "cross_tool_one",
+        json!({"workspace": format!("{ws_selected:X}")}),
+    );
+    assert_eq!(refused_after_revoke["result"]["isError"], Value::Bool(true));
+    assert!(
+        refused_after_revoke
+            .to_string()
+            .contains("host has not consented"),
+        "{refused_after_revoke}"
+    );
+}

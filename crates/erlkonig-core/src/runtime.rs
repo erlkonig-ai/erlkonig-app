@@ -531,6 +531,7 @@ impl Runtime {
         let hosted_mcp_url = mcp_url.clone();
         let hosted_storage = shared_storage.clone();
         let hosted_authority = hosted_mcp.clone();
+        let lean_cache_dir = layout.dir.join("lean-faculty-cache");
         let mcp_tool_changes = tool_list_changes;
         app.workers.push(
             thread::Builder::new()
@@ -547,7 +548,8 @@ impl Runtime {
                                     with_node(&node_trust, NodeStore::config)?
                                         .trusted_faculty_collections()
                                 }),
-                            ),
+                            )
+                            .with_local_cache_dir(lean_cache_dir),
                         );
                         let mut dispatch = WorkspaceDispatch::with_shared_storage(
                             binding.clone(),

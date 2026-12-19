@@ -66,6 +66,8 @@ pub const LEAN_FACULTY_ABI_VERSION: u32 = 2;
 
 const BUILD_INPUT_DOMAIN: &[u8] = b"lean-faculty-build-inputs-v3\0";
 const ARTIFACT_DOMAIN: &[u8] = b"lean-faculty-artifact-v1\0";
+const SOURCE_BUNDLE_MAGIC: &[u8; 5] = b"ELSB\x01";
+const LOCAL_CACHE_KEY_DOMAIN: &[u8] = b"erlkonig-lean-local-cache-v1\0";
 
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
 type InitFn = unsafe extern "C" fn(c_int) -> c_int;
@@ -296,6 +298,196 @@ pub struct LeanBuildSpec<'a> {
     pub entry_module: &'a str,
     pub modules: Vec<LeanModuleSource<'a>>,
     pub exports: Vec<LeanExportSpec>,
+}
+
+/// Owned entry in a canonical, platform-independent [`OwnedLeanSourceBundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedLeanModuleSource {
+    pub module_name: String,
+    pub blob_handle: Inline<Handle<UTF8String>>,
+}
+
+/// Platform-independent multi-module Lean source bundle replicated in the pile.
+///
+/// Encodes topological module order, content-addressed `UTF8String` blob
+/// handles for every module, and the exact export table in a canonical
+/// zero-JSON binary format (`ELSB\x01`), so any host (macOS or Linux) can
+/// verify `blake3(bundle_bytes)` and compile locally for its own toolchain
+/// and target triple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedLeanSourceBundle {
+    pub entry_module: String,
+    pub modules: Vec<OwnedLeanModuleSource>,
+    pub exports: Vec<LeanExportSpec>,
+}
+
+impl OwnedLeanSourceBundle {
+    pub fn from_spec(spec: &LeanBuildSpec<'_>) -> Result<Self, LeanFacultyError> {
+        validate_build_spec(spec)?;
+        Ok(Self {
+            entry_module: spec.entry_module.to_owned(),
+            modules: spec
+                .modules
+                .iter()
+                .map(|m| OwnedLeanModuleSource {
+                    module_name: m.module_name.to_owned(),
+                    blob_handle: m.blob_handle,
+                })
+                .collect(),
+            exports: spec.exports.clone(),
+        })
+    }
+
+    pub fn as_spec(&self) -> LeanBuildSpec<'_> {
+        LeanBuildSpec {
+            entry_module: self.entry_module.as_str(),
+            modules: self
+                .modules
+                .iter()
+                .map(|m| LeanModuleSource {
+                    module_name: m.module_name.as_str(),
+                    blob_handle: m.blob_handle,
+                })
+                .collect(),
+            exports: self.exports.clone(),
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(SOURCE_BUNDLE_MAGIC);
+        push_str(&mut out, &self.entry_module);
+        out.extend_from_slice(&(self.modules.len() as u32).to_le_bytes());
+        for m in &self.modules {
+            push_str(&mut out, &m.module_name);
+            out.extend_from_slice(&m.blob_handle.raw);
+        }
+        out.extend_from_slice(&(self.exports.len() as u32).to_le_bytes());
+        for e in &self.exports {
+            push_str(&mut out, &e.symbol);
+            let kind_byte: u8 = match e.kind {
+                LeanExportKind::Utf8 => 1,
+                LeanExportKind::Bytes => 2,
+                LeanExportKind::HostBytes => 3,
+            };
+            out.push(kind_byte);
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LeanFacultyError> {
+        let mut pos = 0usize;
+        let read_exact = |pos: &mut usize, n: usize| -> Result<&[u8], LeanFacultyError> {
+            let end = pos
+                .checked_add(n)
+                .ok_or_else(|| LeanFacultyError::InvalidSpec("source bundle overflow".into()))?;
+            if end > bytes.len() {
+                return Err(LeanFacultyError::InvalidSpec(
+                    "truncated Lean source bundle".into(),
+                ));
+            }
+            let slice = &bytes[*pos..end];
+            *pos = end;
+            Ok(slice)
+        };
+        let read_u32 = |pos: &mut usize| -> Result<u32, LeanFacultyError> {
+            let raw = read_exact(pos, 4)?;
+            Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+        };
+        let read_str = |pos: &mut usize| -> Result<String, LeanFacultyError> {
+            let len = read_u32(pos)? as usize;
+            let raw = read_exact(pos, len)?;
+            std::str::from_utf8(raw)
+                .map(str::to_owned)
+                .map_err(|_| LeanFacultyError::InvalidSpec("invalid UTF-8 in source bundle".into()))
+        };
+
+        let magic = read_exact(&mut pos, SOURCE_BUNDLE_MAGIC.len())?;
+        if magic != SOURCE_BUNDLE_MAGIC {
+            return Err(LeanFacultyError::InvalidSpec(
+                "invalid Lean source bundle magic or version".into(),
+            ));
+        }
+        let entry_module = read_str(&mut pos)?;
+        let mod_count = read_u32(&mut pos)? as usize;
+        if mod_count == 0 || mod_count > 1024 {
+            return Err(LeanFacultyError::InvalidSpec(format!(
+                "invalid Lean source bundle module count {mod_count}"
+            )));
+        }
+        let mut modules = Vec::with_capacity(mod_count);
+        for _ in 0..mod_count {
+            let module_name = read_str(&mut pos)?;
+            let raw_handle = read_exact(&mut pos, 32)?;
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(raw_handle);
+            modules.push(OwnedLeanModuleSource {
+                module_name,
+                blob_handle: Inline::new(arr),
+            });
+        }
+        let exp_count = read_u32(&mut pos)? as usize;
+        if exp_count == 0 || exp_count > 1024 {
+            return Err(LeanFacultyError::InvalidSpec(format!(
+                "invalid Lean source bundle export count {exp_count}"
+            )));
+        }
+        let mut exports = Vec::with_capacity(exp_count);
+        for _ in 0..exp_count {
+            let symbol = read_str(&mut pos)?;
+            let kind_byte = read_exact(&mut pos, 1)?[0];
+            let kind = match kind_byte {
+                1 => LeanExportKind::Utf8,
+                2 => LeanExportKind::Bytes,
+                3 => LeanExportKind::HostBytes,
+                other => {
+                    return Err(LeanFacultyError::InvalidSpec(format!(
+                        "unknown Lean source bundle export kind tag {other}"
+                    )));
+                }
+            };
+            exports.push(LeanExportSpec { symbol, kind });
+        }
+        if pos != bytes.len() {
+            return Err(LeanFacultyError::InvalidSpec(
+                "trailing bytes after Lean source bundle".into(),
+            ));
+        }
+        let bundle = Self {
+            entry_module,
+            modules,
+            exports,
+        };
+        validate_build_spec(&bundle.as_spec())?;
+        Ok(bundle)
+    }
+}
+
+/// Platform-independent BLAKE3 digest of a canonical [`OwnedLeanSourceBundle`],
+/// identical to its TribleSpace `RawBytes` blob handle.
+pub fn source_bundle_digest(bundle_bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bundle_bytes).as_bytes()
+}
+
+/// Host-local cache key binding a canonical source bundle digest to this host's
+/// exact Lean toolchain version and target triple.
+pub fn local_cache_key(
+    source_bundle_digest: [u8; 32],
+    toolchain_version: &str,
+    target_triple: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(LOCAL_CACHE_KEY_DOMAIN);
+    hasher.update(&source_bundle_digest);
+    hasher.update(&(toolchain_version.len() as u64).to_le_bytes());
+    hasher.update(toolchain_version.as_bytes());
+    hasher.update(&(target_triple.len() as u64).to_le_bytes());
+    hasher.update(target_triple.as_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 /// Discovered host Lean 4 toolchain used to typecheck, prove, and compile faculties.
