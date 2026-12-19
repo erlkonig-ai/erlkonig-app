@@ -1,0 +1,888 @@
+//! Zero-JSON ABI v2 host-callback dispatcher (`HostBytes`) for
+//! [`super::LeanToolHandler`] (`b246c8b1`).
+//!
+//! Lifecycle per invocation:
+//! 1. Acquire `Storage::with_store` ONCE before entering Lean to freeze one
+//!    consistent `StoreSnapshot`, per-admitted-role `FactArchive`, and any
+//!    resident attached `LwwQuery` registers (discovered domain-agnostically
+//!    via `derived::attached_to` + `LwwRegisterBlob::bind`). Release the store
+//!    lock BEFORE invoking Lean.
+//! 2. Invoke `LoadedLeanFaculty::call_host` with opcodes `1..=16`:
+//!    - `1..=6`, `16`: batched `FactArchive` + `LwwQuery` leaf operations
+//!    - `7`: fact-projected `OP_GET_BLOB` (only handles returned by admitted
+//!      pattern queries or staged via `OP_PUT_BLOB` are authorized)
+//!    - `8..=10`: single-role staged `Fragment` writes (`OP_PUT_BLOB`,
+//!      `OP_STAGE_INTRINSIC`, `OP_STAGE_ROOTED`) with `allowed_write_roles`
+//!      enforcement and immediate 16-byte intrinsic ID return (zero `$alias`)
+//!    - `11..=15`: typed host inputs (`OP_NOW_TAI`, `OP_FRESH_ID`,
+//!      `OP_ROLE_PRESENT`, `OP_ARG_GET`, `OP_EMIT_NOTE`) decoded once at the
+//!      outer MCP wire edge (zero `Lean.Data.Json` inside Lean).
+//! 3. Only if Lean returns `Ok(utf8_bytes)`, publish the staged single-role
+//!    `Fragment` atomically via `ScopedWorkspaceHost::commit_role_fragment`
+//!    (which also runs `ensure_downstream` + `flush`). A Lean error drops
+//!    staging. Upkeep and output can still fail after the commit.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, anyhow};
+use faculties::mcp::Bytes;
+use faculties::out::Out;
+use faculties::storage::{FactArchive, FacultyStore, stored_facts_read, unread_foundations_note};
+use triblespace::core::collection::derived::attached_to;
+use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery, LwwRegisterBlob};
+use triblespace::core::collection::{
+    Collection, CollectionAttachment, CollectionSnapshotExt, Support,
+};
+use triblespace::core::query::{
+    Binding, Constraint, ContainsConstraint, Frontier, ProposalBuffer, Term, TriblePattern,
+    Variable,
+};
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+use triblespace::core::trible::{IntrinsicEntityRow, build_intrinsic_entity};
+use triblespace::prelude::*;
+
+use super::ScopedWorkspaceHost;
+use crate::lean_faculty::LoadedLeanFaculty;
+
+pub const OP_LEAF_PATTERN_ESTIMATE: u32 = 1;
+pub const OP_LEAF_PATTERN_PROPOSE: u32 = 2;
+pub const OP_LEAF_PATTERN_CONFIRM: u32 = 3;
+pub const OP_LEAF_LWW_ESTIMATE: u32 = 4;
+pub const OP_LEAF_LWW_PROPOSE: u32 = 5;
+pub const OP_LEAF_LWW_CONFIRM: u32 = 6;
+pub const OP_GET_BLOB: u32 = 7;
+pub const OP_PUT_BLOB: u32 = 8;
+pub const OP_STAGE_INTRINSIC: u32 = 9;
+pub const OP_STAGE_ROOTED: u32 = 10;
+pub const OP_NOW_TAI: u32 = 11;
+pub const OP_FRESH_ID: u32 = 12;
+pub const OP_ROLE_PRESENT: u32 = 13;
+pub const OP_ARG_GET: u32 = 14;
+pub const OP_EMIT_NOTE: u32 = 15;
+pub const OP_LEAF_PATTERN_SATISFIED: u32 = 16;
+pub const OP_ARG_KEYS: u32 = 17;
+pub const OP_ROLE_COLLECTION: u32 = 18;
+pub const OP_ARG_KEYS_PATH: u32 = 19;
+pub const OP_ARG_GET_PATH: u32 = 20;
+
+type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
+
+struct FrozenRoleView {
+    collection_handle: [u8; 32],
+    facts: FactArchive,
+    unread: Support<blobencodings::SimpleArchive>,
+    lww_registers: BTreeMap<(Id, Id), LwwQuery>,
+}
+
+struct FrozenHostInvocation {
+    snapshot: StoreSnap,
+    roles: BTreeMap<Id, FrozenRoleView>,
+}
+
+fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation> {
+    host.scoped_storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let mut opened: Vec<(Id, Collection<blobencodings::SimpleArchive>)> = Vec::new();
+        for &role in host.allowed_roles() {
+            let collection =
+                host.scoped_storage
+                    .open_collection_read_as(writer.store(), role, &node, runtime)?;
+            opened.push((role, collection));
+        }
+
+        let snapshot = writer
+            .store()
+            .snapshot()
+            .context("freeze snapshot for HostBytes Lean faculty invocation")?;
+
+        let mut roles = BTreeMap::new();
+        for (role, source) in opened {
+            let (facts, unread) = stored_facts_read(&snapshot, source)
+                .context("read stored Rank9 fact cover for HostBytes Lean faculty")?;
+
+            let mut lww_registers = BTreeMap::new();
+            if let Ok(parent_facts) = BlobStoreGet::get::<TribleSet, _>(&snapshot, source.handle())
+            {
+                let parent_frag = Fragment::from(parent_facts);
+                for att in attached_to(&snapshot, source.handle())
+                    .map_err(|error| anyhow!("list attached collections: {error}"))?
+                {
+                    let Ok(target_facts) = BlobStoreGet::get::<TribleSet, _>(&snapshot, att.handle)
+                    else {
+                        continue;
+                    };
+                    let target_frag = Fragment::from(target_facts);
+                    let Ok((identity_attr, orders_attr)) =
+                        LwwRegisterBlob::bind(&parent_frag, &target_frag)
+                    else {
+                        continue;
+                    };
+                    let Ok(col) = Collection::<LwwRegisterBlob>::open(&snapshot, att.handle) else {
+                        continue;
+                    };
+                    let attached_snap = snapshot
+                        .attached(col)
+                        .context("read attached LWW register for HostBytes Lean faculty")?;
+                    let index = attached_snap
+                        .view::<LwwIndex>()
+                        .context("decode attached LWW index for HostBytes Lean faculty")?;
+                    let query = index
+                        .query()
+                        .context("open LWW query for HostBytes Lean faculty")?;
+                    lww_registers.insert((identity_attr, orders_attr), query);
+                }
+            }
+
+            roles.insert(
+                role,
+                FrozenRoleView {
+                    collection_handle: source.handle().raw,
+                    facts,
+                    unread,
+                    lww_registers,
+                },
+            );
+        }
+
+        Ok(FrozenHostInvocation { snapshot, roles })
+    })
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Result<usize, String> {
+    let bytes: [u8; 4] = buf
+        .get(off..off + 4)
+        .ok_or_else(|| format!("truncated u32 at {off}"))?
+        .try_into()
+        .unwrap();
+    Ok(u32::from_le_bytes(bytes) as usize)
+}
+
+fn read_id16(buf: &[u8], off: usize) -> Result<Id, String> {
+    let bytes: [u8; 16] = buf
+        .get(off..off + 16)
+        .ok_or_else(|| format!("truncated id16 at {off}"))?
+        .try_into()
+        .unwrap();
+    Id::new(bytes).ok_or_else(|| "zero id16 in host op".to_owned())
+}
+
+fn read_opt_val32(buf: &[u8], off: usize) -> Result<Option<[u8; 32]>, String> {
+    let flag = *buf
+        .get(off)
+        .ok_or_else(|| format!("truncated opt flag at {off}"))?;
+    let val: [u8; 32] = buf
+        .get(off + 1..off + 33)
+        .ok_or_else(|| format!("truncated val32 at {off}"))?
+        .try_into()
+        .unwrap();
+    Ok((flag != 0).then_some(val))
+}
+
+fn term_for_genid(
+    bound: Option<[u8; 32]>,
+    var_idx: usize,
+) -> Result<Term<inlineencodings::GenId>, String> {
+    match bound {
+        Some(raw) => Ok(Term::Const(Inline::<inlineencodings::GenId>::new(raw))),
+        None => Ok(Term::Var(Variable::<inlineencodings::GenId>::new(var_idx))),
+    }
+}
+
+fn term_for_r256(bound: Option<[u8; 32]>, var_idx: usize) -> Term<inlineencodings::R256> {
+    match bound {
+        Some(raw) => Term::Const(Inline::<inlineencodings::R256>::new(raw)),
+        None => Term::Var(Variable::<inlineencodings::R256>::new(var_idx)),
+    }
+}
+
+fn decode_arg_path(req: &[u8]) -> Result<Vec<&str>, String> {
+    if req.len() < 4 {
+        return Err("arg path frame truncated".to_owned());
+    }
+    let count = u32::from_le_bytes(req[0..4].try_into().unwrap()) as usize;
+    let mut off = 4usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off + 4 > req.len() {
+            return Err("arg path segment length truncated".to_owned());
+        }
+        let len = u32::from_le_bytes(req[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + len > req.len() {
+            return Err("arg path segment bytes truncated".to_owned());
+        }
+        let seg = std::str::from_utf8(&req[off..off + len])
+            .map_err(|_| "arg path segment must be valid UTF-8".to_owned())?;
+        off += len;
+        out.push(seg);
+    }
+    if off != req.len() {
+        return Err("arg path frame has trailing bytes".to_owned());
+    }
+    Ok(out)
+}
+
+fn walk_arg_object<'a>(
+    root: &'a serde_json::Map<String, serde_json::Value>,
+    segments: &[&str],
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, String> {
+    let mut current = root;
+    for &seg in segments {
+        match current.get(seg) {
+            None | Some(serde_json::Value::Null) => return Ok(None),
+            Some(serde_json::Value::Object(map)) => current = map,
+            Some(_) => return Err(format!("argument '{seg}' must be an object")),
+        }
+    }
+    Ok(Some(current))
+}
+
+fn encode_mcp_arg(val: Option<&serde_json::Value>) -> Result<Vec<u8>, String> {
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(vec![0u8]),
+        Some(serde_json::Value::Bool(b)) => Ok(vec![1u8, u8::from(*b)]),
+        Some(serde_json::Value::String(s)) => {
+            let mut out = Vec::with_capacity(1 + s.len());
+            out.push(2u8);
+            out.extend_from_slice(s.as_bytes());
+            Ok(out)
+        }
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::new();
+            out.push(3u8);
+            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("expected string array item in MCP arg, got {item}"))?;
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            Ok(out)
+        }
+        Some(serde_json::Value::Number(n)) => {
+            let v = n
+                .as_i64()
+                .ok_or_else(|| format!("unsupported non-integer MCP number arg: {n}"))?;
+            let mut out = Vec::with_capacity(9);
+            out.push(4u8);
+            out.extend_from_slice(&v.to_le_bytes());
+            Ok(out)
+        }
+        Some(other) => Err(format!("unsupported MCP argument type: {other}")),
+    }
+}
+
+/// Invoke one ABI v2 (`HostBytes`) Lean tool against a frozen admitted view of
+/// the calling workspace. Zero JSON crosses into Lean.
+pub(super) fn invoke_host_bytes(
+    loaded: &LoadedLeanFaculty,
+    entry_symbol: &str,
+    host: &ScopedWorkspaceHost,
+    args_map: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Out<'_>,
+) -> Result<()> {
+    // 1. Freeze one consistent snapshot + FactArchive + LwwQuery set and release
+    //    `Storage::with_store` BEFORE invoking Lean (Astra 63f39647).
+    let frozen = freeze_invocation(host)?;
+    let now_tai =
+        faculties::clock::point_now().context("read TAI clock for HostBytes Lean faculty")?;
+
+    let mut projected_blobs: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut queried_roles: BTreeSet<Id> = BTreeSet::new();
+    let mut staged_write_role: Option<Id> = None;
+    let mut staged_fragment = Fragment::empty();
+    let mut notes: Vec<String> = Vec::new();
+
+    // Pass workspace ID (16 bytes) as the invocation input payload.
+    let workspace_input: [u8; 16] = host.workspace_id().into();
+
+    let output_bytes = loaded
+        .call_host(entry_symbol, &workspace_input, |op, req| match op {
+            OP_LEAF_PATTERN_ESTIMATE => {
+                if req.len() != 16 + 1 + 3 * 33 {
+                    return Err(format!("bad estimate len {}", req.len()));
+                }
+                let role = read_id16(req, 0)?;
+                let slot = req[16];
+                let e_opt = read_opt_val32(req, 17)?;
+                let a_opt = read_opt_val32(req, 50)?;
+                let v_opt = read_opt_val32(req, 83)?;
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
+                let (e_t, a_t, v_t) = match slot {
+                    0 => (
+                        Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                        term_for_genid(a_opt, 1)?,
+                        term_for_r256(v_opt, 2),
+                    ),
+                    1 => (
+                        term_for_genid(e_opt, 1)?,
+                        Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                        term_for_r256(v_opt, 2),
+                    ),
+                    2 => (
+                        term_for_genid(e_opt, 1)?,
+                        term_for_genid(a_opt, 2)?,
+                        Term::Var(Variable::<inlineencodings::R256>::new(0)),
+                    ),
+                    _ => return Err(format!("bad slot {slot}")),
+                };
+                let est = view
+                    .facts
+                    .pattern(e_t, a_t, v_t)
+                    .estimate(0, &Binding::default())
+                    .unwrap_or(0) as u64;
+                Ok(est.to_le_bytes().to_vec())
+            }
+            OP_LEAF_PATTERN_PROPOSE => {
+                if req.len() < 16 + 1 + 4 {
+                    return Err("truncated propose".into());
+                }
+                let role = read_id16(req, 0)?;
+                let slot = req[16];
+                let k = read_u32_le(req, 17)?;
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
+                let mut off = 21;
+                let mut resp = Vec::new();
+                let frontier = Frontier::default();
+                for _ in 0..k {
+                    let e_opt = read_opt_val32(req, off)?;
+                    let a_opt = read_opt_val32(req, off + 33)?;
+                    let v_opt = read_opt_val32(req, off + 66)?;
+                    off += 99;
+                    let (e_t, a_t, v_t) = match slot {
+                        0 => (
+                            Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                            term_for_genid(a_opt, 1)?,
+                            term_for_r256(v_opt, 2),
+                        ),
+                        1 => (
+                            term_for_genid(e_opt, 1)?,
+                            Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                            term_for_r256(v_opt, 2),
+                        ),
+                        2 => (
+                            term_for_genid(e_opt, 1)?,
+                            term_for_genid(a_opt, 2)?,
+                            Term::Var(Variable::<inlineencodings::R256>::new(0)),
+                        ),
+                        _ => return Err(format!("bad slot {slot}")),
+                    };
+                    let mut buf = ProposalBuffer::new();
+                    view.facts
+                        .pattern(e_t, a_t, v_t)
+                        .propose(0, &frontier, &mut buf);
+                    let vals: Vec<[u8; 32]> = buf.live_values(0).copied().collect();
+                    resp.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+                    for raw in vals {
+                        if slot == 2 {
+                            projected_blobs.insert(raw);
+                        }
+                        resp.extend_from_slice(&raw);
+                    }
+                }
+                Ok(resp)
+            }
+            OP_LEAF_PATTERN_CONFIRM => {
+                if req.len() < 16 + 1 + 4 {
+                    return Err("truncated confirm".into());
+                }
+                let role = read_id16(req, 0)?;
+                let slot = req[16];
+                let n = read_u32_le(req, 17)?;
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
+                let mut off = 21;
+                let mut resp = Vec::with_capacity(n);
+                let frontier = Frontier::default();
+                for _ in 0..n {
+                    let e_opt = read_opt_val32(req, off)?;
+                    let a_opt = read_opt_val32(req, off + 33)?;
+                    let v_opt = read_opt_val32(req, off + 66)?;
+                    off += 99;
+                    let (cand, e_t, a_t, v_t) = match slot {
+                        0 => (
+                            e_opt.ok_or("confirm slot 0 unbound")?,
+                            Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                            term_for_genid(a_opt, 1)?,
+                            term_for_r256(v_opt, 2),
+                        ),
+                        1 => (
+                            a_opt.ok_or("confirm slot 1 unbound")?,
+                            term_for_genid(e_opt, 1)?,
+                            Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                            term_for_r256(v_opt, 2),
+                        ),
+                        2 => (
+                            v_opt.ok_or("confirm slot 2 unbound")?,
+                            term_for_genid(e_opt, 1)?,
+                            term_for_genid(a_opt, 2)?,
+                            Term::Var(Variable::<inlineencodings::R256>::new(0)),
+                        ),
+                        _ => return Err(format!("bad slot {slot}")),
+                    };
+                    let mut buf = ProposalBuffer::new();
+                    buf.open(0);
+                    buf.push(cand);
+                    let mut cands = buf.region(0);
+                    view.facts
+                        .pattern(e_t, a_t, v_t)
+                        .confirm(0, &frontier, &mut cands);
+                    let live = buf.count_live(0) > 0;
+                    if live && slot == 2 {
+                        projected_blobs.insert(cand);
+                    }
+                    resp.push(u8::from(live));
+                }
+                Ok(resp)
+            }
+            OP_LEAF_PATTERN_SATISFIED => {
+                if req.len() != 16 + 3 * 33 {
+                    return Err(format!("bad satisfied len {}", req.len()));
+                }
+                let role = read_id16(req, 0)?;
+                let e_opt = read_opt_val32(req, 16)?;
+                let a_opt = read_opt_val32(req, 49)?;
+                let v_opt = read_opt_val32(req, 82)?;
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
+                let ok = view
+                    .facts
+                    .pattern(
+                        term_for_genid(e_opt, 0)?,
+                        term_for_genid(a_opt, 1)?,
+                        term_for_r256(v_opt, 2),
+                    )
+                    .satisfied(&Binding::default());
+                if ok && let Some(v_raw) = v_opt {
+                    projected_blobs.insert(v_raw);
+                }
+                Ok(vec![u8::from(ok)])
+            }
+            OP_LEAF_LWW_ESTIMATE => {
+                if req.len() != 48 {
+                    return Err("bad lww estimate len".into());
+                }
+                let role = read_id16(req, 0)?;
+                let id_attr = read_id16(req, 16)?;
+                let ord_attr = read_id16(req, 32)?;
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
+                let est = match view.lww_registers.get(&(id_attr, ord_attr)) {
+                    Some(lww) => {
+                        let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
+                        c.estimate(0, &Binding::default()).unwrap_or(0) as u64
+                    }
+                    None => 0u64,
+                };
+                Ok(est.to_le_bytes().to_vec())
+            }
+            OP_LEAF_LWW_PROPOSE => {
+                if req.len() != 48 {
+                    return Err("bad lww propose len".into());
+                }
+                let role = read_id16(req, 0)?;
+                let id_attr = read_id16(req, 16)?;
+                let ord_attr = read_id16(req, 32)?;
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
+                let Some(lww) = view.lww_registers.get(&(id_attr, ord_attr)) else {
+                    return Ok(0u32.to_le_bytes().to_vec());
+                };
+                let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
+                let mut buf = ProposalBuffer::new();
+                c.propose(0, &Frontier::default(), &mut buf);
+                let vals: Vec<[u8; 32]> = buf.live_values(0).copied().collect();
+                let mut resp = Vec::with_capacity(4 + vals.len() * 32);
+                resp.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+                for raw in vals {
+                    resp.extend_from_slice(&raw);
+                }
+                Ok(resp)
+            }
+            OP_LEAF_LWW_CONFIRM => {
+                if req.len() < 52 {
+                    return Err("truncated lww confirm".into());
+                }
+                let role = read_id16(req, 0)?;
+                let id_attr = read_id16(req, 16)?;
+                let ord_attr = read_id16(req, 32)?;
+                let n = read_u32_le(req, 48)?;
+                if req.len() != 52 + n * 32 {
+                    return Err("bad lww confirm len".into());
+                }
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
+                let Some(lww) = view.lww_registers.get(&(id_attr, ord_attr)) else {
+                    return Ok(vec![0u8; n]);
+                };
+                let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
+                let mut buf = ProposalBuffer::new();
+                buf.open(0);
+                for i in 0..n {
+                    let raw: [u8; 32] = req[52 + i * 32..52 + (i + 1) * 32].try_into().unwrap();
+                    buf.push(raw);
+                }
+                {
+                    let mut cands = buf.region(0);
+                    c.confirm(0, &Frontier::default(), &mut cands);
+                }
+                let mut resp = Vec::with_capacity(n);
+                for i in 0..n {
+                    resp.push(u8::from(buf.is_live(i)));
+                }
+                Ok(resp)
+            }
+            OP_GET_BLOB => {
+                if req.len() != 32 {
+                    return Err("OP_GET_BLOB requires 32-byte handle".into());
+                }
+                let raw: [u8; 32] = req.try_into().unwrap();
+                let handle = Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(raw);
+                // RawBytes decoding is infallible. A miss in this invocation's
+                // fragment may only fall through to a fact-projected handle.
+                if !staged_fragment.blobs().is_empty() {
+                    let staged = staged_fragment.blobs_mut().snapshot().unwrap();
+                    if let Ok(bytes) = BlobStoreGet::get::<Bytes, _>(&staged, handle) {
+                        return Ok(bytes.to_vec());
+                    }
+                }
+                if !projected_blobs.contains(&raw) {
+                    return Err(format!(
+                        "blob {} was not projected from any admitted role view",
+                        hex::encode(raw)
+                    ));
+                }
+                let bytes: Bytes = BlobStoreGet::get(&frozen.snapshot, handle)
+                    .map_err(|e| format!("read blob {}: {e:?}", hex::encode(raw)))?;
+                Ok(bytes.to_vec())
+            }
+            OP_PUT_BLOB => {
+                let handle = staged_fragment.put::<blobencodings::RawBytes, _>(req.to_vec());
+                Ok(handle.raw.to_vec())
+            }
+            OP_STAGE_INTRINSIC => {
+                if req.len() < 20 {
+                    return Err("truncated OP_STAGE_INTRINSIC".into());
+                }
+                let role = read_id16(req, 0)?;
+                if !host.allowed_write_roles().contains(&role) {
+                    return Err(format!(
+                        "loaded faculty attempted to write undeclared write_role {:X} in workspace {:X}",
+                        role,
+                        host.workspace_id()
+                    ));
+                }
+                if let Some(prev) = staged_write_role
+                    && prev != role
+                {
+                    return Err(format!(
+                        "cannot commit to multiple destination roles ({prev:x} and {role:x}) in one invocation"
+                    ));
+                }
+                let count = read_u32_le(req, 16)?;
+                if req.len() != 20 + count * 48 {
+                    return Err(format!("bad OP_STAGE_INTRINSIC len {}", req.len()));
+                }
+                let mut rows = Vec::with_capacity(count);
+                for i in 0..count {
+                    let off = 20 + i * 48;
+                    let attr = read_id16(req, off)?;
+                    let val: [u8; 32] = req[off + 16..off + 48].try_into().unwrap();
+                    rows.push(IntrinsicEntityRow::new(attr, val));
+                }
+                let (derived_id, entity_facts) = build_intrinsic_entity(rows);
+                staged_fragment += Fragment::rooted(derived_id, entity_facts);
+                staged_write_role = Some(role);
+                let id_bytes: [u8; 16] = derived_id.into();
+                Ok(id_bytes.to_vec())
+            }
+            OP_STAGE_ROOTED => {
+                if req.len() < 36 {
+                    return Err("truncated OP_STAGE_ROOTED".into());
+                }
+                let role = read_id16(req, 0)?;
+                if !host.allowed_write_roles().contains(&role) {
+                    return Err(format!(
+                        "loaded faculty attempted to write undeclared write_role {:X} in workspace {:X}",
+                        role,
+                        host.workspace_id()
+                    ));
+                }
+                if let Some(prev) = staged_write_role
+                    && prev != role
+                {
+                    return Err(format!(
+                        "cannot commit to multiple destination roles ({prev:x} and {role:x}) in one invocation"
+                    ));
+                }
+                let entity_id = read_id16(req, 16)?;
+                let count = read_u32_le(req, 32)?;
+                if req.len() != 36 + count * 48 {
+                    return Err(format!("bad OP_STAGE_ROOTED len {}", req.len()));
+                }
+                let mut entity_facts = TribleSet::new();
+                for i in 0..count {
+                    let off = 36 + i * 48;
+                    let attr = read_id16(req, off)?;
+                    let val: [u8; 32] = req[off + 16..off + 48].try_into().unwrap();
+                    let inline = Inline::<inlineencodings::R256>::new(val);
+                    entity_facts.insert(&Trible::force(&entity_id, &attr, &inline));
+                }
+                staged_fragment += Fragment::rooted(entity_id, entity_facts);
+                staged_write_role = Some(role);
+                Ok(Vec::new())
+            }
+            OP_NOW_TAI => Ok(now_tai.raw.to_vec()),
+            OP_FRESH_ID => {
+                let id_bytes: [u8; 16] = genid().id.into();
+                Ok(id_bytes.to_vec())
+            }
+            OP_ROLE_PRESENT => {
+                if req.len() != 16 {
+                    return Err("OP_ROLE_PRESENT requires 16-byte role".into());
+                }
+                let role = read_id16(req, 0)?;
+                Ok(vec![u8::from(frozen.roles.contains_key(&role))])
+            }
+            OP_ARG_GET => {
+                let key = std::str::from_utf8(req)
+                    .map_err(|_| "OP_ARG_GET key must be valid UTF-8".to_owned())?;
+                encode_mcp_arg(args_map.get(key))
+            }
+            OP_EMIT_NOTE => {
+                let note = std::str::from_utf8(req)
+                    .map_err(|_| "OP_EMIT_NOTE payload must be valid UTF-8".to_owned())?;
+                notes.push(note.to_owned());
+                Ok(Vec::new())
+            }
+            OP_ARG_KEYS => {
+                let mut out = Vec::new();
+                out.extend_from_slice(&(args_map.len() as u32).to_le_bytes());
+                for k in args_map.keys() {
+                    out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                    out.extend_from_slice(k.as_bytes());
+                }
+                Ok(out)
+            }
+            OP_ROLE_COLLECTION => {
+                if req.len() != 16 {
+                    return Err("OP_ROLE_COLLECTION requires 16-byte role".into());
+                }
+                let role = read_id16(req, 0)?;
+                match frozen.roles.get(&role) {
+                    Some(view) => Ok(view.collection_handle.to_vec()),
+                    None => Ok(Vec::new()),
+                }
+            }
+            OP_ARG_KEYS_PATH => {
+                let segments = decode_arg_path(req)?;
+                match walk_arg_object(args_map, &segments)? {
+                    None => Ok(vec![0u8]),
+                    Some(map) => {
+                        let mut out = Vec::new();
+                        out.push(1u8);
+                        out.extend_from_slice(&(map.len() as u32).to_le_bytes());
+                        for k in map.keys() {
+                            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                            out.extend_from_slice(k.as_bytes());
+                        }
+                        Ok(out)
+                    }
+                }
+            }
+            OP_ARG_GET_PATH => {
+                let segments = decode_arg_path(req)?;
+                let Some((&last, prefix)) = segments.split_last() else {
+                    return Err("OP_ARG_GET_PATH requires at least one path segment".to_owned());
+                };
+                match walk_arg_object(args_map, prefix)? {
+                    None => Ok(vec![0u8]),
+                    Some(map) => encode_mcp_arg(map.get(last)),
+                }
+            }
+            other => Err(format!("unknown ABI v2 host op {other}")),
+        })
+        .map_err(|error| anyhow!("{error}"))?;
+
+    let rendered = String::from_utf8(output_bytes)
+        .context("HostBytes Lean faculty returned non-UTF-8 output")?;
+
+    // Surface unread-foundation lag notes strictly for roles actually queried by this call.
+    for role in queried_roles {
+        if let Some(view) = frozen.roles.get(&role)
+            && let Some(note) = unread_foundations_note(&format!("role {role:X}"), &view.unread)
+        {
+            notes.push(note);
+        }
+    }
+
+    // 3. Publish staged writes atomically ONLY after Lean returns Ok.
+    if let Some(role) = staged_write_role {
+        host.commit_role_fragment(role, staged_fragment)?;
+    }
+    if !notes.is_empty() {
+        out.notes(&notes)?;
+    }
+    if !rendered.is_empty() {
+        out.text(rendered)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use faculties::storage::Storage;
+    use triblespace::core::blob::encodings::succinctarchive::{
+        Rank9AcceleratedSuccinctArchiveBlob, SuccinctArchiveBlob,
+    };
+    use triblespace::core::budget::{Budget, Progress};
+    use triblespace::core::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
+    use triblespace::core::collection::{CanonicalAttachment, CollectionStoreExt, private_policy};
+    use triblespace::core::repo::StorageFlush;
+
+    use super::*;
+
+    #[test]
+    fn freeze_invocation_visibility_is_monotonic_across_zero_partial_and_full_rank9_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::paths::Layout::new(dir.path().join("data"));
+        std::fs::create_dir_all(&layout.dir).unwrap();
+        let _signer = crate::init::prepare(&layout.bootstrap()).unwrap();
+
+        let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+        let role = genid().id;
+        let col = storage
+            .with_store(|store, signer, _| {
+                let col = store
+                    .collection(
+                        "monotonic-visibility",
+                        private_policy(signer.verifying_key()),
+                    )
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store
+                    .commit(
+                        col,
+                        signer,
+                        entity! { triblespace::core::metadata::description: "row-one" },
+                    )
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store
+                    .commit(
+                        col,
+                        signer,
+                        entity! { triblespace::core::metadata::description: "row-two" },
+                    )
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(col)
+            })
+            .unwrap();
+
+        let mut routes = BTreeMap::new();
+        routes.insert(role, col.handle());
+        let host = ScopedWorkspaceHost {
+            workspace_id: genid().id,
+            allowed_roles: BTreeSet::from([role]),
+            allowed_write_roles: BTreeSet::new(),
+            scoped_storage: storage.clone().with_collections(routes),
+        };
+
+        let count_visible = || -> (usize, usize) {
+            let frozen = freeze_invocation(&host).unwrap();
+            let view = &frozen.roles[&role];
+            let desc_inline: Inline<inlineencodings::GenId> =
+                triblespace::core::metadata::description.id().to_inline();
+            let a = Term::Const(desc_inline);
+            let mut buf = ProposalBuffer::new();
+            view.facts
+                .pattern(
+                    Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                    a,
+                    Term::Var(Variable::<inlineencodings::R256>::new(1)),
+                )
+                .propose(0, &Frontier::default(), &mut buf);
+            (buf.live_values(0).count(), view.unread.len())
+        };
+
+        // 0/2: no stored Rank9 index yet -> 0 visible facts, 2 unread foundations (and freeze_invocation attaches nothing).
+        assert_eq!(count_visible(), (0, 2));
+
+        // Attach Succinct + Rank9 and advance exactly 1/2 foundation.
+        let (succinct, rank9) = storage
+            .with_store(|store, signer, runtime| {
+                let succinct = store
+                    .attach(col, simple_to_succinct())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let rank9 = store
+                    .attach(col, raw_to_rank9(succinct))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let zero = Budget::Time(Duration::ZERO);
+                let (_, s_prog) = runtime
+                    .block_on(store.ensure_attached_limited_with::<CanonicalAttachment<SuccinctArchiveBlob>>(
+                        succinct, signer, zero,
+                    ))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                assert_eq!(s_prog, Progress::Partial);
+                let (_, r_prog) = runtime
+                    .block_on(store.ensure_attached_limited_with::<CanonicalAttachment<Rank9AcceleratedSuccinctArchiveBlob>>(
+                        rank9, signer, zero,
+                    ))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                // Rank9 sees only the 1/2 Succinct attachment built so far, so its step completes
+                // at 1/2 source coverage.
+                assert_eq!(r_prog, Progress::Complete);
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok((succinct, rank9))
+            })
+            .unwrap();
+        assert_eq!(count_visible(), (1, 1));
+
+        // Advance the remaining 2/2 foundation -> 2 visible facts (monotonic 0 -> 1 -> 2).
+        storage
+            .with_store(|store, signer, runtime| {
+                let zero = Budget::Time(Duration::ZERO);
+                let (_, s_prog) = runtime
+                    .block_on(store.ensure_attached_limited_with::<CanonicalAttachment<SuccinctArchiveBlob>>(
+                        succinct, signer, zero,
+                    ))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                assert_eq!(s_prog, Progress::Complete);
+                let (_, r_prog) = runtime
+                    .block_on(store.ensure_attached_limited_with::<CanonicalAttachment<Rank9AcceleratedSuccinctArchiveBlob>>(
+                        rank9, signer, zero,
+                    ))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                assert_eq!(r_prog, Progress::Complete);
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count_visible(), (2, 0));
+    }
+}

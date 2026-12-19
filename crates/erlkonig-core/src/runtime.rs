@@ -57,7 +57,7 @@ pub fn run_zooid_command(args: &[std::ffi::OsString]) -> Result<()> {
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
 mod wemm_upkeep;
-pub use wemm_upkeep::WemmUpkeepConfig;
+pub use wemm_upkeep::{DEFAULT_VOICE_YIELD_QUIET, WemmUpkeepConfig};
 mod discord_live;
 pub use discord_live::{DiscordLiveConfig, run_command as run_discord_live_command};
 mod shared_pile;
@@ -87,6 +87,8 @@ pub struct Runtime {
     node: SharedNode,
     shared_pile: Option<shared_pile::SharedPile>,
     shared_storage: faculties::storage::Storage,
+    #[cfg(feature = "wemm")]
+    wemm_storage: Option<faculties::storage::Storage>,
     hosted_mcp: Arc<hosted_mcp::HostedMcpAuthority>,
     delivery: Arc<delivery_authority::NodeDeliveryAuthority>,
     stop: watch::Sender<bool>,
@@ -356,9 +358,11 @@ impl Runtime {
                 shared_pile.clone(),
                 writer.host(),
             );
+            let tool_list_changes = faculties::mcp::notifications::ToolListChanges::new();
             let mut hosted_mcp = hosted_mcp::HostedMcpAuthority::new(
                 layout.dir.join("hosted-mcp"),
-            );
+            )
+            .with_tool_list_changes(tool_list_changes.clone());
             if let Some(gate) = control.tool_gate() {
                 hosted_mcp = hosted_mcp.with_tool_gate(gate);
             }
@@ -371,6 +375,7 @@ impl Runtime {
             );
             config = config
                 .with_delivery(channel.clone())
+                .with_tool_list_changes(tool_list_changes.clone())
                 .with_scoped_auth(hosted_mcp.clone());
             config.body_timeout = Duration::from_secs(5);
             let endpoint = http::Endpoint::bind(config)
@@ -400,6 +405,7 @@ impl Runtime {
                 parented,
                 shared_storage,
                 hosted_mcp,
+                tool_list_changes,
                 authority,
                 channel,
                 endpoint,
@@ -413,6 +419,7 @@ impl Runtime {
             parented,
             shared_storage,
             hosted_mcp,
+            tool_list_changes,
             authority,
             channel,
             endpoint,
@@ -432,24 +439,50 @@ impl Runtime {
             }
         };
         #[cfg(feature = "wemm")]
-        let prepared_wemm = match control.wemm_upkeep() {
-            Some(config) => match wemm_upkeep::PreparedWemmUpkeep::prepare(&binding.pile, &config) {
-                Ok(prepared) => Some(prepared),
-                Err(error) => {
-                    let closed = node
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                        .map_or(Ok(()), NodeStore::close);
-                    let shared_closed = shared_storage.close();
-                    drop((authority, channel, hosted_mcp, endpoint));
-                    let pile_closed = shared_pile.close().context("close node pile");
-                    let error = crate::node_store::with_close_error(error, closed);
-                    let error = crate::node_store::with_close_error(error, shared_closed);
-                    return Err(crate::node_store::with_close_error(error, pile_closed));
+        let (wemm_storage, prepared_wemm) = match control.wemm_upkeep() {
+            Some(config) => {
+                let wemm_key = match binding.storage_key() {
+                    Ok(key) => key,
+                    Err(error) => {
+                        let closed = node
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .map_or(Ok(()), NodeStore::close);
+                        let shared_closed = shared_storage.close();
+                        drop((authority, channel, hosted_mcp, endpoint));
+                        let pile_closed = shared_pile.close().context("close node pile");
+                        let error = crate::node_store::with_close_error(error, closed);
+                        let error = crate::node_store::with_close_error(error, shared_closed);
+                        return Err(crate::node_store::with_close_error(error, pile_closed));
+                    }
+                };
+                let wemm_storage = faculties::storage::Storage::shared_from_pile(
+                    binding.pile.clone(),
+                    Some(wemm_key),
+                    shared_pile.clone(),
+                    writer.host(),
+                );
+                match wemm_upkeep::PreparedWemmUpkeep::prepare(wemm_storage.clone(), &config) {
+                    Ok(prepared) => (Some(wemm_storage), Some(prepared)),
+                    Err(error) => {
+                        let closed = node
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .map_or(Ok(()), NodeStore::close);
+                        let wemm_closed = wemm_storage.close();
+                        let shared_closed = shared_storage.close();
+                        drop((authority, channel, hosted_mcp, endpoint));
+                        let pile_closed = shared_pile.close().context("close node pile");
+                        let error = crate::node_store::with_close_error(error, closed);
+                        let error = crate::node_store::with_close_error(error, wemm_closed);
+                        let error = crate::node_store::with_close_error(error, shared_closed);
+                        return Err(crate::node_store::with_close_error(error, pile_closed));
+                    }
                 }
-            },
-            None => None,
+            }
+            None => (None, None),
         };
         #[cfg(not(feature = "wemm"))]
         if control.wemm_upkeep().is_some() {
@@ -480,10 +513,17 @@ impl Runtime {
                         .unwrap_or_else(|e| e.into_inner())
                         .take()
                         .map_or(Ok(()), NodeStore::close);
+                    #[cfg(feature = "wemm")]
+                    let wemm_closed = {
+                        drop(prepared_wemm);
+                        wemm_storage.map_or(Ok(()), |storage| storage.close())
+                    };
                     let shared_closed = shared_storage.close();
                     drop((authority, channel, hosted_mcp, endpoint));
                     let pile_closed = shared_pile.close().context("close node pile");
                     let error = crate::node_store::with_close_error(error, closed);
+                    #[cfg(feature = "wemm")]
+                    let error = crate::node_store::with_close_error(error, wemm_closed);
                     let error = crate::node_store::with_close_error(error, shared_closed);
                     return Err(crate::node_store::with_close_error(error, pile_closed));
                 }
@@ -508,6 +548,8 @@ impl Runtime {
             node,
             shared_pile: Some(shared_pile),
             shared_storage: shared_storage.clone(),
+            #[cfg(feature = "wemm")]
+            wemm_storage,
             hosted_mcp: hosted_mcp.clone(),
             delivery: authority.clone(),
             stop,
@@ -524,11 +566,25 @@ impl Runtime {
             lock: Some(lock),
             startup_notice: control.notice(),
         };
+        let (prepared_discord_live, voice_activity) = match prepared_discord_live {
+            Some((discord_cfg, initial_live)) => {
+                let activity = Arc::new(faculties::discord::live::VoiceActivity::new());
+                (
+                    Some((discord_cfg, initial_live.with_voice_activity(Arc::clone(&activity)))),
+                    Some(activity),
+                )
+            }
+            None => (None, None),
+        };
+        #[cfg(not(feature = "wemm"))]
+        let _ = &voice_activity;
         #[cfg(feature = "wemm")]
         if let Some(prepared_wemm) = prepared_wemm {
             let wemm_stop = app.stop.subscribe();
-            app.workers
-                .push(prepared_wemm.start(shared_storage.clone(), wemm_stop)?);
+            app.workers.push(prepared_wemm.start(
+                voice_activity,
+                wemm_stop,
+            )?);
         }
         let profile_dir = provisioned.then(|| layout.dir.clone());
         let profile_signer = app.binding.signer;
@@ -551,13 +607,26 @@ impl Runtime {
         let hosted_mcp_url = mcp_url.clone();
         let hosted_storage = shared_storage.clone();
         let hosted_authority = hosted_mcp.clone();
+        let lean_cache_dir = layout.dir.join("lean-faculty-cache");
+        let mcp_tool_changes = tool_list_changes;
         app.workers.push(
             thread::Builder::new()
                 .name("erlkonig-faculties".into())
                 .spawn(move || {
                     let result = (|| {
-                        let config = ConfigMcp::new(binding.clone(), node.clone(), mcp_url, port, services);
+                        let config = ConfigMcp::new(binding.clone(), node.clone(), mcp_url, port, services)
+                            .with_tool_list_changes(mcp_tool_changes.clone());
                         let node_dispatch = node.clone();
+                        let node_trust = node.clone();
+                        let lean_runtime = Arc::new(
+                            crate::loaded_faculty::LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(
+                                Arc::new(move || {
+                                    with_node(&node_trust, NodeStore::config)?
+                                        .trusted_faculty_collections()
+                                }),
+                            )
+                            .with_local_cache_dir(lean_cache_dir),
+                        );
                         let mut dispatch = WorkspaceDispatch::with_shared_storage(
                             binding.clone(),
                             hosted_storage.clone(),
@@ -565,13 +634,16 @@ impl Runtime {
                         )?
                         .with_secret_entry(secret_entry)
                         .with_protected_access(protected_access)
-                        .with_local_import(local_import);
+                        .with_local_import(local_import)
+                        .with_loaded_faculty_runtime(lean_runtime.clone())
+                        .with_tool_list_changes(mcp_tool_changes);
                         let mut hosted = hosted_mcp::HostedDispatch::new(
                             binding,
                             hosted_storage,
                             hosted_authority,
                             move || with_node(&node, NodeStore::config),
-                        );
+                        )
+                        .with_loaded_faculty_runtime(lean_runtime);
                         let immune = tool_gate.as_ref().map(|gate| ImmuneMcp::new(gate.clone()));
                         if let Some(gate) = tool_gate {
                             dispatch = dispatch.with_tool_gate(gate.clone());
@@ -752,6 +824,20 @@ impl Runtime {
         })
     }
 
+    pub fn set_trusted_faculty_collection(
+        &self,
+        expected: &ConfigView,
+        collection: triblespace::core::collection::CollectionHandle,
+        trusted: bool,
+    ) -> Result<Id> {
+        if *self.stop.borrow() {
+            bail!("application is shutting down");
+        }
+        with_node(&self.node, |node| {
+            node.set_trusted_faculty_collection(expected, collection, trusted)
+        })
+    }
+
     pub fn create_workspace(&self, expected: &ConfigView, label: &str) -> Result<Id> {
         if *self.stop.borrow() {
             bail!("application is shutting down");
@@ -903,6 +989,12 @@ impl Runtime {
             }
         }
         self.hosted_mcp.revoke_all();
+        #[cfg(feature = "wemm")]
+        if let Some(wemm_storage) = self.wemm_storage.take() {
+            if let Err(e) = wemm_storage.close() {
+                failures.push(format!("close WeMM storage: {e:#}"));
+            }
+        }
         if let Err(e) = self.shared_storage.close() {
             failures.push(format!("close shared storage: {e:#}"));
         }
@@ -2410,6 +2502,8 @@ mod tests {
             ).unwrap()),
             shared_pile: None,
             shared_storage, hosted_mcp,
+            #[cfg(feature = "wemm")]
+            wemm_storage: None,
             binding, status, activity: ActiveWork::default(), node: node.clone(), stop, services,
             #[cfg(feature = "embedded-drive")]
             resident_stops: Default::default(),

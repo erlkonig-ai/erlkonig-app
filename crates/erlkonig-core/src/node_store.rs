@@ -6,6 +6,7 @@
 //! cache or an inventory of other piles. Nothing here discovers, opens, creates
 //! or takes ownership of a second pile or identity.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -279,6 +280,55 @@ impl ConfigView {
             );
         }
         Ok(first.clone())
+    }
+
+    /// Exact collection handles explicitly trusted by this host (in its private
+    /// `config` collection) to authorize native loaded-faculty execution, plus
+    /// any handles whose maximal trust observations conflict (excluded from
+    /// `trusted`, i.e. fail closed, while remaining visible for inspection).
+    pub fn trusted_faculty_collection_status(
+        &self,
+    ) -> Result<(
+        std::collections::BTreeSet<CollectionHandle>,
+        std::collections::BTreeSet<CollectionHandle>,
+    )> {
+        let facts = self.facts()?;
+        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+        let mut by_handle: BTreeMap<CollectionHandle, Vec<bool>> = BTreeMap::new();
+        for (_state, handle, enrolled) in find!(
+            (state: Id, handle: CollectionHandle, enrolled: bool),
+            and!(
+                pattern!(&facts, [{ ?state @
+                    metadata::tag: attrs::TRUSTED_FACULTY_COLLECTION,
+                    attrs::trusted_faculty_collection: ?handle,
+                    attrs::enrolled: ?enrolled,
+                }]),
+                maximal(state, &order),
+            )
+        ) {
+            by_handle.entry(handle).or_default().push(enrolled);
+        }
+        let mut trusted = std::collections::BTreeSet::new();
+        let mut conflicted = std::collections::BTreeSet::new();
+        for (handle, flags) in by_handle {
+            let has_true = flags.iter().any(|flag| *flag);
+            let has_false = flags.iter().any(|flag| !*flag);
+            if has_true && has_false {
+                conflicted.insert(handle);
+            } else if has_true {
+                trusted.insert(handle);
+            }
+        }
+        Ok((trusted, conflicted))
+    }
+
+    /// Exact collection handles explicitly trusted by this host (in its private
+    /// `config` collection) to authorize native loaded-faculty execution.
+    /// Conflicting maximal heads for one handle fail closed (excluded).
+    pub fn trusted_faculty_collections(
+        &self,
+    ) -> Result<std::collections::BTreeSet<CollectionHandle>> {
+        Ok(self.trusted_faculty_collection_status()?.0)
     }
 
     /// Exact current revision IDs, never a global or per-session selection.
@@ -616,6 +666,44 @@ impl NodeStore {
         Ok(id)
     }
 
+    /// Explicitly trust or revoke one collection handle in this host's private
+    /// `config` collection for authorizing native loaded-faculty execution.
+    pub fn set_trusted_faculty_collection(
+        &mut self,
+        expected: &ConfigView,
+        collection: CollectionHandle,
+        trusted: bool,
+    ) -> Result<Id> {
+        if self.config_changed(expected)? {
+            bail!("node configuration changed since this edit was opened; reload before saving");
+        }
+        let facts = expected.facts()?;
+        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+        let previous: Vec<Id> = find!(
+            state: Id,
+            and!(
+                pattern!(&facts, [{ ?state @
+                    metadata::tag: attrs::TRUSTED_FACULTY_COLLECTION,
+                    attrs::trusted_faculty_collection: collection,
+                }]),
+                maximal(state, &order),
+            )
+        )
+        .collect();
+        let fragment = entity! {
+            metadata::tag: attrs::TRUSTED_FACULTY_COLLECTION,
+            attrs::trusted_faculty_collection: collection,
+            attrs::enrolled: trusted,
+            metadata::supersedes*: previous,
+        };
+        let id = fragment
+            .root()
+            .expect("trusted faculty collection entity has a root");
+        self.writer.commit(&mut self.pile, self.config, fragment)?;
+        self.pile.flush()?;
+        Ok(id)
+    }
+
     /// Save only after explicit UI action. The exact binding and routes are
     /// facts in this revision; no managed-pile settings are changed here.
     /// Create a usable private bundle only on Save. All descriptors are built
@@ -794,10 +882,7 @@ impl NodeStore {
         workspace: &mut Workspace,
         name: &str,
     ) -> Result<triblespace::core::repo::memoryrepo::MemoryStore> {
-        let (role, name) = crate::workspace::roles()
-            .into_iter()
-            .find(|(_, label)| *label == name)
-            .context("unknown faculty role; use config_list_collections")?;
+        let (role, name) = crate::workspace::parse_role(name)?;
         if workspace.routes.contains_key(&role) {
             bail!("workspace already has a {name} route; inspect the current binding");
         }

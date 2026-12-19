@@ -23,12 +23,27 @@ struct Measurements {
     hold_first: std::sync::atomic::AtomicBool,
     preparing: std::sync::atomic::AtomicBool,
     opening: Mutex<Vec<drive::world::Event>>,
+    wake_visual_impressions: Mutex<Vec<(usize, Vec<Vec<u8>>)>>,
 }
 #[derive(Clone)]
-struct Model(Arc<Measurements>, usize);
+struct Model(
+    Arc<Measurements>,
+    usize,
+    Option<(drive::context::ModelBudget, usize)>,
+    Option<Id>,
+);
 impl Model {
     fn new(slots: usize) -> Self {
-        Self(Arc::default(), slots)
+        Self(Arc::default(), slots, None, None)
+    }
+    fn with_visual_memory(
+        mut self,
+        budget: (drive::context::ModelBudget, usize),
+        visual_root: Option<Id>,
+    ) -> Self {
+        self.2 = Some(budget);
+        self.3 = visual_root;
+        self
     }
 }
 impl ResidentModel for Model {
@@ -42,7 +57,10 @@ impl ResidentModel for Model {
         format!("Test window for {name}")
     }
     fn memory_budget(&self) -> Option<(drive::context::ModelBudget, usize)> {
-        None
+        self.2
+    }
+    fn visual_impression_model_root(&self) -> Option<Id> {
+        self.3
     }
     fn folds(&self) -> bool {
         false
@@ -64,8 +82,30 @@ impl ResidentSessions for Model {
             .position(|name| *name == native.persona())
             .unwrap();
         let tail = native.resumes();
+        let wake_events = prepared.wake_events(0);
+        let visual_impressions: Vec<Vec<u8>> = wake_events
+            .iter()
+            .filter_map(|ev| match &ev.payload {
+                drive::world::Payload::Result { content, .. } => Some(content.parts()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                drive::content::ContentPart::Image { bytes, mime_type }
+                    if drive::content::is_nvfp4_visual_impression_mime(mime_type.as_str()) =>
+                {
+                    Some(bytes.to_vec())
+                }
+                _ => None,
+            })
+            .collect();
+        self.0
+            .wake_visual_impressions
+            .lock()
+            .unwrap()
+            .push((index, visual_impressions));
         if index == 0 && self.0.hold_first.load(Ordering::Acquire) {
-            *self.0.opening.lock().unwrap() = prepared.wake_events(0);
+            *self.0.opening.lock().unwrap() = wake_events;
             self.0.preparing.store(true, Ordering::Release);
             tokio::runtime::Builder::new_current_thread()
                 .build()?
@@ -623,4 +663,66 @@ fn occupied_model_slot_is_not_provision_loss_and_edit_drains_embedded_resident()
     assert!(runtime.status().zooid_placement_provision_lost);
     runtime.finish()?;
     checker.storage().close()
+}
+
+#[test]
+fn embedded_resident_loads_visual_impression_for_matching_model_root() -> Result<()> {
+    let model_a = genid().id;
+    let model_other = genid().id;
+    let payload_bytes = vec![0x5Au8; 2 * 1296];
+    let budget = (drive::context::ModelBudget::for_window(16_384), 8_192);
+
+    // 1) Matching visual_impression_model_root receives the attached NVFP4 impression bytes.
+    {
+        let temp = tempfile::tempdir()?;
+        let model = Model::new(1).with_visual_memory(budget, Some(model_a));
+        let (fixture, publisher) = declared(&temp, &model, &[NAMES[0]])?;
+        let mem = faculties::memory::Memory::with_storage(publisher.storage().clone());
+        let created = mem.create_by("seen on the wooden desk", None, &[], None)?;
+        mem.attach_visual_impression(
+            created.id,
+            model_a,
+            &payload_bytes,
+            None,
+            "nvfp4-hybrid-allvis-v1",
+            faculties::memory::VisualImpressionOrigin::Live,
+        )?;
+        let mut runtime = fixture.start()?;
+        wait(&runtime, || {
+            !model.0.wake_visual_impressions.lock().unwrap().is_empty()
+        });
+        let seen = model.0.wake_visual_impressions.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, vec![payload_bytes.clone()]);
+        runtime.finish()?;
+        publisher.storage().close()?;
+    }
+
+    // 2) Mismatched visual_impression_model_root receives zero impressions cleanly.
+    {
+        let temp = tempfile::tempdir()?;
+        let model = Model::new(1).with_visual_memory(budget, Some(model_other));
+        let (fixture, publisher) = declared(&temp, &model, &[NAMES[0]])?;
+        let mem = faculties::memory::Memory::with_storage(publisher.storage().clone());
+        let created = mem.create_by("seen on the wooden desk", None, &[], None)?;
+        mem.attach_visual_impression(
+            created.id,
+            model_a,
+            &payload_bytes,
+            None,
+            "nvfp4-hybrid-allvis-v1",
+            faculties::memory::VisualImpressionOrigin::Live,
+        )?;
+        let mut runtime = fixture.start()?;
+        wait(&runtime, || {
+            !model.0.wake_visual_impressions.lock().unwrap().is_empty()
+        });
+        let seen = model.0.wake_visual_impressions.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].1.is_empty());
+        runtime.finish()?;
+        publisher.storage().close()?;
+    }
+
+    Ok(())
 }

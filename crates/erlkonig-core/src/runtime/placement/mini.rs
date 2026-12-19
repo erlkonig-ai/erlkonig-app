@@ -142,6 +142,9 @@ impl ResidentModel for Mini {
             self.provision.memory_chars,
         ))
     }
+    fn visual_impression_model_root(&self) -> Option<Id> {
+        self.options.vision.then_some(self.options.root)
+    }
     fn folds(&self) -> bool {
         false
     }
@@ -457,5 +460,54 @@ mod tests {
         assert!(overflow.contains("initial prompt plus floor exceeds operator price"));
         assert!(overflow.contains("total=overflow"));
         assert!(overflow.contains("limit=851968"));
+    }
+
+    #[test]
+    fn mini_visual_impression_model_root_follows_vision_flag() {
+        let root = triblespace::prelude::genid().id;
+        let base = serde_json::json!({
+            "workspace": "0123456789abcdef0123456789abcdef",
+            "model_spec": "0123456789abcdef0123456789abcdef",
+            "model_pile": "/tmp/model.pile",
+            "model_collection": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "model_root": format!("{root:x}"),
+            "system_prompt": "hello",
+            "context_window_tokens": 1024,
+            "memory_chars": 256,
+            "initial_token_price_limit": 1024,
+            "required_available_bytes": 1,
+            "resource_policy": {
+                "evidence": "unit",
+                "bind_host_bytes": 1,
+                "bind_charged_bytes": 1,
+                "reserve_host_bytes": 1,
+                "reserve_charged_bytes": 1,
+                "reclaim_credit_cap_bytes": 0,
+                "full_stall_avg10_limit_percent": 10,
+                "host_full_stall_avg10_limit_percent": 10
+            },
+            "max_sessions": 2,
+            "total_context_tokens": 2048,
+            "resident_kv_tokens": 256,
+            "tensor_pool_bytes": 1024
+        });
+        let make_mini = |vision: bool| {
+            let mut v = base.clone();
+            v["vision"] = vision.into();
+            let p: Provision = serde_json::from_value(v).unwrap();
+            Mini {
+                spec: Id::from_hex(&p.model_spec).unwrap(),
+                options: ModelOptions {
+                    path: p.model_pile.clone(),
+                    root,
+                    collection: p.model_collection.clone(),
+                    vision: p.vision,
+                    global_kv_format: p.global_kv_format.into(),
+                },
+                provision: Arc::new(p),
+            }
+        };
+        assert_eq!(make_mini(false).visual_impression_model_root(), None);
+        assert_eq!(make_mini(true).visual_impression_model_root(), Some(root));
     }
 }

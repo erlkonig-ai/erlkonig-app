@@ -97,6 +97,11 @@ const TOOLS: &[Tool] = &[
         description: "Save the complete typed port and maintenance settings after config_inspect. Explicitly supersedes observed settings forks; never guesses a winner. Native collection selection and participant discovery are independent; no peer bootstrap setting exists. Maintenance changes apply while running; a changed MCP port takes effect after restarting Erlkonig and refreshing client integration. Port 0 requests an ephemeral local port. No keys, tokens, arbitrary paths or collection capabilities are accepted.",
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"mcp_port":{"type":"integer","minimum":0,"maximum":65535},"maintenance_enabled":{"type":"boolean"}},"required":["observation","mcp_port","maintenance_enabled"],"additionalProperties":false}"#,
     },
+    Tool {
+        name: "config_set_trusted_faculty_collection",
+        description: "Explicitly trust or revoke one exact collection root in this node's private config to authorize native loaded-faculty execution on this host. Requires the latest config_inspect observation. When trusted=true, verifies that the exact collection descriptor is locally resident and READ-admitted to this node. When trusted=false, revokes immediately even if the descriptor is absent or conflicted, superseding all maximal trust heads for that root. Loaded handlers check host trust on every call, so granting or revoking takes effect live without restarting Erlkonig. Grants no sharing or collection admission.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"root":{"type":"string"},"trusted":{"type":"boolean"}},"required":["observation","root","trusted"],"additionalProperties":false}"#,
+    },
 ];
 
 pub(crate) struct ConfigMcp {
@@ -105,6 +110,7 @@ pub(crate) struct ConfigMcp {
     mcp_url: String,
     startup_port: u16,
     services: ServiceControl,
+    tool_list_changes: Option<faculties::mcp::notifications::ToolListChanges>,
 }
 
 impl ConfigMcp {
@@ -121,7 +127,16 @@ impl ConfigMcp {
             mcp_url,
             startup_port,
             services,
+            tool_list_changes: None,
         }
+    }
+
+    pub(crate) fn with_tool_list_changes(
+        mut self,
+        changes: faculties::mcp::notifications::ToolListChanges,
+    ) -> Self {
+        self.tool_list_changes = Some(changes);
+        self
     }
 }
 
@@ -200,6 +215,14 @@ struct Settings {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TrustedFacultyCollection {
+    observation: String,
+    root: String,
+    trusted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Share {
     observation: String,
     workspace: String,
@@ -274,14 +297,9 @@ fn routes(discovery: &Discovery, values: Vec<Route>) -> Result<BTreeMap<Id, Coll
     if values.is_empty() {
         bail!("choose at least one collection role");
     }
-    let known = workspace::roles();
     let mut routes = BTreeMap::new();
     for value in values {
-        let role = known
-            .iter()
-            .find(|(_, name)| *name == value.role)
-            .map(|(role, _)| *role)
-            .context("unknown faculty role; use config_list_collections")?;
+        let (role, _) = workspace::parse_role(&value.role)?;
         let root = parse_handle(&value.root)?;
         discovery.select(role, root)?;
         if routes.insert(role, root).is_some() {
@@ -379,11 +397,22 @@ impl ConfigMcp {
                     Ok(value) => (settings_json(&value), None),
                     Err(error) => (Value::Null, Some(error.to_string())),
                 };
+                let (trusted_faculties, conflicted_faculties) =
+                    view.trusted_faculty_collection_status()?;
+                let format_roots = |roots: &BTreeSet<CollectionHandle>| {
+                    roots
+                        .iter()
+                        .map(|root| format!("blake3:{}", hex::encode(root.raw)))
+                        .collect::<Vec<_>>()
+                };
                 let status = self.services.status.lock().unwrap_or_else(|e| e.into_inner());
                 // The active identity: H on a switched node. The retained
                 // key appears only as its placement name.
                 let mut inspected = json!({"node_id":node.writer.node_id(), "observation":view.observation()?,
-                    "health_reporting":health_reporting, "sync_telemetry":sync_telemetry, "settings":settings, "settings_problem":problem, "settings_revisions":revisions,
+                    "health_reporting":health_reporting, "sync_telemetry":sync_telemetry,
+                    "trusted_faculty_collections":format_roots(&trusted_faculties),
+                    "trusted_faculty_collection_conflicts":format_roots(&conflicted_faculties),
+                    "settings":settings, "settings_problem":problem, "settings_revisions":revisions,
                     "mcp_url":self.mcp_url,
                     // Raw session errors can include paths or capability handles.
                     // Keep their details in the local UI, not MCP inspection.
@@ -720,9 +749,53 @@ impl ConfigMcp {
                     "mcp_url":self.mcp_url, "port_restart_required":value.mcp_port != self.startup_port,
                     "port_activation":"The running endpoint is unchanged. MCP port changes require app restart; the app then reinstalls installed plugins for the new port, and the client must be reloaded. An old-port profile cannot reconnect. Cowork requires a refreshed archive."})
             }
+            "config_set_trusted_faculty_collection" => {
+                let args: TrustedFacultyCollection = mcp::decode_arguments(arguments)?;
+                current(&view, &args.observation)?;
+                let root = parse_handle(&args.root)?;
+                if args.trusted {
+                    let discovery = Discovery::from_snapshot(
+                        view.observed.snapshot().clone(),
+                        node.writer.id(),
+                    );
+                    let probed = discovery.probe(root)?;
+                    if !probed.read {
+                        bail!("selected signer lacks READ admission to this collection root");
+                    }
+                }
+                let id = node.set_trusted_faculty_collection(&view, root, args.trusted)?;
+                let updated = node.config()?;
+                let (trusted, conflicted) = updated.trusted_faculty_collection_status()?;
+                let format_roots = |roots: &BTreeSet<CollectionHandle>| {
+                    roots
+                        .iter()
+                        .map(|h| format!("blake3:{}", hex::encode(h.raw)))
+                        .collect::<Vec<_>>()
+                };
+                json!({
+                    "revision": format!("{id:X}"),
+                    "root": format!("blake3:{}", hex::encode(root.raw)),
+                    "trusted": args.trusted,
+                    "trusted_faculty_collections": format_roots(&trusted),
+                    "trusted_faculty_collection_conflicts": format_roots(&conflicted),
+                })
+            }
             _ => bail!("unknown node configuration tool {name:?}"),
         };
-        out.text(serde_json::to_string(&result)?)
+        out.text(serde_json::to_string(&result)?)?;
+        if matches!(
+            name,
+            "config_create_workspace"
+                | "config_edit_workspace"
+                | "config_enable_workspace_erp"
+                | "config_remove_workspace"
+                | "config_enroll_pending_share"
+                | "config_set_trusted_faculty_collection"
+        ) && let Some(changes) = &self.tool_list_changes
+        {
+            changes.notify_node();
+        }
+        Ok(())
     }
 }
 

@@ -68,6 +68,10 @@ impl Faculty for WorkingFaculty<'_> {
         self.inner.tools()
     }
 
+    fn dynamic_tools(&self) -> Result<Vec<faculties::mcp::DynamicTool>> {
+        self.inner.dynamic_tools()
+    }
+
     fn input_schema<'a>(&'a self, tool: &'a Tool) -> &'a str {
         self.inner.input_schema(tool)
     }
@@ -110,6 +114,14 @@ impl ScopedFaculty for WorkingScopedFaculty<'_> {
 
     fn check(&self, grant: Id) -> Result<()> {
         self.inner.check(grant)
+    }
+
+    fn dynamic_tools(&self, grant: Id) -> Result<Vec<faculties::mcp::DynamicTool>> {
+        self.inner.dynamic_tools(grant)
+    }
+
+    fn notification_scope(&self, grant: Id) -> Option<Id> {
+        self.inner.notification_scope(grant)
     }
 
     fn prepare_host_input(

@@ -30,6 +30,7 @@ struct Harness {
     node: Arc<Mutex<Option<NodeStore>>>,
     storage: Storage,
     authority: Arc<HostedMcpAuthority>,
+    tool_list_changes: faculties::mcp::notifications::ToolListChanges,
     node_token: String,
     url: String,
     stop: watch::Sender<bool>,
@@ -59,12 +60,18 @@ impl Harness {
 
         let node = Arc::new(Mutex::new(Some(store)));
         let storage = Storage::shared(pile, Some(binding.content_key().unwrap()));
-        let authority = Arc::new(HostedMcpAuthority::new(dir.path().join("hosted-mcp")));
-        let node_token = "synthetic-node-token-for-hosted-mcp-integration-test".to_owned();
+        let tool_list_changes = faculties::mcp::notifications::ToolListChanges::new();
+        let authority = Arc::new(
+            HostedMcpAuthority::new(dir.path().join("hosted-mcp"))
+                .with_tool_list_changes(tool_list_changes.clone()),
+        );
+        let node_token =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
         let config = http::Config::new(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             http::BearerToken::new(&node_token).unwrap(),
         )
+        .with_tool_list_changes(tool_list_changes.clone())
         .with_scoped_auth(authority.clone());
         let endpoint = http::Endpoint::bind(config).unwrap();
         let url = format!("http://{}/", endpoint.local_addr().unwrap());
@@ -75,12 +82,28 @@ impl Harness {
         let node_cfg = node.clone();
         let node_disp = node.clone();
         let node_host = node.clone();
+        let node_trust = node.clone();
         let binding_w = binding.clone();
         let storage_w = storage.clone();
         let auth_w = authority.clone();
         let url_w = url.clone();
+        let changes_w = tool_list_changes.clone();
         let worker = thread::spawn(move || {
-            let config_mcp = ConfigMcp::new(binding_w.clone(), node_cfg, url_w, 0, services);
+            let config_mcp = ConfigMcp::new(binding_w.clone(), node_cfg, url_w, 0, services)
+                .with_tool_list_changes(changes_w.clone());
+            let lean_runtime = Arc::new(
+                crate::loaded_faculty::LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(
+                    Arc::new(move || {
+                        node_trust
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .unwrap()
+                            .config()?
+                            .trusted_faculty_collections()
+                    }),
+                ),
+            );
             let dispatch = WorkspaceDispatch::with_shared_storage(
                 binding_w.clone(),
                 storage_w.clone(),
@@ -92,13 +115,20 @@ impl Harness {
                         .unwrap()
                         .config()
                 },
-            )?;
+            )?
+            .with_loaded_faculty_runtime(lean_runtime.clone())
+            .with_tool_list_changes(changes_w);
             let hosted = HostedDispatch::new(binding_w, storage_w, auth_w, move || {
                 node_host.lock().unwrap().as_mut().unwrap().config()
-            });
+            })
+            .with_loaded_faculty_runtime(lean_runtime);
+            let activity = crate::active_work::ActiveWork::default();
+            let dispatch_f = activity.faculty(&dispatch);
+            let config_f = activity.faculty(&config_mcp);
+            let hosted_f = activity.scoped_faculty(&hosted);
             dispatch.finish(endpoint.serve_until_scoped(
-                &[&dispatch, &config_mcp],
-                &hosted,
+                &[&dispatch_f, &config_f],
+                &hosted_f,
                 async move {
                     let _ = stopping.changed().await;
                 },
@@ -112,6 +142,7 @@ impl Harness {
                 node,
                 storage,
                 authority,
+                tool_list_changes,
                 node_token,
                 url,
                 stop,
@@ -656,4 +687,675 @@ fn hosted_children_revoke_at_cancel_before_reap_and_on_failed_start_with_retry()
     let exec = PlacementExecutor::new(ws_id, dir.path().to_path_buf(), faculties::spawn::Provider::Claude, launch).unwrap();
     assert!(exec.clone().with_mcp_bridge(PathBuf::from("relative/erlkonig")).is_err());
     assert!(exec.with_mcp_bridge(dir.path().join("missing-erlkonig")).is_err());
+}
+
+#[test]
+fn hosted_zooids_use_workspace_lean_faculties_with_live_hotswap_and_grant_isolation() {
+    let _tc = crate::lean_faculty::LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for hosted_mcp Lean faculty E2E test");
+    let (h, ws_a0, ws_b) = Harness::start();
+    let client = h.client();
+
+    // 1. Add a private `faculty` collection to Workspace A via node ConfigMcp.
+    let (st, node_sess, _) = h.init_session(&client, &h.node_token);
+    assert_eq!(st, 200);
+    let node_sess = node_sess.unwrap();
+
+    let node_call = |id: u64, name: &str, args: Value| -> Value {
+        let (st, body) = h.post(
+            &client,
+            &h.node_token,
+            &node_sess,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
+        );
+        assert_eq!(st, 200, "{body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["result"]["isError"], Value::Bool(false), "{parsed}");
+        serde_json::from_str(parsed["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let inspect0 = node_call(10, "config_inspect", json!({}));
+    let ws_a_id_str = node_call(
+        11,
+        "config_edit_workspace",
+        json!({
+            "observation": inspect0["observation"],
+            "workspace": format!("{:X}", ws_a0.id),
+            "add_private_role": "faculty",
+        }),
+    )["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inspect1 = node_call(12, "config_inspect", json!({}));
+    let faculty_root = inspect1["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws_a_id_str.as_str()))
+        .unwrap()["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"].as_str() == Some("faculty"))
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Trust Workspace A's faculty collection so we can compile/publish v1, then revoke to test untrusted refusal.
+    node_call(
+        13,
+        "config_set_trusted_faculty_collection",
+        json!({"observation": inspect1["observation"], "root": faculty_root, "trusted": true}),
+    );
+
+    let lean_v1 = r#"namespace HostedCalc
+def tag : String := "hosted-lean-v1"
+theorem tag_len : tag.length = 14 := by decide
+
+@[export erlkonig_hosted_calc]
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
+end HostedCalc
+"#;
+    let lean_v2 = r#"namespace HostedCalc
+def tag : String := "hosted-lean-v2"
+theorem tag_len : tag.length = 14 := by decide
+
+@[export erlkonig_hosted_calc]
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
+end HostedCalc
+"#;
+    let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+
+    node_call(
+        14,
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws_a_id_str,
+            "entry_module": "HostedCalc",
+            "modules": [{"module_name": "HostedCalc", "source": lean_v1}],
+            "tools": [{
+                "name": "hosted_lean_calc",
+                "description": "Workspace A custom Lean tool",
+                "input_schema": schema,
+                "entry_symbol": "erlkonig_hosted_calc",
+            }],
+        }),
+    );
+
+    // Fetch updated Workspace A struct from NodeStore and provision two hosted zooid grants: A and B.
+    let ws_a = {
+        let mut guard = h.node.lock().unwrap();
+        let view = guard.as_mut().unwrap().config().unwrap();
+        view.workspace(Id::from_hex(&ws_a_id_str).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let run_a = *genid();
+    let run_b = *genid();
+    let token_a = fs::read_to_string(h.authority.provision("zooid-a", run_a, ws_a).unwrap()).unwrap();
+    let token_b = fs::read_to_string(h.authority.provision("zooid-b", run_b, ws_b).unwrap()).unwrap();
+
+    let (st_a, sess_a, _) = h.init_session(&client, &token_a);
+    assert_eq!(st_a, 200);
+    let sess_a = sess_a.unwrap();
+    let (st_b, sess_b, _) = h.init_session(&client, &token_b);
+    assert_eq!(st_b, 200);
+    let sess_b = sess_b.unwrap();
+
+    // 2. Per-grant isolation on tools/list: Grant A sees hosted_lean_calc (flat schema, NO workspace param); Grant B does NOT!
+    let list_names = |tok: &str, sess: &str, id: u64| -> Vec<Value> {
+        let (st, body) = h.post(
+            &client,
+            tok,
+            sess,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}),
+        );
+        assert_eq!(st, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let tools_a = list_names(&token_a, &sess_a, 20);
+    let custom_a = tools_a
+        .iter()
+        .find(|t| t["name"].as_str() == Some("hosted_lean_calc"))
+        .expect("Grant A must see its workspace custom Lean tool");
+    assert!(
+        !custom_a["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("workspace"),
+        "hosted custom Lean tool must keep flat hosted schema without workspace parameter"
+    );
+    let tools_b = list_names(&token_b, &sess_b, 21);
+    assert!(
+        !tools_b
+            .iter()
+            .any(|t| t["name"].as_str() == Some("hosted_lean_calc")),
+        "Grant B must never see Workspace A's custom Lean tool"
+    );
+
+    // 3. Grant A executes v1 cleanly; Grant B calling hosted_lean_calc is refused (-32602 Unknown tool).
+    let (st, body_a1) = h.post(
+        &client,
+        &token_a,
+        &sess_a,
+        json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"hosted_lean_calc","arguments":{}}}),
+    );
+    assert_eq!(st, 200);
+    let v1: Value = serde_json::from_str(&body_a1).unwrap();
+    assert_eq!(v1["result"]["isError"], Value::Bool(false), "{v1}");
+    assert!(
+        v1["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("hosted-lean-v1:"),
+        "{v1}"
+    );
+
+    let (st, body_b) = h.post(
+        &client,
+        &token_b,
+        &sess_b,
+        json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"hosted_lean_calc","arguments":{}}}),
+    );
+    assert_eq!(st, 200);
+    assert!(body_b.contains("-32602") && body_b.contains("Unknown tool"), "{body_b}");
+
+    // 4. Live hot-swap to v2 via node faculty_compile_publish -> Grant A's SAME open hosted session runs v2 immediately!
+    node_call(
+        15,
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws_a_id_str,
+            "entry_module": "HostedCalc",
+            "modules": [{"module_name": "HostedCalc", "source": lean_v2}],
+            "tools": [{
+                "name": "hosted_lean_calc",
+                "description": "Workspace A custom Lean tool v2",
+                "input_schema": schema,
+                "entry_symbol": "erlkonig_hosted_calc",
+            }],
+        }),
+    );
+    let (st, body_a2) = h.post(
+        &client,
+        &token_a,
+        &sess_a,
+        json!({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"hosted_lean_calc","arguments":{}}}),
+    );
+    assert_eq!(st, 200);
+    let v2: Value = serde_json::from_str(&body_a2).unwrap();
+    assert_eq!(v2["result"]["isError"], Value::Bool(false), "{v2}");
+    assert!(
+        v2["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("hosted-lean-v2:"),
+        "{v2}"
+    );
+
+    // 5. Revoke trust live via ConfigMcp -> Grant A's next hosted call fails closed immediately!
+    let inspect2 = node_call(16, "config_inspect", json!({}));
+    node_call(
+        17,
+        "config_set_trusted_faculty_collection",
+        json!({"observation": inspect2["observation"], "root": faculty_root, "trusted": false}),
+    );
+    let (st, body_revoked) = h.post(
+        &client,
+        &token_a,
+        &sess_a,
+        json!({"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"hosted_lean_calc","arguments":{}}}),
+    );
+    assert_eq!(st, 200);
+    let revoked: Value = serde_json::from_str(&body_revoked).unwrap();
+    assert_eq!(revoked["result"]["isError"], Value::Bool(true), "{revoked}");
+    assert!(
+        revoked.to_string().contains("host has not consented"),
+        "{revoked}"
+    );
+}
+
+#[test]
+fn live_tools_list_changed_sse_and_stdio_bridge_refresh_across_workspaces_and_revocation() {
+    let _tc = crate::lean_faculty::LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for live hot-reload notification E2E test");
+    let (h, ws_a0, ws_b) = Harness::start();
+    let client = h.client();
+
+    // 1. Add and trust a private `faculty` collection on Workspace A.
+    let (st, node_sess, init_body) = h.init_session(&client, &h.node_token);
+    assert_eq!(st, 200);
+    let init_json: Value = serde_json::from_str(&init_body).unwrap();
+    assert_eq!(
+        init_json["result"]["capabilities"]["tools"]["listChanged"],
+        Value::Bool(true),
+        "Node initialize must advertise tools.listChanged=true: {init_json}"
+    );
+    let node_sess = node_sess.unwrap();
+
+    let node_call = |id: u64, name: &str, args: Value| -> Value {
+        let (st, body) = h.post(
+            &client,
+            &h.node_token,
+            &node_sess,
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
+        );
+        assert_eq!(st, 200, "{body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["result"]["isError"], Value::Bool(false), "{parsed}");
+        serde_json::from_str(parsed["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let inspect0 = node_call(10, "config_inspect", json!({}));
+    let ws_a_id_str = node_call(
+        11,
+        "config_edit_workspace",
+        json!({
+            "observation": inspect0["observation"],
+            "workspace": format!("{:X}", ws_a0.id),
+            "add_private_role": "faculty",
+        }),
+    )["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inspect1 = node_call(12, "config_inspect", json!({}));
+    let faculty_root = inspect1["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws_a_id_str.as_str()))
+        .unwrap()["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"].as_str() == Some("faculty"))
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    node_call(
+        13,
+        "config_set_trusted_faculty_collection",
+        json!({"observation": inspect1["observation"], "root": faculty_root, "trusted": true}),
+    );
+
+    let ws_a = h
+        .node
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .config()
+        .unwrap()
+        .workspace(Id::from_hex(&ws_a_id_str).unwrap())
+        .unwrap()
+        .unwrap();
+
+    // 2. Provision two live hosted zooid stdio bridges: Bridge A (Workspace A) and Bridge B (Workspace B).
+    let run_a = *genid();
+    let run_b = *genid();
+    let cred_a = h.authority.provision("zooid-a", run_a, ws_a).unwrap();
+    let cred_b = h.authority.provision("zooid-b", run_b, ws_b).unwrap();
+
+    let lean_v1 = r#"namespace LiveNotify
+def tag : String := "live-notify-v1"
+theorem tag_len : tag.length = 14 := by decide
+
+@[export erlkonig_live_notify]
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
+end LiveNotify
+"#;
+    let lean_v2 = r#"namespace LiveNotify
+def tag : String := "live-notify-v2"
+theorem tag_len : tag.length = 14 := by decide
+
+@[export erlkonig_live_notify]
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
+end LiveNotify
+"#;
+    let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (mut a_in, bridge_a_in) = tokio::io::duplex(64 * 1024);
+        let (bridge_a_out, a_out) = tokio::io::duplex(64 * 1024);
+        let (mut b_in, bridge_b_in) = tokio::io::duplex(64 * 1024);
+        let (bridge_b_out, b_out) = tokio::io::duplex(64 * 1024);
+        let (mut n_in, bridge_n_in) = tokio::io::duplex(64 * 1024);
+        let (bridge_n_out, n_out) = tokio::io::duplex(64 * 1024);
+
+        let node_cred_path = h.dir.path().join("node.mcp-token");
+        write_atomic(&node_cred_path, h.node_token.as_bytes()).unwrap();
+
+        let url_a = h.url.clone();
+        let cred_a_c = cred_a.clone();
+        let bridge_a = tokio::spawn(async move {
+            transport::forward_with_credential(&cred_a_c, &url_a, bridge_a_in, bridge_a_out).await
+        });
+        let url_b = h.url.clone();
+        let cred_b_c = cred_b.clone();
+        let bridge_b = tokio::spawn(async move {
+            transport::forward_with_credential(&cred_b_c, &url_b, bridge_b_in, bridge_b_out).await
+        });
+        let url_n = h.url.clone();
+        let node_cred_c = node_cred_path.clone();
+        let bridge_n = tokio::spawn(async move {
+            transport::forward_with_credential(&node_cred_c, &url_n, bridge_n_in, bridge_n_out).await
+        });
+
+        let mut lines_a = BufReader::new(a_out).lines();
+        let mut lines_b = BufReader::new(b_out).lines();
+        let mut lines_n = BufReader::new(n_out).lines();
+
+        let init_frames = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"bridge","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+"#;
+        a_in.write_all(init_frames).await.unwrap();
+        b_in.write_all(init_frames).await.unwrap();
+        n_in.write_all(init_frames).await.unwrap();
+
+        for (label, reader) in [
+            ("bridge_a", &mut lines_a),
+            ("bridge_b", &mut lines_b),
+            ("bridge_n", &mut lines_n),
+        ] {
+            let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                v["result"]["capabilities"]["tools"]["listChanged"],
+                Value::Bool(true),
+                "{label} must receive tools.listChanged=true: {v}"
+            );
+        }
+
+        // Wait until all 3 companion GET SSE streams are registered on the server.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while h.tool_list_changes.active_streams() < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected 3 live SSE notification streams, got {}",
+                h.tool_list_changes.active_streams()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 3. Control: compile & publish with activate=false must emit ZERO notifications.
+        let ws_a_id_c = ws_a_id_str.clone();
+        let url_c = h.url.clone();
+        let node_token_c = h.node_token.clone();
+        let node_sess_c = node_sess.clone();
+        let call_node = move |id: u64, name: &'static str, args: Value| {
+            let url = url_c.clone();
+            let token = node_token_c.clone();
+            let sess = node_sess_c.clone();
+            tokio::task::spawn_blocking(move || {
+                let c = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(60))
+                    .build()
+                    .unwrap();
+                let resp = c
+                    .post(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("Mcp-Session-Id", &sess)
+                    .header("MCP-Protocol-Version", "2025-06-18")
+                    .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}))
+                    .send()
+                    .unwrap();
+                assert_eq!(resp.status().as_u16(), 200);
+                let parsed: Value = serde_json::from_str(&resp.text().unwrap()).unwrap();
+                assert_eq!(parsed["result"]["isError"], Value::Bool(false), "{parsed}");
+                parsed
+            })
+        };
+
+        call_node(
+            20,
+            "faculty_compile_publish",
+            json!({
+                "workspace": ws_a_id_c,
+                "entry_module": "LiveNotify",
+                "modules": [{"module_name": "LiveNotify", "source": lean_v1}],
+                "activate": false,
+                "tools": [{
+                    "name": "live_notify_tool",
+                    "description": "inactive draft",
+                    "input_schema": schema,
+                    "entry_symbol": "erlkonig_live_notify",
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), lines_a.next_line())
+                .await
+                .is_err(),
+            "activate=false must not notify Bridge A"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), lines_n.next_line())
+                .await
+                .is_err(),
+            "activate=false must not notify Node bridge"
+        );
+
+        // 4. Activate v1 on Workspace A -> Node + Bridge A receive live notification; Bridge B stays silent!
+        call_node(
+            21,
+            "faculty_compile_publish",
+            json!({
+                "workspace": ws_a_id_str,
+                "entry_module": "LiveNotify",
+                "modules": [{"module_name": "LiveNotify", "source": lean_v1}],
+                "activate": true,
+                "tools": [{
+                    "name": "live_notify_tool",
+                    "description": "Live Lean tool v1",
+                    "input_schema": schema,
+                    "entry_symbol": "erlkonig_live_notify",
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+
+        let notif_a = tokio::time::timeout(Duration::from_secs(5), lines_a.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let notif_a_json: Value = serde_json::from_str(&notif_a).unwrap();
+        assert_eq!(notif_a_json["method"], "notifications/tools/list_changed", "{notif_a}");
+        assert!(notif_a_json.get("id").is_none(), "{notif_a}");
+
+        let notif_n = tokio::time::timeout(Duration::from_secs(5), lines_n.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let notif_n_json: Value = serde_json::from_str(&notif_n).unwrap();
+        assert_eq!(notif_n_json["method"], "notifications/tools/list_changed", "{notif_n}");
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), lines_b.next_line())
+                .await
+                .is_err(),
+            "Workspace B bridge must NOT receive Workspace A notifications"
+        );
+
+        // Same live Bridge A session immediately discovers & executes v1 via tools/list + tools/call!
+        a_in.write_all(
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"live_notify_tool","arguments":{}}}
+"#,
+        )
+        .await
+        .unwrap();
+        let list_a1 = tokio::time::timeout(Duration::from_secs(5), lines_a.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            list_a1.contains("live_notify_tool") && list_a1.contains("Live Lean tool v1"),
+            "{list_a1}"
+        );
+        let call_a1 = tokio::time::timeout(Duration::from_secs(5), lines_a.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(call_a1.contains("live-notify-v1:"), "{call_a1}");
+
+        // 5. Hot-swap to v2 with updated description -> Bridge A notified again and sees v2!
+        call_node(
+            22,
+            "faculty_compile_publish",
+            json!({
+                "workspace": ws_a_id_str,
+                "entry_module": "LiveNotify",
+                "modules": [{"module_name": "LiveNotify", "source": lean_v2}],
+                "activate": true,
+                "tools": [{
+                    "name": "live_notify_tool",
+                    "description": "Live Lean tool v2",
+                    "input_schema": schema,
+                    "entry_symbol": "erlkonig_live_notify",
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+
+        let notif_a2 = tokio::time::timeout(Duration::from_secs(5), lines_a.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(notif_a2.contains("notifications/tools/list_changed"), "{notif_a2}");
+        let notif_n2 = tokio::time::timeout(Duration::from_secs(5), lines_n.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(notif_n2.contains("notifications/tools/list_changed"), "{notif_n2}");
+
+        a_in.write_all(
+            br#"{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"live_notify_tool","arguments":{}}}
+"#,
+        )
+        .await
+        .unwrap();
+        let list_a2 = tokio::time::timeout(Duration::from_secs(5), lines_a.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(list_a2.contains("Live Lean tool v2"), "{list_a2}");
+        let call_a2 = tokio::time::timeout(Duration::from_secs(5), lines_a.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(call_a2.contains("live-notify-v2:"), "{call_a2}");
+
+        // 6. Withdraw via faculty_select(active: false) -> Bridge A notified & tool disappears!
+        call_node(
+            23,
+            "faculty_select",
+            json!({
+                "workspace": ws_a_id_str,
+                "tool": "live_notify_tool",
+                "active": false,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let notif_a3 = tokio::time::timeout(Duration::from_secs(5), lines_a.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(notif_a3.contains("notifications/tools/list_changed"), "{notif_a3}");
+        let _ = tokio::time::timeout(Duration::from_secs(5), lines_n.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        a_in.write_all(br#"{"jsonrpc":"2.0","id":6,"method":"tools/list","params":{}}"#)
+            .await
+            .unwrap();
+        a_in.write_all(b"\n").await.unwrap();
+        let list_a3 = tokio::time::timeout(Duration::from_secs(5), lines_a.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!list_a3.contains("live_notify_tool"), "{list_a3}");
+
+        // Workspace B still received zero notifications across all 3 Workspace A changes!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), lines_b.next_line())
+                .await
+                .is_err(),
+            "Workspace B must remain completely isolated from Workspace A notifications"
+        );
+
+        // 7. Revoking Grant A closes its live SSE stream immediately (3 -> 2 active streams).
+        h.authority.revoke(run_a);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while h.tool_list_changes.active_streams() != 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected active_streams to drop from 3 to 2 on revoke, got {}",
+                h.tool_list_changes.active_streams()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Orderly EOF closes remaining bridges cleanly.
+        drop(a_in);
+        drop(b_in);
+        drop(n_in);
+        let _ = tokio::time::timeout(Duration::from_secs(5), bridge_a).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), bridge_b)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), bridge_n)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+    });
 }

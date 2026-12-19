@@ -1,12 +1,13 @@
 //! Client-owned stdio framing for the already-running native application.
 //!
 //! This is deliberately the adapter for `faculties::mcp::http`, not a generic
-//! MCP proxy. That backend has sequential dispatch, JSON POST responses and
-//! empty 202 responses for notifications. It advertises no server requests,
-//! subscriptions, SSE or list-change notifications. All input messages,
-//! including cancellation notifications, are forwarded unchanged. The backend
-//! currently ignores cancellation; disconnecting never undoes an admitted call.
-//! An unexpected streaming response fails closed instead of dropping events.
+//! MCP proxy. That backend has sequential dispatch, JSON POST responses, empty
+//! 202 responses for notifications, and opt-in `GET` SSE streams for
+//! `notifications/tools/list_changed` when `initialize` advertises
+//! `capabilities.tools.listChanged: true`. All input messages, including
+//! cancellation notifications, are forwarded unchanged. The backend currently
+//! ignores cancellation; disconnecting never undoes an admitted call. An
+//! unexpected streaming POST response fails closed instead of dropping events.
 //!
 //! One TCP connection pins one owner. There is no DNS, proxy, redirect, retry,
 //! reconnect, app launch, token creation, pile access, or service ownership.
@@ -37,7 +38,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const VERSION_HEADER: &str = "mcp-protocol-version";
@@ -150,8 +151,42 @@ pub async fn forward_with_credential(
         .await
         .map_err(|_| anyhow!("cannot establish the application connection"))?;
     let (frames, incoming) = mpsc::channel(16);
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(16);
+    let notify_out_tx = out_tx.clone();
+    let (notify_tx, notify_rx) = watch::channel::<Option<Session>>(None);
     let reader = read_input(input, frames);
-    let relay = exchange(sender, incoming, output, address, authorization);
+    let notify_auth = authorization.clone();
+    let relay = async move {
+        let exchange_fut = exchange(sender, incoming, out_tx, notify_tx, address, authorization);
+        let notify_fut = receive_notifications(notify_rx, notify_out_tx, address, notify_auth);
+        let write_fut = write_output(output, out_rx);
+        tokio::pin!(exchange_fut, notify_fut, write_fut);
+        let mut notify_done = false;
+        let exchange_res = loop {
+            if notify_done {
+                tokio::select! {
+                    biased;
+                    res = &mut write_fut => return res.and(Err(anyhow!("MCP stdout writer stopped"))),
+                    res = &mut exchange_fut => break res,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    res = &mut write_fut => return res.and(Err(anyhow!("MCP stdout writer stopped"))),
+                    res = &mut exchange_fut => break res,
+                    _ = &mut notify_fut => {
+                        notify_done = true;
+                    }
+                }
+            }
+        };
+        if !notify_done {
+            let _ = notify_fut.await;
+        }
+        let write_res = write_fut.await;
+        exchange_res?;
+        write_res
+    };
     tokio::pin!(reader, relay, connection);
 
     tokio::select! {
@@ -220,6 +255,7 @@ struct Session {
     version: HeaderValue,
     initialize: Vec<u8>,
     initialized: bool,
+    tools_list_changed: bool,
 }
 
 impl Session {
@@ -236,6 +272,18 @@ impl Session {
         struct Protocol {
             #[serde(rename = "protocolVersion")]
             version: String,
+            #[serde(default)]
+            capabilities: Capabilities,
+        }
+        #[derive(Default, Deserialize)]
+        struct Capabilities {
+            #[serde(default)]
+            tools: ToolsCapability,
+        }
+        #[derive(Default, Deserialize)]
+        struct ToolsCapability {
+            #[serde(rename = "listChanged", default)]
+            list_changed: bool,
         }
         let initialization: Initialized = serde_json::from_slice(body)
             .map_err(|_| anyhow!("invalid local MCP initialization response"))?;
@@ -256,6 +304,7 @@ impl Session {
             version: HeaderValue::from_static(PROTOCOL_VERSION),
             initialize,
             initialized: false,
+            tools_list_changed: initialization.result.capabilities.tools.list_changed,
         })
     }
 }
@@ -339,10 +388,37 @@ fn request(
         .map_err(|_| anyhow!("cannot construct the local MCP request"))
 }
 
+async fn write_output(
+    mut output: impl AsyncWrite + Unpin,
+    mut outgoing: mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    while let Some(line) = outgoing.recv().await {
+        output.write_all(&line).await?;
+        output.write_all(b"\n").await?;
+        output.flush().await?;
+    }
+    Ok(())
+}
+
 async fn exchange(
+    sender: SendRequest<Full<Bytes>>,
+    incoming: mpsc::Receiver<Vec<u8>>,
+    output: mpsc::Sender<Vec<u8>>,
+    notify: watch::Sender<Option<Session>>,
+    address: SocketAddr,
+    authorization: HeaderValue,
+) -> Result<()> {
+    // Move `output` and `notify` into the inner future so they are dropped the
+    // moment `exchange_inner` finishes, unblocking `receive_notifications` and
+    // letting `write_output` drain cleanly.
+    exchange_inner(sender, incoming, output, notify, address, authorization).await
+}
+
+async fn exchange_inner(
     mut sender: SendRequest<Full<Bytes>>,
     mut incoming: mpsc::Receiver<Vec<u8>>,
-    mut output: impl AsyncWrite + Unpin,
+    output: mpsc::Sender<Vec<u8>>,
+    notify: watch::Sender<Option<Session>>,
     address: SocketAddr,
     authorization: HeaderValue,
 ) -> Result<()> {
@@ -389,18 +465,31 @@ async fn exchange(
                 }
                 renewed.initialized = true;
             }
+            if renewed.initialized && renewed.tools_list_changed {
+                let _ = notify.send(Some(renewed.clone()));
+            } else {
+                let _ = notify.send(None);
+            }
             session = Some(renewed);
             if let Some(line) = rejected {
-                output.write_all(&line).await?;
-                output.write_all(b"\n").await?;
-                output.flush().await?;
+                output
+                    .send(line)
+                    .await
+                    .map_err(|_| anyhow!("MCP stdout writer stopped"))?;
             }
             continue;
         }
         if parts.status == StatusCode::ACCEPTED {
             if let Some(session) = session.as_mut() {
-                session.initialized |= serde_json::from_slice::<Message<'_>>(&frame)
-                    .is_ok_and(|message| message.initialized());
+                let became_initialized = !session.initialized
+                    && serde_json::from_slice::<Message<'_>>(&frame)
+                        .is_ok_and(|message| message.initialized());
+                if became_initialized {
+                    session.initialized = true;
+                    if session.tools_list_changed {
+                        let _ = notify.send(Some(session.clone()));
+                    }
+                }
             }
             continue;
         }
@@ -413,10 +502,12 @@ async fn exchange(
             }
         }
         let line = response_line(&body)?;
-        output.write_all(&line).await?;
-        output.write_all(b"\n").await?;
-        output.flush().await?;
+        output
+            .send(line)
+            .await
+            .map_err(|_| anyhow!("MCP stdout writer stopped"))?;
     }
+    let _ = notify.send(None);
     if session.is_some() {
         // The outer EOF deadline also bounds this best-effort DELETE. Session
         // cleanup is not cancellation, and must never reconnect after a fault.
@@ -438,6 +529,249 @@ async fn exchange(
         }
     }
     Ok(())
+}
+
+/// Companion `GET /` SSE listener for `notifications/tools/list_changed`.
+/// Opens zero TCP connections unless `initialize` advertised
+/// `capabilities.tools.listChanged == true`.
+async fn receive_notifications(
+    mut ready: watch::Receiver<Option<Session>>,
+    output: mpsc::Sender<Vec<u8>>,
+    address: SocketAddr,
+    authorization: HeaderValue,
+) {
+    loop {
+        let session = { ready.borrow_and_update().clone() };
+        let Some(session) = session else {
+            if ready.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        let connected = tokio::select! {
+            biased;
+            changed = ready.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                continue;
+            }
+            res = open_notification_stream(address, &authorization, &session) => res,
+        };
+        let (_sender, mut body, conn_task) = match connected {
+            OpenNotification::Connected(sender, body, conn_task) => (sender, body, conn_task),
+            OpenNotification::Retryable => {
+                tokio::select! {
+                    biased;
+                    changed = ready.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+                continue;
+            }
+            OpenNotification::Refused => {
+                if ready.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let mut sse = SseNotificationDecoder::new(Limits::default().response_bytes);
+        let mut session_changed = false;
+        loop {
+            let next = tokio::select! {
+                biased;
+                changed = ready.changed() => {
+                    session_changed = changed.is_ok();
+                    if !session_changed {
+                        conn_task.abort();
+                        return;
+                    }
+                    break;
+                }
+                frame = body.frame() => frame,
+            };
+            let Some(Ok(frame)) = next else {
+                break;
+            };
+            let Ok(bytes) = frame.into_data() else {
+                continue;
+            };
+            for &byte in bytes.as_ref() {
+                match sse.byte(byte) {
+                    Ok(Some(payload)) => {
+                        if let Ok(line) = validate_tools_list_changed(&payload) {
+                            if output.send(line).await.is_err() {
+                                conn_task.abort();
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        conn_task.abort();
+                        if ready.changed().await.is_err() {
+                            return;
+                        }
+                        session_changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        conn_task.abort();
+        if !session_changed && ready.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+enum OpenNotification {
+    Connected(
+        SendRequest<Full<Bytes>>,
+        hyper::body::Incoming,
+        tokio::task::JoinHandle<()>,
+    ),
+    Retryable,
+    Refused,
+}
+
+async fn open_notification_stream(
+    address: SocketAddr,
+    authorization: &HeaderValue,
+    session: &Session,
+) -> OpenNotification {
+    let socket = match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(address))
+        .await
+    {
+        Ok(Ok(socket)) => socket,
+        Err(_) => return OpenNotification::Retryable,
+        Ok(Err(_)) => return OpenNotification::Refused,
+    };
+    let Ok((mut sender, connection)) = http1::Builder::new()
+        .max_headers(32)
+        .max_buf_size(32 * 1024)
+        .handshake(TokioIo::new(socket))
+        .await
+    else {
+        return OpenNotification::Retryable;
+    };
+    let conn_task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let Ok(mut req) = Request::builder()
+        .method(Method::GET)
+        .uri("/")
+        .header(HOST, address.to_string())
+        .header(AUTHORIZATION, authorization)
+        .header(ACCEPT, "text/event-stream")
+        .header(SESSION_HEADER, &session.id)
+        .header(VERSION_HEADER, &session.version)
+        .body(Full::new(Bytes::new()))
+    else {
+        conn_task.abort();
+        return OpenNotification::Refused;
+    };
+    req.headers_mut().remove(CONTENT_TYPE);
+    let response = match sender.send_request(req).await {
+        Ok(response) => response,
+        Err(_) => {
+            conn_task.abort();
+            return OpenNotification::Retryable;
+        }
+    };
+    let (parts, body) = response.into_parts();
+    let is_sse = parts.status == StatusCode::OK
+        && parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(str::trim)
+            == Some("text/event-stream");
+    if !is_sse {
+        conn_task.abort();
+        return if parts.status == StatusCode::SERVICE_UNAVAILABLE {
+            OpenNotification::Retryable
+        } else {
+            OpenNotification::Refused
+        };
+    }
+    OpenNotification::Connected(sender, body, conn_task)
+}
+
+struct SseNotificationDecoder {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    has_data: bool,
+    limit: usize,
+}
+
+impl SseNotificationDecoder {
+    fn new(limit: usize) -> Self {
+        Self {
+            line: Vec::new(),
+            data: Vec::new(),
+            has_data: false,
+            limit,
+        }
+    }
+
+    fn byte(&mut self, byte: u8) -> Result<Option<Vec<u8>>> {
+        if byte != b'\n' {
+            if self.line.len() >= self.limit.saturating_add(16) {
+                bail!("oversized SSE notification line");
+            }
+            self.line.push(byte);
+            return Ok(None);
+        }
+        let mut line = std::mem::take(&mut self.line);
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        if line.is_empty() {
+            if !self.has_data {
+                return Ok(None);
+            }
+            self.has_data = false;
+            return Ok(Some(std::mem::take(&mut self.data)));
+        }
+        if line.starts_with(b":") {
+            return Ok(None);
+        }
+        if let Some(rest) = line
+            .strip_prefix(b"data: ")
+            .or_else(|| line.strip_prefix(b"data:"))
+        {
+            if self.has_data {
+                if self.data.len() + 1 + rest.len() > self.limit {
+                    bail!("oversized SSE notification payload");
+                }
+                self.data.push(b'\n');
+            } else if rest.len() > self.limit {
+                bail!("oversized SSE notification payload");
+            }
+            self.data.extend_from_slice(rest);
+            self.has_data = true;
+        }
+        Ok(None)
+    }
+}
+
+fn validate_tools_list_changed(payload: &[u8]) -> Result<Vec<u8>> {
+    let msg: Message<'_> = serde_json::from_slice(payload)?;
+    if msg.jsonrpc != "2.0"
+        || msg.id.is_some()
+        || msg.result.is_some()
+        || msg.error.is_some()
+        || msg.method.as_deref() != Some(faculties::mcp::notifications::TOOLS_LIST_CHANGED_METHOD)
+    {
+        bail!("unexpected SSE notification method or envelope");
+    }
+    response_line(payload)
 }
 
 // A 404 is meaningful only for a session already established with this pinned

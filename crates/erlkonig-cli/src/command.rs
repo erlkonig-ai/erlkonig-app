@@ -20,7 +20,8 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
       [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
        [--local-mind ABSOLUTE_JSON_PATH]]
       [--wemm-models SPEC[,SPEC...] [--wemm-copy-weights 0|1]
-       [--wemm-poll SECS] [--wemm-max-bound N] [--wemm-copy-min-free BYTES]]
+       [--wemm-poll SECS] [--wemm-max-bound N] [--wemm-copy-min-free BYTES]
+       [--wemm-voice-yield-quiet SECS]]
       [--tier1-watcher-socket ABSOLUTE_PATH]
       [--discord-live-config ABSOLUTE_JSON_PATH]
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--output json]
@@ -140,6 +141,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                     | "--wemm-poll"
                     | "--wemm-max-bound"
                     | "--wemm-copy-min-free"
+                    | "--wemm-voice-yield-quiet"
                     | "--tier1-watcher-socket"
                     | "--discord-live-config"
             ) {
@@ -188,6 +190,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         text("--wemm-poll")?,
         text("--wemm-max-bound")?,
         text("--wemm-copy-min-free")?,
+        text("--wemm-voice-yield-quiet")?,
     );
     let zooid_workspace = text("--zooid-workspace")?;
     let zooid_provider = text("--zooid-provider")?;
@@ -210,8 +213,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         bail!("--workspace and --json apply only to call");
     }
     let wemm = match wemm_raw {
-        (None, None, None, None, None) => None,
-        (Some(models), copy_weights, poll, max_bound, copy_min_free) => {
+        (None, None, None, None, None, None) => None,
+        (Some(models), copy_weights, poll, max_bound, copy_min_free, voice_yield_quiet) => {
             let copy_weights = match copy_weights.as_deref() {
                 None | Some("0") | Some("false") => false,
                 Some("1") | Some("true") => true,
@@ -238,12 +241,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                         .context("--wemm-copy-min-free must be a decimal byte count")?,
                 ),
             };
+            let voice_yield_quiet = match voice_yield_quiet {
+                None => erlkonig_core::runtime::DEFAULT_VOICE_YIELD_QUIET,
+                Some(v) => std::time::Duration::from_secs(v.parse::<u64>().context(
+                    "--wemm-voice-yield-quiet must be a non-negative integer number of seconds",
+                )?),
+            };
             let cfg = erlkonig_core::runtime::WemmUpkeepConfig {
                 models,
                 copy_weights,
                 copy_min_free_bytes,
                 poll_interval: std::time::Duration::from_secs(poll_secs),
                 max_bound,
+                voice_yield_quiet,
             };
             cfg.validate_basic()?;
             Some(cfg)
@@ -360,6 +370,23 @@ mod tests {
         assert!(wemm.copy_weights);
         assert_eq!(wemm.poll_interval, std::time::Duration::from_secs(45));
         assert_eq!(wemm.max_bound, 1);
+        assert_eq!(
+            wemm.voice_yield_quiet,
+            erlkonig_core::runtime::DEFAULT_VOICE_YIELD_QUIET
+        );
+        let parsed_quiet = args(&[
+            "serve",
+            "--wemm-models",
+            "25A3305015AC1B827E7856DE37DBF723/w4a4-vw4a16",
+            "--wemm-voice-yield-quiet",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed_quiet.wemm.unwrap().voice_yield_quiet,
+            std::time::Duration::ZERO
+        );
+        assert!(args(&["serve", "--wemm-voice-yield-quiet", "10"]).is_err());
         assert!(args(&["serve", "--wemm-copy-weights", "1"]).is_err());
         assert!(args(&["tools", "list", "--wemm-models", "root/profile"]).is_err());
 
