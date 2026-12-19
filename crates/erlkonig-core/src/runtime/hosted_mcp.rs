@@ -62,6 +62,7 @@ pub(super) struct HostedMcpAuthority {
     credential_dir: PathBuf,
     grants: Mutex<GrantState>,
     tool_gate: Option<ToolBoundaryGate>,
+    tool_list_changes: Option<faculties::mcp::notifications::ToolListChanges>,
 }
 
 impl HostedMcpAuthority {
@@ -70,11 +71,20 @@ impl HostedMcpAuthority {
             credential_dir,
             grants: Mutex::new(GrantState::default()),
             tool_gate: None,
+            tool_list_changes: None,
         }
     }
 
     pub(super) fn with_tool_gate(mut self, tool_gate: ToolBoundaryGate) -> Self {
         self.tool_gate = Some(tool_gate);
+        self
+    }
+
+    pub(super) fn with_tool_list_changes(
+        mut self,
+        changes: faculties::mcp::notifications::ToolListChanges,
+    ) -> Self {
+        self.tool_list_changes = Some(changes);
         self
     }
 
@@ -136,6 +146,9 @@ impl HostedMcpAuthority {
         if let Some(gate) = &self.tool_gate {
             gate.clear_subject(run);
         }
+        if let Some(changes) = &self.tool_list_changes {
+            changes.revoke_scoped(run);
+        }
         if let Some(record) = removed {
             let _ = fs::remove_file(&record.credential_path);
         }
@@ -143,17 +156,22 @@ impl HostedMcpAuthority {
 
     /// Withdraw every active hosted grant and remove its credential file.
     pub(super) fn revoke_all(&self) {
-        let paths: Vec<PathBuf> = {
+        let (runs, paths): (Vec<Id>, Vec<PathBuf>) = {
             let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
             state.by_token.clear();
             state
                 .by_run
                 .drain()
-                .map(|(_, record)| record.credential_path)
-                .collect()
+                .map(|(run, record)| (run, record.credential_path))
+                .unzip()
         };
         if let Some(gate) = &self.tool_gate {
             gate.close();
+        }
+        if let Some(changes) = &self.tool_list_changes {
+            for run in runs {
+                changes.revoke_scoped(run);
+            }
         }
         for path in paths {
             let _ = fs::remove_file(path);
@@ -394,6 +412,10 @@ impl ScopedFaculty for HostedDispatch {
 
     fn check(&self, grant: Id) -> Result<()> {
         self.verify_grant(grant).map(|_| ())
+    }
+
+    fn notification_scope(&self, grant: Id) -> Option<Id> {
+        self.authority.workspace_for(grant).map(|ws| ws.id)
     }
 
     fn dynamic_tools(&self, grant: Id) -> Result<Vec<mcp::DynamicTool>> {

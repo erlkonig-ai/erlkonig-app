@@ -302,9 +302,11 @@ impl Runtime {
                 shared_pile.clone(),
                 signer.verifying_key(),
             );
+            let tool_list_changes = faculties::mcp::notifications::ToolListChanges::new();
             let mut hosted_mcp = hosted_mcp::HostedMcpAuthority::new(
                 layout.dir.join("hosted-mcp"),
-            );
+            )
+            .with_tool_list_changes(tool_list_changes.clone());
             if let Some(gate) = control.tool_gate() {
                 hosted_mcp = hosted_mcp.with_tool_gate(gate);
             }
@@ -317,6 +319,7 @@ impl Runtime {
             );
             config = config
                 .with_delivery(channel.clone())
+                .with_tool_list_changes(tool_list_changes.clone())
                 .with_scoped_auth(hosted_mcp.clone());
             config.body_timeout = Duration::from_secs(5);
             let endpoint = http::Endpoint::bind(config)
@@ -341,6 +344,7 @@ impl Runtime {
                 parented,
                 shared_storage,
                 hosted_mcp,
+                tool_list_changes,
                 authority,
                 channel,
                 endpoint,
@@ -354,6 +358,7 @@ impl Runtime {
             parented,
             shared_storage,
             hosted_mcp,
+            tool_list_changes,
             authority,
             channel,
             endpoint,
@@ -526,12 +531,14 @@ impl Runtime {
         let hosted_mcp_url = mcp_url.clone();
         let hosted_storage = shared_storage.clone();
         let hosted_authority = hosted_mcp.clone();
+        let mcp_tool_changes = tool_list_changes;
         app.workers.push(
             thread::Builder::new()
                 .name("erlkonig-faculties".into())
                 .spawn(move || {
                     let result = (|| {
-                        let config = ConfigMcp::new(binding.clone(), node.clone(), mcp_url, port, services);
+                        let config = ConfigMcp::new(binding.clone(), node.clone(), mcp_url, port, services)
+                            .with_tool_list_changes(mcp_tool_changes.clone());
                         let node_dispatch = node.clone();
                         let node_trust = node.clone();
                         let lean_runtime = Arc::new(
@@ -550,7 +557,8 @@ impl Runtime {
                         .with_secret_entry(secret_entry)
                         .with_protected_access(protected_access)
                         .with_local_import(local_import)
-                        .with_loaded_faculty_runtime(lean_runtime.clone());
+                        .with_loaded_faculty_runtime(lean_runtime.clone())
+                        .with_tool_list_changes(mcp_tool_changes);
                         let mut hosted = hosted_mcp::HostedDispatch::new(
                             binding,
                             hosted_storage,

@@ -110,6 +110,7 @@ pub(crate) struct ConfigMcp {
     mcp_url: String,
     startup_port: u16,
     services: ServiceControl,
+    tool_list_changes: Option<faculties::mcp::notifications::ToolListChanges>,
 }
 
 impl ConfigMcp {
@@ -126,7 +127,16 @@ impl ConfigMcp {
             mcp_url,
             startup_port,
             services,
+            tool_list_changes: None,
         }
+    }
+
+    pub(crate) fn with_tool_list_changes(
+        mut self,
+        changes: faculties::mcp::notifications::ToolListChanges,
+    ) -> Self {
+        self.tool_list_changes = Some(changes);
+        self
     }
 }
 
@@ -716,7 +726,20 @@ impl ConfigMcp {
             }
             _ => bail!("unknown node configuration tool {name:?}"),
         };
-        out.text(serde_json::to_string(&result)?)
+        out.text(serde_json::to_string(&result)?)?;
+        if matches!(
+            name,
+            "config_create_workspace"
+                | "config_edit_workspace"
+                | "config_enable_workspace_erp"
+                | "config_remove_workspace"
+                | "config_enroll_pending_share"
+                | "config_set_trusted_faculty_collection"
+        ) && let Some(changes) = &self.tool_list_changes
+        {
+            changes.notify_node();
+        }
+        Ok(())
     }
 }
 

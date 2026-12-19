@@ -71,6 +71,7 @@ pub struct WorkspaceDispatch {
     local_import: Option<LocalImport>,
     tool_gate: Option<ToolBoundaryGate>,
     loaded_faculty: Option<Arc<dyn LoadedFacultyRuntime>>,
+    tool_list_changes: Option<faculties::mcp::notifications::ToolListChanges>,
 }
 
 struct Owner {
@@ -187,7 +188,19 @@ impl WorkspaceDispatch {
             local_import: None,
             tool_gate: None,
             loaded_faculty: None,
+            tool_list_changes: None,
         })
+    }
+
+    /// Attach a live MCP `notifications/tools/list_changed` hub notified
+    /// whenever `faculty_compile_publish` (with `activate: true`) or
+    /// `faculty_select` changes a workspace's active loaded tools.
+    pub fn with_tool_list_changes(
+        mut self,
+        changes: faculties::mcp::notifications::ToolListChanges,
+    ) -> Self {
+        self.tool_list_changes = Some(changes);
+        self
     }
 
     /// Attach a workspace-scoped loaded-faculty runtime (`b246c8b1`). When
@@ -603,14 +616,18 @@ impl Faculty for WorkspaceDispatch {
                 faculty_mcp::FACULTY_COMPILE_PUBLISH.name,
                 faculty_mcp::FACULTY_SELECT.name,
             ]);
-            return faculty_mcp::call_faculty_tool(
+            let changed = faculty_mcp::call_faculty_tool(
                 name,
                 selected.arguments,
                 &workspace_storage,
                 &trusted,
                 &reserved,
                 out,
-            );
+            )?;
+            if changed && let Some(changes) = &self.tool_list_changes {
+                changes.notify_scope(workspace.id);
+            }
+            return Ok(());
         }
         if !is_reserved_host_tool && let Some(runtime) = &self.loaded_faculty {
             if workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID) {
