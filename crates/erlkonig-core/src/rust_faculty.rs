@@ -62,14 +62,30 @@ const RUSTC_FIXED_ARGS: &[&str] = &[
     "codegen-units=1",
     "-C",
     "metadata=erlkonig-faculty",
+    // dep-info is read back to prove rustc read nothing outside the spec.
+    "--emit=dep-info,link",
+    // macOS ld writes the output path into the install name (and from there
+    // into the UUID and ad-hoc signature); a fixed name makes identical build
+    // inputs give identical bytes.
+    #[cfg(target_os = "macos")]
+    "-C",
+    #[cfg(target_os = "macos")]
+    "link-arg=-Wl,-install_name,@rpath/liberlkonig_faculty.dylib",
 ];
 
 /// Canonical description of the exact rustc command line. Hashed into every
 /// build-input digest, so any flag change rebinds (and re-requires
 /// authorization for) every build. Must stay in sync with
 /// [`RUSTC_FIXED_ARGS`] and [`compile_verified_sources`] (checked by a test).
+#[cfg(target_os = "macos")]
 pub const CODEGEN_FLAGS: &str = "--edition 2021 --crate-type cdylib --crate-name erlkonig_faculty \
 -C opt-level=2 -C panic=unwind -C codegen-units=1 -C metadata=erlkonig-faculty \
+--emit=dep-info,link -C link-arg=-Wl,-install_name,@rpath/liberlkonig_faculty.dylib \
+--remap-path-prefix <scratch>=/erlkonig-faculty --out-dir <scratch>/out <scratch>/src/<crate_root>";
+#[cfg(not(target_os = "macos"))]
+pub const CODEGEN_FLAGS: &str = "--edition 2021 --crate-type cdylib --crate-name erlkonig_faculty \
+-C opt-level=2 -C panic=unwind -C codegen-units=1 -C metadata=erlkonig-faculty \
+--emit=dep-info,link \
 --remap-path-prefix <scratch>=/erlkonig-faculty --out-dir <scratch>/out <scratch>/src/<crate_root>";
 
 const MAX_FILES: usize = 1024;
@@ -527,6 +543,12 @@ pub fn compile_verified_sources(
         return Err(RustFacultyError::RustcFailed { diagnostics });
     }
 
+    // The digest must describe everything the build read. rustc's dep-info
+    // lists every file it opened (include_str!, #[path], mod files) and every
+    // env! / option_env! lookup; anything outside the spec is refused.
+    let dep_info = fs::read_to_string(out_dir.join(format!("{RUST_FACULTY_CRATE_NAME}.d")))?;
+    check_dep_info(&dep_info, &src_dir, spec)?;
+
     let bytes = fs::read(out_dir.join(artifact_file_name()))?;
     let artifact_blake3 = *blake3::hash(&bytes).as_bytes();
     Ok(CompiledLeanArtifact {
@@ -535,6 +557,60 @@ pub fn compile_verified_sources(
         artifact_blake3,
         bytes,
     })
+}
+
+/// Refuse a build whose dep-info names a file outside the spec or an
+/// environment lookup, because neither is bound into `build_inputs`.
+fn check_dep_info(
+    dep_info: &str,
+    src_dir: &Path,
+    spec: &RustBuildSpec<'_>,
+) -> Result<(), RustFacultyError> {
+    let allowed: std::collections::HashSet<PathBuf> =
+        spec.files.iter().map(|f| src_dir.join(f.path)).collect();
+    for line in dep_info.lines() {
+        if let Some(env) = line.strip_prefix("# env-dep:") {
+            let name = env.split('=').next().unwrap_or(env);
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "guest reads environment variable {name:?}, which build inputs do not bind"
+            )));
+        }
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let Some((_, deps)) = line.split_once(": ").or_else(|| line.split_once(':')) else {
+            continue;
+        };
+        // Make-style escaping: `\ ` is a space inside a path.
+        let mut current = String::new();
+        let mut paths = Vec::new();
+        let mut chars = deps.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if chars.peek() == Some(&' ') => {
+                    current.push(' ');
+                    chars.next();
+                }
+                ' ' => {
+                    if !current.is_empty() {
+                        paths.push(std::mem::take(&mut current));
+                    }
+                }
+                _ => current.push(c),
+            }
+        }
+        if !current.is_empty() {
+            paths.push(current);
+        }
+        for p in paths {
+            if !allowed.contains(Path::new(&p)) {
+                return Err(RustFacultyError::InvalidSpec(format!(
+                    "guest reads {p:?}, which is not one of the spec's source files"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -812,6 +888,66 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
                 assert!(diagnostics.contains("error["), "diagnostics: {diagnostics}")
             }
             other => panic!("expected RustcFailed, got {other}"),
+        }
+    }
+
+    fn compile_single(
+        tc: &RustToolchain,
+        src: &str,
+    ) -> Result<CompiledLeanArtifact, RustFacultyError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = spec_with(
+            "lib.rs",
+            vec![("lib.rs", source_handle(src))],
+            &["erlkonig_faculty_abi_version"],
+        );
+        let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+        compile_verified_sources(tc, inputs, &spec, &[("lib.rs", src.to_owned())], tmp.path())
+    }
+
+    #[test]
+    fn identical_inputs_compile_to_identical_bytes() {
+        let Some(tc) = toolchain_or_skip("identical_inputs_compile_to_identical_bytes") else {
+            return;
+        };
+        let spec = two_file_spec();
+        let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let x =
+            compile_verified_sources(&tc, inputs, &spec, &two_file_sources(), a.path()).unwrap();
+        let y =
+            compile_verified_sources(&tc, inputs, &spec, &two_file_sources(), b.path()).unwrap();
+        assert_eq!(
+            x.artifact_blake3, y.artifact_blake3,
+            "two scratch dirs, same inputs"
+        );
+        assert_eq!(x.artifact_resource, y.artifact_resource);
+    }
+
+    #[test]
+    fn guest_reading_a_host_file_or_env_is_refused() {
+        let Some(tc) = toolchain_or_skip("guest_reading_a_host_file_or_env_is_refused") else {
+            return;
+        };
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), "secret").unwrap();
+        let reads_file = format!(
+            "const S: &str = include_str!({:?});\n\
+             #[no_mangle] pub extern \"C\" fn erlkonig_faculty_abi_version() -> u32 {{ S.len() as u32 }}\n",
+            outside.path()
+        );
+        match compile_single(&tc, &reads_file) {
+            Err(RustFacultyError::InvalidSpec(msg)) => assert!(msg.contains("not one of"), "{msg}"),
+            other => panic!("expected InvalidSpec for include_str!, got {other:?}"),
+        }
+        let reads_env = "const S: &str = env!(\"HOME\");\n\
+             #[no_mangle] pub extern \"C\" fn erlkonig_faculty_abi_version() -> u32 { S.len() as u32 }\n";
+        match compile_single(&tc, reads_env) {
+            Err(RustFacultyError::InvalidSpec(msg)) => {
+                assert!(msg.contains("environment variable \"HOME\""), "{msg}")
+            }
+            other => panic!("expected InvalidSpec for env!, got {other:?}"),
         }
     }
 
