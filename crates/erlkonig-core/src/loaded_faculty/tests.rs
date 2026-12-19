@@ -2526,3 +2526,181 @@ fn rust_cdylib_guest_loads_precompiled_hotswaps_pins_inflight_and_rolls_back_thr
     ));
     assert_eq!(back, "rust-hello v1: Ada");
 }
+
+const MIXED_INIT_CHILD_ENV: &str = "ERLKONIG_TEST_MIXED_INIT_CHILD";
+
+const MIXED_INIT_LEAN: &str = r#"namespace MixedInitLean
+def tag : String := "lean-after-rust"
+
+@[export erlkonig_mixed_lean]
+def run (wsInput : ByteArray) : IO ByteArray :=
+  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
+end MixedInitLean
+"#;
+
+/// Body of the mixed-init test. Must run in a process where no Lean guest has
+/// ever been loaded, so it is only executed in a dedicated child process.
+fn mixed_native_then_lean_child_body() {
+    use crate::lean_faculty::{
+        FacultyGuestRuntime, LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain,
+        LoadedLeanFaculty, build_input_resource, compile_verified_sources,
+        lean_thread_initialized_on_current_thread,
+    };
+    use triblespace::core::blob::IntoBlob;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp_path = tmp.path().to_owned();
+    let worker = std::thread::spawn(move || {
+        // 1. Native guest first.
+        let rust = compile_rust_guest(1, &tmp_path.join("rust"));
+        let rust_loaded = LoadedLeanFaculty::load_verified_bytes(
+            rust.build_inputs,
+            rust.artifact_resource,
+            &rust.bytes,
+        )
+        .expect("load Rust guest");
+        eprintln!(
+            "mixed-init: rust guest loaded; guest_runtime={:?} dlsym(lean_initialize)={}",
+            rust_loaded.guest_runtime(),
+            rust_loaded.resolves_lean_initialize()
+        );
+        assert_eq!(rust_loaded.guest_runtime(), FacultyGuestRuntime::Native);
+        assert!(!rust_loaded.resolves_lean_initialize());
+        let rust_out = rust_loaded
+            .call_host(RUST_GUEST_EXPORT, &[0u8; 16], |op, req| match (op, req) {
+                (host_abi::OP_ARG_GET, b"name") => Ok(b"\x02mixed".to_vec()),
+                (host_abi::OP_ARG_GET, _) => Ok(vec![0u8]),
+                (other, _) => Err(format!("unexpected op {other}")),
+            })
+            .expect("call Rust guest");
+        assert_eq!(String::from_utf8(rust_out).unwrap(), "rust-hello v1: mixed");
+        eprintln!(
+            "mixed-init: rust guest called; lean thread guard filled={}",
+            lean_thread_initialized_on_current_thread()
+        );
+        assert!(
+            !lean_thread_initialized_on_current_thread(),
+            "a native guest call must not fill the shared Lean thread-init guard"
+        );
+
+        // 2. Then a Lean guest on the SAME thread.
+        let tc = LeanToolchain::discover().expect("Lean 4 toolchain for mixed-init test");
+        let handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+            IntoBlob::<blobencodings::UTF8String>::to_blob(MIXED_INIT_LEAN.to_owned())
+                .get_handle()
+                .into();
+        let spec = LeanBuildSpec {
+            entry_module: "MixedInitLean",
+            modules: vec![LeanModuleSource {
+                module_name: "MixedInitLean",
+                blob_handle: handle,
+            }],
+            exports: vec![LeanExportSpec::host_bytes("erlkonig_mixed_lean")],
+        };
+        let bi = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+        let compiled = compile_verified_sources(
+            &tc,
+            bi,
+            &spec,
+            &[("MixedInitLean", MIXED_INIT_LEAN.to_owned())],
+            &tmp_path.join("lean"),
+        )
+        .expect("compile Lean guest");
+        eprintln!("mixed-init: lean guest compiled, loading");
+        let lean_loaded = LoadedLeanFaculty::load_verified_bytes(
+            compiled.build_inputs,
+            compiled.artifact_resource,
+            &compiled.bytes,
+        )
+        .expect("load Lean guest after Rust guest");
+        eprintln!(
+            "mixed-init: lean guest loaded; initialized_lean_runtime: rust={} lean={}",
+            rust_loaded.initialized_lean_runtime(),
+            lean_loaded.initialized_lean_runtime()
+        );
+        assert!(
+            !rust_loaded.initialized_lean_runtime(),
+            "native guest must not consume the process-global Lean runtime init"
+        );
+        assert!(
+            lean_loaded.initialized_lean_runtime(),
+            "first Lean guest in the process must run lean_initialize()"
+        );
+        eprintln!(
+            "mixed-init: lean guest_runtime={:?} dlsym(lean_initialize)={}; rust re-probe after libleanshared loaded: {}",
+            lean_loaded.guest_runtime(),
+            lean_loaded.resolves_lean_initialize(),
+            rust_loaded.resolves_lean_initialize()
+        );
+        assert_eq!(lean_loaded.guest_runtime(), FacultyGuestRuntime::Lean);
+        assert!(lean_loaded.resolves_lean_initialize());
+        assert!(
+            !rust_loaded.resolves_lean_initialize(),
+            "handle-scoped dlsym must not see libleanshared through a native guest under RTLD_LOCAL"
+        );
+        eprintln!("mixed-init: lean guest calling");
+        let lean_out = lean_loaded
+            .call_host("erlkonig_mixed_lean", &[0u8; 16], |op, _| {
+                Err(format!("unexpected op {op}"))
+            })
+            .expect("call Lean guest after Rust guest");
+        assert_eq!(String::from_utf8(lean_out).unwrap(), "lean-after-rust:16");
+        eprintln!(
+            "mixed-init: lean guest called; lean thread guard filled={}",
+            lean_thread_initialized_on_current_thread()
+        );
+        assert!(lean_thread_initialized_on_current_thread());
+
+        // The Rust guest still works after the Lean runtime came up.
+        let again = rust_loaded
+            .call_host(RUST_GUEST_EXPORT, &[0u8; 16], |op, req| match (op, req) {
+                (host_abi::OP_ARG_GET, b"name") => Ok(b"\x02again".to_vec()),
+                (host_abi::OP_ARG_GET, _) => Ok(vec![0u8]),
+                (other, _) => Err(format!("unexpected op {other}")),
+            })
+            .expect("call Rust guest after Lean guest");
+        assert_eq!(String::from_utf8(again).unwrap(), "rust-hello v1: again");
+    });
+    worker.join().expect("mixed-init worker thread");
+}
+
+/// A native guest loaded first in a fresh process must not consume the
+/// process-global Lean runtime initialization, and its `_thread_init` must
+/// not stand in for `lean_initialize_thread` on the calling thread.
+///
+/// Runs its body in a child process (this test binary, filtered to this test
+/// alone) so that (a) no other test has initialized the Lean runtime first and
+/// (b) a crash in the body is reported as a failure instead of killing the
+/// whole test binary.
+#[test]
+fn native_guest_loaded_first_leaves_lean_runtime_init_to_lean_guest() {
+    const NAME: &str = "native_guest_loaded_first_leaves_lean_runtime_init_to_lean_guest";
+    if std::env::var_os(MIXED_INIT_CHILD_ENV).is_some() {
+        mixed_native_then_lean_child_body();
+        return;
+    }
+    let module = module_path!()
+        .split_once("::")
+        .map_or(module_path!(), |(_, m)| m);
+    let filter = format!("{module}::{NAME}");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            filter.as_str(),
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(MIXED_INIT_CHILD_ENV, "1")
+        .output()
+        .expect("spawn mixed-init child test process");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    eprintln!("mixed-init child status: {:?}", out.status);
+    eprintln!("mixed-init child stdout:\n{stdout}");
+    eprintln!("mixed-init child stderr:\n{stderr}");
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "mixed native-then-Lean child failed: status={:?}",
+        out.status
+    );
+}

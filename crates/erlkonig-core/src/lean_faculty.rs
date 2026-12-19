@@ -112,6 +112,16 @@ thread_local! {
     static LEAN_THREAD_GUARD: RefCell<Option<LeanThreadGuard>> = const { RefCell::new(None) };
 }
 
+/// Whether the current OS thread has run a Lean guest's
+/// `erlkonig_faculty_thread_init` (i.e. `lean_initialize_thread`).
+#[cfg(test)]
+pub(crate) fn lean_thread_initialized_on_current_thread() -> bool {
+    LEAN_THREAD_GUARD.with(|slot| slot.borrow().is_some())
+}
+
+/// Must only be called with the thread hooks of a [`FacultyGuestRuntime::Lean`]
+/// guest: the guard is shared by every Lean guest on this thread (they all
+/// share one `libleanshared`), so a native guest's hooks must never fill it.
 fn ensure_lean_thread(init: ThreadVoidFn, finalize: ThreadVoidFn) {
     LEAN_THREAD_GUARD.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -122,6 +132,32 @@ fn ensure_lean_thread(init: ThreadVoidFn, finalize: ThreadVoidFn) {
             });
         }
     });
+}
+
+/// Runtime a loaded faculty image runs on, decided from the image itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FacultyGuestRuntime {
+    /// Links `libleanshared`: shares the process-global Lean runtime, needs
+    /// `lean_initialize()` exactly once per process and
+    /// `lean_initialize_thread()` on every calling thread.
+    Lean,
+    /// Any other image exporting the faculty ABI (e.g. a Rust `cdylib`). Owns
+    /// its runtime state; never touches the shared Lean runtime init.
+    Native,
+}
+
+/// A guest is Lean iff `lean_initialize` resolves through its own `dlopen`
+/// handle. Handle-scoped `dlsym` searches only the image and its dependency
+/// tree, so this is true exactly when the image links `libleanshared` (every
+/// artifact from `compile_verified_sources` does, via `-lleanshared`), even if
+/// another guest already brought `libleanshared` into the process.
+fn guest_runtime_of(handle: *mut c_void) -> FacultyGuestRuntime {
+    let ptr = unsafe { libc::dlsym(handle, c"lean_initialize".as_ptr()) };
+    if ptr.is_null() {
+        FacultyGuestRuntime::Native
+    } else {
+        FacultyGuestRuntime::Lean
+    }
 }
 
 /// Errors produced while discovering Lean, verifying capabilities, compiling,
@@ -1400,12 +1436,16 @@ pub struct LoadedLeanFaculty {
     call_host_fn: Option<CallHostFn>,
     export_kind_fn: Option<ExportKindFn>,
     free_fn: FreeFn,
+    guest_runtime: FacultyGuestRuntime,
+    initialized_lean_runtime: bool,
 }
 
 // SAFETY: Every exported Lean entrypoint is pure or uses Lean's thread-safe
 // runtime once `lean_initialize_thread()` has been called on the invoking OS
-// thread (enforced by `ensure_lean_thread`), and the loaded image + function
-// pointers are immutable for the lifetime of the process.
+// thread (enforced by `ensure_lean_thread` for `FacultyGuestRuntime::Lean`).
+// Native guests must be callable from any thread under the v1 guest contract
+// documented on `call_host`. The loaded image + function pointers are
+// immutable for the lifetime of the process.
 unsafe impl Send for LoadedLeanFaculty {}
 unsafe impl Sync for LoadedLeanFaculty {}
 
@@ -1532,22 +1572,40 @@ impl LoadedLeanFaculty {
         };
         let free_fn: FreeFn = unsafe { load_symbol(handle, "erlkonig_faculty_free")? };
 
-        {
-            let mut runtime_initialized =
-                RUNTIME_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let init_runtime = if *runtime_initialized { 0 } else { 1 };
-            if init_runtime == 0 {
-                // Any OS thread other than the one initializing the Lean runtime
-                // must initialize its thread-local Lean heap before running
-                // `initialize_<Mod>`, which allocates Lean objects.
-                ensure_lean_thread(thread_init, thread_finalize);
+        let guest_runtime = guest_runtime_of(handle);
+        let initialized_lean_runtime = match guest_runtime {
+            FacultyGuestRuntime::Lean => {
+                let mut runtime_initialized =
+                    RUNTIME_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let init_runtime = if *runtime_initialized { 0 } else { 1 };
+                if init_runtime == 0 {
+                    // Any OS thread other than the one initializing the Lean runtime
+                    // must initialize its thread-local Lean heap before running
+                    // `initialize_<Mod>`, which allocates Lean objects.
+                    ensure_lean_thread(thread_init, thread_finalize);
+                }
+                let rc = unsafe { init_fn(init_runtime) };
+                if rc != 0 {
+                    return Err(LeanFacultyError::ModuleInitFailed(rc));
+                }
+                *runtime_initialized = true;
+                init_runtime == 1
             }
-            let rc = unsafe { init_fn(init_runtime) };
-            if rc != 0 {
-                return Err(LeanFacultyError::ModuleInitFailed(rc));
+            FacultyGuestRuntime::Native => {
+                // A native guest has no part in the shared Lean runtime: leave
+                // `RUNTIME_INIT_LOCK` and its flag untouched (so the first Lean
+                // guest still runs `lean_initialize()`), and never run its thread
+                // hooks through the shared Lean thread guard. `init_runtime = 0`
+                // tells it the host is not asking for shared-runtime init; a
+                // native guest initializes its own per-image state in `_init`
+                // regardless of the flag.
+                let rc = unsafe { init_fn(0) };
+                if rc != 0 {
+                    return Err(LeanFacultyError::ModuleInitFailed(rc));
+                }
+                false
             }
-            *runtime_initialized = true;
-        }
+        };
 
         Ok(Arc::new(Self {
             build_inputs,
@@ -1562,6 +1620,8 @@ impl LoadedLeanFaculty {
             call_host_fn,
             export_kind_fn,
             free_fn,
+            guest_runtime,
+            initialized_lean_runtime,
         }))
     }
 
@@ -1575,6 +1635,31 @@ impl LoadedLeanFaculty {
 
     pub fn artifact_blake3(&self) -> [u8; 32] {
         self.artifact_blake3
+    }
+
+    /// Runtime of this image (`Lean` iff it links `libleanshared`).
+    pub fn guest_runtime(&self) -> FacultyGuestRuntime {
+        self.guest_runtime
+    }
+
+    /// Re-probe `dlsym(handle, "lean_initialize")` now (e.g. after other
+    /// guests loaded `libleanshared` into the process).
+    pub fn resolves_lean_initialize(&self) -> bool {
+        guest_runtime_of(self._handle) == FacultyGuestRuntime::Lean
+    }
+
+    /// Run Lean per-thread init on the calling thread for Lean guests only.
+    fn enter_guest_thread(&self) {
+        if self.guest_runtime == FacultyGuestRuntime::Lean {
+            ensure_lean_thread(self.thread_init, self.thread_finalize);
+        }
+    }
+
+    /// Whether loading this revision performed the process-global Lean runtime
+    /// initialization (`erlkonig_faculty_init(1)` -> `lean_initialize()`).
+    /// Exactly one Lean guest per process does this.
+    pub fn initialized_lean_runtime(&self) -> bool {
+        self.initialized_lean_runtime
     }
 
     #[cfg(target_os = "macos")]
@@ -1642,7 +1727,7 @@ impl LoadedLeanFaculty {
             })?;
         let c_name = CString::new(export_name)
             .map_err(|_| LeanFacultyError::InvalidExportName(export_name.to_owned()))?;
-        ensure_lean_thread(self.thread_init, self.thread_finalize);
+        self.enter_guest_thread();
 
         unsafe extern "C" fn host_free_cb(ptr: *mut u8) {
             if !ptr.is_null() {
@@ -1748,7 +1833,7 @@ impl LoadedLeanFaculty {
     ) -> Result<Vec<u8>, LeanFacultyError> {
         let c_name = CString::new(export_name)
             .map_err(|_| LeanFacultyError::InvalidExportName(export_name.to_owned()))?;
-        ensure_lean_thread(self.thread_init, self.thread_finalize);
+        self.enter_guest_thread();
 
         let mut out_ptr: *mut u8 = std::ptr::null_mut();
         let mut out_len: usize = 0;
