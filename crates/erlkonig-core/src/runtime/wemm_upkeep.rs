@@ -471,9 +471,9 @@ mod tests {
     fn wemm_worker_dedicated_session_does_not_block_main_session_during_bind() {
         use faculties::{
             maintenance::{Sink, Upkeep},
-            storage::Storage,
+            storage::{NodeId, Storage},
             wemm::{
-                Derivation, Target,
+                Backfill, Derivation, Target,
                 declared::{Binder, Config, Registration},
                 resident,
             },
@@ -506,6 +506,21 @@ mod tests {
             fn bind(
                 &mut self,
                 identity: WemmIdentity,
+                _snapshot: &(impl StoreRead + triblespace::core::repo::KeyedProofRead),
+                _node: &NodeId,
+            ) -> anyhow::Result<Self::Model> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.take() {
+                    let _ = rx.recv();
+                }
+                Ok(identity)
+            }
+
+            fn bind_legacy(
+                &mut self,
+                identity: WemmIdentity,
                 _snapshot: &impl StoreRead,
                 _subject: ed25519_dalek::VerifyingKey,
             ) -> anyhow::Result<Self::Model> {
@@ -524,7 +539,7 @@ mod tests {
                 pile: &'a mut S,
                 _target: Target,
                 _backlog: usize,
-                _signer: &'a ed25519_dalek::SigningKey,
+                _signer: &'a impl Backfill<S>,
                 _budget: Budget,
             ) -> Derivation<'a, S>
             where
@@ -561,14 +576,12 @@ mod tests {
         let main_storage = Storage::shared_from_pile(
             pile_path.clone(),
             Some(key_path.clone()),
-            None,
             shared_pile.clone(),
             signer.verifying_key(),
         );
         let wemm_storage = Storage::shared_from_pile(
             pile_path.clone(),
             Some(key_path),
-            None,
             shared_pile.clone(),
             signer.verifying_key(),
         );
