@@ -171,8 +171,7 @@ theorem renderListLine_two_variants (id a b : String) :
     renderListLine {
       id := id, names := [a, b], descriptions := [], sourceModules := [], tags := [], members := []
     } = id ++ " " ++ (a ++ " / " ++ b) ++ " [2 name variants]" := by
-  have h2 : Nat.repr 2 = "2" := by decide
-  simp [renderListLine, namesLabel, joinSep, h2]
+  simp [renderListLine, namesLabel, joinSep] <;> rfl
 
 theorem strListLt_irrefl (xs : List String) :
     strListLt xs xs = false := by
@@ -183,7 +182,7 @@ theorem strListLt_irrefl (xs : List String) :
 
 theorem entryLe_refl (e : SchemasEntry) :
     entryLe e e = true := by
-  simp [entryLe]
+  simp [entryLe] <;> exact String.lt_irrefl _
 
 theorem classifyMatches_missing (norm : String) :
     classifyMatches norm [] = .missing norm := rfl
