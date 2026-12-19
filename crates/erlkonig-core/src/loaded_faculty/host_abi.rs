@@ -62,6 +62,8 @@ pub const OP_EMIT_NOTE: u32 = 15;
 pub const OP_LEAF_PATTERN_SATISFIED: u32 = 16;
 pub const OP_ARG_KEYS: u32 = 17;
 pub const OP_ROLE_COLLECTION: u32 = 18;
+pub const OP_ARG_KEYS_PATH: u32 = 19;
+pub const OP_ARG_GET_PATH: u32 = 20;
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
@@ -192,6 +194,48 @@ fn term_for_r256(bound: Option<[u8; 32]>, var_idx: usize) -> Term<inlineencoding
         Some(raw) => Term::Const(Inline::<inlineencodings::R256>::new(raw)),
         None => Term::Var(Variable::<inlineencodings::R256>::new(var_idx)),
     }
+}
+
+fn decode_arg_path(req: &[u8]) -> Result<Vec<&str>, String> {
+    if req.len() < 4 {
+        return Err("arg path frame truncated".to_owned());
+    }
+    let count = u32::from_le_bytes(req[0..4].try_into().unwrap()) as usize;
+    let mut off = 4usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off + 4 > req.len() {
+            return Err("arg path segment length truncated".to_owned());
+        }
+        let len = u32::from_le_bytes(req[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + len > req.len() {
+            return Err("arg path segment bytes truncated".to_owned());
+        }
+        let seg = std::str::from_utf8(&req[off..off + len])
+            .map_err(|_| "arg path segment must be valid UTF-8".to_owned())?;
+        off += len;
+        out.push(seg);
+    }
+    if off != req.len() {
+        return Err("arg path frame has trailing bytes".to_owned());
+    }
+    Ok(out)
+}
+
+fn walk_arg_object<'a>(
+    root: &'a serde_json::Map<String, serde_json::Value>,
+    segments: &[&str],
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, String> {
+    let mut current = root;
+    for &seg in segments {
+        match current.get(seg) {
+            None | Some(serde_json::Value::Null) => return Ok(None),
+            Some(serde_json::Value::Object(map)) => current = map,
+            Some(_) => return Err(format!("argument '{seg}' must be an object")),
+        }
+    }
+    Ok(Some(current))
 }
 
 fn encode_mcp_arg(val: Option<&serde_json::Value>) -> Result<Vec<u8>, String> {
@@ -653,6 +697,32 @@ pub(super) fn invoke_host_bytes(
                 match frozen.roles.get(&role) {
                     Some(view) => Ok(view.collection_handle.to_vec()),
                     None => Ok(Vec::new()),
+                }
+            }
+            OP_ARG_KEYS_PATH => {
+                let segments = decode_arg_path(req)?;
+                match walk_arg_object(args_map, &segments)? {
+                    None => Ok(vec![0u8]),
+                    Some(map) => {
+                        let mut out = Vec::new();
+                        out.push(1u8);
+                        out.extend_from_slice(&(map.len() as u32).to_le_bytes());
+                        for k in map.keys() {
+                            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                            out.extend_from_slice(k.as_bytes());
+                        }
+                        Ok(out)
+                    }
+                }
+            }
+            OP_ARG_GET_PATH => {
+                let segments = decode_arg_path(req)?;
+                let Some((&last, prefix)) = segments.split_last() else {
+                    return Err("OP_ARG_GET_PATH requires at least one path segment".to_owned());
+                };
+                match walk_arg_object(args_map, prefix)? {
+                    None => Ok(vec![0u8]),
+                    Some(map) => encode_mcp_arg(map.get(last)),
                 }
             }
             other => Err(format!("unknown ABI v2 host op {other}")),
