@@ -358,22 +358,6 @@ private def sortDedupBytes (xs : List ByteArray) : List ByteArray :=
 private def containsBytes (xs : List ByteArray) (x : ByteArray) : Bool :=
   xs.any fun y => TribleId.bytesEq y x
 
-private def insertSortedUniqueNat (x : Nat) : List Nat → List Nat
-  | [] => [x]
-  | y :: ys =>
-    if x < y then x :: y :: ys
-    else if x == y then y :: ys
-    else y :: insertSortedUniqueNat x ys
-
-private def insertSortedNat (x : Nat) : List Nat → List Nat
-  | [] => [x]
-  | y :: ys =>
-    if x ≤ y then x :: y :: ys
-    else y :: insertSortedNat x ys
-
-private def sortNat (xs : List Nat) : List Nat :=
-  xs.foldl (fun acc x => insertSortedNat x acc) []
-
 /-- Stable insertion sort on `(id, taiNs)` ascending by `taiNs`. -/
 private def insertSightingStable (item : ByteArray × Int) : List (ByteArray × Int) → List (ByteArray × Int)
   | [] => [item]
@@ -561,6 +545,76 @@ private def optU64Arg (key : String) : IO (Option Nat) := do
       throw (IO.userError s!"invalid integer for `{key}`: must be non-negative")
     pure (some i.toNat)
 
+private def mergeIntervalsArray (intervals : Array (Nat × Nat)) : Array (Nat × Nat) := Id.run do
+  let mut inclusive : Array (Nat × Nat) := #[]
+  for (afterExcl, throughIncl) in intervals do
+    if throughIncl > afterExcl then
+      inclusive := inclusive.push (afterExcl + 1, throughIncl)
+  let sorted := inclusive.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
+  let mut merged : Array (Nat × Nat) := #[]
+  for (lo, hi) in sorted do
+    if merged.size == 0 then
+      merged := merged.push (lo, hi)
+    else
+      let lastIdx := merged.size - 1
+      let (curLo, curHi) := merged[lastIdx]!
+      if lo ≤ curHi + 1 then
+        merged := merged.set! lastIdx (curLo, max curHi hi)
+      else
+        merged := merged.push (lo, hi)
+  return merged
+
+private def coveredCountArray (covered : Array (Nat × Nat)) (lo hi : Nat) : Nat := Id.run do
+  let mut acc : Nat := 0
+  for (a, b) in covered do
+    let a' := max a lo
+    let b' := min b hi
+    if a' ≤ b' then
+      acc := acc + (b' - a' + 1)
+  return acc
+
+private def gapsArray (covered : Array (Nat × Nat)) (lo hi : Nat) : Array (Nat × Nat) := Id.run do
+  if hi < lo then return #[]
+  let mut out : Array (Nat × Nat) := #[]
+  let mut next := lo
+  for (a, b) in covered do
+    if b < next then
+      continue
+    if a > hi then
+      break
+    if a > next then
+      out := out.push (next, a - 1)
+    if b ≥ hi then
+      return out
+    next := b + 1
+  if next ≤ hi then
+    out := out.push (next, hi)
+  return out
+
+/-- Linear deduplication + two-pointer sweep of sorted `nums` against sorted,
+    disjoint inclusive `covered` ranges, counting `(withItems, outside)` in
+    `O(N + R)` time after `O(N log N)` `Array.qsort`. -/
+private def countItemsTwoPointer (covered : Array (Nat × Nat)) (nums : Array Nat) : Nat × Nat := Id.run do
+  let sorted := nums.qsort (fun a b => a < b)
+  let mut withItems : Nat := 0
+  let mut outside : Nat := 0
+  let mut prev? : Option Nat := none
+  let mut covIdx : Nat := 0
+  let covLen := covered.size
+  for n in sorted do
+    match prev? with
+    | some p =>
+      if p == n then continue
+    | none => pure ()
+    prev? := some n
+    while covIdx < covLen && (covered[covIdx]!).2 < n do
+      covIdx := covIdx + 1
+    if covIdx < covLen && (covered[covIdx]!).1 ≤ n then
+      withItems := withItems + 1
+    else
+      outside := outside + 1
+  return (withItems, outside)
+
 -- ============================================================================
 -- Exported ABI v2 (`HostBytes`) MCP Tools (`feed_coverage`, `feed_show`)
 -- ============================================================================
@@ -588,17 +642,17 @@ def feedV2Coverage (_input : ByteArray) : IO ByteArray := do
     leafPattern FEED_ROLE (.var vR) (.const (genId32 ATTR_FEED_AFTER_EXCLUSIVE)) (.var vAfter),
     leafPattern FEED_ROLE (.var vR) (.const (genId32 ATTR_FEED_THROUGH_INCLUSIVE)) (.var vThrough)
   ])
-  let mut intervals : List (Nat × Nat) := []
+  let mut intervals : Array (Nat × Nat) := #[]
   for r in covRows do
     match r.get? vAfter, r.get? vThrough with
     | some aVal, some tVal =>
       match u256BEToU64? aVal, u256BEToU64? tVal with
-      | some a, some t => intervals := intervals ++ [(a, t)]
+      | some a, some t => intervals := intervals.push (a, t)
       | _, _ => throw (IO.userError "coverage end exceeds u64")
     | _, _ => pure ()
-  let covered := mergeIntervals intervals
+  let covered := mergeIntervalsArray intervals
 
-  -- Cutoffs
+  -- Cutoffs (single-pass maximum, O(C))
   let vC : VarId := 0
   let vMax : VarId := 1
   let cutRows ← solveBatchedIO (andIO [
@@ -606,31 +660,32 @@ def feedV2Coverage (_input : ByteArray) : IO ByteArray := do
     leafPattern FEED_ROLE (.var vC) (.const (genId32 ATTR_FEED_COVERS)) (.const (genId32 source16)),
     leafPattern FEED_ROLE (.var vC) (.const (genId32 ATTR_FEED_MAX_ID)) (.var vMax)
   ])
-  let mut cutVals : List Nat := []
+  let mut latest? : Option Nat := none
   for r in cutRows do
     match r.get? vMax with
     | some mVal =>
       match u256BEToU64? mVal with
-      | some m => cutVals := cutVals ++ [m]
+      | some m =>
+        latest? := match latest? with
+          | some prev => some (max prev m)
+          | none => some m
       | none => throw (IO.userError "cutoff exceeds u64")
     | none => pure ()
-  let sortedCuts := sortNat cutVals
-  let latest? := sortedCuts.getLast?
 
   let (toId, whence) := match toOpt, latest? with
     | some t, _ => (t, "--to")
     | none, some l => (l, "the newest cutoff")
     | none, none =>
-      let highest := match covered.getLast? with
-        | some (_, hi) => hi
-        | none => fromId
+      let highest :=
+        if covered.size == 0 then fromId
+        else (covered[covered.size - 1]!).2
       (highest, "the highest answered id")
   if toId < fromId then
     throw (IO.userError s!"coverage --from {fromId} is above --to {toId} ({whence})")
 
-  let answered := coveredCount covered fromId toId
+  let answered := coveredCountArray covered fromId toId
 
-  -- Numbers with at least one version (native Atreides WCOJ join)
+  -- Numbers with at least one version (native Atreides WCOJ join; O(N log N) sort + two-pointer sweep)
   let vAnchor : VarId := 0
   let vNum : VarId := 1
   let vVer : VarId := 2
@@ -640,37 +695,34 @@ def feedV2Coverage (_input : ByteArray) : IO ByteArray := do
     leafPattern FEED_ROLE (.var vVer) (.const (genId32 ATTR_META_TAG)) (.const (genId32 KIND_VERSION)),
     leafPattern FEED_ROLE (.var vVer) (.const (genId32 ATTR_FEED_ITEM)) (.var vAnchor)
   ])
-  let mut numSet : List Nat := []
+  let mut numsInRange : Array Nat := #[]
   for r in verNumRows do
     match r.get? vNum with
     | some nVal =>
       match u256BEToU64? nVal with
-      | some n => numSet := insertSortedUniqueNat n numSet
+      | some n =>
+        if fromId ≤ n && n ≤ toId then
+          numsInRange := numsInRange.push n
       | none => throw (IO.userError "item number exceeds u64")
     | none => pure ()
 
-  let mut withItems : Nat := 0
-  let mut outside : Nat := 0
-  for n in numSet do
-    if fromId ≤ n && n ≤ toId then
-      if inRanges covered n then
-        withItems := withItems + 1
-      else
-        outside := outside + 1
+  let (withItems, outside) := countItemsTwoPointer covered numsInRange
 
   let total := toId - fromId + 1
-  let holes := gaps covered fromId toId
+  let holes := gapsArray covered fromId toId
   let latestStr := match latest? with
     | some l => toString l
     | none => "none"
-  let mut lines : List String := [
-    s!"{label} ids {fromId}..={toId} (newest cutoff {latestStr}): {total} ids, answered {answered} (items {withItems}, nulls {answered - withItems}), unanswered {total - answered} in {holes.length} ranges"
+  let mut lines : Array String := #[
+    s!"{label} ids {fromId}..={toId} (newest cutoff {latestStr}): {total} ids, answered {answered} (items {withItems}, nulls {answered - withItems}), unanswered {total - answered} in {holes.size} ranges"
   ]
   if outside > 0 then
-    lines := lines ++ [s!"  {outside} items seen only through updates.json, outside every answered range"]
-  for (a, b) in holes.take maxGaps do
-    lines := lines ++ [s!"  unanswered {a}..={b}"]
-  pure ((String.intercalate "\n" lines) ++ "\n").toUTF8
+    lines := lines.push s!"  {outside} items seen only through updates.json, outside every answered range"
+  let showGaps := min maxGaps holes.size
+  for i in [0:showGaps] do
+    let (a, b) := holes[i]!
+    lines := lines.push s!"  unanswered {a}..={b}"
+  pure ((String.intercalate "\n" lines.toList) ++ "\n").toUTF8
 
 @[export erlkonig_feed_v2_show]
 def feedV2Show (_input : ByteArray) : IO ByteArray := do

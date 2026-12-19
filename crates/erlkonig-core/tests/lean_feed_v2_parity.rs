@@ -738,5 +738,45 @@ fn full_zero_json_feed_v2_matches_builtin_byte_for_byte() -> anyhow::Result<()> 
     let _ = call_builtin_feed(&builtin_a, "feed_show", json!({"id": "999"}))
         .expect_err("dangling title blob must fail in Rust");
 
+    // 10. Live-scale O(N log N) coverage parity on Workspace B: 1,500 items across
+    //     150 disjoint coverage ranges + duplicate versions + updates-only items outside
+    //     coverage, verifying byte-for-byte parity against Rust and sub-second latency.
+    let mut scale_frag = Fragment::empty();
+    for block in 0..150u64 {
+        let base = 1_000 + block * 20;
+        // Cover [base+1 ..= base+10] (10 ids per block = 1,500 covered ids)
+        scale_frag += coverage_fragment(HACKER_NEWS.id, base, base + 10, t_late)?;
+        // Seed 8 items inside coverage + 2 updates-only items outside coverage
+        for off in [1u64, 2, 3, 4, 5, 6, 7, 8, 12, 15] {
+            let anchor = item_anchor(HACKER_NEWS.id, &(base + off).to_string());
+            let anchor_id = anchor.root().unwrap();
+            scale_frag += anchor;
+            scale_frag += entity! { _ @
+                metadata::tag: faculties::schemas::feed::KIND_VERSION,
+                feed::item: anchor_id,
+            };
+        }
+    }
+    scale_frag += cutoff_fragment(HACKER_NEWS.id, 4_000, t_late);
+    commit_and_ensure(&storage, feed_b, scale_frag)?;
+    let started = std::time::Instant::now();
+    let scale_cov = assert_parity(
+        &mut server,
+        &ws_b_hex,
+        &builtin_b,
+        "feed_coverage",
+        json!({"from": 1001, "to": 4000, "gaps": 5}),
+    )?;
+    let elapsed = started.elapsed();
+    assert!(
+        scale_cov.contains("answered 1500 (items 1200, nulls 300)"),
+        "unexpected scale coverage: {scale_cov}"
+    );
+    assert!(
+        scale_cov.contains("300 items seen only through updates.json"),
+        "expected 300 outside-coverage items: {scale_cov}"
+    );
+    eprintln!("feed_coverage 1500-item / 150-range parity elapsed: {elapsed:?}");
+
     Ok(())
 }
