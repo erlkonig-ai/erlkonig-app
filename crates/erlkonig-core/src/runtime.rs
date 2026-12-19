@@ -532,7 +532,8 @@ impl Runtime {
         let hosted_storage = shared_storage.clone();
         let hosted_authority = hosted_mcp.clone();
         let lean_cache_dir = layout.dir.join("lean-faculty-cache");
-        let mcp_tool_changes = tool_list_changes;
+        let mcp_tool_changes = tool_list_changes.clone();
+        let controller_tool_changes = tool_list_changes;
         app.workers.push(
             thread::Builder::new()
                 .name("erlkonig-faculties".into())
@@ -668,6 +669,7 @@ impl Runtime {
                         fd_diagnostics,
                         viewer_interests,
                         placements,
+                        controller_tool_changes,
                     );
                     if let Err(error) = &result {
                         update(&state, |s| {
@@ -1086,6 +1088,108 @@ fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) -> bool
     recoverable
 }
 
+/// Pure-observation watcher over workspace `FACULTY_SCOPE_ID` and
+/// `FACULTY_SELECTION_SCOPE_ID` foundation sets (`b246c8b1`).
+///
+/// Uses TribleSpace's native `StoreDependencies` + `CollectionRecordSelector::Foundations`
+/// PATCH diffing (zero blob reads, zero shadow catalog, ignores maintenance
+/// `MERGE`/`ATTACH` churn) so remote-synced or external faculty commits wake
+/// live `notifications/tools/list_changed` streams strictly for the affected
+/// workspace(s).
+pub(crate) struct FacultyRouteObserver<R> {
+    previous: Option<R>,
+    watched: std::collections::BTreeMap<Id, triblespace::core::repo::StoreDependencies>,
+}
+
+impl<R> Default for FacultyRouteObserver<R> {
+    fn default() -> Self {
+        Self {
+            previous: None,
+            watched: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl<R: triblespace::core::repo::StoreRead + Clone> FacultyRouteObserver<R> {
+    /// Update watched workspace faculty routes from `view`. When a baseline
+    /// snapshot is already established, notifies any workspace whose faculty or
+    /// faculty-selection route mapping changed.
+    pub(crate) fn refresh_routes(
+        &mut self,
+        view: &ConfigView,
+        changes: &faculties::mcp::notifications::ToolListChanges,
+    ) -> Result<Vec<Id>> {
+        use triblespace::core::collection::CollectionRecordSelector;
+        use triblespace::core::repo::StoreDependencies;
+        let mut next: std::collections::BTreeMap<Id, StoreDependencies> =
+            std::collections::BTreeMap::new();
+        for ws_id in view.workspace_ids()? {
+            let Ok(Some(ws)) = view.workspace(ws_id) else {
+                continue;
+            };
+            let mut deps = StoreDependencies::default();
+            for scope in [
+                crate::loaded_faculty::FACULTY_SCOPE_ID,
+                crate::loaded_faculty::FACULTY_SELECTION_SCOPE_ID,
+            ] {
+                if let Some(&root) = ws.routes.get(&scope) {
+                    deps.records
+                        .insert(CollectionRecordSelector::Foundations(root));
+                }
+            }
+            if !deps.records.is_empty() {
+                next.insert(ws_id, deps);
+            }
+        }
+        let mut notified = Vec::new();
+        if self.previous.is_some() {
+            for (&ws_id, deps) in &next {
+                let changed = self
+                    .watched
+                    .get(&ws_id)
+                    .is_none_or(|prev| prev.records != deps.records);
+                if changed {
+                    changes.notify_scope(ws_id);
+                    notified.push(ws_id);
+                }
+            }
+            for &ws_id in self.watched.keys() {
+                if !next.contains_key(&ws_id) {
+                    changes.notify_scope(ws_id);
+                    notified.push(ws_id);
+                }
+            }
+        }
+        self.watched = next;
+        if self.watched.is_empty() {
+            self.previous = None;
+        }
+        Ok(notified)
+    }
+
+    /// Compare `snapshot` against the previous observed snapshot for each
+    /// watched workspace's `faculty` and `faculty-selection` foundations.
+    /// First call establishes the baseline without firing spurious startup
+    /// notifications.
+    pub(crate) fn check(
+        &mut self,
+        snapshot: &R,
+        changes: &faculties::mcp::notifications::ToolListChanges,
+    ) -> Vec<Id> {
+        let mut notified = Vec::new();
+        if let Some(prev) = &self.previous {
+            for (&ws_id, deps) in &self.watched {
+                if snapshot.changes_for(prev, deps) != StoreChanges::NONE {
+                    changes.notify_scope(ws_id);
+                    notified.push(ws_id);
+                }
+            }
+        }
+        self.previous = Some(snapshot.clone());
+        notified
+    }
+}
+
 fn controller(
     binding: NodeBinding,
     signer: ed25519_dalek::SigningKey,
@@ -1100,8 +1204,10 @@ fn controller(
     fd_diagnostics: Arc<Diagnostics>,
     viewer_interests: crate::faculties_browser::ViewerInterests,
     placements: Option<watch::Sender<()>>,
+    tool_list_changes: faculties::mcp::notifications::ToolListChanges,
 ) -> Result<()> {
     let (reports, receiver) = mpsc::channel();
+    let mut faculty_observer: FacultyRouteObserver<PileSnapshot> = FacultyRouteObserver::default();
     let mut last_fd_sample = Instant::now() - Duration::from_secs(1);
     let mut last_fd_publish = Instant::now();
     let mut task: Option<Task> = None;
@@ -1151,11 +1257,19 @@ fn controller(
             let config = node.poll_config();
             let interest = viewer_interests.lock().unwrap_or_else(|e| e.into_inner())
                 .as_ref().and_then(std::sync::Weak::upgrade);
-            if let Some(interest) = interest {
+            if let Ok(Some(ref view)) = config {
+                let _ = faculty_observer.refresh_routes(view, &tool_list_changes);
+            }
+            if interest.is_some() || !faculty_observer.watched.is_empty() {
                 // Reuse the existing owner refresh cycle. Native snapshots
                 // compare indexed roots; no second store or history rescan.
                 let snapshot = node.pile.snapshot();
-                interest.check(snapshot.as_ref().ok(), config.is_err() || snapshot.is_err());
+                if let Some(interest) = interest {
+                    interest.check(snapshot.as_ref().ok(), config.is_err() || snapshot.is_err());
+                }
+                if let Ok(ref snap) = snapshot {
+                    faculty_observer.check(snap, &tool_list_changes);
+                }
             }
             config?.map(|view| {
                 let settings = view.settings()?;
@@ -3485,6 +3599,133 @@ mod tests {
         stop_watcher.store(true, std::sync::atomic::Ordering::Release);
         watcher_thread.join().unwrap();
         app.finish().unwrap();
+    }
+
+    #[test]
+    fn faculty_route_observer_isolates_workspaces_tracks_selection_and_ignores_merges() {
+        use triblespace::core::collection::{
+            CollectionRecordSelector, CollectionStoreExt, private_policy,
+        };
+        use triblespace::core::metadata;
+        use triblespace::core::repo::{SnapshotSource, StoreDependencies, StorageFlush};
+        use triblespace::prelude::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir_all(&layout.dir).unwrap();
+        let signer = init::prepare(&layout.bootstrap()).unwrap();
+        let mut node = NodeStore::open(&layout.default_pile(), signer.clone()).unwrap();
+
+        let fac_a = node
+            .pile
+            .collection("fac-a", private_policy(signer.verifying_key()))
+            .unwrap();
+        let sel_a = node
+            .pile
+            .collection("sel-a", private_policy(signer.verifying_key()))
+            .unwrap();
+        let fac_b = node
+            .pile
+            .collection("fac-b", private_policy(signer.verifying_key()))
+            .unwrap();
+
+        let mut ws_a_def = crate::workspace::Workspace::new("WS A");
+        ws_a_def
+            .routes
+            .insert(crate::loaded_faculty::FACULTY_SCOPE_ID, fac_a.handle());
+        ws_a_def.routes.insert(
+            crate::loaded_faculty::FACULTY_SELECTION_SCOPE_ID,
+            sel_a.handle(),
+        );
+        let view0 = node.config().unwrap();
+        let ws_a = node.put_workspace(&view0, &ws_a_def).unwrap();
+
+        let mut ws_b_def = crate::workspace::Workspace::new("WS B");
+        ws_b_def
+            .routes
+            .insert(crate::loaded_faculty::FACULTY_SCOPE_ID, fac_b.handle());
+        let view1 = node.config().unwrap();
+        let ws_b = node.put_workspace(&view1, &ws_b_def).unwrap();
+        node.pile.flush().unwrap();
+
+        let changes = faculties::mcp::notifications::ToolListChanges::new();
+        let mut obs: FacultyRouteObserver<PileSnapshot> = FacultyRouteObserver::default();
+        let view = node.config().unwrap();
+        assert!(obs.refresh_routes(&view, &changes).unwrap().is_empty());
+        let snap0 = node.pile.snapshot().unwrap();
+        assert!(
+            obs.check(&snap0, &changes).is_empty(),
+            "baseline check must not fire spurious notifications"
+        );
+
+        // Foundation commits on WS A's faculty root notify ONLY WS A (enough
+        // foundations to cross a maintenance carry boundary below).
+        for i in 0..9 {
+            node.pile
+                .commit(fac_a, &signer, entity! { metadata::name: format!("tool-{i}") })
+                .unwrap();
+        }
+        node.pile.flush().unwrap();
+        let snap1 = node.pile.snapshot().unwrap();
+        assert_eq!(obs.check(&snap1, &changes), vec![ws_a]);
+        assert!(obs.check(&snap1, &changes).is_empty());
+
+        // Maintenance MERGE on WS A's faculty root (non-foundation record!)
+        // must actually land a non-foundation record AND trigger ZERO notifications.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async { node.pile.maintain(fac_a, &signer).await })
+            .unwrap();
+        node.pile.flush().unwrap();
+        let snap_merged = node.pile.snapshot().unwrap();
+        let mut all_fac_a = StoreDependencies::default();
+        all_fac_a
+            .records
+            .insert(CollectionRecordSelector::Collection(fac_a.handle()));
+        assert_ne!(
+            snap_merged.changes_for(&snap1, &all_fac_a),
+            StoreChanges::NONE,
+            "non-vacuity: maintain() must have appended at least one non-foundation MERGE record"
+        );
+        assert!(
+            obs.check(&snap_merged, &changes).is_empty(),
+            "maintenance MERGE must not trigger tools/list_changed"
+        );
+
+        // Foundation commit on WS A's faculty-selection root notifies ONLY WS A.
+        node.pile
+            .commit(sel_a, &signer, entity! { metadata::name: "pin-1" })
+            .unwrap();
+        node.pile.flush().unwrap();
+        let snap3 = node.pile.snapshot().unwrap();
+        assert_eq!(obs.check(&snap3, &changes), vec![ws_a]);
+
+        // Foundation commit on WS B's faculty root notifies ONLY WS B.
+        node.pile
+            .commit(fac_b, &signer, entity! { metadata::name: "tool-b" })
+            .unwrap();
+        node.pile.flush().unwrap();
+        let snap4 = node.pile.snapshot().unwrap();
+        assert_eq!(obs.check(&snap4, &changes), vec![ws_b]);
+
+        // Removing both workspaces notifies both and clears the baseline snapshot.
+        let view_a = node.config().unwrap();
+        node.remove_workspace_revision(&view_a, ws_a).unwrap();
+        let view_b = node.config().unwrap();
+        node.remove_workspace_revision(&view_b, ws_b).unwrap();
+        node.pile.flush().unwrap();
+        let view_empty = node.config().unwrap();
+        let mut removed = obs.refresh_routes(&view_empty, &changes).unwrap();
+        removed.sort();
+        let mut expected = vec![ws_a, ws_b];
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert!(obs.watched.is_empty());
+        assert!(obs.previous.is_none());
+
+        node.close().unwrap();
     }
 }
 

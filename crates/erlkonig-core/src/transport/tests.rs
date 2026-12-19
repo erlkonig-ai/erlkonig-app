@@ -832,3 +832,162 @@ async fn typed_client_missing_credential_does_not_create_files_or_start_owner() 
     assert!(client::Client::connect(&layout, "http://127.0.0.1:1/").await.is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn sse_stream_reconnects_after_unexpected_eof_on_live_session_and_stops_on_refusal() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_dir, layout) = scratch();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let get_count_s = Arc::clone(&get_count);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: primary RPC connection (stays open for entire test!).
+            let (rpc_sock, _) = listener.accept().await.unwrap();
+            let rpc_task = tokio::spawn(async move {
+                let mut socket = BufReader::new(rpc_sock);
+                let req = post(&mut socket).await;
+                assert_eq!(req.method, "POST");
+                reply(
+                    &mut socket,
+                    "200 OK",
+                    "Content-Type: application/json\r\nMcp-Session-Id: live-sess\r\n",
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fixture","version":"1"}}}"#,
+                )
+                .await;
+                let req = post(&mut socket).await;
+                assert_eq!(req.headers["mcp-session-id"], "live-sess");
+                reply(&mut socket, "202 Accepted", "", "").await;
+                // Ping after SSE reconnect verifies same session stayed alive without renewal.
+                let req = post(&mut socket).await;
+                assert_eq!(req.headers["mcp-session-id"], "live-sess");
+                assert!(req.body.contains(r#""method":"ping""#), "{}", req.body);
+                reply(
+                    &mut socket,
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+                )
+                .await;
+                // Orderly EOF DELETE.
+                let req = post(&mut socket).await;
+                assert_eq!(req.method, "DELETE");
+                reply(&mut socket, "204 No Content", "", "").await;
+            });
+
+            // Companion GET #1: emit one notification then drop the SSE socket abruptly!
+            let (sse1, _) = listener.accept().await.unwrap();
+            let mut sse1 = BufReader::new(sse1);
+            let g1 = post(&mut sse1).await;
+            assert_eq!(g1.method, "GET");
+            assert_eq!(g1.headers["mcp-session-id"], "live-sess");
+            get_count_s.fetch_add(1, Ordering::SeqCst);
+            let sse_frame = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
+            sse1.get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_frame}"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            sse1.get_mut().flush().await.unwrap();
+            drop(sse1); // Unexpected EOF while primary RPC session is still live!
+
+            // Companion GET #2: must automatically reconnect with the EXACT same session id!
+            let (sse2, _) = listener.accept().await.unwrap();
+            let mut sse2 = BufReader::new(sse2);
+            let g2 = post(&mut sse2).await;
+            assert_eq!(g2.method, "GET");
+            assert_eq!(g2.headers["mcp-session-id"], "live-sess");
+            get_count_s.fetch_add(1, Ordering::SeqCst);
+            sse2.get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse_frame}"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            sse2.get_mut().flush().await.unwrap();
+            drop(sse2); // Drop again to test refusal stop on GET #3!
+
+            // Companion GET #3: return 401 Unauthorized -> bridge must stop retrying immediately!
+            let (sse3, _) = listener.accept().await.unwrap();
+            let mut sse3 = BufReader::new(sse3);
+            let g3 = post(&mut sse3).await;
+            assert_eq!(g3.method, "GET");
+            assert_eq!(g3.headers["mcp-session-id"], "live-sess");
+            get_count_s.fetch_add(1, Ordering::SeqCst);
+            reply(
+                &mut sse3,
+                "401 Unauthorized",
+                "Content-Type: application/json\r\n",
+                r#"{"error":"revoked"}"#,
+            )
+            .await;
+            drop(sse3);
+
+            // Confirm no GET #4 arrives during a 500ms window (> 2x backoff).
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "401 refusal on SSE reconnect must stop retries immediately"
+            );
+            let _ = done_tx.send(());
+            rpc_task.await.unwrap();
+        });
+
+        let (mut client_in, bridge_in) = tokio::io::duplex(16 * 1024);
+        let (bridge_out, client_out) = tokio::io::duplex(16 * 1024);
+        let layout_c = layout.clone();
+        let url_c = url.clone();
+        let bridge = tokio::spawn(async move {
+            forward(&layout_c, &url_c, bridge_in, bridge_out).await
+        });
+        let mut lines = BufReader::new(client_out).lines();
+
+        client_in
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+"#,
+            )
+            .await
+            .unwrap();
+        let init_reply = lines.next_line().await.unwrap().unwrap();
+        assert!(init_reply.contains(r#""listChanged":true"#), "{init_reply}");
+
+        // Notification 1 from GET #1.
+        let n1 = lines.next_line().await.unwrap().unwrap();
+        assert!(n1.contains("notifications/tools/list_changed"), "{n1}");
+        // Notification 2 from automatically reconnected GET #2 (no session renewal!).
+        let n2 = lines.next_line().await.unwrap().unwrap();
+        assert!(n2.contains("notifications/tools/list_changed"), "{n2}");
+
+        // Wait for GET #3 (401 refusal) + quiet check.
+        done_rx.await.unwrap();
+        assert_eq!(get_count.load(Ordering::SeqCst), 3);
+
+        // Primary RPC session still works cleanly, then closes on EOF.
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let ping_reply = lines.next_line().await.unwrap().unwrap();
+        assert!(ping_reply.contains(r#""id":2"#), "{ping_reply}");
+
+        drop(client_in);
+        bridge.await.unwrap().unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .expect("SSE reconnect test timed out");
+}
