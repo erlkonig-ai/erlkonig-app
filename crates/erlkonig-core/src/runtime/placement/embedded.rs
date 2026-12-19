@@ -29,6 +29,9 @@ pub trait ResidentModel: Send + Sync {
     fn slots(&self) -> usize;
     fn system(&self, name: &str) -> String;
     fn memory_budget(&self) -> Option<(ModelBudget, usize)>;
+    fn visual_impression_model_root(&self) -> Option<Id> {
+        None
+    }
     fn folds(&self) -> bool;
     fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>>;
 }
@@ -321,6 +324,7 @@ fn live(
         config.wake_selection.about = view.briefed.current_text.clone();
         config.wake_selection.preferred_author = existing.as_ref().map(|state| state.person);
         config.wake_selection.neutral_sealed_min_level = Some(1);
+        config.wake_selection.visual_impression_model_root = model.visual_impression_model_root();
         config
     });
     ensure!(
