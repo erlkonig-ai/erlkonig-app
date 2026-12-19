@@ -523,7 +523,7 @@ fn a_switched_node_keyed_maintenance_merges_roots_and_compresses_rank9_cover() {
 /// adopted workspace roots across all CPU index kinds (Rank9, Latest, LWW,
 /// Word + Trigram BM25, and Archive BM25 v3), carries roots via KeyedMerge,
 /// incrementally indexes a subsequent write while running, and survives a cold
-/// reopen with zero legacy records and full Host-B isolation.
+/// reopen with the original legacy records unchanged and Host-B isolation.
 #[test]
 fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_writes() {
     use faculties::archive_bm25::ARCHIVE_TEXT_BM25_MAPPING_V3;
@@ -552,18 +552,34 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
         (at, at).try_to_inline().unwrap()
     };
 
-    let dir = tempfile::tempdir().unwrap();
-    let (layout, _legacy, typed) = switched_node(dir.path());
-    let host_handle = typed.public_key().get_handle();
+    use crate::config_projection::{self, Manifest, ManifestCollection, MintSpec};
+    use clap::Parser;
+    use trible::cli::pile::collection::{Command, run};
+    use triblespace::core::blob::IntoBlob;
+    use triblespace::core::signing::SCHEME_ML_DSA_44;
+    use triblespace::core::signing_key_file::switch;
 
-    let (wiki_handle, goals_handle, archive_handle) = {
-        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir(&layout.dir).unwrap();
+    let legacy = init::prepare(&layout.bootstrap()).unwrap();
+    let place = legacy.verifying_key();
+    let (old_roots, mut before) = {
+        let mut node = NodeStore::open(&layout.default_pile(), legacy).unwrap();
         let writer = node.writer.clone();
         let view = node.config().unwrap();
-        node.put_settings(&view, &settings(true)).unwrap();
+        node.put_settings(&view, &settings(false)).unwrap();
         let view = node.config().unwrap();
-        let revision = node.create_workspace(&view, "Switched reindex bundle").unwrap();
-        let workspace = node.config().unwrap().workspace(revision).unwrap().unwrap();
+        let mut workspace = crate::workspace::Workspace::new("Switched reindex bundle");
+        for (role, label) in [
+            (wiki::DEFAULT_SCOPE_ID, "knowledge"),
+            (compass::DEFAULT_SCOPE_ID, "goals"),
+            (blockdag::DEFAULT_SCOPE_ID, "archive"),
+        ] {
+            let root = writer.private_collection(&mut node.pile, label).unwrap();
+            workspace.routes.insert(role, root.handle());
+        }
+        node.put_workspace(&view, &workspace).unwrap();
 
         let wiki_h = workspace.routes[&wiki::DEFAULT_SCOPE_ID];
         let goals_h = workspace.routes[&compass::DEFAULT_SCOPE_ID];
@@ -575,9 +591,7 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
         let archive_col = Collection::<SimpleArchive>::open(&snap, archive_h).unwrap();
         drop(snap);
 
-        // Pre-seed 9 keyed commits in each root (simulating C6 adoption, with
-        // ZERO pre-registered attached descriptors — the live switched owner's
-        // workspace registration must discover, register, and index them cold).
+        // Seed the old collections before changing keys.
         for i in 0..9u32 {
             let wiki_frag = entity! {
                 wiki::attrs::title: format!("Reindex Title {i}"),
@@ -598,11 +612,147 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
             let arc_frag = entity! {
                 blockdag::content_fact::payload: format!("adopted archive transcript gamma{i}"),
             };
-            writer.commit(&mut node.pile, archive_col, arc_frag).unwrap();
+            writer
+                .commit(&mut node.pile, archive_col, arc_frag)
+                .unwrap();
         }
+        node.pile.flush().unwrap();
+        let records = legacy_records(&node.pile.snapshot().unwrap());
         node.close().unwrap();
-        (wiki_h, goals_h, archive_h)
+        ([wiki_h, goals_h, archive_h], records)
     };
+    before.sort_unstable();
+    assert!(before.len() >= 27);
+    let next = signing_key_file::init_typed(&layout.dir.join(switch::NEXT_NAME), SCHEME_ML_DSA_44)
+        .unwrap();
+    let public = next.public_key();
+    let host_handle = public.get_handle();
+    let manifest = switch::Manifest::parse(
+        format!(
+            "{}\ncoordinator rehearsal\nhost scratch dir {} old-ed25519 {} new-handle {}\n",
+            switch::MANIFEST_VERSION_LINE,
+            layout.dir.display(),
+            hex::encode(place.to_bytes()),
+            hex::encode(host_handle.raw)
+        )
+        .as_bytes(),
+        "scratch",
+    )
+    .unwrap();
+    switch::init(&layout.dir, &manifest).unwrap();
+    switch::intend(&layout.dir, &manifest, &switch::Intent::Forward).unwrap();
+    assert_eq!(
+        switch::run(&layout.dir, &manifest).unwrap(),
+        switch::State::Five
+    );
+    let LoadedKey::Typed(typed) = signing_key_file::load_any(&layout.default_key()).unwrap() else {
+        panic!("typed key expected");
+    };
+    assert_eq!(typed.public_key().get_handle(), host_handle);
+    let prior = crate::node_store::read_only_snapshot_as(
+        &layout.default_pile(),
+        faculties::storage::Host::Switched {
+            place,
+            handle: host_handle,
+        },
+    )
+    .unwrap();
+    let roots = old_roots.map(|old| {
+        let (_, d) =
+            config_projection::successor_descriptor(&prior, old, std::slice::from_ref(&public), 1)
+                .unwrap();
+        IntoBlob::<SimpleArchive>::to_blob(d.facts().clone()).get_handle()
+    });
+    drop(prior);
+    let [wiki_handle, goals_handle, archive_handle] = roots;
+    let manifest = Manifest {
+        host: Some("scratch".into()),
+        legacy_public: hex::encode(place.to_bytes()),
+        typed_handle: hex::encode(host_handle.raw),
+        collections: old_roots
+            .into_iter()
+            .zip(roots)
+            .map(|(old, new)| ManifestCollection {
+                legacy: hex::encode(old.raw),
+                successor: hex::encode(new.raw),
+                mint: Some(MintSpec {
+                    roots: vec!["self".into()],
+                    threshold: 1,
+                }),
+                adopt: true,
+            })
+            .collect(),
+        expected_selections: roots.map(|r| hex::encode(r.raw)).to_vec(),
+        consumers: vec![],
+    };
+    let project = |apply| {
+        let (report, ok) = config_projection::project(
+            &layout.default_pile(),
+            &layout.default_key(),
+            Some(place.to_bytes()),
+            &manifest,
+            true,
+            apply,
+        )
+        .unwrap();
+        assert!(ok, "{report}");
+        report
+    };
+    let size = || std::fs::metadata(layout.default_pile()).unwrap().len();
+    let initial = size();
+    project(false);
+    assert_eq!(initial, size());
+    let report = project(true);
+    let plans: Vec<_> = report
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with("trible pile collection adopt "))
+        .collect();
+    assert_eq!(plans.len(), 3, "{report}");
+    // The dry run and repeat must leave the entire scratch store unchanged.
+    for (apply, append) in [(false, false), (true, true), (true, false)] {
+        let start = size();
+        for line in &plans {
+            let mut args = vec!["trible-pile-collection"];
+            args.extend(line.split_whitespace().skip(3));
+            if apply {
+                args.push("--apply");
+            }
+            run(Command::try_parse_from(args).unwrap()).unwrap();
+        }
+        if append {
+            assert!(size() > start);
+        } else {
+            assert_eq!(start, size());
+        }
+    }
+    {
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        assert!(!view.settings().unwrap().maintenance_enabled);
+        let snap = node.pile.snapshot().unwrap();
+        let ws = view.select_workspace("Switched reindex bundle").unwrap();
+        let data = |root| {
+            let col = Collection::<SimpleArchive>::open(&snap, root).unwrap();
+            let facts: TribleSet = snap.collection(col).unwrap().view().unwrap();
+            facts
+        };
+        let roles = [
+            wiki::DEFAULT_SCOPE_ID,
+            compass::DEFAULT_SCOPE_ID,
+            blockdag::DEFAULT_SCOPE_ID,
+        ];
+        for ((old, root), role) in old_roots.into_iter().zip(roots).zip(roles) {
+            assert_eq!(ws.routes[&role], root);
+            assert_eq!(snap.keyed_commits(root).unwrap().len(), 9);
+            let original = data(old);
+            assert!(!original.is_empty());
+            assert!(data(root) == original, "adoption changed the visible facts");
+        }
+        drop(snap);
+        node.put_settings(&view, &settings(true)).unwrap();
+        node.close().unwrap();
+    }
 
     let all_attached_ready = |snap: &triblespace::core::repo::pile::PileSnapshot,
                               root: CollectionHandle,
@@ -764,7 +914,7 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
 
     app.finish().unwrap();
 
-    // Cold reopen as Host A: verify zero legacy records and exact search hits for
+    // Cold reopen as Host A: verify no new legacy records and exact search hits for
     // both adopted records and subsequent live writes across BM25 Word, Trigram,
     // LWW, and Archive BM25 v3.
     let snap = crate::node_store::read_only_snapshot_as(
@@ -772,10 +922,9 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
         faculties::storage::Host::Keyed(host_handle),
     )
     .unwrap();
-    assert!(
-        legacy_records(&snap).is_empty(),
-        "switched owner maintenance must append zero legacy records"
-    );
+    let mut after = legacy_records(&snap);
+    after.sort_unstable();
+    assert_eq!(before, after, "no legacy writes after switch");
 
     let mut word_hits = 0usize;
     let mut trigram_hits = 0usize;
