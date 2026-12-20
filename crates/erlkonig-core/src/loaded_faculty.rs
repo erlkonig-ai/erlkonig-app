@@ -2032,3 +2032,5 @@ pub mod host_abi;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod rust_goals_tests;

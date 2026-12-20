@@ -1,0 +1,643 @@
+//! The host of a native faculty guest, as TribleSpace sources.
+//!
+//! A guest reads through three adapters over the ABI v2 host operations
+//! (`erlkonig-core`, `loaded_faculty/host_abi.rs`): [`HostFacts`] is a
+//! [`TriblePattern`], [`HostRegister`] answers `has`, and [`HostTexts`] is a
+//! [`BlobStoreGet`]. The query engine is TribleSpace's own, so code written
+//! against those traits runs unchanged in the host and in a guest.
+//!
+//! # A failed host call
+//!
+//! A constraint cannot return an error. An adapter that proposed nothing after
+//! a failed call would turn the failure into an answer: "no goals". So [`Host`]
+//! keeps the first error and makes no further calls, the adapters finish the
+//! query quickly on empty answers, and [`Host::run`] returns that error in
+//! place of whatever the code produced from them: text, an error of its own, or
+//! a panic.
+
+pub mod abi;
+
+use std::cell::{Cell, RefCell};
+use std::ffi::{c_int, c_void};
+use std::fmt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::thread::ThreadId;
+
+use anybytes::Bytes;
+use triblespace::core::blob::{Blob, BlobEncoding, TryFromBlob};
+use triblespace::core::id::Id;
+use triblespace::core::inline::encodings::genid::GenId;
+use triblespace::core::inline::encodings::hash::Handle;
+use triblespace::core::inline::{Inline, InlineEncoding, RawInline};
+use triblespace::core::query::{
+    Binding, Candidates, Constraint, ContainsConstraint, Frontier, ProposalBuffer, RawTerm, Term,
+    TriblePattern, Variable, VariableId, VariableSet,
+};
+use triblespace::core::repo::BlobStoreGet;
+
+pub type HostOpCb =
+    unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, *mut *mut u8, *mut usize) -> c_int;
+pub type HostFreeCb = unsafe extern "C" fn(*mut u8);
+
+const OP_PATTERN_ESTIMATE: u32 = 1;
+const OP_PATTERN_PROPOSE: u32 = 2;
+const OP_PATTERN_CONFIRM: u32 = 3;
+const OP_LWW_ESTIMATE: u32 = 4;
+const OP_LWW_PROPOSE: u32 = 5;
+const OP_LWW_CONFIRM: u32 = 6;
+const OP_GET_BLOB: u32 = 7;
+const OP_ARG_GET: u32 = 14;
+const OP_EMIT_NOTE: u32 = 15;
+const OP_PATTERN_SATISFIED: u32 = 16;
+const OP_ARG_KEYS: u32 = 17;
+
+/// One call's host. Valid until the guest entry point that received it returns.
+pub struct Host {
+    op: HostOpCb,
+    free: HostFreeCb,
+    ctx: *mut c_void,
+    thread: ThreadId,
+    failed: Cell<bool>,
+    error: RefCell<Option<String>>,
+    off_thread: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: `TriblePattern::PatternConstraint` must be `Send + Sync`, but the
+// guest contract allows host calls only on the entering thread. Every access
+// to the cells and to `ctx` is behind `on_entering_thread`, which refuses any
+// other thread; `off_thread` is the only field such a thread touches.
+unsafe impl Send for Host {}
+unsafe impl Sync for Host {}
+
+impl Host {
+    /// # Safety
+    /// `op`, `free` and `ctx` are the ones one `_call_host` received, and the
+    /// value does not outlive that call.
+    pub unsafe fn new(op: HostOpCb, free: HostFreeCb, ctx: *mut c_void) -> Self {
+        Self {
+            op,
+            free,
+            ctx,
+            thread: std::thread::current().id(),
+            failed: Cell::new(false),
+            error: RefCell::new(None),
+            off_thread: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Run a faculty. A failed host call wins over everything `body` made of it.
+    pub fn run(&self, body: impl FnOnce(&Host) -> Result<String, String>) -> Outcome {
+        let result = catch_unwind(AssertUnwindSafe(|| body(self)));
+        if let Some(error) = self.error.borrow_mut().take() {
+            return Outcome::Error(error);
+        }
+        if self.off_thread.load(std::sync::atomic::Ordering::Acquire) {
+            return Outcome::Error(
+                "the guest read its host from a thread other than the one that entered it"
+                    .to_owned(),
+            );
+        }
+        match result {
+            Ok(Ok(text)) => Outcome::Text(text),
+            Ok(Err(error)) => Outcome::Error(error),
+            Err(_) => Outcome::Panic,
+        }
+    }
+
+    fn on_entering_thread(&self) -> bool {
+        if std::thread::current().id() == self.thread {
+            return true;
+        }
+        self.off_thread
+            .store(true, std::sync::atomic::Ordering::Release);
+        false
+    }
+
+    /// Keep `error` if it is the first, and stop calling the host.
+    fn fail(&self, error: String) {
+        if !self.failed.replace(true) {
+            *self.error.borrow_mut() = Some(error);
+        }
+    }
+
+    /// One host operation. `None` after any failure, this one included.
+    fn call(&self, op: u32, request: &[u8]) -> Option<Vec<u8>> {
+        if !self.on_entering_thread() || self.failed.get() {
+            return None;
+        }
+        let mut response: *mut u8 = std::ptr::null_mut();
+        let mut len = 0usize;
+        // SAFETY: `new`'s contract, on the entering thread, and not reentrant:
+        // the host never calls back into the guest.
+        let code = unsafe {
+            (self.op)(
+                self.ctx,
+                op,
+                request.as_ptr(),
+                request.len(),
+                &mut response,
+                &mut len,
+            )
+        };
+        let bytes = if response.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: the host returned `len` bytes the guest owns until freed.
+            let bytes = unsafe { std::slice::from_raw_parts(response, len) }.to_vec();
+            unsafe { (self.free)(response) };
+            bytes
+        };
+        if code == 0 {
+            return Some(bytes);
+        }
+        self.fail(format!(
+            "host operation {op} failed ({code}): {}",
+            String::from_utf8_lossy(&bytes)
+        ));
+        None
+    }
+
+    /// `decode` the response to `op`; one that does not decode is a failure.
+    fn ask<T>(
+        &self,
+        op: u32,
+        request: &[u8],
+        decode: impl FnOnce(&mut Reader<'_>) -> Option<T>,
+    ) -> Option<T> {
+        let response = self.call(op, request)?;
+        let mut reader = Reader(&response);
+        match decode(&mut reader) {
+            Some(value) if reader.0.is_empty() => Some(value),
+            _ => {
+                self.fail(format!(
+                    "host operation {op} answered {} bytes this guest cannot read",
+                    response.len()
+                ));
+                None
+            }
+        }
+    }
+
+    /// The facts of the collection filling `role`.
+    pub fn facts(&self, role: Id) -> HostFacts<'_> {
+        HostFacts { host: self, role }
+    }
+
+    /// The register over `(identity, order)` attached to the collection filling
+    /// `role`. A register the host does not hold has no current states.
+    pub fn register(&self, role: Id, identity: Id, order: Id) -> HostRegister<'_> {
+        HostRegister {
+            host: self,
+            role,
+            identity,
+            order,
+        }
+    }
+
+    /// Blobs that facts this call has read name.
+    pub fn texts(&self) -> HostTexts<'_> {
+        HostTexts { host: self }
+    }
+
+    /// Say something beside the result.
+    pub fn note(&self, note: &str) {
+        self.call(OP_EMIT_NOTE, note.as_bytes());
+    }
+
+    /// Refuse an argument this faculty does not take.
+    pub fn only_arguments(&self, known: &[&str]) -> Result<(), String> {
+        let names = self
+            .ask(OP_ARG_KEYS, &[], |reader| {
+                let count = reader.u32()?;
+                (0..count)
+                    .map(|_| reader.string())
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_default();
+        match names.iter().find(|name| !known.contains(&name.as_str())) {
+            Some(name) => Err(format!("unknown argument `{name}`")),
+            None => Ok(()),
+        }
+    }
+
+    pub fn flag(&self, name: &str) -> Result<Option<bool>, String> {
+        self.argument(name, |tag, reader| match tag {
+            0 => Some(None),
+            1 => Some(Some(reader.u8()? != 0)),
+            _ => None,
+        })
+    }
+
+    pub fn strings(&self, name: &str) -> Result<Vec<String>, String> {
+        self.argument(name, |tag, reader| match tag {
+            0 => Some(Vec::new()),
+            3 => {
+                let count = reader.u32()?;
+                (0..count).map(|_| reader.string()).collect()
+            }
+            _ => None,
+        })
+    }
+
+    /// A value of the wrong type is the caller's mistake, not a host failure.
+    fn argument<T: Default>(
+        &self,
+        name: &str,
+        decode: impl FnOnce(u8, &mut Reader<'_>) -> Option<T>,
+    ) -> Result<T, String> {
+        let Some(response) = self.call(OP_ARG_GET, name.as_bytes()) else {
+            return Ok(T::default());
+        };
+        let mut reader = Reader(&response);
+        reader
+            .u8()
+            .and_then(|tag| decode(tag, &mut reader))
+            .filter(|_| reader.0.is_empty())
+            .ok_or_else(|| format!("argument `{name}` has the wrong type"))
+    }
+}
+
+/// How a call ended.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Text(String),
+    Error(String),
+    Panic,
+}
+
+/// The unread rest of a host response.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(len)?;
+        self.0 = rest;
+        Some(head)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn count(&mut self) -> Option<usize> {
+        let count = u64::from_le_bytes(self.take(8)?.try_into().ok()?);
+        Some(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+    fn value(&mut self) -> Option<RawInline> {
+        self.take(32)?.try_into().ok()
+    }
+    fn string(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        String::from_utf8(self.take(len)?.to_vec()).ok()
+    }
+}
+
+/// One entity, attribute and value position each, bound or not.
+type Row = [Option<RawInline>; 3];
+
+fn put_row(request: &mut Vec<u8>, row: &Row) {
+    for value in row {
+        request.push(u8::from(value.is_some()));
+        request.extend_from_slice(&value.unwrap_or_default());
+    }
+}
+
+/// The facts of one role's collection.
+#[derive(Clone, Copy)]
+pub struct HostFacts<'h> {
+    host: &'h Host,
+    role: Id,
+}
+
+impl TriblePattern for HostFacts<'_> {
+    type PatternConstraint<'a>
+        = HostPattern<'a>
+    where
+        Self: 'a;
+
+    fn pattern<'a, V: InlineEncoding>(
+        &'a self,
+        e: impl Into<Term<GenId>>,
+        a: impl Into<Term<GenId>>,
+        v: impl Into<Term<V>>,
+    ) -> HostPattern<'a> {
+        HostPattern {
+            host: self.host,
+            role: self.role,
+            terms: [e.into().erase(), a.into().erase(), v.into().erase()],
+        }
+    }
+}
+
+/// `{ e @ a: v }` over a [`HostFacts`].
+pub struct HostPattern<'a> {
+    host: &'a Host,
+    role: Id,
+    terms: [RawTerm; 3],
+}
+
+impl HostPattern<'_> {
+    /// The position the host solves for `variable`: the first that names it.
+    fn slot(&self, variable: VariableId) -> Option<usize> {
+        self.terms.iter().position(|term| term.is_var(variable))
+    }
+
+    /// Whether `variable` stands in more than one position. The host solves one
+    /// at a time, so its proposals then still have to be confirmed.
+    fn repeats(&self, variable: VariableId) -> bool {
+        self.terms
+            .iter()
+            .filter(|term| term.is_var(variable))
+            .count()
+            > 1
+    }
+
+    fn row(&self, binding: &Binding) -> Row {
+        self.terms
+            .each_ref()
+            .map(|term| term.position_value(binding).copied())
+    }
+
+    /// `row` with every position naming `variable` holding `value`.
+    fn with(&self, mut row: Row, variable: VariableId, value: RawInline) -> Row {
+        for (position, term) in row.iter_mut().zip(&self.terms) {
+            if term.is_var(variable) {
+                *position = Some(value);
+            }
+        }
+        row
+    }
+
+    fn request(&self, slot: usize, rows: &[Row]) -> Vec<u8> {
+        let mut request = Vec::with_capacity(21 + rows.len() * 99);
+        request.extend_from_slice(&self.role[..]);
+        request.push(slot as u8);
+        request.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for row in rows {
+            put_row(&mut request, row);
+        }
+        request
+    }
+
+    /// Which of these rows the facts hold. None of them, after a failure.
+    fn held(&self, slot: usize, rows: &[Row]) -> Vec<bool> {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        self.host
+            .ask(OP_PATTERN_CONFIRM, &self.request(slot, rows), |reader| {
+                let verdicts = reader.take(rows.len())?;
+                Some(verdicts.iter().map(|&verdict| verdict != 0).collect())
+            })
+            .unwrap_or_else(|| vec![false; rows.len()])
+    }
+}
+
+impl<'a> Constraint<'a> for HostPattern<'a> {
+    fn variables(&self) -> VariableSet {
+        let mut variables = VariableSet::new_empty();
+        for term in &self.terms {
+            term.add_to(&mut variables);
+        }
+        variables
+    }
+
+    /// `Some` for every variable of the pattern, failed or not: the engine reads
+    /// which constraints apply off one row of a batch.
+    fn estimate(&self, variable: VariableId, binding: &Binding) -> Option<usize> {
+        let slot = self.slot(variable)?;
+        let mut request = Vec::with_capacity(116);
+        request.extend_from_slice(&self.role[..]);
+        request.push(slot as u8);
+        put_row(&mut request, &self.row(binding));
+        Some(
+            self.host
+                .ask(OP_PATTERN_ESTIMATE, &request, |reader| reader.count())
+                .unwrap_or(0),
+        )
+    }
+
+    fn propose(
+        &self,
+        variable: VariableId,
+        frontier: &Frontier<'_>,
+        proposals: &mut ProposalBuffer,
+    ) {
+        let Some(slot) = self.slot(variable) else {
+            return;
+        };
+        if frontier.is_empty() {
+            return;
+        }
+        let rows: Vec<Row> = frontier.rows().map(|binding| self.row(&binding)).collect();
+        let found = self
+            .host
+            .ask(OP_PATTERN_PROPOSE, &self.request(slot, &rows), |reader| {
+                rows.iter()
+                    .map(|_| {
+                        let count = reader.u32()?;
+                        (0..count).map(|_| reader.value()).collect()
+                    })
+                    .collect::<Option<Vec<Vec<RawInline>>>>()
+            })
+            .unwrap_or_default();
+        for (parent, (row, mut values)) in rows.iter().zip(found).enumerate() {
+            if self.repeats(variable) {
+                let filled: Vec<Row> = values
+                    .iter()
+                    .map(|value| self.with(*row, variable, *value))
+                    .collect();
+                let mut held = self.held(slot, &filled).into_iter();
+                values.retain(|_| held.next().unwrap_or(false));
+            }
+            proposals.open(parent as u32);
+            proposals.extend_from_slice(&values);
+        }
+    }
+
+    fn confirm(&self, variable: VariableId, frontier: &Frontier<'_>, cands: &mut Candidates<'_>) {
+        let Some(slot) = self.slot(variable) else {
+            return;
+        };
+        let live: Vec<usize> = (0..cands.len()).filter(|&i| cands.is_live(i)).collect();
+        let rows: Vec<Row> = live
+            .iter()
+            .map(|&i| {
+                let row = self.row(&frontier.row(cands.parent(i) as usize));
+                self.with(row, variable, cands.values()[i])
+            })
+            .collect();
+        for (i, held) in live.into_iter().zip(self.held(slot, &rows)) {
+            if !held {
+                cands.kill(i);
+            }
+        }
+    }
+
+    /// Only a fully bound pattern can be shown to fail.
+    fn satisfied(&self, binding: &Binding) -> bool {
+        let row = self.row(binding);
+        if row.iter().any(Option::is_none) {
+            return true;
+        }
+        let mut request = Vec::with_capacity(115);
+        request.extend_from_slice(&self.role[..]);
+        put_row(&mut request, &row);
+        self.host
+            .ask(OP_PATTERN_SATISFIED, &request, |reader| reader.u8())
+            .is_some_and(|held| held != 0)
+    }
+}
+
+/// The current states of one maintained register.
+#[derive(Clone, Copy)]
+pub struct HostRegister<'h> {
+    host: &'h Host,
+    role: Id,
+    identity: Id,
+    order: Id,
+}
+
+impl<'h> ContainsConstraint<'h, GenId> for HostRegister<'h> {
+    type Constraint = HostCurrent<'h>;
+
+    fn has(self, variable: Variable<GenId>) -> HostCurrent<'h> {
+        HostCurrent {
+            register: self,
+            variable: variable.index,
+        }
+    }
+}
+
+/// Membership of one variable in a [`HostRegister`].
+pub struct HostCurrent<'h> {
+    register: HostRegister<'h>,
+    variable: VariableId,
+}
+
+impl HostCurrent<'_> {
+    fn request(&self) -> Vec<u8> {
+        let HostRegister {
+            role,
+            identity,
+            order,
+            ..
+        } = self.register;
+        [&role[..], &identity[..], &order[..]].concat()
+    }
+}
+
+impl<'h> Constraint<'h> for HostCurrent<'h> {
+    fn variables(&self) -> VariableSet {
+        VariableSet::new_singleton(self.variable)
+    }
+
+    fn estimate(&self, variable: VariableId, _binding: &Binding) -> Option<usize> {
+        (variable == self.variable).then(|| {
+            self.register
+                .host
+                .ask(OP_LWW_ESTIMATE, &self.request(), |reader| reader.count())
+                .unwrap_or(0)
+        })
+    }
+
+    fn propose(
+        &self,
+        variable: VariableId,
+        frontier: &Frontier<'_>,
+        proposals: &mut ProposalBuffer,
+    ) {
+        if variable != self.variable || frontier.is_empty() {
+            return;
+        }
+        let current: Vec<RawInline> = self
+            .register
+            .host
+            .ask(OP_LWW_PROPOSE, &self.request(), |reader| {
+                let count = reader.u32()?;
+                (0..count).map(|_| reader.value()).collect()
+            })
+            .unwrap_or_default();
+        for parent in 0..frontier.len() {
+            proposals.open(parent as u32);
+            proposals.extend_from_slice(&current);
+        }
+    }
+
+    fn confirm(&self, variable: VariableId, _frontier: &Frontier<'_>, cands: &mut Candidates<'_>) {
+        if variable != self.variable {
+            return;
+        }
+        let live: Vec<usize> = (0..cands.len()).filter(|&i| cands.is_live(i)).collect();
+        if live.is_empty() {
+            return;
+        }
+        let mut request = self.request();
+        request.extend_from_slice(&(live.len() as u32).to_le_bytes());
+        for &i in &live {
+            request.extend_from_slice(&cands.values()[i]);
+        }
+        let held = self
+            .register
+            .host
+            .ask(OP_LWW_CONFIRM, &request, |reader| {
+                Some(reader.take(live.len())?.to_vec())
+            })
+            .unwrap_or_else(|| vec![0; live.len()]);
+        for (i, held) in live.into_iter().zip(held) {
+            if held == 0 {
+                cands.kill(i);
+            }
+        }
+    }
+}
+
+/// Blobs named by facts the call has read.
+#[derive(Clone, Copy)]
+pub struct HostTexts<'h> {
+    host: &'h Host,
+}
+
+/// Why a blob could not be read.
+#[derive(Debug)]
+pub enum HostBlobError<E> {
+    /// The host refused; [`Host::run`] reports why.
+    Host,
+    /// The bytes are not of the type asked for.
+    Decode(E),
+}
+
+impl<E: fmt::Display> fmt::Display for HostBlobError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Host => write!(f, "the host could not read a blob"),
+            Self::Decode(error) => write!(f, "decode a blob: {error}"),
+        }
+    }
+}
+
+impl<E: std::error::Error> std::error::Error for HostBlobError<E> {}
+
+impl BlobStoreGet for HostTexts<'_> {
+    type GetError<E: std::error::Error + Send + Sync + 'static> = HostBlobError<E>;
+
+    fn get<T, S>(
+        &self,
+        handle: Inline<Handle<S>>,
+    ) -> Result<T, HostBlobError<<T as TryFromBlob<S>>::Error>>
+    where
+        S: BlobEncoding + 'static,
+        T: TryFromBlob<S>,
+        Handle<S>: InlineEncoding,
+    {
+        let bytes = self
+            .host
+            .call(OP_GET_BLOB, &handle.raw)
+            .ok_or(HostBlobError::Host)?;
+        // The host hands out only bytes its store has checked against the handle.
+        Blob::<S>::with_handle(Bytes::from_source(bytes), handle)
+            .try_from_blob()
+            .map_err(HostBlobError::Decode)
+    }
+}
