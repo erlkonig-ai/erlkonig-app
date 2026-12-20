@@ -526,6 +526,20 @@ impl HostCurrent<'_> {
         } = self.register;
         [&role[..], &identity[..], &order[..]].concat()
     }
+
+    /// Which of `states` are current. None of them, after a failure.
+    fn current(&self, states: &[RawInline]) -> Vec<bool> {
+        let mut request = self.request();
+        request.extend_from_slice(&(states.len() as u32).to_le_bytes());
+        request.extend_from_slice(states.as_flattened());
+        self.register
+            .host
+            .ask(OP_LWW_CONFIRM, &request, |reader| {
+                let verdicts = reader.take(states.len())?;
+                Some(verdicts.iter().map(|&verdict| verdict != 0).collect())
+            })
+            .unwrap_or_else(|| vec![false; states.len()])
+    }
 }
 
 impl<'h> Constraint<'h> for HostCurrent<'h> {
@@ -573,23 +587,20 @@ impl<'h> Constraint<'h> for HostCurrent<'h> {
         if live.is_empty() {
             return;
         }
-        let mut request = self.request();
-        request.extend_from_slice(&(live.len() as u32).to_le_bytes());
-        for &i in &live {
-            request.extend_from_slice(&cands.values()[i]);
-        }
-        let held = self
-            .register
-            .host
-            .ask(OP_LWW_CONFIRM, &request, |reader| {
-                Some(reader.take(live.len())?.to_vec())
-            })
-            .unwrap_or_else(|| vec![0; live.len()]);
-        for (i, held) in live.into_iter().zip(held) {
-            if held == 0 {
+        let states: Vec<RawInline> = live.iter().map(|&i| cands.values()[i]).collect();
+        for (i, current) in live.into_iter().zip(self.current(&states)) {
+            if !current {
                 cands.kill(i);
             }
         }
+    }
+
+    /// A union keeps an arm open for a row only if this says so: a state that
+    /// is bound and not current closes it.
+    fn satisfied(&self, binding: &Binding) -> bool {
+        binding
+            .get(self.variable)
+            .is_none_or(|state| self.current(&[*state]) == [true])
     }
 }
 
