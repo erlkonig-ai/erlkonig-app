@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::anyhow;
+use erlkonig_core::HOST_TARGET;
 use erlkonig_core::config::NodeBinding;
 use erlkonig_core::init;
 use erlkonig_core::lean_faculty::{
@@ -34,7 +35,7 @@ use erlkonig_core::lean_faculty::{
     compile_verified_sources,
 };
 use erlkonig_core::loaded_faculty::{
-    FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
+    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
     LoadedFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
 };
 use erlkonig_core::node_store::NodeStore;
@@ -274,9 +275,13 @@ fn full_zero_json_schemas_v2_matches_builtin_byte_for_byte() -> anyhow::Result<(
             &[],
             sym,
             Some(SCHEMAS_V2_SRC.as_bytes()),
-            Some(&compiled.bytes),
-            Some(&build_hex),
-            Some(&art_hex),
+            Some(&ArtifactPublish {
+                bytes: &compiled.bytes,
+                build_input_digest: &build_hex,
+                artifact_digest: &art_hex,
+                target: HOST_TARGET,
+                toolchain: None,
+            }),
             &[],
         )?;
         select_workspace_tool_pinned(&storage, sel_col, name, rev, &build_hex, &art_hex, &[])?;

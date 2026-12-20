@@ -17,6 +17,7 @@ use triblespace::core::collection::{
 use triblespace::core::repo::StorageFlush;
 
 use super::*;
+use crate::HOST_TARGET;
 use crate::config::NodeBinding;
 use crate::init;
 use crate::node_store::NodeStore;
@@ -251,8 +252,6 @@ fn migrated_goals_list_isolates_two_workspaces_sharing_one_faculty_collection() 
         "goals_list_v1",
         Some(b"-- goals_list v1 source"),
         None,
-        None,
-        None,
         &[],
     )
     .unwrap();
@@ -315,8 +314,6 @@ fn withheld_domain_collection_access_never_leaks_other_workspace_or_cached_outpu
         GOALS_LIST_SCHEMA,
         &[GOALS_SCOPE],
         "goals_list_v1",
-        None,
-        None,
         None,
         None,
         &[],
@@ -403,8 +400,6 @@ fn hot_swap_pins_inflight_revision_rejects_broken_candidate_rolls_back_and_refus
         "goals_list_v1",
         None,
         None,
-        None,
-        None,
         &[],
     )
     .unwrap();
@@ -418,8 +413,6 @@ fn hot_swap_pins_inflight_revision_rejects_broken_candidate_rolls_back_and_refus
         "goals_list_v2_tagged",
         None,
         None,
-        None,
-        None,
         &[rev_v1],
     )
     .unwrap();
@@ -431,8 +424,6 @@ fn hot_swap_pins_inflight_revision_rejects_broken_candidate_rolls_back_and_refus
         GOALS_LIST_SCHEMA,
         &[GOALS_SCOPE],
         "broken_unverified_entry",
-        None,
-        None,
         None,
         None,
         &[rev_v2],
@@ -641,8 +632,6 @@ fn undeclared_role_is_refused_and_unknown_domain_tool_runs_without_host_knowledg
         &[GOALS_SCOPE],
         "custom_probe_v1",
         Some(b"-- fresh unknown-domain source"),
-        None,
-        None,
         None,
         &[],
     )
@@ -965,9 +954,13 @@ def goalsListV2Entry (input : ByteArray) : IO ByteArray := do
             &[GOALS_SCOPE],
             export_sym,
             Some(source.as_bytes()),
-            Some(&compiled.bytes),
-            Some(&hex::encode(compiled.build_inputs.as_bytes())),
-            Some(&hex::encode(compiled.artifact_resource.as_bytes())),
+            Some(&ArtifactPublish {
+                bytes: &compiled.bytes,
+                build_input_digest: &hex::encode(compiled.build_inputs.as_bytes()),
+                artifact_digest: &hex::encode(compiled.artifact_resource.as_bytes()),
+                target: HOST_TARGET,
+                toolchain: None,
+            }),
             supersedes,
         )
         .unwrap()
@@ -1369,9 +1362,13 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         &[GOALS_SCOPE],
         "erlkonig_goals_v2_list",
         Some(GOALS_V2_LEAN.as_bytes()),
-        Some(&compiled.bytes),
-        Some(&bi_hex),
-        Some(&art_hex),
+        Some(&ArtifactPublish {
+            bytes: &compiled.bytes,
+            build_input_digest: &bi_hex,
+            artifact_digest: &art_hex,
+            target: HOST_TARGET,
+            toolchain: None,
+        }),
         &[],
     )
     .unwrap();
@@ -1604,8 +1601,6 @@ end CrossHostApp
         bundle_bytes: &bundle_bytes,
         module_sources: &[helper_src, app_src],
         source_digest: &source_digest_hex,
-        artifact_target: Some("riscv64-plan9"),
-        artifact_toolchain: Some("Lean (version 0.0.0-foreign)"),
     };
     let rev_one = publish_tool_revision_with_bundle(
         &f.storage,
@@ -1619,9 +1614,13 @@ end CrossHostApp
         "erlkonig_cross_one",
         Some(app_src.as_bytes()),
         Some(&foreign_bundle),
-        Some(foreign_bytes),
-        Some(&hex::encode([0xAAu8; 32])),
-        Some(&hex::encode([0xBBu8; 32])),
+        Some(&ArtifactPublish {
+            bytes: foreign_bytes,
+            build_input_digest: &hex::encode([0xAAu8; 32]),
+            artifact_digest: &hex::encode([0xBBu8; 32]),
+            target: "riscv64-plan9",
+            toolchain: Some("Lean (version 0.0.0-foreign)"),
+        }),
         &[],
     )
     .unwrap();
@@ -1637,9 +1636,13 @@ end CrossHostApp
         "erlkonig_cross_two",
         Some(app_src.as_bytes()),
         Some(&foreign_bundle),
-        Some(foreign_bytes),
-        Some(&hex::encode([0xAAu8; 32])),
-        Some(&hex::encode([0xBBu8; 32])),
+        Some(&ArtifactPublish {
+            bytes: foreign_bytes,
+            build_input_digest: &hex::encode([0xAAu8; 32]),
+            artifact_digest: &hex::encode([0xBBu8; 32]),
+            target: "riscv64-plan9",
+            toolchain: Some("Lean (version 0.0.0-foreign)"),
+        }),
         &[],
     )
     .unwrap();
@@ -1649,8 +1652,6 @@ end CrossHostApp
         bundle_bytes: &bundle_bytes,
         module_sources: &[helper_src, app_src],
         source_digest: &source_digest_hex,
-        artifact_target: None,
-        artifact_toolchain: None,
     };
     let _rev_src_only = publish_tool_revision_with_bundle(
         &f.storage,
@@ -1664,8 +1665,6 @@ end CrossHostApp
         "erlkonig_cross_one",
         Some(app_src.as_bytes()),
         Some(&source_only_bundle),
-        None,
-        None,
         None,
         &[],
     )
@@ -1857,7 +1856,6 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
     let fac_col = f.private_collection("consent-order-faculties");
     let sel_col = f.private_collection("consent-order-selection");
     let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
-    let host_target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     let fake_bundle_bytes = b"NOT-A-VALID-ELSB-BUNDLE";
     let actual_bundle_digest = hex::encode(
         triblespace::core::blob::IntoBlob::<blobencodings::RawBytes>::to_blob(
@@ -1871,8 +1869,6 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
         bundle_bytes: fake_bundle_bytes,
         module_sources: &[],
         source_digest: &actual_bundle_digest,
-        artifact_target: Some(&host_target),
-        artifact_toolchain: Some("Lean (version 0.0.0-different)"),
     };
     let rev_same_target = publish_tool_revision_with_bundle(
         &f.storage,
@@ -1886,14 +1882,18 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
         "erlkonig_consent_order_dummy",
         None,
         Some(&same_target_bundle),
-        Some(b"FAKE-NATIVE-BYTES"),
-        Some(&hex::encode([0x11u8; 32])),
-        Some(&hex::encode([0x22u8; 32])),
+        Some(&ArtifactPublish {
+            bytes: b"FAKE-NATIVE-BYTES",
+            build_input_digest: &hex::encode([0x11u8; 32]),
+            artifact_digest: &hex::encode([0x22u8; 32]),
+            target: HOST_TARGET,
+            toolchain: Some("Lean (version 0.0.0-different)"),
+        }),
         &[],
     )
     .unwrap();
 
-    // 1. Untrusted collection with same target + artifact_toolchain + source_bundle_blob:
+    // 1. Untrusted collection with same target + artifact toolchain + source_bundle_blob:
     //    must refuse on host consent BEFORE calling `discover_toolchain()`.
     let mut routes_untrusted = BTreeMap::new();
     routes_untrusted.insert(FACULTY_SCOPE_ID, fac_col.handle());
@@ -1926,8 +1926,6 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
         bundle_bytes: fake_bundle_bytes,
         module_sources: &[],
         source_digest: &actual_bundle_digest,
-        artifact_target: Some("riscv64-plan9"),
-        artifact_toolchain: Some("Lean (version 0.0.0-foreign)"),
     };
     let rev_foreign = publish_tool_revision_with_bundle(
         &f.storage,
@@ -1941,9 +1939,13 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
         "erlkonig_foreign_pin_dummy",
         None,
         Some(&foreign_bundle),
-        Some(b"FOREIGN-BYTES"),
-        Some(&hex::encode([0x33u8; 32])),
-        Some(&hex::encode([0x44u8; 32])),
+        Some(&ArtifactPublish {
+            bytes: b"FOREIGN-BYTES",
+            build_input_digest: &hex::encode([0x33u8; 32]),
+            artifact_digest: &hex::encode([0x44u8; 32]),
+            target: "riscv64-plan9",
+            toolchain: Some("Lean (version 0.0.0-foreign)"),
+        }),
         &[],
     )
     .unwrap();
@@ -2398,9 +2400,13 @@ fn rust_cdylib_guest_loads_precompiled_hotswaps_pins_inflight_and_rolls_back_thr
             &[],
             RUST_GUEST_EXPORT,
             Some(art.source.as_bytes()),
-            Some(&art.bytes),
-            Some(&art.build_input_hex()),
-            Some(&art.artifact_hex()),
+            Some(&ArtifactPublish {
+                bytes: &art.bytes,
+                build_input_digest: &art.build_input_hex(),
+                artifact_digest: &art.artifact_hex(),
+                target: HOST_TARGET,
+                toolchain: None,
+            }),
             supersedes,
         )
         .unwrap()
@@ -3112,9 +3118,13 @@ fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_bac
             &[],
             RUST_GUEST_EXPORT,
             Some(src.as_bytes()),
-            Some(&art.bytes),
-            Some(&hex::encode(art.build_inputs.as_bytes())),
-            Some(&hex::encode(art.artifact_resource.as_bytes())),
+            Some(&ArtifactPublish {
+                bytes: &art.bytes,
+                build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+                artifact_digest: &hex::encode(art.artifact_resource.as_bytes()),
+                target: HOST_TARGET,
+                toolchain: None,
+            }),
             supersedes,
         )
         .unwrap()
@@ -3265,6 +3275,84 @@ fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_bac
         call_text(&rpc_call(
             &mut server,
             12,
+            "rust_hello",
+            json!({"workspace": ws_hex, "name": "Ada"}),
+        )),
+        "rust-hello v1: Ada"
+    );
+}
+
+/// A precompiled artifact with no source bundle is refused by its declared
+/// target. The bytes are a guest built for this very host, so without the
+/// check the call would simply succeed.
+#[test]
+fn precompiled_only_revision_for_another_target_is_refused_before_loading() {
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[95; 32]);
+    let scratch = f._dir.path().join("rust-foreign-target");
+    let (src, art) = compile_rust_guest_from_pile(&f, 1, &k_root, &scratch);
+
+    let faculty_col = f.private_collection("foreign-target-faculties");
+    let sel_col = f.private_collection("foreign-target-selection");
+    let publish = |target: &str, supersedes: &[Id]| -> Id {
+        publish_tool_revision(
+            &f.storage,
+            faculty_col,
+            "rust_hello",
+            "Rust guest with a declared target",
+            RUST_HELLO_SCHEMA,
+            &[],
+            RUST_GUEST_EXPORT,
+            Some(src.as_bytes()),
+            Some(&ArtifactPublish {
+                bytes: &art.bytes,
+                build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+                artifact_digest: &hex::encode(art.artifact_resource.as_bytes()),
+                target,
+                toolchain: None,
+            }),
+            supersedes,
+        )
+        .unwrap()
+    };
+    let foreign = publish("riscv64gc-unknown-linux-musl", &[]);
+    let local = publish(HOST_TARGET, &[foreign]);
+
+    let sel = select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(foreign), &[]).unwrap();
+    let ws = f.register_workspace(
+        "Foreign target WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    let runtime: Arc<dyn LoadedFacultyRuntime> =
+        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
+            [faculty_col.handle(), sel_col.handle()],
+        ));
+    let dispatch = f.dispatch(runtime, &[]);
+    let mut server = open_session(&dispatch);
+
+    let refused = rpc_call(
+        &mut server,
+        2,
+        "rust_hello",
+        json!({"workspace": ws_hex, "name": "Ada"}),
+    )
+    .to_string();
+    assert!(
+        refused.contains("was compiled for riscv64gc-unknown-linux-musl")
+            && refused.contains(HOST_TARGET),
+        "{refused}"
+    );
+
+    // Control: the same bytes under this host's target load and answer.
+    select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(local), &[sel]).unwrap();
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            3,
             "rust_hello",
             json!({"workspace": ws_hex, "name": "Ada"}),
         )),

@@ -599,12 +599,11 @@ impl LeanToolchain {
         let version = String::from_utf8_lossy(&version_out.stdout)
             .trim()
             .to_owned();
-        let target_triple = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
         Ok(Self {
             lean_bin,
             prefix,
             version,
-            target_triple,
+            target_triple: crate::HOST_TARGET.to_owned(),
         })
     }
 }
