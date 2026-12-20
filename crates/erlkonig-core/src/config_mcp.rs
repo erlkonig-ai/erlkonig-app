@@ -38,6 +38,11 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
     },
     Tool {
+        name: "config_pause_placement",
+        description: "Stop or restart placing zooids on this node while sync and every other service keep running. paused=true ends each zooid this node runs, including the caller if it is one of them, archives their conversations, waits until every run has settled and then places nothing: no declaration, schedule, idle or peer-silence rule starts anyone. No declaration or setting changes; a local resident is marked retired until it returns, so messages to it can fail meanwhile. Returns each run it ended and whether its recorded end brings that zooid back (returns); check that none is false before relying on a resume. A local resident has no run and no returns here: it continues from its Archive. paused=false places zooids again. Calling it twice is safe and reports the same runs. The pause lives in this process only: a restarted node places zooids at once unless it is started without a zooid workspace. While paused, changes to the zooid workspace are refused. Call it from outside the zooids it ends, so that someone is left to resume.",
+        input_schema: r#"{"type":"object","properties":{"paused":{"type":"boolean"}},"required":["paused"],"additionalProperties":false}"#,
+    },
+    Tool {
         name: "config_inspect",
         description: "Inspect this running Erlkonig node's public identity, typed settings, workspace bundles and service runtime state. Runtime includes safe stop/retry reasons and cleanup failure codes, never raw local errors. No workspace required. Returns an opaque observation to pass unchanged on a configuration edit. Conflicted settings remain visible; no secrets, private keys, paths or raw Config facts are returned. Configuration is local administration, not a sharing grant or a global workspace switch.",
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
@@ -174,6 +179,12 @@ struct Edit {
 struct WorkspaceRevision {
     observation: String,
     workspace: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PausePlacement {
+    paused: bool,
 }
 
 #[derive(Deserialize)]
@@ -362,6 +373,16 @@ impl ConfigMcp {
                 let _ = view.settings()?;
                 json!({"queued":self.services.retry()?, "settings_changed":false})
             }
+            "config_pause_placement" => {
+                let args: PausePlacement = mcp::decode_arguments(arguments)?;
+                drop(view);
+                drop(guard);
+                if args.paused {
+                    json!({"paused":true, "stopped":self.services.pause_placement()?})
+                } else {
+                    json!({"paused":false, "resumed":self.services.resume_placement()?})
+                }
+            }
             "config_inspect" => {
                 let _: Empty = mcp::decode_arguments(arguments)?;
                 let mut workspaces = Vec::new();
@@ -405,6 +426,7 @@ impl ConfigMcp {
                         .map(|root| format!("blake3:{}", hex::encode(root.raw)))
                         .collect::<Vec<_>>()
                 };
+                let paused = self.services.placement_paused();
                 let status = self.services.status.lock().unwrap_or_else(|e| e.into_inner());
                 // The active identity: H on a switched node. The retained
                 // key appears only as its placement name.
@@ -424,7 +446,8 @@ impl ConfigMcp {
                         "session_failed":status.node.problem.is_some(),
                         "health_reporting_failed":status.health_reporting_problem.is_some(),
                         "sync_telemetry_failed":status.sync_telemetry_problem.is_some(),
-                        "zooid_placement_failed":status.zooid_placement_problem.is_some(),
+                        "zooid_placement_paused":paused,
+                        "zooid_placement_failed":status.zooid_placement_problem.is_some() && !paused,
                         "zooid_placement_provision_lost":status.zooid_placement_provision_lost,
                         "zooid_placement_lost_runs":status.zooid_placement_lost_runs,
                         "discord_live_running":status.discord_live_running,

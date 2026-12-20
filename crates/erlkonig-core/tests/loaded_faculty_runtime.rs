@@ -17,12 +17,12 @@ use std::num::NonZeroUsize;
 
 use anyhow::anyhow;
 use erlkonig_core::{
-    credentials, init,
+    HOST_TARGET, credentials, init,
     lean_faculty::{
         ACTION_FACULTY_COMPILE, LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain,
         build_input_resource, compile_authorized,
     },
-    loaded_faculty::{FACULTY_SCOPE_ID, publish_tool_revision},
+    loaded_faculty::{ArtifactPublish, FACULTY_SCOPE_ID, publish_tool_revision},
     node_store::{NodeSettings, NodeStore},
     paths::Layout,
     runtime::Runtime,
@@ -390,9 +390,13 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
             roles,
             export_sym,
             Some(source.as_bytes()),
-            Some(&compiled.bytes),
-            Some(&hex::encode(compiled.build_inputs.as_bytes())),
-            Some(&hex::encode(compiled.artifact_resource.as_bytes())),
+            Some(&ArtifactPublish {
+                bytes: &compiled.bytes,
+                build_input_digest: &hex::encode(compiled.build_inputs.as_bytes()),
+                artifact_digest: &hex::encode(compiled.artifact_resource.as_bytes()),
+                target: HOST_TARGET,
+                toolchain: None,
+            }),
             &[],
         )
         .unwrap();
@@ -714,9 +718,13 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
         &[custom_role_id],
         "erlkonig_kiln_status",
         Some(kiln_lean.as_bytes()),
-        Some(&compiled.bytes),
-        Some(&hex::encode(compiled.build_inputs.as_bytes())),
-        Some(&hex::encode(compiled.artifact_resource.as_bytes())),
+        Some(&ArtifactPublish {
+            bytes: &compiled.bytes,
+            build_input_digest: &hex::encode(compiled.build_inputs.as_bytes()),
+            artifact_digest: &hex::encode(compiled.artifact_resource.as_bytes()),
+            target: HOST_TARGET,
+            toolchain: None,
+        }),
         &[],
     )
     .unwrap();
@@ -1378,8 +1386,6 @@ fn runtime_controller_notifies_live_stdio_bridge_on_external_faculty_commit_with
                 schema,
                 &[],
                 "erlkonig_synced_dummy",
-                None,
-                None,
                 None,
                 None,
                 &[],

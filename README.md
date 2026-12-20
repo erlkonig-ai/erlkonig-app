@@ -783,6 +783,18 @@ interpretable value, and subsequent calls use the new value. Normal Config edits
 publish a successor and reject the previous ID instead of redirecting it.
 Unavailable revisions can be removed with `config_remove_workspace` without deleting data.
 
+`config_pause_placement` ends every zooid this node runs and then places
+nobody, while sync and all other services keep running. Use it when a node has
+to go quiet before it stops: the zooids' last conversations are stored while
+they can still reach the other nodes. `{"paused":true}` returns once every run
+has settled and lists each with `returns`, read back from the pile: whether its
+recorded end brings the zooid back. A local resident has no such marker and is
+listed by name alone; it counts as retired until it returns, so messages to it
+can fail meanwhile. `{"paused":false}` places zooids again. No declaration or
+setting changes. The pause ends with the process, so a restarted node places
+zooids at once unless it starts without `--zooid-workspace`. Call it from
+outside the zooids it ends, for example with `erlkonig call`.
+
 For HTTP `habit_add` with `script_path`, the node reads the named regular
 file before it admits the Habit write. Other calls can continue, including
 calls on the same HTTP session. The node rechecks the workspace and signer

@@ -165,8 +165,22 @@ pub struct SourceBundlePublish<'a> {
     pub bundle_bytes: &'a [u8],
     pub module_sources: &'a [&'a str],
     pub source_digest: &'a str,
-    pub artifact_target: Option<&'a str>,
-    pub artifact_toolchain: Option<&'a str>,
+}
+
+/// One compiled artifact as it is published with a tool revision.
+///
+/// `target` is required: a precompiled artifact runs only on the target it was
+/// built for, and the loader refuses it anywhere else.
+pub struct ArtifactPublish<'a> {
+    pub bytes: &'a [u8],
+    pub build_input_digest: &'a str,
+    pub artifact_digest: &'a str,
+    /// The target triple the artifact was compiled for ([`crate::HOST_TARGET`]
+    /// when it was built here).
+    pub target: &'a str,
+    /// The compiler version, where a source bundle lets a host with another
+    /// compiler rebuild instead of loading these bytes.
+    pub toolchain: Option<&'a str>,
 }
 
 /// Scoped, workspace-isolated host view passed to one loaded faculty call.
@@ -304,9 +318,7 @@ pub fn publish_tool_revision(
     required_roles: &[Id],
     entry_symbol: &str,
     source_bytes: Option<&[u8]>,
-    artifact_bytes: Option<&[u8]>,
-    build_input_digest: Option<&str>,
-    artifact_digest: Option<&str>,
+    artifact: Option<&ArtifactPublish<'_>>,
     supersedes: &[Id],
 ) -> Result<Id> {
     publish_tool_revision_with_writes(
@@ -319,9 +331,7 @@ pub fn publish_tool_revision(
         &[],
         entry_symbol,
         source_bytes,
-        artifact_bytes,
-        build_input_digest,
-        artifact_digest,
+        artifact,
         supersedes,
     )
 }
@@ -339,9 +349,7 @@ pub fn publish_tool_revision_with_writes(
     write_roles: &[Id],
     entry_symbol: &str,
     source_bytes: Option<&[u8]>,
-    artifact_bytes: Option<&[u8]>,
-    build_input_digest: Option<&str>,
-    artifact_digest: Option<&str>,
+    artifact: Option<&ArtifactPublish<'_>>,
     supersedes: &[Id],
 ) -> Result<Id> {
     publish_tool_revision_with_roles(
@@ -355,9 +363,7 @@ pub fn publish_tool_revision_with_writes(
         write_roles,
         entry_symbol,
         source_bytes,
-        artifact_bytes,
-        build_input_digest,
-        artifact_digest,
+        artifact,
         supersedes,
     )
 }
@@ -377,9 +383,7 @@ pub fn publish_tool_revision_with_roles(
     write_roles: &[Id],
     entry_symbol: &str,
     source_bytes: Option<&[u8]>,
-    artifact_bytes: Option<&[u8]>,
-    build_input_digest: Option<&str>,
-    artifact_digest: Option<&str>,
+    artifact: Option<&ArtifactPublish<'_>>,
     supersedes: &[Id],
 ) -> Result<Id> {
     publish_tool_revision_with_bundle(
@@ -394,9 +398,7 @@ pub fn publish_tool_revision_with_roles(
         entry_symbol,
         source_bytes,
         None,
-        artifact_bytes,
-        build_input_digest,
-        artifact_digest,
+        artifact,
         supersedes,
     )
 }
@@ -417,9 +419,7 @@ pub fn publish_tool_revision_with_bundle(
     entry_symbol: &str,
     source_bytes: Option<&[u8]>,
     source_bundle: Option<&SourceBundlePublish<'_>>,
-    artifact_bytes: Option<&[u8]>,
-    build_input_digest: Option<&str>,
-    artifact_digest: Option<&str>,
+    artifact: Option<&ArtifactPublish<'_>>,
     supersedes: &[Id],
 ) -> Result<Id> {
     let rev_id = genid();
@@ -448,30 +448,14 @@ pub fn publish_tool_revision_with_bundle(
                 schema::source_module_blob*: bundle.module_sources.iter().copied(),
                 schema::source_digest: bundle.source_digest,
             };
-            if let Some(target) = bundle.artifact_target {
-                frag += entity! { &rev_id @
-                    schema::artifact_target: target,
-                };
-            }
-            if let Some(toolchain) = bundle.artifact_toolchain {
-                frag += entity! { &rev_id @
-                    schema::artifact_toolchain: toolchain,
-                };
-            }
         }
-        if let Some(bytes) = artifact_bytes {
+        if let Some(artifact) = artifact {
             frag += entity! { &rev_id @
-                schema::artifact_blob: bytes.to_vec(),
-            };
-        }
-        if let Some(digest) = build_input_digest {
-            frag += entity! { &rev_id @
-                schema::build_input_digest: digest,
-            };
-        }
-        if let Some(digest) = artifact_digest {
-            frag += entity! { &rev_id @
-                schema::artifact_digest: digest,
+                schema::artifact_blob: artifact.bytes.to_vec(),
+                schema::build_input_digest: artifact.build_input_digest,
+                schema::artifact_digest: artifact.artifact_digest,
+                schema::artifact_target: artifact.target,
+                schema::artifact_toolchain?: artifact.toolchain,
             };
         }
         writer
@@ -1338,7 +1322,7 @@ pub enum HostLoadConsent {
 /// host-local private disk cache).
 pub struct LeanWorkspaceFacultyRuntime {
     consent: HostLoadConsent,
-    host_target: String,
+    host_target: &'static str,
     local_cache_dir: Option<std::path::PathBuf>,
     toolchain: Mutex<Option<crate::lean_faculty::LeanToolchain>>,
     cache: Mutex<BTreeMap<(Id, [u8; 32]), Arc<dyn LoadedToolHandler>>>,
@@ -1374,7 +1358,7 @@ impl LeanWorkspaceFacultyRuntime {
     fn with_consent(consent: HostLoadConsent) -> Self {
         Self {
             consent,
-            host_target: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+            host_target: crate::HOST_TARGET,
             local_cache_dir: None,
             toolchain: Mutex::new(None),
             cache: Mutex::new(BTreeMap::new()),
@@ -1567,6 +1551,21 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                 faculty_is_trusted,
                 selection_is_trusted,
                 source_pinned,
+            );
+        }
+
+        // Nothing can rebuild this revision here, so bytes built for another
+        // target are refused by name before they are read, not by the platform
+        // loader afterwards.
+        if let Some(target) = revision
+            .artifact_target
+            .as_deref()
+            .filter(|_| !target_matches)
+        {
+            bail!(
+                "faculty revision {:X} was compiled for {target}, this host is {}, and it carries no source bundle to rebuild from",
+                revision.revision_id,
+                self.host_target
             );
         }
 

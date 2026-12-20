@@ -29,8 +29,8 @@ use crate::lean_faculty::{
     build_input_resource, compile_verified_sources, source_bundle_digest,
 };
 use crate::loaded_faculty::{
-    self, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, FacultyToolRevision, SourceBundlePublish,
-    TOOL_REVISION_TAG, TOOL_SELECTION_TAG, active_workspace_tools,
+    self, ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, FacultyToolRevision,
+    SourceBundlePublish, TOOL_REVISION_TAG, TOOL_SELECTION_TAG, active_workspace_tools,
     publish_tool_revision_with_bundle, select_workspace_tool,
     select_workspace_tool_pinned_with_source,
 };
@@ -873,8 +873,6 @@ pub(crate) fn call_faculty_tool(
                 bundle_bytes: &bundle_bytes,
                 module_sources: &module_source_refs,
                 source_digest: &source_digest_hex,
-                artifact_target: Some(tc.target_triple.as_str()),
-                artifact_toolchain: Some(tc.version.as_str()),
             };
             // Keep the entry module's exact source beside each tool revision for "view source".
             let entry_source = resolved_modules
@@ -901,9 +899,13 @@ pub(crate) fn call_faculty_tool(
                     &tool.entry_symbol,
                     Some(entry_source),
                     Some(&source_bundle_publish),
-                    Some(&compiled.bytes),
-                    Some(&build_input_hex),
-                    Some(&artifact_hex),
+                    Some(&ArtifactPublish {
+                        bytes: &compiled.bytes,
+                        build_input_digest: &build_input_hex,
+                        artifact_digest: &artifact_hex,
+                        target: &tc.target_triple,
+                        toolchain: Some(&tc.version),
+                    }),
                     &supersedes,
                 )?;
                 let selection_id = if let Some(sel_col) = selection_col {
