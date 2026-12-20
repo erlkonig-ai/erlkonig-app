@@ -1,0 +1,16 @@
+[package]
+name = "erlkonig-goals-guest"
+description = "goals_list as a native guest, over the same source the hosted tool compiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true

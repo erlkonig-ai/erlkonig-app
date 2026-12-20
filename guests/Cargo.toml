@@ -1,0 +1,25 @@
+# Native faculty guests. A workspace of its own: feature unification with the
+# app would turn on TribleSpace's `parallel`, and a guest may only call its host
+# from the thread that entered it.
+[workspace]
+resolver = "3"
+members = ["erlkonig-guest", "goals"]
+
+[workspace.package]
+version = "0.1.2"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+anybytes = { path = "../../anybytes" }
+anyhow = "1"
+triblespace = { path = "../../triblespace-rs", default-features = false }
+
+[patch.crates-io]
+anybytes = { path = "../../anybytes" }
+triblespace-core = { path = "../../triblespace-rs/triblespace-core" }
+
+[profile.release]
+panic = "unwind"
+codegen-units = 1

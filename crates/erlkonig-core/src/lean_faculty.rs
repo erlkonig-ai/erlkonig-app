@@ -69,6 +69,32 @@ const ARTIFACT_DOMAIN: &[u8] = b"lean-faculty-artifact-v1\0";
 const SOURCE_BUNDLE_MAGIC: &[u8; 5] = b"ELSB\x01";
 const LOCAL_CACHE_KEY_DOMAIN: &[u8] = b"erlkonig-lean-local-cache-v1\0";
 
+/// Lets a test watch the host operations a guest asks for on this thread, and
+/// refuse one.
+#[cfg(test)]
+pub(crate) mod host_op_probe {
+    use std::cell::RefCell;
+
+    type Probe = Box<dyn FnMut(u32) -> Result<(), String>>;
+    thread_local! {
+        static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn before(op: u32) -> Result<(), String> {
+        PROBE.with_borrow_mut(|probe| probe.as_mut().map_or(Ok(()), |probe| probe(op)))
+    }
+
+    pub(crate) fn during<T>(
+        probe: impl FnMut(u32) -> Result<(), String> + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        PROBE.set(Some(Box::new(probe)));
+        let result = body();
+        PROBE.set(None);
+        result
+    }
+}
+
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
 type InitFn = unsafe extern "C" fn(c_int) -> c_int;
 type ThreadVoidFn = unsafe extern "C" fn();
@@ -1795,6 +1821,8 @@ impl LoadedLeanFaculty {
             };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let handler = unsafe { &mut *(ctx as *mut F) };
+                #[cfg(test)]
+                host_op_probe::before(op)?;
                 handler(op, req)
             }));
             let (rc, bytes) = match res {
