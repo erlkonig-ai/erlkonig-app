@@ -106,6 +106,7 @@ impl Stops {
 
 struct Worker {
     zooid: Id,
+    name: String,
     declaration: Id,
     stop: ResidentStop,
     join: Option<JoinHandle<Result<()>>>,
@@ -143,6 +144,10 @@ impl Residents {
         });
         ensure!(failures.is_empty(), "{}", failures.join("; "));
         Ok(())
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.workers.iter().map(|worker| worker.name.clone()).collect()
     }
 
     pub fn cancel_sessions(&self) {
@@ -212,6 +217,7 @@ impl Residents {
             })?;
         self.workers.push(Worker {
             zooid: placement.zooid,
+            name: placement.name.clone(),
             declaration: placement.declaration,
             stop,
             join: Some(join),
@@ -272,6 +278,7 @@ fn joining_a_stopped_life_accepts_only_its_wrapped_cancellation() {
         }
         join_worker(&mut Worker {
             zooid: genid().id,
+            name: "stopped".into(),
             declaration: genid().id,
             stop,
             join: Some(std::thread::spawn(move || Err(error))),

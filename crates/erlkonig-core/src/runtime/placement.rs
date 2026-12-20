@@ -15,7 +15,7 @@ use faculties::spawn::{UnitSpec, WaiterSpec};
 use faculties::storage::Storage;
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::{mpsc as tokio_mpsc, watch};
@@ -331,12 +331,27 @@ pub(crate) enum DrainMode {
     /// Workspace is being withdrawn: cancel and finish running hosted children
     /// without parent-stopped so they do not auto-resume.
     Cancel,
+    /// The node stops placing for now: running children end as for
+    /// `Shutdown`, and the workspace and its declarations stay as they are.
+    Pause,
+}
+
+/// A run a pause ended, read back from the pile after it settled.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct StoppedRun {
+    pub(crate) name: String,
+    /// The hosted run. Absent for a local resident.
+    pub(crate) run: Option<String>,
+    /// Whether the recorded end brings the zooid back when placement resumes.
+    /// Recording the marker can fail while the run itself ends well. Absent
+    /// for a local resident, which continues from its Archive without one.
+    pub(crate) returns: Option<bool>,
 }
 
 pub(crate) enum DrainCommand {
     Drain {
         mode: DrainMode,
-        reply: std::sync::mpsc::SyncSender<Result<()>>,
+        reply: std::sync::mpsc::SyncSender<Result<Vec<StoppedRun>>>,
     },
     Commit,
     Resume,
@@ -347,7 +362,16 @@ pub(crate) struct DrainControl {
     stop: watch::Receiver<bool>,
     tx: tokio_mpsc::UnboundedSender<DrainCommand>,
     committed: AtomicBool,
-    busy: (Mutex<bool>, Condvar),
+    slot: (Mutex<DrainSlot>, Condvar),
+}
+
+/// Who has placement drained. One at a time.
+enum DrainSlot {
+    Free,
+    /// A workspace edit, or a pause on its way in.
+    Busy,
+    /// Paused until someone resumes it or this process ends.
+    Paused(Vec<StoppedRun>),
 }
 
 impl DrainControl {
@@ -362,7 +386,7 @@ impl DrainControl {
                 stop,
                 tx,
                 committed: AtomicBool::new(false),
-                busy: (Mutex::new(false), Condvar::new()),
+                slot: (Mutex::new(DrainSlot::Free), Condvar::new()),
             }),
             rx,
         )
@@ -372,11 +396,54 @@ impl DrainControl {
         self.workspace
     }
 
-    fn release_busy(&self) {
-        let (lock, cvar) = &self.busy;
-        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *busy = false;
-        cvar.notify_one();
+    fn set_slot(&self, slot: DrainSlot) {
+        let (lock, cvar) = &self.slot;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = slot;
+        cvar.notify_all();
+    }
+
+    /// The slot once no drain is in progress: free, or paused.
+    fn settled_slot(&self) -> MutexGuard<'_, DrainSlot> {
+        let (lock, cvar) = &self.slot;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*slot, DrainSlot::Busy) {
+            slot = cvar.wait(slot).unwrap_or_else(|e| e.into_inner());
+        }
+        slot
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        let slot = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*slot, DrainSlot::Paused(_))
+    }
+
+    /// End every run this node parents and place nothing until [`Self::resume`]
+    /// or the end of this process. Pausing again reports the same runs.
+    pub(crate) fn pause(self: &Arc<Self>) -> Result<Vec<StoppedRun>> {
+        let mut slot = self.settled_slot();
+        if let DrainSlot::Paused(stopped) = &*slot {
+            return Ok(stopped.clone());
+        }
+        *slot = DrainSlot::Busy;
+        drop(slot);
+        let (guard, stopped) = self
+            .drain(DrainMode::Pause)
+            .context("pause zooid placement")?
+            .context("placement has already ended here; restart this node to place zooids again")?;
+        guard.pause(stopped.clone());
+        Ok(stopped)
+    }
+
+    /// Place zooids again. False if placement wasn't paused.
+    pub(crate) fn resume(&self) -> bool {
+        let mut slot = self.settled_slot();
+        if !matches!(*slot, DrainSlot::Paused(_)) {
+            return false;
+        }
+        let _ = self.tx.send(DrainCommand::Resume);
+        *slot = DrainSlot::Free;
+        self.slot.1.notify_all();
+        true
     }
 
     /// If `target` is this node's provisioned zooid workspace, pause placement
@@ -390,16 +457,29 @@ impl DrainControl {
         if target != self.workspace {
             return Ok(None);
         }
-        let (lock, cvar) = &self.busy;
-        let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *busy {
-            busy = cvar.wait(busy).unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.settled_slot();
+        // Waiting would hang the edit for as long as the pause stands, and
+        // committing it would end a pause someone else is holding.
+        if matches!(*slot, DrainSlot::Paused(_)) {
+            anyhow::bail!("zooid placement is paused; resume it before changing its workspace");
         }
-        *busy = true;
-        drop(busy);
+        *slot = DrainSlot::Busy;
+        drop(slot);
+        Ok(self
+            .drain(mode)
+            .context("drain provisioned zooid workspace before reconfiguration")?
+            .map(|(guard, _)| guard))
+    }
+
+    /// The caller has taken the slot; the guard gives it back.
+    fn drain(
+        self: &Arc<Self>,
+        mode: DrainMode,
+    ) -> Result<Option<(PlacementDrainGuard, Vec<StoppedRun>)>> {
         let guard = PlacementDrainGuard {
             control: Arc::clone(self),
             resume_on_drop: false,
+            holds_slot: true,
         };
         if self.committed.load(Ordering::Acquire) {
             drop(guard);
@@ -425,15 +505,15 @@ impl DrainControl {
             return Ok(None);
         }
         match reply_rx.recv() {
-            Ok(Ok(())) => {
+            Ok(Ok(stopped)) => {
                 let mut guard = guard;
                 guard.resume_on_drop = true;
-                Ok(Some(guard))
+                Ok(Some((guard, stopped)))
             }
             Ok(Err(error)) => {
                 let _ = self.tx.send(DrainCommand::Resume);
                 drop(guard);
-                Err(error).context("drain provisioned zooid workspace before reconfiguration")
+                Err(error)
             }
             Err(_) => {
                 drop(guard);
@@ -449,6 +529,7 @@ impl DrainControl {
 pub(crate) struct PlacementDrainGuard {
     control: Arc<DrainControl>,
     resume_on_drop: bool,
+    holds_slot: bool,
 }
 
 impl PlacementDrainGuard {
@@ -457,6 +538,13 @@ impl PlacementDrainGuard {
         self.resume_on_drop = false;
         let _ = self.control.tx.send(DrainCommand::Commit);
     }
+
+    /// Keep placement drained after this guard is gone.
+    fn pause(mut self, stopped: Vec<StoppedRun>) {
+        self.control.set_slot(DrainSlot::Paused(stopped));
+        self.resume_on_drop = false;
+        self.holds_slot = false;
+    }
 }
 
 impl Drop for PlacementDrainGuard {
@@ -464,7 +552,9 @@ impl Drop for PlacementDrainGuard {
         if self.resume_on_drop {
             let _ = self.control.tx.send(DrainCommand::Resume);
         }
-        self.control.release_busy();
+        if self.holds_slot {
+            self.control.set_slot(DrainSlot::Free);
+        }
     }
 }
 
@@ -620,9 +710,20 @@ pub(super) fn run(
                 LoopEvent::Stop => break,
                 LoopEvent::Drain(DrainCommand::Drain { mode, reply }) => {
                     paused = true;
+                    let mut stopped = Vec::new();
+                    #[cfg(unix)]
+                    let hosted_runs = hosted_children.runs();
+                    #[cfg(feature = "embedded-drive")]
+                    stopped.extend(residents.names().into_iter().map(|name| StoppedRun {
+                        name,
+                        run: None,
+                        returns: None,
+                    }));
                     #[cfg(unix)]
                     match mode {
-                        DrainMode::Shutdown => hosted_children.stop_for_shutdown(),
+                        DrainMode::Shutdown | DrainMode::Pause => {
+                            hosted_children.stop_for_shutdown()
+                        }
                         DrainMode::Cancel => hosted_children.cancel(),
                     }
                     #[cfg(feature = "embedded-drive")]
@@ -641,11 +742,25 @@ pub(super) fn run(
                             Err(prev) => Err(anyhow::anyhow!("{prev:#}; {error:#}")),
                         };
                     }
+                    #[cfg(unix)]
+                    if drain_result.is_ok() && mode == DrainMode::Pause {
+                        match hosted::ended_runs(&hosted_spawn, hosted_runs) {
+                            Ok(runs) => stopped.extend(runs),
+                            Err(error) => drain_result = Err(error),
+                        }
+                    }
                     if drain_result.is_ok() {
-                        let problem = Some(format!(
-                            "the provisioned zooid workspace {:x} is draining for reconfiguration",
-                            provision.workspace
-                        ));
+                        let problem = Some(match mode {
+                            DrainMode::Pause => {
+                                "paused on request; nothing is placed until it is resumed"
+                                    .to_owned()
+                            }
+                            DrainMode::Shutdown | DrainMode::Cancel => format!(
+                                "the provisioned zooid workspace {:x} is draining for \
+                                 reconfiguration",
+                                provision.workspace
+                            ),
+                        });
                         super::update(&state, |status| {
                             status.zooid_placement_problem = problem.clone();
                             status.zooid_placement_provision_lost = true;
@@ -653,7 +768,7 @@ pub(super) fn run(
                         });
                         last_problem = problem;
                     }
-                    let _ = reply.send(drain_result);
+                    let _ = reply.send(drain_result.map(|()| stopped));
                     continue;
                 }
                 LoopEvent::Drain(DrainCommand::Commit) => {

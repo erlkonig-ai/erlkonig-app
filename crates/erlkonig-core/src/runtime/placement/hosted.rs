@@ -164,6 +164,27 @@ impl Active {
     }
 }
 
+/// What the pile says about runs a pause has just settled.
+pub(super) fn ended_runs(
+    spawn: &Spawn,
+    runs: Vec<(String, Id)>,
+) -> Result<Vec<super::StoppedRun>> {
+    runs.into_iter()
+        .map(|(name, id)| {
+            let view = spawn.show(&name)?;
+            let returns = view
+                .runs
+                .iter()
+                .any(|run| run.id == id && run.ended() && run.parent_stopped);
+            Ok(super::StoppedRun {
+                name,
+                run: Some(format!("{id:x}")),
+                returns: Some(returns),
+            })
+        })
+        .collect()
+}
+
 impl Children {
     pub(super) fn with_services(
         delivery: Option<Arc<SpawnDelivery>>,
@@ -187,6 +208,13 @@ impl Children {
                 .with_context(|| format!("retiring {name}'s delivery profile")),
             None => Ok(()),
         }
+    }
+
+    pub(super) fn runs(&self) -> Vec<(String, Id)> {
+        self.live
+            .iter()
+            .map(|child| (child.name.clone(), child.run))
+            .collect()
     }
 
     fn busy(&self, name: &str) -> bool {
