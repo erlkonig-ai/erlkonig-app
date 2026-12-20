@@ -24,7 +24,7 @@ use triblespace::core::metadata;
 use triblespace::core::repo::StorageFlush;
 
 use super::*;
-use crate::lean_faculty::{LoadedLeanFaculty, artifact_resource, host_op_probe};
+use crate::faculty_artifact::{LoadedLeanFaculty, artifact_resource, host_op_probe};
 
 const SYMBOL: &str = "erlkonig_goals_list";
 

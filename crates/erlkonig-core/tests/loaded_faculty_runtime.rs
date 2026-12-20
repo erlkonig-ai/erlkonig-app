@@ -17,10 +17,11 @@ use std::num::NonZeroUsize;
 
 use anyhow::anyhow;
 use erlkonig_core::{
-    HOST_TARGET, credentials, init,
+    HOST_TARGET, credentials,
+    faculty_artifact::{ACTION_FACULTY_COMPILE, LeanExportSpec},
+    init,
     lean_faculty::{
-        ACTION_FACULTY_COMPILE, LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain,
-        build_input_resource, compile_authorized,
+        LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
     },
     loaded_faculty::{ArtifactPublish, FACULTY_SCOPE_ID, publish_tool_revision},
     node_store::{NodeSettings, NodeStore},

@@ -24,9 +24,10 @@ use triblespace::core::query::register::{ObservationOrder, maximal};
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
+use crate::faculty_artifact::LeanExportSpec;
 use crate::lean_faculty::{
-    LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle,
-    build_input_resource, compile_verified_sources, source_bundle_digest,
+    LeanBuildSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle, build_input_resource,
+    compile_verified_sources, source_bundle_digest,
 };
 use crate::loaded_faculty::{
     self, ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, FacultyToolRevision,

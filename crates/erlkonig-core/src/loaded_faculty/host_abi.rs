@@ -42,7 +42,7 @@ use triblespace::core::trible::{IntrinsicEntityRow, build_intrinsic_entity};
 use triblespace::prelude::*;
 
 use super::ScopedWorkspaceHost;
-use crate::lean_faculty::LoadedLeanFaculty;
+use crate::faculty_artifact::LoadedLeanFaculty;
 
 pub const OP_LEAF_PATTERN_ESTIMATE: u32 = 1;
 pub const OP_LEAF_PATTERN_PROPOSE: u32 = 2;

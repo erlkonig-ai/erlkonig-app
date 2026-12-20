@@ -11,10 +11,10 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use erlkonig_core::HOST_TARGET;
 use erlkonig_core::config::NodeBinding;
+use erlkonig_core::faculty_artifact::LeanExportSpec;
 use erlkonig_core::init;
 use erlkonig_core::lean_faculty::{
-    LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, build_input_resource,
-    compile_verified_sources,
+    LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_verified_sources,
 };
 use erlkonig_core::loaded_faculty::{
     ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,

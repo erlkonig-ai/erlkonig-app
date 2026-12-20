@@ -22,10 +22,12 @@ use std::time::Instant;
 
 use anyhow::anyhow;
 use ed25519_dalek::SigningKey;
+use erlkonig_core::faculty_artifact::{
+    ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanExportSpec, LoadedLeanFaculty,
+};
 use erlkonig_core::init;
 use erlkonig_core::lean_faculty::{
-    ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanBuildSpec, LeanExportSpec, LeanModuleSource,
-    LeanToolchain, LoadedLeanFaculty, build_input_resource, compile_authorized,
+    LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
 };
 use erlkonig_core::paths::Layout;
 use faculties::goals::{AddOptions, Goals};

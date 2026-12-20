@@ -34,7 +34,7 @@ use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::macros::id_hex;
 use triblespace::prelude::*;
 
-use crate::lean_faculty::{LeanExportKind, LoadedLeanFaculty};
+use crate::faculty_artifact::{LeanExportKind, LoadedLeanFaculty};
 
 /// Workspace route role for the collection holding versioned faculty tool
 /// definitions (shareable across workspaces via ordinary READ grants).
@@ -1303,7 +1303,7 @@ pub enum HostLoadConsent {
 }
 
 /// Capability-gated Lean 4 `.dylib`/`.so` runtime bridging
-/// [`crate::lean_faculty::LoadedLeanFaculty`] directly into
+/// [`crate::faculty_artifact::LoadedLeanFaculty`] directly into
 /// [`WorkspaceDispatch`].
 ///
 /// Each revision's compiled artifact bytes are verified against
@@ -1400,7 +1400,7 @@ impl LeanWorkspaceFacultyRuntime {
         let expected_art = parse_digest_resource(expected_hex.trim(), "local_cache.art").ok()?;
         let bytes = std::fs::read(&bin_path).ok()?;
         let actual_art =
-            crate::lean_faculty::artifact_resource(local_build_inputs, bytes.as_slice());
+            crate::faculty_artifact::artifact_resource(local_build_inputs, bytes.as_slice());
         if actual_art != expected_art {
             return None;
         }
@@ -1501,9 +1501,10 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                 .is_some_and(|p| t.contains(&p.selection_collection))
         });
 
-        let binary_pinned = revision.pinned_selection.as_ref().is_some_and(|pin| {
-            pin.build_input_digest.is_some() && pin.artifact_digest.is_some()
-        });
+        let binary_pinned = revision
+            .pinned_selection
+            .as_ref()
+            .is_some_and(|pin| pin.build_input_digest.is_some() && pin.artifact_digest.is_some());
         let source_pinned = revision
             .pinned_selection
             .as_ref()
@@ -1520,11 +1521,12 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
             .is_none_or(|t| t == self.host_target);
         let precompiled_allowed_by_consent = match &self.consent {
             HostLoadConsent::CapabilityQuorum { .. } => true,
-            HostLoadConsent::HostTrustedCollections(_)
-            | HostLoadConsent::DynamicHostTrusted(_) => match &revision.pinned_selection {
-                Some(_) => selection_is_trusted && (faculty_is_trusted || binary_pinned),
-                None => faculty_is_trusted,
-            },
+            HostLoadConsent::HostTrustedCollections(_) | HostLoadConsent::DynamicHostTrusted(_) => {
+                match &revision.pinned_selection {
+                    Some(_) => selection_is_trusted && (faculty_is_trusted || binary_pinned),
+                    None => faculty_is_trusted,
+                }
+            }
         };
         let can_use_precompiled = revision.artifact_blob.is_some()
             && revision.build_input_digest.is_some()
@@ -1618,7 +1620,7 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
             let artifact_bytes: Bytes = BlobStoreGet::get(&snapshot, artifact_handle)
                 .map_err(|error| anyhow!("read Lean artifact blob from pile: {error:?}"))?;
             let actual =
-                crate::lean_faculty::artifact_resource(build_inputs, artifact_bytes.as_ref());
+                crate::faculty_artifact::artifact_resource(build_inputs, artifact_bytes.as_ref());
             if let Some(expected) = expected_art
                 && actual != expected
             {
@@ -1674,12 +1676,12 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                     threshold,
                 } = &self.consent
                 {
-                    let decision = crate::lean_faculty::decide_capability_quorum(
+                    let decision = crate::faculty_artifact::decide_capability_quorum(
                         &snapshot,
                         trust_roots,
                         signer.verifying_key(),
                         actual,
-                        crate::lean_faculty::ACTION_FACULTY_LOAD,
+                        crate::faculty_artifact::ACTION_FACULTY_LOAD,
                         *threshold,
                     )
                     .map_err(|error| {
@@ -1760,8 +1762,7 @@ impl LeanWorkspaceFacultyRuntime {
         // 1. Check host consent BEFORE discovering Lean, reading disk cache, or
         //    invoking the compiler.
         match &self.consent {
-            HostLoadConsent::HostTrustedCollections(_)
-            | HostLoadConsent::DynamicHostTrusted(_) => {
+            HostLoadConsent::HostTrustedCollections(_) | HostLoadConsent::DynamicHostTrusted(_) => {
                 let consented = match &revision.pinned_selection {
                     Some(_) => selection_is_trusted && (faculty_is_trusted || source_pinned),
                     None => faculty_is_trusted,
@@ -1807,12 +1808,8 @@ impl LeanWorkspaceFacultyRuntime {
             crate::lean_faculty::local_cache_key(bundle_raw, &tc.version, &tc.target_triple);
 
         // 2. Fast in-memory hit shared across every tool in the same module bundle.
-        if let Some((loaded, local_build_inputs)) = self
-            .loaded_modules
-            .lock()
-            .unwrap()
-            .get(&local_key)
-            .cloned()
+        if let Some((loaded, local_build_inputs)) =
+            self.loaded_modules.lock().unwrap().get(&local_key).cloned()
         {
             if let HostLoadConsent::CapabilityQuorum {
                 trust_roots,
@@ -1821,12 +1818,12 @@ impl LeanWorkspaceFacultyRuntime {
             {
                 storage.with_store(|store, signer, _runtime| {
                     let snapshot = store.snapshot()?;
-                    let decision = crate::lean_faculty::decide_capability_quorum(
+                    let decision = crate::faculty_artifact::decide_capability_quorum(
                         &snapshot,
                         trust_roots,
                         signer.verifying_key(),
                         local_build_inputs,
-                        crate::lean_faculty::ACTION_FACULTY_COMPILE,
+                        crate::faculty_artifact::ACTION_FACULTY_COMPILE,
                         *threshold,
                     )
                     .map_err(|error| {
@@ -1894,12 +1891,12 @@ impl LeanWorkspaceFacultyRuntime {
                     threshold,
                 } = &self.consent
                 {
-                    let decision = crate::lean_faculty::decide_capability_quorum(
+                    let decision = crate::faculty_artifact::decide_capability_quorum(
                         &snapshot,
                         trust_roots,
                         signer.verifying_key(),
                         local_build_inputs,
-                        crate::lean_faculty::ACTION_FACULTY_COMPILE,
+                        crate::faculty_artifact::ACTION_FACULTY_COMPILE,
                         *threshold,
                     )
                     .map_err(|error| {
@@ -1955,8 +1952,8 @@ impl LeanWorkspaceFacultyRuntime {
                     let _ = std::fs::remove_dir_all(&self.0);
                 }
             }
-            let scratch_path = std::env::temp_dir()
-                .join(format!("erlkonig-lean-ondemand-{:X}", genid().id));
+            let scratch_path =
+                std::env::temp_dir().join(format!("erlkonig-lean-ondemand-{:X}", genid().id));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
@@ -2030,6 +2027,6 @@ impl LeanWorkspaceFacultyRuntime {
 pub mod host_abi;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod rust_goals_tests;
+#[cfg(test)]
+mod tests;

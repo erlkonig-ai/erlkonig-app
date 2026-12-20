@@ -682,9 +682,9 @@ fn undeclared_role_is_refused_and_unknown_domain_tool_runs_without_host_knowledg
 
 #[test]
 fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
+    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanExportSpec};
     use crate::lean_faculty::{
-        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanBuildSpec, LeanExportSpec,
-        LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
+        LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
     };
     use std::num::NonZeroUsize;
     use triblespace::core::blob::IntoBlob;
@@ -1148,9 +1148,9 @@ def goalsListV2Entry (input : ByteArray) : IO ByteArray := do
 
 #[test]
 fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact_pinned_bytes() {
+    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanExportSpec};
     use crate::lean_faculty::{
-        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanBuildSpec, LeanExportSpec,
-        LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
+        LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
     };
     use std::num::NonZeroUsize;
     use triblespace::core::blob::IntoBlob;
@@ -1522,9 +1522,9 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
 
 #[test]
 fn cross_host_multi_module_source_bundle_compiles_on_demand_shares_module_and_survives_restart() {
+    use crate::faculty_artifact::LeanExportSpec;
     use crate::lean_faculty::{
-        LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle,
-        source_bundle_digest,
+        LeanBuildSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle, source_bundle_digest,
     };
     use triblespace::core::blob::IntoBlob;
 
@@ -2062,10 +2062,13 @@ end MixedInitLean
 /// Body of the mixed-init test. Must run in a process where no Lean guest has
 /// ever been loaded, so it is only executed in a dedicated child process.
 fn mixed_native_then_lean_child_body() {
-    use crate::lean_faculty::{
-        FacultyGuestRuntime, LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain,
-        LoadedLeanFaculty, build_input_resource, compile_verified_sources,
+    use crate::faculty_artifact::{
+        FacultyGuestRuntime, LeanExportSpec, LoadedLeanFaculty,
         lean_thread_initialized_on_current_thread,
+    };
+    use crate::lean_faculty::{
+        LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource,
+        compile_verified_sources,
     };
     use triblespace::core::blob::IntoBlob;
 
@@ -2526,7 +2529,7 @@ fn compile_rust_guest_from_pile(
     k_root: &SigningKey,
     scratch: &std::path::Path,
 ) -> (String, crate::lean_faculty::CompiledLeanArtifact) {
-    use crate::lean_faculty::{ACTION_FACULTY_COMPILE, LeanExportSpec};
+    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, LeanExportSpec};
     use crate::rust_faculty::{
         RustBuildSpec, RustSourceFile, RustToolchain, build_input_resource, compile_authorized,
     };
@@ -2600,7 +2603,7 @@ fn compile_rust_guest_from_pile(
 
 #[test]
 fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_back_through_mcp() {
-    use crate::lean_faculty::{
+    use crate::faculty_artifact::{
         FacultyGuestRuntime, LeanExportKind, LoadedLeanFaculty, artifact_resource,
     };
 
@@ -2880,9 +2883,12 @@ fn precompiled_only_revision_for_another_target_is_refused_before_loading() {
 
 #[test]
 fn pile_built_rust_goals_list_hotswaps_with_lean_and_rolls_back_through_mcp() {
+    use crate::faculty_artifact::{
+        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, FacultyGuestRuntime, LeanExportSpec,
+        LoadedLeanFaculty,
+    };
     use crate::lean_faculty::{
-        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, FacultyGuestRuntime, LeanBuildSpec,
-        LeanExportSpec, LeanModuleSource, LeanToolchain, LoadedLeanFaculty,
+        LeanBuildSpec, LeanModuleSource, LeanToolchain,
         build_input_resource as lean_build_input_resource,
         compile_authorized as lean_compile_authorized,
     };

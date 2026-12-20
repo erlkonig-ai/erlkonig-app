@@ -35,10 +35,11 @@ use triblespace::prelude::blobencodings::UTF8String;
 use triblespace::prelude::inlineencodings::Handle;
 use triblespace::prelude::{BlobStoreGet, Inline, View};
 
-use crate::lean_faculty::{
-    ACTION_FACULTY_COMPILE, CompiledLeanArtifact, LeanExportKind, LeanExportSpec, LeanFacultyError,
-    artifact_resource, decide_capability_quorum,
+use crate::faculty_artifact::{
+    ACTION_FACULTY_COMPILE, LeanExportKind, LeanExportSpec, LeanFacultyError, artifact_resource,
+    decide_capability_quorum,
 };
+use crate::lean_faculty::CompiledLeanArtifact;
 
 const BUILD_INPUT_DOMAIN: &[u8] = b"rust-faculty-build-inputs-v1\0";
 const DEP_KIT_DOMAIN: &[u8] = b"rust-faculty-dep-kit-v1\0";
