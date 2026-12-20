@@ -26,7 +26,7 @@ use triblespace::prelude::inlineencodings::Handle;
 use triblespace::prelude::{BlobStoreGet, Inline, View};
 
 use crate::faculty_artifact::{
-    ACTION_FACULTY_COMPILE, LeanExportKind, LeanExportSpec, LeanFacultyError, artifact_resource,
+    ACTION_FACULTY_COMPILE, FacultyError, FacultyExportKind, FacultyExportSpec, artifact_resource,
     decide_capability_quorum,
 };
 
@@ -49,7 +49,7 @@ pub struct LeanModuleSource<'a> {
 pub struct LeanBuildSpec<'a> {
     pub entry_module: &'a str,
     pub modules: Vec<LeanModuleSource<'a>>,
-    pub exports: Vec<LeanExportSpec>,
+    pub exports: Vec<FacultyExportSpec>,
 }
 
 /// Owned entry in a canonical, platform-independent [`OwnedLeanSourceBundle`].
@@ -70,11 +70,11 @@ pub struct OwnedLeanModuleSource {
 pub struct OwnedLeanSourceBundle {
     pub entry_module: String,
     pub modules: Vec<OwnedLeanModuleSource>,
-    pub exports: Vec<LeanExportSpec>,
+    pub exports: Vec<FacultyExportSpec>,
 }
 
 impl OwnedLeanSourceBundle {
-    pub fn from_spec(spec: &LeanBuildSpec<'_>) -> Result<Self, LeanFacultyError> {
+    pub fn from_spec(spec: &LeanBuildSpec<'_>) -> Result<Self, FacultyError> {
         validate_build_spec(spec)?;
         Ok(Self {
             entry_module: spec.entry_module.to_owned(),
@@ -122,23 +122,23 @@ impl OwnedLeanSourceBundle {
         for e in &self.exports {
             push_str(&mut out, &e.symbol);
             let kind_byte: u8 = match e.kind {
-                LeanExportKind::Utf8 => 1,
-                LeanExportKind::Bytes => 2,
-                LeanExportKind::HostBytes => 3,
+                FacultyExportKind::Utf8 => 1,
+                FacultyExportKind::Bytes => 2,
+                FacultyExportKind::HostBytes => 3,
             };
             out.push(kind_byte);
         }
         out
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, LeanFacultyError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, FacultyError> {
         let mut pos = 0usize;
-        let read_exact = |pos: &mut usize, n: usize| -> Result<&[u8], LeanFacultyError> {
+        let read_exact = |pos: &mut usize, n: usize| -> Result<&[u8], FacultyError> {
             let end = pos
                 .checked_add(n)
-                .ok_or_else(|| LeanFacultyError::InvalidSpec("source bundle overflow".into()))?;
+                .ok_or_else(|| FacultyError::InvalidSpec("source bundle overflow".into()))?;
             if end > bytes.len() {
-                return Err(LeanFacultyError::InvalidSpec(
+                return Err(FacultyError::InvalidSpec(
                     "truncated Lean source bundle".into(),
                 ));
             }
@@ -146,28 +146,28 @@ impl OwnedLeanSourceBundle {
             *pos = end;
             Ok(slice)
         };
-        let read_u32 = |pos: &mut usize| -> Result<u32, LeanFacultyError> {
+        let read_u32 = |pos: &mut usize| -> Result<u32, FacultyError> {
             let raw = read_exact(pos, 4)?;
             Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
         };
-        let read_str = |pos: &mut usize| -> Result<String, LeanFacultyError> {
+        let read_str = |pos: &mut usize| -> Result<String, FacultyError> {
             let len = read_u32(pos)? as usize;
             let raw = read_exact(pos, len)?;
             std::str::from_utf8(raw)
                 .map(str::to_owned)
-                .map_err(|_| LeanFacultyError::InvalidSpec("invalid UTF-8 in source bundle".into()))
+                .map_err(|_| FacultyError::InvalidSpec("invalid UTF-8 in source bundle".into()))
         };
 
         let magic = read_exact(&mut pos, SOURCE_BUNDLE_MAGIC.len())?;
         if magic != SOURCE_BUNDLE_MAGIC {
-            return Err(LeanFacultyError::InvalidSpec(
+            return Err(FacultyError::InvalidSpec(
                 "invalid Lean source bundle magic or version".into(),
             ));
         }
         let entry_module = read_str(&mut pos)?;
         let mod_count = read_u32(&mut pos)? as usize;
         if mod_count == 0 || mod_count > 1024 {
-            return Err(LeanFacultyError::InvalidSpec(format!(
+            return Err(FacultyError::InvalidSpec(format!(
                 "invalid Lean source bundle module count {mod_count}"
             )));
         }
@@ -184,7 +184,7 @@ impl OwnedLeanSourceBundle {
         }
         let exp_count = read_u32(&mut pos)? as usize;
         if exp_count == 0 || exp_count > 1024 {
-            return Err(LeanFacultyError::InvalidSpec(format!(
+            return Err(FacultyError::InvalidSpec(format!(
                 "invalid Lean source bundle export count {exp_count}"
             )));
         }
@@ -193,19 +193,19 @@ impl OwnedLeanSourceBundle {
             let symbol = read_str(&mut pos)?;
             let kind_byte = read_exact(&mut pos, 1)?[0];
             let kind = match kind_byte {
-                1 => LeanExportKind::Utf8,
-                2 => LeanExportKind::Bytes,
-                3 => LeanExportKind::HostBytes,
+                1 => FacultyExportKind::Utf8,
+                2 => FacultyExportKind::Bytes,
+                3 => FacultyExportKind::HostBytes,
                 other => {
-                    return Err(LeanFacultyError::InvalidSpec(format!(
+                    return Err(FacultyError::InvalidSpec(format!(
                         "unknown Lean source bundle export kind tag {other}"
                     )));
                 }
             };
-            exports.push(LeanExportSpec { symbol, kind });
+            exports.push(FacultyExportSpec { symbol, kind });
         }
         if pos != bytes.len() {
-            return Err(LeanFacultyError::InvalidSpec(
+            return Err(FacultyError::InvalidSpec(
                 "trailing bytes after Lean source bundle".into(),
             ));
         }
@@ -253,7 +253,7 @@ pub struct LeanToolchain {
 
 impl LeanToolchain {
     /// Discover a Lean 4 toolchain from `LEAN_BIN`, `PATH`, or `$HOME/.elan/bin/lean`.
-    pub fn discover() -> Result<Self, LeanFacultyError> {
+    pub fn discover() -> Result<Self, FacultyError> {
         let mut candidates = Vec::new();
         if let Ok(explicit) = std::env::var("LEAN_BIN") {
             if !explicit.trim().is_empty() {
@@ -272,21 +272,21 @@ impl LeanToolchain {
                 Err(err) => last_err = err.to_string(),
             }
         }
-        Err(LeanFacultyError::ToolchainUnavailable(last_err))
+        Err(FacultyError::ToolchainUnavailable(last_err))
     }
 
-    pub fn from_lean_bin(lean_bin: PathBuf) -> Result<Self, LeanFacultyError> {
+    pub fn from_lean_bin(lean_bin: PathBuf) -> Result<Self, FacultyError> {
         let prefix_out = Command::new(&lean_bin)
             .arg("--print-prefix")
             .output()
             .map_err(|e| {
-                LeanFacultyError::ToolchainUnavailable(format!(
+                FacultyError::ToolchainUnavailable(format!(
                     "failed to run {}: {e}",
                     lean_bin.display()
                 ))
             })?;
         if !prefix_out.status.success() {
-            return Err(LeanFacultyError::ToolchainUnavailable(format!(
+            return Err(FacultyError::ToolchainUnavailable(format!(
                 "{} --print-prefix exited {}: {}",
                 lean_bin.display(),
                 prefix_out.status,
@@ -297,13 +297,13 @@ impl LeanToolchain {
             .arg("--version")
             .output()
             .map_err(|e| {
-                LeanFacultyError::ToolchainUnavailable(format!(
+                FacultyError::ToolchainUnavailable(format!(
                     "failed to run {} --version: {e}",
                     lean_bin.display()
                 ))
             })?;
         if !version_out.status.success() {
-            return Err(LeanFacultyError::ToolchainUnavailable(format!(
+            return Err(FacultyError::ToolchainUnavailable(format!(
                 "{} --version exited {}: {}",
                 lean_bin.display(),
                 version_out.status,
@@ -333,23 +333,21 @@ pub struct CompiledLeanArtifact {
     pub bytes: Vec<u8>,
 }
 
-fn validate_module_name(name: &str) -> Result<(), LeanFacultyError> {
+fn validate_module_name(name: &str) -> Result<(), FacultyError> {
     if name.is_empty() {
-        return Err(LeanFacultyError::InvalidSpec(
-            "empty Lean module name".into(),
-        ));
+        return Err(FacultyError::InvalidSpec("empty Lean module name".into()));
     }
     for segment in name.split('.') {
         let mut chars = segment.chars();
         let Some(first) = chars.next() else {
-            return Err(LeanFacultyError::InvalidSpec(format!(
+            return Err(FacultyError::InvalidSpec(format!(
                 "invalid Lean module name '{name}': empty segment"
             )));
         };
         if !(first.is_ascii_alphabetic() || first == '_')
             || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            return Err(LeanFacultyError::InvalidSpec(format!(
+            return Err(FacultyError::InvalidSpec(format!(
                 "invalid Lean module name '{name}': segment '{segment}' must be ASCII identifier"
             )));
         }
@@ -357,25 +355,25 @@ fn validate_module_name(name: &str) -> Result<(), LeanFacultyError> {
     Ok(())
 }
 
-fn validate_c_identifier(sym: &str) -> Result<(), LeanFacultyError> {
+fn validate_c_identifier(sym: &str) -> Result<(), FacultyError> {
     let mut chars = sym.chars();
     let Some(first) = chars.next() else {
-        return Err(LeanFacultyError::InvalidSpec("empty export symbol".into()));
+        return Err(FacultyError::InvalidSpec("empty export symbol".into()));
     };
     if !(first.is_ascii_alphabetic() || first == '_')
         || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
-        return Err(LeanFacultyError::InvalidSpec(format!(
+        return Err(FacultyError::InvalidSpec(format!(
             "invalid C export symbol '{sym}'"
         )));
     }
     Ok(())
 }
 
-fn validate_build_spec(spec: &LeanBuildSpec<'_>) -> Result<(), LeanFacultyError> {
+fn validate_build_spec(spec: &LeanBuildSpec<'_>) -> Result<(), FacultyError> {
     validate_module_name(spec.entry_module)?;
     if spec.modules.is_empty() {
-        return Err(LeanFacultyError::InvalidSpec(
+        return Err(FacultyError::InvalidSpec(
             "build spec must contain at least one module".into(),
         ));
     }
@@ -383,20 +381,20 @@ fn validate_build_spec(spec: &LeanBuildSpec<'_>) -> Result<(), LeanFacultyError>
     for m in &spec.modules {
         validate_module_name(m.module_name)?;
         if !seen_mods.insert(m.module_name) {
-            return Err(LeanFacultyError::InvalidSpec(format!(
+            return Err(FacultyError::InvalidSpec(format!(
                 "duplicate module '{}' in build spec",
                 m.module_name
             )));
         }
     }
     if !seen_mods.contains(spec.entry_module) {
-        return Err(LeanFacultyError::InvalidSpec(format!(
+        return Err(FacultyError::InvalidSpec(format!(
             "entry module '{}' not listed in build spec modules",
             spec.entry_module
         )));
     }
     if spec.exports.is_empty() {
-        return Err(LeanFacultyError::InvalidSpec(
+        return Err(FacultyError::InvalidSpec(
             "build spec must declare at least one export".into(),
         ));
     }
@@ -404,7 +402,7 @@ fn validate_build_spec(spec: &LeanBuildSpec<'_>) -> Result<(), LeanFacultyError>
     for e in &spec.exports {
         validate_c_identifier(&e.symbol)?;
         if !seen_exports.insert(e.symbol.as_str()) {
-            return Err(LeanFacultyError::InvalidSpec(format!(
+            return Err(FacultyError::InvalidSpec(format!(
                 "duplicate export symbol '{}'",
                 e.symbol
             )));
@@ -420,7 +418,7 @@ pub fn build_input_resource(
     toolchain_version: &str,
     target_triple: &str,
     spec: &LeanBuildSpec<'_>,
-) -> Result<CapabilityResource, LeanFacultyError> {
+) -> Result<CapabilityResource, FacultyError> {
     validate_build_spec(spec)?;
     let mut h = blake3::Hasher::new();
     h.update(BUILD_INPUT_DOMAIN);
@@ -478,7 +476,7 @@ fn detect_init_takes_world(entry_c_source: &str, init_sym: &str) -> bool {
 fn generate_abi_trampoline_c(
     init_sym: &str,
     init_takes_world: bool,
-    exports: &[LeanExportSpec],
+    exports: &[FacultyExportSpec],
 ) -> String {
     let mut c = String::new();
     c.push_str("#include <lean/lean.h>\n");
@@ -498,7 +496,7 @@ fn generate_abi_trampoline_c(
         ));
     }
     for e in exports {
-        if e.kind == LeanExportKind::HostBytes && init_takes_world {
+        if e.kind == FacultyExportKind::HostBytes && init_takes_world {
             c.push_str(&format!(
                 "extern lean_object* {}(lean_object*, lean_object*);\n",
                 e.symbol
@@ -550,9 +548,9 @@ fn generate_abi_trampoline_c(
     c.push_str("    if (!name) return 0;\n");
     for e in exports {
         let code = match e.kind {
-            LeanExportKind::Utf8 => 1,
-            LeanExportKind::Bytes => 2,
-            LeanExportKind::HostBytes => 3,
+            FacultyExportKind::Utf8 => 1,
+            FacultyExportKind::Bytes => 2,
+            FacultyExportKind::HostBytes => 3,
         };
         c.push_str(&format!(
             "    if (strcmp(name, \"{}\") == 0) return {code};\n",
@@ -599,7 +597,7 @@ fn generate_abi_trampoline_c(
          \x20   *out_len = 0;\n\
          \x20   lean_object* (*fn)(lean_object*) = NULL;\n",
     );
-    for e in exports.iter().filter(|e| e.kind == LeanExportKind::Utf8) {
+    for e in exports.iter().filter(|e| e.kind == FacultyExportKind::Utf8) {
         c.push_str(&format!(
             "    if (strcmp(name, \"{}\") == 0) fn = {};\n",
             e.symbol, e.symbol
@@ -634,7 +632,10 @@ fn generate_abi_trampoline_c(
          \x20   *out_len = 0;\n\
          \x20   lean_object* (*fn)(lean_object*) = NULL;\n",
     );
-    for e in exports.iter().filter(|e| e.kind == LeanExportKind::Bytes) {
+    for e in exports
+        .iter()
+        .filter(|e| e.kind == FacultyExportKind::Bytes)
+    {
         c.push_str(&format!(
             "    if (strcmp(name, \"{}\") == 0) fn = {};\n",
             e.symbol, e.symbol
@@ -678,7 +679,7 @@ fn generate_abi_trampoline_c(
     }
     for e in exports
         .iter()
-        .filter(|e| e.kind == LeanExportKind::HostBytes)
+        .filter(|e| e.kind == FacultyExportKind::HostBytes)
     {
         c.push_str(&format!(
             "    if (strcmp(name, \"{}\") == 0) fn = {};\n",
@@ -755,7 +756,7 @@ pub fn compile_authorized<R>(
     threshold: NonZeroUsize,
     spec: &LeanBuildSpec<'_>,
     scratch_build_dir: &Path,
-) -> Result<CompiledLeanArtifact, LeanFacultyError>
+) -> Result<CompiledLeanArtifact, FacultyError>
 where
     R: CapabilityProofRead + BlobStoreGet,
 {
@@ -769,18 +770,17 @@ where
         threshold,
     )?;
     if decision != QuorumOutcome::Met {
-        return Err(LeanFacultyError::CompileRefused(decision));
+        return Err(FacultyError::CompileRefused(decision));
     }
 
     let mut module_sources: Vec<(&str, String)> = Vec::with_capacity(spec.modules.len());
     for m in &spec.modules {
-        let view: View<str> =
-            reader
-                .get(m.blob_handle)
-                .map_err(|e| LeanFacultyError::SourceRead {
-                    module: m.module_name.to_owned(),
-                    detail: e.to_string(),
-                })?;
+        let view: View<str> = reader
+            .get(m.blob_handle)
+            .map_err(|e| FacultyError::SourceRead {
+                module: m.module_name.to_owned(),
+                detail: e.to_string(),
+            })?;
         module_sources.push((m.module_name, (*view).to_owned()));
     }
 
@@ -802,7 +802,7 @@ pub fn compile_verified_sources(
     spec: &LeanBuildSpec<'_>,
     module_sources: &[(&str, String)],
     scratch_build_dir: &Path,
-) -> Result<CompiledLeanArtifact, LeanFacultyError> {
+) -> Result<CompiledLeanArtifact, FacultyError> {
     validate_build_spec(spec)?;
     fs::create_dir_all(scratch_build_dir)?;
 
@@ -835,7 +835,7 @@ pub fn compile_verified_sources(
             )
             .trim()
             .to_owned();
-            return Err(LeanFacultyError::LeanCompileFailed {
+            return Err(FacultyError::LeanCompileFailed {
                 module: (*module_name).to_owned(),
                 diagnostics,
             });
@@ -847,7 +847,7 @@ pub fn compile_verified_sources(
     }
 
     let entry_c_path = entry_c_path.ok_or_else(|| {
-        LeanFacultyError::InvalidSpec(format!(
+        FacultyError::InvalidSpec(format!(
             "entry module '{}' missing from compiled sources",
             spec.entry_module
         ))
@@ -887,7 +887,7 @@ pub fn compile_verified_sources(
 
     let link_out = cc.output()?;
     if !link_out.status.success() {
-        return Err(LeanFacultyError::CcLinkFailed(
+        return Err(FacultyError::CcLinkFailed(
             String::from_utf8_lossy(&link_out.stderr).trim().to_owned(),
         ));
     }
@@ -906,7 +906,7 @@ pub fn compile_verified_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::faculty_artifact::{ACTION_FACULTY_LOAD, LoadedLeanFaculty};
+    use crate::faculty_artifact::{ACTION_FACULTY_LOAD, LoadedFaculty};
     use ed25519_dalek::SigningKey;
     use std::sync::Arc;
     use triblespace::core::blob::Bytes;
@@ -1079,8 +1079,8 @@ end GoalsOrder
                 },
             ],
             exports: vec![
-                LeanExportSpec::utf8("erlkonig_order_json"),
-                LeanExportSpec::bytes("erlkonig_tag_bytes"),
+                FacultyExportSpec::utf8("erlkonig_order_json"),
+                FacultyExportSpec::bytes("erlkonig_tag_bytes"),
             ],
         }
     }
@@ -1098,11 +1098,8 @@ end GoalsOrder
     fn load_verified_bytes_rejects_mismatched_digest_before_staging() {
         let inputs = CapabilityResource::new([7u8; 32]);
         let wrong = CapabilityResource::new([8u8; 32]);
-        let err = LoadedLeanFaculty::load_verified_bytes(inputs, wrong, b"not-a-dylib");
-        assert!(matches!(
-            err,
-            Err(LeanFacultyError::ArtifactMismatch { .. })
-        ));
+        let err = LoadedFaculty::load_verified_bytes(inputs, wrong, b"not-a-dylib");
+        assert!(matches!(err, Err(FacultyError::ArtifactMismatch { .. })));
     }
 
     #[test]
@@ -1114,11 +1111,11 @@ end GoalsOrder
                 module_name: "../Escape",
                 blob_handle: dummy,
             }],
-            exports: vec![LeanExportSpec::utf8("ok_sym")],
+            exports: vec![FacultyExportSpec::utf8("ok_sym")],
         };
         assert!(matches!(
             build_input_resource("4.37.1", "aarch64-macos", &bad_mod),
-            Err(LeanFacultyError::InvalidSpec(_))
+            Err(FacultyError::InvalidSpec(_))
         ));
 
         let bad_sym = LeanBuildSpec {
@@ -1127,11 +1124,11 @@ end GoalsOrder
                 module_name: "Order",
                 blob_handle: dummy,
             }],
-            exports: vec![LeanExportSpec::utf8("bad;system(0)")],
+            exports: vec![FacultyExportSpec::utf8("bad;system(0)")],
         };
         assert!(matches!(
             build_input_resource("4.37.1", "aarch64-macos", &bad_sym),
-            Err(LeanFacultyError::InvalidSpec(_))
+            Err(FacultyError::InvalidSpec(_))
         ));
     }
 
@@ -1188,7 +1185,7 @@ end GoalsOrder
             );
             assert!(matches!(
                 r1,
-                Err(LeanFacultyError::CompileRefused(QuorumOutcome::Unmet))
+                Err(FacultyError::CompileRefused(QuorumOutcome::Unmet))
             ));
             assert!(!tmp.path().join("build_denied").exists());
             drop(reader);
@@ -1247,7 +1244,7 @@ end GoalsOrder
             pile.refresh().unwrap();
             let reader = pile.snapshot_replayed();
             let raw_a: Bytes = reader.get(blob_a).unwrap();
-            let load_err = LoadedLeanFaculty::load_authorized(
+            let load_err = LoadedFaculty::load_authorized(
                 &reader,
                 &trust,
                 k_host.verifying_key(),
@@ -1257,7 +1254,7 @@ end GoalsOrder
             );
             assert!(matches!(
                 load_err,
-                Err(LeanFacultyError::LoadRefused(QuorumOutcome::Unmet))
+                Err(FacultyError::LoadRefused(QuorumOutcome::Unmet))
             ));
             drop(reader);
             pile.close().unwrap();
@@ -1286,7 +1283,7 @@ end GoalsOrder
             pile.refresh().unwrap();
             let reader = pile.snapshot_replayed();
             let raw_a: Bytes = reader.get(blob_a).unwrap();
-            let loaded = LoadedLeanFaculty::load_authorized(
+            let loaded = LoadedFaculty::load_authorized(
                 &reader,
                 &trust,
                 k_host.verifying_key(),
@@ -1345,7 +1342,7 @@ end GoalsOrder
 
         assert!(matches!(
             rev_a.call_utf8("nonexistent_export", "{}"),
-            Err(LeanFacultyError::UnknownExport(_))
+            Err(FacultyError::UnknownExport(_))
         ));
 
         // 4. Transitive dependency mutation (Helper.lean changed, Order.lean identical) invalidates Rev A COMPILE grant.
@@ -1365,7 +1362,7 @@ end GoalsOrder
             );
             assert!(matches!(
                 r4,
-                Err(LeanFacultyError::CompileRefused(QuorumOutcome::Unmet))
+                Err(FacultyError::CompileRefused(QuorumOutcome::Unmet))
             ));
             drop(reader);
             pile.close().unwrap();
@@ -1434,10 +1431,7 @@ end GoalsOrder
                 &spec_b,
                 &tmp.path().join("build_revB"),
             );
-            assert!(matches!(
-                r5,
-                Err(LeanFacultyError::LeanCompileFailed { .. })
-            ));
+            assert!(matches!(r5, Err(FacultyError::LeanCompileFailed { .. })));
             drop(reader);
             pile.close().unwrap();
         }
@@ -1496,7 +1490,7 @@ end GoalsOrder
             let mut pile = PileFile::open(&pile_path).unwrap();
             pile.refresh().unwrap();
             let reader = pile.snapshot_replayed();
-            let tampered_err = LoadedLeanFaculty::load_authorized(
+            let tampered_err = LoadedFaculty::load_authorized(
                 &reader,
                 &trust,
                 k_host.verifying_key(),
@@ -1506,7 +1500,7 @@ end GoalsOrder
             );
             assert!(matches!(
                 tampered_err,
-                Err(LeanFacultyError::LoadRefused(QuorumOutcome::Unmet))
+                Err(FacultyError::LoadRefused(QuorumOutcome::Unmet))
             ));
             drop(reader);
             pile.close().unwrap();
@@ -1517,7 +1511,7 @@ end GoalsOrder
             let mut pile = PileFile::open(&pile_path).unwrap();
             pile.refresh().unwrap();
             let reader = pile.snapshot_replayed();
-            let loaded = LoadedLeanFaculty::load_authorized(
+            let loaded = LoadedFaculty::load_authorized(
                 &reader,
                 &trust,
                 k_host.verifying_key(),
@@ -1583,7 +1577,7 @@ end GoalsOrder
         let art_c_bytes = art_c.bytes.clone();
         let art_c_res = art_c.artifact_resource;
         let rev_c_fresh_thread = std::thread::spawn(move || {
-            let loaded = LoadedLeanFaculty::load_verified_bytes(inputs_c, art_c_res, &art_c_bytes)
+            let loaded = LoadedFaculty::load_verified_bytes(inputs_c, art_c_res, &art_c_bytes)
                 .expect("load Rev C on fresh OS thread after dropping Rev A must succeed");
             #[cfg(target_os = "linux")]
             assert_ne!(

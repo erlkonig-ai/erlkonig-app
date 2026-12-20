@@ -34,7 +34,7 @@ use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::macros::id_hex;
 use triblespace::prelude::*;
 
-use crate::faculty_artifact::{LeanExportKind, LoadedLeanFaculty};
+use crate::faculty_artifact::{FacultyExportKind, LoadedFaculty};
 
 /// Workspace route role for the collection holding versioned faculty tool
 /// definitions (shareable across workspaces via ordinary READ grants).
@@ -1302,8 +1302,8 @@ pub enum HostLoadConsent {
     DynamicHostTrusted(Arc<dyn Fn() -> Result<BTreeSet<CollectionHandle>> + Send + Sync>),
 }
 
-/// Capability-gated Lean 4 `.dylib`/`.so` runtime bridging
-/// [`crate::faculty_artifact::LoadedLeanFaculty`] directly into
+/// Capability-gated faculty `.dylib`/`.so` runtime (Lean and native guests)
+/// bridging [`crate::faculty_artifact::LoadedFaculty`] directly into
 /// [`WorkspaceDispatch`].
 ///
 /// Each revision's compiled artifact bytes are verified against
@@ -1317,16 +1317,16 @@ pub enum HostLoadConsent {
 /// `source_digest` first, then compiles locally on demand (caching the compiled
 /// native library both in memory across multi-tool bundles and optionally in a
 /// host-local private disk cache).
-pub struct LeanWorkspaceFacultyRuntime {
+pub struct WorkspaceFacultyRuntime {
     consent: HostLoadConsent,
     host_target: &'static str,
     local_cache_dir: Option<std::path::PathBuf>,
     toolchain: Mutex<Option<crate::lean_faculty::LeanToolchain>>,
     cache: Mutex<BTreeMap<(Id, [u8; 32]), Arc<dyn LoadedToolHandler>>>,
-    loaded_modules: Mutex<BTreeMap<[u8; 32], (Arc<LoadedLeanFaculty>, CapabilityResource)>>,
+    loaded_modules: Mutex<BTreeMap<[u8; 32], (Arc<LoadedFaculty>, CapabilityResource)>>,
 }
 
-impl LeanWorkspaceFacultyRuntime {
+impl WorkspaceFacultyRuntime {
     pub fn new(trust_roots: Vec<VerifyingKey>, threshold: NonZeroUsize) -> Self {
         Self::with_consent(HostLoadConsent::CapabilityQuorum {
             trust_roots,
@@ -1437,13 +1437,13 @@ fn parse_digest_resource(hex_str: &str, label: &str) -> Result<CapabilityResourc
     Ok(CapabilityResource::new(bytes))
 }
 
-struct LeanToolHandler {
+struct FacultyToolHandler {
     revision_id: Id,
     entry_symbol: String,
-    loaded: Arc<LoadedLeanFaculty>,
+    loaded: Arc<LoadedFaculty>,
 }
 
-impl LoadedToolHandler for LeanToolHandler {
+impl LoadedToolHandler for FacultyToolHandler {
     fn revision_id(&self) -> Id {
         self.revision_id
     }
@@ -1467,7 +1467,7 @@ impl LoadedToolHandler for LeanToolHandler {
             ));
         };
 
-        if self.loaded.export_kind(&self.entry_symbol) != Some(LeanExportKind::HostBytes) {
+        if self.loaded.export_kind(&self.entry_symbol) != Some(FacultyExportKind::HostBytes) {
             bail!(
                 "Lean faculty export {:?} must use HostBytes ABI (found {:?})",
                 self.entry_symbol,
@@ -1478,7 +1478,7 @@ impl LoadedToolHandler for LeanToolHandler {
     }
 }
 
-impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
+impl LoadedFacultyRuntime for WorkspaceFacultyRuntime {
     fn load(
         &self,
         revision: &FacultyToolRevision,
@@ -1704,7 +1704,7 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                 HostLoadConsent::CapabilityQuorum {
                     trust_roots,
                     threshold,
-                } => LoadedLeanFaculty::load_authorized(
+                } => LoadedFaculty::load_authorized(
                     &snapshot,
                     trust_roots,
                     signer.verifying_key(),
@@ -1719,7 +1719,7 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                     )
                 })?,
                 HostLoadConsent::HostTrustedCollections(_)
-                | HostLoadConsent::DynamicHostTrusted(_) => LoadedLeanFaculty::load_verified_bytes(
+                | HostLoadConsent::DynamicHostTrusted(_) => LoadedFaculty::load_verified_bytes(
                     build_inputs,
                     actual,
                     artifact_bytes.as_ref(),
@@ -1731,7 +1731,7 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                     )
                 })?,
             };
-            let handler: Arc<dyn LoadedToolHandler> = Arc::new(LeanToolHandler {
+            let handler: Arc<dyn LoadedToolHandler> = Arc::new(FacultyToolHandler {
                 revision_id: revision.revision_id,
                 entry_symbol: revision.entry_symbol.clone(),
                 loaded,
@@ -1750,7 +1750,7 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
     }
 }
 
-impl LeanWorkspaceFacultyRuntime {
+impl WorkspaceFacultyRuntime {
     fn load_from_source_bundle(
         &self,
         revision: &FacultyToolRevision,
@@ -1841,7 +1841,7 @@ impl LeanWorkspaceFacultyRuntime {
                     Ok(())
                 })?;
             }
-            return Ok(Arc::new(LeanToolHandler {
+            return Ok(Arc::new(FacultyToolHandler {
                 revision_id: revision.revision_id,
                 entry_symbol: revision.entry_symbol.clone(),
                 loaded,
@@ -1933,7 +1933,7 @@ impl LeanWorkspaceFacultyRuntime {
         let loaded = if let Some((cached_bytes, cached_art)) =
             self.try_read_local_disk_cache(local_key, local_build_inputs)
         {
-            LoadedLeanFaculty::load_verified_bytes(
+            LoadedFaculty::load_verified_bytes(
                 local_build_inputs,
                 cached_art,
                 cached_bytes.as_slice(),
@@ -1999,7 +1999,7 @@ impl LeanWorkspaceFacultyRuntime {
             drop(temp_dir);
 
             self.write_local_disk_cache(local_key, compiled.artifact_resource, &compiled.bytes);
-            LoadedLeanFaculty::load_verified_bytes(
+            LoadedFaculty::load_verified_bytes(
                 local_build_inputs,
                 compiled.artifact_resource,
                 &compiled.bytes,
@@ -2016,7 +2016,7 @@ impl LeanWorkspaceFacultyRuntime {
             .lock()
             .unwrap()
             .insert(local_key, (Arc::clone(&loaded), local_build_inputs));
-        Ok(Arc::new(LeanToolHandler {
+        Ok(Arc::new(FacultyToolHandler {
             revision_id: revision.revision_id,
             entry_symbol: revision.entry_symbol.clone(),
             loaded,

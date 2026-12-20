@@ -2,7 +2,7 @@
 //!
 //! [`export_faculty!`](crate::export_faculty) is the whole of what a guest
 //! crate declares. Return codes and buffer ownership are the contract on
-//! `LoadedLeanFaculty::call_host` in `erlkonig-core`.
+//! `LoadedFaculty::call_host` in `erlkonig-core`.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 

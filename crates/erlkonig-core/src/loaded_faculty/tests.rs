@@ -682,7 +682,7 @@ fn undeclared_role_is_refused_and_unknown_domain_tool_runs_without_host_knowledg
 
 #[test]
 fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
-    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanExportSpec};
+    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, FacultyExportSpec};
     use crate::lean_faculty::{
         LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
     };
@@ -890,7 +890,7 @@ def goalsListV2Entry (input : ByteArray) : IO ByteArray := do
         let spec = LeanBuildSpec {
             entry_module,
             modules,
-            exports: vec![LeanExportSpec::host_bytes(export_sym)],
+            exports: vec![FacultyExportSpec::host_bytes(export_sym)],
         };
         let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
         f.storage
@@ -1014,7 +1014,7 @@ def goalsListV2Entry (input : ByteArray) : IO ByteArray := do
     );
 
     let dispatch = f.dispatch(
-        Arc::new(LeanWorkspaceFacultyRuntime::new(trust, one)),
+        Arc::new(WorkspaceFacultyRuntime::new(trust, one)),
         &["goals_list"],
     );
     let mut server = open_session(&dispatch);
@@ -1148,7 +1148,7 @@ def goalsListV2Entry (input : ByteArray) : IO ByteArray := do
 
 #[test]
 fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact_pinned_bytes() {
-    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanExportSpec};
+    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, FacultyExportSpec};
     use crate::lean_faculty::{
         LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
     };
@@ -1240,7 +1240,7 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
                 blob_handle: g_h,
             },
         ],
-        exports: vec![LeanExportSpec::host_bytes("erlkonig_goals_v2_list")],
+        exports: vec![FacultyExportSpec::host_bytes("erlkonig_goals_v2_list")],
     };
     let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
     f.storage
@@ -1380,9 +1380,10 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         ],
     );
 
-    let runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-        [sel_host.handle(), private_faculties.handle()],
-    ));
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        sel_host.handle(),
+        private_faculties.handle(),
+    ]));
     let dispatch = f.dispatch(runtime, &["goals_list"]);
     let mut server = open_session(&dispatch);
 
@@ -1522,7 +1523,7 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
 
 #[test]
 fn cross_host_multi_module_source_bundle_compiles_on_demand_shares_module_and_survives_restart() {
-    use crate::faculty_artifact::LeanExportSpec;
+    use crate::faculty_artifact::FacultyExportSpec;
     use crate::lean_faculty::{
         LeanBuildSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle, source_bundle_digest,
     };
@@ -1569,8 +1570,8 @@ end CrossHostApp
             },
         ],
         exports: vec![
-            LeanExportSpec::host_bytes("erlkonig_cross_one"),
-            LeanExportSpec::host_bytes("erlkonig_cross_two"),
+            FacultyExportSpec::host_bytes("erlkonig_cross_one"),
+            FacultyExportSpec::host_bytes("erlkonig_cross_two"),
         ],
     };
 
@@ -1696,7 +1697,7 @@ end CrossHostApp
     ])));
     let trusted_for_rt = Arc::clone(&trusted_live);
     let runtime1 = Arc::new(
-        LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
+        WorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
             Ok(trusted_for_rt.lock().unwrap().clone())
         }))
         .with_local_cache_dir(cache_dir.clone()),
@@ -1824,11 +1825,11 @@ end CrossHostApp
         "{out_src_only}"
     );
 
-    // 7. Cold restart: brand-new LeanWorkspaceFacultyRuntime pointing at the same local_cache_dir
+    // 7. Cold restart: brand-new WorkspaceFacultyRuntime pointing at the same local_cache_dir
     //    loads straight from verified disk cache cleanly!
     let trusted_for_rt2 = Arc::clone(&trusted_live);
     let runtime2 = Arc::new(
-        LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
+        WorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
             Ok(trusted_for_rt2.lock().unwrap().clone())
         }))
         .with_local_cache_dir(cache_dir),
@@ -1913,9 +1914,7 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
     let mut routes_untrusted = BTreeMap::new();
     routes_untrusted.insert(FACULTY_SCOPE_ID, fac_col.handle());
     let ws_untrusted = f.register_workspace("Untrusted", routes_untrusted);
-    let untrusted_runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-        [],
-    ));
+    let untrusted_runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([]));
     let dispatch_untrusted = f.dispatch(
         Arc::clone(&untrusted_runtime) as Arc<dyn LoadedFacultyRuntime>,
         &[],
@@ -1983,9 +1982,9 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
     routes_foreign.insert(FACULTY_SCOPE_ID, fac_col.handle());
     routes_foreign.insert(FACULTY_SELECTION_SCOPE_ID, sel_col.handle());
     let ws_foreign = f.register_workspace("Foreign Pin", routes_foreign);
-    let foreign_runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-        [sel_col.handle()],
-    ));
+    let foreign_runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        sel_col.handle(),
+    ]));
     let dispatch_foreign = f.dispatch(
         Arc::clone(&foreign_runtime) as Arc<dyn LoadedFacultyRuntime>,
         &[],
@@ -2008,9 +2007,9 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
     //    `artifact_toolchain` + `source_bundle_blob` DOES invoke `discover_toolchain()`
     //    once consent and target both pass (and then fails decoding our fake ELSB bytes).
     let _ = rev_same_target;
-    let trusted_runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-        [fac_col.handle()],
-    ));
+    let trusted_runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        fac_col.handle(),
+    ]));
     let dispatch_trusted = f.dispatch(
         Arc::clone(&trusted_runtime) as Arc<dyn LoadedFacultyRuntime>,
         &[],
@@ -2063,7 +2062,7 @@ end MixedInitLean
 /// ever been loaded, so it is only executed in a dedicated child process.
 fn mixed_native_then_lean_child_body() {
     use crate::faculty_artifact::{
-        FacultyGuestRuntime, LeanExportSpec, LoadedLeanFaculty,
+        FacultyExportSpec, FacultyGuestRuntime, LoadedFaculty,
         lean_thread_initialized_on_current_thread,
     };
     use crate::lean_faculty::{
@@ -2079,7 +2078,7 @@ fn mixed_native_then_lean_child_body() {
         let f = Fixture::new();
         let k_root = SigningKey::from_bytes(&[94; 32]);
         let (_, rust) = compile_rust_guest_from_pile(&f, 1, &k_root, &tmp_path.join("rust"));
-        let rust_loaded = LoadedLeanFaculty::load_verified_bytes(
+        let rust_loaded = LoadedFaculty::load_verified_bytes(
             rust.build_inputs,
             rust.artifact_resource,
             &rust.bytes,
@@ -2121,7 +2120,7 @@ fn mixed_native_then_lean_child_body() {
                 module_name: "MixedInitLean",
                 blob_handle: handle,
             }],
-            exports: vec![LeanExportSpec::host_bytes("erlkonig_mixed_lean")],
+            exports: vec![FacultyExportSpec::host_bytes("erlkonig_mixed_lean")],
         };
         let bi = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
         let compiled = compile_verified_sources(
@@ -2133,7 +2132,7 @@ fn mixed_native_then_lean_child_body() {
         )
         .expect("compile Lean guest");
         eprintln!("mixed-init: lean guest compiled, loading");
-        let lean_loaded = LoadedLeanFaculty::load_verified_bytes(
+        let lean_loaded = LoadedFaculty::load_verified_bytes(
             compiled.build_inputs,
             compiled.artifact_resource,
             &compiled.bytes,
@@ -2529,7 +2528,7 @@ fn compile_rust_guest_from_pile(
     k_root: &SigningKey,
     scratch: &std::path::Path,
 ) -> (String, crate::lean_faculty::CompiledLeanArtifact) {
-    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, LeanExportSpec};
+    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, FacultyExportSpec};
     use crate::rust_faculty::{
         RustBuildSpec, RustSourceFile, RustToolchain, build_input_resource, compile_authorized,
     };
@@ -2565,7 +2564,7 @@ fn compile_rust_guest_from_pile(
                 blob_handle: h_abi,
             },
         ],
-        exports: vec![LeanExportSpec::host_bytes(RUST_GUEST_EXPORT)],
+        exports: vec![FacultyExportSpec::host_bytes(RUST_GUEST_EXPORT)],
         kit: None,
     };
     let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
@@ -2604,7 +2603,7 @@ fn compile_rust_guest_from_pile(
 #[test]
 fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_back_through_mcp() {
     use crate::faculty_artifact::{
-        FacultyGuestRuntime, LeanExportKind, LoadedLeanFaculty, artifact_resource,
+        FacultyExportKind, FacultyGuestRuntime, LoadedFaculty, artifact_resource,
     };
 
     let f = Fixture::new();
@@ -2686,7 +2685,7 @@ fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_bac
             })
             .unwrap();
         assert_eq!(pile_bytes.as_ref(), v1.bytes.as_slice());
-        let loaded = LoadedLeanFaculty::load_verified_bytes(
+        let loaded = LoadedFaculty::load_verified_bytes(
             v1.build_inputs,
             v1.artifact_resource,
             pile_bytes.as_ref(),
@@ -2697,15 +2696,16 @@ fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_bac
         assert!(!loaded.initialized_lean_runtime());
         assert_eq!(
             loaded.export_kind(RUST_GUEST_EXPORT),
-            Some(LeanExportKind::HostBytes)
+            Some(FacultyExportKind::HostBytes)
         );
         assert_eq!(loaded.export_kind("erlkonig_not_exported"), None);
     }
 
     let runtime: Arc<dyn LoadedFacultyRuntime> =
-        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-            [faculty_col.handle(), sel_col.handle()],
-        ));
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ]));
     let dispatch = f.dispatch(Arc::clone(&runtime), &[]);
     let mut server = open_session(&dispatch);
     assert!(
@@ -2849,9 +2849,10 @@ fn precompiled_only_revision_for_another_target_is_refused_before_loading() {
     );
     let ws_hex = format!("{ws:X}");
     let runtime: Arc<dyn LoadedFacultyRuntime> =
-        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-            [faculty_col.handle(), sel_col.handle()],
-        ));
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ]));
     let dispatch = f.dispatch(runtime, &[]);
     let mut server = open_session(&dispatch);
 
@@ -2884,8 +2885,8 @@ fn precompiled_only_revision_for_another_target_is_refused_before_loading() {
 #[test]
 fn pile_built_rust_goals_list_hotswaps_with_lean_and_rolls_back_through_mcp() {
     use crate::faculty_artifact::{
-        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, FacultyGuestRuntime, LeanExportSpec,
-        LoadedLeanFaculty,
+        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, FacultyExportSpec, FacultyGuestRuntime,
+        LoadedFaculty,
     };
     use crate::lean_faculty::{
         LeanBuildSpec, LeanModuleSource, LeanToolchain,
@@ -3093,7 +3094,7 @@ def goalsListLeanMarked (input : ByteArray) : IO ByteArray := do
                     blob_handle: wrap_h,
                 },
             ],
-            exports: vec![LeanExportSpec::host_bytes(
+            exports: vec![FacultyExportSpec::host_bytes(
                 "erlkonig_goals_list_lean_marked",
             )],
         };
@@ -3165,7 +3166,7 @@ def goalsListLeanMarked (input : ByteArray) : IO ByteArray := do
                 blob_handle: h_read,
             },
         ],
-        exports: vec![LeanExportSpec::host_bytes("erlkonig_goals_list")],
+        exports: vec![FacultyExportSpec::host_bytes("erlkonig_goals_list")],
         kit: Some(&kit),
     };
     let rust_inputs =
@@ -3219,14 +3220,14 @@ def goalsListLeanMarked (input : ByteArray) : IO ByteArray := do
     grant_cap(rust_compiled.artifact_resource, ACTION_FACULTY_LOAD);
 
     // Confirm distinct runtimes (Lean vs Native) on the verified artifact bytes.
-    let loaded_lean = LoadedLeanFaculty::load_verified_bytes(
+    let loaded_lean = LoadedFaculty::load_verified_bytes(
         lean_compiled.build_inputs,
         lean_compiled.artifact_resource,
         &lean_compiled.bytes,
     )
     .unwrap();
     assert_eq!(loaded_lean.guest_runtime(), FacultyGuestRuntime::Lean);
-    let loaded_rust = LoadedLeanFaculty::load_verified_bytes(
+    let loaded_rust = LoadedFaculty::load_verified_bytes(
         rust_compiled.build_inputs,
         rust_compiled.artifact_resource,
         &rust_compiled.bytes,
@@ -3288,7 +3289,7 @@ def goalsListLeanMarked (input : ByteArray) : IO ByteArray := do
     let ws_hex = format!("{ws:X}");
 
     let dispatch = f.dispatch(
-        Arc::new(LeanWorkspaceFacultyRuntime::new(trust, one)),
+        Arc::new(WorkspaceFacultyRuntime::new(trust, one)),
         &["goals_list"],
     );
     let mut server = open_session(&dispatch);

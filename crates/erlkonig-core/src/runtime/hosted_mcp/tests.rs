@@ -96,7 +96,7 @@ impl Harness {
             let config_mcp = ConfigMcp::new(binding_w.clone(), node_cfg, url_w, 0, services)
                 .with_tool_list_changes(changes_w.clone());
             let lean_runtime = Arc::new(
-                crate::loaded_faculty::LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(
+                crate::loaded_faculty::WorkspaceFacultyRuntime::with_dynamic_host_trusted(
                     Arc::new(move || {
                         node_trust
                             .lock()

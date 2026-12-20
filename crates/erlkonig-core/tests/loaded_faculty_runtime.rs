@@ -18,7 +18,7 @@ use std::num::NonZeroUsize;
 use anyhow::anyhow;
 use erlkonig_core::{
     HOST_TARGET, credentials,
-    faculty_artifact::{ACTION_FACULTY_COMPILE, LeanExportSpec},
+    faculty_artifact::{ACTION_FACULTY_COMPILE, FacultyExportSpec},
     init,
     lean_faculty::{
         LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
@@ -354,7 +354,7 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
         let spec = LeanBuildSpec {
             entry_module: module_name,
             modules,
-            exports: vec![LeanExportSpec::host_bytes(export_sym)],
+            exports: vec![FacultyExportSpec::host_bytes(export_sym)],
         };
         let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
         storage
@@ -682,7 +682,7 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
                 blob_handle: src_h,
             },
         ],
-        exports: vec![LeanExportSpec::host_bytes("erlkonig_kiln_status")],
+        exports: vec![FacultyExportSpec::host_bytes("erlkonig_kiln_status")],
     };
     let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
     storage

@@ -23,7 +23,7 @@ use std::time::Instant;
 use anyhow::anyhow;
 use ed25519_dalek::SigningKey;
 use erlkonig_core::faculty_artifact::{
-    ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanExportSpec, LoadedLeanFaculty,
+    ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, FacultyExportSpec, LoadedFaculty,
 };
 use erlkonig_core::init;
 use erlkonig_core::lean_faculty::{
@@ -431,7 +431,7 @@ fn compile_and_load_atreides(
     storage: &Storage,
     signer: &SigningKey,
     dir: &std::path::Path,
-) -> std::sync::Arc<LoadedLeanFaculty> {
+) -> std::sync::Arc<LoadedFaculty> {
     assert!(
         !ATREIDES_SRC
             .lines()
@@ -468,9 +468,9 @@ fn compile_and_load_atreides(
             },
         ],
         exports: vec![
-            LeanExportSpec::host_bytes("erlkonig_atreides_doing_goals"),
-            LeanExportSpec::host_bytes("erlkonig_atreides_blob_probe"),
-            LeanExportSpec::host_bytes("erlkonig_atreides_write_probe"),
+            FacultyExportSpec::host_bytes("erlkonig_atreides_doing_goals"),
+            FacultyExportSpec::host_bytes("erlkonig_atreides_blob_probe"),
+            FacultyExportSpec::host_bytes("erlkonig_atreides_write_probe"),
         ],
     };
     let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
@@ -518,7 +518,7 @@ fn compile_and_load_atreides(
                 .unwrap();
             store.flush().unwrap();
             let snap = store.snapshot()?;
-            LoadedLeanFaculty::load_authorized(
+            LoadedFaculty::load_authorized(
                 &snap,
                 &trust,
                 pub_key,

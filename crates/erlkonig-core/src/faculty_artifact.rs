@@ -11,7 +11,7 @@
 //! - `erlkonig_faculty_call_bytes(name, in_ptr, in_len, out_ptr, out_len) -> i32`
 //! - `erlkonig_faculty_free(ptr)`
 //!
-//! At load time, `LoadedLeanFaculty` verifies the exact `CapabilityResource`
+//! At load time, `LoadedFaculty` verifies the exact `CapabilityResource`
 //! bound to both the canonical build inputs and the artifact bytes, stages the
 //! bytes into a kernel-enforced immutable artifact (`memfd_create` +
 //! `F_SEAL_WRITE` on Linux; private `0700` dir + `O_EXCL` + `0500` +
@@ -44,7 +44,8 @@ use triblespace::core::repo::CapabilityProofRead;
 use triblespace::macros::id_hex;
 use triblespace::prelude::{BlobStoreGet, Id};
 
-/// Capability action authorizing compilation of exact Lean source inputs.
+/// Capability action authorizing compilation of exact faculty source inputs
+/// (Lean module graphs and Rust guest crates alike).
 /// Minted with `trible genid` on 2026-12-17: `56A68D72D9BDAFC75C16EC1BF6E29146`.
 pub const ACTION_FACULTY_COMPILE: Id = id_hex!("56A68D72D9BDAFC75C16EC1BF6E29146");
 
@@ -57,8 +58,9 @@ pub const ACTION_FACULTY_LOAD: Id = id_hex!("2948C2F3DC9A820EFF29094D0EB79F4D");
 /// - Version `1`: pure `utf8` / `bytes` exports.
 /// - Version `2`: adds zero-JSON host-callback `erlkonig_faculty_call_host` +
 ///   `erlkonig_host_op` for native Lean `Constraint`/leaf/blob/write invocations.
-pub const LEAN_FACULTY_ABI_VERSION: u32 = 2;
+pub const FACULTY_ABI_VERSION: u32 = 2;
 
+// The "lean-" bytes are kept for identity: published artifact digests depend on them.
 const ARTIFACT_DOMAIN: &[u8] = b"lean-faculty-artifact-v1\0";
 
 /// Lets a test watch the host operations a guest asks for on this thread, and
@@ -178,10 +180,10 @@ fn guest_runtime_of(handle: *mut c_void) -> FacultyGuestRuntime {
     }
 }
 
-/// Errors produced while discovering Lean, verifying capabilities, compiling,
-/// staging, loading, or invoking a Lean faculty artifact.
+/// Errors produced while discovering Lean, verifying capabilities, compiling
+/// Lean sources, or staging, loading, or invoking any faculty artifact.
 #[derive(Debug)]
-pub enum LeanFacultyError {
+pub enum FacultyError {
     ToolchainUnavailable(String),
     InvalidSpec(String),
     CapabilityRead(String),
@@ -223,7 +225,7 @@ pub enum LeanFacultyError {
     Io(std::io::Error),
 }
 
-impl fmt::Display for LeanFacultyError {
+impl fmt::Display for FacultyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ToolchainUnavailable(msg) => write!(f, "lean toolchain unavailable: {msg}"),
@@ -259,35 +261,38 @@ impl fmt::Display for LeanFacultyError {
                     "faculty ABI version mismatch: expected {expected}, got {actual}"
                 )
             }
-            Self::ModuleInitFailed(code) => write!(f, "lean module initialization failed ({code})"),
+            Self::ModuleInitFailed(code) => {
+                write!(f, "faculty module initialization failed ({code})")
+            }
             Self::InvalidExportName(name) => write!(f, "invalid export name: {name}"),
             Self::UnknownExport(name) => write!(f, "unknown exported faculty symbol: {name}"),
             Self::InvokeFailed { symbol, code } => {
-                write!(f, "lean export {symbol} invocation failed (code {code})")
+                write!(f, "faculty export {symbol} invocation failed (code {code})")
             }
             Self::HostError { symbol, message } => {
-                write!(f, "lean host export {symbol} error: {message}")
+                write!(f, "faculty host export {symbol} error: {message}")
             }
             Self::InvalidUtf8Output(err) => {
-                write!(f, "lean utf8 export returned invalid UTF-8: {err}")
+                write!(f, "faculty utf8 export returned invalid UTF-8: {err}")
             }
-            Self::JsonCodec(err) => write!(f, "lean JSON codec error: {err}"),
+            Self::JsonCodec(err) => write!(f, "faculty JSON codec error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
     }
 }
 
-impl std::error::Error for LeanFacultyError {}
+impl std::error::Error for FacultyError {}
 
-impl From<std::io::Error> for LeanFacultyError {
+impl From<std::io::Error> for FacultyError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
     }
 }
 
-/// Calling convention of a Lean `@[export <symbol>]` entrypoint.
+/// Calling convention of an exported faculty entrypoint (for Lean guests, an
+/// `@[export <symbol>]` def).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LeanExportKind {
+pub enum FacultyExportKind {
     /// `def f (input : String) : String`
     Utf8,
     /// `def f (input : ByteArray) : ByteArray`
@@ -296,7 +301,7 @@ pub enum LeanExportKind {
     HostBytes,
 }
 
-impl LeanExportKind {
+impl FacultyExportKind {
     pub(crate) fn tag(self) -> &'static [u8] {
         match self {
             Self::Utf8 => b"utf8",
@@ -308,30 +313,30 @@ impl LeanExportKind {
 
 /// One exported symbol included in the compiled faculty's static dispatch table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeanExportSpec {
+pub struct FacultyExportSpec {
     pub symbol: String,
-    pub kind: LeanExportKind,
+    pub kind: FacultyExportKind,
 }
 
-impl LeanExportSpec {
+impl FacultyExportSpec {
     pub fn utf8(symbol: impl Into<String>) -> Self {
         Self {
             symbol: symbol.into(),
-            kind: LeanExportKind::Utf8,
+            kind: FacultyExportKind::Utf8,
         }
     }
 
     pub fn bytes(symbol: impl Into<String>) -> Self {
         Self {
             symbol: symbol.into(),
-            kind: LeanExportKind::Bytes,
+            kind: FacultyExportKind::Bytes,
         }
     }
 
     pub fn host_bytes(symbol: impl Into<String>) -> Self {
         Self {
             symbol: symbol.into(),
-            kind: LeanExportKind::HostBytes,
+            kind: FacultyExportKind::HostBytes,
         }
     }
 }
@@ -357,15 +362,15 @@ pub fn decide_capability_quorum<R>(
     resource: CapabilityResource,
     action: Id,
     threshold: NonZeroUsize,
-) -> Result<QuorumOutcome, LeanFacultyError>
+) -> Result<QuorumOutcome, FacultyError>
 where
     R: CapabilityProofRead + BlobStoreGet,
 {
     let proofs: Vec<CapabilityProof> = reader
         .proofs()
-        .map_err(|e| LeanFacultyError::CapabilityRead(e.to_string()))?
+        .map_err(|e| FacultyError::CapabilityRead(e.to_string()))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| LeanFacultyError::CapabilityRead(e.to_string()))?;
+        .map_err(|e| FacultyError::CapabilityRead(e.to_string()))?;
     Ok(capability_quorum_decide(
         reader,
         proofs.iter(),
@@ -404,14 +409,14 @@ fn stage_immutable_artifact(
     build_inputs: CapabilityResource,
     expected_artifact: CapabilityResource,
     bytes: &[u8],
-) -> Result<StagedArtifact, LeanFacultyError> {
+) -> Result<StagedArtifact, FacultyError> {
     use std::os::fd::FromRawFd;
 
     let name = CString::new("erlkonig-lean-faculty").unwrap();
     let raw_fd =
         unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if raw_fd < 0 {
-        return Err(LeanFacultyError::ImmutableStageFailed(format!(
+        return Err(FacultyError::ImmutableStageFailed(format!(
             "memfd_create failed: {}",
             std::io::Error::last_os_error()
         )));
@@ -422,7 +427,7 @@ fn stage_immutable_artifact(
 
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
-        return Err(LeanFacultyError::ImmutableStageFailed(format!(
+        return Err(FacultyError::ImmutableStageFailed(format!(
             "fcntl(F_ADD_SEALS) failed: {}",
             std::io::Error::last_os_error()
         )));
@@ -434,7 +439,7 @@ fn stage_immutable_artifact(
     file.read_to_end(&mut verified)?;
     let actual = artifact_resource(build_inputs, &verified);
     if actual != expected_artifact {
-        return Err(LeanFacultyError::ArtifactMismatch {
+        return Err(FacultyError::ArtifactMismatch {
             expected: expected_artifact,
             actual,
         });
@@ -442,7 +447,7 @@ fn stage_immutable_artifact(
 
     let raw_fd = file.as_raw_fd();
     let dlopen_path = CString::new(format!("/proc/self/fd/{raw_fd}"))
-        .map_err(|e| LeanFacultyError::ImmutableStageFailed(e.to_string()))?;
+        .map_err(|e| FacultyError::ImmutableStageFailed(e.to_string()))?;
     Ok(StagedArtifact {
         dlopen_path,
         fd: Some(file),
@@ -455,7 +460,7 @@ fn stage_immutable_artifact(
     build_inputs: CapabilityResource,
     expected_artifact: CapabilityResource,
     bytes: &[u8],
-) -> Result<StagedArtifact, LeanFacultyError> {
+) -> Result<StagedArtifact, FacultyError> {
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -468,7 +473,7 @@ fn stage_immutable_artifact(
             .mode(0o700)
             .create(&stage_dir)
             .map_err(|e| {
-                LeanFacultyError::ImmutableStageFailed(format!(
+                FacultyError::ImmutableStageFailed(format!(
                     "failed to create 0700 staging dir {}: {e}",
                     stage_dir.display()
                 ))
@@ -479,7 +484,7 @@ fn stage_immutable_artifact(
     let art_hex = hex::encode(&expected_artifact.as_bytes()[..8]);
     let staged_path = stage_dir.join(format!("faculty-{art_hex}-{seq}.dylib"));
     let c_path = CString::new(staged_path.as_os_str().as_bytes())
-        .map_err(|e| LeanFacultyError::ImmutableStageFailed(e.to_string()))?;
+        .map_err(|e| FacultyError::ImmutableStageFailed(e.to_string()))?;
 
     let raw_fd = unsafe {
         libc::open(
@@ -489,7 +494,7 @@ fn stage_immutable_artifact(
         )
     };
     if raw_fd < 0 {
-        return Err(LeanFacultyError::ImmutableStageFailed(format!(
+        return Err(FacultyError::ImmutableStageFailed(format!(
             "open(O_EXCL) {} failed: {}",
             staged_path.display(),
             std::io::Error::last_os_error()
@@ -500,13 +505,13 @@ fn stage_immutable_artifact(
     file.sync_all()?;
 
     if unsafe { libc::fchmod(file.as_raw_fd(), 0o500) } != 0 {
-        return Err(LeanFacultyError::ImmutableStageFailed(format!(
+        return Err(FacultyError::ImmutableStageFailed(format!(
             "fchmod(0500) failed: {}",
             std::io::Error::last_os_error()
         )));
     }
     if unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_IMMUTABLE) } != 0 {
-        return Err(LeanFacultyError::ImmutableStageFailed(format!(
+        return Err(FacultyError::ImmutableStageFailed(format!(
             "fchflags(UF_IMMUTABLE) failed: {}",
             std::io::Error::last_os_error()
         )));
@@ -520,7 +525,7 @@ fn stage_immutable_artifact(
     if actual != expected_artifact {
         let _ = unsafe { libc::fchflags(file.as_raw_fd(), 0) };
         let _ = fs::remove_file(&staged_path);
-        return Err(LeanFacultyError::ArtifactMismatch {
+        return Err(FacultyError::ArtifactMismatch {
             expected: expected_artifact,
             actual,
         });
@@ -530,7 +535,7 @@ fn stage_immutable_artifact(
     let fd_meta = file.metadata()?;
     let path_meta = fs::symlink_metadata(&staged_path)?;
     if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
-        return Err(LeanFacultyError::ImmutableStageFailed(
+        return Err(FacultyError::ImmutableStageFailed(
             "staged path inode diverged before dlopen".into(),
         ));
     }
@@ -554,24 +559,24 @@ fn dlerror_string() -> String {
     }
 }
 
-unsafe fn load_symbol<T>(handle: *mut c_void, name: &'static str) -> Result<T, LeanFacultyError> {
+unsafe fn load_symbol<T>(handle: *mut c_void, name: &'static str) -> Result<T, FacultyError> {
     let c_name = CString::new(name).unwrap();
     let ptr = unsafe { libc::dlsym(handle, c_name.as_ptr()) };
     if ptr.is_null() {
-        return Err(LeanFacultyError::MissingSymbol(name));
+        return Err(FacultyError::MissingSymbol(name));
     }
     Ok(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
-/// A live, verified Lean 4 faculty revision loaded into the current host process
-/// with `RTLD_NOW | RTLD_LOCAL`.
+/// A live, verified faculty revision (Lean or native) loaded into the current
+/// host process with `RTLD_NOW | RTLD_LOCAL`.
 ///
-/// Wrap in `Arc<LoadedLeanFaculty>` so in-flight tool calls pin their revision
+/// Wrap in `Arc<LoadedFaculty>` so in-flight tool calls pin their revision
 /// while the workspace's active slot hot-swaps to a newer revision.
 ///
 /// Note: `dlclose` is intentionally omitted because Lean module initializers
 /// register persistent static constants inside `libleanshared`.
-pub struct LoadedLeanFaculty {
+pub struct LoadedFaculty {
     build_inputs: CapabilityResource,
     artifact_resource: CapabilityResource,
     artifact_blake3: [u8; 32],
@@ -594,12 +599,12 @@ pub struct LoadedLeanFaculty {
 // Native guests must be callable from any thread under the v1 guest contract
 // documented on `call_host`. The loaded image + function pointers are
 // immutable for the lifetime of the process.
-unsafe impl Send for LoadedLeanFaculty {}
-unsafe impl Sync for LoadedLeanFaculty {}
+unsafe impl Send for LoadedFaculty {}
+unsafe impl Sync for LoadedFaculty {}
 
-impl fmt::Debug for LoadedLeanFaculty {
+impl fmt::Debug for LoadedFaculty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoadedLeanFaculty")
+        f.debug_struct("LoadedFaculty")
             .field("build_inputs", &hex::encode(self.build_inputs.as_bytes()))
             .field(
                 "artifact_resource",
@@ -610,8 +615,8 @@ impl fmt::Debug for LoadedLeanFaculty {
     }
 }
 
-impl LoadedLeanFaculty {
-    /// Capability-gated load of a compiled Lean faculty artifact from bytes
+impl LoadedFaculty {
+    /// Capability-gated load of a compiled faculty artifact from bytes
     /// (typically read straight from a pile blob).
     ///
     /// Computes `artifact_resource(build_inputs, artifact_bytes)` and requires
@@ -623,7 +628,7 @@ impl LoadedLeanFaculty {
         threshold: NonZeroUsize,
         build_inputs: CapabilityResource,
         artifact_bytes: &[u8],
-    ) -> Result<Arc<Self>, LeanFacultyError>
+    ) -> Result<Arc<Self>, FacultyError>
     where
         R: CapabilityProofRead + BlobStoreGet,
     {
@@ -637,7 +642,7 @@ impl LoadedLeanFaculty {
             threshold,
         )?;
         if decision != QuorumOutcome::Met {
-            return Err(LeanFacultyError::LoadRefused(decision));
+            return Err(FacultyError::LoadRefused(decision));
         }
         Self::load_verified_bytes(build_inputs, art_res, artifact_bytes)
     }
@@ -647,10 +652,10 @@ impl LoadedLeanFaculty {
         build_inputs: CapabilityResource,
         expected_artifact_resource: CapabilityResource,
         artifact_bytes: &[u8],
-    ) -> Result<Arc<Self>, LeanFacultyError> {
+    ) -> Result<Arc<Self>, FacultyError> {
         let actual = artifact_resource(build_inputs, artifact_bytes);
         if actual != expected_artifact_resource {
-            return Err(LeanFacultyError::ArtifactMismatch {
+            return Err(FacultyError::ArtifactMismatch {
                 expected: expected_artifact_resource,
                 actual,
             });
@@ -670,7 +675,7 @@ impl LoadedLeanFaculty {
             )
         };
         if handle.is_null() {
-            return Err(LeanFacultyError::DlopenFailed(dlerror_string()));
+            return Err(FacultyError::DlopenFailed(dlerror_string()));
         }
 
         // On Linux, `dlclose` is intentionally omitted, so glibc retains the
@@ -690,9 +695,9 @@ impl LoadedLeanFaculty {
         let abi_version_fn: AbiVersionFn =
             unsafe { load_symbol(handle, "erlkonig_faculty_abi_version")? };
         let abi_ver = unsafe { abi_version_fn() };
-        if abi_ver != 1 && abi_ver != LEAN_FACULTY_ABI_VERSION {
-            return Err(LeanFacultyError::AbiVersionMismatch {
-                expected: LEAN_FACULTY_ABI_VERSION,
+        if abi_ver != 1 && abi_ver != FACULTY_ABI_VERSION {
+            return Err(FacultyError::AbiVersionMismatch {
+                expected: FACULTY_ABI_VERSION,
                 actual: abi_ver,
             });
         }
@@ -734,7 +739,7 @@ impl LoadedLeanFaculty {
                 }
                 let rc = unsafe { init_fn(init_runtime) };
                 if rc != 0 {
-                    return Err(LeanFacultyError::ModuleInitFailed(rc));
+                    return Err(FacultyError::ModuleInitFailed(rc));
                 }
                 *runtime_initialized = true;
                 init_runtime == 1
@@ -749,7 +754,7 @@ impl LoadedLeanFaculty {
                 // regardless of the flag.
                 let rc = unsafe { init_fn(0) };
                 if rc != 0 {
-                    return Err(LeanFacultyError::ModuleInitFailed(rc));
+                    return Err(FacultyError::ModuleInitFailed(rc));
                 }
                 false
             }
@@ -823,21 +828,21 @@ impl LoadedLeanFaculty {
     /// Inspect the declared calling convention of an exported symbol in this
     /// loaded artifact (`None` if unknown or if the artifact predates
     /// `erlkonig_faculty_export_kind`).
-    pub fn export_kind(&self, export_name: &str) -> Option<LeanExportKind> {
+    pub fn export_kind(&self, export_name: &str) -> Option<FacultyExportKind> {
         let kind_fn = self.export_kind_fn?;
         let c_name = CString::new(export_name).ok()?;
         match unsafe { kind_fn(c_name.as_ptr()) } {
-            1 => Some(LeanExportKind::Utf8),
-            2 => Some(LeanExportKind::Bytes),
-            3 => Some(LeanExportKind::HostBytes),
+            1 => Some(FacultyExportKind::Utf8),
+            2 => Some(FacultyExportKind::Bytes),
+            3 => Some(FacultyExportKind::HostBytes),
             _ => None,
         }
     }
 
     /// Invoke an exported `String -> String` Lean function.
-    pub fn call_utf8(&self, export_name: &str, input: &str) -> Result<String, LeanFacultyError> {
+    pub fn call_utf8(&self, export_name: &str, input: &str) -> Result<String, FacultyError> {
         let out_bytes = self.invoke_raw(self.call_utf8_fn, export_name, input.as_bytes())?;
-        String::from_utf8(out_bytes).map_err(LeanFacultyError::InvalidUtf8Output)
+        String::from_utf8(out_bytes).map_err(FacultyError::InvalidUtf8Output)
     }
 
     /// Invoke an exported `String -> String` Lean function with JSON input and output.
@@ -845,14 +850,14 @@ impl LoadedLeanFaculty {
         &self,
         export_name: &str,
         input: &serde_json::Value,
-    ) -> Result<serde_json::Value, LeanFacultyError> {
-        let encoded = serde_json::to_string(input).map_err(LeanFacultyError::JsonCodec)?;
+    ) -> Result<serde_json::Value, FacultyError> {
+        let encoded = serde_json::to_string(input).map_err(FacultyError::JsonCodec)?;
         let raw = self.call_utf8(export_name, &encoded)?;
-        serde_json::from_str(&raw).map_err(LeanFacultyError::JsonCodec)
+        serde_json::from_str(&raw).map_err(FacultyError::JsonCodec)
     }
 
     /// Invoke an exported `ByteArray -> ByteArray` Lean function.
-    pub fn call_bytes(&self, export_name: &str, input: &[u8]) -> Result<Vec<u8>, LeanFacultyError> {
+    pub fn call_bytes(&self, export_name: &str, input: &[u8]) -> Result<Vec<u8>, FacultyError> {
         self.invoke_raw(self.call_bytes_fn, export_name, input)
     }
 
@@ -885,7 +890,7 @@ impl LoadedLeanFaculty {
     ///   `-2` means unknown export; any other non-zero code is a failure with
     ///   no meaningful output. Panics/exceptions must not unwind across the ABI.
     /// - **Pinning.** The host holds this revision (`&self`, itself behind the
-    ///   caller's `Arc<LoadedLeanFaculty>` pin, and the image is never
+    ///   caller's `Arc<LoadedFaculty>` pin, and the image is never
     ///   `dlclose`d) from before `_call_host` until after `erlkonig_faculty_free`
     ///   of the output returns, so a concurrent hot-swap never unloads code or
     ///   data the in-flight call is using.
@@ -899,18 +904,16 @@ impl LoadedLeanFaculty {
         export_name: &str,
         input: &[u8],
         mut handler: F,
-    ) -> Result<Vec<u8>, LeanFacultyError>
+    ) -> Result<Vec<u8>, FacultyError>
     where
         F: FnMut(u32, &[u8]) -> Result<Vec<u8>, String>,
     {
-        let call_host_fn = self
-            .call_host_fn
-            .ok_or(LeanFacultyError::AbiVersionMismatch {
-                expected: LEAN_FACULTY_ABI_VERSION,
-                actual: 1,
-            })?;
+        let call_host_fn = self.call_host_fn.ok_or(FacultyError::AbiVersionMismatch {
+            expected: FACULTY_ABI_VERSION,
+            actual: 1,
+        })?;
         let c_name = CString::new(export_name)
-            .map_err(|_| LeanFacultyError::InvalidExportName(export_name.to_owned()))?;
+            .map_err(|_| FacultyError::InvalidExportName(export_name.to_owned()))?;
         self.enter_guest_thread();
 
         unsafe extern "C" fn host_free_cb(ptr: *mut u8) {
@@ -985,7 +988,7 @@ impl LoadedLeanFaculty {
             )
         };
         if rc == -2 {
-            return Err(LeanFacultyError::UnknownExport(export_name.to_owned()));
+            return Err(FacultyError::UnknownExport(export_name.to_owned()));
         }
         let result = if out_len == 0 || out_ptr.is_null() {
             Vec::new()
@@ -997,13 +1000,13 @@ impl LoadedLeanFaculty {
         }
         if rc == -4 {
             let message = String::from_utf8_lossy(&result).into_owned();
-            return Err(LeanFacultyError::HostError {
+            return Err(FacultyError::HostError {
                 symbol: export_name.to_owned(),
                 message,
             });
         }
         if rc != 0 {
-            return Err(LeanFacultyError::InvokeFailed {
+            return Err(FacultyError::InvokeFailed {
                 symbol: export_name.to_owned(),
                 code: rc,
             });
@@ -1016,9 +1019,9 @@ impl LoadedLeanFaculty {
         call_fn: CallFn,
         export_name: &str,
         input: &[u8],
-    ) -> Result<Vec<u8>, LeanFacultyError> {
+    ) -> Result<Vec<u8>, FacultyError> {
         let c_name = CString::new(export_name)
-            .map_err(|_| LeanFacultyError::InvalidExportName(export_name.to_owned()))?;
+            .map_err(|_| FacultyError::InvalidExportName(export_name.to_owned()))?;
         self.enter_guest_thread();
 
         let mut out_ptr: *mut u8 = std::ptr::null_mut();
@@ -1033,13 +1036,13 @@ impl LoadedLeanFaculty {
             )
         };
         if rc == -2 {
-            return Err(LeanFacultyError::UnknownExport(export_name.to_owned()));
+            return Err(FacultyError::UnknownExport(export_name.to_owned()));
         }
         if rc != 0 {
             if !out_ptr.is_null() {
                 unsafe { (self.free_fn)(out_ptr) };
             }
-            return Err(LeanFacultyError::InvokeFailed {
+            return Err(FacultyError::InvokeFailed {
                 symbol: export_name.to_owned(),
                 code: rc,
             });

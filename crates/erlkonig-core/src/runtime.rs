@@ -568,7 +568,7 @@ impl Runtime {
                         let node_dispatch = node.clone();
                         let node_trust = node.clone();
                         let lean_runtime = Arc::new(
-                            crate::loaded_faculty::LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(
+                            crate::loaded_faculty::WorkspaceFacultyRuntime::with_dynamic_host_trusted(
                                 Arc::new(move || {
                                     with_node(&node_trust, NodeStore::config)?
                                         .trusted_faculty_collections()

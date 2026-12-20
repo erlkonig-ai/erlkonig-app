@@ -24,7 +24,7 @@ use triblespace::core::metadata;
 use triblespace::core::repo::StorageFlush;
 
 use super::*;
-use crate::faculty_artifact::{LoadedLeanFaculty, artifact_resource, host_op_probe};
+use crate::faculty_artifact::{LoadedFaculty, artifact_resource, host_op_probe};
 
 const SYMBOL: &str = "erlkonig_goals_list";
 
@@ -64,7 +64,7 @@ struct Fixture {
     _dir: tempfile::TempDir,
     goals: Goals,
     host: ScopedWorkspaceHost,
-    guest: Arc<LoadedLeanFaculty>,
+    guest: Arc<LoadedFaculty>,
 }
 
 impl Fixture {
@@ -102,12 +102,9 @@ impl Fixture {
         add(&goals, "The last goal", "todo", None, &[]);
 
         let inputs = CapabilityResource::new([7; 32]);
-        let guest = LoadedLeanFaculty::load_verified_bytes(
-            inputs,
-            artifact_resource(inputs, &IMAGE),
-            &IMAGE,
-        )
-        .unwrap();
+        let guest =
+            LoadedFaculty::load_verified_bytes(inputs, artifact_resource(inputs, &IMAGE), &IMAGE)
+                .unwrap();
         Self {
             _dir: dir,
             goals,

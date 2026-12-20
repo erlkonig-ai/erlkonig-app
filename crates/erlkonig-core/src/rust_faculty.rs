@@ -36,7 +36,7 @@ use triblespace::prelude::inlineencodings::Handle;
 use triblespace::prelude::{BlobStoreGet, Inline, View};
 
 use crate::faculty_artifact::{
-    ACTION_FACULTY_COMPILE, LeanExportKind, LeanExportSpec, LeanFacultyError, artifact_resource,
+    ACTION_FACULTY_COMPILE, FacultyError, FacultyExportKind, FacultyExportSpec, artifact_resource,
     decide_capability_quorum,
 };
 use crate::lean_faculty::CompiledLeanArtifact;
@@ -393,7 +393,7 @@ impl RustDepKit {
 pub struct RustBuildSpec<'a> {
     pub crate_root: &'a str,
     pub files: Vec<RustSourceFile<'a>>,
-    pub exports: Vec<LeanExportSpec>,
+    pub exports: Vec<FacultyExportSpec>,
     /// Optional content-pinned dependency kit (`-L dependency=...` + `--extern`).
     pub kit: Option<&'a RustDepKit>,
 }
@@ -498,11 +498,11 @@ fn run_tool(bin: &Path, args: &[&str]) -> Result<String, RustFacultyError> {
     })
 }
 
-fn export_kind_tag(kind: LeanExportKind) -> &'static [u8] {
+fn export_kind_tag(kind: FacultyExportKind) -> &'static [u8] {
     match kind {
-        LeanExportKind::Utf8 => b"utf8",
-        LeanExportKind::Bytes => b"bytes",
-        LeanExportKind::HostBytes => b"host_bytes",
+        FacultyExportKind::Utf8 => b"utf8",
+        FacultyExportKind::Bytes => b"bytes",
+        FacultyExportKind::HostBytes => b"host_bytes",
     }
 }
 
@@ -750,7 +750,7 @@ where
         threshold,
     )
     .map_err(|e| match e {
-        LeanFacultyError::CapabilityRead(msg) => RustFacultyError::CapabilityRead(msg),
+        FacultyError::CapabilityRead(msg) => RustFacultyError::CapabilityRead(msg),
         other => RustFacultyError::CapabilityRead(other.to_string()),
     })?;
     if decision != QuorumOutcome::Met {
@@ -1032,7 +1032,10 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
                 .into_iter()
                 .map(|(path, blob_handle)| RustSourceFile { path, blob_handle })
                 .collect(),
-            exports: exports.iter().map(|s| LeanExportSpec::bytes(*s)).collect(),
+            exports: exports
+                .iter()
+                .map(|s| FacultyExportSpec::bytes(*s))
+                .collect(),
             kit: None,
         }
     }
@@ -1168,7 +1171,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
         );
 
         let mut other_kind = base_spec.clone();
-        other_kind.exports = vec![LeanExportSpec::utf8("f")];
+        other_kind.exports = vec![FacultyExportSpec::utf8("f")];
         assert_ne!(base, build_input_resource("v1", "t1", &other_kind).unwrap());
     }
 
@@ -1705,8 +1708,8 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
                 blob_handle: source_handle(guest_src),
             }],
             exports: vec![
-                LeanExportSpec::bytes("erlkonig_faculty_abi_version"),
-                LeanExportSpec::bytes("erlkonig_kit_scale"),
+                FacultyExportSpec::bytes("erlkonig_faculty_abi_version"),
+                FacultyExportSpec::bytes("erlkonig_kit_scale"),
             ],
             kit: Some(&kit),
         };

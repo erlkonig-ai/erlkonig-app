@@ -1,5 +1,5 @@
 //! Zero-JSON ABI v2 host-callback dispatcher (`HostBytes`) for
-//! [`super::LeanToolHandler`] (`b246c8b1`).
+//! [`super::FacultyToolHandler`] (`b246c8b1`).
 //!
 //! Lifecycle per invocation:
 //! 1. Acquire `Storage::with_store` ONCE before entering Lean to freeze one
@@ -7,7 +7,7 @@
 //!    resident attached `LwwQuery` registers (discovered domain-agnostically
 //!    via `derived::attached_to` + `LwwRegisterBlob::bind`). Release the store
 //!    lock BEFORE invoking Lean.
-//! 2. Invoke `LoadedLeanFaculty::call_host` with opcodes `1..=16`:
+//! 2. Invoke `LoadedFaculty::call_host` with opcodes `1..=16`:
 //!    - `1..=6`, `16`: batched `FactArchive` + `LwwQuery` leaf operations
 //!    - `7`: fact-projected `OP_GET_BLOB` (only handles returned by admitted
 //!      pattern queries or staged via `OP_PUT_BLOB` are authorized)
@@ -42,7 +42,7 @@ use triblespace::core::trible::{IntrinsicEntityRow, build_intrinsic_entity};
 use triblespace::prelude::*;
 
 use super::ScopedWorkspaceHost;
-use crate::faculty_artifact::LoadedLeanFaculty;
+use crate::faculty_artifact::LoadedFaculty;
 
 pub const OP_LEAF_PATTERN_ESTIMATE: u32 = 1;
 pub const OP_LEAF_PATTERN_PROPOSE: u32 = 2;
@@ -277,7 +277,7 @@ fn encode_mcp_arg(val: Option<&serde_json::Value>) -> Result<Vec<u8>, String> {
 /// Invoke one ABI v2 (`HostBytes`) Lean tool against a frozen admitted view of
 /// the calling workspace. Zero JSON crosses into Lean.
 pub(super) fn invoke_host_bytes(
-    loaded: &LoadedLeanFaculty,
+    loaded: &LoadedFaculty,
     entry_symbol: &str,
     host: &ScopedWorkspaceHost,
     args_map: &serde_json::Map<String, serde_json::Value>,

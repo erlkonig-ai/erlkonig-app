@@ -24,7 +24,7 @@ use triblespace::core::query::register::{ObservationOrder, maximal};
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
-use crate::faculty_artifact::LeanExportSpec;
+use crate::faculty_artifact::FacultyExportSpec;
 use crate::lean_faculty::{
     LeanBuildSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle, build_input_resource,
     compile_verified_sources, source_bundle_digest,
@@ -945,9 +945,9 @@ pub(crate) fn call_faculty_tool(
                         });
                         module_sources.push((module_name.as_str(), source_text.clone()));
                     }
-                    let exports: Vec<LeanExportSpec> = seen_exports
+                    let exports: Vec<FacultyExportSpec> = seen_exports
                         .iter()
-                        .map(|sym| LeanExportSpec::host_bytes(sym.as_str()))
+                        .map(|sym| FacultyExportSpec::host_bytes(sym.as_str()))
                         .collect();
                     let spec = LeanBuildSpec {
                         entry_module,
@@ -1097,9 +1097,9 @@ pub(crate) fn call_faculty_tool(
                         });
                         file_sources.push((path.as_str(), source_text.clone()));
                     }
-                    let exports: Vec<LeanExportSpec> = seen_exports
+                    let exports: Vec<FacultyExportSpec> = seen_exports
                         .iter()
-                        .map(|sym| LeanExportSpec::host_bytes(sym.as_str()))
+                        .map(|sym| FacultyExportSpec::host_bytes(sym.as_str()))
                         .collect();
                     let spec = RustBuildSpec {
                         crate_root,

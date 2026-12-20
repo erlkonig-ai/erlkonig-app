@@ -1,6 +1,6 @@
 //! End-to-end verification of the FULL 10/10 zero-JSON `GoalsV2.lean` faculty
 //! running on ABI v2 (`HostBytes`) through `loaded_faculty.rs` /
-//! `LeanToolHandler` / `WorkspaceDispatch` (`b246c8b1`).
+//! `FacultyToolHandler` / `WorkspaceDispatch` (`b246c8b1`).
 //!
 //! Proves:
 //! 1. Zero `Lean.Data.Json` imports anywhere in `Atreides.lean`, `Blake3.lean`,
@@ -15,7 +15,7 @@
 //!    (emitting `board::mention` via `OP_STAGE_ROOTED` without perturbing
 //!    intrinsic IDs) and unapproved optional-role isolation.
 //! 4. Lagging `LwwQuery` visibility parity (Astra `46f74600`) through the real
-//!    `LeanToolHandler`: an unmaintained status commit stays hidden until
+//!    `FacultyToolHandler`: an unmaintained status commit stays hidden until
 //!    `ensure_downstream` updates the attached `LwwQuery` register.
 //! 5. Lazy fact-projected `OP_GET_BLOB` refuses unreferenced handles from
 //!    another collection (`01b23871`/`4aa8f3eb`), while allowing an
@@ -30,14 +30,14 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use erlkonig_core::HOST_TARGET;
 use erlkonig_core::config::NodeBinding;
-use erlkonig_core::faculty_artifact::LeanExportSpec;
+use erlkonig_core::faculty_artifact::FacultyExportSpec;
 use erlkonig_core::init;
 use erlkonig_core::lean_faculty::{
     LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_verified_sources,
 };
 use erlkonig_core::loaded_faculty::{
-    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
-    LoadedFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
+    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LoadedFacultyRuntime,
+    WorkspaceFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
     select_workspace_tool_pinned_with_roles,
 };
 use erlkonig_core::node_store::NodeStore;
@@ -263,18 +263,18 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
             mk_mod("GoalsV2", GOALS_V2_SRC),
         ],
         exports: vec![
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_list"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_resolve"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_priorities"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_show"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_add"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_move"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_tag"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_note"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_prioritize"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_deprioritize"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_blob_probe"),
-            LeanExportSpec::host_bytes("erlkonig_goals_v2_rollback_probe"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_list"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_resolve"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_priorities"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_show"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_add"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_move"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_tag"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_note"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_prioritize"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_deprioritize"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_blob_probe"),
+            FacultyExportSpec::host_bytes("erlkonig_goals_v2_rollback_probe"),
         ],
     };
     let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec)?;
@@ -467,9 +467,10 @@ fn zero_json_host_bytes_goals_faculty_end_to_end_with_lww_lag_and_security_gates
     let ws_b_hex = format!("{ws_b_id:X}");
 
     let runtime: Arc<dyn LoadedFacultyRuntime> =
-        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-            [faculty_col.handle(), sel_col.handle()],
-        ));
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ]));
     let excluded = [
         "goals_list",
         "goals_show",

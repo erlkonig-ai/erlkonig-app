@@ -1,7 +1,7 @@
 //! End-to-end verification of ALL 14/14 pure-pile zero-JSON `KnowledgeV2.lean`
 //! MCP tools (all 6/6 `KnowledgeHealth` tools + 8 pure-pile `Knowledge` tools)
 //! running on ABI v2 (`HostBytes` + Lean `Atreides` WCOJ) through
-//! `loaded_faculty.rs` / `LeanToolHandler` / `WorkspaceDispatch` (`b246c8b1`).
+//! `loaded_faculty.rs` / `FacultyToolHandler` / `WorkspaceDispatch` (`b246c8b1`).
 //!
 //! Proves:
 //! 1. Mechanical zero-JSON import check across all 6 Lean modules (`Atreides`,
@@ -30,14 +30,14 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use erlkonig_core::HOST_TARGET;
 use erlkonig_core::config::NodeBinding;
-use erlkonig_core::faculty_artifact::LeanExportSpec;
+use erlkonig_core::faculty_artifact::FacultyExportSpec;
 use erlkonig_core::init;
 use erlkonig_core::lean_faculty::{
     LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_verified_sources,
 };
 use erlkonig_core::loaded_faculty::{
-    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
-    LoadedFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
+    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LoadedFacultyRuntime,
+    WorkspaceFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
     select_workspace_tool_pinned_with_roles,
 };
 use erlkonig_core::node_store::NodeStore;
@@ -295,7 +295,7 @@ fn full_zero_json_knowledge_v2_matches_builtin_byte_for_byte() -> anyhow::Result
         ],
         exports: tool_specs
             .iter()
-            .map(|(_, sym, _)| LeanExportSpec::host_bytes(*sym))
+            .map(|(_, sym, _)| FacultyExportSpec::host_bytes(*sym))
             .collect(),
     };
     let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec)?;
@@ -399,9 +399,10 @@ fn full_zero_json_knowledge_v2_matches_builtin_byte_for_byte() -> anyhow::Result
     let ws_b_hex = format!("{ws_b_id:X}");
 
     let runtime: Arc<dyn LoadedFacultyRuntime> =
-        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-            [faculty_col.handle(), sel_col.handle()],
-        ));
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ]));
     let excluded: Vec<&str> = tool_specs.iter().map(|(name, _, _)| *name).collect();
     let pile_for_cfg = layout.default_pile();
     let signer_for_cfg = signer.clone();
