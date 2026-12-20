@@ -29,23 +29,28 @@ pub fn ensure_pile(pile: &Path, create: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn key_file_present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+    }
+}
+
 pub fn prepare(config: &Bootstrap) -> Result<ed25519_dalek::SigningKey, String> {
     use triblespace::core::signing_key_file::switch::{NEXT_NAME, RETIRED_NAME};
-    let has_any_key = fs::symlink_metadata(&config.key).is_ok()
-        || fs::symlink_metadata(config.key.with_file_name(RETIRED_NAME)).is_ok()
-        || fs::symlink_metadata(config.key.with_file_name(NEXT_NAME)).is_ok();
+    let has_any_key = key_file_present(&config.key)?
+        || key_file_present(&config.key.with_file_name(RETIRED_NAME))?
+        || key_file_present(&config.key.with_file_name(NEXT_NAME))?;
+    if !has_any_key && fs::metadata(&config.pile).is_ok_and(|meta| meta.len() > 0) {
+        return Err(
+            "existing pile has no signing key; refusing to generate a replacement identity".into(),
+        );
+    }
+    ensure_pile(&config.pile, true)?;
     if !has_any_key {
-        if fs::metadata(&config.pile).is_ok_and(|meta| meta.len() > 0) {
-            return Err(
-                "existing pile has no signing key; refusing to generate a replacement identity"
-                    .into(),
-            );
-        }
-        ensure_pile(&config.pile, true)?;
         signing_key_file::init(&config.key)
             .map_err(|e| format!("cannot initialize signing identity: {e}"))?;
-    } else {
-        ensure_pile(&config.pile, true)?;
     }
     let content = crate::node_keys::content_key(&config.key)
         .map_err(|e| format!("cannot load signing identity: {e:#}"))?;
@@ -103,5 +108,19 @@ mod tests {
         let loaded = prepare(&bootstrap).unwrap();
         assert_eq!(loaded.to_bytes(), original.to_bytes());
         assert!(!bootstrap.key.exists());
+    }
+
+    #[test]
+    fn key_inspection_error_is_propagated_not_treated_as_absent() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        let bootstrap = Bootstrap {
+            pile: d.path().join("self.pile"),
+            key: file.join("self.key"),
+        };
+        let err = prepare(&bootstrap).unwrap_err();
+        assert!(err.contains("cannot inspect"), "{err}");
+        assert!(!bootstrap.pile.exists());
     }
 }

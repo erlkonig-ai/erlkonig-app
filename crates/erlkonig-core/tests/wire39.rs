@@ -212,7 +212,7 @@ fn interrupted_switch_refuses_wire39_sync_while_keeping_resident_config_usable()
 }
 
 #[test]
-fn unswitched_wire39_owner_syncs_legacy_collection_and_grants_via_published_addresses() {
+fn unswitched_wire39_owner_syncs_legacy_collection_and_grants_with_typed_ed25519_peer() {
     let (dir, layout) = unswitched_fixture(false);
     let owner_key = signing_key_file::load_existing(&layout.default_key()).unwrap();
     let owner_vk = owner_key.verifying_key();
@@ -261,9 +261,12 @@ fn unswitched_wire39_owner_syncs_legacy_collection_and_grants_via_published_addr
     }
 
     // Copy the owner's pile (holding its published legacy `sync_addresses`
-    // register) to the reader's pile BEFORE committing the test payloads so
-    // the reader discovers the owner purely through `SyncDaemon::with_authority`
-    // reading `sync_addresses` paired with `owner_endpoint` (typed Ed25519 handle).
+    // register) to the reader's pile BEFORE committing the test payloads, and
+    // give the reader `SyncDaemon::with_authority(owner_endpoint, Legacy)`.
+    // Note: `Peer::new` keeps mDNS enabled, so this verifies live `/39`
+    // legacy-key reachability, original Ed25519 commit preservation, grant
+    // isolation, and standalone blob acquisition alongside the published
+    // address register (not address-register-only discovery in isolation).
     let reader_pile_path = dir.path().join("reader.pile");
     fs::copy(layout.default_pile(), &reader_pile_path).unwrap();
 
