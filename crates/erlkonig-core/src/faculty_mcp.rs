@@ -35,7 +35,9 @@ use crate::loaded_faculty::{
     publish_tool_revision_with_bundle, select_workspace_tool,
     select_workspace_tool_pinned_with_source,
 };
-use crate::rust_faculty::{self, RustBuildSpec, RustDepKit, RustSourceFile, RustToolchain};
+use crate::rust_faculty::{
+    self, OwnedRustSourceBundle, RustBuildSpec, RustDepKit, RustSourceFile, RustToolchain,
+};
 use crate::workspace;
 
 pub(crate) const FACULTY_LIST: Tool = Tool {
@@ -1124,6 +1126,20 @@ pub(crate) fn call_faculty_tool(
 
                     let build_input_hex = hex::encode(compiled.build_inputs.as_bytes());
                     let artifact_hex = hex::encode(compiled.artifact_resource.as_bytes());
+                    let bundle_bytes = OwnedRustSourceBundle::from_spec(
+                        &spec,
+                        selected_kit.as_ref().map(|(name, _, _)| *name),
+                    )
+                    .map_err(|e| anyhow!("encode Rust source bundle: {e}"))?
+                    .encode();
+                    let source_digest_hex = hex::encode(source_bundle_digest(&bundle_bytes));
+                    let file_source_refs: Vec<&str> =
+                        resolved_files.iter().map(|(_, src)| src.as_str()).collect();
+                    let source_bundle_publish = SourceBundlePublish {
+                        bundle_bytes: &bundle_bytes,
+                        module_sources: &file_source_refs,
+                        source_digest: &source_digest_hex,
+                    };
                     let root_source = resolved_files
                         .iter()
                         .find(|(path, _)| path == crate_root)
@@ -1147,7 +1163,7 @@ pub(crate) fn call_faculty_tool(
                             &tool.write_roles,
                             &tool.entry_symbol,
                             Some(root_source),
-                            None,
+                            Some(&source_bundle_publish),
                             Some(&ArtifactPublish {
                                 bytes: &compiled.bytes,
                                 build_input_digest: &build_input_hex,
@@ -1166,7 +1182,7 @@ pub(crate) fn call_faculty_tool(
                                 rev_id,
                                 Some(&build_input_hex),
                                 Some(&artifact_hex),
-                                None,
+                                Some(&source_digest_hex),
                                 &tool.optional_roles,
                                 &tool.write_roles,
                                 &prev_sel,
@@ -1188,6 +1204,7 @@ pub(crate) fn call_faculty_tool(
                         "language": "rust",
                         "toolchain": tc.version,
                         "target_triple": tc.target_triple,
+                        "source_digest": source_digest_hex,
                         "file_count": resolved_files.len(),
                         "kit": selected_kit.as_ref().map(|(name, _, _)| *name),
                         "kit_digest": selected_kit.as_ref().map(|(_, _, digest)| digest.as_str()),
