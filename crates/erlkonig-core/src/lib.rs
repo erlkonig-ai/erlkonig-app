@@ -20,6 +20,7 @@ pub mod lean_faculty;
 pub mod loaded_faculty;
 mod local_files;
 pub mod local_import;
+pub mod logging;
 pub mod migration;
 pub mod node_cli;
 pub mod node_keys;

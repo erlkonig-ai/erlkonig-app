@@ -21,6 +21,7 @@ pub fn run(
     tier1_watcher_socket: Option<PathBuf>,
     discord_live_config: Option<PathBuf>,
 ) -> Result<()> {
+    erlkonig_core::logging::init_owner_tracing();
     let mut control = StartupControl::new(false);
     if let Some(path) = discord_live_config {
         let cfg = erlkonig_core::runtime::DiscordLiveConfig::from_json_file(&path)?;

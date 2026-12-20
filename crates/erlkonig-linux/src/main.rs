@@ -27,6 +27,7 @@ fn main() {
         }
     };
     if let Some(startup) = startup {
+        erlkonig_core::logging::init_owner_tracing();
         linux::main(startup);
     } else {
         match erlkonig_app::transport_command(&args) {
