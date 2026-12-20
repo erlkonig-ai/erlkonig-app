@@ -6,11 +6,11 @@
 //! node's key directory holds, never by file name alone, and changes nothing:
 //!
 //! - **unswitched**: `self.key` is the untyped legacy Ed25519 key and neither
-//!   other name exists. It signs pile content as it always has; resident work
-//!   and MCP run as before; only the /38 sync owner refuses to start, with
-//!   the endpoint loader's diagnostic naming `signing-key switch`.
+//!   other name exists. It signs pile content as it always has, runs resident
+//!   work and MCP as before, and syncs on `/39` with that Ed25519 key as a
+//!   typed `/39` endpoint and [`SyncAuthority::Legacy`].
 //! - **switched**: `self.key` is a typed ML-DSA-44 key and `self.ed25519.key`
-//!   the retained legacy Ed25519 key. The sync owner's endpoint, its keyed
+//!   the retained legacy Ed25519 key. The sync owner's `/39` endpoint, its keyed
 //!   [`SyncAuthority`] and everything the node itself writes ([`NodeWriter`]:
 //!   configuration, Spawn, health, telemetry, metrics, keyed ATTACH) are
 //!   `self.key`. The retained key's public half is the node's placement name
@@ -21,7 +21,7 @@
 //! - **interrupted**: a switch was started and not finished
 //!   (`self.key.next` still present, or `self.key` absent beside the other
 //!   two). Resident work continues with the legacy Ed25519 key wherever the
-//!   switch left it; /38 sync refuses until the switch is finished or rolled
+//!   switch left it; `/39` sync refuses until the switch is finished or rolled
 //!   back.
 //!
 //! A typed ML-DSA-44 `self.key` with no retained `self.ed25519.key` (a fresh
@@ -637,35 +637,82 @@ impl NodeWriter {
     }
 }
 
-/// The /38 endpoint identity and keyed sync authority of a switched node.
+/// The `/39` endpoint identity and sync authority of a node with a settled
+/// key layout (`Unswitched` legacy Ed25519 or `Switched` ML-DSA-44).
 ///
-/// An unswitched node is refused with the endpoint loader's own diagnostic,
-/// which names [`SWITCH`]; an interrupted switch is refused naming what is
-/// left to do. The retained Ed25519 key is never returned as an authority.
-pub fn sync_identity(key: &Path) -> Result<(iroh_base::MlDsa44SecretKey, SyncAuthority)> {
+/// An interrupted switch is explicitly refused naming what is left to do;
+/// a typed-only layout with no retained Ed25519 key is refused by [`classify`].
+/// On a switched node the retained Ed25519 key is never returned as an authority.
+pub fn sync_identity(key: &Path) -> Result<(iroh_base::Identity, SyncAuthority)> {
     match classify(key)? {
-        KeyLayout::Switched { .. } => {}
         KeyLayout::Unswitched => {
-            // The loader refuses the legacy key with the candidate's
-            // diagnostic naming the switch.
-            triblespace_net::identity::load_endpoint_identity(key)?;
-            unreachable!("an untyped legacy key is never an endpoint identity");
+            let loaded = signing_key_file::load_any(key)?;
+            let authority = match &loaded {
+                LoadedKey::Legacy(signing) => SyncAuthority::Legacy(signing.verifying_key()),
+                LoadedKey::Typed(_) => bail!("{} changed while it was read", key.display()),
+            };
+            let identity = triblespace_net::identity::sync_identity_of_loaded(key, loaded)?;
+            if *identity.endpoint_id().as_bytes() != authority.principal() {
+                bail!(
+                    "{}: /39 endpoint identity does not match its legacy sync authority",
+                    key.display()
+                );
+            }
+            Ok((identity, authority))
+        }
+        KeyLayout::Switched { .. } => {
+            let LoadedKey::Typed(signer) = signing_key_file::load_any(key)? else {
+                bail!("{} changed while it was read", key.display());
+            };
+            let authority = SyncAuthority::keyed(&signer.public_key())
+                .map_err(|error| anyhow!("{}: no keyed sync authority: {error}", key.display()))?;
+            let identity =
+                triblespace_net::identity::sync_identity_of_loaded(key, LoadedKey::Typed(signer))?;
+            if *identity.endpoint_id().as_bytes() != authority.principal() {
+                bail!(
+                    "{}: /39 endpoint identity does not match its keyed sync authority",
+                    key.display()
+                );
+            }
+            Ok((identity, authority))
         }
         KeyLayout::Interrupted { state, .. } => bail!(
-            "the key switch beside {} is unfinished ({state}): /38 sync starts only once \
+            "the key switch beside {} is unfinished ({state}): /39 sync starts only once \
              `{SWITCH} run` has finished it or it was rolled back. Resident work continues \
              with the legacy Ed25519 key",
             key.display()
         ),
     }
-    let LoadedKey::Typed(signer) = signing_key_file::load_any(key)? else {
-        bail!("{} changed while it was read", key.display());
+}
+
+/// Verify that the node's writer, `/39` endpoint identity, and sync/grant
+/// authority all agree on the exact same key before starting sync or
+/// publishing health/telemetry.
+pub fn verify_sync_binding(
+    writer: &NodeWriter,
+    identity: &iroh_base::Identity,
+    authority: &SyncAuthority,
+) -> Result<()> {
+    let expected = match writer {
+        NodeWriter::Legacy(signing) => SyncAuthority::Legacy(signing.verifying_key()),
+        NodeWriter::Keyed(keyed) => SyncAuthority::keyed(keyed.public_key())
+            .map_err(|error| anyhow!("keyed sync authority: {error}"))?,
     };
-    let authority = SyncAuthority::keyed(&signer.public_key())
-        .map_err(|error| anyhow!("{}: no keyed sync authority: {error}", key.display()))?;
-    let identity =
-        triblespace_net::identity::endpoint_identity_of_loaded(key, LoadedKey::Typed(signer))?;
-    Ok((identity, authority))
+    if *authority != expected {
+        bail!(
+            "the /39 sync authority does not match the key this node writes as ({}); \
+             restart the node after the key directory settles",
+            writer.node_id()
+        );
+    }
+    if *identity.endpoint_id().as_bytes() != expected.principal() {
+        bail!(
+            "the /39 endpoint identity does not match the key this node writes as ({}); \
+             restart the node after the key directory settles",
+            writer.node_id()
+        );
+    }
+    Ok(())
 }
 
 /// Test fixtures only: give a freshly prepared node the finished switch
@@ -687,14 +734,42 @@ mod tests {
     }
 
     #[test]
-    fn an_unswitched_node_runs_resident_and_its_sync_names_the_switch() {
+    fn an_unswitched_node_syncs_as_typed_ed25519_with_legacy_authority() {
         let dir = dir();
         let key = dir.path().join("self.key");
-        signing_key_file::init(&key).unwrap();
+        let legacy = signing_key_file::init(&key).unwrap();
         assert_eq!(classify(&key).unwrap(), KeyLayout::Unswitched);
         assert_eq!(content_key(&key).unwrap(), key);
-        let refusal = format!("{:#}", sync_identity(&key).unwrap_err());
-        assert!(refusal.contains("signing-key switch"), "{refusal}");
+        let writer = NodeWriter::load(&key).unwrap();
+        let (identity, authority) = sync_identity(&key).unwrap();
+        assert_eq!(
+            authority,
+            SyncAuthority::Legacy(legacy.verifying_key()),
+            "an unswitched node uses its legacy Ed25519 authority on /39"
+        );
+        assert_eq!(*identity.endpoint_id().as_bytes(), authority.principal());
+        assert_ne!(
+            identity.endpoint_id().as_bytes(),
+            legacy.verifying_key().as_bytes(),
+            "/39 endpoint id is the typed Ed25519 key handle, never raw key bytes"
+        );
+        verify_sync_binding(&writer, &identity, &authority).unwrap();
+    }
+
+    #[test]
+    fn verify_sync_binding_refuses_mismatched_writer_endpoint_or_authority() {
+        let dir = dir();
+        let key_a = dir.path().join("a.key");
+        let key_b = dir.path().join("b.key");
+        let _ = signing_key_file::init(&key_a).unwrap();
+        let _ = signing_key_file::init(&key_b).unwrap();
+        let writer_a = NodeWriter::load(&key_a).unwrap();
+        let (id_a, auth_a) = sync_identity(&key_a).unwrap();
+        let (id_b, auth_b) = sync_identity(&key_b).unwrap();
+        verify_sync_binding(&writer_a, &id_a, &auth_a).unwrap();
+        assert!(verify_sync_binding(&writer_a, &id_b, &auth_a).is_err());
+        assert!(verify_sync_binding(&writer_a, &id_a, &auth_b).is_err());
+        assert!(verify_sync_binding(&writer_a, &id_b, &auth_b).is_err());
     }
 
     #[test]
@@ -817,5 +892,17 @@ mod tests {
             "{refusal}"
         );
         assert!(!refusal.contains("untyped legacy"), "{refusal}");
+        // State 4: the new typed key is in place, but self.key.next was not removed.
+        std::fs::copy(&next, &key).unwrap();
+        let layout = classify(&key).unwrap();
+        assert!(
+            matches!(&layout, KeyLayout::Interrupted { content, .. } if *content == retained),
+            "{layout:?}"
+        );
+        let refusal = format!("{:#}", sync_identity(&key).unwrap_err());
+        assert!(
+            refusal.contains("unfinished") && refusal.contains("switch run"),
+            "{refusal}"
+        );
     }
 }

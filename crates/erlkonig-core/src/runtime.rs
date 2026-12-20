@@ -1871,24 +1871,14 @@ fn node_session(
         }
         let mut next_telemetry = Instant::now();
         let mut telemetry = crate::sync_telemetry::Reporter::default();
-        // The /38 endpoint is the node's typed ML-DSA-44 self.key, and so is
-        // the peer's sync authority. An unswitched node stops here, naming
-        // the switch; resident work and MCP keep running without it.
+        // The /39 endpoint uses the settled node key (legacy Ed25519 before
+        // the signing-key switch, typed ML-DSA-44 after). An interrupted
+        // switch stops here, naming `signing-key switch`; resident work and
+        // MCP keep running without sync.
         let identity = crate::node_keys::sync_identity(&binding.key).and_then(|(identity, authority)| {
-            // A switched node writes as the key it serves as: an endpoint
-            // that is not the writer's H stops before any sync, health or
-            // telemetry write.
-            if let Some(keyed) = writer.keyed() {
-                let expected = triblespace_net::host::SyncAuthority::keyed(keyed.public_key())
-                    .map_err(|error| anyhow::anyhow!("keyed sync authority: {error}"))?;
-                if authority != expected {
-                    bail!(
-                        "the /38 endpoint's key is not the key this node writes as ({}); \
-                         restart the node after the key directory settles",
-                        writer.node_id()
-                    );
-                }
-            }
+            // The writer, /39 endpoint identity, and sync/grant authority must
+            // all name the same key before any sync, health, or telemetry runs.
+            crate::node_keys::verify_sync_binding(&writer, &identity, &authority)?;
             Ok((identity, authority))
         });
         let (identity, authority) = match identity {
@@ -1897,7 +1887,7 @@ fn node_session(
                 // The node's shared pile stays open for NodeStore and MCP.
                 let flushed = store.flush().context("flush service pile");
                 return Err(crate::node_store::with_close_error(
-                    error.context("/38 sync owner not started"),
+                    error.context("/39 sync owner not started"),
                     flushed,
                 ));
             }

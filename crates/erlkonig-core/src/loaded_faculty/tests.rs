@@ -1901,8 +1901,6 @@ fn switched_keyed_node_publishes_selects_and_commits_loaded_faculty_with_zero_ed
         "keyed_entry",
         Some(b"-- demo source"),
         None,
-        None,
-        None,
         &[],
     )
     .unwrap();

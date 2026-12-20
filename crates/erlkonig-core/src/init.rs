@@ -30,15 +30,22 @@ pub fn ensure_pile(pile: &Path, create: bool) -> Result<(), String> {
 }
 
 pub fn prepare(config: &Bootstrap) -> Result<ed25519_dalek::SigningKey, String> {
-    if fs::metadata(&config.pile).is_ok_and(|meta| meta.len() > 0) && !config.key.exists() {
-        return Err(
-            "existing pile has no signing key; refusing to generate a replacement identity".into(),
-        );
-    }
-    ensure_pile(&config.pile, true)?;
-    if fs::symlink_metadata(&config.key).is_err() {
+    use triblespace::core::signing_key_file::switch::{NEXT_NAME, RETIRED_NAME};
+    let has_any_key = fs::symlink_metadata(&config.key).is_ok()
+        || fs::symlink_metadata(config.key.with_file_name(RETIRED_NAME)).is_ok()
+        || fs::symlink_metadata(config.key.with_file_name(NEXT_NAME)).is_ok();
+    if !has_any_key {
+        if fs::metadata(&config.pile).is_ok_and(|meta| meta.len() > 0) {
+            return Err(
+                "existing pile has no signing key; refusing to generate a replacement identity"
+                    .into(),
+            );
+        }
+        ensure_pile(&config.pile, true)?;
         signing_key_file::init(&config.key)
             .map_err(|e| format!("cannot initialize signing identity: {e}"))?;
+    } else {
+        ensure_pile(&config.pile, true)?;
     }
     let content = crate::node_keys::content_key(&config.key)
         .map_err(|e| format!("cannot load signing identity: {e:#}"))?;
@@ -80,5 +87,21 @@ mod tests {
             fs::read(&bootstrap.pile).unwrap(),
             b"retained existing data"
         );
+    }
+
+    #[test]
+    fn interrupted_switch_state_3_never_generates_a_replacement_key() {
+        use triblespace::core::signing::SCHEME_ML_DSA_44;
+        use triblespace::core::signing_key_file::switch::{NEXT_NAME, RETIRED_NAME};
+        let d = tempfile::tempdir().unwrap();
+        let bootstrap = Bootstrap::new(d.path());
+        let original = prepare(&bootstrap).unwrap();
+        let retained = bootstrap.key.with_file_name(RETIRED_NAME);
+        let next = bootstrap.key.with_file_name(NEXT_NAME);
+        fs::rename(&bootstrap.key, &retained).unwrap();
+        signing_key_file::init_typed(&next, SCHEME_ML_DSA_44).unwrap();
+        let loaded = prepare(&bootstrap).unwrap();
+        assert_eq!(loaded.to_bytes(), original.to_bytes());
+        assert!(!bootstrap.key.exists());
     }
 }
