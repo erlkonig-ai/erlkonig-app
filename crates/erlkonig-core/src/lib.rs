@@ -1,5 +1,11 @@
 //! Native services owned by the one Erlkonig application process.
 
+/// The target triple this binary was compiled for, e.g. `aarch64-apple-darwin`.
+///
+/// A loaded faculty's compiled artifact names its target in the same words, so
+/// the loader can refuse one built for another machine or C library.
+pub const HOST_TARGET: &str = env!("ERLKONIG_HOST_TARGET");
+
 mod active_work;
 pub mod config;
 mod config_mcp;

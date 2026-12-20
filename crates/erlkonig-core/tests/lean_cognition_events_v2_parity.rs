@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::anyhow;
+use erlkonig_core::HOST_TARGET;
 use erlkonig_core::config::NodeBinding;
 use erlkonig_core::init;
 use erlkonig_core::lean_faculty::{
@@ -26,7 +27,7 @@ use erlkonig_core::lean_faculty::{
     compile_verified_sources,
 };
 use erlkonig_core::loaded_faculty::{
-    FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
+    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
     LoadedFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
     select_workspace_tool_pinned_with_roles,
 };
@@ -229,9 +230,13 @@ fn full_zero_json_patience_and_reason_v2_match_builtin_facts_and_receipts() -> a
         &[COGNITION_SCOPE],
         "erlkonig_patience_v2_extend",
         Some(COGNITION_EVENTS_V2_SRC.as_bytes()),
-        Some(&compiled.bytes),
-        Some(&build_hex),
-        Some(&art_hex),
+        Some(&ArtifactPublish {
+            bytes: &compiled.bytes,
+            build_input_digest: &build_hex,
+            artifact_digest: &art_hex,
+            target: HOST_TARGET,
+            toolchain: None,
+        }),
         &[],
     )?;
     // Pin `patience_extend` read-only first to verify write refusal.
@@ -256,9 +261,13 @@ fn full_zero_json_patience_and_reason_v2_match_builtin_facts_and_receipts() -> a
         &[COGNITION_SCOPE],
         "erlkonig_reason_v2_record",
         Some(COGNITION_EVENTS_V2_SRC.as_bytes()),
-        Some(&compiled.bytes),
-        Some(&build_hex),
-        Some(&art_hex),
+        Some(&ArtifactPublish {
+            bytes: &compiled.bytes,
+            build_input_digest: &build_hex,
+            artifact_digest: &art_hex,
+            target: HOST_TARGET,
+            toolchain: None,
+        }),
         &[],
     )?;
     select_workspace_tool_pinned_with_roles(

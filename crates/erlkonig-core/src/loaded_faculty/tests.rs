@@ -17,6 +17,7 @@ use triblespace::core::collection::{
 use triblespace::core::repo::StorageFlush;
 
 use super::*;
+use crate::HOST_TARGET;
 use crate::config::NodeBinding;
 use crate::init;
 use crate::node_store::NodeStore;
@@ -251,8 +252,6 @@ fn migrated_goals_list_isolates_two_workspaces_sharing_one_faculty_collection() 
         "goals_list_v1",
         Some(b"-- goals_list v1 source"),
         None,
-        None,
-        None,
         &[],
     )
     .unwrap();
@@ -315,8 +314,6 @@ fn withheld_domain_collection_access_never_leaks_other_workspace_or_cached_outpu
         GOALS_LIST_SCHEMA,
         &[GOALS_SCOPE],
         "goals_list_v1",
-        None,
-        None,
         None,
         None,
         &[],
@@ -403,8 +400,6 @@ fn hot_swap_pins_inflight_revision_rejects_broken_candidate_rolls_back_and_refus
         "goals_list_v1",
         None,
         None,
-        None,
-        None,
         &[],
     )
     .unwrap();
@@ -418,8 +413,6 @@ fn hot_swap_pins_inflight_revision_rejects_broken_candidate_rolls_back_and_refus
         "goals_list_v2_tagged",
         None,
         None,
-        None,
-        None,
         &[rev_v1],
     )
     .unwrap();
@@ -431,8 +424,6 @@ fn hot_swap_pins_inflight_revision_rejects_broken_candidate_rolls_back_and_refus
         GOALS_LIST_SCHEMA,
         &[GOALS_SCOPE],
         "broken_unverified_entry",
-        None,
-        None,
         None,
         None,
         &[rev_v2],
@@ -641,8 +632,6 @@ fn undeclared_role_is_refused_and_unknown_domain_tool_runs_without_host_knowledg
         &[GOALS_SCOPE],
         "custom_probe_v1",
         Some(b"-- fresh unknown-domain source"),
-        None,
-        None,
         None,
         &[],
     )
@@ -965,9 +954,13 @@ def goalsListV2Entry (input : ByteArray) : IO ByteArray := do
             &[GOALS_SCOPE],
             export_sym,
             Some(source.as_bytes()),
-            Some(&compiled.bytes),
-            Some(&hex::encode(compiled.build_inputs.as_bytes())),
-            Some(&hex::encode(compiled.artifact_resource.as_bytes())),
+            Some(&ArtifactPublish {
+                bytes: &compiled.bytes,
+                build_input_digest: &hex::encode(compiled.build_inputs.as_bytes()),
+                artifact_digest: &hex::encode(compiled.artifact_resource.as_bytes()),
+                target: HOST_TARGET,
+                toolchain: None,
+            }),
             supersedes,
         )
         .unwrap()
@@ -1369,9 +1362,13 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         &[GOALS_SCOPE],
         "erlkonig_goals_v2_list",
         Some(GOALS_V2_LEAN.as_bytes()),
-        Some(&compiled.bytes),
-        Some(&bi_hex),
-        Some(&art_hex),
+        Some(&ArtifactPublish {
+            bytes: &compiled.bytes,
+            build_input_digest: &bi_hex,
+            artifact_digest: &art_hex,
+            target: HOST_TARGET,
+            toolchain: None,
+        }),
         &[],
     )
     .unwrap();
@@ -1604,8 +1601,6 @@ end CrossHostApp
         bundle_bytes: &bundle_bytes,
         module_sources: &[helper_src, app_src],
         source_digest: &source_digest_hex,
-        artifact_target: Some("riscv64-plan9"),
-        artifact_toolchain: Some("Lean (version 0.0.0-foreign)"),
     };
     let rev_one = publish_tool_revision_with_bundle(
         &f.storage,
@@ -1619,9 +1614,13 @@ end CrossHostApp
         "erlkonig_cross_one",
         Some(app_src.as_bytes()),
         Some(&foreign_bundle),
-        Some(foreign_bytes),
-        Some(&hex::encode([0xAAu8; 32])),
-        Some(&hex::encode([0xBBu8; 32])),
+        Some(&ArtifactPublish {
+            bytes: foreign_bytes,
+            build_input_digest: &hex::encode([0xAAu8; 32]),
+            artifact_digest: &hex::encode([0xBBu8; 32]),
+            target: "riscv64-plan9",
+            toolchain: Some("Lean (version 0.0.0-foreign)"),
+        }),
         &[],
     )
     .unwrap();
@@ -1637,9 +1636,13 @@ end CrossHostApp
         "erlkonig_cross_two",
         Some(app_src.as_bytes()),
         Some(&foreign_bundle),
-        Some(foreign_bytes),
-        Some(&hex::encode([0xAAu8; 32])),
-        Some(&hex::encode([0xBBu8; 32])),
+        Some(&ArtifactPublish {
+            bytes: foreign_bytes,
+            build_input_digest: &hex::encode([0xAAu8; 32]),
+            artifact_digest: &hex::encode([0xBBu8; 32]),
+            target: "riscv64-plan9",
+            toolchain: Some("Lean (version 0.0.0-foreign)"),
+        }),
         &[],
     )
     .unwrap();
@@ -1649,8 +1652,6 @@ end CrossHostApp
         bundle_bytes: &bundle_bytes,
         module_sources: &[helper_src, app_src],
         source_digest: &source_digest_hex,
-        artifact_target: None,
-        artifact_toolchain: None,
     };
     let _rev_src_only = publish_tool_revision_with_bundle(
         &f.storage,
@@ -1664,8 +1665,6 @@ end CrossHostApp
         "erlkonig_cross_one",
         Some(app_src.as_bytes()),
         Some(&source_only_bundle),
-        None,
-        None,
         None,
         &[],
     )
@@ -1857,7 +1856,6 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
     let fac_col = f.private_collection("consent-order-faculties");
     let sel_col = f.private_collection("consent-order-selection");
     let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
-    let host_target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     let fake_bundle_bytes = b"NOT-A-VALID-ELSB-BUNDLE";
     let actual_bundle_digest = hex::encode(
         triblespace::core::blob::IntoBlob::<blobencodings::RawBytes>::to_blob(
@@ -1871,8 +1869,6 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
         bundle_bytes: fake_bundle_bytes,
         module_sources: &[],
         source_digest: &actual_bundle_digest,
-        artifact_target: Some(&host_target),
-        artifact_toolchain: Some("Lean (version 0.0.0-different)"),
     };
     let rev_same_target = publish_tool_revision_with_bundle(
         &f.storage,
@@ -1886,14 +1882,18 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
         "erlkonig_consent_order_dummy",
         None,
         Some(&same_target_bundle),
-        Some(b"FAKE-NATIVE-BYTES"),
-        Some(&hex::encode([0x11u8; 32])),
-        Some(&hex::encode([0x22u8; 32])),
+        Some(&ArtifactPublish {
+            bytes: b"FAKE-NATIVE-BYTES",
+            build_input_digest: &hex::encode([0x11u8; 32]),
+            artifact_digest: &hex::encode([0x22u8; 32]),
+            target: HOST_TARGET,
+            toolchain: Some("Lean (version 0.0.0-different)"),
+        }),
         &[],
     )
     .unwrap();
 
-    // 1. Untrusted collection with same target + artifact_toolchain + source_bundle_blob:
+    // 1. Untrusted collection with same target + artifact toolchain + source_bundle_blob:
     //    must refuse on host consent BEFORE calling `discover_toolchain()`.
     let mut routes_untrusted = BTreeMap::new();
     routes_untrusted.insert(FACULTY_SCOPE_ID, fac_col.handle());
@@ -1926,8 +1926,6 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
         bundle_bytes: fake_bundle_bytes,
         module_sources: &[],
         source_digest: &actual_bundle_digest,
-        artifact_target: Some("riscv64-plan9"),
-        artifact_toolchain: Some("Lean (version 0.0.0-foreign)"),
     };
     let rev_foreign = publish_tool_revision_with_bundle(
         &f.storage,
@@ -1941,9 +1939,13 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
         "erlkonig_foreign_pin_dummy",
         None,
         Some(&foreign_bundle),
-        Some(b"FOREIGN-BYTES"),
-        Some(&hex::encode([0x33u8; 32])),
-        Some(&hex::encode([0x44u8; 32])),
+        Some(&ArtifactPublish {
+            bytes: b"FOREIGN-BYTES",
+            build_input_digest: &hex::encode([0x33u8; 32]),
+            artifact_digest: &hex::encode([0x44u8; 32]),
+            target: "riscv64-plan9",
+            toolchain: Some("Lean (version 0.0.0-foreign)"),
+        }),
         &[],
     )
     .unwrap();
@@ -2017,351 +2019,8 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
 // Native (Rust cdylib) faculty guest on the existing precompiled loader path.
 // ---------------------------------------------------------------------------
 
-/// Complete source of a native Rust faculty guest exporting the same nine ABI v2
-/// symbols as the generated Lean C trampoline (`generate_abi_trampoline_c`),
-/// with identical return codes and memory ownership:
-/// - guest-allocated outputs (`malloc`) are released only via the guest's
-///   `erlkonig_faculty_free`;
-/// - host callback responses are copied and released via the host free callback;
-/// - `-2` unknown export, `-4` guest error with a guest-owned UTF-8 message,
-///   `-5` caught panic (no output buffer).
-///
-/// `__ERLKONIG_GUEST_VERSION__` is substituted to produce distinct revisions.
-const RUST_GUEST_SOURCE: &str = r##"//! Erlkonig native faculty guest (ABI v2) used by loaded_faculty tests.
-use std::ffi::{c_char, c_int, c_void, CStr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
-
-const VERSION: u32 = __ERLKONIG_GUEST_VERSION__;
-const EXPORT_HELLO: &[u8] = b"erlkonig_rust_hello";
-const OP_ARG_GET: u32 = 14;
-const RC_PANIC: c_int = -5;
-
-type HostOpCb =
-    unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, *mut *mut u8, *mut usize) -> c_int;
-type HostFreeCb = unsafe extern "C" fn(*mut u8);
-
-extern "C" {
-    fn malloc(size: usize) -> *mut c_void;
-    fn free(ptr: *mut c_void);
-}
-
-unsafe fn export_name<'a>(name: *const c_char) -> &'a [u8] {
-    CStr::from_ptr(name).to_bytes()
-}
-
-/// Copy `bytes` into a guest-owned malloc buffer released only by `erlkonig_faculty_free`.
-unsafe fn emit(bytes: &[u8], out_ptr: *mut *mut u8, out_len: *mut usize) -> bool {
-    let buf = malloc(bytes.len().max(1)) as *mut u8;
-    if buf.is_null() {
-        return false;
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
-    *out_ptr = buf;
-    *out_len = bytes.len();
-    true
-}
-
-#[no_mangle]
-pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
-    catch_unwind(|| 2u32).unwrap_or(0)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn erlkonig_faculty_export_kind(name: *const c_char) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
-        if name.is_null() {
-            return 0;
-        }
-        if export_name(name) == EXPORT_HELLO { 3 } else { 0 }
-    }))
-    .unwrap_or(0)
-}
-
-#[no_mangle]
-pub extern "C" fn erlkonig_faculty_init(_init_runtime: c_int) -> c_int {
-    catch_unwind(|| 0).unwrap_or(1)
-}
-
-#[no_mangle]
-pub extern "C" fn erlkonig_faculty_thread_init() {
-    let _ = catch_unwind(|| ());
-}
-
-#[no_mangle]
-pub extern "C" fn erlkonig_faculty_thread_finalize() {
-    let _ = catch_unwind(|| ());
-}
-
-unsafe fn no_pure_exports(
-    name: *const c_char,
-    out_ptr: *mut *mut u8,
-    out_len: *mut usize,
-) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
-        if name.is_null() || out_ptr.is_null() || out_len.is_null() {
-            return -1;
-        }
-        *out_ptr = std::ptr::null_mut();
-        *out_len = 0;
-        -2
-    }))
-    .unwrap_or(RC_PANIC)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn erlkonig_faculty_call_utf8(
-    name: *const c_char,
-    _in_ptr: *const u8,
-    _in_len: usize,
-    out_ptr: *mut *mut u8,
-    out_len: *mut usize,
-) -> c_int {
-    no_pure_exports(name, out_ptr, out_len)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn erlkonig_faculty_call_bytes(
-    name: *const c_char,
-    _in_ptr: *const u8,
-    _in_len: usize,
-    out_ptr: *mut *mut u8,
-    out_len: *mut usize,
-) -> c_int {
-    no_pure_exports(name, out_ptr, out_len)
-}
-
-/// One synchronous `OP_ARG_GET` host round-trip. The host-allocated response
-/// is copied and released through `host_free` before returning.
-unsafe fn arg_get(
-    op_cb: HostOpCb,
-    host_free: HostFreeCb,
-    ctx: *mut c_void,
-    key: &str,
-) -> Result<Option<String>, String> {
-    let mut resp: *mut u8 = std::ptr::null_mut();
-    let mut resp_len: usize = 0;
-    let rc = op_cb(ctx, OP_ARG_GET, key.as_ptr(), key.len(), &mut resp, &mut resp_len);
-    let bytes = if resp.is_null() || resp_len == 0 {
-        Vec::new()
-    } else {
-        std::slice::from_raw_parts(resp, resp_len).to_vec()
-    };
-    if !resp.is_null() {
-        host_free(resp);
-    }
-    if rc != 0 {
-        return Err(format!(
-            "host OP_ARG_GET({key}) failed ({rc}): {}",
-            String::from_utf8_lossy(&bytes)
-        ));
-    }
-    match bytes.split_first() {
-        Some((0, _)) => Ok(None),
-        Some((2, s)) => String::from_utf8(s.to_vec())
-            .map(Some)
-            .map_err(|_| format!("argument {key} is not UTF-8")),
-        Some((tag, _)) => Err(format!("argument {key} must be a string (tag {tag})")),
-        None => Err(format!("empty OP_ARG_GET({key}) response")),
-    }
-}
-
-/// Test-only rendezvous: when the `gate` argument is set, announce entry by
-/// creating `<gate>.entered`, then block on this calling thread until
-/// `<gate>.release` exists. All work finishes before `_call_host` returns.
-fn wait_on_gate(gate: &str) -> Result<(), String> {
-    std::fs::write(format!("{gate}.entered"), b"")
-        .map_err(|e| format!("write gate marker: {e}"))?;
-    let release = format!("{gate}.release");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while !std::path::Path::new(&release).exists() {
-        if std::time::Instant::now() > deadline {
-            return Err("gate was never released".to_owned());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    Ok(())
-}
-
-unsafe fn hello(op_cb: HostOpCb, host_free: HostFreeCb, ctx: *mut c_void) -> Result<String, String> {
-    let name = arg_get(op_cb, host_free, ctx, "name")?
-        .ok_or_else(|| "argument name is required".to_owned())?;
-    if name == "panic" {
-        panic!("guest asked to panic");
-    }
-    if let Some(gate) = arg_get(op_cb, host_free, ctx, "gate")? {
-        wait_on_gate(&gate)?;
-    }
-    Ok(format!("rust-hello v{VERSION}: {name}"))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn erlkonig_faculty_call_host(
-    name: *const c_char,
-    op_cb: Option<HostOpCb>,
-    host_free: Option<HostFreeCb>,
-    ctx: *mut c_void,
-    _in_ptr: *const u8,
-    _in_len: usize,
-    out_ptr: *mut *mut u8,
-    out_len: *mut usize,
-) -> c_int {
-    if name.is_null() || out_ptr.is_null() || out_len.is_null() {
-        return -1;
-    }
-    *out_ptr = std::ptr::null_mut();
-    *out_len = 0;
-    let (Some(op_cb), Some(host_free)) = (op_cb, host_free) else {
-        return -1;
-    };
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        if export_name(name) != EXPORT_HELLO {
-            return Err(None);
-        }
-        hello(op_cb, host_free, ctx).map_err(Some)
-    }));
-    match result {
-        Ok(Ok(text)) => {
-            if emit(text.as_bytes(), out_ptr, out_len) { 0 } else { -3 }
-        }
-        Ok(Err(None)) => -2,
-        Ok(Err(Some(message))) => {
-            // Same convention as the Lean trampoline: -4 with a guest-owned UTF-8 message.
-            if !emit(message.as_bytes(), out_ptr, out_len) {
-                *out_ptr = std::ptr::null_mut();
-                *out_len = 0;
-            }
-            -4
-        }
-        Err(_) => {
-            // A panic may have left a half-written output; the host frees nothing here.
-            *out_ptr = std::ptr::null_mut();
-            *out_len = 0;
-            RC_PANIC
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn erlkonig_faculty_free(ptr: *mut u8) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !ptr.is_null() {
-            free(ptr as *mut c_void);
-        }
-    }));
-}
-"##;
-
 const RUST_GUEST_EXPORT: &str = "erlkonig_rust_hello";
-const RUST_GUEST_MODULE: &str = "ErlkonigRustHello";
-const RUST_GUEST_RUSTC_FLAGS: &[&str] = &[
-    "--crate-type",
-    "cdylib",
-    "--edition",
-    "2021",
-    "-C",
-    "panic=unwind",
-    "-O",
-];
 const RUST_HELLO_SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"gate":{"type":"string"}},"additionalProperties":false}"#;
-
-struct RustGuestArtifact {
-    source: String,
-    bytes: Vec<u8>,
-    build_inputs: CapabilityResource,
-    artifact_resource: CapabilityResource,
-}
-
-impl RustGuestArtifact {
-    fn build_input_hex(&self) -> String {
-        hex::encode(self.build_inputs.as_bytes())
-    }
-
-    fn artifact_hex(&self) -> String {
-        hex::encode(self.artifact_resource.as_bytes())
-    }
-}
-
-/// Compile the Rust guest at `version` with `rustc` into `out_dir` and derive
-/// its digests with the loader's own helpers.
-///
-/// Build inputs are bound through `lean_faculty::build_input_resource` (still
-/// Lean-named, and its hash domain is still `lean-faculty-build-inputs-v3`):
-/// - `toolchain_version` = full `rustc -vV` output + `"\nflags: "` + the exact
-///   rustc flags (so a different compiler or flag set changes the digest);
-/// - `target_triple` = the runtime's `"{ARCH}-{OS}"` host target string;
-/// - one module `ErlkonigRustHello` whose blob handle is the `UTF8String`
-///   handle of the exact versioned Rust source;
-/// - one `HostBytes` export `erlkonig_rust_hello`.
-///
-/// The artifact digest is `artifact_resource(build_inputs, dylib_bytes)`,
-/// exactly as for Lean artifacts.
-fn compile_rust_guest(version: u32, out_dir: &std::path::Path) -> RustGuestArtifact {
-    use crate::lean_faculty::{
-        LeanBuildSpec, LeanExportSpec, LeanModuleSource, artifact_resource, build_input_resource,
-    };
-    use triblespace::core::blob::IntoBlob;
-
-    let source = RUST_GUEST_SOURCE.replace("__ERLKONIG_GUEST_VERSION__", &version.to_string());
-    std::fs::create_dir_all(out_dir).unwrap();
-    let src_path = out_dir.join(format!("erlkonig_rust_guest_v{version}.rs"));
-    let ext = if cfg!(target_os = "macos") {
-        "dylib"
-    } else {
-        "so"
-    };
-    let lib_path = out_dir.join(format!("liberlkonig_rust_guest_v{version}.{ext}"));
-    std::fs::write(&src_path, &source).unwrap();
-
-    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
-    let out = std::process::Command::new(&rustc)
-        .args(RUST_GUEST_RUSTC_FLAGS)
-        .arg("--crate-name")
-        .arg(format!("erlkonig_rust_guest_v{version}"))
-        .arg("-o")
-        .arg(&lib_path)
-        .arg(&src_path)
-        .output()
-        .expect("rustc must be runnable to build the Rust faculty guest");
-    assert!(
-        out.status.success(),
-        "rustc failed for Rust guest v{version}: {}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let bytes = std::fs::read(&lib_path).unwrap();
-
-    let rustc_vv = std::process::Command::new(&rustc)
-        .arg("-vV")
-        .output()
-        .expect("rustc -vV");
-    assert!(rustc_vv.status.success());
-    let toolchain = format!(
-        "{}\nflags: {}",
-        String::from_utf8_lossy(&rustc_vv.stdout).trim(),
-        RUST_GUEST_RUSTC_FLAGS.join(" ")
-    );
-    let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
-    let source_handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
-        IntoBlob::<blobencodings::UTF8String>::to_blob(source.clone())
-            .get_handle()
-            .into();
-    let spec = LeanBuildSpec {
-        entry_module: RUST_GUEST_MODULE,
-        modules: vec![LeanModuleSource {
-            module_name: RUST_GUEST_MODULE,
-            blob_handle: source_handle,
-        }],
-        exports: vec![LeanExportSpec::host_bytes(RUST_GUEST_EXPORT)],
-    };
-    let build_inputs = build_input_resource(&toolchain, &target, &spec).unwrap();
-    let artifact_resource = artifact_resource(build_inputs, &bytes);
-    RustGuestArtifact {
-        source,
-        bytes,
-        build_inputs,
-        artifact_resource,
-    }
-}
 
 fn wait_for_path(path: &std::path::Path, what: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -2373,158 +2032,6 @@ fn wait_for_path(path: &std::path::Path, what: &str) {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-}
-
-#[test]
-fn rust_cdylib_guest_loads_precompiled_hotswaps_pins_inflight_and_rolls_back_through_mcp() {
-    let f = Fixture::new();
-    let build_dir = f._dir.path().join("rust-guest-build");
-    let v1 = compile_rust_guest(1, &build_dir);
-    let v2 = compile_rust_guest(2, &build_dir);
-    assert_ne!(v1.bytes, v2.bytes, "v1/v2 must be distinct artifacts");
-    assert_ne!(v1.build_inputs, v2.build_inputs);
-    // Load strictly from the pile: no on-disk build products remain.
-    std::fs::remove_dir_all(&build_dir).unwrap();
-
-    let faculty_col = f.private_collection("rust-guest-faculties");
-    let sel_col = f.private_collection("rust-guest-selection");
-    let publish = |art: &RustGuestArtifact, version: u32, supersedes: &[Id]| -> Id {
-        publish_tool_revision(
-            &f.storage,
-            faculty_col,
-            "rust_hello",
-            &format!("Native Rust cdylib guest v{version}"),
-            RUST_HELLO_SCHEMA,
-            &[],
-            RUST_GUEST_EXPORT,
-            Some(art.source.as_bytes()),
-            Some(&art.bytes),
-            Some(&art.build_input_hex()),
-            Some(&art.artifact_hex()),
-            supersedes,
-        )
-        .unwrap()
-    };
-    let rev_v1 = publish(&v1, 1, &[]);
-    let rev_v2 = publish(&v2, 2, &[rev_v1]);
-
-    let sel1 = select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(rev_v1), &[]).unwrap();
-    let ws = f.register_workspace(
-        "Rust guest WS",
-        [
-            (FACULTY_SCOPE_ID, faculty_col.handle()),
-            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
-        ],
-    );
-    let ws_hex = format!("{ws:X}");
-
-    let runtime: Arc<dyn LoadedFacultyRuntime> =
-        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-            [faculty_col.handle(), sel_col.handle()],
-        ));
-    let dispatch = f.dispatch(Arc::clone(&runtime), &[]);
-    let mut server = open_session(&dispatch);
-    assert!(
-        list_tool_names(&mut server, 2)
-            .iter()
-            .any(|n| n == "rust_hello")
-    );
-
-    // 1. v1 through the real precompiled path (stage sealed, verify, dlopen, HostBytes).
-    let out_v1 = call_text(&rpc_call(
-        &mut server,
-        3,
-        "rust_hello",
-        json!({"workspace": ws_hex, "name": "Ada"}),
-    ));
-    assert_eq!(out_v1, "rust-hello v1: Ada");
-
-    // Guest-side error (-4 + guest-owned message) and a caught guest panic (-5)
-    // both surface as tool errors without poisoning the loaded revision.
-    let missing = rpc_call(&mut server, 4, "rust_hello", json!({"workspace": ws_hex}));
-    assert_eq!(missing["result"]["isError"], Value::Bool(true), "{missing}");
-    assert!(
-        missing.to_string().contains("argument name is required"),
-        "{missing}"
-    );
-    let panicked = rpc_call(
-        &mut server,
-        5,
-        "rust_hello",
-        json!({"workspace": ws_hex, "name": "panic"}),
-    );
-    assert_eq!(
-        panicked["result"]["isError"],
-        Value::Bool(true),
-        "{panicked}"
-    );
-    assert!(panicked.to_string().contains("code -5"), "{panicked}");
-    assert_eq!(
-        call_text(&rpc_call(
-            &mut server,
-            6,
-            "rust_hello",
-            json!({"workspace": ws_hex, "name": "after-panic"}),
-        )),
-        "rust-hello v1: after-panic"
-    );
-
-    // 2. Pin an in-flight v1 call across the swap: the guest blocks inside
-    //    `_call_host` on a file gate until released.
-    let gate = f._dir.path().join("rust-guest-gate");
-    let gate_str = gate.to_str().unwrap().to_owned();
-    let entered = std::path::PathBuf::from(format!("{gate_str}.entered"));
-    let release = std::path::PathBuf::from(format!("{gate_str}.release"));
-    let bg_binding = f.binding();
-    let bg_pile = f.layout.default_pile();
-    let bg_signer = f.signer.clone();
-    let bg_storage = f.storage.clone();
-    let bg_runtime = Arc::clone(&runtime);
-    let bg_args = json!({"workspace": ws_hex, "name": "pinned", "gate": gate_str});
-    let inflight = std::thread::spawn(move || {
-        let dispatch_bg =
-            WorkspaceDispatch::with_shared_storage(bg_binding, bg_storage, move || {
-                let mut node = NodeStore::open(&bg_pile, bg_signer.clone())?;
-                let view = node.config()?;
-                node.close()?;
-                Ok(view)
-            })
-            .unwrap()
-            .with_loaded_faculty_runtime(bg_runtime);
-        let mut bg_server = open_session(&dispatch_bg);
-        rpc_call(&mut bg_server, 10, "rust_hello", bg_args)
-    });
-    wait_for_path(&entered, "in-flight v1 guest to enter its gate");
-
-    // 3. Hot-swap to v2 while v1 is still executing inside the guest.
-    let sel2 =
-        select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(rev_v2), &[sel1]).unwrap();
-    let out_v2 = call_text(&rpc_call(
-        &mut server,
-        11,
-        "rust_hello",
-        json!({"workspace": ws_hex, "name": "Grace"}),
-    ));
-    assert_eq!(out_v2, "rust-hello v2: Grace");
-    assert!(!inflight.is_finished(), "v1 call must still be in flight");
-
-    std::fs::write(&release, b"").unwrap();
-    let pinned = call_text(&inflight.join().unwrap());
-    assert_eq!(
-        pinned, "rust-hello v1: pinned",
-        "in-flight call must finish on its pinned v1 revision"
-    );
-
-    // 4. Roll back to v1 on the same open session.
-    let _sel_back =
-        select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(rev_v1), &[sel2]).unwrap();
-    let back = call_text(&rpc_call(
-        &mut server,
-        12,
-        "rust_hello",
-        json!({"workspace": ws_hex, "name": "Ada"}),
-    ));
-    assert_eq!(back, "rust-hello v1: Ada");
 }
 
 const MIXED_INIT_CHILD_ENV: &str = "ERLKONIG_TEST_MIXED_INIT_CHILD";
@@ -2552,7 +2059,9 @@ fn mixed_native_then_lean_child_body() {
     let tmp_path = tmp.path().to_owned();
     let worker = std::thread::spawn(move || {
         // 1. Native guest first.
-        let rust = compile_rust_guest(1, &tmp_path.join("rust"));
+        let f = Fixture::new();
+        let k_root = SigningKey::from_bytes(&[94; 32]);
+        let (_, rust) = compile_rust_guest_from_pile(&f, 1, &k_root, &tmp_path.join("rust"));
         let rust_loaded = LoadedLeanFaculty::load_verified_bytes(
             rust.build_inputs,
             rust.artifact_resource,
@@ -3112,9 +2621,13 @@ fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_bac
             &[],
             RUST_GUEST_EXPORT,
             Some(src.as_bytes()),
-            Some(&art.bytes),
-            Some(&hex::encode(art.build_inputs.as_bytes())),
-            Some(&hex::encode(art.artifact_resource.as_bytes())),
+            Some(&ArtifactPublish {
+                bytes: &art.bytes,
+                build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+                artifact_digest: &hex::encode(art.artifact_resource.as_bytes()),
+                target: HOST_TARGET,
+                toolchain: None,
+            }),
             supersedes,
         )
         .unwrap()
@@ -3265,6 +2778,84 @@ fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_bac
         call_text(&rpc_call(
             &mut server,
             12,
+            "rust_hello",
+            json!({"workspace": ws_hex, "name": "Ada"}),
+        )),
+        "rust-hello v1: Ada"
+    );
+}
+
+/// A precompiled artifact with no source bundle is refused by its declared
+/// target. The bytes are a guest built for this very host, so without the
+/// check the call would simply succeed.
+#[test]
+fn precompiled_only_revision_for_another_target_is_refused_before_loading() {
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[95; 32]);
+    let scratch = f._dir.path().join("rust-foreign-target");
+    let (src, art) = compile_rust_guest_from_pile(&f, 1, &k_root, &scratch);
+
+    let faculty_col = f.private_collection("foreign-target-faculties");
+    let sel_col = f.private_collection("foreign-target-selection");
+    let publish = |target: &str, supersedes: &[Id]| -> Id {
+        publish_tool_revision(
+            &f.storage,
+            faculty_col,
+            "rust_hello",
+            "Rust guest with a declared target",
+            RUST_HELLO_SCHEMA,
+            &[],
+            RUST_GUEST_EXPORT,
+            Some(src.as_bytes()),
+            Some(&ArtifactPublish {
+                bytes: &art.bytes,
+                build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+                artifact_digest: &hex::encode(art.artifact_resource.as_bytes()),
+                target,
+                toolchain: None,
+            }),
+            supersedes,
+        )
+        .unwrap()
+    };
+    let foreign = publish("riscv64gc-unknown-linux-musl", &[]);
+    let local = publish(HOST_TARGET, &[foreign]);
+
+    let sel = select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(foreign), &[]).unwrap();
+    let ws = f.register_workspace(
+        "Foreign target WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    let runtime: Arc<dyn LoadedFacultyRuntime> =
+        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
+            [faculty_col.handle(), sel_col.handle()],
+        ));
+    let dispatch = f.dispatch(runtime, &[]);
+    let mut server = open_session(&dispatch);
+
+    let refused = rpc_call(
+        &mut server,
+        2,
+        "rust_hello",
+        json!({"workspace": ws_hex, "name": "Ada"}),
+    )
+    .to_string();
+    assert!(
+        refused.contains("was compiled for riscv64gc-unknown-linux-musl")
+            && refused.contains(HOST_TARGET),
+        "{refused}"
+    );
+
+    // Control: the same bytes under this host's target load and answer.
+    select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(local), &[sel]).unwrap();
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            3,
             "rust_hello",
             json!({"workspace": ws_hex, "name": "Ada"}),
         )),
