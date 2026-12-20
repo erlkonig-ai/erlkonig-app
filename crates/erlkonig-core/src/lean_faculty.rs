@@ -1311,7 +1311,8 @@ end GoalsOrder
                 "staged Linux memfd missing expected seals: got {actual_seals:#x}, expected {expected_seals:#x}"
             );
             let byte = [0u8; 1];
-            let wr = unsafe { libc::write(fd, byte.as_ptr().cast::<c_void>(), byte.len()) };
+            let wr =
+                unsafe { libc::write(fd, byte.as_ptr().cast::<std::ffi::c_void>(), byte.len()) };
             assert_eq!(wr, -1, "write to sealed Linux memfd must fail");
             assert_eq!(
                 std::io::Error::last_os_error().raw_os_error(),

@@ -26,7 +26,9 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
-use std::fs::{self, File};
+#[cfg(target_os = "macos")]
+use std::fs;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
 use std::os::fd::AsRawFd;
