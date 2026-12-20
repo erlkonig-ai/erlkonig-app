@@ -35,7 +35,10 @@ fn answer(facts: &TribleSet, op: u32, request: &[u8]) -> Vec<u8> {
         match slot {
             0 => (facts.pattern(free(), a, v), e_raw),
             1 => (facts.pattern(e, free(), v), a_raw),
-            _ => (facts.pattern(e, a, Variable::<UnknownInline>::new(0)), v_raw),
+            _ => (
+                facts.pattern(e, a, Variable::<UnknownInline>::new(0)),
+                v_raw,
+            ),
         }
     };
     let rows = || u32::from_le_bytes(request[17..21].try_into().unwrap()) as usize;
@@ -218,7 +221,10 @@ fn reading_the_host_from_another_thread_is_the_calls_error() {
     let outcome = host.run(|host| {
         let view = host.facts(genid().id);
         std::thread::scope(|scope| {
-            scope.spawn(|| answers(&view, &nodes, &edges)).join().unwrap();
+            scope
+                .spawn(|| answers(&view, &nodes, &edges))
+                .join()
+                .unwrap();
         });
         Ok("No goals yet.".to_owned())
     });
@@ -227,4 +233,3 @@ fn reading_the_host_from_another_thread_is_the_calls_error() {
     };
     assert!(error.contains("thread"), "{error}");
 }
-
