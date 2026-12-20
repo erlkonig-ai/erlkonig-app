@@ -9550,6 +9550,7 @@ dependencies = [
  "riblt",
  "rustls",
  "siphasher",
+ "socket2",
  "tempfile",
  "tokio",
  "tracing",
