@@ -1291,7 +1291,10 @@ fn runtime_controller_notifies_live_stdio_bridge_on_external_faculty_commit_with
 
     // Create a workspace with a private `faculty` collection via ConfigMcp.
     let mut http = McpHttpSession::open(&runtime, &layout);
-    let created = http.call_config_mut("config_create_workspace", json!({"label": "Sync Notify WS"}));
+    let created = http.call_config_mut(
+        "config_create_workspace",
+        json!({"label": "Sync Notify WS"}),
+    );
     let ws0 = created["workspace"].as_str().unwrap().to_owned();
     let edited = http.call_config_mut(
         "config_edit_workspace",
@@ -1427,4 +1430,559 @@ fn runtime_controller_notifies_live_stdio_bridge_on_external_faculty_commit_with
     });
 
     runtime.finish().unwrap();
+}
+
+#[test]
+fn runtime_faculty_mcp_compiles_rust_guests_with_kit_code_and_hotswaps_live() {
+    use erlkonig_core::rust_faculty::{RustDepKit, RustToolchain};
+    use std::path::PathBuf;
+
+    let _tc = RustToolchain::discover()
+        .expect("Rust toolchain must be installed for live Rust faculty_mcp HTTP E2E test");
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir).unwrap();
+    let signer = init::prepare(&layout.bootstrap()).unwrap();
+
+    {
+        let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+            },
+        )
+        .unwrap();
+        node.close().unwrap();
+    }
+
+    let mut runtime = Runtime::start(&layout).unwrap();
+    let mut http = McpHttpSession::open(&runtime, &layout);
+
+    // 1. Create a workspace with `faculty` and `faculty-selection` (alongside default `goals` and `code`).
+    let ws0 = http.call_config_mut(
+        "config_create_workspace",
+        json!({"label": "Rust MCP Publish WS"}),
+    )["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws1 = http.call_config_mut(
+        "config_edit_workspace",
+        json!({"workspace": ws0, "add_private_role": "faculty"}),
+    )["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws = http.call_config_mut(
+        "config_edit_workspace",
+        json!({"workspace": ws1, "add_private_role": "faculty-selection"}),
+    )["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let inspect: Value =
+        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let roles = inspect["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws.as_str()))
+        .unwrap()["roles"]
+        .as_array()
+        .unwrap();
+    let role_root = |name: &str| -> String {
+        roles
+            .iter()
+            .find(|r| r["role"].as_str() == Some(name))
+            .unwrap()["root"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let faculty_root = role_root("faculty");
+    let selection_root = role_root("faculty-selection");
+
+    // Seed a couple of real goals through ordinary MCP so we can compare byte-for-byte later.
+    call_text(&http.call(
+        "goals_add",
+        json!({"workspace": ws, "title": "Rust MCP parent goal", "status": "doing", "tags": ["rust", "urgent"]}),
+    ));
+    call_text(&http.call(
+        "goals_add",
+        json!({"workspace": ws, "title": "Rust MCP done goal", "status": "done", "tags": ["shipped"]}),
+    ));
+    let builtin_board = call_text(&http.call("goals_list", json!({"workspace": ws})));
+    let builtin_board_all =
+        call_text(&http.call("goals_list", json!({"workspace": ws, "all": true})));
+    assert!(
+        builtin_board.contains("Rust MCP parent goal"),
+        "{builtin_board}"
+    );
+    assert!(
+        !builtin_board.contains("Rust MCP done goal"),
+        "{builtin_board}"
+    );
+    assert!(
+        builtin_board_all.contains("Rust MCP done goal"),
+        "{builtin_board_all}"
+    );
+
+    let zero_dep_lib = r#"mod msg;
+use std::ffi::{CStr, c_char, c_int, c_void};
+
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut u8;
+    fn free(ptr: *mut u8);
+}
+
+#[no_mangle]
+pub extern "C" fn erlkonig_faculty_abi_version() -> u32 { 2 }
+#[no_mangle]
+pub unsafe extern "C" fn erlkonig_faculty_export_kind(name: *const c_char) -> c_int {
+    if name.is_null() { return 0; }
+    let s = unsafe { CStr::from_ptr(name) }.to_bytes();
+    if s == b"erlkonig_rust_calc" { 3 } else { 0 }
+}
+#[no_mangle]
+pub extern "C" fn erlkonig_faculty_init(_: c_int) -> c_int { 0 }
+#[no_mangle]
+pub extern "C" fn erlkonig_faculty_thread_init() {}
+#[no_mangle]
+pub extern "C" fn erlkonig_faculty_thread_finalize() {}
+#[no_mangle]
+pub unsafe extern "C" fn erlkonig_faculty_free(ptr: *mut u8) {
+    if !ptr.is_null() {
+        unsafe { free(ptr); }
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn erlkonig_faculty_call_utf8(
+    _: *const c_char,
+    _: *const u8,
+    _: usize,
+    out: *mut *mut u8,
+    len: *mut usize,
+) -> c_int {
+    if !out.is_null() { unsafe { *out = std::ptr::null_mut(); } }
+    if !len.is_null() { unsafe { *len = 0; } }
+    -2
+}
+#[no_mangle]
+pub unsafe extern "C" fn erlkonig_faculty_call_bytes(
+    _: *const c_char,
+    _: *const u8,
+    _: usize,
+    out: *mut *mut u8,
+    len: *mut usize,
+) -> c_int {
+    if !out.is_null() { unsafe { *out = std::ptr::null_mut(); } }
+    if !len.is_null() { unsafe { *len = 0; } }
+    -2
+}
+#[no_mangle]
+pub unsafe extern "C" fn erlkonig_faculty_call_host(
+    _name: *const c_char,
+    _op: *const c_void,
+    _host_free: *const c_void,
+    _ctx: *mut c_void,
+    _in_ptr: *const u8,
+    _in_len: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> c_int {
+    let bytes = msg::banner().into_bytes();
+    let buf = unsafe { malloc(bytes.len().max(1)) };
+    if buf.is_null() { return -3; }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+        *out_ptr = buf;
+        *out_len = bytes.len();
+    }
+    0
+}
+"#;
+    let zero_dep_msg_v1 = "pub fn banner() -> String { \"rust-calc-v1\".to_owned() }\n";
+    let empty_schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+
+    // 2. Untrusted faculty collection MUST refuse Rust compile BEFORE touching rustc.
+    let untrusted = http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "source": zero_dep_lib},
+                {"path": "msg.rs", "source": zero_dep_msg_v1}
+            ],
+            "tools": [{
+                "name": "rust_calc",
+                "description": "Zero-dep Rust calc",
+                "input_schema": empty_schema,
+                "entry_symbol": "erlkonig_rust_calc"
+            }]
+        }),
+    );
+    assert_eq!(untrusted["result"]["isError"], json!(true), "{untrusted}");
+    assert!(
+        untrusted.to_string().contains("untrusted collection"),
+        "{untrusted}"
+    );
+
+    // Trust faculty + faculty-selection live.
+    http.call_config_mut(
+        "config_set_trusted_faculty_collection",
+        json!({"root": faculty_root, "trusted": true}),
+    );
+    http.call_config_mut(
+        "config_set_trusted_faculty_collection",
+        json!({"root": selection_root, "trusted": true}),
+    );
+
+    // 3. Compile & publish zero-dep Rust guest (v1) over live HTTP MCP, check "view source",
+    //    and verify failed type error + env! reads publish nothing and keep v1 serving.
+    let pub_calc: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "source": zero_dep_lib},
+                {"path": "msg.rs", "source": zero_dep_msg_v1}
+            ],
+            "tools": [{
+                "name": "rust_calc",
+                "description": "Zero-dep Rust calc v1",
+                "input_schema": empty_schema,
+                "entry_symbol": "erlkonig_rust_calc"
+            }]
+        }),
+    )))
+    .unwrap();
+    assert_eq!(pub_calc["language"], json!("rust"));
+    assert_eq!(pub_calc["target_triple"], json!(HOST_TARGET));
+    assert_eq!(pub_calc["file_count"], json!(2));
+    assert!(pub_calc["kit"].is_null());
+    let rev_calc = pub_calc["published"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert!(
+        http.tool_names().iter().any(|n| n == "rust_calc"),
+        "rust_calc must appear live in tools/list"
+    );
+    assert_eq!(
+        call_text(&http.call("rust_calc", json!({"workspace": ws}))),
+        "rust-calc-v1"
+    );
+
+    let view_calc: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_list",
+        json!({"workspace": ws, "revision": rev_calc}),
+    )))
+    .unwrap();
+    assert_eq!(view_calc["source"].as_str(), Some(zero_dep_lib));
+    assert_eq!(view_calc["active"], json!(true));
+
+    // Type error publishes nothing and leaves rust_calc v1 serving.
+    let bad_type = http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "source": zero_dep_lib},
+                {"path": "msg.rs", "source": "pub fn banner() -> String { 123u32 }\n"}
+            ],
+            "tools": [{
+                "name": "rust_calc",
+                "description": "Broken v2",
+                "input_schema": empty_schema,
+                "entry_symbol": "erlkonig_rust_calc"
+            }]
+        }),
+    );
+    assert_eq!(bad_type["result"]["isError"], json!(true), "{bad_type}");
+    assert_eq!(
+        call_text(&http.call("rust_calc", json!({"workspace": ws}))),
+        "rust-calc-v1"
+    );
+
+    // env! lookup is refused by dep-info check and publishes nothing.
+    let bad_env = http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "source": zero_dep_lib},
+                {"path": "msg.rs", "source": "pub fn banner() -> String { env!(\"HOME\").to_owned() }\n"}
+            ],
+            "tools": [{
+                "name": "rust_calc",
+                "description": "Env leak v2",
+                "input_schema": empty_schema,
+                "entry_symbol": "erlkonig_rust_calc"
+            }]
+        }),
+    );
+    assert_eq!(bad_env["result"]["isError"], json!(true), "{bad_env}");
+    assert!(
+        bad_env.to_string().contains("environment variable"),
+        "{bad_env}"
+    );
+
+    // Unknown host kit name is refused cleanly before rustc runs.
+    let unknown_kit = http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "language": "rust",
+            "kit": "no-such-kit",
+            "crate_root": "lib.rs",
+            "files": [{"path": "lib.rs", "source": zero_dep_lib}],
+            "tools": [{
+                "name": "rust_calc",
+                "description": "Bad kit",
+                "input_schema": empty_schema,
+                "entry_symbol": "erlkonig_rust_calc"
+            }]
+        }),
+    );
+    assert_eq!(
+        unknown_kit["result"]["isError"],
+        json!(true),
+        "{unknown_kit}"
+    );
+    assert!(
+        unknown_kit
+            .to_string()
+            .contains("unknown Rust dependency kit"),
+        "{unknown_kit}"
+    );
+
+    // 4. Register host-owned `RustDepKit` ("erlkonig-guest"), verify `faculty_list` surfaces it,
+    //    ingest real `goals_list` (`lib.rs`, `compass.rs`, `read.rs`) into `Code`, delete the
+    //    git checkout, and compile + publish `goals_list` strictly from `Code` + pinned kit!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let guests_dir = manifest_dir.join("../../guests");
+    let kit_target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+        .map_or_else(|| guests_dir.join("target"), PathBuf::from);
+    let kit = RustDepKit::from_cargo_build(
+        &guests_dir,
+        "erlkonig-goals-guest",
+        &["anybytes", "anyhow", "erlkonig_guest", "triblespace"],
+        &kit_target,
+    )
+    .expect("build pinned erlkonig-guest RustDepKit");
+    let expected_kit_digest = hex::encode(kit.digest().unwrap());
+    runtime
+        .register_rust_dep_kit("erlkonig-guest", kit)
+        .unwrap();
+
+    let listed_kits: Value = serde_json::from_str(&call_text(
+        &http.call("faculty_list", json!({"workspace": ws})),
+    ))
+    .unwrap();
+    let kit_entry = listed_kits["rust_kits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"].as_str() == Some("erlkonig-guest"))
+        .expect("erlkonig-guest kit listed in faculty_list");
+    assert_eq!(
+        kit_entry["digest"].as_str(),
+        Some(expected_kit_digest.as_str())
+    );
+
+    let raw_lib = std::fs::read_to_string(guests_dir.join("goals/src/lib.rs")).unwrap();
+    let rust_lib_src = raw_lib
+        .replace(
+            "#[path = \"../../../../faculties/src/schemas/compass.rs\"]\n",
+            "",
+        )
+        .replace(
+            "#[path = \"../../../../faculties/src/goals/read.rs\"]\n",
+            "",
+        );
+    assert_ne!(rust_lib_src, raw_lib);
+    let compass_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/schemas/compass.rs"))
+            .unwrap();
+    let read_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/goals/read.rs")).unwrap();
+
+    let repo_dir = dir.path().join("goals-guest-repo");
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(repo_dir.join("src/lib.rs"), &rust_lib_src).unwrap();
+    std::fs::write(repo_dir.join("src/compass.rs"), &compass_src).unwrap();
+    std::fs::write(repo_dir.join("src/read.rs"), &read_src).unwrap();
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test Author")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test Author")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["add", "src/lib.rs", "src/compass.rs", "src/read.rs"]);
+    run_git(&["commit", "-m", "goals guest v1"]);
+    let sha_v1 = run_git(&["rev-parse", "HEAD"]);
+    call_text(&http.call(
+        "code_ingest",
+        json!({"workspace": ws, "dirs": [repo_dir.to_str().unwrap()], "refs": ["main"]}),
+    ));
+    let rust_lib_v2 = rust_lib_src.replace(
+        "Ok(board.text)",
+        "Ok(format!(\"[rust-goals-v2]\\n{}\", board.text))",
+    );
+    assert_ne!(rust_lib_v2, rust_lib_src);
+    std::fs::write(repo_dir.join("src/lib.rs"), &rust_lib_v2).unwrap();
+    run_git(&["add", "src/lib.rs"]);
+    run_git(&["commit", "-m", "goals guest v2"]);
+    let sha_v2 = run_git(&["rev-parse", "HEAD"]);
+    call_text(&http.call(
+        "code_ingest",
+        json!({"workspace": ws, "dirs": [repo_dir.to_str().unwrap()], "refs": ["main"]}),
+    ));
+    std::fs::remove_dir_all(&repo_dir).unwrap();
+    assert!(!repo_dir.exists());
+
+    let pub_goals: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "language": "rust",
+            "kit": "erlkonig-guest",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "code": {"repo": "goals-guest-repo", "revision": sha_v1, "path": "src/lib.rs"}},
+                {"path": "compass.rs", "code": {"repo": "goals-guest-repo", "revision": sha_v1, "path": "src/compass.rs"}},
+                {"path": "read.rs", "code": {"repo": "goals-guest-repo", "revision": sha_v1, "path": "src/read.rs"}}
+            ],
+            "tools": [{
+                "name": "goals_list",
+                "description": "Code-backed Rust goals_list v1",
+                "input_schema": GOALS_LIST_SCHEMA,
+                "entry_symbol": "erlkonig_goals_list",
+                "required_roles": ["compass"]
+            }]
+        }),
+    )))
+    .unwrap();
+    assert_eq!(pub_goals["language"], json!("rust"));
+    assert_eq!(pub_goals["kit"], json!("erlkonig-guest"));
+    assert_eq!(pub_goals["kit_digest"], json!(expected_kit_digest));
+    assert_eq!(pub_goals["file_count"], json!(3));
+    let rev_goals_v1 = pub_goals["published"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Live override matches built-in Goals::board byte-for-byte on the same open HTTP session.
+    assert_eq!(
+        call_text(&http.call("goals_list", json!({"workspace": ws}))),
+        builtin_board
+    );
+    assert_eq!(
+        call_text(&http.call("goals_list", json!({"workspace": ws, "all": true}))),
+        builtin_board_all
+    );
+
+    // Hot-swap to Code revision v2 (observable `[rust-goals-v2]` prefix proves the
+    // loaded Rust guest actually replaced built-in `goals_list`), then roll back to v1.
+    let pub_goals_v2: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws,
+            "language": "rust",
+            "kit": "erlkonig-guest",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "code": {"repo": "goals-guest-repo", "revision": sha_v2, "path": "src/lib.rs"}},
+                {"path": "compass.rs", "code": {"repo": "goals-guest-repo", "revision": sha_v2, "path": "src/compass.rs"}},
+                {"path": "read.rs", "code": {"repo": "goals-guest-repo", "revision": sha_v2, "path": "src/read.rs"}}
+            ],
+            "tools": [{
+                "name": "goals_list",
+                "description": "Code-backed Rust goals_list v2",
+                "input_schema": GOALS_LIST_SCHEMA,
+                "entry_symbol": "erlkonig_goals_list",
+                "required_roles": ["compass"]
+            }]
+        }),
+    )))
+    .unwrap();
+    let rev_goals_v2 = pub_goals_v2["published"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rev_goals_v2, rev_goals_v1);
+    let expected_v2 = format!("[rust-goals-v2]\n{builtin_board}");
+    assert_eq!(
+        call_text(&http.call("goals_list", json!({"workspace": ws}))),
+        expected_v2
+    );
+    call_text(&http.call(
+        "faculty_select",
+        json!({"workspace": ws, "tool": "goals_list", "active": true, "revision": rev_goals_v1}),
+    ));
+    assert_eq!(
+        call_text(&http.call("goals_list", json!({"workspace": ws}))),
+        builtin_board
+    );
+
+    // 5. Cold restart with NO registered Rust kit: precompiled artifacts still serve
+    //    from the pile and can still roll forward/back without needing rustc or the kit!
+    runtime.finish().unwrap();
+    let mut runtime2 = Runtime::start(&layout).unwrap();
+    let mut http2 = McpHttpSession::open(&runtime2, &layout);
+    assert_eq!(
+        call_text(&http2.call("rust_calc", json!({"workspace": ws}))),
+        "rust-calc-v1"
+    );
+    assert_eq!(
+        call_text(&http2.call("goals_list", json!({"workspace": ws}))),
+        builtin_board
+    );
+    call_text(&http2.call(
+        "faculty_select",
+        json!({"workspace": ws, "tool": "goals_list", "active": true, "revision": rev_goals_v2}),
+    ));
+    assert_eq!(
+        call_text(&http2.call("goals_list", json!({"workspace": ws}))),
+        expected_v2
+    );
+
+    // Withdraw rust_calc live via faculty_select(active: false).
+    call_text(&http2.call(
+        "faculty_select",
+        json!({"workspace": ws, "tool": "rust_calc", "active": false}),
+    ));
+    assert!(
+        !http2.tool_names().iter().any(|n| n == "rust_calc"),
+        "withdrawn rust_calc must leave tools/list"
+    );
+
+    runtime2.finish().unwrap();
 }

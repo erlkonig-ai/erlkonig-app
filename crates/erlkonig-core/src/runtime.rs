@@ -98,6 +98,7 @@ pub struct Runtime {
     protected_access: crate::protected_access::ProtectedAccessBridge,
     local_import: crate::local_import::LocalImport,
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
+    rust_dep_kits: Arc<std::sync::RwLock<std::collections::BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
     workers: Vec<JoinHandle<Result<()>>>,
     viewer_workers: Vec<JoinHandle<Result<()>>>,
     viewer_interests: crate::faculties_browser::ViewerInterests,
@@ -505,6 +506,7 @@ impl Runtime {
             protected_access: crate::protected_access::ProtectedAccessBridge::default(),
             local_import: crate::local_import::LocalImport::default(),
             tool_gate: control.tool_gate(),
+            rust_dep_kits: Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
             workers: Vec::new(),
             viewer_workers: Vec::new(),
             viewer_interests: Default::default(),
@@ -548,6 +550,7 @@ impl Runtime {
         let protected_access = app.protected_access.clone();
         let local_import = app.local_import.clone();
         let tool_gate = app.tool_gate.clone();
+        let rust_dep_kits = app.rust_dep_kits.clone();
         let mcp_url = app.status().mcp_url.context("local MCP address")?;
         let hosted_mcp_url = mcp_url.clone();
         let hosted_storage = shared_storage.clone();
@@ -582,6 +585,7 @@ impl Runtime {
                         .with_protected_access(protected_access)
                         .with_local_import(local_import)
                         .with_loaded_faculty_runtime(lean_runtime.clone())
+                        .with_rust_dep_kits(rust_dep_kits)
                         .with_tool_list_changes(mcp_tool_changes);
                         let mut hosted = hosted_mcp::HostedDispatch::new(
                             binding,
@@ -783,6 +787,26 @@ impl Runtime {
         with_node(&self.node, |node| {
             node.set_trusted_faculty_collection(expected, collection, trusted)
         })
+    }
+
+    /// Register a content-pinned Rust dependency kit by name on this host so
+    /// `faculty_compile_publish(language: "rust", kit: <name>)` can link guest
+    /// crates against it without exposing host filesystem paths to MCP callers.
+    pub fn register_rust_dep_kit(
+        &self,
+        name: impl Into<String>,
+        kit: crate::rust_faculty::RustDepKit,
+    ) -> Result<[u8; 32]> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            bail!("Rust dependency kit name must be non-empty");
+        }
+        let digest = kit.digest().context("validate Rust dependency kit")?;
+        self.rust_dep_kits
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name, kit);
+        Ok(digest)
     }
 
     pub fn create_workspace(&self, expected: &ConfigView, label: &str) -> Result<Id> {
@@ -2525,6 +2549,7 @@ mod tests {
             protected_access: crate::protected_access::ProtectedAccessBridge::default(),
             local_import: crate::local_import::LocalImport::default(),
             tool_gate: None,
+            rust_dep_kits: Default::default(),
             workers: Vec::new(), viewer_workers: Vec::new(), viewer_interests: Default::default(),
             lock: None, startup_notice: None,
         };
