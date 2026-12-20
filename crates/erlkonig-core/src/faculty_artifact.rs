@@ -341,6 +341,16 @@ impl FacultyExportSpec {
     }
 }
 
+/// Output of an authorized compilation (Lean or Rust), ready to be persisted as
+/// a blob in a pile.
+#[derive(Debug, Clone)]
+pub struct CompiledArtifact {
+    pub build_inputs: CapabilityResource,
+    pub artifact_resource: CapabilityResource,
+    pub artifact_blake3: [u8; 32],
+    pub bytes: Vec<u8>,
+}
+
 /// Compute the content-addressed `CapabilityResource` binding the exact build
 /// inputs and the exact compiled shared-library bytes.
 pub fn artifact_resource(
@@ -839,13 +849,13 @@ impl LoadedFaculty {
         }
     }
 
-    /// Invoke an exported `String -> String` Lean function.
+    /// Invoke an exported UTF-8 entrypoint (`String -> String` in a Lean guest).
     pub fn call_utf8(&self, export_name: &str, input: &str) -> Result<String, FacultyError> {
         let out_bytes = self.invoke_raw(self.call_utf8_fn, export_name, input.as_bytes())?;
         String::from_utf8(out_bytes).map_err(FacultyError::InvalidUtf8Output)
     }
 
-    /// Invoke an exported `String -> String` Lean function with JSON input and output.
+    /// Invoke an exported UTF-8 entrypoint with JSON input and output.
     pub fn call_json(
         &self,
         export_name: &str,
@@ -856,7 +866,7 @@ impl LoadedFaculty {
         serde_json::from_str(&raw).map_err(FacultyError::JsonCodec)
     }
 
-    /// Invoke an exported `ByteArray -> ByteArray` Lean function.
+    /// Invoke an exported bytes entrypoint (`ByteArray -> ByteArray` in a Lean guest).
     pub fn call_bytes(&self, export_name: &str, input: &[u8]) -> Result<Vec<u8>, FacultyError> {
         self.invoke_raw(self.call_bytes_fn, export_name, input)
     }

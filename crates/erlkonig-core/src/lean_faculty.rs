@@ -26,8 +26,8 @@ use triblespace::prelude::inlineencodings::Handle;
 use triblespace::prelude::{BlobStoreGet, Inline, View};
 
 use crate::faculty_artifact::{
-    ACTION_FACULTY_COMPILE, FacultyError, FacultyExportKind, FacultyExportSpec, artifact_resource,
-    decide_capability_quorum,
+    ACTION_FACULTY_COMPILE, CompiledArtifact, FacultyError, FacultyExportKind, FacultyExportSpec,
+    artifact_resource, decide_capability_quorum,
 };
 
 const BUILD_INPUT_DOMAIN: &[u8] = b"lean-faculty-build-inputs-v3\0";
@@ -322,15 +322,6 @@ impl LeanToolchain {
             target_triple: crate::HOST_TARGET.to_owned(),
         })
     }
-}
-
-/// Output of an authorized Lean compilation, ready to be persisted as a blob in a pile.
-#[derive(Debug, Clone)]
-pub struct CompiledLeanArtifact {
-    pub build_inputs: CapabilityResource,
-    pub artifact_resource: CapabilityResource,
-    pub artifact_blake3: [u8; 32],
-    pub bytes: Vec<u8>,
 }
 
 fn validate_module_name(name: &str) -> Result<(), FacultyError> {
@@ -756,7 +747,7 @@ pub fn compile_authorized<R>(
     threshold: NonZeroUsize,
     spec: &LeanBuildSpec<'_>,
     scratch_build_dir: &Path,
-) -> Result<CompiledLeanArtifact, FacultyError>
+) -> Result<CompiledArtifact, FacultyError>
 where
     R: CapabilityProofRead + BlobStoreGet,
 {
@@ -802,7 +793,7 @@ pub fn compile_verified_sources(
     spec: &LeanBuildSpec<'_>,
     module_sources: &[(&str, String)],
     scratch_build_dir: &Path,
-) -> Result<CompiledLeanArtifact, FacultyError> {
+) -> Result<CompiledArtifact, FacultyError> {
     validate_build_spec(spec)?;
     fs::create_dir_all(scratch_build_dir)?;
 
@@ -895,7 +886,7 @@ pub fn compile_verified_sources(
     let bytes = fs::read(&artifact_path)?;
     let artifact_blake3 = *blake3::hash(&bytes).as_bytes();
     let art_res = artifact_resource(build_inputs, &bytes);
-    Ok(CompiledLeanArtifact {
+    Ok(CompiledArtifact {
         build_inputs,
         artifact_resource: art_res,
         artifact_blake3,

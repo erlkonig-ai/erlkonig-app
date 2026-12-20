@@ -36,10 +36,9 @@ use triblespace::prelude::inlineencodings::Handle;
 use triblespace::prelude::{BlobStoreGet, Inline, View};
 
 use crate::faculty_artifact::{
-    ACTION_FACULTY_COMPILE, FacultyError, FacultyExportKind, FacultyExportSpec, artifact_resource,
-    decide_capability_quorum,
+    ACTION_FACULTY_COMPILE, CompiledArtifact, FacultyError, FacultyExportKind, FacultyExportSpec,
+    artifact_resource, decide_capability_quorum,
 };
-use crate::lean_faculty::CompiledLeanArtifact;
 
 const BUILD_INPUT_DOMAIN: &[u8] = b"rust-faculty-build-inputs-v1\0";
 const DEP_KIT_DOMAIN: &[u8] = b"rust-faculty-dep-kit-v1\0";
@@ -736,7 +735,7 @@ pub fn compile_authorized<R>(
     threshold: NonZeroUsize,
     spec: &RustBuildSpec<'_>,
     scratch_dir: &Path,
-) -> Result<CompiledLeanArtifact, RustFacultyError>
+) -> Result<CompiledArtifact, RustFacultyError>
 where
     R: CapabilityProofRead + BlobStoreGet,
 {
@@ -800,7 +799,7 @@ pub fn compile_verified_sources(
     spec: &RustBuildSpec<'_>,
     files: &[(&str, String)],
     scratch_dir: &Path,
-) -> Result<CompiledLeanArtifact, RustFacultyError> {
+) -> Result<CompiledArtifact, RustFacultyError> {
     let expected_inputs = build_input_resource(&toolchain.version, &toolchain.target_triple, spec)?;
     if expected_inputs != build_inputs {
         return Err(RustFacultyError::InvalidSpec(
@@ -916,7 +915,7 @@ pub fn compile_verified_sources(
 
     let bytes = fs::read(out_dir.join(artifact_file_name()))?;
     let artifact_blake3 = *blake3::hash(&bytes).as_bytes();
-    Ok(CompiledLeanArtifact {
+    Ok(CompiledArtifact {
         build_inputs,
         artifact_resource: artifact_resource(build_inputs, &bytes),
         artifact_blake3,
@@ -1261,10 +1260,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
         }
     }
 
-    fn compile_single(
-        tc: &RustToolchain,
-        src: &str,
-    ) -> Result<CompiledLeanArtifact, RustFacultyError> {
+    fn compile_single(tc: &RustToolchain, src: &str) -> Result<CompiledArtifact, RustFacultyError> {
         let tmp = tempfile::tempdir().unwrap();
         let spec = spec_with(
             "lib.rs",

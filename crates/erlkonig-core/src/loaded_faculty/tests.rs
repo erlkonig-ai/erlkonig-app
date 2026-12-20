@@ -2527,7 +2527,7 @@ fn compile_rust_guest_from_pile(
     version: u32,
     k_root: &SigningKey,
     scratch: &std::path::Path,
-) -> (String, crate::lean_faculty::CompiledLeanArtifact) {
+) -> (String, crate::faculty_artifact::CompiledArtifact) {
     use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, FacultyExportSpec};
     use crate::rust_faculty::{
         RustBuildSpec, RustSourceFile, RustToolchain, build_input_resource, compile_authorized,
@@ -2625,7 +2625,7 @@ fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_bac
     let faculty_col = f.private_collection("rust-pile-faculties");
     let sel_col = f.private_collection("rust-pile-selection");
     let publish = |src: &str,
-                   art: &crate::lean_faculty::CompiledLeanArtifact,
+                   art: &crate::faculty_artifact::CompiledArtifact,
                    version: u32,
                    supersedes: &[Id]|
      -> Id {
