@@ -318,7 +318,10 @@ fn every_failed_host_operation_is_the_calls_error() {
     .unwrap();
     let ops = ops.take();
     let kinds: BTreeSet<u32> = ops.iter().copied().collect();
-    for op in [1, 2, 3, 7, 14, 15, 16, 17] {
+    // Bulk `goals/read.rs` (`faculties 7a0e838c`) scans `(goal, tag)` once via
+    // ops 1..=3 instead of probing per-goal constants via op 16 (which is still
+    // tested directly in `guests/erlkonig-guest/tests/same_answers.rs`).
+    for op in [1, 2, 3, 4, 5, 7, 14, 15, 17] {
         assert!(kinds.contains(&op), "op {op} is never asked: {kinds:?}");
     }
 
