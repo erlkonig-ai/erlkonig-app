@@ -12,10 +12,15 @@
 //! Every build runs the real compiler binary `<sysroot>/bin/rustc` (resolved
 //! once through `--print sysroot`, so rustup shims and directory overrides
 //! cannot swap the compiler), with a fixed flag set ([`CODEGEN_FLAGS`]) that is
-//! itself bound into the build-input digest, no `--extern`, no `-L`, and with
-//! `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` / `RUSTC_WRAPPER` cleared.
+//! itself bound into the build-input digest, no ambient `-L` search paths, and
+//! with `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` / `RUSTC_WRAPPER` cleared.
+//!
+//! A guest crate may optionally depend on a content-pinned [`RustDepKit`]:
+//! every direct `--extern` binding and every transitive `.rlib` / `.rmeta` /
+//! proc-macro artifact is hashed into [`build_input_resource`] and verified
+//! byte-for-byte into a private `<scratch>/deps` directory before `rustc` runs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::num::NonZeroUsize;
@@ -36,6 +41,7 @@ use crate::lean_faculty::{
 };
 
 const BUILD_INPUT_DOMAIN: &[u8] = b"rust-faculty-build-inputs-v1\0";
+const DEP_KIT_DOMAIN: &[u8] = b"rust-faculty-dep-kit-v1\0";
 
 /// Rust edition every guest faculty is compiled with.
 pub const RUST_FACULTY_EDITION: &str = "2021";
@@ -90,6 +96,7 @@ pub const CODEGEN_FLAGS: &str = "--edition 2021 --crate-type cdylib --crate-name
 
 const MAX_FILES: usize = 1024;
 const MAX_EXPORTS: usize = 1024;
+const MAX_KIT_FILES: usize = 2048;
 
 /// Errors produced while discovering rustc, verifying capabilities, or
 /// compiling a Rust guest faculty.
@@ -100,6 +107,8 @@ pub enum RustFacultyError {
     CapabilityRead(String),
     CompileRefused(QuorumOutcome),
     SourceRead { path: String, detail: String },
+    KitRead { file_name: String, detail: String },
+    KitDigestMismatch { file_name: String },
     RustcFailed { diagnostics: String },
     Io(std::io::Error),
 }
@@ -113,6 +122,15 @@ impl fmt::Display for RustFacultyError {
             Self::CompileRefused(outcome) => write!(f, "COMPILE_REFUSED({outcome:?})"),
             Self::SourceRead { path, detail } => {
                 write!(f, "failed to read source blob for {path}: {detail}")
+            }
+            Self::KitRead { file_name, detail } => {
+                write!(
+                    f,
+                    "failed to read dependency kit file {file_name}: {detail}"
+                )
+            }
+            Self::KitDigestMismatch { file_name } => {
+                write!(f, "KIT_DIGEST_MISMATCH({file_name})")
             }
             Self::RustcFailed { diagnostics } => write!(f, "RUSTC_FAILED: {diagnostics}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
@@ -136,6 +154,238 @@ pub struct RustSourceFile<'a> {
     pub blob_handle: Inline<Handle<UTF8String>>,
 }
 
+/// One prebuilt dependency artifact (`.rlib`, `.rmeta`, `.dylib`, or `.so`)
+/// in a pinned [`RustDepKit`], bound by its flat filename and exact BLAKE3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustKitFile {
+    /// Flat filename inside the staged `<scratch>/deps` directory.
+    pub file_name: String,
+    /// Host path to read bytes from when staging; never hashed into the digest.
+    pub path: PathBuf,
+    /// Exact BLAKE3 digest of the file's bytes, verified before `rustc` runs.
+    pub blake3: [u8; 32],
+}
+
+/// Content-pinned dependency kit supplied to a Rust guest faculty build.
+///
+/// Every direct `--extern <name>=<file_name>` and every transitive artifact
+/// exposed via `-L dependency=<scratch>/deps` is hashed into
+/// [`build_input_resource`] and verified byte-for-byte into `<scratch>/deps`
+/// before `rustc` runs, isolating the guest from ambient files on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustDepKit {
+    /// Direct `--extern` bindings: Rust crate name -> `file_name` in `files`.
+    pub direct: BTreeMap<String, String>,
+    /// Complete set of staged artifacts (direct + transitive + proc-macros).
+    pub files: Vec<RustKitFile>,
+}
+
+impl RustDepKit {
+    /// Canonical BLAKE3 digest binding every direct extern binding and every
+    /// staged file's filename and content hash (independent of `files` order
+    /// and host paths).
+    pub fn digest(&self) -> Result<[u8; 32], RustFacultyError> {
+        validate_dep_kit(self)?;
+        let mut h = blake3::Hasher::new();
+        h.update(DEP_KIT_DOMAIN);
+        for (crate_name, file_name) in &self.direct {
+            h.update(b"D\0");
+            h.update(crate_name.as_bytes());
+            h.update(b"\0");
+            h.update(file_name.as_bytes());
+            h.update(b"\0");
+        }
+        let mut sorted: Vec<&RustKitFile> = self.files.iter().collect();
+        sorted.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+        for kf in sorted {
+            h.update(b"A\0");
+            h.update(kf.file_name.as_bytes());
+            h.update(b"\0");
+            h.update(&kf.blake3);
+        }
+        Ok(*h.finalize().as_bytes())
+    }
+
+    /// Parse `cargo build --release --locked --message-format=json` stdout
+    /// into a content-pinned kit, excluding `exclude_crate` (and build-script
+    /// host libraries) and hashing every selected artifact file on disk.
+    pub fn from_cargo_json(
+        messages: &str,
+        exclude_crate: &str,
+        direct_crates: &[&str],
+    ) -> Result<Self, RustFacultyError> {
+        let exclude = exclude_crate.replace('-', "_");
+        let wanted: BTreeSet<String> = direct_crates.iter().map(|c| c.replace('-', "_")).collect();
+        if wanted.is_empty() {
+            return Err(RustFacultyError::InvalidSpec(
+                "dep kit requires at least one direct crate".into(),
+            ));
+        }
+
+        let mut files_by_name: BTreeMap<String, RustKitFile> = BTreeMap::new();
+        let mut direct: BTreeMap<String, String> = BTreeMap::new();
+
+        for line in messages.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                continue;
+            }
+            let msg: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+                RustFacultyError::InvalidSpec(format!("invalid cargo json message: {e}"))
+            })?;
+            if msg.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+                continue;
+            }
+            let Some(target) = msg.get("target") else {
+                continue;
+            };
+            let crate_name = target
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace('-', "_");
+            if crate_name.is_empty() || crate_name == exclude {
+                continue;
+            }
+            let kinds: Vec<&str> = target
+                .get("kind")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let is_proc_macro = kinds.iter().any(|&k| k == "proc-macro");
+            let is_lib = kinds.iter().any(|&k| k == "lib" || k == "rlib");
+            if !is_proc_macro && !is_lib {
+                continue;
+            }
+            // Skip build-script-only host dependencies (compiled at opt-level 0).
+            let opt_level = msg
+                .get("profile")
+                .and_then(|p| p.get("opt_level"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("0");
+            if !is_proc_macro && opt_level == "0" {
+                continue;
+            }
+
+            let Some(filenames) = msg.get("filenames").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for path_str in filenames.iter().filter_map(|v| v.as_str()) {
+                if !(path_str.ends_with(".rlib")
+                    || path_str.ends_with(".dylib")
+                    || path_str.ends_with(".so"))
+                {
+                    continue;
+                }
+                let path = PathBuf::from(path_str);
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| {
+                        RustFacultyError::InvalidSpec(format!(
+                            "non-UTF-8 kit artifact filename: {}",
+                            path.display()
+                        ))
+                    })?
+                    .to_owned();
+                let bytes = fs::read(&path).map_err(|e| RustFacultyError::KitRead {
+                    file_name: file_name.clone(),
+                    detail: e.to_string(),
+                })?;
+                let blake3 = *blake3::hash(&bytes).as_bytes();
+                if let Some(existing) = files_by_name.get(&file_name) {
+                    if existing.blake3 != blake3 {
+                        return Err(RustFacultyError::InvalidSpec(format!(
+                            "conflicting kit artifacts named {file_name:?}"
+                        )));
+                    }
+                } else {
+                    files_by_name.insert(
+                        file_name.clone(),
+                        RustKitFile {
+                            file_name: file_name.clone(),
+                            path,
+                            blake3,
+                        },
+                    );
+                }
+
+                let usable_direct = if is_proc_macro {
+                    file_name.ends_with(".dylib") || file_name.ends_with(".so")
+                } else {
+                    file_name.ends_with(".rlib")
+                };
+                if usable_direct && wanted.contains(&crate_name) {
+                    if let Some(prev) = direct.get(&crate_name) {
+                        if prev != &file_name {
+                            return Err(RustFacultyError::InvalidSpec(format!(
+                                "ambiguous direct crate {crate_name:?}: {prev:?} vs {file_name:?}"
+                            )));
+                        }
+                    } else {
+                        direct.insert(crate_name.clone(), file_name);
+                    }
+                }
+            }
+        }
+
+        for req in &wanted {
+            if !direct.contains_key(req) {
+                return Err(RustFacultyError::InvalidSpec(format!(
+                    "requested direct crate {req:?} not found in cargo build output"
+                )));
+            }
+        }
+
+        let kit = Self {
+            direct,
+            files: files_by_name.into_values().collect(),
+        };
+        validate_dep_kit(&kit)?;
+        Ok(kit)
+    }
+
+    /// Build `package` in `manifest_dir` with Cargo (`--release --locked`) into
+    /// `target_dir` and assemble a pinned [`RustDepKit`] from its dependency
+    /// closure (excluding `package` itself).
+    pub fn from_cargo_build(
+        manifest_dir: &Path,
+        package: &str,
+        direct_crates: &[&str],
+        target_dir: &Path,
+    ) -> Result<Self, RustFacultyError> {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let out = Command::new(cargo)
+            .args([
+                "build",
+                "--release",
+                "--locked",
+                "-p",
+                package,
+                "--message-format=json",
+            ])
+            .arg("--target-dir")
+            .arg(target_dir)
+            .current_dir(manifest_dir)
+            .env_remove("CARGO_TARGET_DIR")
+            .output()?;
+        if !out.status.success() {
+            let diagnostics = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            )
+            .trim()
+            .to_owned();
+            return Err(RustFacultyError::RustcFailed { diagnostics });
+        }
+        let stdout = String::from_utf8(out.stdout).map_err(|_| {
+            RustFacultyError::InvalidSpec("cargo --message-format=json printed non-UTF-8".into())
+        })?;
+        Self::from_cargo_json(&stdout, package, direct_crates)
+    }
+}
+
 /// Canonical specification of a Rust guest faculty build from content-addressed
 /// source blobs. `crate_root` must be one of `files`.
 #[derive(Debug, Clone)]
@@ -143,6 +393,8 @@ pub struct RustBuildSpec<'a> {
     pub crate_root: &'a str,
     pub files: Vec<RustSourceFile<'a>>,
     pub exports: Vec<LeanExportSpec>,
+    /// Optional content-pinned dependency kit (`-L dependency=...` + `--extern`).
+    pub kit: Option<&'a RustDepKit>,
 }
 
 /// Discovered host Rust toolchain used to compile guest faculties.
@@ -303,6 +555,74 @@ fn validate_c_identifier(sym: &str) -> Result<(), RustFacultyError> {
     Ok(())
 }
 
+fn validate_kit_file_name(name: &str) -> Result<(), RustFacultyError> {
+    let bad = |why: &str| {
+        Err(RustFacultyError::InvalidSpec(format!(
+            "invalid kit filename {name:?}: {why}"
+        )))
+    };
+    if name.is_empty() {
+        return bad("empty");
+    }
+    if name.contains('\0') || name.contains('/') || name.contains('\\') {
+        return bad("must be a flat filename");
+    }
+    if name == "." || name == ".." {
+        return bad("path traversal");
+    }
+    if !(name.ends_with(".rlib")
+        || name.ends_with(".rmeta")
+        || name.ends_with(".dylib")
+        || name.ends_with(".so"))
+    {
+        return bad("must end in .rlib, .rmeta, .dylib, or .so");
+    }
+    Ok(())
+}
+
+/// Validate a dependency kit. Never panics.
+pub fn validate_dep_kit(kit: &RustDepKit) -> Result<(), RustFacultyError> {
+    if kit.files.is_empty() {
+        return Err(RustFacultyError::InvalidSpec(
+            "dep kit must contain at least one artifact file".into(),
+        ));
+    }
+    if kit.files.len() > MAX_KIT_FILES {
+        return Err(RustFacultyError::InvalidSpec(format!(
+            "dep kit has {} files (max {MAX_KIT_FILES})",
+            kit.files.len()
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for kf in &kit.files {
+        validate_kit_file_name(&kf.file_name)?;
+        if !seen.insert(kf.file_name.as_str()) {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "duplicate kit filename {:?}",
+                kf.file_name
+            )));
+        }
+    }
+    if kit.direct.is_empty() {
+        return Err(RustFacultyError::InvalidSpec(
+            "dep kit must declare at least one direct --extern crate".into(),
+        ));
+    }
+    for (crate_name, file_name) in &kit.direct {
+        if !is_rust_identifier(crate_name) {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "invalid direct crate name {crate_name:?}"
+            )));
+        }
+        if !seen.contains(file_name.as_str()) {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "direct crate {crate_name:?} names {file_name:?}, which is not in kit.files"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate a build spec. Never panics.
 pub fn validate_build_spec(spec: &RustBuildSpec<'_>) -> Result<(), RustFacultyError> {
     if spec.files.is_empty() {
@@ -353,6 +673,9 @@ pub fn validate_build_spec(spec: &RustBuildSpec<'_>) -> Result<(), RustFacultyEr
             )));
         }
     }
+    if let Some(kit) = spec.kit {
+        validate_dep_kit(kit)?;
+    }
     Ok(())
 }
 
@@ -390,6 +713,11 @@ pub fn build_input_resource(
         h.update(b"\0");
         h.update(export_kind_tag(e.kind));
         h.update(b"\0");
+    }
+    if let Some(kit) = spec.kit {
+        let kit_digest = kit.digest()?;
+        h.update(b"K\0");
+        h.update(&kit_digest);
     }
     Ok(CapabilityResource::new(*h.finalize().as_bytes()))
 }
@@ -520,12 +848,48 @@ pub fn compile_verified_sources(
     let mut remap = std::ffi::OsString::from(scratch.as_os_str());
     remap.push(format!("={REMAP_TARGET}"));
 
-    let out = Command::new(&toolchain.rustc_bin)
-        .current_dir(&scratch)
+    let mut cmd = Command::new(&toolchain.rustc_bin);
+    cmd.current_dir(&scratch)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTC_WRAPPER")
-        .args(RUSTC_FIXED_ARGS)
+        .args(RUSTC_FIXED_ARGS);
+
+    let mut staged_kit_paths: HashSet<PathBuf> = HashSet::new();
+    if let Some(kit) = spec.kit {
+        let deps_dir = scratch.join("deps");
+        fs::create_dir(&deps_dir)?;
+        for kf in &kit.files {
+            let bytes = fs::read(&kf.path).map_err(|e| RustFacultyError::KitRead {
+                file_name: kf.file_name.clone(),
+                detail: e.to_string(),
+            })?;
+            if *blake3::hash(&bytes).as_bytes() != kf.blake3 {
+                return Err(RustFacultyError::KitDigestMismatch {
+                    file_name: kf.file_name.clone(),
+                });
+            }
+            let dest = deps_dir.join(&kf.file_name);
+            fs::write(&dest, &bytes)?;
+            #[cfg(unix)]
+            if kf.file_name.ends_with(".dylib") || kf.file_name.ends_with(".so") {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+            }
+            staged_kit_paths.insert(dest);
+        }
+        let mut dep_arg = std::ffi::OsString::from("dependency=");
+        dep_arg.push(deps_dir.as_os_str());
+        cmd.arg("-L").arg(&dep_arg);
+        for (crate_name, file_name) in &kit.direct {
+            let mut ext_arg = std::ffi::OsString::from(crate_name);
+            ext_arg.push("=");
+            ext_arg.push(deps_dir.join(file_name).as_os_str());
+            cmd.arg("--extern").arg(&ext_arg);
+        }
+    }
+
+    let out = cmd
         .arg("--remap-path-prefix")
         .arg(&remap)
         .arg("--out-dir")
@@ -545,9 +909,9 @@ pub fn compile_verified_sources(
 
     // The digest must describe everything the build read. rustc's dep-info
     // lists every file it opened (include_str!, #[path], mod files) and every
-    // env! / option_env! lookup; anything outside the spec is refused.
+    // env! / option_env! lookup; anything outside the spec (and staged kit) is refused.
     let dep_info = fs::read_to_string(out_dir.join(format!("{RUST_FACULTY_CRATE_NAME}.d")))?;
-    check_dep_info(&dep_info, &src_dir, spec)?;
+    check_dep_info(&dep_info, &src_dir, spec, &staged_kit_paths)?;
 
     let bytes = fs::read(out_dir.join(artifact_file_name()))?;
     let artifact_blake3 = *blake3::hash(&bytes).as_bytes();
@@ -565,9 +929,10 @@ fn check_dep_info(
     dep_info: &str,
     src_dir: &Path,
     spec: &RustBuildSpec<'_>,
+    staged_kit_paths: &HashSet<PathBuf>,
 ) -> Result<(), RustFacultyError> {
-    let allowed: std::collections::HashSet<PathBuf> =
-        spec.files.iter().map(|f| src_dir.join(f.path)).collect();
+    let mut allowed: HashSet<PathBuf> = spec.files.iter().map(|f| src_dir.join(f.path)).collect();
+    allowed.extend(staged_kit_paths.iter().cloned());
     for line in dep_info.lines() {
         if let Some(env) = line.strip_prefix("# env-dep:") {
             let name = env.split('=').next().unwrap_or(env);
@@ -667,6 +1032,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
                 .map(|(path, blob_handle)| RustSourceFile { path, blob_handle })
                 .collect(),
             exports: exports.iter().map(|s| LeanExportSpec::bytes(*s)).collect(),
+            kit: None,
         }
     }
 
@@ -1061,6 +1427,383 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
         .expect("granted compile must succeed");
         assert_eq!(art.build_inputs, inputs);
         assert_eq!(art.artifact_resource, artifact_resource(inputs, &art.bytes));
+        drop(reader);
+        pile.close().unwrap();
+    }
+
+    #[test]
+    fn dep_kit_validation_rejects_bad_filenames_duplicates_and_dangling_direct() {
+        let valid_file = RustKitFile {
+            file_name: "libfoo-1234.rlib".into(),
+            path: PathBuf::from("/tmp/libfoo-1234.rlib"),
+            blake3: [1; 32],
+        };
+        let ok = RustDepKit {
+            direct: BTreeMap::from([("foo".into(), "libfoo-1234.rlib".into())]),
+            files: vec![valid_file.clone()],
+        };
+        assert!(validate_dep_kit(&ok).is_ok());
+
+        for bad in [
+            "",
+            "../libfoo.rlib",
+            "sub/libfoo.rlib",
+            "a\\libfoo.rlib",
+            "libfoo.txt",
+            "libfoo\0.rlib",
+            ".",
+            "..",
+        ] {
+            let kit = RustDepKit {
+                direct: BTreeMap::from([("foo".into(), bad.into())]),
+                files: vec![RustKitFile {
+                    file_name: bad.into(),
+                    path: PathBuf::from("/tmp/x"),
+                    blake3: [1; 32],
+                }],
+            };
+            assert!(
+                matches!(
+                    validate_dep_kit(&kit),
+                    Err(RustFacultyError::InvalidSpec(_))
+                ),
+                "bad kit filename {bad:?} must be rejected"
+            );
+        }
+
+        let dup = RustDepKit {
+            direct: BTreeMap::from([("foo".into(), "libfoo-1234.rlib".into())]),
+            files: vec![valid_file.clone(), valid_file.clone()],
+        };
+        assert!(matches!(
+            validate_dep_kit(&dup),
+            Err(RustFacultyError::InvalidSpec(_))
+        ));
+
+        let dangling = RustDepKit {
+            direct: BTreeMap::from([("foo".into(), "libmissing.rlib".into())]),
+            files: vec![valid_file.clone()],
+        };
+        assert!(matches!(
+            validate_dep_kit(&dangling),
+            Err(RustFacultyError::InvalidSpec(_))
+        ));
+
+        let empty_direct = RustDepKit {
+            direct: BTreeMap::new(),
+            files: vec![valid_file.clone()],
+        };
+        assert!(matches!(
+            validate_dep_kit(&empty_direct),
+            Err(RustFacultyError::InvalidSpec(_))
+        ));
+
+        let bad_crate = RustDepKit {
+            direct: BTreeMap::from([("bad-crate".into(), "libfoo-1234.rlib".into())]),
+            files: vec![valid_file],
+        };
+        assert!(matches!(
+            validate_dep_kit(&bad_crate),
+            Err(RustFacultyError::InvalidSpec(_))
+        ));
+    }
+
+    #[test]
+    fn dep_kit_digest_binds_every_direct_and_file_independently_of_order() {
+        let f_a = RustKitFile {
+            file_name: "liba-1.rlib".into(),
+            path: PathBuf::from("/host-one/liba-1.rlib"),
+            blake3: [10; 32],
+        };
+        let f_b = RustKitFile {
+            file_name: "libb-2.rlib".into(),
+            path: PathBuf::from("/host-one/libb-2.rlib"),
+            blake3: [20; 32],
+        };
+        let kit1 = RustDepKit {
+            direct: BTreeMap::from([("a".into(), "liba-1.rlib".into())]),
+            files: vec![f_a.clone(), f_b.clone()],
+        };
+        // Reversed file order and different host paths must yield the exact same digest.
+        let kit1_reordered = RustDepKit {
+            direct: BTreeMap::from([("a".into(), "liba-1.rlib".into())]),
+            files: vec![
+                RustKitFile {
+                    path: PathBuf::from("/host-two/libb-2.rlib"),
+                    ..f_b.clone()
+                },
+                RustKitFile {
+                    path: PathBuf::from("/host-two/liba-1.rlib"),
+                    ..f_a.clone()
+                },
+            ],
+        };
+        assert_eq!(kit1.digest().unwrap(), kit1_reordered.digest().unwrap());
+
+        // Changing a transitive file's hash changes both kit.digest() and build_input_resource.
+        let kit_diff_hash = RustDepKit {
+            direct: kit1.direct.clone(),
+            files: vec![
+                f_a.clone(),
+                RustKitFile {
+                    blake3: [21; 32],
+                    ..f_b.clone()
+                },
+            ],
+        };
+        assert_ne!(kit1.digest().unwrap(), kit_diff_hash.digest().unwrap());
+
+        // Changing direct bindings changes kit.digest().
+        let kit_diff_direct = RustDepKit {
+            direct: BTreeMap::from([
+                ("a".into(), "liba-1.rlib".into()),
+                ("b".into(), "libb-2.rlib".into()),
+            ]),
+            files: vec![f_a, f_b],
+        };
+        assert_ne!(kit1.digest().unwrap(), kit_diff_direct.digest().unwrap());
+
+        let mut spec_none = two_file_spec();
+        let mut spec_kit1 = two_file_spec();
+        spec_kit1.kit = Some(&kit1);
+        let mut spec_kit2 = two_file_spec();
+        spec_kit2.kit = Some(&kit_diff_hash);
+        spec_none.kit = None;
+        let r_none = build_input_resource("v1", "t1", &spec_none).unwrap();
+        let r_kit1 = build_input_resource("v1", "t1", &spec_kit1).unwrap();
+        let r_kit2 = build_input_resource("v1", "t1", &spec_kit2).unwrap();
+        assert_ne!(r_none, r_kit1);
+        assert_ne!(r_kit1, r_kit2);
+    }
+
+    #[test]
+    fn dep_kit_from_cargo_json_filters_build_scripts_and_resolves_direct_crates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p_host = tmp.path().join("libcc-host.rlib");
+        let p_dep = tmp.path().join("libhelper-aaa.rlib");
+        let p_macro = tmp.path().join("libmac-bbb.dylib");
+        let p_self = tmp.path().join("libguest_pkg.dylib");
+        fs::write(&p_host, b"host-build-script-dep").unwrap();
+        fs::write(&p_dep, b"target-rlib-bytes").unwrap();
+        fs::write(&p_macro, b"proc-macro-bytes").unwrap();
+        fs::write(&p_self, b"self-cdylib-bytes").unwrap();
+
+        let json_lines = [
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "cc", "kind": ["lib"]},
+                "profile": {"opt_level": "0"},
+                "filenames": [p_host],
+            })
+            .to_string(),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "helper-crate", "kind": ["lib"]},
+                "profile": {"opt_level": "3"},
+                "filenames": [p_dep, tmp.path().join("libhelper-aaa.rmeta")],
+            })
+            .to_string(),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "mac", "kind": ["proc-macro"]},
+                "profile": {"opt_level": "0"},
+                "filenames": [p_macro],
+            })
+            .to_string(),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "guest_pkg", "kind": ["cdylib"]},
+                "profile": {"opt_level": "3"},
+                "filenames": [p_self],
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let kit = RustDepKit::from_cargo_json(&json_lines, "guest-pkg", &["helper-crate"]).unwrap();
+        let names: BTreeSet<&str> = kit.files.iter().map(|f| f.file_name.as_str()).collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["libhelper-aaa.rlib", "libmac-bbb.dylib"])
+        );
+        assert_eq!(
+            kit.direct,
+            BTreeMap::from([("helper_crate".into(), "libhelper-aaa.rlib".into())])
+        );
+        let helper = kit
+            .files
+            .iter()
+            .find(|f| f.file_name == "libhelper-aaa.rlib")
+            .unwrap();
+        assert_eq!(
+            helper.blake3,
+            *blake3::hash(b"target-rlib-bytes").as_bytes()
+        );
+    }
+
+    #[test]
+    fn compile_with_dep_kit_is_deterministic_refuses_tampered_kit_and_rebinds_capability() {
+        let Some(tc) = toolchain_or_skip("compile_with_dep_kit") else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        // Build a tiny standalone rlib dependency directly with rustc (no Cargo).
+        let dep_src = tmp.path().join("kit_math.rs");
+        let dep_out = tmp.path().join("kit_out");
+        fs::create_dir(&dep_out).unwrap();
+        fs::write(
+            &dep_src,
+            "pub fn scale(x: u32) -> u32 { x.wrapping_mul(7).wrapping_add(3) }\n",
+        )
+        .unwrap();
+        let built = Command::new(&tc.rustc_bin)
+            .args([
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "kit_math",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "metadata=kit-v1",
+                "--out-dir",
+            ])
+            .arg(&dep_out)
+            .arg(&dep_src)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "rlib build failed: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let rlib_path = dep_out.join("libkit_math.rlib");
+        let rlib_bytes = fs::read(&rlib_path).unwrap();
+        let rlib_hash = *blake3::hash(&rlib_bytes).as_bytes();
+
+        let kit = RustDepKit {
+            direct: BTreeMap::from([("kit_math".into(), "libkit_math.rlib".into())]),
+            files: vec![RustKitFile {
+                file_name: "libkit_math.rlib".into(),
+                path: rlib_path.clone(),
+                blake3: rlib_hash,
+            }],
+        };
+
+        let guest_src = r#"#[no_mangle]
+pub extern "C" fn erlkonig_faculty_abi_version() -> u32 { 2 }
+#[no_mangle]
+pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
+"#;
+        let spec = RustBuildSpec {
+            crate_root: "lib.rs",
+            files: vec![RustSourceFile {
+                path: "lib.rs",
+                blob_handle: source_handle(guest_src),
+            }],
+            exports: vec![
+                LeanExportSpec::bytes("erlkonig_faculty_abi_version"),
+                LeanExportSpec::bytes("erlkonig_kit_scale"),
+            ],
+            kit: Some(&kit),
+        };
+        let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+
+        // 1. Two independent scratch builds produce byte-identical artifacts and call through the kit.
+        let sources = vec![("lib.rs", guest_src.to_owned())];
+        let a1 = compile_verified_sources(&tc, inputs, &spec, &sources, &tmp.path().join("run1"))
+            .expect("kit compile 1");
+        let a2 = compile_verified_sources(&tc, inputs, &spec, &sources, &tmp.path().join("run2"))
+            .expect("kit compile 2");
+        assert_eq!(
+            a1.bytes, a2.bytes,
+            "kit-backed builds must be byte-identical"
+        );
+
+        let lib_path = tmp.path().join("run1/out").join(artifact_file_name());
+        let c_path = CString::new(lib_path.to_str().unwrap()).unwrap();
+        unsafe {
+            let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            assert!(!handle.is_null(), "dlopen failed");
+            let sym = libc::dlsym(handle, c"erlkonig_kit_scale".as_ptr());
+            assert!(!sym.is_null(), "missing erlkonig_kit_scale");
+            let scale: extern "C" fn(u32) -> u32 = std::mem::transmute(sym);
+            assert_eq!(scale(6), 45);
+        }
+
+        // 2. Flipping 1 byte of the kit file on disk is refused BEFORE rustc runs.
+        let mut tampered = rlib_bytes.clone();
+        tampered[0] ^= 0xff;
+        fs::write(&rlib_path, &tampered).unwrap();
+        let err = compile_verified_sources(
+            &tc,
+            inputs,
+            &spec,
+            &sources,
+            &tmp.path().join("run_tampered"),
+        )
+        .expect_err("tampered kit file must be refused");
+        assert!(
+            matches!(err, RustFacultyError::KitDigestMismatch { ref file_name } if file_name == "libkit_math.rlib"),
+            "expected KitDigestMismatch, got {err}"
+        );
+        assert!(
+            !tmp.path()
+                .join("run_tampered/out")
+                .join(artifact_file_name())
+                .exists(),
+            "rustc must not run after kit mismatch"
+        );
+
+        // 3. A compile grant issued for kit v1 does not authorize a spec with a modified kit digest.
+        let pile_path = tmp.path().join("kit_cap.pile");
+        fs::File::create(&pile_path).unwrap();
+        let k_root = key(31);
+        let k_builder = key(32);
+        {
+            let mut pile = PileFile::open(&pile_path).unwrap();
+            let _: Inline<Handle<UTF8String>> = pile.put(guest_src.to_owned()).unwrap();
+            let cap = put_cap(&mut pile, &[ACTION_FACULTY_COMPILE]);
+            pile.insert_proof(CapabilityProof::new(
+                inputs,
+                &k_root,
+                cap,
+                k_builder.verifying_key(),
+            ))
+            .unwrap();
+            pile.flush().unwrap();
+            pile.close().unwrap();
+        }
+        let kit_v2 = RustDepKit {
+            direct: kit.direct.clone(),
+            files: vec![RustKitFile {
+                file_name: "libkit_math.rlib".into(),
+                path: rlib_path,
+                blake3: *blake3::hash(&tampered).as_bytes(),
+            }],
+        };
+        let spec_v2 = RustBuildSpec {
+            kit: Some(&kit_v2),
+            ..spec
+        };
+        let mut pile = PileFile::open(&pile_path).unwrap();
+        pile.refresh().unwrap();
+        let reader = pile.snapshot_replayed();
+        let denied = compile_authorized(
+            &reader,
+            &tc,
+            &[k_root.verifying_key()],
+            k_builder.verifying_key(),
+            NonZeroUsize::new(1).unwrap(),
+            &spec_v2,
+            &tmp.path().join("run_v2_denied"),
+        );
+        assert!(matches!(
+            denied,
+            Err(RustFacultyError::CompileRefused(QuorumOutcome::Unmet))
+        ));
         drop(reader);
         pile.close().unwrap();
     }
