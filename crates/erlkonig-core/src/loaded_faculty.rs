@@ -1434,16 +1434,15 @@ impl WorkspaceFacultyRuntime {
         })
     }
 
-    /// Whether a target-matching artifact may load as published: only when the
-    /// compiler that would rebuild its source bundle is the one that built it.
-    /// Only a Rust bundle asks rustc; anything else is compared against Lean as
-    /// before, and a bundle that is neither Lean nor Rust is refused by name in
-    /// [`Self::load_from_source_bundle`].
+    /// Whether a target-matching artifact may load as published.
     ///
-    /// A Rust guest is a plain native library and needs no rustc to run, so a
-    /// host without rustc loads the published artifact (its digest is still
-    /// checked): nothing here could rebuild it anyway. A Lean guest links
-    /// `libleanshared`, so a host without Lean can't run it either way.
+    /// A Rust guest is a self-contained native library (static std, C ABI): it
+    /// needs no rustc to run, and a different local rustc is no reason to
+    /// rebuild it, so it always loads as published (its digest is still
+    /// checked) and rustc is never asked. A Lean guest links `libleanshared`,
+    /// so it only loads as published when the local Lean is the one that built
+    /// it. A bundle that is neither Lean nor Rust is compared against Lean as
+    /// before and refused by name in [`Self::load_from_source_bundle`].
     fn precompiled_toolchain_matches(
         &self,
         revision: &FacultyToolRevision,
@@ -1458,8 +1457,7 @@ impl WorkspaceFacultyRuntime {
             .as_ref()
             .starts_with(crate::rust_faculty::SOURCE_BUNDLE_MAGIC)
         {
-            self.discover_rust_toolchain()
-                .map_or(true, |tc| tc.version == artifact_toolchain)
+            true
         } else {
             self.discover_toolchain()
                 .is_ok_and(|tc| tc.version == artifact_toolchain)

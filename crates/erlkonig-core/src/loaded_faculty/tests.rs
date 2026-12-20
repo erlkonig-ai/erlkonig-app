@@ -3027,11 +3027,11 @@ fn foreign_target_rust_revision_rebuilds_from_its_source_bundle_and_answers_like
     );
 }
 
-/// A Rust revision with a source bundle asks rustc, never Lean, whether its
-/// precompiled artifact was built by this host's compiler, both when it was
-/// (the artifact loads) and when it was not (the bundle is rebuilt).
+/// A target-matching Rust revision with a source bundle loads its published
+/// artifact whatever rustc version it was labelled with: a Rust guest needs no
+/// rustc to run, so neither rustc nor Lean is asked and nothing is rebuilt.
 #[test]
-fn rust_revision_with_source_bundle_compares_toolchains_without_discovering_lean() {
+fn target_matching_rust_revision_loads_as_published_without_asking_any_compiler() {
     let f = Fixture::new();
     let k_root = SigningKey::from_bytes(&[97; 32]);
     let scratch = f._dir.path().join("rust-ersb-same-target");
@@ -3099,10 +3099,17 @@ fn rust_revision_with_source_bundle_compares_toolchains_without_discovering_lean
     );
 
     select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(other_rustc), &[sel]).unwrap();
-    let rebuilt = rpc_call(&mut server, 3, "rust_hello", args);
-    assert_eq!(call_text(&rebuilt), "rust-hello v1: Ada", "{rebuilt}");
-    assert_eq!(runtime.loaded_modules.lock().unwrap().len(), 1);
+    let other = rpc_call(&mut server, 3, "rust_hello", args);
+    assert_eq!(call_text(&other), "rust-hello v1: Ada", "{other}");
+    assert!(
+        runtime.loaded_modules.lock().unwrap().is_empty(),
+        "another rustc label is no reason to rebuild a Rust artifact"
+    );
     assert!(runtime.toolchain.lock().unwrap().is_none());
+    assert!(
+        runtime.rust_toolchain.lock().unwrap().is_none(),
+        "loading a target-matching Rust artifact must not ask rustc"
+    );
 }
 
 /// A Rust bundle naming a kit this host has not registered (by digest, even
