@@ -1434,25 +1434,35 @@ impl WorkspaceFacultyRuntime {
         })
     }
 
-    /// Version of the compiler that would rebuild this revision's source
-    /// bundle, so a precompiled artifact is only used when it was built by the
-    /// same one. Only a Rust bundle asks rustc; anything else is compared
-    /// against Lean as before, and a bundle that is neither Lean nor Rust is
-    /// refused by name in [`Self::load_from_source_bundle`].
-    fn source_bundle_toolchain_version(
+    /// Whether a target-matching artifact may load as published: only when the
+    /// compiler that would rebuild its source bundle is the one that built it.
+    /// Only a Rust bundle asks rustc; anything else is compared against Lean as
+    /// before, and a bundle that is neither Lean nor Rust is refused by name in
+    /// [`Self::load_from_source_bundle`].
+    ///
+    /// A Rust guest is a plain native library and needs no rustc to run, so a
+    /// host without rustc loads the published artifact (its digest is still
+    /// checked): nothing here could rebuild it anyway. A Lean guest links
+    /// `libleanshared`, so a host without Lean can't run it either way.
+    fn precompiled_toolchain_matches(
         &self,
         revision: &FacultyToolRevision,
         storage: &Storage,
         bundle_raw: [u8; 32],
-    ) -> Result<String> {
-        let bundle_bytes = self.read_source_bundle(revision, storage, bundle_raw)?;
+        artifact_toolchain: &str,
+    ) -> bool {
+        let Ok(bundle_bytes) = self.read_source_bundle(revision, storage, bundle_raw) else {
+            return false;
+        };
         if bundle_bytes
             .as_ref()
             .starts_with(crate::rust_faculty::SOURCE_BUNDLE_MAGIC)
         {
-            Ok(self.discover_rust_toolchain()?.version)
+            self.discover_rust_toolchain()
+                .map_or(true, |tc| tc.version == artifact_toolchain)
         } else {
-            Ok(self.discover_toolchain()?.version)
+            self.discover_toolchain()
+                .is_ok_and(|tc| tc.version == artifact_toolchain)
         }
     }
 
@@ -1634,9 +1644,9 @@ impl LoadedFacultyRuntime for WorkspaceFacultyRuntime {
                 revision.artifact_toolchain.as_deref(),
                 revision.source_bundle_blob,
             ) {
-                (Some(art_tc), Some(bundle_raw)) => self
-                    .source_bundle_toolchain_version(revision, storage, bundle_raw)
-                    .is_ok_and(|version| version == art_tc),
+                (Some(art_tc), Some(bundle_raw)) => {
+                    self.precompiled_toolchain_matches(revision, storage, bundle_raw, art_tc)
+                }
                 _ => true,
             };
 
