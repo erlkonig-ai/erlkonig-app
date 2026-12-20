@@ -574,7 +574,8 @@ impl Runtime {
                                         .trusted_faculty_collections()
                                 }),
                             )
-                            .with_local_cache_dir(lean_cache_dir),
+                            .with_local_cache_dir(lean_cache_dir)
+                            .with_rust_dep_kits(rust_dep_kits.clone()),
                         );
                         let mut dispatch = WorkspaceDispatch::with_shared_storage(
                             binding.clone(),

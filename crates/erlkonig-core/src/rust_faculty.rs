@@ -42,6 +42,9 @@ use crate::faculty_artifact::{
 
 const BUILD_INPUT_DOMAIN: &[u8] = b"rust-faculty-build-inputs-v1\0";
 const DEP_KIT_DOMAIN: &[u8] = b"rust-faculty-dep-kit-v1\0";
+/// Magic and version of an encoded [`OwnedRustSourceBundle`].
+pub const SOURCE_BUNDLE_MAGIC: &[u8; 5] = b"ERSB\x01";
+const LOCAL_CACHE_KEY_DOMAIN: &[u8] = b"erlkonig-rust-local-cache-v1\0";
 
 /// Rust edition every guest faculty is compiled with.
 pub const RUST_FACULTY_EDITION: &str = "2021";
@@ -395,6 +398,280 @@ pub struct RustBuildSpec<'a> {
     pub exports: Vec<FacultyExportSpec>,
     /// Optional content-pinned dependency kit (`-L dependency=...` + `--extern`).
     pub kit: Option<&'a RustDepKit>,
+}
+
+/// A dependency kit as a source bundle names it. A rebuilding host matches its
+/// registered kits by `digest` ([`RustDepKit::digest`]); `name` is the
+/// publisher's registration name, kept for messages only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustKitIdentity {
+    pub name: String,
+    pub digest: [u8; 32],
+}
+
+/// Owned entry of an [`OwnedRustSourceBundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedRustSourceFile {
+    pub path: String,
+    pub blob_handle: Inline<Handle<UTF8String>>,
+}
+
+/// Platform-independent Rust guest source bundle replicated in the pile, so a
+/// host with another target can rebuild the revision with its own rustc.
+///
+/// Canonical binary encoding (all integers little-endian):
+///
+/// ```text
+/// "ERSB\x01"
+/// crate_root:  u32 len, UTF-8 bytes
+/// file count:  u32, then per file: path (u32 len, UTF-8), 32-byte blob handle
+/// export count: u32, then per export: symbol (u32 len, UTF-8), kind u8
+///               (1 = utf8, 2 = bytes, 3 = host_bytes)
+/// kit:         u8 0 = none, or 1 then name (u32 len, UTF-8), 32-byte digest
+/// ```
+///
+/// Files keep the spec order, which is the order [`build_input_resource`]
+/// hashes them in. Nothing may follow the kit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedRustSourceBundle {
+    pub crate_root: String,
+    pub files: Vec<OwnedRustSourceFile>,
+    pub exports: Vec<FacultyExportSpec>,
+    pub kit: Option<RustKitIdentity>,
+}
+
+impl OwnedRustSourceBundle {
+    /// Bundle `spec`. `kit_name` is the host registration name of
+    /// `spec.kit`, and must be given exactly when the spec has a kit.
+    pub fn from_spec(
+        spec: &RustBuildSpec<'_>,
+        kit_name: Option<&str>,
+    ) -> Result<Self, RustFacultyError> {
+        validate_build_spec(spec)?;
+        let kit = match (spec.kit, kit_name) {
+            (None, None) => None,
+            (Some(kit), Some(name)) => {
+                validate_kit_name(name)?;
+                Some(RustKitIdentity {
+                    name: name.to_owned(),
+                    digest: kit.digest()?,
+                })
+            }
+            _ => {
+                return Err(RustFacultyError::InvalidSpec(
+                    "a kit name is given exactly when the spec has a kit".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            crate_root: spec.crate_root.to_owned(),
+            files: spec
+                .files
+                .iter()
+                .map(|f| OwnedRustSourceFile {
+                    path: f.path.to_owned(),
+                    blob_handle: f.blob_handle,
+                })
+                .collect(),
+            exports: spec.exports.clone(),
+            kit,
+        })
+    }
+
+    /// The build spec this bundle describes, linked against `kit`, which must
+    /// be the host kit whose digest the bundle names (or `None` when it names
+    /// none).
+    pub fn as_spec<'a>(
+        &'a self,
+        kit: Option<&'a RustDepKit>,
+    ) -> Result<RustBuildSpec<'a>, RustFacultyError> {
+        match (&self.kit, kit) {
+            (None, None) => {}
+            (Some(wanted), Some(kit)) if kit.digest()? == wanted.digest => {}
+            (Some(wanted), _) => {
+                return Err(RustFacultyError::InvalidSpec(format!(
+                    "bundle needs Rust dependency kit {:?} with digest {}",
+                    wanted.name,
+                    hex::encode(wanted.digest)
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(RustFacultyError::InvalidSpec(
+                    "bundle names no Rust dependency kit".into(),
+                ));
+            }
+        }
+        Ok(RustBuildSpec {
+            kit,
+            ..self.as_spec_unlinked()
+        })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(SOURCE_BUNDLE_MAGIC);
+        push_str(&mut out, &self.crate_root);
+        out.extend_from_slice(&(self.files.len() as u32).to_le_bytes());
+        for f in &self.files {
+            push_str(&mut out, &f.path);
+            out.extend_from_slice(&f.blob_handle.raw);
+        }
+        out.extend_from_slice(&(self.exports.len() as u32).to_le_bytes());
+        for e in &self.exports {
+            push_str(&mut out, &e.symbol);
+            out.push(match e.kind {
+                FacultyExportKind::Utf8 => 1,
+                FacultyExportKind::Bytes => 2,
+                FacultyExportKind::HostBytes => 3,
+            });
+        }
+        match &self.kit {
+            None => out.push(0),
+            Some(kit) => {
+                out.push(1);
+                push_str(&mut out, &kit.name);
+                out.extend_from_slice(&kit.digest);
+            }
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RustFacultyError> {
+        let bad = |msg: String| RustFacultyError::InvalidSpec(msg);
+        let mut pos = 0usize;
+        let take = |pos: &mut usize, n: usize| -> Result<&[u8], RustFacultyError> {
+            let end = pos
+                .checked_add(n)
+                .filter(|end| *end <= bytes.len())
+                .ok_or_else(|| bad("truncated Rust source bundle".into()))?;
+            let slice = &bytes[*pos..end];
+            *pos = end;
+            Ok(slice)
+        };
+        let take_u32 = |pos: &mut usize| -> Result<usize, RustFacultyError> {
+            let raw = take(pos, 4)?;
+            Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize)
+        };
+        let take_str = |pos: &mut usize| -> Result<String, RustFacultyError> {
+            let len = take_u32(pos)?;
+            std::str::from_utf8(take(pos, len)?)
+                .map(str::to_owned)
+                .map_err(|_| bad("invalid UTF-8 in Rust source bundle".into()))
+        };
+        let take_digest = |pos: &mut usize| -> Result<[u8; 32], RustFacultyError> {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(take(pos, 32)?);
+            Ok(arr)
+        };
+
+        if take(&mut pos, SOURCE_BUNDLE_MAGIC.len())? != SOURCE_BUNDLE_MAGIC {
+            return Err(bad(
+                "not a Rust source bundle (magic is not ERSB\\x01)".into()
+            ));
+        }
+        let crate_root = take_str(&mut pos)?;
+        let file_count = take_u32(&mut pos)?;
+        if file_count == 0 || file_count > MAX_FILES {
+            return Err(bad(format!(
+                "invalid Rust source bundle file count {file_count}"
+            )));
+        }
+        let mut files = Vec::with_capacity(file_count);
+        for _ in 0..file_count {
+            let path = take_str(&mut pos)?;
+            let blob_handle = Inline::new(take_digest(&mut pos)?);
+            files.push(OwnedRustSourceFile { path, blob_handle });
+        }
+        let export_count = take_u32(&mut pos)?;
+        if export_count == 0 || export_count > MAX_EXPORTS {
+            return Err(bad(format!(
+                "invalid Rust source bundle export count {export_count}"
+            )));
+        }
+        let mut exports = Vec::with_capacity(export_count);
+        for _ in 0..export_count {
+            let symbol = take_str(&mut pos)?;
+            let kind = match take(&mut pos, 1)?[0] {
+                1 => FacultyExportKind::Utf8,
+                2 => FacultyExportKind::Bytes,
+                3 => FacultyExportKind::HostBytes,
+                other => {
+                    return Err(bad(format!(
+                        "unknown Rust source bundle export kind {other}"
+                    )));
+                }
+            };
+            exports.push(FacultyExportSpec { symbol, kind });
+        }
+        let kit = match take(&mut pos, 1)?[0] {
+            0 => None,
+            1 => {
+                let name = take_str(&mut pos)?;
+                validate_kit_name(&name)?;
+                let digest = take_digest(&mut pos)?;
+                Some(RustKitIdentity { name, digest })
+            }
+            other => return Err(bad(format!("unknown Rust source bundle kit flag {other}"))),
+        };
+        if pos != bytes.len() {
+            return Err(bad("trailing bytes after Rust source bundle".into()));
+        }
+        let bundle = Self {
+            crate_root,
+            files,
+            exports,
+            kit,
+        };
+        // The kit is checked by digest when the bundle is linked (`as_spec`).
+        validate_build_spec(&bundle.as_spec_unlinked())?;
+        Ok(bundle)
+    }
+
+    fn as_spec_unlinked(&self) -> RustBuildSpec<'_> {
+        RustBuildSpec {
+            crate_root: &self.crate_root,
+            files: self
+                .files
+                .iter()
+                .map(|f| RustSourceFile {
+                    path: &f.path,
+                    blob_handle: f.blob_handle,
+                })
+                .collect(),
+            exports: self.exports.clone(),
+            kit: None,
+        }
+    }
+}
+
+fn validate_kit_name(name: &str) -> Result<(), RustFacultyError> {
+    if name.trim().is_empty() {
+        return Err(RustFacultyError::InvalidSpec(
+            "Rust dependency kit name must be non-empty".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Host-local cache key binding a Rust source bundle digest to this host's
+/// exact rustc version and target triple.
+pub fn local_cache_key(
+    source_bundle_digest: [u8; 32],
+    toolchain_version: &str,
+    target_triple: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(LOCAL_CACHE_KEY_DOMAIN);
+    hasher.update(&source_bundle_digest);
+    hasher.update(&(toolchain_version.len() as u64).to_le_bytes());
+    hasher.update(toolchain_version.as_bytes());
+    hasher.update(&(target_triple.len() as u64).to_le_bytes());
+    hasher.update(target_triple.as_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 /// Discovered host Rust toolchain used to compile guest faculties.
@@ -1429,6 +1706,110 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
         assert_eq!(art.artifact_resource, artifact_resource(inputs, &art.bytes));
         drop(reader);
         pile.close().unwrap();
+    }
+
+    fn fake_kit() -> RustDepKit {
+        RustDepKit {
+            direct: BTreeMap::from([("foo".into(), "libfoo-1.rlib".into())]),
+            files: vec![RustKitFile {
+                file_name: "libfoo-1.rlib".into(),
+                path: PathBuf::from("/nonexistent/libfoo-1.rlib"),
+                blake3: [7; 32],
+            }],
+        }
+    }
+
+    #[test]
+    fn source_bundle_round_trips_and_links_only_the_kit_it_names() {
+        let mut spec = spec_with("lib.rs", vec![("ops.rs", h(2)), ("lib.rs", h(1))], &["f"]);
+        spec.exports.push(FacultyExportSpec::host_bytes("g"));
+        spec.exports.push(FacultyExportSpec::utf8("u"));
+
+        let plain = OwnedRustSourceBundle::from_spec(&spec, None).unwrap();
+        let bytes = plain.encode();
+        assert_eq!(&bytes[..5], b"ERSB\x01");
+        let decoded = OwnedRustSourceBundle::decode(&bytes).unwrap();
+        assert_eq!(decoded, plain);
+        assert_eq!(decoded.encode(), bytes, "encoding is canonical");
+        assert_eq!(
+            build_input_resource("v", "t", &decoded.as_spec(None).unwrap()).unwrap(),
+            build_input_resource("v", "t", &spec).unwrap(),
+            "the decoded bundle rebuilds the same inputs, file order included"
+        );
+
+        let kit = fake_kit();
+        let mut kit_spec = spec.clone();
+        kit_spec.kit = Some(&kit);
+        let with_kit = OwnedRustSourceBundle::from_spec(&kit_spec, Some("guest-kit")).unwrap();
+        assert_eq!(
+            with_kit.kit,
+            Some(RustKitIdentity {
+                name: "guest-kit".into(),
+                digest: kit.digest().unwrap(),
+            })
+        );
+        let decoded = OwnedRustSourceBundle::decode(&with_kit.encode()).unwrap();
+        assert_eq!(decoded, with_kit);
+        assert_eq!(
+            build_input_resource("v", "t", &decoded.as_spec(Some(&kit)).unwrap()).unwrap(),
+            build_input_resource("v", "t", &kit_spec).unwrap()
+        );
+
+        // A kit is matched by digest, not by name.
+        let mut other_kit = fake_kit();
+        other_kit.files[0].blake3 = [8; 32];
+        let err = decoded.as_spec(Some(&other_kit)).unwrap_err().to_string();
+        assert!(err.contains("\"guest-kit\""), "{err}");
+        assert!(decoded.as_spec(None).is_err());
+        assert!(plain.as_spec(Some(&kit)).is_err());
+        assert!(OwnedRustSourceBundle::from_spec(&kit_spec, None).is_err());
+        assert!(OwnedRustSourceBundle::from_spec(&spec, Some("guest-kit")).is_err());
+    }
+
+    #[test]
+    fn source_bundle_decode_rejects_truncation_wrong_magic_and_malformed_fields() {
+        let kit = fake_kit();
+        let mut spec = spec_with("lib.rs", vec![("lib.rs", h(1))], &["f"]);
+        spec.kit = Some(&kit);
+        let bytes = OwnedRustSourceBundle::from_spec(&spec, Some("k"))
+            .unwrap()
+            .encode();
+        for len in 0..bytes.len() {
+            assert!(
+                OwnedRustSourceBundle::decode(&bytes[..len]).is_err(),
+                "truncated to {len} bytes must be rejected"
+            );
+        }
+
+        let mut lean_magic = bytes.clone();
+        lean_magic[..5].copy_from_slice(b"ELSB\x01");
+        let err = OwnedRustSourceBundle::decode(&lean_magic).unwrap_err();
+        assert!(err.to_string().contains("magic"), "{err}");
+        let mut next_version = bytes.clone();
+        next_version[4] = 2;
+        assert!(OwnedRustSourceBundle::decode(&next_version).is_err());
+
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(OwnedRustSourceBundle::decode(&trailing).is_err());
+
+        let mut bad_kit_flag = bytes.clone();
+        let flag_at = bytes.len() - 32 - 4 - 1 - 1;
+        assert_eq!(bad_kit_flag[flag_at], 1);
+        bad_kit_flag[flag_at] = 2;
+        assert!(OwnedRustSourceBundle::decode(&bad_kit_flag).is_err());
+
+        // Well-formed bytes that describe an invalid spec are rejected too.
+        let traversal = OwnedRustSourceBundle {
+            crate_root: "../lib.rs".into(),
+            files: vec![OwnedRustSourceFile {
+                path: "../lib.rs".into(),
+                blob_handle: h(1),
+            }],
+            exports: vec![FacultyExportSpec::bytes("f")],
+            kit: None,
+        };
+        assert!(OwnedRustSourceBundle::decode(&traversal.encode()).is_err());
     }
 
     #[test]

@@ -2882,6 +2882,352 @@ fn precompiled_only_revision_for_another_target_is_refused_before_loading() {
     );
 }
 
+/// The source bundle of the guest [`compile_rust_guest_from_pile`] builds.
+fn rust_guest_bundle(lib_rs: &str) -> crate::rust_faculty::OwnedRustSourceBundle {
+    use crate::faculty_artifact::FacultyExportSpec;
+    use crate::rust_faculty::{OwnedRustSourceBundle, OwnedRustSourceFile};
+    use triblespace::core::blob::IntoBlob;
+
+    let file = |path: &str, text: &str| OwnedRustSourceFile {
+        path: path.into(),
+        blob_handle: IntoBlob::<blobencodings::UTF8String>::to_blob(text.to_owned()).get_handle(),
+    };
+    OwnedRustSourceBundle {
+        crate_root: "lib.rs".into(),
+        files: vec![
+            file("lib.rs", lib_rs),
+            file("abi.rs", RUST_PILE_GUEST_ABI_RS),
+        ],
+        exports: vec![FacultyExportSpec::host_bytes(RUST_GUEST_EXPORT)],
+        kit: None,
+    }
+}
+
+/// Publish `rust_hello` with `bundle` beside an artifact labelled `target`
+/// and `toolchain`.
+#[allow(clippy::too_many_arguments)]
+fn publish_rust_hello_with_bundle(
+    f: &Fixture,
+    faculty_col: Collection<blobencodings::SimpleArchive>,
+    bundle: &crate::rust_faculty::OwnedRustSourceBundle,
+    sources: &[&str],
+    art: &crate::faculty_artifact::CompiledArtifact,
+    target: &str,
+    toolchain: Option<&str>,
+    supersedes: &[Id],
+) -> Id {
+    let bundle_bytes = bundle.encode();
+    let source_digest = hex::encode(blake3::hash(&bundle_bytes).as_bytes());
+    publish_tool_revision_with_bundle(
+        &f.storage,
+        faculty_col,
+        "rust_hello",
+        "Rust guest carrying its source bundle",
+        RUST_HELLO_SCHEMA,
+        &[],
+        &[],
+        &[],
+        RUST_GUEST_EXPORT,
+        sources.first().map(|s| s.as_bytes()),
+        Some(&SourceBundlePublish {
+            bundle_bytes: &bundle_bytes,
+            module_sources: sources,
+            source_digest: &source_digest,
+        }),
+        Some(&ArtifactPublish {
+            bytes: &art.bytes,
+            build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+            artifact_digest: &hex::encode(art.artifact_resource.as_bytes()),
+            target,
+            toolchain,
+        }),
+        supersedes,
+    )
+    .unwrap()
+}
+
+/// A Rust revision whose artifact was built for another target carries an
+/// ERSB bundle, so this host rebuilds it with its own rustc and it answers
+/// exactly like the original artifact does.
+#[test]
+fn foreign_target_rust_revision_rebuilds_from_its_source_bundle_and_answers_like_the_original() {
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[96; 32]);
+    let scratch = f._dir.path().join("rust-ersb-foreign");
+    let (src, art) = compile_rust_guest_from_pile(&f, 1, &k_root, &scratch);
+
+    let faculty_col = f.private_collection("ersb-foreign-faculties");
+    let sel_col = f.private_collection("ersb-foreign-selection");
+    let bundle = rust_guest_bundle(&src);
+    let original = publish_tool_revision(
+        &f.storage,
+        faculty_col,
+        "rust_hello",
+        "Rust guest built on this host",
+        RUST_HELLO_SCHEMA,
+        &[],
+        RUST_GUEST_EXPORT,
+        Some(src.as_bytes()),
+        Some(&ArtifactPublish {
+            bytes: &art.bytes,
+            build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+            artifact_digest: &hex::encode(art.artifact_resource.as_bytes()),
+            target: HOST_TARGET,
+            toolchain: None,
+        }),
+        &[],
+    )
+    .unwrap();
+    // The artifact bytes are this host's, but labelled for another target and
+    // toolchain, so they must not be loaded; only the bundle can serve.
+    let foreign = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &[&src, RUST_PILE_GUEST_ABI_RS],
+        &art,
+        "riscv64gc-unknown-linux-musl",
+        Some("rustc 0.0.0-foreign"),
+        &[original],
+    );
+
+    let sel =
+        select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(original), &[]).unwrap();
+    let ws = f.register_workspace(
+        "ERSB foreign target WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        faculty_col.handle(),
+        sel_col.handle(),
+    ]));
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+    let args = json!({"workspace": ws_hex, "name": "Ada"});
+
+    let from_original = call_text(&rpc_call(&mut server, 2, "rust_hello", args.clone()));
+    assert_eq!(from_original, "rust-hello v1: Ada");
+    assert!(runtime.loaded_modules.lock().unwrap().is_empty());
+
+    select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(foreign), &[sel]).unwrap();
+    let rebuilt = rpc_call(&mut server, 3, "rust_hello", args);
+    assert_eq!(call_text(&rebuilt), from_original, "{rebuilt}");
+    assert_eq!(
+        runtime.loaded_modules.lock().unwrap().len(),
+        1,
+        "the foreign revision must be served by a local rebuild"
+    );
+    assert!(
+        runtime.toolchain.lock().unwrap().is_none(),
+        "a Rust rebuild must not discover the Lean toolchain"
+    );
+}
+
+/// A Rust revision with a source bundle asks rustc, never Lean, whether its
+/// precompiled artifact was built by this host's compiler, both when it was
+/// (the artifact loads) and when it was not (the bundle is rebuilt).
+#[test]
+fn rust_revision_with_source_bundle_compares_toolchains_without_discovering_lean() {
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[97; 32]);
+    let scratch = f._dir.path().join("rust-ersb-same-target");
+    let (src, art) = compile_rust_guest_from_pile(&f, 1, &k_root, &scratch);
+    let rustc_version = crate::rust_faculty::RustToolchain::discover()
+        .unwrap()
+        .version;
+
+    let faculty_col = f.private_collection("ersb-same-target-faculties");
+    let sel_col = f.private_collection("ersb-same-target-selection");
+    let bundle = rust_guest_bundle(&src);
+    let sources = [src.as_str(), RUST_PILE_GUEST_ABI_RS];
+    let same_rustc = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &sources,
+        &art,
+        HOST_TARGET,
+        Some(&rustc_version),
+        &[],
+    );
+    let other_rustc = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &sources,
+        &art,
+        HOST_TARGET,
+        Some("rustc 0.0.0-other"),
+        &[same_rustc],
+    );
+
+    let sel =
+        select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(same_rustc), &[]).unwrap();
+    let ws = f.register_workspace(
+        "ERSB same target WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        faculty_col.handle(),
+        sel_col.handle(),
+    ]));
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+    let args = json!({"workspace": ws_hex, "name": "Ada"});
+
+    let precompiled = rpc_call(&mut server, 2, "rust_hello", args.clone());
+    assert_eq!(
+        call_text(&precompiled),
+        "rust-hello v1: Ada",
+        "{precompiled}"
+    );
+    assert!(
+        runtime.loaded_modules.lock().unwrap().is_empty(),
+        "an artifact built by this rustc must load as published"
+    );
+    assert!(
+        runtime.toolchain.lock().unwrap().is_none(),
+        "comparing a Rust artifact's toolchain must not discover Lean"
+    );
+
+    select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(other_rustc), &[sel]).unwrap();
+    let rebuilt = rpc_call(&mut server, 3, "rust_hello", args);
+    assert_eq!(call_text(&rebuilt), "rust-hello v1: Ada", "{rebuilt}");
+    assert_eq!(runtime.loaded_modules.lock().unwrap().len(), 1);
+    assert!(runtime.toolchain.lock().unwrap().is_none());
+}
+
+/// A Rust bundle naming a kit this host has not registered (by digest, even
+/// if a kit of the same name is registered) is refused by the kit's name, and
+/// a bundle that is neither Lean nor Rust is refused with the revision id.
+#[test]
+fn rust_bundle_naming_an_unregistered_kit_or_an_unknown_bundle_is_refused_by_name() {
+    use crate::rust_faculty::{RustDepKit, RustKitFile, RustKitIdentity};
+
+    let f = Fixture::new();
+    let faculty_col = f.private_collection("ersb-kit-faculties");
+    let sel_col = f.private_collection("ersb-kit-selection");
+    let wanted_digest = [0xAB; 32];
+    let mut bundle = rust_guest_bundle("unused");
+    bundle.kit = Some(RustKitIdentity {
+        name: "guest-kit".into(),
+        digest: wanted_digest,
+    });
+    let art = crate::faculty_artifact::CompiledArtifact {
+        build_inputs: CapabilityResource::new([1; 32]),
+        artifact_resource: CapabilityResource::new([2; 32]),
+        artifact_blake3: [3; 32],
+        bytes: b"FOREIGN-BYTES".to_vec(),
+    };
+    let missing_kit = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &[],
+        &art,
+        "riscv64gc-unknown-linux-musl",
+        Some("rustc 0.0.0-foreign"),
+        &[],
+    );
+
+    let unknown_bytes = b"XRSB\x01not-a-bundle-this-host-knows";
+    let unknown_digest = hex::encode(blake3::hash(unknown_bytes).as_bytes());
+    let unknown = publish_tool_revision_with_bundle(
+        &f.storage,
+        faculty_col,
+        "rust_hello",
+        "Revision with an unknown source bundle",
+        RUST_HELLO_SCHEMA,
+        &[],
+        &[],
+        &[],
+        RUST_GUEST_EXPORT,
+        None,
+        Some(&SourceBundlePublish {
+            bundle_bytes: unknown_bytes,
+            module_sources: &[],
+            source_digest: &unknown_digest,
+        }),
+        Some(&ArtifactPublish {
+            bytes: b"FOREIGN-BYTES",
+            build_input_digest: &hex::encode([1u8; 32]),
+            artifact_digest: &hex::encode([2u8; 32]),
+            target: "riscv64gc-unknown-linux-musl",
+            toolchain: None,
+        }),
+        &[missing_kit],
+    )
+    .unwrap();
+
+    let sel =
+        select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(missing_kit), &[]).unwrap();
+    let ws = f.register_workspace(
+        "ERSB kit WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    // Registered under the very name the bundle uses, but with another digest.
+    let same_name_kit = RustDepKit {
+        direct: BTreeMap::from([("foo".into(), "libfoo-1.rlib".into())]),
+        files: vec![RustKitFile {
+            file_name: "libfoo-1.rlib".into(),
+            path: "/nonexistent/libfoo-1.rlib".into(),
+            blake3: [7; 32],
+        }],
+    };
+    assert_ne!(same_name_kit.digest().unwrap(), wanted_digest);
+    let kits = Arc::new(std::sync::RwLock::new(BTreeMap::from([(
+        "guest-kit".to_owned(),
+        same_name_kit,
+    )])));
+    let runtime = Arc::new(
+        WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ])
+        .with_rust_dep_kits(kits),
+    );
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+    let args = json!({"workspace": ws_hex, "name": "Ada"});
+
+    let refused = rpc_call(&mut server, 2, "rust_hello", args.clone());
+    assert_eq!(refused["result"]["isError"], Value::Bool(true), "{refused}");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains(&format!("{missing_kit:X}"))
+            && refused.contains("Rust dependency kit \\\"guest-kit\\\"")
+            && refused.contains(&hex::encode(wanted_digest)),
+        "{refused}"
+    );
+    assert!(
+        runtime.rust_toolchain.lock().unwrap().is_none()
+            && runtime.toolchain.lock().unwrap().is_none(),
+        "a missing kit is refused before any compiler is discovered"
+    );
+
+    select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(unknown), &[sel]).unwrap();
+    let refused = rpc_call(&mut server, 3, "rust_hello", args).to_string();
+    assert!(
+        refused.contains(&format!(
+            "faculty revision {unknown:X} carries a source bundle this host cannot rebuild"
+        )),
+        "{refused}"
+    );
+    assert!(runtime.toolchain.lock().unwrap().is_none());
+}
+
 #[test]
 fn pile_built_rust_goals_list_hotswaps_with_lean_and_rolls_back_through_mcp() {
     use crate::faculty_artifact::{

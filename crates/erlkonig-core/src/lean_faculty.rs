@@ -31,7 +31,8 @@ use crate::faculty_artifact::{
 };
 
 const BUILD_INPUT_DOMAIN: &[u8] = b"lean-faculty-build-inputs-v3\0";
-const SOURCE_BUNDLE_MAGIC: &[u8; 5] = b"ELSB\x01";
+/// Magic and version of an encoded [`OwnedLeanSourceBundle`].
+pub const SOURCE_BUNDLE_MAGIC: &[u8; 5] = b"ELSB\x01";
 const LOCAL_CACHE_KEY_DOMAIN: &[u8] = b"erlkonig-lean-local-cache-v1\0";
 
 /// One Lean source module stored in a pile as a `UTF8String` blob.
