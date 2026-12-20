@@ -692,3 +692,116 @@ mod scheduled;
 
 #[path = "demand.rs"]
 mod demand;
+
+/// A pause stands until it is resumed: it ends the live child with its way
+/// back recorded, starts nobody meanwhile and refuses a workspace edit at
+/// once. A paused node that stops signs nothing others would need.
+#[test]
+fn pause_over_http_holds_placement_until_resumed() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_live_scratch(directory.path())?;
+    let name = format!("pause-{}", std::process::id());
+    let late = format!("pause-late-{}", std::process::id());
+    let publisher = fixture.fixture_spawn()?;
+    publish(&publisher, &name, PlaceWish::Here)?;
+
+    let mut runtime = fixture.start()?;
+    assert_eq!(wait_for_start(&runtime).name, name);
+    let (addr, token, sid) = mcp_endpoint(&runtime, &fixture.layout);
+    let call = |id, tool: &str, arguments| call_mcp_ok(&addr, &token, &sid, id, tool, arguments);
+    let before = call(2, "config_inspect", json!({}));
+    assert_eq!(before["runtime"]["zooid_placement_paused"], false);
+
+    // Nothing is paused yet, so there is nothing to resume.
+    let idle = call(3, "config_pause_placement", json!({"paused": false}));
+    assert_eq!(idle, json!({"paused": false, "resumed": false}));
+
+    let paused = call(4, "config_pause_placement", json!({"paused": true}));
+    let run = publisher.show(&name)?.runs[0].id;
+    assert_eq!(
+        paused,
+        json!({"paused": true, "stopped": [
+            {"name": name, "run": format!("{run:x}"), "returns": true}
+        ]})
+    );
+    let again = call(5, "config_pause_placement", json!({"paused": true}));
+    assert_eq!(again, paused, "a repeated pause reports the same runs");
+
+    let during = call(6, "config_inspect", json!({}));
+    assert_eq!(during["runtime"]["zooid_placement_paused"], true);
+    assert_eq!(during["runtime"]["zooid_placement_failed"], false);
+    assert_eq!(during["runtime"]["services"], before["runtime"]["services"]);
+    assert_eq!(during["workspaces"], before["workspaces"]);
+
+    let refused = call_mcp_raw(
+        &addr,
+        &token,
+        &sid,
+        7,
+        "config_edit_workspace",
+        json!({"observation": during["observation"],
+            "workspace": format!("{:X}", fixture.provision.workspace), "label": "Renamed"}),
+    );
+    assert!(refused.to_string().contains("placement is paused"), "{refused}");
+
+    publish(&publisher, &late, PlaceWish::Here)?;
+    thread::sleep(Duration::from_secs(3));
+    assert!(publisher.show(&late)?.runs.is_empty(), "a pause starts nobody");
+    assert_eq!(publisher.show(&name)?.runs.len(), 1);
+
+    let resumed = call(8, "config_pause_placement", json!({"paused": false}));
+    assert_eq!(resumed, json!({"paused": false, "resumed": true}));
+    wait_for_run_count(&publisher, &name, 2);
+    wait_for_run_count(&publisher, &late, 1);
+
+    // Stopping a paused node finds nobody left to settle.
+    let last = call(9, "config_pause_placement", json!({"paused": true}));
+    assert_eq!(last["stopped"].as_array().map(Vec::len), Some(2));
+    publisher.storage().close()?;
+    let records = || -> Result<_> {
+        let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+        let records = node.pile.snapshot()?.records()?.collect::<Result<Vec<_>, _>>()?;
+        let metrics = node.metrics.handle();
+        node.close()?;
+        Ok((records, metrics))
+    };
+    let (quiet, metrics) = records()?;
+    runtime.finish()?;
+    let (after, _) = records()?;
+    assert!(
+        after
+            .iter()
+            .filter(|record| !quiet.contains(record))
+            .all(|record| record.collection() == metrics),
+        "stopping a paused node may write its own private metrics and nothing else"
+    );
+    Ok(())
+}
+
+/// A run can end well without the marker that brings its zooid back. The
+/// pause has to say so instead of promising a return.
+#[test]
+fn a_pause_reports_a_run_whose_return_was_not_recorded() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_live_scratch(directory.path())?;
+    let name = format!("pause-unmarked-{}", std::process::id());
+    let checker = fixture.fixture_spawn()?;
+    publish(&checker, &name, PlaceWish::Here)?;
+    let mut runtime = fixture.start()?;
+    assert_eq!(wait_for_start(&runtime).name, name);
+    let guard = runtime
+        .services
+        .drain_placement_for(fixture.provision.workspace, DrainMode::Cancel)?
+        .expect("provisioned workspace must drain");
+    let run = checker.show(&name)?.runs[0].clone();
+    assert!(run.ended() && !run.parent_stopped);
+    assert_eq!(
+        hosted::ended_runs(&checker, vec![(name.clone(), run.id)])?,
+        [StoppedRun { name, run: Some(format!("{:x}", run.id)), returns: Some(false) }]
+    );
+    guard.commit();
+    assert!(runtime.services.pause_placement().is_err(), "nothing is left to pause");
+    checker.storage().close()?;
+    runtime.finish()?;
+    Ok(())
+}

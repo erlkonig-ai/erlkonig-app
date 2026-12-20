@@ -159,6 +159,27 @@ impl ServiceControl {
         }
     }
 
+    fn placement_control(&self) -> Result<&Arc<placement::DrainControl>> {
+        self.placement_drain
+            .as_ref()
+            .context("this node places no zooids")
+    }
+
+    /// See [`placement::DrainControl::pause`]. Don't hold the node mutex.
+    pub(crate) fn pause_placement(&self) -> Result<Vec<placement::StoppedRun>> {
+        self.placement_control()?.pause()
+    }
+
+    pub(crate) fn resume_placement(&self) -> Result<bool> {
+        Ok(self.placement_control()?.resume())
+    }
+
+    pub(crate) fn placement_paused(&self) -> bool {
+        self.placement_drain
+            .as_ref()
+            .is_some_and(|drain| drain.is_paused())
+    }
+
     pub(crate) fn retry(&self) -> Result<bool> {
         if *self.stop.borrow() {
             bail!("application is shutting down");
