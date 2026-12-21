@@ -280,6 +280,10 @@ impl Children {
         Ok(())
     }
 
+    pub(super) fn needs_attention(&mut self) -> bool {
+        !self.recovered || self.live.iter_mut().any(|child| child.ready(false))
+    }
+
     pub(super) fn reconcile(&mut self, spawn: &Spawn, placements: &[&Placement]) -> Vec<String> {
         self.fence_unplaced(placements);
         self.finish_ready(spawn, false)

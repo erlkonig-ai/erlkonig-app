@@ -122,6 +122,7 @@ fn one_pass(
     #[cfg(feature = "embedded-drive")]
     let mut residents = embedded::Residents::new(Default::default());
     let mut lost_runs = None;
+    let mut placement_watch = faculties::storage::ScopeWatch::default();
     observe(
         spawn,
         &fixture.provision,
@@ -129,6 +130,7 @@ fn one_pass(
         &stop,
         &state,
         &mut lost_runs,
+        &mut placement_watch,
         (parent, children),
         #[cfg(feature = "embedded-drive")]
         &mut residents,

@@ -126,6 +126,16 @@ impl Residents {
         }
     }
 
+    pub(super) fn needs_attention(&self) -> bool {
+        self.workers
+            .iter()
+            .any(|worker| worker.join.as_ref().is_some_and(JoinHandle::is_finished))
+    }
+
+    pub(super) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
     pub fn reconcile(&mut self, placed: &Placed) -> Result<()> {
         let mut failures = Vec::new();
         self.workers.retain_mut(|worker| {
