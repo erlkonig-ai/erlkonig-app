@@ -241,6 +241,9 @@ impl Runtime {
         // Install the single process-wide rustls CryptoProvider once before any
         // network/TLS worker (Discord gateway, Songbird, Teams, Mail, Web) starts.
         faculties::tls::install_default_provider();
+        if let Some((before, after)) = crate::fd_diagnostics::raise_open_file_limit() {
+            eprintln!("Erlkonig: open-file soft limit {before} -> {after}");
+        }
         control.check()?;
         let initial_rust_dep_kits = match control.rust_kits_dir() {
             Some(dir) => crate::rust_faculty::load_rust_dep_kits_dir(&dir)

@@ -31,6 +31,41 @@ pub(crate) const TYPE_NAMES: [&str; 12] = [
     "unknown",
 ];
 
+/// Raise this process's soft open-file limit toward its hard limit, once at
+/// owner start. macOS starts apps at a soft limit of 256 while the hard limit
+/// is unlimited, and an owner holds a pile, its collections' maps, sockets and
+/// child pipes at once. The soft limit is never lowered. On macOS it is capped
+/// at OPEN_MAX (10240): a larger soft limit is refused there when the hard
+/// limit is unlimited. Returns the limits before and after, when it could read
+/// them.
+pub fn raise_open_file_limit() -> Option<(u64, u64)> {
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes this initialized stack object.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
+        return None;
+    }
+    let before = limits.rlim_cur;
+    #[cfg(target_os = "macos")]
+    let target = limits.rlim_max.min(10240);
+    #[cfg(not(target_os = "macos"))]
+    let target = limits.rlim_max;
+    if target > before {
+        let raised = libc::rlimit {
+            rlim_cur: target,
+            rlim_max: limits.rlim_max,
+        };
+        // SAFETY: setrlimit reads this initialized stack object; it only
+        // raises the soft limit within the hard limit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            return Some((before as u64, target as u64));
+        }
+    }
+    Some((before as u64, before as u64))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Exhaustion {
     Process,

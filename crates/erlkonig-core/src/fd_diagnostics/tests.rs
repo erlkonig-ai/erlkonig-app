@@ -384,3 +384,18 @@ fn child_only_low_rlimit_capture_survives_exhaustion() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("child captured EMFILE"));
 }
+
+#[test]
+fn raising_the_open_file_limit_never_lowers_it_and_stays_within_the_hard_limit() {
+    let mut start = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut start) }, 0);
+    let (before, after) = super::raise_open_file_limit().expect("limits readable");
+    assert_eq!(before, start.rlim_cur as u64);
+    assert!(after >= before);
+    let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut now) }, 0);
+    assert_eq!(now.rlim_cur as u64, after);
+    assert!(now.rlim_cur <= now.rlim_max);
+    // A second call changes nothing.
+    assert_eq!(super::raise_open_file_limit(), Some((after, after)));
+}
