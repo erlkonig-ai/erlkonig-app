@@ -1,0 +1,300 @@
+//! Write, clock, id, role and typed-argument operations on [`Host`].
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{c_int, c_void};
+
+use anybytes::Bytes;
+use erlkonig_guest::{Host, Outcome};
+use triblespace::core::id::Id;
+use triblespace::core::inline::encodings::genid::GenId;
+use triblespace::core::metadata;
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+use triblespace::core::trible::{build_intrinsic_entity, Fragment, IntrinsicEntityRow};
+use triblespace::prelude::blobencodings::{RawBytes, UTF8String};
+use triblespace::prelude::inlineencodings::NsTAIInterval;
+use triblespace::prelude::*;
+
+struct WriteHost {
+    allowed_roles: BTreeSet<Id>,
+    allowed_write_roles: BTreeSet<Id>,
+    now_tai: [u8; 32],
+    args: BTreeMap<String, Vec<u8>>,
+    staged_role: RefCell<Option<Id>>,
+    staged: RefCell<Fragment>,
+    put_calls: RefCell<Vec<Vec<u8>>>,
+    ops: RefCell<Vec<u32>>,
+}
+
+impl WriteHost {
+    fn new(role: Id, writable: bool) -> Self {
+        let mut allowed_roles = BTreeSet::new();
+        allowed_roles.insert(role);
+        let mut allowed_write_roles = BTreeSet::new();
+        if writable {
+            allowed_write_roles.insert(role);
+        }
+        Self {
+            allowed_roles,
+            allowed_write_roles,
+            now_tai: [0x80; 32],
+            args: BTreeMap::new(),
+            staged_role: RefCell::new(None),
+            staged: RefCell::new(Fragment::empty()),
+            put_calls: RefCell::new(Vec::new()),
+            ops: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn handle(&self, op: u32, req: &[u8]) -> Result<Vec<u8>, String> {
+        self.ops.borrow_mut().push(op);
+        match op {
+            8 => {
+                self.put_calls.borrow_mut().push(req.to_vec());
+                let handle = self.staged.borrow_mut().put::<RawBytes, _>(req.to_vec());
+                Ok(handle.raw.to_vec())
+            }
+            9 => {
+                let role = Id::new(req[0..16].try_into().unwrap()).ok_or("zero role")?;
+                if !self.allowed_write_roles.contains(&role) {
+                    return Err(format!("undeclared write_role {role:X}"));
+                }
+                if let Some(prev) = *self.staged_role.borrow() {
+                    if prev != role {
+                        return Err(format!("multi-role write {prev:X} vs {role:X}"));
+                    }
+                }
+                let count = u32::from_le_bytes(req[16..20].try_into().unwrap()) as usize;
+                assert_eq!(req.len(), 20 + count * 48);
+                let mut rows = Vec::with_capacity(count);
+                for i in 0..count {
+                    let off = 20 + i * 48;
+                    let attr =
+                        Id::new(req[off..off + 16].try_into().unwrap()).ok_or("zero attr")?;
+                    let val: [u8; 32] = req[off + 16..off + 48].try_into().unwrap();
+                    rows.push(IntrinsicEntityRow::new(attr, val));
+                }
+                let (id, facts) = build_intrinsic_entity(rows);
+                *self.staged.borrow_mut() += Fragment::rooted(id, facts);
+                *self.staged_role.borrow_mut() = Some(role);
+                let bytes: [u8; 16] = id.into();
+                Ok(bytes.to_vec())
+            }
+            10 => {
+                let role = Id::new(req[0..16].try_into().unwrap()).ok_or("zero role")?;
+                if !self.allowed_write_roles.contains(&role) {
+                    return Err(format!("undeclared write_role {role:X}"));
+                }
+                if let Some(prev) = *self.staged_role.borrow() {
+                    if prev != role {
+                        return Err(format!("multi-role write {prev:X} vs {role:X}"));
+                    }
+                }
+                let entity = Id::new(req[16..32].try_into().unwrap()).ok_or("zero entity")?;
+                let count = u32::from_le_bytes(req[32..36].try_into().unwrap()) as usize;
+                assert_eq!(req.len(), 36 + count * 48);
+                let mut facts = TribleSet::new();
+                for i in 0..count {
+                    let off = 36 + i * 48;
+                    let attr =
+                        Id::new(req[off..off + 16].try_into().unwrap()).ok_or("zero attr")?;
+                    let val: [u8; 32] = req[off + 16..off + 48].try_into().unwrap();
+                    facts.insert(&Trible::force(
+                        &entity,
+                        &attr,
+                        &Inline::<inlineencodings::R256>::new(val),
+                    ));
+                }
+                *self.staged.borrow_mut() += Fragment::rooted(entity, facts);
+                *self.staged_role.borrow_mut() = Some(role);
+                Ok(Vec::new())
+            }
+            11 => Ok(self.now_tai.to_vec()),
+            12 => {
+                let bytes: [u8; 16] = genid().id.into();
+                Ok(bytes.to_vec())
+            }
+            13 => {
+                let role = Id::new(req[0..16].try_into().unwrap()).ok_or("zero role")?;
+                Ok(vec![u8::from(self.allowed_roles.contains(&role))])
+            }
+            14 => {
+                let key = std::str::from_utf8(req).map_err(|_| "bad utf8")?;
+                Ok(self.args.get(key).cloned().unwrap_or_else(|| vec![0]))
+            }
+            17 => {
+                let mut out = (self.args.len() as u32).to_le_bytes().to_vec();
+                for k in self.args.keys() {
+                    out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                    out.extend_from_slice(k.as_bytes());
+                }
+                Ok(out)
+            }
+            other => Err(format!("unexpected op {other}")),
+        }
+    }
+
+    fn run(&self, body: impl FnOnce(&Host) -> Result<String, String>) -> Outcome {
+        unsafe extern "C" fn cb(
+            ctx: *mut c_void,
+            op: u32,
+            req: *const u8,
+            len: usize,
+            out: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> c_int {
+            let host = &*ctx.cast::<WriteHost>();
+            let req = if len == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(req, len)
+            };
+            let (code, payload) = match host.handle(op, req) {
+                Ok(bytes) => (0, bytes),
+                Err(msg) => (-1, msg.into_bytes()),
+            };
+            *out_len = payload.len();
+            let mut framed = (payload.len() as u64).to_le_bytes().to_vec();
+            framed.extend_from_slice(&payload);
+            *out = Box::into_raw(framed.into_boxed_slice()).cast::<u8>().add(8);
+            code
+        }
+        unsafe extern "C" fn free(ptr: *mut u8) {
+            let start = ptr.sub(8);
+            let len = u64::from_le_bytes(std::slice::from_raw_parts(start, 8).try_into().unwrap());
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                start,
+                8 + len as usize,
+            )));
+        }
+        let host = unsafe { Host::new(cb, free, std::ptr::from_ref(self).cast_mut().cast()) };
+        host.run(body)
+    }
+}
+
+#[test]
+fn intrinsic_staging_matches_entity_macro_id_and_uploads_only_fact_blobs() {
+    let role = genid().id;
+    let host = WriteHost::new(role, true);
+    let label = "intrinsic-test-label";
+
+    let expected = entity! { metadata::name: label };
+    let expected_id = expected.root().unwrap();
+
+    let outcome = host.run(|h| {
+        let name_h = h.put::<UTF8String, _>(label.to_owned())?;
+        let staged_id = h.stage_intrinsic(role, &[(metadata::name.id(), name_h.raw)])?;
+        assert_eq!(staged_id, expected_id);
+        Ok(format!("{staged_id:x}"))
+    });
+    assert_eq!(outcome, Outcome::Text(format!("{expected_id:x}")));
+    assert_eq!(*host.staged_role.borrow(), Some(role));
+    assert_eq!(host.staged.borrow().facts(), expected.facts());
+
+    // Now test stage_fragment: metafact-only blobs must NOT be uploaded, and
+    // Fragment::empty() must trigger zero host ops.
+    let host2 = WriteHost::new(role, true);
+    let frag = entity! { metadata::description: "fact-only-payload" };
+    assert!(
+        frag.blobs().len() > 1,
+        "entity! should carry metafact blobs beside the content blob"
+    );
+    let outcome2 = host2.run(|h| {
+        h.stage_fragment(role, &Fragment::empty())?;
+        assert!(host2.ops.borrow().is_empty());
+        h.stage_fragment(role, &frag)?;
+        Ok("ok".to_owned())
+    });
+    assert_eq!(outcome2, Outcome::Text("ok".to_owned()));
+    assert_eq!(
+        host2.put_calls.borrow().as_slice(),
+        &[b"fact-only-payload".to_vec()],
+        "stage_fragment must upload only blobs referenced by content facts"
+    );
+    assert_eq!(host2.staged.borrow().facts(), frag.facts());
+    let snap = host2.staged.borrow().blobs().clone().snapshot().unwrap();
+    let h_raw = frag
+        .facts()
+        .iter()
+        .next()
+        .unwrap()
+        .v::<triblespace::core::inline::encodings::UnknownInline>()
+        .raw;
+    let stored: Bytes = BlobStoreGet::get(
+        &snap,
+        Inline::<inlineencodings::Handle<RawBytes>>::new(h_raw),
+    )
+    .unwrap();
+    assert_eq!(stored.as_ref(), b"fact-only-payload");
+}
+
+#[test]
+fn clock_fresh_id_role_present_and_typed_args_round_trip() {
+    let role = genid().id;
+    let missing_role = genid().id;
+    let mut host = WriteHost::new(role, false);
+    host.args.insert(
+        "title".to_owned(),
+        [vec![2u8], b"hello world".to_vec()].concat(),
+    );
+    host.args.insert(
+        "limit".to_owned(),
+        [vec![4u8], (-42i64).to_le_bytes().to_vec()].concat(),
+    );
+    host.args.insert("bad_str".to_owned(), vec![1u8, 1u8]);
+
+    let outcome = host.run(|h| {
+        h.only_arguments(&["title", "limit", "bad_str"])?;
+        assert_eq!(h.string("title")?.as_deref(), Some("hello world"));
+        assert_eq!(h.string("absent")?, None);
+        assert_eq!(h.integer("limit")?, Some(-42));
+        assert_eq!(h.integer("absent")?, None);
+        assert!(h.string("bad_str").is_err());
+        assert!(h.integer("title").is_err());
+        let now: Inline<NsTAIInterval> = h.now_tai()?;
+        assert_eq!(now.raw, [0x80; 32]);
+        let fresh = h.fresh_id()?;
+        assert_ne!(fresh, role);
+        assert!(h.role_present(role)?);
+        assert!(!h.role_present(missing_role)?);
+        Ok("ok".to_owned())
+    });
+    assert_eq!(outcome, Outcome::Text("ok".to_owned()));
+}
+
+#[test]
+fn undeclared_write_role_and_multi_role_failures_stop_immediately_and_win() {
+    let role_a = genid().id;
+    let role_b = genid().id;
+
+    // Undeclared write_role: fails immediately, stops calling host, and Host::run returns it.
+    let ro = WriteHost::new(role_a, false);
+    let outcome = ro.run(|h| {
+        let v: Inline<GenId> = role_a.to_inline();
+        let err = h.stage_rooted(role_a, role_a, &[(metadata::tag.id(), v.raw)]);
+        assert!(err.is_err());
+        // Even if guest ignores error and tries again, host is never called a second time.
+        let _ = h.fresh_id();
+        Ok("guest tried to succeed anyway".to_owned())
+    });
+    match outcome {
+        Outcome::Error(msg) => assert!(msg.contains("undeclared write_role"), "{msg}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+    assert_eq!(ro.ops.borrow().as_slice(), &[10]);
+
+    // Multi-role write: second role fails immediately.
+    let mut rw = WriteHost::new(role_a, true);
+    rw.allowed_write_roles.insert(role_b);
+    let outcome = rw.run(|h| {
+        let v: Inline<GenId> = role_a.to_inline();
+        h.stage_rooted(role_a, role_a, &[(metadata::tag.id(), v.raw)])?;
+        h.stage_rooted(role_b, role_b, &[(metadata::tag.id(), v.raw)])?;
+        Ok("unreachable".to_owned())
+    });
+    match outcome {
+        Outcome::Error(msg) => assert!(msg.contains("multi-role write"), "{msg}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+    assert_eq!(rw.ops.borrow().as_slice(), &[10, 10]);
+}

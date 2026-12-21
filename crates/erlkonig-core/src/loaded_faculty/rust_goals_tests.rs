@@ -27,6 +27,9 @@ use super::*;
 use crate::faculty_artifact::{LoadedFaculty, artifact_resource, host_op_probe};
 
 const SYMBOL: &str = "erlkonig_goals_list";
+const SYMBOL_ADD: &str = "erlkonig_goals_add";
+const SYMBOL_MOVE: &str = "erlkonig_goals_move";
+const SYMBOL_TAG: &str = "erlkonig_goals_tag";
 
 /// The guest image, built once by cargo from this checkout.
 static IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -134,6 +137,20 @@ impl Fixture {
     }
 
     fn guest(&self, args: &Value) -> Result<Board> {
+        self.guest_call(SYMBOL, false, args)
+    }
+
+    fn guest_call(&self, symbol: &str, writable: bool, args: &Value) -> Result<Board> {
+        let host = ScopedWorkspaceHost {
+            workspace_id: self.host.workspace_id,
+            allowed_roles: self.host.allowed_roles.clone(),
+            allowed_write_roles: if writable {
+                BTreeSet::from([GOALS])
+            } else {
+                BTreeSet::new()
+            },
+            scoped_storage: self.host.scoped_storage.clone(),
+        };
         let mut board = Board {
             text: String::new(),
             notes: Vec::new(),
@@ -148,8 +165,8 @@ impl Fixture {
         };
         host_abi::invoke_host_bytes(
             &self.guest,
-            SYMBOL,
-            &self.host,
+            symbol,
+            &host,
             args.as_object().unwrap(),
             &mut Out::new(&mut emit),
         )?;
@@ -366,6 +383,299 @@ fn an_argument_the_tool_does_not_take_is_refused() {
     ] {
         let error = format!("{:#}", board.guest(&args).err().expect("refused"));
         assert!(error.contains(says), "{error}");
+    }
+}
+
+#[test]
+fn rust_guest_write_ops_enforce_write_roles_and_match_hosted_read_after_write() {
+    let fixture = Fixture::new(|_, _| ());
+    let seeded_id = add(&fixture.goals, "Seeded goal", "todo", None, &["alpha"]);
+    let seeded_hex = format!("{seeded_id:x}");
+    let seeded_prefix = &seeded_hex[..10];
+    let before = fixture.hosted(&json!({"all": true}));
+
+    // 1. Read-only host (empty allowed_write_roles): every write tool refuses
+    //    and leaves the board completely unchanged.
+    for (symbol, args) in [
+        (SYMBOL_ADD, json!({"title": "Blocked write"})),
+        (SYMBOL_MOVE, json!({"id": seeded_prefix, "status": "doing"})),
+        (SYMBOL_TAG, json!({"id": seeded_prefix, "tags": ["beta"]})),
+    ] {
+        let err = format!(
+            "{:#}",
+            fixture
+                .guest_call(symbol, false, &args)
+                .err()
+                .expect("write must be refused without allowed_write_roles")
+        );
+        assert!(err.contains("undeclared write_role"), "{symbol}: {err}");
+    }
+    assert_eq!(fixture.hosted(&json!({"all": true})).text, before.text);
+
+    // 2. Writable host: goals_add (with tags + note + reference) -> read-after-write parity.
+    let added = fixture
+        .guest_call(
+            SYMBOL_ADD,
+            true,
+            &json!({
+                "title": "Guest-authored goal",
+                "status": "todo",
+                "tags": ["write", "rust", "write"],
+                "note": "Check [design](wiki:abcd1234) carefully"
+            }),
+        )
+        .unwrap();
+    let lines: Vec<&str> = added.text.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", added.text);
+    let goal_hex = lines[0]
+        .strip_prefix("Added goal ")
+        .expect("Added goal line");
+    assert_eq!(goal_hex.len(), 32, "{goal_hex}");
+    let note_prefix = lines[1]
+        .strip_prefix("Added note ")
+        .and_then(|s| s.strip_suffix(&format!(" to goal {goal_hex}")))
+        .expect("Added note line");
+    assert_eq!(note_prefix.len(), 32, "{note_prefix}");
+
+    let hosted_after_add = fixture.hosted(&json!({"all": true}));
+    let guest_after_add = fixture.guest(&json!({"all": true})).unwrap();
+    assert_eq!(guest_after_add.text, hosted_after_add.text);
+    assert!(hosted_after_add.text.contains("Guest-authored goal"));
+    let shown = fixture.goals.show(goal_hex).unwrap().text;
+    assert!(shown.contains("Title: Guest-authored goal"), "{shown}");
+    assert!(shown.contains("Status: todo"), "{shown}");
+    assert!(shown.contains("Tags: rust, write"), "{shown}");
+    assert!(
+        shown.contains("Check [design](wiki:abcd1234) carefully"),
+        "{shown}"
+    );
+    assert!(shown.contains("wiki:abcd1234"), "{shown}");
+
+    // 3. goals_add with a parent prefix and an email address (not an @mention).
+    let child_added = fixture
+        .guest_call(
+            SYMBOL_ADD,
+            true,
+            &json!({
+                "title": "Child contacting ada@example.org",
+                "parent": &goal_hex[..10],
+                "status": "todo"
+            }),
+        )
+        .unwrap();
+    assert!(
+        child_added.text.starts_with("Added goal "),
+        "{}",
+        child_added.text
+    );
+    assert_eq!(
+        fixture.guest(&json!({"all": true})).unwrap().text,
+        fixture.hosted(&json!({"all": true})).text
+    );
+
+    // 4. goals_move via prefix: updates maintained LWW status register immediately.
+    let moved = fixture
+        .guest_call(
+            SYMBOL_MOVE,
+            true,
+            &json!({"id": &goal_hex[..10], "status": " DOING "}),
+        )
+        .unwrap();
+    assert_eq!(moved.text, format!("Moved goal {goal_hex} to doing\n"));
+    let hosted_doing = fixture.hosted(&json!({"statuses": ["doing"]}));
+    let guest_doing = fixture.guest(&json!({"statuses": ["doing"]})).unwrap();
+    assert_eq!(guest_doing.text, hosted_doing.text);
+    assert!(
+        hosted_doing.text.contains("Guest-authored goal"),
+        "{}",
+        hosted_doing.text
+    );
+
+    // 5. goals_tag with one new tag + one already-held tag -> exact render::tagged output.
+    let tagged = fixture
+        .guest_call(
+            SYMBOL_TAG,
+            true,
+            &json!({"id": &goal_hex[..10], "tags": ["urgent", "rust"]}),
+        )
+        .unwrap();
+    assert_eq!(
+        tagged.text,
+        format!("Tagged goal {goal_hex}: urgent\nGoal {goal_hex} already has: rust\n")
+    );
+    assert_eq!(
+        fixture.guest(&json!({"tags": ["urgent"]})).unwrap().text,
+        fixture.hosted(&json!({"tags": ["urgent"]})).text
+    );
+
+    // 6. goals_tag when all requested tags are already held -> genuine no-op (zero write ops).
+    let ops = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&ops);
+    let noop = host_op_probe::during(
+        move |op| {
+            seen.borrow_mut().push(op);
+            Ok(())
+        },
+        || {
+            fixture.guest_call(
+                SYMBOL_TAG,
+                true,
+                &json!({"id": goal_hex, "tags": ["urgent", "rust"]}),
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        noop.text,
+        format!("Goal {goal_hex} already has: rust, urgent\n")
+    );
+    let noop_ops = ops.take();
+    assert!(
+        !noop_ops.iter().any(|op| matches!(op, 8 | 9 | 10)),
+        "all-held goals_tag must issue zero write ops, saw {noop_ops:?}"
+    );
+
+    // 7. Refusal cases must issue zero write ops and leave the board unchanged.
+    let missing_hex = format!("{:x}", genid().id);
+    let board_before_refusals = fixture.hosted(&json!({"all": true})).text;
+    for (symbol, args, expected) in [
+        (
+            SYMBOL_TAG,
+            json!({"id": missing_hex, "tags": ["x"]}),
+            "tags are added to existing goals only",
+        ),
+        (
+            SYMBOL_TAG,
+            json!({"id": goal_hex, "tags": []}),
+            "at least one tag is required",
+        ),
+        (
+            SYMBOL_MOVE,
+            json!({"id": goal_hex, "status": "done", "persona": "ada"}),
+            "persona attribution is not yet supported",
+        ),
+        (
+            SYMBOL_ADD,
+            json!({"title": "Tell @ada about this"}),
+            "@mentions are not yet supported",
+        ),
+    ] {
+        let ops = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&ops);
+        let err = format!(
+            "{:#}",
+            host_op_probe::during(
+                move |op| {
+                    seen.borrow_mut().push(op);
+                    Ok(())
+                },
+                || fixture.guest_call(symbol, true, &args),
+            )
+            .err()
+            .expect("must refuse")
+        );
+        assert!(err.contains(expected), "{symbol}: {err}");
+        let used = ops.take();
+        assert!(
+            !used.iter().any(|op| matches!(op, 8 | 9 | 10)),
+            "{symbol} refusal must issue zero write ops, saw {used:?}"
+        );
+    }
+    assert_eq!(
+        fixture.hosted(&json!({"all": true})).text,
+        board_before_refusals
+    );
+}
+
+#[test]
+fn every_failed_host_operation_in_write_tools_rolls_back_cleanly() {
+    let fixture = Fixture::new(|_, _| ());
+    let goal_id = add(&fixture.goals, "Rollback target", "todo", None, &["keep"]);
+    let goal_prefix = format!("{goal_id:x}")[..10].to_owned();
+
+    // Check move (OP_STAGE_INTRINSIC + OP_STAGE_ROOTED + OP_PUT_BLOB + OP_NOW_TAI)
+    // and tag (stage_fragment -> OP_PUT_BLOB + OP_STAGE_ROOTED).
+    for (symbol, args, required_ops) in [
+        (
+            SYMBOL_MOVE,
+            json!({"id": goal_prefix, "status": "doing"}),
+            &[1u32, 2, 8, 9, 10, 11, 14, 17][..],
+        ),
+        (
+            SYMBOL_TAG,
+            json!({"id": goal_prefix, "tags": ["added-tag"]}),
+            &[1u32, 2, 8, 10, 14, 17][..],
+        ),
+    ] {
+        // Measure the exact op sequence on a fresh fixture first.
+        let probe_fixture = Fixture::new(|_, _| ());
+        let probe_id = add(
+            &probe_fixture.goals,
+            "Probe target",
+            "todo",
+            None,
+            &["keep"],
+        );
+        let mut probe_args = args.clone();
+        probe_args["id"] = json!(format!("{probe_id:x}")[..10]);
+        let ops = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&ops);
+        host_op_probe::during(
+            move |op| {
+                seen.borrow_mut().push(op);
+                Ok(())
+            },
+            || probe_fixture.guest_call(symbol, true, &probe_args),
+        )
+        .unwrap();
+        let ops = ops.take();
+        let kinds: BTreeSet<u32> = ops.iter().copied().collect();
+        for &op in required_ops {
+            assert!(
+                kinds.contains(&op),
+                "{symbol}: expected op {op}, got {kinds:?}"
+            );
+        }
+
+        let before = fixture.hosted(&json!({"all": true})).text;
+        for fail in 0..ops.len() {
+            let asked = Rc::new(Cell::new(0usize));
+            let count = Rc::clone(&asked);
+            let result = host_op_probe::during(
+                move |_| {
+                    let n = count.replace(count.get() + 1);
+                    if n == fail {
+                        Err(format!("planted write failure {fail}"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || fixture.guest_call(symbol, true, &args),
+            );
+            let err = match result {
+                Err(error) => format!("{error:#}"),
+                Ok(out) => panic!(
+                    "{symbol} failure {fail} (op {}) succeeded:\n{}",
+                    ops[fail], out.text
+                ),
+            };
+            assert!(
+                err.contains(&format!("planted write failure {fail}")),
+                "{symbol} failure {fail} (op {}) reported: {err}",
+                ops[fail]
+            );
+            assert_eq!(
+                asked.get(),
+                fail + 1,
+                "{symbol} kept asking after failure {fail}"
+            );
+            assert_eq!(
+                fixture.hosted(&json!({"all": true})).text,
+                before,
+                "{symbol} failure {fail} (op {}) leaked partial writes!",
+                ops[fail]
+            );
+        }
     }
 }
 

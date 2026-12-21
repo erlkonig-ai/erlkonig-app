@@ -1997,3 +1997,503 @@ pub unsafe extern "C" fn erlkonig_faculty_call_host(
 
     runtime2.finish().unwrap();
 }
+
+#[test]
+fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission_live() {
+    use std::path::PathBuf;
+
+    use erlkonig_core::loaded_faculty::FACULTY_SELECTION_SCOPE_ID;
+    use erlkonig_core::rust_faculty::{RustDepKit, RustToolchain};
+
+    let _tc = RustToolchain::discover()
+        .expect("rustc must be installed for live Rust write-guest HTTP E2E test");
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir).unwrap();
+    let signer = init::prepare(&layout.bootstrap()).unwrap();
+
+    // Seed a peer-owned Goals collection where this node's signer is granted
+    // READ capability only (NO WRITE capability), so we can verify both hosted
+    // and Rust-guest reads succeed while both refuse WRITE admission identically.
+    let ro_signer = ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]);
+    let ro_goals_handle = {
+        let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+        let handle = storage
+            .with_store(|store, node_signer, runtime| {
+                let col = store
+                    .collection("peer-ro-goals", private_policy(ro_signer.verifying_key()))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let read_cap = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                    entity! { capability_action: triblespace::core::collection::ACTION_READ }
+                        .facts()
+                        .clone(),
+                );
+                let read_cap_h = store.put(read_cap).map_err(|e| anyhow!("{e:?}"))?;
+                store
+                    .insert_proof(CapabilityProof::new(
+                        triblespace::core::capability::CapabilityResource::new(col.handle().raw),
+                        &ro_signer,
+                        read_cap_h,
+                        node_signer.verifying_key(),
+                    ))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let now = faculties::clock::point_now()?;
+                let mut frag = faculties::goals::kind_catalog_fragment();
+                let (goal_frag, goal_id) = faculties::goals::goal_fragment(
+                    "Peer-owned read-only goal",
+                    vec!["ro".to_owned()],
+                    None,
+                    now,
+                )?;
+                frag += goal_frag;
+                frag += faculties::goals::status_fragment(goal_id, "todo", None, now)?;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let later = faculties::clock::point_now()?;
+                frag += faculties::goals::status_fragment(goal_id, "doing", None, later)?;
+                store
+                    .commit(col, &ro_signer, frag)
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                runtime.block_on(faculties::storage::ensure_downstream(
+                    store,
+                    col,
+                    node_signer,
+                ))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(col.handle())
+            })
+            .unwrap();
+        storage.close().unwrap();
+        handle
+    };
+
+    {
+        let mut node = NodeStore::open(&layout.default_pile(), signer.clone()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+            },
+        )
+        .unwrap();
+        node.close().unwrap();
+    }
+
+    let mut runtime = Runtime::start(&layout).unwrap();
+    let mut http = McpHttpSession::open(&runtime, &layout);
+
+    // Create writable workspace with `faculty` + `faculty-selection` (+ default `compass` & `code`).
+    let ws0 = http.call_config_mut(
+        "config_create_workspace",
+        json!({"label": "Rust Write Guest WS"}),
+    )["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws1 = http.call_config_mut(
+        "config_edit_workspace",
+        json!({"workspace": ws0, "add_private_role": "faculty"}),
+    )["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ws_rw = http.call_config_mut(
+        "config_edit_workspace",
+        json!({"workspace": ws1, "add_private_role": "faculty-selection"}),
+    )["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let inspect: Value =
+        serde_json::from_str(&call_text(&http.call("config_inspect", json!({})))).unwrap();
+    let roles = inspect["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws_rw.as_str()))
+        .unwrap()["roles"]
+        .as_array()
+        .unwrap();
+    let role_root = |name: &str| -> String {
+        roles
+            .iter()
+            .find(|r| r["role"].as_str() == Some(name))
+            .unwrap()["root"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let faculty_root = role_root("faculty");
+    let selection_root = role_root("faculty-selection");
+    let faculty_handle = erlkonig_core::config::parse_handle(&faculty_root).unwrap();
+    let selection_handle = erlkonig_core::config::parse_handle(&selection_root).unwrap();
+
+    // Create a second workspace sharing the exact same trusted `faculty` and
+    // `faculty-selection`, but routed to the peer-owned READ-ONLY `ro_goals_handle`.
+    let ws_ro = {
+        let mut ro = Workspace::new("Rust Write Guest RO WS");
+        ro.routes.insert(GOALS_SCOPE, ro_goals_handle);
+        ro.routes.insert(FACULTY_SCOPE_ID, faculty_handle);
+        ro.routes
+            .insert(FACULTY_SELECTION_SCOPE_ID, selection_handle);
+        let view = runtime.config().unwrap();
+        format!("{:X}", runtime.put_workspace(&view, &ro).unwrap())
+    };
+
+    // Seed one baseline goal via built-in `goals_add` so `ws_rw`'s `compass`
+    // collection has its standard attached LWW status register (as on a
+    // maintained workspace); `ws_ro` below deliberately has NO LWW attachment
+    // so both the attached fast path and the unattached fallback are verified.
+    call_text(&http.call(
+        "goals_add",
+        json!({"workspace": ws_rw, "title": "Hosted baseline goal", "status": "todo"}),
+    ));
+
+    // Trust faculty + faculty-selection live.
+    http.call_config_mut(
+        "config_set_trusted_faculty_collection",
+        json!({"root": faculty_root, "trusted": true}),
+    );
+    http.call_config_mut(
+        "config_set_trusted_faculty_collection",
+        json!({"root": selection_root, "trusted": true}),
+    );
+
+    // Register pinned `erlkonig-guest` kit and ingest real `guests/goals` into `Code`.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let guests_dir = manifest_dir.join("../../guests");
+    let kit_target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+        .map_or_else(|| guests_dir.join("target"), PathBuf::from);
+    let kit = RustDepKit::from_cargo_build(
+        &guests_dir,
+        "erlkonig-goals-guest",
+        &["anybytes", "anyhow", "erlkonig_guest", "triblespace"],
+        &kit_target,
+    )
+    .expect("build pinned erlkonig-guest RustDepKit");
+    runtime
+        .register_rust_dep_kit("erlkonig-guest", kit)
+        .unwrap();
+
+    let raw_lib = std::fs::read_to_string(guests_dir.join("goals/src/lib.rs")).unwrap();
+    let rust_lib_src = raw_lib
+        .replace(
+            "#[path = \"../../../../faculties/src/schemas/compass.rs\"]\n",
+            "",
+        )
+        .replace(
+            "#[path = \"../../../../faculties/src/goals/read.rs\"]\n",
+            "",
+        );
+    let compass_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/schemas/compass.rs"))
+            .unwrap();
+    let read_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/goals/read.rs")).unwrap();
+
+    let repo_dir = dir.path().join("goals-write-guest-repo");
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(repo_dir.join("src/lib.rs"), &rust_lib_src).unwrap();
+    std::fs::write(repo_dir.join("src/compass.rs"), &compass_src).unwrap();
+    std::fs::write(repo_dir.join("src/read.rs"), &read_src).unwrap();
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test Author")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test Author")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["add", "src/lib.rs", "src/compass.rs", "src/read.rs"]);
+    run_git(&["commit", "-m", "goals write guest v1"]);
+    let sha = run_git(&["rev-parse", "HEAD"]);
+    call_text(&http.call(
+        "code_ingest",
+        json!({"workspace": ws_rw, "dirs": [repo_dir.to_str().unwrap()], "refs": ["main"]}),
+    ));
+    std::fs::remove_dir_all(&repo_dir).unwrap();
+
+    let goals_add_schema = r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","default":"todo"},"parent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
+    let goals_move_schema = r#"{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"persona":{"type":"string"}},"required":["id","status"],"additionalProperties":false}"#;
+    let goals_tag_schema = r#"{"type":"object","properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["id","tags"],"additionalProperties":false}"#;
+
+    let published: Value = serde_json::from_str(&call_text(&http.call(
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws_rw,
+            "language": "rust",
+            "kit": "erlkonig-guest",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "code": {"repo": "goals-write-guest-repo", "revision": sha, "path": "src/lib.rs"}},
+                {"path": "compass.rs", "code": {"repo": "goals-write-guest-repo", "revision": sha, "path": "src/compass.rs"}},
+                {"path": "read.rs", "code": {"repo": "goals-write-guest-repo", "revision": sha, "path": "src/read.rs"}}
+            ],
+            "tools": [
+                {
+                    "name": "goals_list",
+                    "description": "Rust guest goals_list",
+                    "input_schema": GOALS_LIST_SCHEMA,
+                    "entry_symbol": "erlkonig_goals_list",
+                    "required_roles": ["compass"]
+                },
+                {
+                    "name": "goals_add",
+                    "description": "Rust guest goals_add",
+                    "input_schema": goals_add_schema,
+                    "entry_symbol": "erlkonig_goals_add",
+                    "required_roles": ["compass"],
+                    "write_roles": ["compass"]
+                },
+                {
+                    "name": "goals_move",
+                    "description": "Rust guest goals_move",
+                    "input_schema": goals_move_schema,
+                    "entry_symbol": "erlkonig_goals_move",
+                    "required_roles": ["compass"],
+                    "write_roles": ["compass"]
+                },
+                {
+                    "name": "goals_tag",
+                    "description": "Rust guest goals_tag",
+                    "input_schema": goals_tag_schema,
+                    "entry_symbol": "erlkonig_goals_tag",
+                    "required_roles": ["compass"],
+                    "write_roles": ["compass"]
+                }
+            ]
+        }),
+    )))
+    .unwrap();
+    let rev_for = |tool: &str| -> String {
+        published["published"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["tool"].as_str() == Some(tool))
+            .unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let rev_list = rev_for("goals_list");
+    let rev_move = rev_for("goals_move");
+
+    // 1. Live Rust guest write flow + read-after-write parity with built-in hosted tools.
+    let add_out = call_text(&http.call(
+        "goals_add",
+        json!({
+            "workspace": ws_rw,
+            "title": "Live Rust write goal",
+            "status": "todo",
+            "tags": ["rust"],
+            "note": "Track [spec](wiki:cafe0123)"
+        }),
+    ));
+    let goal_hex = add_out
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("Added goal "))
+        .expect("Added goal receipt")
+        .to_owned();
+    assert_eq!(goal_hex.len(), 32, "{add_out}");
+
+    let move_out = call_text(&http.call(
+        "goals_move",
+        json!({"workspace": ws_rw, "id": &goal_hex[..10], "status": "doing"}),
+    ));
+    assert_eq!(move_out, format!("Moved goal {goal_hex} to doing\n"));
+
+    let tag_out = call_text(&http.call(
+        "goals_tag",
+        json!({"workspace": ws_rw, "id": &goal_hex[..10], "tags": ["shipped", "rust"]}),
+    ));
+    assert_eq!(
+        tag_out,
+        format!("Tagged goal {goal_hex}: shipped\nGoal {goal_hex} already has: rust\n")
+    );
+
+    let guest_board = call_text(&http.call("goals_list", json!({"workspace": ws_rw})));
+    assert!(guest_board.contains("== DOING (1) =="), "{guest_board}");
+    assert!(
+        guest_board.contains("Live Rust write goal"),
+        "{guest_board}"
+    );
+    let builtin_show =
+        call_text(&http.call("goals_show", json!({"workspace": ws_rw, "id": goal_hex})));
+    assert!(builtin_show.contains("Status: doing"), "{builtin_show}");
+    assert!(
+        builtin_show.contains("Tags: rust, shipped"),
+        "{builtin_show}"
+    );
+    assert!(
+        builtin_show.contains("Track [spec](wiki:cafe0123)"),
+        "{builtin_show}"
+    );
+    assert!(builtin_show.contains("wiki:cafe0123"), "{builtin_show}");
+
+    // Withdraw Rust goals_list so built-in hosted goals_list runs and compare byte-for-byte.
+    call_text(&http.call(
+        "faculty_select",
+        json!({"workspace": ws_rw, "tool": "goals_list", "active": false}),
+    ));
+    let hosted_board = call_text(&http.call("goals_list", json!({"workspace": ws_rw})));
+    assert_eq!(guest_board, hosted_board);
+    call_text(&http.call(
+        "faculty_select",
+        json!({"workspace": ws_rw, "tool": "goals_list", "active": true, "revision": rev_list}),
+    ));
+
+    // 2. Pin `allowed_write_roles` enforcement: re-pinning `goals_move` read-only
+    //    (default `allowed_write_roles: []`) MUST refuse writes even though the
+    //    revision declares `write_roles: ["compass"]`.
+    call_text(&http.call(
+        "faculty_select",
+        json!({"workspace": ws_rw, "tool": "goals_move", "active": true, "revision": rev_move}),
+    ));
+    let pin_refused = http.call(
+        "goals_move",
+        json!({"workspace": ws_rw, "id": goal_hex, "status": "done"}),
+    );
+    assert_eq!(
+        pin_refused["result"]["isError"],
+        Value::Bool(true),
+        "{pin_refused}"
+    );
+    assert!(
+        pin_refused.to_string().contains("undeclared write_role"),
+        "{pin_refused}"
+    );
+    assert_eq!(
+        call_text(&http.call("goals_list", json!({"workspace": ws_rw}))),
+        hosted_board
+    );
+
+    // Re-pin with explicit `allowed_write_roles: ["compass"]` -> write succeeds again.
+    call_text(&http.call(
+        "faculty_select",
+        json!({
+            "workspace": ws_rw,
+            "tool": "goals_move",
+            "active": true,
+            "revision": rev_move,
+            "allowed_write_roles": ["compass"]
+        }),
+    ));
+    assert_eq!(
+        call_text(&http.call(
+            "goals_move",
+            json!({"workspace": ws_rw, "id": goal_hex, "status": "done"}),
+        )),
+        format!("Moved goal {goal_hex} to done\n")
+    );
+    let done_board = call_text(&http.call("goals_list", json!({"workspace": ws_rw, "all": true})));
+    assert!(done_board.contains("== DONE (1) =="), "{done_board}");
+
+    // 3. Host consent enforcement: revoking trust on both `faculty` and
+    //    `faculty-selection` refuses write tools immediately (while a trusted
+    //    `faculty-selection` pin alone is allowed to run a digest-pinned
+    //    revision from an untrusted/shared `faculty` collection).
+    http.call_config_mut(
+        "config_set_trusted_faculty_collection",
+        json!({"root": faculty_root, "trusted": false}),
+    );
+    http.call_config_mut(
+        "config_set_trusted_faculty_collection",
+        json!({"root": selection_root, "trusted": false}),
+    );
+    let consent_refused = http.call(
+        "goals_move",
+        json!({"workspace": ws_rw, "id": goal_hex, "status": "todo"}),
+    );
+    assert_eq!(
+        consent_refused["result"]["isError"],
+        Value::Bool(true),
+        "{consent_refused}"
+    );
+    assert!(
+        consent_refused
+            .to_string()
+            .contains("host has not consented"),
+        "{consent_refused}"
+    );
+    http.call_config_mut(
+        "config_set_trusted_faculty_collection",
+        json!({"root": faculty_root, "trusted": true}),
+    );
+    http.call_config_mut(
+        "config_set_trusted_faculty_collection",
+        json!({"root": selection_root, "trusted": true}),
+    );
+
+    // 4. Collection WRITE admission enforcement on `ws_ro` (same trusted faculty
+    //    & `allowed_write_roles: ["compass"]`, but node signer lacks WRITE capability,
+    //    and `ro_goals` has NO attached LWW register — verifying the unattached
+    //    LWW fallback resolves the latest `doing` status accurately):
+    //    read succeeds, Rust guest write refuses, built-in hosted write refuses too.
+    let ro_board = call_text(&http.call("goals_list", json!({"workspace": ws_ro})));
+    assert!(ro_board.contains("== DOING (1) =="), "{ro_board}");
+    assert!(ro_board.contains("Peer-owned read-only goal"), "{ro_board}");
+    let ro_goal_hex = ro_board
+        .split('[')
+        .nth(1)
+        .and_then(|s| s.split(']').next())
+        .expect("ro goal id in board")
+        .to_owned();
+    let ro_guest_refused = http.call(
+        "goals_move",
+        json!({"workspace": ws_ro, "id": ro_goal_hex, "status": "done"}),
+    );
+    assert_eq!(
+        ro_guest_refused["result"]["isError"],
+        Value::Bool(true),
+        "{ro_guest_refused}"
+    );
+    assert!(
+        ro_guest_refused
+            .to_string()
+            .contains("not admitted to WRITE workspace collection"),
+        "{ro_guest_refused}"
+    );
+    assert_eq!(
+        call_text(&http.call("goals_list", json!({"workspace": ws_ro}))),
+        ro_board
+    );
+
+    // Withdraw Rust `goals_move` so built-in hosted `goals_move` runs on `ws_ro`:
+    // confirms identical WRITE admission refusal.
+    call_text(&http.call(
+        "faculty_select",
+        json!({"workspace": ws_rw, "tool": "goals_move", "active": false}),
+    ));
+    let ro_hosted_refused = http.call(
+        "goals_move",
+        json!({"workspace": ws_ro, "id": ro_goal_hex, "status": "done"}),
+    );
+    assert_eq!(
+        ro_hosted_refused["result"]["isError"],
+        Value::Bool(true),
+        "{ro_hosted_refused}"
+    );
+    assert!(
+        ro_hosted_refused
+            .to_string()
+            .contains("is not admitted to write the Goals collection"),
+        "{ro_hosted_refused}"
+    );
+
+    runtime.finish().unwrap();
+}

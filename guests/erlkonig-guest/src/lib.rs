@@ -1,10 +1,14 @@
-//! The host of a native faculty guest, as TribleSpace sources.
+//! The host of a native faculty guest, as TribleSpace sources and staged writes.
 //!
 //! A guest reads through three adapters over the ABI v2 host operations
 //! (`erlkonig-core`, `loaded_faculty/host_abi.rs`): [`HostFacts`] is a
 //! [`TriblePattern`], [`HostRegister`] answers `has`, and [`HostTexts`] is a
-//! [`BlobStoreGet`]. The query engine is TribleSpace's own, so code written
-//! against those traits runs unchanged in the host and in a guest.
+//! [`BlobStoreGet`]. Writes stage into a single role through [`Host::put_blob`],
+//! [`Host::put`], [`Host::stage_intrinsic`], [`Host::stage_rooted`], and
+//! [`Host::stage_fragment`]; the host checks `write_roles` and collection WRITE
+//! admission, and commits atomically only when the guest returns `Ok`. The
+//! query engine is TribleSpace's own, so code written against those traits runs
+//! unchanged in the host and in a guest.
 //!
 //! # A failed host call
 //!
@@ -18,22 +22,26 @@
 pub mod abi;
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_int, c_void};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::thread::ThreadId;
 
 use anybytes::Bytes;
-use triblespace::core::blob::{Blob, BlobEncoding, TryFromBlob};
+use triblespace::core::blob::{Blob, BlobEncoding, IntoBlob, TryFromBlob};
 use triblespace::core::id::Id;
 use triblespace::core::inline::encodings::genid::GenId;
 use triblespace::core::inline::encodings::hash::Handle;
+use triblespace::core::inline::encodings::UnknownInline;
 use triblespace::core::inline::{Inline, InlineEncoding, RawInline};
 use triblespace::core::query::{
     Binding, Candidates, Constraint, ContainsConstraint, Frontier, ProposalBuffer, RawTerm, Term,
     TriblePattern, Variable, VariableId, VariableSet,
 };
-use triblespace::core::repo::BlobStoreGet;
+use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+use triblespace::core::trible::Fragment;
+use triblespace::prelude::{blobencodings::RawBytes, inlineencodings::NsTAIInterval};
 
 pub type HostOpCb =
     unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, *mut *mut u8, *mut usize) -> c_int;
@@ -46,6 +54,12 @@ const OP_LWW_ESTIMATE: u32 = 4;
 const OP_LWW_PROPOSE: u32 = 5;
 const OP_LWW_CONFIRM: u32 = 6;
 const OP_GET_BLOB: u32 = 7;
+const OP_PUT_BLOB: u32 = 8;
+const OP_STAGE_INTRINSIC: u32 = 9;
+const OP_STAGE_ROOTED: u32 = 10;
+const OP_NOW_TAI: u32 = 11;
+const OP_FRESH_ID: u32 = 12;
+const OP_ROLE_PRESENT: u32 = 13;
 const OP_ARG_GET: u32 = 14;
 const OP_EMIT_NOTE: u32 = 15;
 const OP_PATTERN_SATISFIED: u32 = 16;
@@ -120,6 +134,14 @@ impl Host {
         }
     }
 
+    /// The first recorded host failure, for methods that return `Result`.
+    fn host_error(&self) -> String {
+        self.error
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| "host call failed".to_owned())
+    }
+
     /// One host operation. `None` after any failure, this one included.
     fn call(&self, op: u32, request: &[u8]) -> Option<Vec<u8>> {
         if !self.on_entering_thread() || self.failed.get() {
@@ -183,8 +205,9 @@ impl Host {
         HostFacts { host: self, role }
     }
 
-    /// The register over `(identity, order)` attached to the collection filling
-    /// `role`. A register the host does not hold has no current states.
+    /// The register over `(identity, order)` on the collection filling `role`.
+    /// Uses the host's maintained LWW attachment when present, or resolves from
+    /// the role's facts directly when unattached.
     pub fn register(&self, role: Id, identity: Id, order: Id) -> HostRegister<'_> {
         HostRegister {
             host: self,
@@ -204,6 +227,132 @@ impl Host {
         self.call(OP_EMIT_NOTE, note.as_bytes());
     }
 
+    /// The host's TAI point clock frozen for this invocation.
+    pub fn now_tai(&self) -> Result<Inline<NsTAIInterval>, String> {
+        self.ask(OP_NOW_TAI, &[], |reader| reader.value().map(Inline::new))
+            .ok_or_else(|| self.host_error())
+    }
+
+    /// One fresh non-zero entity ID minted by the host.
+    pub fn fresh_id(&self) -> Result<Id, String> {
+        self.ask(OP_FRESH_ID, &[], |reader| reader.id())
+            .ok_or_else(|| self.host_error())
+    }
+
+    /// Whether `role` is present in this invocation's admitted host view.
+    pub fn role_present(&self, role: Id) -> Result<bool, String> {
+        self.ask(OP_ROLE_PRESENT, &role[..], |reader| Some(reader.u8()? != 0))
+            .ok_or_else(|| self.host_error())
+    }
+
+    /// Stage raw blob bytes for this invocation and return their 32-byte handle.
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<RawInline, String> {
+        self.ask(OP_PUT_BLOB, bytes, |reader| reader.value())
+            .ok_or_else(|| self.host_error())
+    }
+
+    /// Stage one typed blob for this invocation and return its typed handle.
+    pub fn put<S, T>(&self, item: T) -> Result<Inline<Handle<S>>, String>
+    where
+        S: BlobEncoding,
+        T: IntoBlob<S>,
+        Handle<S>: InlineEncoding,
+    {
+        let blob = item.to_blob();
+        let expected: Inline<Handle<S>> = blob.get_handle();
+        let returned = self.put_blob(blob.bytes.as_ref())?;
+        if returned != expected.raw {
+            let error =
+                "host OP_PUT_BLOB returned a handle that does not match its bytes".to_owned();
+            self.fail(error.clone());
+            return Err(error);
+        }
+        Ok(expected)
+    }
+
+    /// Stage one intrinsic entity in `role` and return its host-derived ID.
+    ///
+    /// The host enforces `write_roles` and single-destination-role staging, and
+    /// commits atomically only if the guest returns `Ok`.
+    pub fn stage_intrinsic(&self, role: Id, rows: &[(Id, RawInline)]) -> Result<Id, String> {
+        let count = u32::try_from(rows.len())
+            .map_err(|_| format!("too many rows ({}) for OP_STAGE_INTRINSIC", rows.len()))?;
+        let mut request = Vec::with_capacity(20 + rows.len() * 48);
+        request.extend_from_slice(&role[..]);
+        request.extend_from_slice(&count.to_le_bytes());
+        for (attr, val) in rows {
+            request.extend_from_slice(&attr[..]);
+            request.extend_from_slice(val);
+        }
+        self.ask(OP_STAGE_INTRINSIC, &request, |reader| reader.id())
+            .ok_or_else(|| self.host_error())
+    }
+
+    /// Stage facts rooted at `entity` in `role`.
+    ///
+    /// The host enforces `write_roles` and single-destination-role staging, and
+    /// commits atomically only if the guest returns `Ok`.
+    pub fn stage_rooted(
+        &self,
+        role: Id,
+        entity: Id,
+        rows: &[(Id, RawInline)],
+    ) -> Result<(), String> {
+        let count = u32::try_from(rows.len())
+            .map_err(|_| format!("too many rows ({}) for OP_STAGE_ROOTED", rows.len()))?;
+        let mut request = Vec::with_capacity(36 + rows.len() * 48);
+        request.extend_from_slice(&role[..]);
+        request.extend_from_slice(&entity[..]);
+        request.extend_from_slice(&count.to_le_bytes());
+        for (attr, val) in rows {
+            request.extend_from_slice(&attr[..]);
+            request.extend_from_slice(val);
+        }
+        self.ask(OP_STAGE_ROOTED, &request, |_| Some(()))
+            .ok_or_else(|| self.host_error())
+    }
+
+    /// Stage a complete TribleSpace [`Fragment`] into `role`.
+    ///
+    /// An empty fact set is a genuine no-op (no write ops are sent). Otherwise,
+    /// every blob in `fragment.blobs()` referenced by `fragment.facts()` is
+    /// staged via `OP_PUT_BLOB` before each entity's facts are staged via
+    /// `OP_STAGE_ROOTED` in deterministic entity-ID order.
+    pub fn stage_fragment(&self, role: Id, fragment: &Fragment) -> Result<(), String> {
+        if fragment.facts().is_empty() {
+            return Ok(());
+        }
+        let mut by_entity: BTreeMap<Id, Vec<(Id, RawInline)>> = BTreeMap::new();
+        let mut handles: BTreeSet<RawInline> = BTreeSet::new();
+        for trible in fragment.facts() {
+            let entity = *trible.e();
+            let attr = *trible.a();
+            let val = trible.v::<UnknownInline>().raw;
+            by_entity.entry(entity).or_default().push((attr, val));
+            handles.insert(val);
+        }
+        if !fragment.blobs().is_empty() {
+            let Ok(blobs) = fragment.blobs().clone().snapshot();
+            for raw in handles {
+                let handle = Inline::<Handle<RawBytes>>::new(raw);
+                if let Ok(bytes) = BlobStoreGet::get::<Bytes, RawBytes>(&blobs, handle) {
+                    let returned = self.put_blob(bytes.as_ref())?;
+                    if returned != raw {
+                        let error =
+                            "host OP_PUT_BLOB returned a handle that does not match its bytes"
+                                .to_owned();
+                        self.fail(error.clone());
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        for (entity, rows) in by_entity {
+            self.stage_rooted(role, entity, &rows)?;
+        }
+        Ok(())
+    }
+
     /// Refuse an argument this faculty does not take.
     pub fn only_arguments(&self, known: &[&str]) -> Result<(), String> {
         let names = self
@@ -213,7 +362,7 @@ impl Host {
                     .map(|_| reader.string())
                     .collect::<Option<Vec<_>>>()
             })
-            .unwrap_or_default();
+            .ok_or_else(|| self.host_error())?;
         match names.iter().find(|name| !known.contains(&name.as_str())) {
             Some(name) => Err(format!("unknown argument `{name}`")),
             None => Ok(()),
@@ -224,6 +373,22 @@ impl Host {
         self.argument(name, |tag, reader| match tag {
             0 => Some(None),
             1 => Some(Some(reader.u8()? != 0)),
+            _ => None,
+        })
+    }
+
+    pub fn string(&self, name: &str) -> Result<Option<String>, String> {
+        self.argument(name, |tag, reader| match tag {
+            0 => Some(None),
+            2 => String::from_utf8(reader.rest().to_vec()).ok().map(Some),
+            _ => None,
+        })
+    }
+
+    pub fn integer(&self, name: &str) -> Result<Option<i64>, String> {
+        self.argument(name, |tag, reader| match tag {
+            0 => Some(None),
+            4 => reader.i64().map(Some),
             _ => None,
         })
     }
@@ -240,13 +405,13 @@ impl Host {
     }
 
     /// A value of the wrong type is the caller's mistake, not a host failure.
-    fn argument<T: Default>(
+    fn argument<T>(
         &self,
         name: &str,
         decode: impl FnOnce(u8, &mut Reader<'_>) -> Option<T>,
     ) -> Result<T, String> {
         let Some(response) = self.call(OP_ARG_GET, name.as_bytes()) else {
-            return Ok(T::default());
+            return Err(self.host_error());
         };
         let mut reader = Reader(&response);
         reader
@@ -280,12 +445,22 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
     fn count(&mut self) -> Option<usize> {
         let count = u64::from_le_bytes(self.take(8)?.try_into().ok()?);
         Some(usize::try_from(count).unwrap_or(usize::MAX))
     }
+    fn id(&mut self) -> Option<Id> {
+        let raw: [u8; 16] = self.take(16)?.try_into().ok()?;
+        Id::new(raw)
+    }
     fn value(&mut self) -> Option<RawInline> {
         self.take(32)?.try_into().ok()
+    }
+    fn rest(&mut self) -> &'a [u8] {
+        std::mem::take(&mut self.0)
     }
     fn string(&mut self) -> Option<String> {
         let len = self.u32()? as usize;
