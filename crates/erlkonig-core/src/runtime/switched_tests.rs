@@ -1455,3 +1455,35 @@ fn switched_faculty_route_observer_tracks_keyed_foundations_and_ignores_keyed_me
 
     node.close().unwrap();
 }
+
+#[test]
+fn single_collection_workspace_reopens_with_one_keyed_selection() {
+    use crate::node_schema as attrs;
+    use faculties::schemas::config::config;
+    let dir = tempfile::tempdir().unwrap();
+    let (layout, _, _) = switched_node(dir.path());
+    let open = || NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+    let mut node = open();
+    let before = node.config().unwrap();
+    let revision = node.create_project(&before, "Project", None).unwrap();
+    assert!(node.create_project(&before, "Stale", None).is_err());
+    node.close().unwrap();
+
+    let mut node = open();
+    let view = node.config().unwrap();
+    let workspace = view.workspace(revision).unwrap().unwrap();
+    let root = workspace.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID];
+    assert!(workspace.routes.contains_key(&faculties::schemas::files::DEFAULT_SCOPE_ID));
+    assert!(!workspace.routes.contains_key(&faculties::schemas::orient::RECEIPTS_SCOPE_ID));
+    assert!(!workspace.routes.contains_key(&faculties::schemas::blockdag::DEFAULT_SCOPE_ID));
+    assert!(workspace.routes.values().all(|other| *other == root));
+    let facts = view.facts().unwrap();
+    let routes = find!(route: Id, pattern!(&facts, [
+        { revision @ attrs::workspace_route: ?route },
+        { ?route @ config::selects: root },
+    ])).count();
+    assert_eq!(routes, 1);
+    assert_eq!(selection::sync_selection(&facts, root), Selection::Selected);
+    assert_eq!(view.workspace_ids().unwrap(), vec![revision]);
+    node.close().unwrap();
+}

@@ -88,6 +88,29 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// Activating a project never chooses a home for a resident, its
+    /// credentials or its private history. Keep those destinations explicit.
+    /// This is a creation default, not an access boundary within a root.
+    pub(crate) fn use_collection(&mut self, root: CollectionHandle) {
+        use faculties::schemas::{blockdag, cognition, config, headspace, memory, orient, spawn};
+        let personal = [
+            blockdag::DEFAULT_SCOPE_ID,
+            cognition::DEFAULT_SCOPE_ID,
+            config::DEFAULT_SCOPE_ID,
+            headspace::DEFAULT_SCOPE_ID,
+            memory::DEFAULT_SCOPE_ID,
+            memory::DEFAULT_COMB_SCOPE_ID,
+            orient::RECEIPTS_SCOPE_ID,
+            spawn::DEFAULT_SCOPE_ID,
+            faculties::secrets::DEFAULT_SCOPE_ID,
+        ];
+        self.routes = faculties::collection_names::table()
+            .into_iter()
+            .filter(|(role, _)| !personal.contains(role))
+            .map(|(role, _)| (role, root))
+            .collect();
+    }
+
     pub fn new(label: impl Into<String>) -> Self {
         let anchor = genid().id;
         Self {
@@ -417,6 +440,10 @@ impl Discovery {
     /// collections without hardcoding them in Rust (`b246c8b1`). This does not
     /// confer missing permissions.
     pub fn select(&self, _role: Id, handle: CollectionHandle) -> Result<RootChoice> {
+        self.select_root(handle)
+    }
+
+    pub(crate) fn select_root(&self, handle: CollectionHandle) -> Result<RootChoice> {
         let root = self.probe(handle)?;
         if !root.read && !root.write {
             bail!("selected signer has neither READ nor WRITE admission to this exact root");

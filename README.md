@@ -430,12 +430,32 @@ lists the old register separately. Match anchors across the two registers.
 A historical mapping grants no access. Use `config_inspect` for current
 workspace IDs.
 
-`config_create_workspace` creates a named private bundle for the ordinary
-faculties. Alternatively, `config_list_collections` discovers existing local
-roots and independent READ/WRITE admission; explicit role/root choices create
-a bundle over those collections. Names are labels, never authority or an
-implicit selection. Discovery does not download data, grant access or scan
-every blob; unindexed descriptor-only roots are not yet discoverable.
+For a project with one audience, call `config_create_workspace` with the
+current `observation` from `config_inspect`, a local `label` and one
+`collection`. Use `"new"` for a fresh private source. To activate an
+available source, supply its exact `blake3:…` handle. The descriptor and
+access evidence must already be on this device. Activation selects that
+source for sync and returns a workspace revision for faculty calls. It
+grants no additional access and does not mean sync has finished.
+
+For example, create a project named `Research`. Pass the returned workspace
+revision to `relations_add` for Juniper, then to `goals_add` for
+`Read with @Juniper`. Both calls use the same source. The mention identifies
+the person in Research even if another project has someone with the same name.
+
+Anyone with READ access to the collection can read its entire contents.
+Use separate collections for different audiences. Activating a project
+does not configure Archive, Cognition, Config, Headspace, Memory, delivery
+receipts, Spawn or Secrets there. Keep a resident's home separate. These
+defaults do not hide data already present in an existing collection.
+
+For compatibility, omitting both `collection` and `routes` creates a
+private bundle with a separate collection per ordinary faculty role.
+For an explicit mix of destinations supply `routes` alone.
+`config_list_collections` discovers existing local roots and independent
+READ and WRITE admission. Names are labels. Discovery does not download
+data, grant access or scan every blob. An unindexed descriptor may still
+be absent from the listing.
 `config_edit_workspace` changes a bundle and returns its successor request ID.
 Use the optional `add_private_role` field with a missing role name such as
 `rules` to create one private collection and preserve the other routes.

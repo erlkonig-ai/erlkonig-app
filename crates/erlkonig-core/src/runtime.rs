@@ -906,6 +906,20 @@ impl Runtime {
         with_node(&self.node, |node| node.create_workspace(expected, label))
     }
 
+    /// Activate a project on this device. None creates a fresh private
+    /// collection. Some selects an existing root with its current access.
+    pub fn create_project(
+        &self,
+        expected: &ConfigView,
+        label: &str,
+        collection: Option<CollectionHandle>,
+    ) -> Result<Id> {
+        if *self.stop.borrow() {
+            bail!("application is shutting down");
+        }
+        with_node(&self.node, |node| node.create_project(expected, label, collection))
+    }
+
     pub fn put_workspace(&self, expected: &ConfigView, workspace: &Workspace) -> Result<Id> {
         if *self.stop.borrow() {
             bail!("application is shutting down");

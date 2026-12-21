@@ -3214,3 +3214,73 @@ fn workspace_history_survives_withdrawal_without_reactivating_old_ids() {
         assert!(call(&f.dispatch, "goals_list", json!({"workspace":old})).is_err());
     }
 }
+
+#[test]
+fn single_collection_workspace_resolves_mentions_without_crossing_projects() {
+    use faculties::schemas::{compass, relations};
+    use triblespace::core::collection::{Collection, CollectionSnapshotExt};
+
+    let f = Fixture::new();
+    let create = || {
+        f.call(
+            "config_create_workspace",
+            json!({"observation": f.inspect()["observation"], "label":"Research", "collection":"new"}),
+        ).unwrap()["workspace"].clone()
+    };
+    let a = create();
+    let b = create();
+    let one = f.workspace(&a);
+    let two = f.workspace(&b);
+    let root = one.routes[&compass::DEFAULT_SCOPE_ID];
+    assert_eq!(one.routes[&relations::DEFAULT_SCOPE_ID], root);
+    assert!(one.routes.values().all(|other| *other == root));
+    assert!(two.routes.values().all(|other| *other != root));
+    let error = call(&f.dispatch, "memory_create", json!({
+        "workspace":a, "summary":"must not land in Research"
+    })).unwrap_err();
+    assert!(format!("{error:#}").contains("memory-journal"), "{error:#}");
+    let person = call(&f.dispatch, "relations_add", json!({"workspace":a,"label":"Juniper"})).unwrap();
+    let added = call(&f.dispatch, "goals_add", json!({"workspace":a,"title":"Read with @Juniper"})).unwrap();
+    let person = Id::from_hex(person.lines().find_map(|s| s.strip_prefix("person: ")).unwrap()).unwrap();
+    let goal = Id::from_hex(added.lines().find_map(|s| s.strip_prefix("Added goal ")).unwrap()).unwrap();
+    f.dispatch.close().unwrap();
+    assert!(call(&f.dispatch, "goals_list", json!({"workspace":a})).unwrap().contains("Read with @Juniper"));
+    assert!(call(&f.dispatch, "relations_list", json!({"workspace":a})).unwrap().contains("Juniper"));
+    for tool in ["goals_list", "relations_list"] {
+        assert!(!call(&f.dispatch, tool, json!({"workspace":b})).unwrap().contains("Juniper"));
+    }
+    let mut guard = f.config.node.lock().unwrap();
+    let snapshot = guard.as_mut().unwrap().pile.snapshot().unwrap();
+    let source = Collection::<blobencodings::SimpleArchive>::open(&snapshot, root).unwrap();
+    let facts: TribleSet = snapshot.collection(source).unwrap().view().unwrap();
+    assert!(exists!(pattern!(&facts, [{ goal @ compass::board::mention: person }])));
+}
+
+#[test]
+fn single_collection_workspace_activates_only_an_admitted_root() {
+    let owner = Fixture::new();
+    let recipient = Fixture::new();
+    let create = |source: &str| json!({
+        "observation": recipient.inspect()["observation"], "label": "Local", "collection": source
+    });
+    let id = owner.call("config_create_workspace", json!({
+        "observation":owner.inspect()["observation"], "label":"Research", "collection":"new"
+    })).unwrap()["workspace"].clone();
+    let original = owner.workspace(&id);
+    let handle = &root_handles(&original)[0];
+    owner.publish_descriptors_to(&recipient, &original);
+    assert!(recipient.call("config_create_workspace", create(handle)).is_err());
+    let mut ambiguous = create("new");
+    ambiguous["routes"] = json!([{"role":"compass","root":handle}]);
+    assert!(recipient.call("config_create_workspace", ambiguous).is_err());
+    assert_eq!(recipient.inspect()["workspaces"], json!([]));
+    owner.deliver(original.id, &original, &recipient);
+    let accepted = recipient.call("config_create_workspace", create(handle)).unwrap();
+    let local = recipient.workspace(&accepted["workspace"]);
+    assert_eq!(local.routes, original.routes);
+    assert_eq!(local.label, "Local");
+    assert!(recipient.admission(&local).iter().all(|pair| *pair == (true, false)));
+    assert!(call(&recipient.dispatch, "goals_add", json!({
+        "workspace":accepted["workspace"], "title":"denied"
+    })).is_err());
+}

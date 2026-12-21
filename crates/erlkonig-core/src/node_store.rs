@@ -835,16 +835,8 @@ impl NodeStore {
     /// in memory and travel in the one configuration publication; cancellation
     /// and validation failures append nothing. Label edits never rename roots.
     pub fn create_workspace(&mut self, expected: &ConfigView, label: &str) -> Result<Id> {
-        if label.trim().is_empty() {
-            bail!("workspace name is required");
-        }
-        if self.config_changed(expected)? {
-            bail!("node configuration changed since this edit was opened; reload before saving");
-        }
-        let workspace = Workspace::new(label.trim());
+        let mut workspace = Workspace::new(label.trim());
         let mut staging = triblespace::core::repo::memoryrepo::MemoryStore::default();
-        let mut routes = Fragment::empty();
-        let mut roots = Vec::new();
         for (role, name) in faculties::collection_names::table() {
             use triblespace::core::capability::policy;
             use triblespace::core::collection::records as descriptor;
@@ -857,22 +849,41 @@ impl NodeStore {
                 policy::resource_policy*: self.writer.private_bindings()?,
                 descriptor::collection_representation*: <blobencodings::SimpleArchive as MetaDescribe>::describe(),
             })?;
-            roots.push(collection.handle());
-            routes += entity! { config::anchor: role, config::selects: collection.handle() };
+            workspace.routes.insert(role, collection.handle());
         }
-        let mut fragment = entity! {
-            metadata::tag: attrs::WORKSPACE, config::anchor: workspace.anchor,
-            attrs::enrolled: true, metadata::name: workspace.label,
-            attrs::workspace_route*: routes,
+        self.publish_workspace(expected, &workspace, staging)
+    }
+
+    /// One fresh or already admitted source for a project. Publish only the
+    /// local binding and selection; an existing grant is never widened.
+    pub(crate) fn create_project(
+        &mut self,
+        expected: &ConfigView,
+        label: &str,
+        collection: Option<CollectionHandle>,
+    ) -> Result<Id> {
+        use triblespace::core::capability::policy;
+        use triblespace::core::collection::records;
+
+        let mut workspace = Workspace::new(label.trim());
+        let mut staging = triblespace::core::repo::memoryrepo::MemoryStore::default();
+        let root = if let Some(handle) = collection {
+            let discovery = crate::workspace::Discovery::from_snapshot(
+                expected.observed.snapshot().clone(),
+                self.writer.id(),
+            );
+            discovery.select_root(handle)?.handle
+        } else {
+            let source: Collection<blobencodings::SimpleArchive> = staging.register_collection(entity! {
+                metadata::tag*: [records::KIND_COLLECTION_DESCRIPTOR, workspace.anchor],
+                records::collection_name: workspace.label.as_str(),
+                policy::resource_policy*: self.writer.private_bindings()?,
+                records::collection_representation*: <blobencodings::SimpleArchive as MetaDescribe>::describe(),
+            })?;
+            source.handle()
         };
-        fragment.blobs_mut().union(staging.blobs);
-        let id = fragment.root().expect("workspace revision has a root");
-        self.writer.commit(&mut self.pile, self.config, fragment)?;
-        self.pile.flush()?;
-        self.select_requested_roots(roots).with_context(|| {
-            format!("workspace {id:X} was published; native sync selection failed; reinspect before retrying")
-        })?;
-        Ok(id)
+        workspace.use_collection(root);
+        self.publish_workspace(expected, &workspace, staging)
     }
 
     /// Descriptor-only discovery seeds from the current configuration.
@@ -1059,12 +1070,19 @@ impl NodeStore {
                 previous_roots.extend(workspace.routes.values().copied());
             }
         }
-        let requested_roots = value.routes.values().copied()
-            .filter(|root| !previous_roots.contains(root)).collect::<Vec<_>>();
+        // A route has one destination. Group its role anchors so a project
+        // backed by one collection stores its handle only once. The existing
+        // readers already join every anchor of a route to its selection.
+        let mut destinations = BTreeMap::<_, Vec<Id>>::new();
+        for (&role, &root) in &value.routes {
+            destinations.entry(root).or_default().push(role);
+        }
+        let requested_roots = destinations.keys().copied()
+            .filter(|root| !previous_roots.contains(root));
         let mut routes = Fragment::empty();
-        for (role, root) in &value.routes {
+        for (root, roles) in &destinations {
             routes += entity! {
-                config::anchor: *role, config::selects: *root,
+                config::anchor*: roles.iter(), config::selects: *root,
             };
         }
         let mut fragment = entity! {

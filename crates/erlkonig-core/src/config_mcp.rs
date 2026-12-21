@@ -59,8 +59,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "config_create_workspace",
-        description: "Create a named workspace in this node's one store with its existing identity. Omit routes to create a fresh private collection bundle, or supply a nonempty complete list of existing local role/root choices from config_list_collections. After successful workspace publication, newly requested roots are separately selected for native sync. A selection failure does not roll back publication: reinspect before retrying. No sharing grant, key, path, secret or global workspace default is changed. Pass the observation from config_inspect; returns the exact workspace revision for ordinary faculty calls.",
-        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"label":{"type":"string"},"routes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"role":{"type":"string"},"root":{"type":"string"}},"required":["role","root"],"additionalProperties":false}}},"required":["observation","label"],"additionalProperties":false}"#,
+        description: "Create a named workspace in this node's one store with its existing identity. Pass collection as 'new' for one fresh private source or an exact admitted root for one existing source. Project roles share that collection. This does not configure a resident home, private journal, archive, credentials or delivery receipts. READ access covers the entire collection. Do not combine collection with routes. Otherwise omit routes to create a fresh private collection bundle, or supply a nonempty complete list of existing local role/root choices from config_list_collections. After successful workspace publication, newly requested roots are separately selected for native sync. A selection failure does not roll back publication: reinspect before retrying. No sharing grant, key, path, secret or global workspace default is changed. Pass the observation from config_inspect; returns the exact workspace revision for ordinary faculty calls.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"label":{"type":"string"},"collection":{"type":"string","minLength":1},"routes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"role":{"type":"string"},"root":{"type":"string"}},"required":["role","root"],"additionalProperties":false}}},"required":["observation","label"],"additionalProperties":false}"#,
     },
     Tool {
         name: "config_edit_workspace",
@@ -164,6 +164,7 @@ struct Route {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
+    collection: Option<String>,
     observation: String,
     label: String,
     routes: Option<Vec<Route>>,
@@ -623,7 +624,16 @@ impl ConfigMcp {
             "config_create_workspace" => {
                 let args: Create = mcp::decode_arguments(arguments)?;
                 current(&view, &args.observation)?;
-                let id = if let Some(choices) = args.routes {
+                let id = if let Some(source) = args.collection {
+                    if args.routes.is_some() {
+                        bail!("choose either one collection or explicit routes");
+                    }
+                    let root = match source.as_str() {
+                        "new" => None,
+                        handle => Some(parse_handle(handle)?),
+                    };
+                    node.create_project(&view, &args.label, root)?
+                } else if let Some(choices) = args.routes {
                     let discovery = Discovery::from_snapshot(
                         view.observed.snapshot().clone(),
                         node.writer.id(),
