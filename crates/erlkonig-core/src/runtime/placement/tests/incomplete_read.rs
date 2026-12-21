@@ -122,7 +122,7 @@ fn one_pass(
     #[cfg(feature = "embedded-drive")]
     let mut residents = embedded::Residents::new(Default::default());
     let mut lost_runs = None;
-    let mut placement_watch = faculties::storage::ScopeWatch::default();
+    let mut placement_watch = PlacementWatch::default();
     observe(
         spawn,
         &fixture.provision,

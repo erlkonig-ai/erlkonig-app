@@ -671,7 +671,7 @@ pub(super) fn run(
         );
         let mut paused = false;
         let mut observe_now = false;
-        let mut placement_watch = faculties::storage::ScopeWatch::default();
+        let mut placement_watch = PlacementWatch::default();
         enum LoopEvent {
             Stop,
             Drain(DrainCommand),
@@ -963,6 +963,22 @@ fn placement_fault(
     anyhow::Error::new(ProvisionLost(error))
 }
 
+#[derive(Default)]
+struct PlacementWatch {
+    watch: faculties::storage::ScopeWatch,
+    /// Deterministic settled outcome `(lost_runs, optional problem text)` for
+    /// the watched snapshot, so steady capacity/standing problems preserve
+    /// their exact visible status without re-scanning Spawn/Archive every 1 s.
+    settled: Option<(usize, Option<String>)>,
+}
+
+impl PlacementWatch {
+    fn clear(&mut self) {
+        self.watch.clear();
+        self.settled = None;
+    }
+}
+
 fn observe(
     spawn: &Spawn,
     provision: &PlacementExecutor,
@@ -970,7 +986,7 @@ fn observe(
     stop: &watch::Receiver<bool>,
     state: &Arc<Mutex<Status>>,
     lost_runs_out: &mut Option<usize>,
-    placement_watch: &mut faculties::storage::ScopeWatch,
+    placement_watch: &mut PlacementWatch,
     #[cfg(unix)] hosted: (&Spawn, &mut hosted::Children),
     #[cfg(feature = "embedded-drive")] residents: &mut embedded::Residents,
 ) -> Result<()> {
@@ -991,8 +1007,13 @@ fn observe(
         .ok();
     if !local_attention
         && let Some((ref sampled_before, key)) = pre_snapshot
-        && placement_watch.is_unchanged(sampled_before, key)
+        && placement_watch.watch.is_unchanged(sampled_before, key)
+        && let Some((lost_runs, ref problem)) = placement_watch.settled
     {
+        *lost_runs_out = Some(lost_runs);
+        if let Some(problem) = problem {
+            anyhow::bail!("{problem}");
+        }
         return Ok(());
     }
     placement_watch.clear();
@@ -1031,8 +1052,8 @@ fn observe(
     let mut lost_runs = 0usize;
     let mut started_any = false;
     let mut has_local_provider = false;
-    #[cfg(feature = "embedded-drive")]
-    let resident_workers_before = residents.worker_count();
+    let mut has_external_busy = false;
+    let mut has_transient_error = !problems.is_empty();
     for zooid in &placed.zooids {
         if *stop.borrow() {
             break;
@@ -1054,8 +1075,18 @@ fn observe(
         if let (Some(model), Some(spec)) = (&provision.model, placement.model_spec) {
             if model.spec() != spec {
                 problems.push(format!("{} binds model {spec:x}, absent from this node", placement.name));
-            } else if let Err(error) = residents.start(spawn, placement, model.clone(), host, provision.launcher.clone(), state.clone()) {
-                problems.push(format!("{}: {error:#}", placement.name));
+            } else {
+                match residents.start(spawn, placement, model.clone(), host, provision.launcher.clone(), state.clone()) {
+                    Ok(embedded::StartOutcome::Started) => started_any = true,
+                    Ok(embedded::StartOutcome::AlreadyRunning) => {}
+                    Ok(embedded::StartOutcome::CapacityFull) => {
+                        problems.push(format!("{}: all provisioned model sessions are occupied", placement.name));
+                    }
+                    Err(error) => {
+                        has_transient_error = true;
+                        problems.push(format!("{}: {error:#}", placement.name));
+                    }
+                }
             }
             continue;
         }
@@ -1093,7 +1124,10 @@ fn observe(
                 (spawn.realise(&request), None)
             } else {
                 match children.realise(parent, provision, host, placement, request) {
-                    Ok(outcome) => (Ok(outcome.realised), outcome.lost_run),
+                    Ok(outcome) => {
+                        has_external_busy |= outcome.external_busy;
+                        (Ok(outcome.realised), outcome.lost_run)
+                    }
                     Err(error) => (Err(error), None),
                 }
             };
@@ -1171,19 +1205,19 @@ fn observe(
                 }
             }
             Ok(Realised::Refused(_)) => {}
-            Err(error) => problems.push(format!(
-                "declaration {:x}: {error:#}",
-                placement.declaration
-            )),
+            Err(error) => {
+                has_transient_error = true;
+                problems.push(format!(
+                    "declaration {:x}: {error:#}",
+                    placement.declaration
+                ));
+            }
         }
     }
     *lost_runs_out = Some(lost_runs);
-    ensure!(problems.is_empty(), "{}", problems.join("\n"));
-    #[cfg(feature = "embedded-drive")]
-    if residents.worker_count() != resident_workers_before {
-        started_any = true;
-    }
-    let mut settle_ready = !started_any && !has_local_provider && !*stop.borrow();
+    let problem_text = (!problems.is_empty()).then(|| problems.join("\n"));
+    let mut settle_ready =
+        !started_any && !has_local_provider && !has_external_busy && !has_transient_error && !*stop.borrow();
     #[cfg(unix)]
     {
         settle_ready &= !children.needs_attention();
@@ -1204,7 +1238,11 @@ fn observe(
         ]
         .into_iter()
         .filter_map(|role| workspace.routes.get(&role).copied());
-        placement_watch.record(sampled_before, key, watched);
+        placement_watch.watch.record(sampled_before, key, watched);
+        placement_watch.settled = Some((lost_runs, problem_text.clone()));
+    }
+    if let Some(problem) = problem_text {
+        anyhow::bail!("{problem}");
     }
     Ok(())
 }
