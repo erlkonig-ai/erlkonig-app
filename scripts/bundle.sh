@@ -58,6 +58,17 @@ cp "$executable" "$tmp/Contents/MacOS/erlkonig"
 chmod 755 "$tmp/Contents/MacOS/erlkonig"
 cp -R "$repo/plugin" "$tmp/Contents/Resources/plugin"
 cp -R "$repo/notices" "$tmp/Contents/Resources/notices"
+# Rust guest dependency kits: built by this same executable from the release's
+# own guests/ workspace (never a path a zooid supplies), so the kit's source
+# digest is the release's. A reused app carries its kits over unchanged.
+if [ -n "$reuse" ]; then
+    if [ -d "$reuse/Contents/Resources/rust-kits" ]; then
+        cp -R "$reuse/Contents/Resources/rust-kits" "$tmp/Contents/Resources/rust-kits"
+    fi
+else
+    rust_kit_receipt=$("$executable" rust-kit stage --guests-dir "$repo/guests" \
+        --out-dir "$tmp/Contents/Resources/rust-kits" --target-dir "$out/rust-kit-target.noindex")
+fi
 if [ -n "$icon_renderer" ]; then
     "$repo/scripts/make-app-icon.sh" "$out/icon.noindex" "$icon_renderer"
 else
@@ -83,6 +94,9 @@ fi
         printf 'composition Faculty catalog with workspace-scoped ERP and Revolver importer\n'
     fi
     printf 'cargo-lock-sha256 %s\n' "$(shasum -a 256 "$repo/Cargo.lock" | cut -d' ' -f1)"
+    if [ -n "${rust_kit_receipt:-}" ]; then
+        printf '%s\n' "$rust_kit_receipt" | python3 -I -c 'import json,sys; r=json.load(sys.stdin); print("rust-kit %s source-digest %s digest %s files %d" % (r["name"], r["source_digest"], r["digest"], r["file_count"]))'
+    fi
     printf 'app-icon-sha256 %s\n' "$(shasum -a 256 "$tmp/Contents/Resources/Erlkonig.icns" | cut -d' ' -f1)"
     printf 'app-icon-crown-source-sha256 %s\n' "$(shasum -a 256 "$repo/ios/native/crates/erlkonig-crown/src/lib.rs" | cut -d' ' -f1)"
     printf 'app-icon-geometry exact production crown::frame(Duration::ZERO, None, false, false)\n'
