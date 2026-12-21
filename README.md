@@ -103,15 +103,14 @@ erlkonig bind-node --data-dir /absolute/app-data --pile /absolute/self.pile \
   --key /absolute/signing.key --expect-public EXPECTED_PUBLIC_KEY
 erlkonig gui --data-dir /absolute/app-data \
   --zooid-workspace WORKSPACE_NAME_OR_ID --zooid-provider PROVIDER \
-  --zooid-workdir /absolute/work-root --zooid-tools /absolute/cohort-generation
+  --zooid-workdir /absolute/work-root
 ```
 
-All four `--zooid-*` options are required together. The tools directory must
-contain executable `zooid`, `faculties` and `secrets`; their canonical paths are
-fixed for this owner lifetime, instead of following active cohort aliases.
-Provider credentials and commands still come from the trusted local account.
+All three `--zooid-*` options are required together. Hosted zooids run through
+this `erlkonig` executable's embedded `zooid` subcommand, and provider
+credentials and commands still come from the trusted local account.
 Replicated declarations cannot enable this executor or change its local
-workspace, provider policy or tool generation. The existing workspace WRITE
+workspace or provider policy. The existing workspace WRITE
 checks and host-local path restrictions still apply. A missing workspace is
 reported by the placement worker without launching a child; a missing or
 mismatched bound key refuses node startup without creating a replacement key.
