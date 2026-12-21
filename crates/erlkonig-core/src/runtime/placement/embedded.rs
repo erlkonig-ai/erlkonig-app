@@ -117,6 +117,12 @@ pub(super) struct Residents {
     stops: Stops,
     bound: Bound,
 }
+pub(super) enum StartOutcome {
+    Started,
+    AlreadyRunning,
+    CapacityFull,
+}
+
 impl Residents {
     pub fn new(stops: Stops) -> Self {
         Self {
@@ -124,6 +130,12 @@ impl Residents {
             stops,
             bound: Default::default(),
         }
+    }
+
+    pub(super) fn needs_attention(&self) -> bool {
+        self.workers
+            .iter()
+            .any(|worker| worker.join.as_ref().is_some_and(JoinHandle::is_finished))
     }
 
     pub fn reconcile(&mut self, placed: &Placed) -> Result<()> {
@@ -179,14 +191,13 @@ impl Residents {
         host: HostKey,
         launcher: Arc<dyn Launcher>,
         state: Arc<Mutex<Status>>,
-    ) -> Result<()> {
+    ) -> Result<StartOutcome> {
         if self.workers.iter().any(|w| w.zooid == placement.zooid) {
-            return Ok(());
+            return Ok(StartOutcome::AlreadyRunning);
         }
-        ensure!(
-            self.workers.iter().filter(|w| w.join.is_some()).count() < model.slots(),
-            "all provisioned model sessions are occupied"
-        );
+        if self.workers.iter().filter(|w| w.join.is_some()).count() >= model.slots() {
+            return Ok(StartOutcome::CapacityFull);
+        }
         let stop = self.stops.session()?;
         let life_stop = stop.clone();
         let owner_stop = self.stops.owner.clone();
@@ -222,7 +233,7 @@ impl Residents {
             stop,
             join: Some(join),
         });
-        Ok(())
+        Ok(StartOutcome::Started)
     }
 
     pub fn finish(&mut self) -> Result<()> {
