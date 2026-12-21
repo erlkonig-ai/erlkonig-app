@@ -299,6 +299,11 @@ fn child_only_low_rlimit_capture_survives_exhaustion() {
         let original_limits = limits;
         limits.rlim_cur = limits.rlim_max.min(64);
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) }, 0);
+        // An inherited descriptor numbered at or above the lowered limit stays
+        // open (lowering cannot close it), so the expected count is what is
+        // open now plus what this loop opens, not the soft limit itself.
+        let before = super::self_census().unwrap();
+        assert!(before.complete);
         let mut fds = [-1; 128];
         let mut used = 0;
         loop {
@@ -332,7 +337,8 @@ fn child_only_low_rlimit_capture_survives_exhaustion() {
             captured.handler.limits,
             Some((limits.rlim_cur, limits.rlim_max))
         );
-        assert_eq!(captured.handler.census.unwrap().count, limits.rlim_cur);
+        let expected = before.count + used as u64;
+        assert_eq!(captured.handler.census.unwrap().count, expected);
         assert!(captured.handler.census.unwrap().complete);
         // Recovery publishes that same real low-limit snapshot to a throwaway
         // node, not the test environment's (cleared) PILE or signing identity.
@@ -355,7 +361,7 @@ fn child_only_low_rlimit_capture_survives_exhaustion() {
             { triblespace::core::metadata::tag: fd::KIND_FD_EXHAUSTION,
                 fd::handler_snapshot: _?snapshot },
             { _?snapshot @ fd::soft_limit: limits.rlim_cur as u128,
-                fd::fd_count: limits.rlim_cur as u128,
+                fd::fd_count: expected as u128,
                 fd::monotonic_ns: captured.handler.monotonic_ns.unwrap() },
         ])));
         drop(observed);
@@ -398,4 +404,6 @@ fn raising_the_open_file_limit_never_lowers_it_and_stays_within_the_hard_limit()
     assert!(now.rlim_cur <= now.rlim_max);
     // A second call changes nothing.
     assert_eq!(super::raise_open_file_limit(), Some((after, after)));
+    // Leave the test process as it was for the tests that run after this one.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &start) }, 0);
 }
