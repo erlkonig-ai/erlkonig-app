@@ -10,14 +10,14 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use erlkonig_core::HOST_TARGET;
 use erlkonig_core::config::NodeBinding;
+use erlkonig_core::faculty_artifact::FacultyExportSpec;
 use erlkonig_core::init;
 use erlkonig_core::lean_faculty::{
-    LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, build_input_resource,
-    compile_verified_sources,
+    LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_verified_sources,
 };
 use erlkonig_core::loaded_faculty::{
-    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
-    LoadedFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
+    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LoadedFacultyRuntime,
+    WorkspaceFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
     select_workspace_tool_pinned_with_roles,
 };
 use erlkonig_core::node_store::NodeStore;
@@ -257,14 +257,14 @@ fn full_zero_json_habits_v2_matches_builtin_byte_for_byte() -> anyhow::Result<()
             },
         ],
         exports: vec![
-            LeanExportSpec::host_bytes("erlkonig_habit_v2_add"),
-            LeanExportSpec::host_bytes("erlkonig_habit_v2_list"),
-            LeanExportSpec::host_bytes("erlkonig_habit_v2_due"),
-            LeanExportSpec::host_bytes("erlkonig_habit_v2_show"),
-            LeanExportSpec::host_bytes("erlkonig_habit_v2_done"),
-            LeanExportSpec::host_bytes("erlkonig_habit_v2_pause"),
-            LeanExportSpec::host_bytes("erlkonig_habit_v2_resume"),
-            LeanExportSpec::host_bytes("erlkonig_habit_v2_check"),
+            FacultyExportSpec::host_bytes("erlkonig_habit_v2_add"),
+            FacultyExportSpec::host_bytes("erlkonig_habit_v2_list"),
+            FacultyExportSpec::host_bytes("erlkonig_habit_v2_due"),
+            FacultyExportSpec::host_bytes("erlkonig_habit_v2_show"),
+            FacultyExportSpec::host_bytes("erlkonig_habit_v2_done"),
+            FacultyExportSpec::host_bytes("erlkonig_habit_v2_pause"),
+            FacultyExportSpec::host_bytes("erlkonig_habit_v2_resume"),
+            FacultyExportSpec::host_bytes("erlkonig_habit_v2_check"),
         ],
     };
     let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec)?;
@@ -415,9 +415,10 @@ fn full_zero_json_habits_v2_matches_builtin_byte_for_byte() -> anyhow::Result<()
     let ws_b_hex = format!("{ws_b:X}");
 
     let runtime: Arc<dyn LoadedFacultyRuntime> =
-        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-            [faculty_col.handle(), sel_col.handle()],
-        ));
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ]));
 
     let pile_path = layout.default_pile();
     let signer_clone = signer.clone();

@@ -24,9 +24,18 @@ use triblespace::core::metadata;
 use triblespace::core::repo::StorageFlush;
 
 use super::*;
-use crate::lean_faculty::{LoadedLeanFaculty, artifact_resource, host_op_probe};
+use crate::faculty_artifact::{LoadedFaculty, artifact_resource, host_op_probe};
 
 const SYMBOL: &str = "erlkonig_goals_list";
+const SYMBOL_RESOLVE: &str = "erlkonig_goals_resolve";
+const SYMBOL_PRIORITIES: &str = "erlkonig_goals_priorities";
+const SYMBOL_SHOW: &str = "erlkonig_goals_show";
+const SYMBOL_ADD: &str = "erlkonig_goals_add";
+const SYMBOL_MOVE: &str = "erlkonig_goals_move";
+const SYMBOL_TAG: &str = "erlkonig_goals_tag";
+const SYMBOL_NOTE: &str = "erlkonig_goals_note";
+const SYMBOL_PRIORITIZE: &str = "erlkonig_goals_prioritize";
+const SYMBOL_DEPRIORITIZE: &str = "erlkonig_goals_deprioritize";
 
 /// The guest image, built once by cargo from this checkout.
 static IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -64,7 +73,7 @@ struct Fixture {
     _dir: tempfile::TempDir,
     goals: Goals,
     host: ScopedWorkspaceHost,
-    guest: Arc<LoadedLeanFaculty>,
+    guest: Arc<LoadedFaculty>,
 }
 
 impl Fixture {
@@ -102,12 +111,9 @@ impl Fixture {
         add(&goals, "The last goal", "todo", None, &[]);
 
         let inputs = CapabilityResource::new([7; 32]);
-        let guest = LoadedLeanFaculty::load_verified_bytes(
-            inputs,
-            artifact_resource(inputs, &IMAGE),
-            &IMAGE,
-        )
-        .unwrap();
+        let guest =
+            LoadedFaculty::load_verified_bytes(inputs, artifact_resource(inputs, &IMAGE), &IMAGE)
+                .unwrap();
         Self {
             _dir: dir,
             goals,
@@ -137,6 +143,20 @@ impl Fixture {
     }
 
     fn guest(&self, args: &Value) -> Result<Board> {
+        self.guest_call(SYMBOL, false, args)
+    }
+
+    fn guest_call(&self, symbol: &str, writable: bool, args: &Value) -> Result<Board> {
+        let host = ScopedWorkspaceHost {
+            workspace_id: self.host.workspace_id,
+            allowed_roles: self.host.allowed_roles.clone(),
+            allowed_write_roles: if writable {
+                BTreeSet::from([GOALS])
+            } else {
+                BTreeSet::new()
+            },
+            scoped_storage: self.host.scoped_storage.clone(),
+        };
         let mut board = Board {
             text: String::new(),
             notes: Vec::new(),
@@ -151,8 +171,8 @@ impl Fixture {
         };
         host_abi::invoke_host_bytes(
             &self.guest,
-            SYMBOL,
-            &self.host,
+            symbol,
+            &host,
             args.as_object().unwrap(),
             &mut Out::new(&mut emit),
         )?;
@@ -318,7 +338,10 @@ fn every_failed_host_operation_is_the_calls_error() {
     .unwrap();
     let ops = ops.take();
     let kinds: BTreeSet<u32> = ops.iter().copied().collect();
-    for op in [1, 2, 3, 7, 14, 15, 16, 17] {
+    // Bulk `goals/read.rs` (`faculties 7a0e838c`) scans `(goal, tag)` once via
+    // ops 1..=3 instead of probing per-goal constants via op 16 (which is still
+    // tested directly in `guests/erlkonig-guest/tests/same_answers.rs`).
+    for op in [1, 2, 3, 4, 5, 7, 14, 15, 17] {
         assert!(kinds.contains(&op), "op {op} is never asked: {kinds:?}");
     }
 
@@ -367,6 +390,1011 @@ fn an_argument_the_tool_does_not_take_is_refused() {
         let error = format!("{:#}", board.guest(&args).err().expect("refused"));
         assert!(error.contains(says), "{error}");
     }
+}
+
+#[test]
+fn rust_guest_write_ops_enforce_write_roles_and_match_hosted_read_after_write() {
+    let fixture = Fixture::new(|_, _| ());
+    let seeded_id = add(&fixture.goals, "Seeded goal", "todo", None, &["alpha"]);
+    let seeded_hex = format!("{seeded_id:x}");
+    let seeded_prefix = &seeded_hex[..10];
+    let before = fixture.hosted(&json!({"all": true}));
+
+    // 1. Read-only host (empty allowed_write_roles): every write tool refuses
+    //    and leaves the board completely unchanged.
+    for (symbol, args) in [
+        (SYMBOL_ADD, json!({"title": "Blocked write"})),
+        (SYMBOL_MOVE, json!({"id": seeded_prefix, "status": "doing"})),
+        (SYMBOL_TAG, json!({"id": seeded_prefix, "tags": ["beta"]})),
+    ] {
+        let err = format!(
+            "{:#}",
+            fixture
+                .guest_call(symbol, false, &args)
+                .err()
+                .expect("write must be refused without allowed_write_roles")
+        );
+        assert!(err.contains("undeclared write_role"), "{symbol}: {err}");
+    }
+    assert_eq!(fixture.hosted(&json!({"all": true})).text, before.text);
+
+    // 2. Writable host: goals_add (with tags + note + reference) -> read-after-write parity.
+    let added = fixture
+        .guest_call(
+            SYMBOL_ADD,
+            true,
+            &json!({
+                "title": "Guest-authored goal",
+                "status": "todo",
+                "tags": ["write", "rust", "write"],
+                "note": "Check [design](wiki:abcd1234) carefully"
+            }),
+        )
+        .unwrap();
+    let lines: Vec<&str> = added.text.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", added.text);
+    let goal_hex = lines[0]
+        .strip_prefix("Added goal ")
+        .expect("Added goal line");
+    assert_eq!(goal_hex.len(), 32, "{goal_hex}");
+    let note_prefix = lines[1]
+        .strip_prefix("Added note ")
+        .and_then(|s| s.strip_suffix(&format!(" to goal {goal_hex}")))
+        .expect("Added note line");
+    assert_eq!(note_prefix.len(), 32, "{note_prefix}");
+
+    let hosted_after_add = fixture.hosted(&json!({"all": true}));
+    let guest_after_add = fixture.guest(&json!({"all": true})).unwrap();
+    assert_eq!(guest_after_add.text, hosted_after_add.text);
+    assert!(hosted_after_add.text.contains("Guest-authored goal"));
+    let shown = fixture.goals.show(goal_hex).unwrap().text;
+    assert!(shown.contains("Title: Guest-authored goal"), "{shown}");
+    assert!(shown.contains("Status: todo"), "{shown}");
+    assert!(shown.contains("Tags: rust, write"), "{shown}");
+    assert!(
+        shown.contains("Check [design](wiki:abcd1234) carefully"),
+        "{shown}"
+    );
+    assert!(shown.contains("wiki:abcd1234"), "{shown}");
+
+    // 3. goals_add with a parent prefix and an email address (not an @mention).
+    let child_added = fixture
+        .guest_call(
+            SYMBOL_ADD,
+            true,
+            &json!({
+                "title": "Child contacting ada@example.org",
+                "parent": &goal_hex[..10],
+                "status": "todo"
+            }),
+        )
+        .unwrap();
+    assert!(
+        child_added.text.starts_with("Added goal "),
+        "{}",
+        child_added.text
+    );
+    assert_eq!(
+        fixture.guest(&json!({"all": true})).unwrap().text,
+        fixture.hosted(&json!({"all": true})).text
+    );
+
+    // 4. goals_move via prefix: updates maintained LWW status register immediately.
+    let moved = fixture
+        .guest_call(
+            SYMBOL_MOVE,
+            true,
+            &json!({"id": &goal_hex[..10], "status": " DOING "}),
+        )
+        .unwrap();
+    assert_eq!(moved.text, format!("Moved goal {goal_hex} to doing\n"));
+    let hosted_doing = fixture.hosted(&json!({"statuses": ["doing"]}));
+    let guest_doing = fixture.guest(&json!({"statuses": ["doing"]})).unwrap();
+    assert_eq!(guest_doing.text, hosted_doing.text);
+    assert!(
+        hosted_doing.text.contains("Guest-authored goal"),
+        "{}",
+        hosted_doing.text
+    );
+
+    // 5. goals_tag with one new tag + one already-held tag -> exact render::tagged output.
+    let tagged = fixture
+        .guest_call(
+            SYMBOL_TAG,
+            true,
+            &json!({"id": &goal_hex[..10], "tags": ["urgent", "rust"]}),
+        )
+        .unwrap();
+    assert_eq!(
+        tagged.text,
+        format!("Tagged goal {goal_hex}: urgent\nGoal {goal_hex} already has: rust\n")
+    );
+    assert_eq!(
+        fixture.guest(&json!({"tags": ["urgent"]})).unwrap().text,
+        fixture.hosted(&json!({"tags": ["urgent"]})).text
+    );
+
+    // 6. goals_tag when all requested tags are already held -> genuine no-op (zero write ops).
+    let ops = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&ops);
+    let noop = host_op_probe::during(
+        move |op| {
+            seen.borrow_mut().push(op);
+            Ok(())
+        },
+        || {
+            fixture.guest_call(
+                SYMBOL_TAG,
+                true,
+                &json!({"id": goal_hex, "tags": ["urgent", "rust"]}),
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        noop.text,
+        format!("Goal {goal_hex} already has: rust, urgent\n")
+    );
+    let noop_ops = ops.take();
+    assert!(
+        !noop_ops.iter().any(|op| matches!(op, 8 | 9 | 10)),
+        "all-held goals_tag must issue zero write ops, saw {noop_ops:?}"
+    );
+
+    // 7. Refusal cases must issue zero write ops and leave the board unchanged.
+    let missing_hex = format!("{:x}", genid().id);
+    let board_before_refusals = fixture.hosted(&json!({"all": true})).text;
+    for (symbol, args, expected) in [
+        (
+            SYMBOL_TAG,
+            json!({"id": missing_hex, "tags": ["x"]}),
+            "tags are added to existing goals only",
+        ),
+        (
+            SYMBOL_TAG,
+            json!({"id": goal_hex, "tags": []}),
+            "at least one tag is required",
+        ),
+        (
+            SYMBOL_MOVE,
+            json!({"id": goal_hex, "status": "done", "persona": "ada"}),
+            "Relations role is required",
+        ),
+        (
+            SYMBOL_ADD,
+            json!({"title": "Tell @ada about this"}),
+            "Relations role is required",
+        ),
+    ] {
+        let ops = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&ops);
+        let err = format!(
+            "{:#}",
+            host_op_probe::during(
+                move |op| {
+                    seen.borrow_mut().push(op);
+                    Ok(())
+                },
+                || fixture.guest_call(symbol, true, &args),
+            )
+            .err()
+            .expect("must refuse")
+        );
+        assert!(err.contains(expected), "{symbol}: {err}");
+        let used = ops.take();
+        assert!(
+            !used.iter().any(|op| matches!(op, 8 | 9 | 10)),
+            "{symbol} refusal must issue zero write ops, saw {used:?}"
+        );
+    }
+    assert_eq!(
+        fixture.hosted(&json!({"all": true})).text,
+        board_before_refusals
+    );
+}
+
+#[test]
+fn every_failed_host_operation_in_write_tools_rolls_back_cleanly() {
+    let fixture = Fixture::new(|_, _| ());
+    let goal_id = add(&fixture.goals, "Rollback target", "todo", None, &["keep"]);
+    let goal_prefix = format!("{goal_id:x}")[..10].to_owned();
+
+    // Check move (OP_STAGE_INTRINSIC + OP_STAGE_ROOTED + OP_PUT_BLOB + OP_NOW_TAI)
+    // and tag (stage_fragment -> OP_PUT_BLOB + OP_STAGE_ROOTED).
+    for (symbol, args, required_ops) in [
+        (
+            SYMBOL_MOVE,
+            json!({"id": goal_prefix, "status": "doing"}),
+            &[1u32, 2, 8, 9, 10, 11, 14, 17][..],
+        ),
+        (
+            SYMBOL_TAG,
+            json!({"id": goal_prefix, "tags": ["added-tag"]}),
+            &[1u32, 2, 8, 10, 14, 17][..],
+        ),
+    ] {
+        // Measure the exact op sequence on a fresh fixture first.
+        let probe_fixture = Fixture::new(|_, _| ());
+        let probe_id = add(
+            &probe_fixture.goals,
+            "Probe target",
+            "todo",
+            None,
+            &["keep"],
+        );
+        let mut probe_args = args.clone();
+        probe_args["id"] = json!(format!("{probe_id:x}")[..10]);
+        let ops = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&ops);
+        host_op_probe::during(
+            move |op| {
+                seen.borrow_mut().push(op);
+                Ok(())
+            },
+            || probe_fixture.guest_call(symbol, true, &probe_args),
+        )
+        .unwrap();
+        let ops = ops.take();
+        let kinds: BTreeSet<u32> = ops.iter().copied().collect();
+        for &op in required_ops {
+            assert!(
+                kinds.contains(&op),
+                "{symbol}: expected op {op}, got {kinds:?}"
+            );
+        }
+
+        let before = fixture.hosted(&json!({"all": true})).text;
+        for fail in 0..ops.len() {
+            let asked = Rc::new(Cell::new(0usize));
+            let count = Rc::clone(&asked);
+            let result = host_op_probe::during(
+                move |_| {
+                    let n = count.replace(count.get() + 1);
+                    if n == fail {
+                        Err(format!("planted write failure {fail}"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || fixture.guest_call(symbol, true, &args),
+            );
+            let err = match result {
+                Err(error) => format!("{error:#}"),
+                Ok(out) => panic!(
+                    "{symbol} failure {fail} (op {}) succeeded:\n{}",
+                    ops[fail], out.text
+                ),
+            };
+            assert!(
+                err.contains(&format!("planted write failure {fail}")),
+                "{symbol} failure {fail} (op {}) reported: {err}",
+                ops[fail]
+            );
+            assert_eq!(
+                asked.get(),
+                fail + 1,
+                "{symbol} kept asking after failure {fail}"
+            );
+            assert_eq!(
+                fixture.hosted(&json!({"all": true})).text,
+                before,
+                "{symbol} failure {fail} (op {}) leaked partial writes!",
+                ops[fail]
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_guest_resolve_priorities_and_show_match_hosted_byte_for_byte() {
+    let fixture = Fixture::new(|goals, commit| {
+        awkward(goals, commit);
+        // Add a note with supersedes, references, tags, and multiline text so
+        // `goals_show` covers every rendered section.
+        let g = add(
+            goals,
+            "Show coverage goal",
+            "doing",
+            None,
+            &["show-tag", "alpha"],
+        );
+        let first = goals
+            .note(
+                &format!("{g:x}"),
+                "Line one\nLine two with [doc](wiki:1234abcd)",
+                NoteOptions {
+                    tags: &["n1".to_owned()],
+                    references: &["files:aaaa1111".to_owned()],
+                    supersedes: &[],
+                    persona: None,
+                },
+            )
+            .unwrap();
+        goals
+            .note(
+                &format!("{g:x}"),
+                "",
+                NoteOptions {
+                    tags: &[],
+                    references: &[],
+                    supersedes: &[format!("{:x}", first.note)],
+                    persona: None,
+                },
+            )
+            .unwrap();
+    });
+
+    // 1. `goals_priorities`: exact text + notes parity across all filter cases.
+    for case in CASES {
+        let mut args: Value = serde_json::from_str(case).unwrap();
+        let guest = fixture.guest_call(SYMBOL_PRIORITIES, false, &args).unwrap();
+        args.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        let strings = |name: &str| -> Vec<String> {
+            args.get(name)
+                .map(|v| serde_json::from_value(v.clone()).unwrap())
+                .unwrap_or_default()
+        };
+        let hosted = fixture
+            .goals
+            .priorities(ListOptions {
+                statuses: &strings("statuses"),
+                tags: &strings("tags"),
+                all: args["all"].as_bool().unwrap_or(false),
+            })
+            .unwrap();
+        assert_eq!(guest.text, hosted.text, "priorities text {case}");
+        assert_eq!(guest.notes, hosted.notes, "priorities notes {case}");
+    }
+
+    // 2. `goals_resolve` & `goals_show`: exact byte-for-byte parity on every goal.
+    let all_facts = fixture.host.read_role_facts(GOALS).unwrap();
+    let goal_ids: Vec<Id> = find!(
+        g: Id,
+        pattern!(&all_facts, [{ ?g @ metadata::tag: &KIND_GOAL_ID }])
+    )
+    .collect();
+    assert!(goal_ids.len() >= 10, "expected rich fixture goals");
+
+    for goal_id in &goal_ids {
+        let full = format!("{goal_id:x}");
+        let prefix = &full[..10];
+        let guest_resolved = fixture
+            .guest_call(SYMBOL_RESOLVE, false, &json!({"prefix": prefix}))
+            .unwrap();
+        let hosted_resolved = fixture.goals.resolve(prefix).unwrap();
+        assert_eq!(guest_resolved.text, format!("{hosted_resolved:x}\n"));
+
+        let guest_shown = fixture
+            .guest_call(SYMBOL_SHOW, false, &json!({"id": prefix}))
+            .unwrap();
+        let hosted_shown = fixture.goals.show(prefix).unwrap();
+        assert_eq!(guest_shown.text, hosted_shown.text, "show {full}");
+        assert_eq!(guest_shown.notes, hosted_shown.notes, "show notes {full}");
+    }
+
+    // Missing / empty prefix errors on `goals_resolve`.
+    assert!(
+        fixture
+            .guest_call(SYMBOL_RESOLVE, false, &json!({"prefix": "deadbeef00"}))
+            .is_err()
+    );
+    assert!(
+        fixture
+            .guest_call(SYMBOL_RESOLVE, false, &json!({"prefix": "  "}))
+            .is_err()
+    );
+}
+
+#[test]
+fn rust_guest_goals_note_with_person_and_group_mentions_matches_hosted_parity() {
+    use faculties::relations::{ProfileInput, Relations};
+    use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = crate::paths::Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir).unwrap();
+    crate::init::prepare(&layout.bootstrap()).unwrap();
+    let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+    let (goals_col, rel_col) = storage
+        .with_store(|store, signer, _| {
+            let g = store
+                .collection("goals", private_policy(signer.verifying_key()))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            let r = store
+                .collection("relations", private_policy(signer.verifying_key()))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok((g, r))
+        })
+        .unwrap();
+    let scoped = storage.clone().with_collections(BTreeMap::from([
+        (GOALS, goals_col.handle()),
+        (RELATIONS, rel_col.handle()),
+    ]));
+    let goals = Goals::with_storage(scoped.clone());
+    let relations = Relations::with_storage(scoped.clone());
+
+    let profile = |label: &str, aliases: &[&str]| ProfileInput {
+        label: label.to_owned(),
+        aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
+        affinities: Vec::new(),
+        first_name: None,
+        last_name: None,
+        display_name: None,
+        note: None,
+        teams_user_ids: Vec::new(),
+        emails: Vec::new(),
+        phones: Vec::new(),
+        company: None,
+        position: None,
+        profile_urls: Vec::new(),
+    };
+    let ada_id = relations
+        .add(profile("ada", &["lovelace"]), None, &[])
+        .unwrap()
+        .value
+        .person;
+    let grace_id = relations
+        .add(profile("grace", &[]), None, &[])
+        .unwrap()
+        .value
+        .person;
+    let ghost_id = relations
+        .add(profile("ghost", &[]), None, &[])
+        .unwrap()
+        .value
+        .person;
+    relations.retire(&format!("{ghost_id:x}")).unwrap();
+    let group_id = relations.group_create("team-core").unwrap().group;
+    relations
+        .group_add("team-core", &format!("{ada_id:x}"))
+        .unwrap();
+    relations
+        .group_add("team-core", &format!("{grace_id:x}"))
+        .unwrap();
+
+    let guest_goal = add(&goals, "Guest mention target", "todo", None, &[]);
+    let hosted_goal = add(&goals, "Hosted mention target", "todo", None, &[]);
+    let prior_note = goals
+        .note(
+            &format!("{guest_goal:x}"),
+            "Original note",
+            NoteOptions::default(),
+        )
+        .unwrap()
+        .note;
+    let prior_hosted_note = goals
+        .note(
+            &format!("{hosted_goal:x}"),
+            "Original note",
+            NoteOptions::default(),
+        )
+        .unwrap()
+        .note;
+
+    let inputs = CapabilityResource::new([9; 32]);
+    let guest =
+        LoadedFaculty::load_verified_bytes(inputs, artifact_resource(inputs, &IMAGE), &IMAGE)
+            .unwrap();
+    let make_host = |writable: bool| ScopedWorkspaceHost {
+        workspace_id: genid().id,
+        allowed_roles: BTreeSet::from([GOALS, RELATIONS]),
+        allowed_write_roles: if writable {
+            BTreeSet::from([GOALS])
+        } else {
+            BTreeSet::new()
+        },
+        scoped_storage: scoped.clone(),
+    };
+    let invoke = |symbol: &str, writable: bool, args: &Value| -> Result<Board> {
+        let host = make_host(writable);
+        let mut board = Board {
+            text: String::new(),
+            notes: Vec::new(),
+        };
+        let mut emit = |part| {
+            match part {
+                Part::Text { text } => board.text.push_str(&text),
+                Part::Note { text } => board.notes.push(text),
+                _ => panic!("expected text/note"),
+            }
+            Ok(())
+        };
+        host_abi::invoke_host_bytes(
+            &guest,
+            symbol,
+            &host,
+            args.as_object().unwrap(),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(board)
+    };
+
+    // 1. Read-only host refuses `goals_note` cleanly.
+    let ro_err = format!(
+        "{:#}",
+        invoke(
+            SYMBOL_NOTE,
+            false,
+            &json!({"id": format!("{guest_goal:x}"), "note": "Blocked"})
+        )
+        .err()
+        .expect("read-only must refuse goals_note")
+    );
+    assert!(ro_err.contains("undeclared write_role"), "{ro_err}");
+
+    // 2. Call guest `goals_note` and hosted `Goals::note` with the exact same
+    //    person alias mention, group mention, retired mention, unknown mention,
+    //    email, tags, references, supersedes, and persona attribution!
+    let note_body = "Coordinate with @lovelace and @team-core, skip @ghost and @nobody and dev@example.org; see [spec](wiki:deadbeef)";
+    let guest_goal_hex = format!("{guest_goal:x}");
+    let guest_receipt = invoke(
+        SYMBOL_NOTE,
+        true,
+        &json!({
+            "id": &guest_goal_hex[..10],
+            "note": note_body,
+            "tags": ["sync", "review"],
+            "references": ["files:12345678"],
+            "supersedes": [format!("{prior_note:x}")],
+            "persona": "grace"
+        }),
+    )
+    .unwrap();
+    let guest_note_hex = guest_receipt
+        .text
+        .trim()
+        .strip_prefix("Added note ")
+        .and_then(|s| s.strip_suffix(&format!(" to goal {guest_goal_hex}")))
+        .unwrap_or_else(|| panic!("unexpected note receipt: {}", guest_receipt.text));
+    let guest_note_id = Id::from_hex(guest_note_hex).unwrap();
+
+    let hosted_added = goals
+        .note(
+            &format!("{hosted_goal:x}"),
+            note_body,
+            NoteOptions {
+                tags: &["sync".to_owned(), "review".to_owned()],
+                references: &["files:12345678".to_owned()],
+                supersedes: &[format!("{prior_hosted_note:x}")],
+                persona: Some("grace"),
+            },
+        )
+        .unwrap();
+
+    // 3. Verify exact `board::mention` and `board::by` fact parity!
+    let facts = make_host(false).read_role_facts(GOALS).unwrap();
+    let mentions_of = |entity: Id| -> BTreeSet<Id> {
+        find!(m: Id, pattern!(&facts, [{ entity @ board::mention: ?m }])).collect()
+    };
+    let actors_of = |entity: Id| -> BTreeSet<Id> {
+        find!(b: Id, pattern!(&facts, [{ entity @ board::by: ?b }])).collect()
+    };
+    let expected_mentions = BTreeSet::from([ada_id, group_id]);
+    assert_eq!(mentions_of(hosted_added.note), expected_mentions);
+    assert_eq!(
+        mentions_of(guest_note_id),
+        expected_mentions,
+        "guest @mentions must match hosted person + group resolution exactly"
+    );
+    assert_eq!(actors_of(hosted_added.note), BTreeSet::from([grace_id]));
+    assert_eq!(actors_of(guest_note_id), BTreeSet::from([grace_id]));
+
+    // 4. `goals_show` parity (guest vs hosted) on the guest-noted goal.
+    let guest_show = invoke(SYMBOL_SHOW, false, &json!({"id": guest_goal_hex})).unwrap();
+    let hosted_show = goals.show(&guest_goal_hex).unwrap();
+    assert_eq!(guest_show.text, hosted_show.text);
+    assert!(
+        guest_show.text.contains(&format!("by {grace_id:x}")),
+        "{}",
+        guest_show.text
+    );
+    assert!(guest_show.text.contains("tags: #review #sync"));
+    assert!(
+        guest_show
+            .text
+            .contains("refs: files:12345678, wiki:deadbeef")
+    );
+    assert!(
+        guest_show
+            .text
+            .contains(&format!("supersedes: {prior_note:x}"))
+    );
+
+    // 5. Verify `goals_add` (with @ada in title, @team-core in note, persona grace)
+    //    and `goals_move` (with persona ada) also resolve Relations cleanly.
+    let add_out = invoke(
+        SYMBOL_ADD,
+        true,
+        &json!({
+            "title": "Follow up with @ada",
+            "status": "todo",
+            "note": "Notify @team-core",
+            "persona": "grace"
+        }),
+    )
+    .unwrap();
+    let add_lines: Vec<&str> = add_out.text.lines().collect();
+    let new_goal_hex = add_lines[0].strip_prefix("Added goal ").unwrap();
+    let new_goal_id = Id::from_hex(new_goal_hex).unwrap();
+    let new_note_hex = add_lines[1]
+        .strip_prefix("Added note ")
+        .and_then(|s| s.strip_suffix(&format!(" to goal {new_goal_hex}")))
+        .unwrap();
+    let new_note_id = Id::from_hex(new_note_hex).unwrap();
+    invoke(
+        SYMBOL_MOVE,
+        true,
+        &json!({"id": new_goal_hex, "status": "doing", "persona": "ada"}),
+    )
+    .unwrap();
+    let facts_after = make_host(false).read_role_facts(GOALS).unwrap();
+    let goal_mentions: BTreeSet<Id> =
+        find!(m: Id, pattern!(&facts_after, [{ new_goal_id @ board::mention: ?m }])).collect();
+    let note_mentions: BTreeSet<Id> =
+        find!(m: Id, pattern!(&facts_after, [{ new_note_id @ board::mention: ?m }])).collect();
+    assert_eq!(goal_mentions, BTreeSet::from([ada_id]));
+    assert_eq!(note_mentions, BTreeSet::from([group_id]));
+    let shown_new = goals.show(new_goal_hex).unwrap().text;
+    assert!(
+        shown_new.contains(&format!("todo by {grace_id:x}")),
+        "{shown_new}"
+    );
+    assert!(
+        shown_new.contains(&format!("doing by {ada_id:x}")),
+        "{shown_new}"
+    );
+
+    // 6. Negative validation cases on `goals_note` (retired persona, bad supersedes, empty ref).
+    for (args, expected) in [
+        (
+            json!({"id": guest_goal_hex, "note": "x", "persona": "ghost"}),
+            "retired",
+        ),
+        (
+            json!({"id": guest_goal_hex, "note": "x", "supersedes": ["short"]}),
+            "full 32-char note id",
+        ),
+        (
+            json!({"id": guest_goal_hex, "note": "x", "supersedes": [format!("{:x}", genid().id)]}),
+            "not an existing note",
+        ),
+        (
+            json!({"id": guest_goal_hex, "note": "x", "references": ["   "]}),
+            "reference must not be empty",
+        ),
+    ] {
+        let err = format!(
+            "{:#}",
+            invoke(SYMBOL_NOTE, true, &args).err().expect("must refuse")
+        );
+        assert!(err.contains(expected), "{err}");
+    }
+}
+
+#[test]
+fn rust_guest_prioritize_deprioritize_and_merged_cycle_match_hosted_parity() {
+    use faculties::relations::{ProfileInput, Relations};
+    use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = crate::paths::Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir).unwrap();
+    crate::init::prepare(&layout.bootstrap()).unwrap();
+    let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+    let (goals_col, rel_col) = storage
+        .with_store(|store, signer, _| {
+            let g = store
+                .collection("goals", private_policy(signer.verifying_key()))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            let r = store
+                .collection("relations", private_policy(signer.verifying_key()))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok((g, r))
+        })
+        .unwrap();
+    let scoped = storage.clone().with_collections(BTreeMap::from([
+        (GOALS, goals_col.handle()),
+        (RELATIONS, rel_col.handle()),
+    ]));
+    let goals = Goals::with_storage(scoped.clone());
+    let relations = Relations::with_storage(scoped.clone());
+    let ada_id = relations
+        .add(
+            ProfileInput {
+                label: "ada".to_owned(),
+                aliases: Vec::new(),
+                affinities: Vec::new(),
+                first_name: None,
+                last_name: None,
+                display_name: None,
+                note: None,
+                teams_user_ids: Vec::new(),
+                emails: Vec::new(),
+                phones: Vec::new(),
+                company: None,
+                position: None,
+                profile_urls: Vec::new(),
+            },
+            None,
+            &[],
+        )
+        .unwrap()
+        .value
+        .person;
+
+    let parent = add(&goals, "Parent", "todo", None, &[]);
+    let child = add(&goals, "Child", "todo", Some(parent), &[]);
+    let high = add(&goals, "High", "todo", None, &[]);
+    let mid = add(&goals, "Mid", "todo", None, &[]);
+    let low = add(&goals, "Low", "todo", None, &[]);
+    let cyc_a = add(&goals, "Cycle A", "todo", None, &[]);
+    let cyc_b = add(&goals, "Cycle B", "todo", None, &[]);
+    let hex = |id: Id| format!("{id:x}");
+
+    let inputs = CapabilityResource::new([11; 32]);
+    let guest =
+        LoadedFaculty::load_verified_bytes(inputs, artifact_resource(inputs, &IMAGE), &IMAGE)
+            .unwrap();
+    let make_host = |writable: bool| ScopedWorkspaceHost {
+        workspace_id: genid().id,
+        allowed_roles: BTreeSet::from([GOALS, RELATIONS]),
+        allowed_write_roles: if writable {
+            BTreeSet::from([GOALS])
+        } else {
+            BTreeSet::new()
+        },
+        scoped_storage: scoped.clone(),
+    };
+    let invoke = |symbol: &str, writable: bool, args: &Value| -> Result<Board> {
+        let host = make_host(writable);
+        let mut board = Board {
+            text: String::new(),
+            notes: Vec::new(),
+        };
+        let mut emit = |part| {
+            match part {
+                Part::Text { text } => board.text.push_str(&text),
+                Part::Note { text } => board.notes.push(text),
+                _ => panic!("expected text/note"),
+            }
+            Ok(())
+        };
+        host_abi::invoke_host_bytes(
+            &guest,
+            symbol,
+            &host,
+            args.as_object().unwrap(),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(board)
+    };
+    let assert_all_readers_match = |label: &str, ids: &[Id]| {
+        let guest_list = invoke(SYMBOL, false, &json!({"all": true})).unwrap();
+        let hosted_list = goals
+            .board(ListOptions {
+                statuses: &[],
+                tags: &[],
+                all: true,
+            })
+            .unwrap();
+        assert_eq!(guest_list.text, hosted_list.text, "{label}: list text");
+        assert_eq!(guest_list.notes, hosted_list.notes, "{label}: list notes");
+
+        let guest_pri = invoke(SYMBOL_PRIORITIES, false, &json!({"all": true})).unwrap();
+        let hosted_pri = goals
+            .priorities(ListOptions {
+                statuses: &[],
+                tags: &[],
+                all: true,
+            })
+            .unwrap();
+        assert_eq!(guest_pri.text, hosted_pri.text, "{label}: priorities text");
+        assert_eq!(
+            guest_pri.notes, hosted_pri.notes,
+            "{label}: priorities notes"
+        );
+
+        for &id in ids {
+            let h = hex(id);
+            let guest_show = invoke(SYMBOL_SHOW, false, &json!({"id": h})).unwrap();
+            let hosted_show = goals.show(&h).unwrap();
+            assert_eq!(guest_show.text, hosted_show.text, "{label}: show {h}");
+        }
+    };
+
+    // 1. Read-only host refuses both prioritize and deprioritize.
+    for (sym, args) in [
+        (
+            SYMBOL_PRIORITIZE,
+            json!({"higher": hex(high), "over": hex(mid)}),
+        ),
+        (
+            SYMBOL_DEPRIORITIZE,
+            json!({"higher": hex(high), "over": hex(mid)}),
+        ),
+    ] {
+        let err = format!(
+            "{:#}",
+            invoke(sym, false, &args)
+                .err()
+                .expect("read-only must refuse")
+        );
+        // deprioritize checks active edge before staging; prioritize refuses at staging.
+        assert!(
+            err.contains("undeclared write_role")
+                || err.contains("no active priority relationship"),
+            "{sym}: {err}"
+        );
+    }
+
+    // 2. Prioritize chain high > mid > low with persona attribution.
+    assert_eq!(
+        invoke(
+            SYMBOL_PRIORITIZE,
+            true,
+            &json!({"higher": &hex(high)[..10], "over": &hex(mid)[..10], "persona": "ada"})
+        )
+        .unwrap()
+        .text,
+        "High > Mid\n"
+    );
+    assert_eq!(
+        invoke(
+            SYMBOL_PRIORITIZE,
+            true,
+            &json!({"higher": &hex(mid)[..10], "over": &hex(low)[..10]})
+        )
+        .unwrap()
+        .text,
+        "Mid > Low\n"
+    );
+    assert_all_readers_match("after chain", &[high, mid, low]);
+
+    // Verify `board::by` attribution landed on `high`'s priority snapshot.
+    let facts = make_host(false).read_role_facts(GOALS).unwrap();
+    let high_by: BTreeSet<Id> = find!(
+        by: Id,
+        pattern!(&facts, [{ _?snap @
+            metadata::tag: &KIND_PRIORITY_ID,
+            board::priority_of: &high,
+            board::by: ?by,
+        }])
+    )
+    .collect();
+    assert_eq!(high_by, BTreeSet::from([ada_id]));
+
+    // 3. Writer refusals match hosted exactly: self, cycle, parent-over-child.
+    for (args, expected) in [
+        (
+            json!({"higher": hex(high), "over": hex(high)}),
+            "cannot prioritize a goal over itself",
+        ),
+        (
+            json!({"higher": hex(low), "over": hex(high)}),
+            "would create a priority cycle",
+        ),
+        (
+            json!({"higher": hex(parent), "over": hex(child)}),
+            "children are implicitly prioritized over their parents",
+        ),
+    ] {
+        let guest_err = format!(
+            "{:#}",
+            invoke(SYMBOL_PRIORITIZE, true, &args)
+                .err()
+                .expect("guest must refuse")
+        );
+        let hosted_err = format!(
+            "{:#}",
+            goals
+                .prioritize(
+                    args["higher"].as_str().unwrap(),
+                    args["over"].as_str().unwrap(),
+                    None
+                )
+                .err()
+                .expect("hosted must refuse")
+        );
+        assert!(guest_err.contains(expected), "guest: {guest_err}");
+        assert!(hosted_err.contains(expected), "hosted: {hosted_err}");
+    }
+
+    // 4. Direct flip (`low > mid` while `mid > low`) is allowed via causal override!
+    assert_eq!(
+        invoke(
+            SYMBOL_PRIORITIZE,
+            true,
+            &json!({"higher": hex(low), "over": hex(mid)})
+        )
+        .unwrap()
+        .text,
+        "Low > Mid\n"
+    );
+    assert_all_readers_match("after flip", &[high, mid, low]);
+
+    // 5. Deprioritize removes active edge; repeating it fails cleanly.
+    assert_eq!(
+        invoke(
+            SYMBOL_DEPRIORITIZE,
+            true,
+            &json!({"higher": &hex(high)[..10], "over": &hex(mid)[..10], "persona": "ada"})
+        )
+        .unwrap()
+        .text,
+        "Removed: High > Mid\n"
+    );
+    assert_all_readers_match("after deprioritize", &[high, mid, low]);
+    let repeat_err = format!(
+        "{:#}",
+        invoke(
+            SYMBOL_DEPRIORITIZE,
+            true,
+            &json!({"higher": hex(high), "over": hex(mid)})
+        )
+        .err()
+        .expect("repeat deprioritize must fail")
+    );
+    assert!(
+        repeat_err.contains("no active priority relationship between these goals"),
+        "{repeat_err}"
+    );
+
+    // 6. Merged priority cycle written directly (as concurrent replica sync
+    //    produces): two peers concurrently rank `cyc_a` over `cyc_b`'s bottom
+    //    snapshot and `cyc_b` over `cyc_a`'s bottom snapshot. Readers (`list`,
+    //    `priorities`, `show`) MUST cope and match hosted byte-for-byte!
+    storage
+        .with_store(|store, signer, runtime| {
+            let t0 = faculties::clock::point_now()?;
+            let (b_a, snap_a0) = faculties::goals::priority_snapshot_fragment(cyc_a, [], t0);
+            let (b_b, snap_b0) = faculties::goals::priority_snapshot_fragment(cyc_b, [], t0);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let t1 = faculties::clock::point_now()?;
+            let (over_ab, _) = faculties::goals::priority_snapshot_fragment(cyc_a, [snap_b0], t1);
+            let (over_ba, _) = faculties::goals::priority_snapshot_fragment(cyc_b, [snap_a0], t1);
+            let mut frag = faculties::goals::kind_catalog_fragment();
+            frag += b_a;
+            frag += b_b;
+            frag += over_ab;
+            frag += over_ba;
+            store
+                .commit(goals_col, signer, frag)
+                .map_err(|e| anyhow!("{e:?}"))?;
+            runtime.block_on(faculties::storage::ensure_downstream(
+                store, goals_col, signer,
+            ))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert_all_readers_match("with merged cycle", &[cyc_a, cyc_b]);
+    let pri_with_cycle = invoke(SYMBOL_PRIORITIES, false, &json!({"all": true})).unwrap();
+    assert!(
+        pri_with_cycle.text.contains("Cycle A") && pri_with_cycle.text.contains("Cycle B"),
+        "{}",
+        pri_with_cycle.text
+    );
+    assert!(
+        pri_with_cycle.notes.iter().any(|n| n.contains("cycle")),
+        "expected cycle diagnostic note, got {:?}",
+        pri_with_cycle.notes
+    );
+
+    // Deprioritizing one side of the merged cycle resolves it cleanly.
+    assert_eq!(
+        invoke(
+            SYMBOL_DEPRIORITIZE,
+            true,
+            &json!({"higher": hex(cyc_a), "over": hex(cyc_b)})
+        )
+        .unwrap()
+        .text,
+        "Removed: Cycle A > Cycle B\n"
+    );
+    assert_all_readers_match("after breaking merged cycle", &[cyc_a, cyc_b]);
 }
 
 /// What a call costs, by operation. Run by hand:

@@ -33,6 +33,10 @@ fn run() -> Result<bool> {
         erlkonig_core::runtime::run_discord_live_command(argv.skip(1))?;
         return Ok(true);
     }
+    if argv.peek().is_some_and(|arg| arg == "rust-kit") {
+        erlkonig_core::rust_faculty::run_rust_kit_command(argv.skip(1))?;
+        return Ok(true);
+    }
     if argv.peek().is_some_and(|arg| arg == "mcp-stdio") {
         erlkonig_core::transport::stdio_command(&argv.collect::<Vec<_>>())
             .map_err(anyhow::Error::msg)?;
@@ -72,6 +76,7 @@ fn run() -> Result<bool> {
                 args.wemm,
                 args.tier1_watcher_socket,
                 args.discord_live_config,
+                args.rust_kits_dir,
             )?;
             Ok(true)
         }

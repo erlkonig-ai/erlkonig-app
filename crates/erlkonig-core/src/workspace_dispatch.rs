@@ -69,6 +69,7 @@ pub struct WorkspaceDispatch {
     local_import: Option<LocalImport>,
     tool_gate: Option<ToolBoundaryGate>,
     loaded_faculty: Option<Arc<dyn LoadedFacultyRuntime>>,
+    rust_dep_kits: Arc<std::sync::RwLock<BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
     tool_list_changes: Option<faculties::mcp::notifications::ToolListChanges>,
 }
 
@@ -198,8 +199,19 @@ impl WorkspaceDispatch {
             local_import: None,
             tool_gate: None,
             loaded_faculty: None,
+            rust_dep_kits: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             tool_list_changes: None,
         })
+    }
+
+    /// Attach host-registered Rust dependency kits available by name to
+    /// `faculty_compile_publish(language: "rust", kit: ...)`.
+    pub fn with_rust_dep_kits(
+        mut self,
+        kits: Arc<std::sync::RwLock<BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
+    ) -> Self {
+        self.rust_dep_kits = kits;
+        self
     }
 
     /// Attach a live MCP `notifications/tools/list_changed` hub notified
@@ -666,12 +678,18 @@ impl Faculty for WorkspaceDispatch {
                 faculty_mcp::FACULTY_COMPILE_PUBLISH.name,
                 faculty_mcp::FACULTY_SELECT.name,
             ]);
+            let rust_kits_snapshot = self
+                .rust_dep_kits
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let changed = faculty_mcp::call_faculty_tool(
                 name,
                 selected.arguments,
                 &workspace_storage,
                 &trusted,
                 &reserved,
+                &rust_kits_snapshot,
                 out,
             )?;
             if changed && let Some(changes) = &self.tool_list_changes {

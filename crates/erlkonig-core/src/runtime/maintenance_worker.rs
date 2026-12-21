@@ -5,6 +5,7 @@ use super::shared_pile::SharedPile;
 use super::worker_stop::WorkerStop;
 use super::*;
 use tokio::sync::oneshot;
+use triblespace::core::collection::CollectionRead as _;
 
 /// Latest-value selection handed from `node_session` to the worker thread.
 #[derive(Clone)]
@@ -108,6 +109,18 @@ pub(super) fn run(
                 metrics,
                 diagnostics,
             );
+            let mut demand_dirty = true;
+            let mut current_rule_roots: Option<Result<Vec<CollectionHandle>, String>> = None;
+            let mut metrics_family_cache: Option<(
+                PileSnapshot,
+                Vec<CollectionHandle>,
+                triblespace::core::repo::StoreDependencies,
+                PATCH<32, IdentitySchema>,
+            )> = None;
+            let mut rule_roots_watch: Option<(
+                PileSnapshot,
+                triblespace::core::repo::StoreDependencies,
+            )> = None;
 
             let stop_check = stop.clone();
             loop {
@@ -118,23 +131,79 @@ pub(super) fn run(
                     biased;
                     _ = stop.cancelled() => break,
                     result = async {
-                        let demand = targets.borrow_and_update().clone();
+                        if demand_dirty || targets.has_changed().unwrap_or(true) {
+                            let demand = targets.borrow_and_update().clone();
+                            driver.retarget(demand.maintenance.iter().copied().map(Target::Handle));
+                            current_rule_roots = Some(demand.rule_roots);
+                            rule_roots_watch = None;
+                            demand_dirty = false;
+                        }
                         store.refresh()?;
                         let snapshot = store.snapshot()?;
-                        let family = metrics_maintenance_targets(&snapshot, metrics_root)?;
-                        apply_rule_roots(&mut rules, &snapshot, demand.rule_roots, status);
+                        let collections = snapshot.collections()?;
+                        let family_fresh = metrics_family_cache.as_mut().is_some_and(
+                            |(prev, prev_cols, deps, _)| {
+                                if *prev_cols == collections
+                                    && snapshot.changes_for(prev, deps) == StoreChanges::NONE
+                                {
+                                    *prev = snapshot.clone();
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                        );
+                        if !family_fresh {
+                            let observed =
+                                triblespace::core::collection::observed_store::ObservedStore::new(
+                                    snapshot.clone(),
+                                );
+                            let family = metrics_maintenance_targets(&observed, metrics_root)?;
+                            let mut deps = observed.dependencies();
+                            // Collection handles are checked directly via `collections` above;
+                            // data commits do not change descriptor relationships.
+                            deps.all_records = false;
+                            deps.records = Default::default();
+                            metrics_family_cache =
+                                Some((snapshot.clone(), collections, deps, family));
+                        }
+                        let family = &metrics_family_cache
+                            .as_ref()
+                            .expect("metrics family populated")
+                            .3;
+                        let rules_fresh = rule_roots_watch.as_mut().is_some_and(|(prev, deps)| {
+                            if snapshot.changes_for(prev, deps) == StoreChanges::NONE {
+                                *prev = snapshot.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if !rules_fresh {
+                            let observed =
+                                triblespace::core::collection::observed_store::ObservedStore::new(
+                                    snapshot.clone(),
+                                );
+                            let routed = current_rule_roots
+                                .as_ref()
+                                .expect("rule roots populated")
+                                .clone();
+                            apply_rule_roots(&mut rules, &observed, routed, status);
+                            rule_roots_watch = Some((snapshot.clone(), observed.dependencies()));
+                        }
                         drop(snapshot);
-                        driver.retarget(demand.maintenance.iter().copied().map(Target::Handle));
                         match writer {
                             crate::node_keys::NodeWriter::Legacy(signer) => {
-                                driver.tick(&mut store, signer, &mut |event| observer(event, &family)).await?;
+                                driver
+                                    .tick(&mut store, signer, &mut |event| observer(event, family))
+                                    .await?;
                             }
                             crate::node_keys::NodeWriter::Keyed(keyed) => {
                                 driver
                                     .tick_keyed(
                                         &mut store,
                                         keyed.signer(),
-                                        &mut |event| observer(event, &family),
+                                        &mut |event| observer(event, family),
                                     )
                                     .await?;
                             }
@@ -149,7 +218,9 @@ pub(super) fn run(
                         }
                         // A changed target set or incoming sync bytes wake an idle worker immediately.
                         tokio::select! {
-                            _ = targets.changed() => {},
+                            _ = targets.changed() => {
+                                demand_dirty = true;
+                            },
                             _ = wake.notified() => {},
                             _ = tokio::time::sleep(rules.wait_after(now, started.elapsed())) => {},
                         }

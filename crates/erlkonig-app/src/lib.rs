@@ -34,6 +34,11 @@ pub fn transport_command(args: &[std::ffi::OsString]) -> Result<bool, String> {
         return erlkonig_core::config_projection::command(&args[1..])
             .map_err(|error| format!("{error:#}"));
     }
+    if args.first().is_some_and(|arg| arg == "rust-kit") {
+        erlkonig_core::rust_faculty::run_rust_kit_command(args[1..].iter().cloned())
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
+    }
     if erlkonig_core::node_cli::run(args).map_err(|error| format!("{error:#}"))? {
         return Ok(true);
     }

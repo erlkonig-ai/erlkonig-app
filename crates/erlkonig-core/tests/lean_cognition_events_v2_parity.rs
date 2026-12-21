@@ -1,7 +1,7 @@
 //! End-to-end verification of ALL 2/2 zero-JSON `CognitionEventsV2.lean` MCP
 //! tools (`patience_extend` = 1/1 Patience, `reason_record` = 1/1 Reason)
 //! running on ABI v2 (`HostBytes`) through `loaded_faculty.rs` /
-//! `LeanToolHandler` / `WorkspaceDispatch` (`b246c8b1`).
+//! `FacultyToolHandler` / `WorkspaceDispatch` (`b246c8b1`).
 //!
 //! Proves:
 //! 1. Mechanical zero-JSON & portability checks across all 5 Lean modules.
@@ -21,14 +21,14 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use erlkonig_core::HOST_TARGET;
 use erlkonig_core::config::NodeBinding;
+use erlkonig_core::faculty_artifact::FacultyExportSpec;
 use erlkonig_core::init;
 use erlkonig_core::lean_faculty::{
-    LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, build_input_resource,
-    compile_verified_sources,
+    LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_verified_sources,
 };
 use erlkonig_core::loaded_faculty::{
-    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
-    LoadedFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
+    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LoadedFacultyRuntime,
+    WorkspaceFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
     select_workspace_tool_pinned_with_roles,
 };
 use erlkonig_core::node_store::NodeStore;
@@ -192,8 +192,8 @@ fn full_zero_json_patience_and_reason_v2_match_builtin_facts_and_receipts() -> a
             mk_mod("CognitionEventsV2", COGNITION_EVENTS_V2_SRC),
         ],
         exports: vec![
-            LeanExportSpec::host_bytes("erlkonig_patience_v2_extend"),
-            LeanExportSpec::host_bytes("erlkonig_reason_v2_record"),
+            FacultyExportSpec::host_bytes("erlkonig_patience_v2_extend"),
+            FacultyExportSpec::host_bytes("erlkonig_reason_v2_record"),
         ],
     };
     let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec)?;
@@ -300,9 +300,10 @@ fn full_zero_json_patience_and_reason_v2_match_builtin_facts_and_receipts() -> a
     let ws_b_hex = format!("{ws_b_id:X}");
 
     let runtime: Arc<dyn LoadedFacultyRuntime> =
-        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-            [faculty_col.handle(), sel_col.handle()],
-        ));
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ]));
     let pile_for_cfg = layout.default_pile();
     let signer_for_cfg = signer.clone();
     let dispatch = WorkspaceDispatch::new(binding, move || {

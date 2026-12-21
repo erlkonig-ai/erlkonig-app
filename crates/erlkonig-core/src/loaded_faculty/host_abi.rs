@@ -1,5 +1,5 @@
 //! Zero-JSON ABI v2 host-callback dispatcher (`HostBytes`) for
-//! [`super::LeanToolHandler`] (`b246c8b1`).
+//! [`super::FacultyToolHandler`] (`b246c8b1`).
 //!
 //! Lifecycle per invocation:
 //! 1. Acquire `Storage::with_store` ONCE before entering Lean to freeze one
@@ -7,7 +7,7 @@
 //!    resident attached `LwwQuery` registers (discovered domain-agnostically
 //!    via `derived::attached_to` + `LwwRegisterBlob::bind`). Release the store
 //!    lock BEFORE invoking Lean.
-//! 2. Invoke `LoadedLeanFaculty::call_host` with opcodes `1..=16`:
+//! 2. Invoke `LoadedFaculty::call_host` with opcodes `1..=16`:
 //!    - `1..=6`, `16`: batched `FactArchive` + `LwwQuery` leaf operations
 //!    - `7`: fact-projected `OP_GET_BLOB` (only handles returned by admitted
 //!      pattern queries or staged via `OP_PUT_BLOB` are authorized)
@@ -42,7 +42,7 @@ use triblespace::core::trible::{IntrinsicEntityRow, build_intrinsic_entity};
 use triblespace::prelude::*;
 
 use super::ScopedWorkspaceHost;
-use crate::lean_faculty::LoadedLeanFaculty;
+use crate::faculty_artifact::LoadedFaculty;
 
 pub const OP_LEAF_PATTERN_ESTIMATE: u32 = 1;
 pub const OP_LEAF_PATTERN_PROPOSE: u32 = 2;
@@ -273,10 +273,77 @@ fn encode_mcp_arg(val: Option<&serde_json::Value>) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Resolve current LWW register winners directly from a frozen `FactArchive`
+/// when no maintained `LwwRegisterBlob` attachment exists yet on the source
+/// collection (for example, a freshly created workspace before hosted tools or
+/// maintenance have attached one, or a read-only peer collection).
+///
+/// Mirrors `LwwIndex::query()`'s contract: only states with both a valid
+/// `GenId` under `id_attr` and an order value under `ord_attr` participate;
+/// distinct identities or order keys on a complete state return an error;
+/// per-register winners maximize `(raw_order_key, state_id)`.
+fn resolve_lww_from_facts(
+    facts: &FactArchive,
+    id_attr: Id,
+    ord_attr: Id,
+) -> Result<BTreeSet<[u8; 32]>, String> {
+    let id_attr_inline: Inline<inlineencodings::GenId> = id_attr.to_inline();
+    let ord_attr_inline: Inline<inlineencodings::GenId> = ord_attr.to_inline();
+    let id_attr_term = Term::Const(id_attr_inline);
+    let ord_attr_term = Term::Const(ord_attr_inline);
+    let mut coords: BTreeMap<Id, (Id, [u8; 32])> = BTreeMap::new();
+    for (state, register, key) in find!(
+        (state: Id, register: Id, key: Inline<inlineencodings::R256>),
+        and!(
+            facts.pattern(state, id_attr_term, register),
+            facts.pattern(state, ord_attr_term, key),
+        )
+    ) {
+        match coords.get(&state) {
+            Some(&(prev_reg, prev_key)) => {
+                if prev_reg != register {
+                    return Err(format!(
+                        "state {:X} asserts distinct LWW register identities",
+                        state
+                    ));
+                }
+                if prev_key != key.raw {
+                    return Err(format!(
+                        "state {:X} asserts distinct LWW order values",
+                        state
+                    ));
+                }
+            }
+            None => {
+                coords.insert(state, (register, key.raw));
+            }
+        }
+    }
+    let mut winners: BTreeMap<Id, ([u8; 32], [u8; 16])> = BTreeMap::new();
+    for (state, (register, key)) in coords {
+        let state_raw: [u8; 16] = state.into();
+        let candidate = (key, state_raw);
+        match winners.get(&register) {
+            Some(&existing) if existing >= candidate => {}
+            _ => {
+                winners.insert(register, candidate);
+            }
+        }
+    }
+    Ok(winners
+        .into_values()
+        .map(|(_, state_raw)| {
+            let id = Id::new(state_raw).expect("non-nil state id");
+            let inline: Inline<inlineencodings::GenId> = id.to_inline();
+            inline.raw
+        })
+        .collect())
+}
+
 /// Invoke one ABI v2 (`HostBytes`) Lean tool against a frozen admitted view of
 /// the calling workspace. Zero JSON crosses into Lean.
 pub(super) fn invoke_host_bytes(
-    loaded: &LoadedLeanFaculty,
+    loaded: &LoadedFaculty,
     entry_symbol: &str,
     host: &ScopedWorkspaceHost,
     args_map: &serde_json::Map<String, serde_json::Value>,
@@ -290,6 +357,7 @@ pub(super) fn invoke_host_bytes(
 
     let mut projected_blobs: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut queried_roles: BTreeSet<Id> = BTreeSet::new();
+    let mut fallback_lww: BTreeMap<(Id, Id, Id), BTreeSet<[u8; 32]>> = BTreeMap::new();
     let mut staged_write_role: Option<Id> = None;
     let mut staged_fragment = Fragment::empty();
     let mut notes: Vec<String> = Vec::new();
@@ -490,7 +558,15 @@ pub(super) fn invoke_host_bytes(
                         let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
                         c.estimate(0, &Binding::default()).unwrap_or(0) as u64
                     }
-                    None => 0u64,
+                    None => {
+                        let key = (role, id_attr, ord_attr);
+                        if !fallback_lww.contains_key(&key) {
+                            let resolved =
+                                resolve_lww_from_facts(&view.facts, id_attr, ord_attr)?;
+                            fallback_lww.insert(key, resolved);
+                        }
+                        fallback_lww[&key].len() as u64
+                    }
                 };
                 Ok(est.to_le_bytes().to_vec())
             }
@@ -506,13 +582,23 @@ pub(super) fn invoke_host_bytes(
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
                 queried_roles.insert(role);
-                let Some(lww) = view.lww_registers.get(&(id_attr, ord_attr)) else {
-                    return Ok(0u32.to_le_bytes().to_vec());
+                let vals: Vec<[u8; 32]> = match view.lww_registers.get(&(id_attr, ord_attr)) {
+                    Some(lww) => {
+                        let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
+                        let mut buf = ProposalBuffer::new();
+                        c.propose(0, &Frontier::default(), &mut buf);
+                        buf.live_values(0).copied().collect()
+                    }
+                    None => {
+                        let key = (role, id_attr, ord_attr);
+                        if !fallback_lww.contains_key(&key) {
+                            let resolved =
+                                resolve_lww_from_facts(&view.facts, id_attr, ord_attr)?;
+                            fallback_lww.insert(key, resolved);
+                        }
+                        fallback_lww[&key].iter().copied().collect()
+                    }
                 };
-                let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
-                let mut buf = ProposalBuffer::new();
-                c.propose(0, &Frontier::default(), &mut buf);
-                let vals: Vec<[u8; 32]> = buf.live_values(0).copied().collect();
                 let mut resp = Vec::with_capacity(4 + vals.len() * 32);
                 resp.extend_from_slice(&(vals.len() as u32).to_le_bytes());
                 for raw in vals {
@@ -536,23 +622,39 @@ pub(super) fn invoke_host_bytes(
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
                 queried_roles.insert(role);
-                let Some(lww) = view.lww_registers.get(&(id_attr, ord_attr)) else {
-                    return Ok(vec![0u8; n]);
-                };
-                let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
-                let mut buf = ProposalBuffer::new();
-                buf.open(0);
-                for i in 0..n {
-                    let raw: [u8; 32] = req[52 + i * 32..52 + (i + 1) * 32].try_into().unwrap();
-                    buf.push(raw);
-                }
-                {
-                    let mut cands = buf.region(0);
-                    c.confirm(0, &Frontier::default(), &mut cands);
-                }
                 let mut resp = Vec::with_capacity(n);
-                for i in 0..n {
-                    resp.push(u8::from(buf.is_live(i)));
+                match view.lww_registers.get(&(id_attr, ord_attr)) {
+                    Some(lww) => {
+                        let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
+                        let mut buf = ProposalBuffer::new();
+                        buf.open(0);
+                        for i in 0..n {
+                            let raw: [u8; 32] =
+                                req[52 + i * 32..52 + (i + 1) * 32].try_into().unwrap();
+                            buf.push(raw);
+                        }
+                        {
+                            let mut cands = buf.region(0);
+                            c.confirm(0, &Frontier::default(), &mut cands);
+                        }
+                        for i in 0..n {
+                            resp.push(u8::from(buf.is_live(i)));
+                        }
+                    }
+                    None => {
+                        let key = (role, id_attr, ord_attr);
+                        if !fallback_lww.contains_key(&key) {
+                            let resolved =
+                                resolve_lww_from_facts(&view.facts, id_attr, ord_attr)?;
+                            fallback_lww.insert(key, resolved);
+                        }
+                        let winners = &fallback_lww[&key];
+                        for i in 0..n {
+                            let raw: [u8; 32] =
+                                req[52 + i * 32..52 + (i + 1) * 32].try_into().unwrap();
+                            resp.push(u8::from(winners.contains(&raw)));
+                        }
+                    }
                 }
                 Ok(resp)
             }
@@ -884,5 +986,62 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count_visible(), (2, 0));
+    }
+
+    #[test]
+    fn resolve_lww_from_facts_matches_attached_lww_index_and_handles_ties_and_conflicts() {
+        use triblespace::core::blob::encodings::succinctarchive::SuccinctArchive;
+
+        let id_attr = genid().id;
+        let ord_attr = genid().id;
+        let reg_a = genid().id;
+        let reg_b = genid().id;
+        let s1 = Id::new([1; 16]).unwrap();
+        let s2 = Id::new([2; 16]).unwrap();
+        let s3 = Id::new([3; 16]).unwrap();
+        let s4 = Id::new([4; 16]).unwrap();
+        let incomplete = Id::new([5; 16]).unwrap();
+
+        let mut set = TribleSet::new();
+        let insert_id = |set: &mut TribleSet, e: Id, a: Id, v: Id| {
+            let inline: Inline<inlineencodings::GenId> = v.to_inline();
+            set.insert(&Trible::force(&e, &a, &inline));
+        };
+        let insert_key = |set: &mut TribleSet, e: Id, a: Id, k: [u8; 32]| {
+            set.insert(&Trible::force(
+                &e,
+                &a,
+                &Inline::<inlineencodings::R256>::new(k),
+            ));
+        };
+        // reg_a: s1 (key 1) loses to s2 (key 2).
+        insert_id(&mut set, s1, id_attr, reg_a);
+        insert_key(&mut set, s1, ord_attr, [1; 32]);
+        insert_id(&mut set, s2, id_attr, reg_a);
+        insert_key(&mut set, s2, ord_attr, [2; 32]);
+        // reg_b: s3 and s4 tie on key 5; greater state id (s4) wins.
+        insert_id(&mut set, s3, id_attr, reg_b);
+        insert_key(&mut set, s3, ord_attr, [5; 32]);
+        insert_id(&mut set, s4, id_attr, reg_b);
+        insert_key(&mut set, s4, ord_attr, [5; 32]);
+        // Incomplete state (missing order key) is ignored.
+        insert_id(&mut set, incomplete, id_attr, reg_a);
+
+        let facts = FactArchive::new(vec![SuccinctArchive::from(&set)]);
+        let winners = resolve_lww_from_facts(&facts, id_attr, ord_attr).unwrap();
+        let expected: BTreeSet<[u8; 32]> = [s2, s4]
+            .into_iter()
+            .map(|id| {
+                let inline: Inline<inlineencodings::GenId> = id.to_inline();
+                inline.raw
+            })
+            .collect();
+        assert_eq!(winners, expected);
+
+        // Conflicting order value on a complete state returns an error.
+        insert_key(&mut set, s2, ord_attr, [9; 32]);
+        let bad_facts = FactArchive::new(vec![SuccinctArchive::from(&set)]);
+        let err = resolve_lww_from_facts(&bad_facts, id_attr, ord_attr).unwrap_err();
+        assert!(err.contains("distinct LWW order values"), "{err}");
     }
 }

@@ -63,6 +63,7 @@ pub struct StartupControl {
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
     discord_live: Option<crate::runtime::DiscordLiveConfig>,
     cutover_manifest: Option<std::path::PathBuf>,
+    rust_kits_dir: Option<std::path::PathBuf>,
 }
 
 impl StartupControl {
@@ -84,6 +85,7 @@ impl StartupControl {
             tool_gate: None,
             discord_live: None,
             cutover_manifest: None,
+            rust_kits_dir: None,
         }
     }
 
@@ -127,6 +129,17 @@ impl StartupControl {
 
     pub(crate) fn discord_live(&self) -> Option<crate::runtime::DiscordLiveConfig> {
         self.discord_live.clone()
+    }
+
+    /// Host-owned directory of verified Rust dependency kits to register before
+    /// the owner accepts MCP traffic (overrides release-adjacent discovery).
+    pub fn with_rust_kits_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.rust_kits_dir = Some(dir);
+        self
+    }
+
+    pub(crate) fn rust_kits_dir(&self) -> Option<std::path::PathBuf> {
+        self.rust_kits_dir.clone()
     }
 
     /// Opt in after a trusted local launcher has authorized an exact run and

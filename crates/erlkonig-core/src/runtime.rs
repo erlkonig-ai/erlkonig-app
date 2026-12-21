@@ -99,6 +99,7 @@ pub struct Runtime {
     protected_access: crate::protected_access::ProtectedAccessBridge,
     local_import: crate::local_import::LocalImport,
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
+    rust_dep_kits: Arc<std::sync::RwLock<std::collections::BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
     workers: Vec<JoinHandle<Result<()>>>,
     viewer_workers: Vec<JoinHandle<Result<()>>>,
     viewer_interests: crate::faculties_browser::ViewerInterests,
@@ -241,6 +242,16 @@ impl Runtime {
         // network/TLS worker (Discord gateway, Songbird, Teams, Mail, Web) starts.
         faculties::tls::install_default_provider();
         control.check()?;
+        let initial_rust_dep_kits = match control.rust_kits_dir() {
+            Some(dir) => crate::rust_faculty::load_rust_dep_kits_dir(&dir)
+                .with_context(|| format!("load Rust dependency kits from {}", dir.display()))?,
+            None => match crate::rust_faculty::discover_bundled_rust_kits_dir() {
+                Some(dir) => crate::rust_faculty::load_rust_dep_kits_dir(&dir).with_context(
+                    || format!("load bundled Rust dependency kits from {}", dir.display()),
+                )?,
+                None => std::collections::BTreeMap::new(),
+            },
+        };
         ensure_private_dir(&layout.dir)?;
         let lock = lease(&layout.lock()).context(
             "another Erlkonig owner is using this data directory; stop it before starting this app",
@@ -581,6 +592,7 @@ impl Runtime {
             protected_access: crate::protected_access::ProtectedAccessBridge::default(),
             local_import: crate::local_import::LocalImport::default(),
             tool_gate: control.tool_gate(),
+            rust_dep_kits: Arc::new(std::sync::RwLock::new(initial_rust_dep_kits)),
             workers: Vec::new(),
             viewer_workers: Vec::new(),
             viewer_interests: Default::default(),
@@ -624,6 +636,7 @@ impl Runtime {
         let protected_access = app.protected_access.clone();
         let local_import = app.local_import.clone();
         let tool_gate = app.tool_gate.clone();
+        let rust_dep_kits = app.rust_dep_kits.clone();
         let mcp_url = app.status().mcp_url.context("local MCP address")?;
         let hosted_mcp_url = mcp_url.clone();
         let hosted_storage = shared_storage.clone();
@@ -641,13 +654,14 @@ impl Runtime {
                         let node_dispatch = node.clone();
                         let node_trust = node.clone();
                         let lean_runtime = Arc::new(
-                            crate::loaded_faculty::LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(
+                            crate::loaded_faculty::WorkspaceFacultyRuntime::with_dynamic_host_trusted(
                                 Arc::new(move || {
                                     with_node(&node_trust, NodeStore::config)?
                                         .trusted_faculty_collections()
                                 }),
                             )
-                            .with_local_cache_dir(lean_cache_dir),
+                            .with_local_cache_dir(lean_cache_dir)
+                            .with_rust_dep_kits(rust_dep_kits.clone()),
                         );
                         let mut dispatch = WorkspaceDispatch::with_shared_storage(
                             binding.clone(),
@@ -658,6 +672,7 @@ impl Runtime {
                         .with_protected_access(protected_access)
                         .with_local_import(local_import)
                         .with_loaded_faculty_runtime(lean_runtime.clone())
+                        .with_rust_dep_kits(rust_dep_kits)
                         .with_tool_list_changes(mcp_tool_changes);
                         let mut hosted = hosted_mcp::HostedDispatch::new(
                             binding,
@@ -859,6 +874,26 @@ impl Runtime {
         with_node(&self.node, |node| {
             node.set_trusted_faculty_collection(expected, collection, trusted)
         })
+    }
+
+    /// Register a content-pinned Rust dependency kit by name on this host so
+    /// `faculty_compile_publish(language: "rust", kit: <name>)` can link guest
+    /// crates against it without exposing host filesystem paths to MCP callers.
+    pub fn register_rust_dep_kit(
+        &self,
+        name: impl Into<String>,
+        kit: crate::rust_faculty::RustDepKit,
+    ) -> Result<[u8; 32]> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            bail!("Rust dependency kit name must be non-empty");
+        }
+        let digest = kit.digest().context("validate Rust dependency kit")?;
+        self.rust_dep_kits
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name, kit);
+        Ok(digest)
     }
 
     pub fn create_workspace(&self, expected: &ConfigView, label: &str) -> Result<Id> {
@@ -2651,6 +2686,7 @@ mod tests {
             protected_access: crate::protected_access::ProtectedAccessBridge::default(),
             local_import: crate::local_import::LocalImport::default(),
             tool_gate: None,
+            rust_dep_kits: Default::default(),
             workers: Vec::new(), viewer_workers: Vec::new(), viewer_interests: Default::default(),
             lock: None, startup_notice: None,
         };

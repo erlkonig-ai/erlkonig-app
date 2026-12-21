@@ -2,7 +2,7 @@
 //! (`message_send`, `message_list`, `message_ack`, `message_ack_all`) running
 //! on ABI v2 (`HostBytes`) with cross-collection `Atreides` WCOJ join
 //! (`MESSAGE_ROLE` ⋈ `RELATIONS_ROLE`) through `loaded_faculty.rs` /
-//! `LeanToolHandler` / `WorkspaceDispatch` (`b246c8b1`).
+//! `FacultyToolHandler` / `WorkspaceDispatch` (`b246c8b1`).
 //!
 //! Proves:
 //! 1. Mechanical zero-JSON check across all 5 modules (`Atreides`, `Blake3`,
@@ -28,14 +28,14 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use erlkonig_core::HOST_TARGET;
 use erlkonig_core::config::NodeBinding;
+use erlkonig_core::faculty_artifact::FacultyExportSpec;
 use erlkonig_core::init;
 use erlkonig_core::lean_faculty::{
-    LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, build_input_resource,
-    compile_verified_sources,
+    LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_verified_sources,
 };
 use erlkonig_core::loaded_faculty::{
-    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LeanWorkspaceFacultyRuntime,
-    LoadedFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
+    ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, LoadedFacultyRuntime,
+    WorkspaceFacultyRuntime, publish_tool_revision_with_roles, select_workspace_tool_pinned,
     select_workspace_tool_pinned_with_roles,
 };
 use erlkonig_core::node_store::NodeStore;
@@ -339,10 +339,10 @@ fn full_zero_json_messages_v2_matches_builtin_byte_for_byte() -> anyhow::Result<
             mk_mod("MessagesV2", MESSAGES_V2_SRC),
         ],
         exports: vec![
-            LeanExportSpec::host_bytes("erlkonig_message_v2_send"),
-            LeanExportSpec::host_bytes("erlkonig_message_v2_list"),
-            LeanExportSpec::host_bytes("erlkonig_message_v2_ack"),
-            LeanExportSpec::host_bytes("erlkonig_message_v2_ack_all"),
+            FacultyExportSpec::host_bytes("erlkonig_message_v2_send"),
+            FacultyExportSpec::host_bytes("erlkonig_message_v2_list"),
+            FacultyExportSpec::host_bytes("erlkonig_message_v2_ack"),
+            FacultyExportSpec::host_bytes("erlkonig_message_v2_ack_all"),
         ],
     };
     let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec)?;
@@ -469,9 +469,10 @@ fn full_zero_json_messages_v2_matches_builtin_byte_for_byte() -> anyhow::Result<
     let ws_b_hex = format!("{ws_b_id:X}");
 
     let runtime: Arc<dyn LoadedFacultyRuntime> =
-        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-            [faculty_col.handle(), sel_col.handle()],
-        ));
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ]));
     let excluded = [
         "message_send",
         "message_list",

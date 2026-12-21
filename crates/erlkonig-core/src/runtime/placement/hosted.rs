@@ -62,6 +62,10 @@ pub(super) struct RealiseOutcome {
     /// The zooid's latest run ended lost and is not due a next context
     /// ([`next_context_due`]), with why: left for a person.
     pub(super) lost_run: Option<(Id, String)>,
+    /// True when occupancy came from an external lock/unit/scope rather than
+    /// a tracked child of this `Children` instance, so vacancy changes outside
+    /// the pile and quiet caching must keep polling.
+    pub(super) external_busy: bool,
 }
 
 /// Only process handles, cancellation and pending end observations live
@@ -280,6 +284,10 @@ impl Children {
         Ok(())
     }
 
+    pub(super) fn needs_attention(&mut self) -> bool {
+        !self.recovered || self.live.iter_mut().any(|child| child.ready(false))
+    }
+
     pub(super) fn reconcile(&mut self, spawn: &Spawn, placements: &[&Placement]) -> Vec<String> {
         self.fence_unplaced(placements);
         self.finish_ready(spawn, false)
@@ -348,24 +356,25 @@ impl Children {
     ) -> Result<RealiseOutcome> {
         let launch = &provision.launch;
         let unit = scope(&request.name)?;
-        let in_use = || {
+        let in_use = |external_busy| {
             Ok(RealiseOutcome {
                 realised: Realised::Refused(Refusal::AlreadyRunning {
                     unit: unit.clone(),
                     state: "in use".to_owned(),
                 }),
                 lost_run: None,
+                external_busy,
             })
         };
         if self.busy(&request.name) {
-            return in_use();
+            return in_use(false);
         }
         let Some(owner) = claim(&launch.state_dir, &unit)? else {
             self.recovered = false;
-            return in_use();
+            return in_use(true);
         };
         if !vacant(spawn, &request.name)? {
-            return in_use();
+            return in_use(true);
         }
         // A busy child keeps the binary selected at its commit. Resolve only
         // after acquiring the launch lock and before rendering any scripts.
@@ -404,6 +413,7 @@ impl Children {
                     return Ok(RealiseOutcome {
                         realised: Realised::Refused(refusal),
                         lost_run: None,
+                        external_busy: false,
                     });
                 };
                 if previous.parent_owned && previous.parent_host == [host] && !previous.ended() {
@@ -424,6 +434,7 @@ impl Children {
                     return Ok(RealiseOutcome {
                         realised: Realised::Refused(refusal),
                         lost_run,
+                        external_busy: false,
                     });
                 }
                 spawn.commit(&LaunchRequest::Next {
@@ -439,12 +450,14 @@ impl Children {
                 return Ok(RealiseOutcome {
                     realised: Realised::Refused(refusal),
                     lost_run: None,
+                    external_busy: false,
                 });
             }
             Commit::AlreadyStarted(run) => {
                 return Ok(RealiseOutcome {
                     realised: Realised::Refused(Refusal::AlreadyRealised { run }),
                     lost_run: None,
+                    external_busy: false,
                 });
             }
         };
@@ -524,6 +537,7 @@ impl Children {
                 Ok(RealiseOutcome {
                     realised: Realised::Started(launched),
                     lost_run: None,
+                    external_busy: false,
                 })
             }
             Err(error) => {

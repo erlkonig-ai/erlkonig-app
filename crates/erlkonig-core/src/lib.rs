@@ -11,6 +11,7 @@ pub mod config;
 pub mod config_projection;
 mod config_mcp;
 pub mod credentials;
+pub mod faculty_artifact;
 pub(crate) mod faculty_mcp;
 mod fd_diagnostics;
 mod immune_mcp;

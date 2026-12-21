@@ -678,9 +678,9 @@ fn undeclared_role_is_refused_and_unknown_domain_tool_runs_without_host_knowledg
 
 #[test]
 fn lean_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
+    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, FacultyExportSpec};
     use crate::lean_faculty::{
-        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanBuildSpec, LeanExportSpec,
-        LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
+        LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
     };
     use std::num::NonZeroUsize;
     use triblespace::core::blob::IntoBlob;
@@ -886,7 +886,7 @@ def goalsListV2Entry (input : ByteArray) : IO ByteArray := do
         let spec = LeanBuildSpec {
             entry_module,
             modules,
-            exports: vec![LeanExportSpec::host_bytes(export_sym)],
+            exports: vec![FacultyExportSpec::host_bytes(export_sym)],
         };
         let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
         f.storage
@@ -1010,7 +1010,7 @@ def goalsListV2Entry (input : ByteArray) : IO ByteArray := do
     );
 
     let dispatch = f.dispatch(
-        Arc::new(LeanWorkspaceFacultyRuntime::new(trust, one)),
+        Arc::new(WorkspaceFacultyRuntime::new(trust, one)),
         &["goals_list"],
     );
     let mut server = open_session(&dispatch);
@@ -1144,9 +1144,9 @@ def goalsListV2Entry (input : ByteArray) : IO ByteArray := do
 
 #[test]
 fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact_pinned_bytes() {
+    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, FacultyExportSpec};
     use crate::lean_faculty::{
-        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, LeanBuildSpec, LeanExportSpec,
-        LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
+        LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
     };
     use std::num::NonZeroUsize;
     use triblespace::core::blob::IntoBlob;
@@ -1236,7 +1236,7 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
                 blob_handle: g_h,
             },
         ],
-        exports: vec![LeanExportSpec::host_bytes("erlkonig_goals_v2_list")],
+        exports: vec![FacultyExportSpec::host_bytes("erlkonig_goals_v2_list")],
     };
     let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
     f.storage
@@ -1376,9 +1376,10 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
         ],
     );
 
-    let runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-        [sel_host.handle(), private_faculties.handle()],
-    ));
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        sel_host.handle(),
+        private_faculties.handle(),
+    ]));
     let dispatch = f.dispatch(runtime, &["goals_list"]);
     let mut server = open_session(&dispatch);
 
@@ -1518,9 +1519,9 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
 
 #[test]
 fn cross_host_multi_module_source_bundle_compiles_on_demand_shares_module_and_survives_restart() {
+    use crate::faculty_artifact::FacultyExportSpec;
     use crate::lean_faculty::{
-        LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle,
-        source_bundle_digest,
+        LeanBuildSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle, source_bundle_digest,
     };
     use triblespace::core::blob::IntoBlob;
 
@@ -1565,15 +1566,18 @@ end CrossHostApp
             },
         ],
         exports: vec![
-            LeanExportSpec::host_bytes("erlkonig_cross_one"),
-            LeanExportSpec::host_bytes("erlkonig_cross_two"),
+            FacultyExportSpec::host_bytes("erlkonig_cross_one"),
+            FacultyExportSpec::host_bytes("erlkonig_cross_two"),
         ],
     };
 
     // 1. Canonical zero-JSON binary codec roundtrip + tamper refusal.
     let bundle = OwnedLeanSourceBundle::from_spec(&spec).unwrap();
     let bundle_bytes = bundle.encode();
-    assert_eq!(OwnedLeanSourceBundle::decode(&bundle_bytes).unwrap(), bundle);
+    assert_eq!(
+        OwnedLeanSourceBundle::decode(&bundle_bytes).unwrap(),
+        bundle
+    );
     let mut bad_magic = bundle_bytes.clone();
     bad_magic[0] = b'X';
     assert!(OwnedLeanSourceBundle::decode(&bad_magic).is_err());
@@ -1689,7 +1693,7 @@ end CrossHostApp
     ])));
     let trusted_for_rt = Arc::clone(&trusted_live);
     let runtime1 = Arc::new(
-        LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
+        WorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
             Ok(trusted_for_rt.lock().unwrap().clone())
         }))
         .with_local_cache_dir(cache_dir.clone()),
@@ -1711,7 +1715,10 @@ end CrossHostApp
             .contains("host has not consented"),
         "{refused_untrusted}"
     );
-    assert!(!cache_dir.exists(), "refused compile must write zero cache files");
+    assert!(
+        !cache_dir.exists(),
+        "refused compile must write zero cache files"
+    );
 
     // 4. Control 2: wrong source_digest pin in host-trusted selection MUST refuse BEFORE compiling!
     let bad_source_digest = hex::encode([0xCCu8; 32]);
@@ -1741,7 +1748,10 @@ end CrossHostApp
             .contains("does not match host selection source_digest pin"),
         "{refused_bad_pin}"
     );
-    assert!(!cache_dir.exists(), "mismatched source_digest must write zero cache files");
+    assert!(
+        !cache_dir.exists(),
+        "mismatched source_digest must write zero cache files"
+    );
 
     // 5. Pin both tools by exact platform-independent `source_digest` (no binary pin!) ->
     //    ignores foreign-OS binary, compiles multi-module bundle locally on demand ONCE,
@@ -1781,7 +1791,10 @@ end CrossHostApp
     ));
     assert!(out_one.starts_with("cross-host-ok:one:"), "{out_one}");
     assert_eq!(runtime1.loaded_modules.lock().unwrap().len(), 1);
-    assert!(cache_dir.exists(), "on-demand compile must populate local disk cache");
+    assert!(
+        cache_dir.exists(),
+        "on-demand compile must populate local disk cache"
+    );
 
     let out_two = call_text(&rpc_call(
         &mut server1,
@@ -1803,13 +1816,16 @@ end CrossHostApp
         "cross_tool_one",
         json!({"workspace": format!("{ws_private_src:X}")}),
     ));
-    assert!(out_src_only.starts_with("cross-host-ok:one:"), "{out_src_only}");
+    assert!(
+        out_src_only.starts_with("cross-host-ok:one:"),
+        "{out_src_only}"
+    );
 
-    // 7. Cold restart: brand-new LeanWorkspaceFacultyRuntime pointing at the same local_cache_dir
+    // 7. Cold restart: brand-new WorkspaceFacultyRuntime pointing at the same local_cache_dir
     //    loads straight from verified disk cache cleanly!
     let trusted_for_rt2 = Arc::clone(&trusted_live);
     let runtime2 = Arc::new(
-        LeanWorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
+        WorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
             Ok(trusted_for_rt2.lock().unwrap().clone())
         }))
         .with_local_cache_dir(cache_dir),
@@ -1979,7 +1995,7 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
     let fac_col = f.private_collection("consent-order-faculties");
     let sel_col = f.private_collection("consent-order-selection");
     let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
-    let fake_bundle_bytes = b"NOT-A-VALID-ELSB-BUNDLE";
+    let fake_bundle_bytes = b"ELSB\x01not-a-valid-bundle";
     let actual_bundle_digest = hex::encode(
         triblespace::core::blob::IntoBlob::<blobencodings::RawBytes>::to_blob(
             fake_bundle_bytes.to_vec(),
@@ -2021,7 +2037,7 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
     let mut routes_untrusted = BTreeMap::new();
     routes_untrusted.insert(FACULTY_SCOPE_ID, fac_col.handle());
     let ws_untrusted = f.register_workspace("Untrusted", routes_untrusted);
-    let untrusted_runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections([]));
+    let untrusted_runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([]));
     let dispatch_untrusted = f.dispatch(
         Arc::clone(&untrusted_runtime) as Arc<dyn LoadedFacultyRuntime>,
         &[],
@@ -2089,7 +2105,7 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
     routes_foreign.insert(FACULTY_SCOPE_ID, fac_col.handle());
     routes_foreign.insert(FACULTY_SELECTION_SCOPE_ID, sel_col.handle());
     let ws_foreign = f.register_workspace("Foreign Pin", routes_foreign);
-    let foreign_runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections([
+    let foreign_runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
         sel_col.handle(),
     ]));
     let dispatch_foreign = f.dispatch(
@@ -2104,10 +2120,7 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
         json!({"workspace": format!("{ws_foreign:X}")}),
     );
     assert_eq!(err2["result"]["isError"], Value::Bool(true), "{err2}");
-    assert!(
-        err2.to_string().contains("source_digest pin"),
-        "{err2}"
-    );
+    assert!(err2.to_string().contains("source_digest pin"), "{err2}");
     assert!(
         foreign_runtime.toolchain.lock().unwrap().is_none(),
         "mismatched target + bad source_digest pin must not discover Lean toolchain"
@@ -2117,7 +2130,7 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
     //    `artifact_toolchain` + `source_bundle_blob` DOES invoke `discover_toolchain()`
     //    once consent and target both pass (and then fails decoding our fake ELSB bytes).
     let _ = rev_same_target;
-    let trusted_runtime = Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections([
+    let trusted_runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
         fac_col.handle(),
     ]));
     let dispatch_trusted = f.dispatch(
@@ -2171,10 +2184,13 @@ end MixedInitLean
 /// Body of the mixed-init test. Must run in a process where no Lean guest has
 /// ever been loaded, so it is only executed in a dedicated child process.
 fn mixed_native_then_lean_child_body() {
-    use crate::lean_faculty::{
-        FacultyGuestRuntime, LeanBuildSpec, LeanExportSpec, LeanModuleSource, LeanToolchain,
-        LoadedLeanFaculty, build_input_resource, compile_verified_sources,
+    use crate::faculty_artifact::{
+        FacultyExportSpec, FacultyGuestRuntime, LoadedFaculty,
         lean_thread_initialized_on_current_thread,
+    };
+    use crate::lean_faculty::{
+        LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource,
+        compile_verified_sources,
     };
     use triblespace::core::blob::IntoBlob;
 
@@ -2185,7 +2201,7 @@ fn mixed_native_then_lean_child_body() {
         let f = Fixture::new();
         let k_root = SigningKey::from_bytes(&[94; 32]);
         let (_, rust) = compile_rust_guest_from_pile(&f, 1, &k_root, &tmp_path.join("rust"));
-        let rust_loaded = LoadedLeanFaculty::load_verified_bytes(
+        let rust_loaded = LoadedFaculty::load_verified_bytes(
             rust.build_inputs,
             rust.artifact_resource,
             &rust.bytes,
@@ -2227,7 +2243,7 @@ fn mixed_native_then_lean_child_body() {
                 module_name: "MixedInitLean",
                 blob_handle: handle,
             }],
-            exports: vec![LeanExportSpec::host_bytes("erlkonig_mixed_lean")],
+            exports: vec![FacultyExportSpec::host_bytes("erlkonig_mixed_lean")],
         };
         let bi = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
         let compiled = compile_verified_sources(
@@ -2239,7 +2255,7 @@ fn mixed_native_then_lean_child_body() {
         )
         .expect("compile Lean guest");
         eprintln!("mixed-init: lean guest compiled, loading");
-        let lean_loaded = LoadedLeanFaculty::load_verified_bytes(
+        let lean_loaded = LoadedFaculty::load_verified_bytes(
             compiled.build_inputs,
             compiled.artifact_resource,
             &compiled.bytes,
@@ -2634,8 +2650,8 @@ fn compile_rust_guest_from_pile(
     version: u32,
     k_root: &SigningKey,
     scratch: &std::path::Path,
-) -> (String, crate::lean_faculty::CompiledLeanArtifact) {
-    use crate::lean_faculty::{ACTION_FACULTY_COMPILE, LeanExportSpec};
+) -> (String, crate::faculty_artifact::CompiledArtifact) {
+    use crate::faculty_artifact::{ACTION_FACULTY_COMPILE, FacultyExportSpec};
     use crate::rust_faculty::{
         RustBuildSpec, RustSourceFile, RustToolchain, build_input_resource, compile_authorized,
     };
@@ -2671,7 +2687,8 @@ fn compile_rust_guest_from_pile(
                 blob_handle: h_abi,
             },
         ],
-        exports: vec![LeanExportSpec::host_bytes(RUST_GUEST_EXPORT)],
+        exports: vec![FacultyExportSpec::host_bytes(RUST_GUEST_EXPORT)],
+        kit: None,
     };
     let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
     let node_pub = f.signer.verifying_key();
@@ -2708,8 +2725,8 @@ fn compile_rust_guest_from_pile(
 
 #[test]
 fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_back_through_mcp() {
-    use crate::lean_faculty::{
-        FacultyGuestRuntime, LeanExportKind, LoadedLeanFaculty, artifact_resource,
+    use crate::faculty_artifact::{
+        FacultyExportKind, FacultyGuestRuntime, LoadedFaculty, artifact_resource,
     };
 
     let f = Fixture::new();
@@ -2731,7 +2748,7 @@ fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_bac
     let faculty_col = f.private_collection("rust-pile-faculties");
     let sel_col = f.private_collection("rust-pile-selection");
     let publish = |src: &str,
-                   art: &crate::lean_faculty::CompiledLeanArtifact,
+                   art: &crate::faculty_artifact::CompiledArtifact,
                    version: u32,
                    supersedes: &[Id]|
      -> Id {
@@ -2791,7 +2808,7 @@ fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_bac
             })
             .unwrap();
         assert_eq!(pile_bytes.as_ref(), v1.bytes.as_slice());
-        let loaded = LoadedLeanFaculty::load_verified_bytes(
+        let loaded = LoadedFaculty::load_verified_bytes(
             v1.build_inputs,
             v1.artifact_resource,
             pile_bytes.as_ref(),
@@ -2802,15 +2819,16 @@ fn pile_built_two_file_rust_guest_publishes_hotswaps_pins_inflight_and_rolls_bac
         assert!(!loaded.initialized_lean_runtime());
         assert_eq!(
             loaded.export_kind(RUST_GUEST_EXPORT),
-            Some(LeanExportKind::HostBytes)
+            Some(FacultyExportKind::HostBytes)
         );
         assert_eq!(loaded.export_kind("erlkonig_not_exported"), None);
     }
 
     let runtime: Arc<dyn LoadedFacultyRuntime> =
-        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-            [faculty_col.handle(), sel_col.handle()],
-        ));
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ]));
     let dispatch = f.dispatch(Arc::clone(&runtime), &[]);
     let mut server = open_session(&dispatch);
     assert!(
@@ -2954,9 +2972,10 @@ fn precompiled_only_revision_for_another_target_is_refused_before_loading() {
     );
     let ws_hex = format!("{ws:X}");
     let runtime: Arc<dyn LoadedFacultyRuntime> =
-        Arc::new(LeanWorkspaceFacultyRuntime::with_host_trusted_collections(
-            [faculty_col.handle(), sel_col.handle()],
-        ));
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ]));
     let dispatch = f.dispatch(runtime, &[]);
     let mut server = open_session(&dispatch);
 
@@ -2983,5 +3002,1112 @@ fn precompiled_only_revision_for_another_target_is_refused_before_loading() {
             json!({"workspace": ws_hex, "name": "Ada"}),
         )),
         "rust-hello v1: Ada"
+    );
+}
+
+/// The source bundle of the guest [`compile_rust_guest_from_pile`] builds.
+fn rust_guest_bundle(lib_rs: &str) -> crate::rust_faculty::OwnedRustSourceBundle {
+    use crate::faculty_artifact::FacultyExportSpec;
+    use crate::rust_faculty::{OwnedRustSourceBundle, OwnedRustSourceFile};
+    use triblespace::core::blob::IntoBlob;
+
+    let file = |path: &str, text: &str| OwnedRustSourceFile {
+        path: path.into(),
+        blob_handle: IntoBlob::<blobencodings::UTF8String>::to_blob(text.to_owned()).get_handle(),
+    };
+    OwnedRustSourceBundle {
+        crate_root: "lib.rs".into(),
+        files: vec![
+            file("lib.rs", lib_rs),
+            file("abi.rs", RUST_PILE_GUEST_ABI_RS),
+        ],
+        exports: vec![FacultyExportSpec::host_bytes(RUST_GUEST_EXPORT)],
+        kit: None,
+    }
+}
+
+/// Publish `rust_hello` with `bundle` beside an artifact labelled `target`
+/// and `toolchain`.
+#[allow(clippy::too_many_arguments)]
+fn publish_rust_hello_with_bundle(
+    f: &Fixture,
+    faculty_col: Collection<blobencodings::SimpleArchive>,
+    bundle: &crate::rust_faculty::OwnedRustSourceBundle,
+    sources: &[&str],
+    art: &crate::faculty_artifact::CompiledArtifact,
+    target: &str,
+    toolchain: Option<&str>,
+    supersedes: &[Id],
+) -> Id {
+    let bundle_bytes = bundle.encode();
+    let source_digest = hex::encode(blake3::hash(&bundle_bytes).as_bytes());
+    publish_tool_revision_with_bundle(
+        &f.storage,
+        faculty_col,
+        "rust_hello",
+        "Rust guest carrying its source bundle",
+        RUST_HELLO_SCHEMA,
+        &[],
+        &[],
+        &[],
+        RUST_GUEST_EXPORT,
+        sources.first().map(|s| s.as_bytes()),
+        Some(&SourceBundlePublish {
+            bundle_bytes: &bundle_bytes,
+            module_sources: sources,
+            source_digest: &source_digest,
+        }),
+        Some(&ArtifactPublish {
+            bytes: &art.bytes,
+            build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+            artifact_digest: &hex::encode(art.artifact_resource.as_bytes()),
+            target,
+            toolchain,
+        }),
+        supersedes,
+    )
+    .unwrap()
+}
+
+/// A Rust revision whose artifact was built for another target carries an
+/// ERSB bundle, so this host rebuilds it with its own rustc and it answers
+/// exactly like the original artifact does.
+#[test]
+fn foreign_target_rust_revision_rebuilds_from_its_source_bundle_and_answers_like_the_original() {
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[96; 32]);
+    let scratch = f._dir.path().join("rust-ersb-foreign");
+    let (src, art) = compile_rust_guest_from_pile(&f, 1, &k_root, &scratch);
+
+    let faculty_col = f.private_collection("ersb-foreign-faculties");
+    let sel_col = f.private_collection("ersb-foreign-selection");
+    let bundle = rust_guest_bundle(&src);
+    let original = publish_tool_revision(
+        &f.storage,
+        faculty_col,
+        "rust_hello",
+        "Rust guest built on this host",
+        RUST_HELLO_SCHEMA,
+        &[],
+        RUST_GUEST_EXPORT,
+        Some(src.as_bytes()),
+        Some(&ArtifactPublish {
+            bytes: &art.bytes,
+            build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+            artifact_digest: &hex::encode(art.artifact_resource.as_bytes()),
+            target: HOST_TARGET,
+            toolchain: None,
+        }),
+        &[],
+    )
+    .unwrap();
+    // The artifact bytes are this host's, but labelled for another target and
+    // toolchain, so they must not be loaded; only the bundle can serve.
+    let foreign = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &[&src, RUST_PILE_GUEST_ABI_RS],
+        &art,
+        "riscv64gc-unknown-linux-musl",
+        Some("rustc 0.0.0-foreign"),
+        &[original],
+    );
+
+    let sel =
+        select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(original), &[]).unwrap();
+    let ws = f.register_workspace(
+        "ERSB foreign target WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        faculty_col.handle(),
+        sel_col.handle(),
+    ]));
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+    let args = json!({"workspace": ws_hex, "name": "Ada"});
+
+    let from_original = call_text(&rpc_call(&mut server, 2, "rust_hello", args.clone()));
+    assert_eq!(from_original, "rust-hello v1: Ada");
+    assert!(runtime.loaded_modules.lock().unwrap().is_empty());
+
+    select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(foreign), &[sel]).unwrap();
+    let rebuilt = rpc_call(&mut server, 3, "rust_hello", args);
+    assert_eq!(call_text(&rebuilt), from_original, "{rebuilt}");
+    assert_eq!(
+        runtime.loaded_modules.lock().unwrap().len(),
+        1,
+        "the foreign revision must be served by a local rebuild"
+    );
+    assert!(
+        runtime.toolchain.lock().unwrap().is_none(),
+        "a Rust rebuild must not discover the Lean toolchain"
+    );
+}
+
+/// A target-matching Rust revision with a source bundle loads its published
+/// artifact whatever rustc version it was labelled with: a Rust guest needs no
+/// rustc to run, so neither rustc nor Lean is asked and nothing is rebuilt.
+#[test]
+fn target_matching_rust_revision_loads_as_published_without_asking_any_compiler() {
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[97; 32]);
+    let scratch = f._dir.path().join("rust-ersb-same-target");
+    let (src, art) = compile_rust_guest_from_pile(&f, 1, &k_root, &scratch);
+    let rustc_version = crate::rust_faculty::RustToolchain::discover()
+        .unwrap()
+        .version;
+
+    let faculty_col = f.private_collection("ersb-same-target-faculties");
+    let sel_col = f.private_collection("ersb-same-target-selection");
+    let bundle = rust_guest_bundle(&src);
+    let sources = [src.as_str(), RUST_PILE_GUEST_ABI_RS];
+    let same_rustc = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &sources,
+        &art,
+        HOST_TARGET,
+        Some(&rustc_version),
+        &[],
+    );
+    let other_rustc = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &sources,
+        &art,
+        HOST_TARGET,
+        Some("rustc 0.0.0-other"),
+        &[same_rustc],
+    );
+
+    let sel =
+        select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(same_rustc), &[]).unwrap();
+    let ws = f.register_workspace(
+        "ERSB same target WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        faculty_col.handle(),
+        sel_col.handle(),
+    ]));
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+    let args = json!({"workspace": ws_hex, "name": "Ada"});
+
+    let precompiled = rpc_call(&mut server, 2, "rust_hello", args.clone());
+    assert_eq!(
+        call_text(&precompiled),
+        "rust-hello v1: Ada",
+        "{precompiled}"
+    );
+    assert!(
+        runtime.loaded_modules.lock().unwrap().is_empty(),
+        "an artifact built by this rustc must load as published"
+    );
+    assert!(
+        runtime.toolchain.lock().unwrap().is_none(),
+        "comparing a Rust artifact's toolchain must not discover Lean"
+    );
+
+    select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(other_rustc), &[sel]).unwrap();
+    let other = rpc_call(&mut server, 3, "rust_hello", args);
+    assert_eq!(call_text(&other), "rust-hello v1: Ada", "{other}");
+    assert!(
+        runtime.loaded_modules.lock().unwrap().is_empty(),
+        "another rustc label is no reason to rebuild a Rust artifact"
+    );
+    assert!(runtime.toolchain.lock().unwrap().is_none());
+    assert!(
+        runtime.rust_toolchain.lock().unwrap().is_none(),
+        "loading a target-matching Rust artifact must not ask rustc"
+    );
+}
+
+/// A Rust bundle naming a kit this host has not registered (by digest, even
+/// if a kit of the same name is registered) is refused by the kit's name, and
+/// a bundle that is neither Lean nor Rust is refused with the revision id.
+#[test]
+fn rust_bundle_naming_an_unregistered_kit_or_an_unknown_bundle_is_refused_by_name() {
+    use crate::rust_faculty::{RustDepKit, RustKitFile, RustKitIdentity};
+
+    let f = Fixture::new();
+    let faculty_col = f.private_collection("ersb-kit-faculties");
+    let sel_col = f.private_collection("ersb-kit-selection");
+    let wanted_digest = [0xAB; 32];
+    let mut bundle = rust_guest_bundle("unused");
+    bundle.kit = Some(RustKitIdentity {
+        name: "guest-kit".into(),
+        digest: wanted_digest,
+    });
+    let art = crate::faculty_artifact::CompiledArtifact {
+        build_inputs: CapabilityResource::new([1; 32]),
+        artifact_resource: CapabilityResource::new([2; 32]),
+        artifact_blake3: [3; 32],
+        bytes: b"FOREIGN-BYTES".to_vec(),
+    };
+    let missing_kit = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &[],
+        &art,
+        "riscv64gc-unknown-linux-musl",
+        Some("rustc 0.0.0-foreign"),
+        &[],
+    );
+
+    let unknown_bytes = b"XRSB\x01not-a-bundle-this-host-knows";
+    let unknown_digest = hex::encode(blake3::hash(unknown_bytes).as_bytes());
+    let unknown = publish_tool_revision_with_bundle(
+        &f.storage,
+        faculty_col,
+        "rust_hello",
+        "Revision with an unknown source bundle",
+        RUST_HELLO_SCHEMA,
+        &[],
+        &[],
+        &[],
+        RUST_GUEST_EXPORT,
+        None,
+        Some(&SourceBundlePublish {
+            bundle_bytes: unknown_bytes,
+            module_sources: &[],
+            source_digest: &unknown_digest,
+        }),
+        // Same target and a toolchain label, so the precompiled check itself
+        // meets the unknown magic: it must ask no compiler.
+        Some(&ArtifactPublish {
+            bytes: b"FOREIGN-BYTES",
+            build_input_digest: &hex::encode([1u8; 32]),
+            artifact_digest: &hex::encode([2u8; 32]),
+            target: HOST_TARGET,
+            toolchain: Some("rustc 0.0.0-unknown"),
+        }),
+        &[missing_kit],
+    )
+    .unwrap();
+
+    let sel =
+        select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(missing_kit), &[]).unwrap();
+    let ws = f.register_workspace(
+        "ERSB kit WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    // Registered under the very name the bundle uses, but with another source digest.
+    let same_name_kit = RustDepKit {
+        source_digest: [0xCD; 32],
+        direct: BTreeMap::from([("foo".into(), "libfoo-1.rlib".into())]),
+        files: vec![RustKitFile {
+            file_name: "libfoo-1.rlib".into(),
+            path: "/nonexistent/libfoo-1.rlib".into(),
+            blake3: [7; 32],
+        }],
+    };
+    assert_ne!(same_name_kit.source_digest().unwrap(), wanted_digest);
+    let kits = Arc::new(std::sync::RwLock::new(BTreeMap::from([(
+        "guest-kit".to_owned(),
+        same_name_kit,
+    )])));
+    let runtime = Arc::new(
+        WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ])
+        .with_rust_dep_kits(kits),
+    );
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+    let args = json!({"workspace": ws_hex, "name": "Ada"});
+
+    let refused = rpc_call(&mut server, 2, "rust_hello", args.clone());
+    assert_eq!(refused["result"]["isError"], Value::Bool(true), "{refused}");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains(&format!("{missing_kit:X}"))
+            && refused.contains("Rust dependency kit \\\"guest-kit\\\"")
+            && refused.contains(&hex::encode(wanted_digest)),
+        "{refused}"
+    );
+    assert!(
+        runtime.rust_toolchain.lock().unwrap().is_none()
+            && runtime.toolchain.lock().unwrap().is_none(),
+        "a missing kit is refused before any compiler is discovered"
+    );
+
+    select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(unknown), &[sel]).unwrap();
+    let refused = rpc_call(&mut server, 3, "rust_hello", args).to_string();
+    assert!(
+        refused.contains(&format!(
+            "faculty revision {unknown:X} carries a source bundle this host cannot rebuild"
+        )),
+        "{refused}"
+    );
+    assert!(
+        runtime.toolchain.lock().unwrap().is_none()
+            && runtime.rust_toolchain.lock().unwrap().is_none(),
+        "an unknown bundle must not discover any compiler"
+    );
+}
+
+/// Cross-host rebuild of a kit-linked Rust guest (`goals_list`): a bundle
+/// published on a foreign target carrying `kit.source_digest` matches this
+/// host's own compiled `RustDepKit` (different registration name and different
+/// compiled `.rlib`/`.dylib` bytes, same `source_digest`), rebuilds locally
+/// with `rustc`, and matches hosted `Goals::board` byte for byte.
+#[test]
+fn foreign_target_kit_linked_rust_goals_revision_rebuilds_against_local_compiled_kit() {
+    use std::path::PathBuf;
+
+    use crate::faculty_artifact::FacultyExportSpec;
+    use crate::rust_faculty::{
+        OwnedRustSourceBundle, RustBuildSpec, RustDepKit, RustKitFile, RustSourceFile,
+    };
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let guests_dir = manifest_dir.join("../../guests");
+    let kit_target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+        .map_or_else(|| guests_dir.join("target"), PathBuf::from);
+    let local_kit = RustDepKit::from_cargo_build(
+        &guests_dir,
+        "erlkonig-goals-guest",
+        &["anybytes", "anyhow", "erlkonig_guest", "triblespace"],
+        &kit_target,
+    )
+    .expect("build local host RustDepKit");
+    eprintln!(
+        "erlkonig-goals-guest kit source_digest={} compiled_digest={} host={}",
+        hex::encode(local_kit.source_digest),
+        hex::encode(local_kit.digest().unwrap()),
+        crate::HOST_TARGET,
+    );
+
+    // Simulate a foreign publisher's compiled kit: identical `source_digest`,
+    // completely different compiled artifact filename/bytes (as macOS vs Linux).
+    let foreign_kit = RustDepKit {
+        source_digest: local_kit.source_digest,
+        direct: BTreeMap::from([("erlkonig_guest".into(), "libforeign_guest.rlib".into())]),
+        files: vec![RustKitFile {
+            file_name: "libforeign_guest.rlib".into(),
+            path: PathBuf::from("/foreign-host/libforeign_guest.rlib"),
+            blake3: [0xEE; 32],
+        }],
+    };
+    assert_ne!(foreign_kit.digest().unwrap(), local_kit.digest().unwrap());
+    assert_eq!(foreign_kit.source_digest, local_kit.source_digest);
+
+    let raw_lib = std::fs::read_to_string(guests_dir.join("goals/src/lib.rs")).unwrap();
+    let lib_src = raw_lib
+        .replace(
+            "#[path = \"../../../../faculties/src/schemas/compass.rs\"]\n",
+            "",
+        )
+        .replace(
+            "#[path = \"../../../../faculties/src/goals/read.rs\"]\n",
+            "",
+        );
+    let compass_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/schemas/compass.rs"))
+            .unwrap();
+    let read_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/goals/read.rs")).unwrap();
+
+    let h = |s: &str| {
+        triblespace::core::blob::IntoBlob::<triblespace::prelude::blobencodings::UTF8String>::to_blob(
+            s.to_owned(),
+        )
+        .get_handle()
+    };
+    let foreign_spec = RustBuildSpec {
+        crate_root: "lib.rs",
+        files: vec![
+            RustSourceFile {
+                path: "lib.rs",
+                blob_handle: h(&lib_src),
+            },
+            RustSourceFile {
+                path: "compass.rs",
+                blob_handle: h(&compass_src),
+            },
+            RustSourceFile {
+                path: "read.rs",
+                blob_handle: h(&read_src),
+            },
+        ],
+        exports: vec![FacultyExportSpec::host_bytes("erlkonig_goals_list")],
+        kit: Some(&foreign_kit),
+    };
+    let bundle = OwnedRustSourceBundle::from_spec(&foreign_spec, Some("mac-guest-kit")).unwrap();
+    let bundle_bytes = bundle.encode();
+    let source_digest_hex = hex::encode(crate::lean_faculty::source_bundle_digest(&bundle_bytes));
+
+    let f = Fixture::new();
+    let faculty_col = f.private_collection("ersb-kit-cross-faculties");
+    let sel_col = f.private_collection("ersb-kit-cross-selection");
+    let compass_col = f.private_collection("ersb-kit-cross-compass");
+    let ws = f.register_workspace(
+        "Cross-Host Kit Goals WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+            (
+                faculties::schemas::compass::DEFAULT_SCOPE_ID,
+                compass_col.handle(),
+            ),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+
+    // Seed one real goal via built-in `goals_add` and capture hosted `goals_list`.
+    let baseline_dispatch = f.dispatch(
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([]))
+            as Arc<dyn LoadedFacultyRuntime>,
+        &[],
+    );
+    let mut base_server = open_session(&baseline_dispatch);
+    call_text(&rpc_call(
+        &mut base_server,
+        2,
+        "goals_add",
+        json!({"workspace": ws_hex, "title": "Cross-host kit rebuild goal", "tags": ["rust"]}),
+    ));
+    let expected_board = call_text(&rpc_call(
+        &mut base_server,
+        3,
+        "goals_list",
+        json!({"workspace": ws_hex}),
+    ));
+    assert!(
+        expected_board.contains("Cross-host kit rebuild goal"),
+        "{expected_board}"
+    );
+
+    // Publish the foreign-target ERSB revision (no valid native artifact for this host).
+    let rev = publish_tool_revision_with_bundle(
+        &f.storage,
+        faculty_col,
+        "goals_list",
+        "Foreign-target kit-linked Rust goals_list",
+        GOALS_LIST_SCHEMA,
+        &[faculties::schemas::compass::DEFAULT_SCOPE_ID],
+        &[],
+        &[],
+        "erlkonig_goals_list",
+        Some(lib_src.as_bytes()),
+        Some(&SourceBundlePublish {
+            bundle_bytes: &bundle_bytes,
+            module_sources: &[&lib_src, &compass_src, &read_src],
+            source_digest: &source_digest_hex,
+        }),
+        Some(&ArtifactPublish {
+            bytes: b"FOREIGN-MACHO-OR-ELF-BYTES",
+            build_input_digest: &hex::encode([0x11u8; 32]),
+            artifact_digest: &hex::encode([0x22u8; 32]),
+            target: "riscv64gc-unknown-linux-musl",
+            toolchain: Some("rustc 0.0.0-foreign"),
+        }),
+        &[],
+    )
+    .unwrap();
+    select_workspace_tool_pinned_with_source(
+        &f.storage,
+        sel_col,
+        "goals_list",
+        rev,
+        None,
+        None,
+        Some(&source_digest_hex),
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap();
+
+    // Register `local_kit` under a DIFFERENT local name ("linux-guest-kit") and
+    // exclude built-in `goals_list` so only the locally rebuilt Rust guest can answer.
+    let cache_dir = f.layout.dir.join("cross-host-kit-cache");
+    let kits = Arc::new(std::sync::RwLock::new(BTreeMap::from([(
+        "linux-guest-kit".to_owned(),
+        local_kit.clone(),
+    )])));
+    let runtime = Arc::new(
+        WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ])
+        .with_local_cache_dir(cache_dir.clone())
+        .with_rust_dep_kits(Arc::clone(&kits)),
+    );
+    let dispatch = f.dispatch(
+        Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>,
+        &["goals_list"],
+    );
+    let mut server = open_session(&dispatch);
+    let rebuilt_board = call_text(&rpc_call(
+        &mut server,
+        2,
+        "goals_list",
+        json!({"workspace": ws_hex}),
+    ));
+    assert_eq!(rebuilt_board, expected_board);
+    assert_eq!(
+        runtime.loaded_modules.lock().unwrap().len(),
+        1,
+        "local rebuild must cache one compiled module"
+    );
+    assert!(
+        runtime.toolchain.lock().unwrap().is_none(),
+        "rebuilding a Rust ERSB bundle must never discover Lean"
+    );
+    assert!(
+        runtime.rust_toolchain.lock().unwrap().is_some(),
+        "rebuilding a foreign-target Rust ERSB bundle must use rustc"
+    );
+
+    // Cold runtime pointing at the same disk cache with a DIFFERENT compiled kit
+    // digest (same source_digest) must compute a distinct cache key and never
+    // reuse the stale cached artifact built against the previous local kit.
+    let tc = runtime.rust_toolchain.lock().unwrap().clone().unwrap();
+    let bundle_raw = *blake3::hash(&bundle_bytes).as_bytes();
+    let key_before = crate::rust_faculty::local_cache_key(
+        bundle_raw,
+        &tc.version,
+        &tc.target_triple,
+        Some(&local_kit.digest().unwrap()),
+    );
+    let key_after = crate::rust_faculty::local_cache_key(
+        bundle_raw,
+        &tc.version,
+        &tc.target_triple,
+        Some(&foreign_kit.digest().unwrap()),
+    );
+    assert_ne!(key_before, key_after);
+    assert!(
+        cache_dir
+            .join(format!("{}.bin", hex::encode(key_before)))
+            .is_file()
+    );
+    assert!(
+        !cache_dir
+            .join(format!("{}.bin", hex::encode(key_after)))
+            .is_file()
+    );
+}
+
+#[test]
+fn pile_built_rust_goals_list_hotswaps_with_lean_and_rolls_back_through_mcp() {
+    use crate::faculty_artifact::{
+        ACTION_FACULTY_COMPILE, ACTION_FACULTY_LOAD, FacultyExportSpec, FacultyGuestRuntime,
+        LoadedFaculty,
+    };
+    use crate::lean_faculty::{
+        LeanBuildSpec, LeanModuleSource, LeanToolchain,
+        build_input_resource as lean_build_input_resource,
+        compile_authorized as lean_compile_authorized,
+    };
+    use crate::rust_faculty::{
+        RustBuildSpec, RustDepKit, RustFacultyError, RustSourceFile, RustToolchain,
+        build_input_resource as rust_build_input_resource,
+        compile_authorized as rust_compile_authorized,
+    };
+    use std::num::NonZeroUsize;
+    use std::path::PathBuf;
+    use triblespace::core::blob::IntoBlob;
+    use triblespace::core::capability::{
+        CapabilityProof, CapabilityResource, QuorumOutcome, capability_action,
+    };
+    use triblespace::core::repo::{BlobStorePut, CapabilityProofStore};
+
+    const ATREIDES_LEAN: &str = include_str!("../../lean/Atreides.lean");
+    const BLAKE3_LEAN: &str = include_str!("../../lean/Blake3.lean");
+    const TRIBLE_ID_LEAN: &str = include_str!("../../lean/TribleId.lean");
+    const ATREIDES_HOST_LEAN: &str = include_str!("../../lean/AtreidesHost.lean");
+    const GOALS_V2_LEAN: &str = include_str!("../../lean/GoalsV2.lean");
+    const LEAN_MARKER_WRAPPER: &str = "\
+import GoalsV2
+
+@[export erlkonig_goals_list_lean_marked]
+def goalsListLeanMarked (input : ByteArray) : IO ByteArray := do
+  let body ← GoalsV2.goalsV2List input
+  let text := (String.fromUTF8? body).getD \"\"
+  pure (\"lean-goals-marked\\n\" ++ text).toUTF8
+";
+
+    let lean_tc = LeanToolchain::discover()
+        .expect("Lean 4 toolchain must be installed for Lean/Rust swap test");
+    let rust_tc = RustToolchain::discover()
+        .expect("Rust toolchain must be installed for pile-built Rust goals_list test");
+
+    // 1. Assemble the content-pinned Rust dependency kit once from `guests/`.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let guests_dir = manifest_dir.join("../../guests");
+    let kit_target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+        .map_or_else(|| guests_dir.join("target"), PathBuf::from);
+    let kit = RustDepKit::from_cargo_build(
+        &guests_dir,
+        "erlkonig-goals-guest",
+        &["anybytes", "anyhow", "erlkonig_guest", "triblespace"],
+        &kit_target,
+    )
+    .expect("build pinned Rust dependency kit");
+    assert!(kit.direct.len() == 4 && kit.files.len() >= 4);
+
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[97; 32]);
+    let trust = vec![k_root.verifying_key()];
+    let one = NonZeroUsize::new(1).unwrap();
+    let node_pub = f.signer.verifying_key();
+
+    let faculty_col = f.private_collection("rust-lean-swap-faculties");
+    let sel_col = f.private_collection("rust-lean-swap-selection");
+    let goals_col = f.private_collection("rust-lean-swap-goals");
+
+    // Seed a real board with multiple statuses, parent/child, tags, notes, and priority.
+    let builtin_goals = {
+        let mut routes = BTreeMap::new();
+        routes.insert(GOALS_SCOPE, goals_col.handle());
+        let g = Goals::with_storage(f.storage.clone().with_collections(routes));
+        let parent = g
+            .add(
+                "Kit-built parent goal",
+                faculties::goals::AddOptions {
+                    status: "doing",
+                    parent: None,
+                    tags: &["urgent".to_owned(), "rust".to_owned()],
+                    note: Some("First note"),
+                    persona: None,
+                },
+            )
+            .unwrap();
+        let parent_hex = format!("{:x}", parent.goal);
+        g.add(
+            "Kit-built child goal",
+            faculties::goals::AddOptions {
+                status: "doing",
+                parent: Some(&parent_hex),
+                tags: &["rust".to_owned()],
+                note: None,
+                persona: None,
+            },
+        )
+        .unwrap();
+        let low = g
+            .add(
+                "Lower todo",
+                faculties::goals::AddOptions {
+                    status: "todo",
+                    parent: None,
+                    tags: &["backlog".to_owned()],
+                    note: None,
+                    persona: None,
+                },
+            )
+            .unwrap();
+        let high = g
+            .add(
+                "Higher todo",
+                faculties::goals::AddOptions {
+                    status: "todo",
+                    parent: None,
+                    tags: &["urgent".to_owned()],
+                    note: None,
+                    persona: None,
+                },
+            )
+            .unwrap();
+        g.prioritize(
+            &format!("{:x}", high.goal),
+            &format!("{:x}", low.goal),
+            None,
+        )
+        .unwrap();
+        g.add(
+            "Shipped goal",
+            faculties::goals::AddOptions {
+                status: "done",
+                parent: None,
+                tags: &["shipped".to_owned()],
+                note: None,
+                persona: None,
+            },
+        )
+        .unwrap();
+        g
+    };
+
+    let grant_cap = |resource: CapabilityResource, action: Id| {
+        f.storage
+            .with_store(|store, _signer, _runtime| {
+                let cap_blob = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                    entity! { capability_action: action }.facts().clone(),
+                );
+                let cap_h = store.put(cap_blob).map_err(|e| anyhow!("put cap: {e:?}"))?;
+                store
+                    .insert_proof(CapabilityProof::new(resource, &k_root, cap_h, node_pub))
+                    .map_err(|e| anyhow!("insert proof: {e:?}"))?;
+                store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+                Ok(())
+            })
+            .unwrap();
+    };
+
+    // 2. Compile Lean GoalsV2 (marked wrapper so live Lean vs Rust swaps are observable).
+    let lean_compiled = {
+        let (atr_h, b3_h, tid_h, host_h, g_h, wrap_h) = f
+            .storage
+            .with_store(|store, _signer, _runtime| {
+                let atr_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(ATREIDES_LEAN.to_owned())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let b3_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(BLAKE3_LEAN.to_owned())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let tid_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(TRIBLE_ID_LEAN.to_owned())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let host_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(ATREIDES_HOST_LEAN.to_owned())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let g_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(GOALS_V2_LEAN.to_owned())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let wrap_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                    .put(LEAN_MARKER_WRAPPER.to_owned())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+                Ok((atr_h, b3_h, tid_h, host_h, g_h, wrap_h))
+            })
+            .unwrap();
+        let spec = LeanBuildSpec {
+            entry_module: "GoalsListLeanMarked",
+            modules: vec![
+                LeanModuleSource {
+                    module_name: "Atreides",
+                    blob_handle: atr_h,
+                },
+                LeanModuleSource {
+                    module_name: "Blake3",
+                    blob_handle: b3_h,
+                },
+                LeanModuleSource {
+                    module_name: "TribleId",
+                    blob_handle: tid_h,
+                },
+                LeanModuleSource {
+                    module_name: "AtreidesHost",
+                    blob_handle: host_h,
+                },
+                LeanModuleSource {
+                    module_name: "GoalsV2",
+                    blob_handle: g_h,
+                },
+                LeanModuleSource {
+                    module_name: "GoalsListLeanMarked",
+                    blob_handle: wrap_h,
+                },
+            ],
+            exports: vec![FacultyExportSpec::host_bytes(
+                "erlkonig_goals_list_lean_marked",
+            )],
+        };
+        let inputs =
+            lean_build_input_resource(&lean_tc.version, &lean_tc.target_triple, &spec).unwrap();
+        grant_cap(inputs, ACTION_FACULTY_COMPILE);
+        let build_dir = f._dir.path().join("lean-swap-build");
+        let art = f
+            .storage
+            .with_store(|store, _signer, _runtime| {
+                let snap = store.snapshot()?;
+                lean_compile_authorized(&snap, &lean_tc, &trust, node_pub, one, &spec, &build_dir)
+                    .map_err(|e| anyhow!("lean compile: {e}"))
+            })
+            .unwrap();
+        std::fs::remove_dir_all(&build_dir).unwrap();
+        grant_cap(art.artifact_resource, ACTION_FACULTY_LOAD);
+        art
+    };
+
+    // 3. Store the 3 Rust `goals_list` source files in the pile and compile via `rust_faculty`
+    //    with the pinned `RustDepKit` — no Cargo during guest compilation.
+    let raw_lib = std::fs::read_to_string(guests_dir.join("goals/src/lib.rs")).unwrap();
+    let rust_lib_src = raw_lib
+        .replace(
+            "#[path = \"../../../../faculties/src/schemas/compass.rs\"]\n",
+            "",
+        )
+        .replace(
+            "#[path = \"../../../../faculties/src/goals/read.rs\"]\n",
+            "",
+        );
+    assert_ne!(rust_lib_src, raw_lib, "guest lib.rs #[path] lines moved");
+    let compass_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/schemas/compass.rs"))
+            .unwrap();
+    let read_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/goals/read.rs")).unwrap();
+
+    let (h_lib, h_compass, h_read) = f
+        .storage
+        .with_store(|store, _signer, _runtime| {
+            let h_lib: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(rust_lib_src.clone())
+                .map_err(|e| anyhow!("{e:?}"))?;
+            let h_compass: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
+                .put(compass_src.clone())
+                .map_err(|e| anyhow!("{e:?}"))?;
+            let h_read: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+                store.put(read_src.clone()).map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok((h_lib, h_compass, h_read))
+        })
+        .unwrap();
+
+    let rust_spec = RustBuildSpec {
+        crate_root: "lib.rs",
+        files: vec![
+            RustSourceFile {
+                path: "lib.rs",
+                blob_handle: h_lib,
+            },
+            RustSourceFile {
+                path: "compass.rs",
+                blob_handle: h_compass,
+            },
+            RustSourceFile {
+                path: "read.rs",
+                blob_handle: h_read,
+            },
+        ],
+        exports: vec![FacultyExportSpec::host_bytes("erlkonig_goals_list")],
+        kit: Some(&kit),
+    };
+    let rust_inputs =
+        rust_build_input_resource(&rust_tc.version, &rust_tc.target_triple, &rust_spec).unwrap();
+
+    // Unauthorized compile is refused before rustc runs.
+    let denied = f
+        .storage
+        .with_store(|store, _signer, _runtime| {
+            let snap = store.snapshot()?;
+            Ok(rust_compile_authorized(
+                &snap,
+                &rust_tc,
+                &trust,
+                node_pub,
+                one,
+                &rust_spec,
+                &f._dir.path().join("rust-goals-denied"),
+            ))
+        })
+        .unwrap();
+    assert!(matches!(
+        denied,
+        Err(RustFacultyError::CompileRefused(QuorumOutcome::Unmet))
+    ));
+
+    grant_cap(rust_inputs, ACTION_FACULTY_COMPILE);
+    let scratch_a = f._dir.path().join("rust-goals-pile-a");
+    let scratch_b = f._dir.path().join("rust-goals-pile-b");
+    let rust_compiled = f
+        .storage
+        .with_store(|store, _signer, _runtime| {
+            let snap = store.snapshot()?;
+            let a = rust_compile_authorized(
+                &snap, &rust_tc, &trust, node_pub, one, &rust_spec, &scratch_a,
+            )
+            .map_err(|e| anyhow!("rust goals compile a: {e}"))?;
+            let b = rust_compile_authorized(
+                &snap, &rust_tc, &trust, node_pub, one, &rust_spec, &scratch_b,
+            )
+            .map_err(|e| anyhow!("rust goals compile b: {e}"))?;
+            assert_eq!(
+                a.bytes, b.bytes,
+                "pile-built Rust goals_list must be byte-identical across scratch dirs"
+            );
+            Ok(a)
+        })
+        .unwrap();
+    std::fs::remove_dir_all(&scratch_a).unwrap();
+    std::fs::remove_dir_all(&scratch_b).unwrap();
+    grant_cap(rust_compiled.artifact_resource, ACTION_FACULTY_LOAD);
+
+    // Confirm distinct runtimes (Lean vs Native) on the verified artifact bytes.
+    let loaded_lean = LoadedFaculty::load_verified_bytes(
+        lean_compiled.build_inputs,
+        lean_compiled.artifact_resource,
+        &lean_compiled.bytes,
+    )
+    .unwrap();
+    assert_eq!(loaded_lean.guest_runtime(), FacultyGuestRuntime::Lean);
+    let loaded_rust = LoadedFaculty::load_verified_bytes(
+        rust_compiled.build_inputs,
+        rust_compiled.artifact_resource,
+        &rust_compiled.bytes,
+    )
+    .unwrap();
+    assert_eq!(loaded_rust.guest_runtime(), FacultyGuestRuntime::Native);
+
+    // 4. Publish both revisions into the same faculty collection and hot-swap live:
+    //    Lean -> Rust -> rollback to Lean on one open MCP session (built-in goals_list excluded).
+    let rev_lean = publish_tool_revision(
+        &f.storage,
+        faculty_col,
+        "goals_list",
+        "Lean GoalsV2 (marked)",
+        GOALS_LIST_SCHEMA,
+        &[GOALS_SCOPE],
+        "erlkonig_goals_list_lean_marked",
+        Some(LEAN_MARKER_WRAPPER.as_bytes()),
+        Some(&ArtifactPublish {
+            bytes: &lean_compiled.bytes,
+            build_input_digest: &hex::encode(lean_compiled.build_inputs.as_bytes()),
+            artifact_digest: &hex::encode(lean_compiled.artifact_resource.as_bytes()),
+            target: HOST_TARGET,
+            toolchain: None,
+        }),
+        &[],
+    )
+    .unwrap();
+    let rev_rust = publish_tool_revision(
+        &f.storage,
+        faculty_col,
+        "goals_list",
+        "Pile-built Rust goals_list (kit)",
+        GOALS_LIST_SCHEMA,
+        &[GOALS_SCOPE],
+        "erlkonig_goals_list",
+        Some(rust_lib_src.as_bytes()),
+        Some(&ArtifactPublish {
+            bytes: &rust_compiled.bytes,
+            build_input_digest: &hex::encode(rust_compiled.build_inputs.as_bytes()),
+            artifact_digest: &hex::encode(rust_compiled.artifact_resource.as_bytes()),
+            target: HOST_TARGET,
+            toolchain: None,
+        }),
+        &[rev_lean],
+    )
+    .unwrap();
+
+    let sel_lean =
+        select_workspace_tool(&f.storage, sel_col, "goals_list", Some(rev_lean), &[]).unwrap();
+    let ws = f.register_workspace(
+        "Lean/Rust goals_list swap WS",
+        [
+            (GOALS_SCOPE, goals_col.handle()),
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+
+    let dispatch = f.dispatch(
+        Arc::new(WorkspaceFacultyRuntime::new(trust, one)),
+        &["goals_list"],
+    );
+    let mut server = open_session(&dispatch);
+
+    let hosted_default = builtin_goals
+        .board(faculties::goals::ListOptions {
+            statuses: &[],
+            tags: &[],
+            all: false,
+        })
+        .unwrap()
+        .text;
+    let hosted_all = builtin_goals
+        .board(faculties::goals::ListOptions {
+            statuses: &[],
+            tags: &[],
+            all: true,
+        })
+        .unwrap()
+        .text;
+    let hosted_urgent = builtin_goals
+        .board(faculties::goals::ListOptions {
+            statuses: &[],
+            tags: &["urgent".to_owned()],
+            all: false,
+        })
+        .unwrap()
+        .text;
+
+    // Start on Lean.
+    let lean_out = call_text(&rpc_call(
+        &mut server,
+        2,
+        "goals_list",
+        json!({"workspace": ws_hex}),
+    ));
+    assert_eq!(lean_out, format!("lean-goals-marked\n{hosted_default}"));
+
+    // Hot-swap live to pile-built Rust goals_list on the same open MCP session.
+    let sel_rust = select_workspace_tool(
+        &f.storage,
+        sel_col,
+        "goals_list",
+        Some(rev_rust),
+        &[sel_lean],
+    )
+    .unwrap();
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            3,
+            "goals_list",
+            json!({"workspace": ws_hex}),
+        )),
+        hosted_default
+    );
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            4,
+            "goals_list",
+            json!({"workspace": ws_hex, "all": true}),
+        )),
+        hosted_all
+    );
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            5,
+            "goals_list",
+            json!({"workspace": ws_hex, "tags": ["urgent"]}),
+        )),
+        hosted_urgent
+    );
+
+    // Roll back live to Lean on the same open MCP session.
+    let _sel_back = select_workspace_tool(
+        &f.storage,
+        sel_col,
+        "goals_list",
+        Some(rev_lean),
+        &[sel_rust],
+    )
+    .unwrap();
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            6,
+            "goals_list",
+            json!({"workspace": ws_hex}),
+        )),
+        format!("lean-goals-marked\n{hosted_default}")
     );
 }

@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ed25519_dalek::VerifyingKey;
@@ -34,7 +34,7 @@ use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::macros::id_hex;
 use triblespace::prelude::*;
 
-use crate::lean_faculty::{LeanExportKind, LoadedLeanFaculty};
+use crate::faculty_artifact::{FacultyExportKind, LoadedFaculty};
 
 /// Workspace route role for the collection holding versioned faculty tool
 /// definitions (shareable across workspaces via ordinary READ grants).
@@ -81,7 +81,7 @@ pub mod schema {
         "6D4173AC88D94C003549510B86EA6A68" as pub entry_symbol: inlineencodings::Handle<blobencodings::UTF8String>;
         /// Optional content-addressed source blob handle (e.g. Lean 4 source, "view source").
         "6D0CF71D9616FED5F28C7EFA78D41393" as pub source_blob: inlineencodings::Handle<blobencodings::RawBytes>;
-        /// Optional canonical zero-JSON multi-module Lean source bundle (`ELSB\x01`).
+        /// Optional canonical zero-JSON source bundle: Lean (`ELSB\x01`) or Rust (`ERSB\x01`).
         /// Minted with CSPRNG on 2026-12-19.
         "5731DDD40A2851896FCBBAEDBD32820B" as pub source_bundle_blob: inlineencodings::Handle<blobencodings::RawBytes>;
         /// Optional multi-valued UTF-8 source module blobs referenced by
@@ -96,7 +96,7 @@ pub mod schema {
         /// Optional target triple (e.g. `aarch64-macos`, `aarch64-linux`) of `artifact_blob`.
         /// Minted with CSPRNG on 2026-12-19.
         "8D836859609E687F3174B43ABAE39BC2" as pub artifact_target: inlineencodings::Handle<blobencodings::UTF8String>;
-        /// Optional `lean --version` string of `artifact_blob`.
+        /// Optional compiler version of `artifact_blob` (`lean --version` or `rustc -vV`).
         /// Minted with CSPRNG on 2026-12-19.
         "71B7157AE624B69275A5C69750998A73" as pub artifact_toolchain: inlineencodings::Handle<blobencodings::UTF8String>;
         /// Optional content-addressed compiled artifact blob handle (`.dylib` / `.so`).
@@ -1305,8 +1305,8 @@ pub enum HostLoadConsent {
     DynamicHostTrusted(Arc<dyn Fn() -> Result<BTreeSet<CollectionHandle>> + Send + Sync>),
 }
 
-/// Capability-gated Lean 4 `.dylib`/`.so` runtime bridging
-/// [`crate::lean_faculty::LoadedLeanFaculty`] directly into
+/// Capability-gated faculty `.dylib`/`.so` runtime (Lean and native guests)
+/// bridging [`crate::faculty_artifact::LoadedFaculty`] directly into
 /// [`WorkspaceDispatch`].
 ///
 /// Each revision's compiled artifact bytes are verified against
@@ -1314,22 +1314,25 @@ pub enum HostLoadConsent {
 /// policy on EVERY `load()` before returning a cached or newly staged handler.
 ///
 /// When a replicated revision carries a platform-independent
-/// `source_bundle_blob` (`ELSB\x01`) and lacks a matching native artifact for
-/// this host's `(target_triple, toolchain)` — or is pinned on an untrusted
-/// shared collection by `source_digest` — this runtime verifies consent and
-/// `source_digest` first, then compiles locally on demand (caching the compiled
+/// `source_bundle_blob` (Lean `ELSB\x01` or Rust `ERSB\x01`) and lacks a
+/// matching native artifact for this host's `(target_triple, toolchain)` — or
+/// is pinned on an untrusted shared collection by `source_digest` — this
+/// runtime verifies consent and `source_digest` first, then compiles locally on
+/// demand with the compiler the bundle's magic names (caching the compiled
 /// native library both in memory across multi-tool bundles and optionally in a
 /// host-local private disk cache).
-pub struct LeanWorkspaceFacultyRuntime {
+pub struct WorkspaceFacultyRuntime {
     consent: HostLoadConsent,
     host_target: &'static str,
     local_cache_dir: Option<std::path::PathBuf>,
     toolchain: Mutex<Option<crate::lean_faculty::LeanToolchain>>,
+    rust_toolchain: Mutex<Option<crate::rust_faculty::RustToolchain>>,
+    rust_dep_kits: Arc<RwLock<BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
     cache: Mutex<BTreeMap<(Id, [u8; 32]), Arc<dyn LoadedToolHandler>>>,
-    loaded_modules: Mutex<BTreeMap<[u8; 32], (Arc<LoadedLeanFaculty>, CapabilityResource)>>,
+    loaded_modules: Mutex<BTreeMap<[u8; 32], (Arc<LoadedFaculty>, CapabilityResource)>>,
 }
 
-impl LeanWorkspaceFacultyRuntime {
+impl WorkspaceFacultyRuntime {
     pub fn new(trust_roots: Vec<VerifyingKey>, threshold: NonZeroUsize) -> Self {
         Self::with_consent(HostLoadConsent::CapabilityQuorum {
             trust_roots,
@@ -1361,6 +1364,8 @@ impl LeanWorkspaceFacultyRuntime {
             host_target: crate::HOST_TARGET,
             local_cache_dir: None,
             toolchain: Mutex::new(None),
+            rust_toolchain: Mutex::new(None),
+            rust_dep_kits: Arc::default(),
             cache: Mutex::new(BTreeMap::new()),
             loaded_modules: Mutex::new(BTreeMap::new()),
         }
@@ -1374,6 +1379,16 @@ impl LeanWorkspaceFacultyRuntime {
         self
     }
 
+    /// Read the host-registered Rust dependency kits, which a Rust source
+    /// bundle names by digest when it is rebuilt here.
+    pub fn with_rust_dep_kits(
+        mut self,
+        kits: Arc<RwLock<BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
+    ) -> Self {
+        self.rust_dep_kits = kits;
+        self
+    }
+
     fn discover_toolchain(&self) -> Result<crate::lean_faculty::LeanToolchain> {
         let mut guard = self.toolchain.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tc) = guard.as_ref() {
@@ -1383,6 +1398,101 @@ impl LeanWorkspaceFacultyRuntime {
             .map_err(|e| anyhow!("discover local Lean 4 toolchain for on-demand compile: {e}"))?;
         *guard = Some(tc.clone());
         Ok(tc)
+    }
+
+    fn discover_rust_toolchain(&self) -> Result<crate::rust_faculty::RustToolchain> {
+        let mut guard = self
+            .rust_toolchain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tc) = guard.as_ref() {
+            return Ok(tc.clone());
+        }
+        let tc = crate::rust_faculty::RustToolchain::discover_for_host()
+            .map_err(|e| anyhow!("discover local Rust toolchain for on-demand compile: {e}"))?;
+        *guard = Some(tc.clone());
+        Ok(tc)
+    }
+
+    /// Read `source_bundle_blob` from the pile and check it against its handle.
+    fn read_source_bundle(
+        &self,
+        revision: &FacultyToolRevision,
+        storage: &Storage,
+        bundle_raw: [u8; 32],
+    ) -> Result<Bytes> {
+        storage.with_store(|store, _signer, _runtime| {
+            let snapshot = store.snapshot()?;
+            let bundle_handle =
+                Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(bundle_raw);
+            let bundle_bytes: Bytes = BlobStoreGet::get(&snapshot, bundle_handle)
+                .map_err(|error| anyhow!("read source_bundle_blob from pile: {error:?}"))?;
+            if crate::lean_faculty::source_bundle_digest(bundle_bytes.as_ref()) != bundle_raw {
+                bail!(
+                    "source_bundle_blob digest mismatch for revision {:X}",
+                    revision.revision_id
+                );
+            }
+            Ok(bundle_bytes)
+        })
+    }
+
+    /// Whether a target-matching artifact may load as published.
+    ///
+    /// A Rust guest is a self-contained native library (static std, C ABI): it
+    /// needs no rustc to run, and a different local rustc is no reason to
+    /// rebuild it, so it always loads as published (its digest is still
+    /// checked) and rustc is never asked. A Lean guest links `libleanshared`,
+    /// so it only loads as published when the local Lean is the one that built
+    /// it. A bundle that is neither Lean nor Rust asks no compiler: it goes on
+    /// to [`Self::load_from_source_bundle`], which refuses it by name.
+    fn precompiled_toolchain_matches(
+        &self,
+        revision: &FacultyToolRevision,
+        storage: &Storage,
+        bundle_raw: [u8; 32],
+        artifact_toolchain: &str,
+    ) -> bool {
+        let Ok(bundle_bytes) = self.read_source_bundle(revision, storage, bundle_raw) else {
+            return false;
+        };
+        let bytes = bundle_bytes.as_ref();
+        if bytes.starts_with(crate::rust_faculty::SOURCE_BUNDLE_MAGIC) {
+            true
+        } else if bytes.starts_with(crate::lean_faculty::SOURCE_BUNDLE_MAGIC) {
+            self.discover_toolchain()
+                .is_ok_and(|tc| tc.version == artifact_toolchain)
+        } else {
+            false
+        }
+    }
+
+    /// The registered kit a Rust source bundle names, matched by its
+    /// target-independent `source_digest`.
+    fn registered_kit(
+        &self,
+        revision: &FacultyToolRevision,
+        bundle: &crate::rust_faculty::OwnedRustSourceBundle,
+    ) -> Result<Option<crate::rust_faculty::RustDepKit>> {
+        let Some(wanted) = &bundle.kit else {
+            return Ok(None);
+        };
+        let kits = self.rust_dep_kits.read().unwrap_or_else(|e| e.into_inner());
+        let kit = kits
+            .values()
+            .find(|kit| {
+                kit.source_digest()
+                    .is_ok_and(|digest| digest == wanted.digest)
+            })
+            .with_context(|| {
+                format!(
+                    "faculty revision {:X} needs Rust dependency kit {:?} (source digest {}), and this host has registered no kit with that source digest",
+                    revision.revision_id,
+                    wanted.name,
+                    hex::encode(wanted.digest)
+                )
+            })?;
+        Ok(Some(kit.clone()))
     }
 
     fn try_read_local_disk_cache(
@@ -1403,7 +1513,7 @@ impl LeanWorkspaceFacultyRuntime {
         let expected_art = parse_digest_resource(expected_hex.trim(), "local_cache.art").ok()?;
         let bytes = std::fs::read(&bin_path).ok()?;
         let actual_art =
-            crate::lean_faculty::artifact_resource(local_build_inputs, bytes.as_slice());
+            crate::faculty_artifact::artifact_resource(local_build_inputs, bytes.as_slice());
         if actual_art != expected_art {
             return None;
         }
@@ -1440,13 +1550,13 @@ fn parse_digest_resource(hex_str: &str, label: &str) -> Result<CapabilityResourc
     Ok(CapabilityResource::new(bytes))
 }
 
-struct LeanToolHandler {
+struct FacultyToolHandler {
     revision_id: Id,
     entry_symbol: String,
-    loaded: Arc<LoadedLeanFaculty>,
+    loaded: Arc<LoadedFaculty>,
 }
 
-impl LoadedToolHandler for LeanToolHandler {
+impl LoadedToolHandler for FacultyToolHandler {
     fn revision_id(&self) -> Id {
         self.revision_id
     }
@@ -1470,7 +1580,7 @@ impl LoadedToolHandler for LeanToolHandler {
             ));
         };
 
-        if self.loaded.export_kind(&self.entry_symbol) != Some(LeanExportKind::HostBytes) {
+        if self.loaded.export_kind(&self.entry_symbol) != Some(FacultyExportKind::HostBytes) {
             bail!(
                 "Lean faculty export {:?} must use HostBytes ABI (found {:?})",
                 self.entry_symbol,
@@ -1481,7 +1591,7 @@ impl LoadedToolHandler for LeanToolHandler {
     }
 }
 
-impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
+impl LoadedFacultyRuntime for WorkspaceFacultyRuntime {
     fn load(
         &self,
         revision: &FacultyToolRevision,
@@ -1504,30 +1614,32 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                 .is_some_and(|p| t.contains(&p.selection_collection))
         });
 
-        let binary_pinned = revision.pinned_selection.as_ref().is_some_and(|pin| {
-            pin.build_input_digest.is_some() && pin.artifact_digest.is_some()
-        });
+        let binary_pinned = revision
+            .pinned_selection
+            .as_ref()
+            .is_some_and(|pin| pin.build_input_digest.is_some() && pin.artifact_digest.is_some());
         let source_pinned = revision
             .pinned_selection
             .as_ref()
             .is_some_and(|pin| pin.source_digest.is_some());
 
         // Determine whether the replicated precompiled artifact matches THIS host
-        // and satisfies host consent. Short-circuit BEFORE calling
-        // `discover_toolchain()` (which spawns `lean --version`) so untrusted
+        // and satisfies host consent. Short-circuit BEFORE asking the bundle's
+        // compiler for its version (which spawns `lean` or `rustc`) so untrusted
         // revisions, mismatched targets, and source-only revisions never invoke
-        // the Lean binary before consent is established.
+        // a compiler before consent is established.
         let target_matches = revision
             .artifact_target
             .as_deref()
             .is_none_or(|t| t == self.host_target);
         let precompiled_allowed_by_consent = match &self.consent {
             HostLoadConsent::CapabilityQuorum { .. } => true,
-            HostLoadConsent::HostTrustedCollections(_)
-            | HostLoadConsent::DynamicHostTrusted(_) => match &revision.pinned_selection {
-                Some(_) => selection_is_trusted && (faculty_is_trusted || binary_pinned),
-                None => faculty_is_trusted,
-            },
+            HostLoadConsent::HostTrustedCollections(_) | HostLoadConsent::DynamicHostTrusted(_) => {
+                match &revision.pinned_selection {
+                    Some(_) => selection_is_trusted && (faculty_is_trusted || binary_pinned),
+                    None => faculty_is_trusted,
+                }
+            }
         };
         let can_use_precompiled = revision.artifact_blob.is_some()
             && revision.build_input_digest.is_some()
@@ -1535,12 +1647,11 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
             && precompiled_allowed_by_consent
             && match (
                 revision.artifact_toolchain.as_deref(),
-                revision.source_bundle_blob.is_some(),
+                revision.source_bundle_blob,
             ) {
-                (Some(art_tc), true) => self
-                    .discover_toolchain()
-                    .ok()
-                    .is_some_and(|tc| tc.version == art_tc),
+                (Some(art_tc), Some(bundle_raw)) => {
+                    self.precompiled_toolchain_matches(revision, storage, bundle_raw, art_tc)
+                }
                 _ => true,
             };
 
@@ -1621,7 +1732,7 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
             let artifact_bytes: Bytes = BlobStoreGet::get(&snapshot, artifact_handle)
                 .map_err(|error| anyhow!("read Lean artifact blob from pile: {error:?}"))?;
             let actual =
-                crate::lean_faculty::artifact_resource(build_inputs, artifact_bytes.as_ref());
+                crate::faculty_artifact::artifact_resource(build_inputs, artifact_bytes.as_ref());
             if let Some(expected) = expected_art
                 && actual != expected
             {
@@ -1682,12 +1793,12 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                             "legacy Ed25519 capability-quorum faculty consent is not supported on a keyed node"
                         );
                     };
-                    let decision = crate::lean_faculty::decide_capability_quorum(
+                    let decision = crate::faculty_artifact::decide_capability_quorum(
                         &snapshot,
                         trust_roots,
                         signer.verifying_key(),
                         actual,
-                        crate::lean_faculty::ACTION_FACULTY_LOAD,
+                        crate::faculty_artifact::ACTION_FACULTY_LOAD,
                         *threshold,
                     )
                     .map_err(|error| {
@@ -1716,7 +1827,7 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                             "legacy Ed25519 capability-quorum faculty consent is not supported on a keyed node"
                         );
                     };
-                    LoadedLeanFaculty::load_authorized(
+                    LoadedFaculty::load_authorized(
                         &snapshot,
                         trust_roots,
                         signer.verifying_key(),
@@ -1732,7 +1843,7 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                     })?
                 }
                 HostLoadConsent::HostTrustedCollections(_)
-                | HostLoadConsent::DynamicHostTrusted(_) => LoadedLeanFaculty::load_verified_bytes(
+                | HostLoadConsent::DynamicHostTrusted(_) => LoadedFaculty::load_verified_bytes(
                     build_inputs,
                     actual,
                     artifact_bytes.as_ref(),
@@ -1744,7 +1855,7 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
                     )
                 })?,
             };
-            let handler: Arc<dyn LoadedToolHandler> = Arc::new(LeanToolHandler {
+            let handler: Arc<dyn LoadedToolHandler> = Arc::new(FacultyToolHandler {
                 revision_id: revision.revision_id,
                 entry_symbol: revision.entry_symbol.clone(),
                 loaded,
@@ -1763,7 +1874,145 @@ impl LoadedFacultyRuntime for LeanWorkspaceFacultyRuntime {
     }
 }
 
-impl LeanWorkspaceFacultyRuntime {
+/// A decoded `source_bundle_blob`, by the compiler its magic names.
+enum SourceBundle {
+    Lean(crate::lean_faculty::OwnedLeanSourceBundle),
+    Rust(crate::rust_faculty::OwnedRustSourceBundle),
+}
+
+impl SourceBundle {
+    fn decode(revision: &FacultyToolRevision, bytes: &[u8]) -> Result<Self> {
+        if bytes.starts_with(crate::lean_faculty::SOURCE_BUNDLE_MAGIC) {
+            crate::lean_faculty::OwnedLeanSourceBundle::decode(bytes)
+                .map(Self::Lean)
+                .map_err(|error| {
+                    anyhow!(
+                        "decode Lean source_bundle_blob for revision {:X}: {error}",
+                        revision.revision_id
+                    )
+                })
+        } else if bytes.starts_with(crate::rust_faculty::SOURCE_BUNDLE_MAGIC) {
+            crate::rust_faculty::OwnedRustSourceBundle::decode(bytes)
+                .map(Self::Rust)
+                .map_err(|error| {
+                    anyhow!(
+                        "decode Rust source_bundle_blob for revision {:X}: {error}",
+                        revision.revision_id
+                    )
+                })
+        } else {
+            bail!(
+                "faculty revision {:X} carries a source bundle this host cannot rebuild: its magic {:02X?} is neither Lean (ELSB\\x01) nor Rust (ERSB\\x01)",
+                revision.revision_id,
+                &bytes[..bytes.len().min(5)]
+            )
+        }
+    }
+}
+
+/// A source bundle linked to this host's compiler, ready to rebuild.
+enum LocalBuild<'a> {
+    Lean {
+        tc: crate::lean_faculty::LeanToolchain,
+        spec: crate::lean_faculty::LeanBuildSpec<'a>,
+    },
+    Rust {
+        tc: crate::rust_faculty::RustToolchain,
+        spec: crate::rust_faculty::RustBuildSpec<'a>,
+    },
+}
+
+impl LocalBuild<'_> {
+    fn language(&self) -> &'static str {
+        match self {
+            Self::Lean { .. } => "Lean",
+            Self::Rust { .. } => "Rust",
+        }
+    }
+
+    /// Host-local cache key over the bundle digest, compiler version, target,
+    /// and (for Rust) this host's local compiled dependency kit digest.
+    fn cache_key(&self, bundle_digest: [u8; 32]) -> Result<[u8; 32]> {
+        match self {
+            Self::Lean { tc, .. } => Ok(crate::lean_faculty::local_cache_key(
+                bundle_digest,
+                &tc.version,
+                &tc.target_triple,
+            )),
+            Self::Rust { tc, spec } => {
+                let kit_compiled = spec
+                    .kit
+                    .map(crate::rust_faculty::RustDepKit::digest)
+                    .transpose()
+                    .map_err(|e| anyhow!("{e}"))?;
+                Ok(crate::rust_faculty::local_cache_key(
+                    bundle_digest,
+                    &tc.version,
+                    &tc.target_triple,
+                    kit_compiled.as_ref(),
+                ))
+            }
+        }
+    }
+
+    fn build_inputs(&self) -> Result<CapabilityResource> {
+        match self {
+            Self::Lean { tc, spec } => {
+                crate::lean_faculty::build_input_resource(&tc.version, &tc.target_triple, spec)
+                    .map_err(|e| anyhow!("{e}"))
+            }
+            Self::Rust { tc, spec } => {
+                crate::rust_faculty::build_input_resource(&tc.version, &tc.target_triple, spec)
+                    .map_err(|e| anyhow!("{e}"))
+            }
+        }
+    }
+
+    /// Source names (Lean modules or Rust file paths) and their blob handles.
+    fn sources(
+        &self,
+    ) -> Vec<(
+        &str,
+        Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+    )> {
+        match self {
+            Self::Lean { spec, .. } => spec
+                .modules
+                .iter()
+                .map(|m| (m.module_name, m.blob_handle))
+                .collect(),
+            Self::Rust { spec, .. } => spec.files.iter().map(|f| (f.path, f.blob_handle)).collect(),
+        }
+    }
+
+    fn compile(
+        &self,
+        build_inputs: CapabilityResource,
+        sources: &[(&str, String)],
+        scratch: &std::path::Path,
+    ) -> Result<crate::faculty_artifact::CompiledArtifact> {
+        match self {
+            Self::Lean { tc, spec } => crate::lean_faculty::compile_verified_sources(
+                tc,
+                build_inputs,
+                spec,
+                sources,
+                scratch,
+            )
+            .map_err(|e| anyhow!("{e}")),
+            Self::Rust { tc, spec } => crate::rust_faculty::compile_verified_sources(
+                tc,
+                build_inputs,
+                spec,
+                sources,
+                scratch,
+            )
+            .map_err(|e| anyhow!("{e}")),
+        }
+    }
+}
+
+impl WorkspaceFacultyRuntime {
     fn load_from_source_bundle(
         &self,
         revision: &FacultyToolRevision,
@@ -1772,18 +2021,17 @@ impl LeanWorkspaceFacultyRuntime {
         selection_is_trusted: bool,
         source_pinned: bool,
     ) -> Result<Arc<dyn LoadedToolHandler>> {
-        // 1. Check host consent BEFORE discovering Lean, reading disk cache, or
-        //    invoking the compiler.
+        // 1. Check host consent BEFORE discovering a compiler, reading disk
+        //    cache, or invoking the compiler.
         match &self.consent {
-            HostLoadConsent::HostTrustedCollections(_)
-            | HostLoadConsent::DynamicHostTrusted(_) => {
+            HostLoadConsent::HostTrustedCollections(_) | HostLoadConsent::DynamicHostTrusted(_) => {
                 let consented = match &revision.pinned_selection {
                     Some(_) => selection_is_trusted && (faculty_is_trusted || source_pinned),
                     None => faculty_is_trusted,
                 };
                 if !consented {
                     bail!(
-                        "host has not consented to compile/load Lean faculty {:X} from untrusted collection blake3:{}; pin exact source_digest in a host-trusted selection collection",
+                        "host has not consented to compile/load faculty {:X} from untrusted collection blake3:{}; pin exact source_digest in a host-trusted selection collection",
                         revision.revision_id,
                         hex::encode(revision.faculty_collection.raw)
                     );
@@ -1794,7 +2042,7 @@ impl LeanWorkspaceFacultyRuntime {
 
         let bundle_raw = revision.source_bundle_blob.with_context(|| {
             format!(
-                "Lean faculty revision {:X} has no source_bundle_blob for on-demand cross-host compile",
+                "faculty revision {:X} has no source_bundle_blob for on-demand cross-host compile",
                 revision.revision_id
             )
         })?;
@@ -1803,7 +2051,7 @@ impl LeanWorkspaceFacultyRuntime {
             && !rev_sd.eq_ignore_ascii_case(&actual_source_hex)
         {
             bail!(
-                "Lean faculty revision {:X} source_digest mismatch (declared {rev_sd}, bundle handle {actual_source_hex})",
+                "faculty revision {:X} source_digest mismatch (declared {rev_sd}, bundle handle {actual_source_hex})",
                 revision.revision_id
             );
         }
@@ -1812,23 +2060,45 @@ impl LeanWorkspaceFacultyRuntime {
             && !pin_sd.eq_ignore_ascii_case(&actual_source_hex)
         {
             bail!(
-                "Lean faculty revision {:X} source_bundle_blob ({actual_source_hex}) does not match host selection source_digest pin ({pin_sd})",
+                "faculty revision {:X} source_bundle_blob ({actual_source_hex}) does not match host selection source_digest pin ({pin_sd})",
                 revision.revision_id
             );
         }
 
-        let tc = self.discover_toolchain()?;
-        let local_key =
-            crate::lean_faculty::local_cache_key(bundle_raw, &tc.version, &tc.target_triple);
+        // 2. Decode the bundle by its magic and link it to this host's compiler
+        //    (and, for Rust, to the registered kit it names by digest).
+        let bundle_bytes = self.read_source_bundle(revision, storage, bundle_raw)?;
+        let bundle = SourceBundle::decode(revision, bundle_bytes.as_ref())?;
+        let rust_kit = match &bundle {
+            SourceBundle::Rust(rust) => self.registered_kit(revision, rust)?,
+            SourceBundle::Lean(_) => None,
+        };
+        let build = match &bundle {
+            SourceBundle::Lean(lean) => LocalBuild::Lean {
+                tc: self.discover_toolchain()?,
+                spec: lean.as_spec(),
+            },
+            SourceBundle::Rust(rust) => LocalBuild::Rust {
+                tc: self.discover_rust_toolchain()?,
+                spec: rust.as_spec(rust_kit.as_ref()).map_err(|error| {
+                    anyhow!(
+                        "link Rust source bundle for revision {:X}: {error}",
+                        revision.revision_id
+                    )
+                })?,
+            },
+        };
+        let language = build.language();
+        let local_key = build.cache_key(bundle_raw)?;
+        let local_build_inputs = build.build_inputs().map_err(|error| {
+            anyhow!(
+                "compute local {language} build_input_resource for revision {:X}: {error}",
+                revision.revision_id
+            )
+        })?;
 
-        // 2. Fast in-memory hit shared across every tool in the same module bundle.
-        if let Some((loaded, local_build_inputs)) = self
-            .loaded_modules
-            .lock()
-            .unwrap()
-            .get(&local_key)
-            .cloned()
-        {
+        // 3. Fast in-memory hit shared across every tool in the same module bundle.
+        if let Some((loaded, _)) = self.loaded_modules.lock().unwrap().get(&local_key).cloned() {
             if let HostLoadConsent::CapabilityQuorum {
                 trust_roots,
                 threshold,
@@ -1841,200 +2111,151 @@ impl LeanWorkspaceFacultyRuntime {
                         );
                     };
                     let snapshot = writer.store().snapshot()?;
-                    let decision = crate::lean_faculty::decide_capability_quorum(
+                    let decision = crate::faculty_artifact::decide_capability_quorum(
                         &snapshot,
                         trust_roots,
                         signer.verifying_key(),
                         local_build_inputs,
-                        crate::lean_faculty::ACTION_FACULTY_COMPILE,
+                        crate::faculty_artifact::ACTION_FACULTY_COMPILE,
                         *threshold,
                     )
                     .map_err(|error| {
                         anyhow!(
-                            "re-check compile capability quorum for Lean faculty {:X}: {error}",
+                            "re-check compile capability quorum for {language} faculty {:X}: {error}",
                             revision.revision_id
                         )
                     })?;
                     if decision != triblespace::core::capability::QuorumOutcome::Met {
                         bail!(
-                            "authorize/compile Lean faculty {:X}: CompileRefused({decision:?})",
+                            "authorize/compile {language} faculty {:X}: CompileRefused({decision:?})",
                             revision.revision_id
                         );
                     }
                     Ok(())
                 })?;
             }
-            return Ok(Arc::new(LeanToolHandler {
+            return Ok(Arc::new(FacultyToolHandler {
                 revision_id: revision.revision_id,
                 entry_symbol: revision.entry_symbol.clone(),
                 loaded,
             }));
         }
 
-        // 3. Read canonical source bundle + every module's UTF-8 source from the
-        //    pile inside one brief store lock, then RELEASE the lock before
-        //    invoking Lean or disk I/O.
-        let (bundle, owned_sources, local_build_inputs) =
-            storage.with_authored(|writer, _runtime| {
-                let snapshot = writer.store().snapshot()?;
-                let bundle_handle =
-                    Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(bundle_raw);
-                let bundle_bytes: Bytes = BlobStoreGet::get(&snapshot, bundle_handle)
-                    .map_err(|error| anyhow!("read Lean source_bundle_blob from pile: {error:?}"))?;
-                let computed = crate::lean_faculty::source_bundle_digest(bundle_bytes.as_ref());
-                if computed != bundle_raw {
+        // 4. Check the compile quorum and read every source from the pile
+        //    inside one brief store lock, then RELEASE the lock before invoking
+        //    the compiler or disk I/O.
+        let sources: Vec<(&str, String)> = storage.with_authored(|writer, _runtime| {
+            let snapshot = writer.store().snapshot()?;
+            if let HostLoadConsent::CapabilityQuorum {
+                trust_roots,
+                threshold,
+            } = &self.consent
+            {
+                let faculties::storage::NodeKey::Legacy(signer) = writer.key() else {
                     bail!(
-                        "Lean source_bundle_blob digest mismatch for revision {:X}",
+                        "legacy Ed25519 capability-quorum faculty consent is not supported on a keyed node"
+                    );
+                };
+                let decision = crate::faculty_artifact::decide_capability_quorum(
+                    &snapshot,
+                    trust_roots,
+                    signer.verifying_key(),
+                    local_build_inputs,
+                    crate::faculty_artifact::ACTION_FACULTY_COMPILE,
+                    *threshold,
+                )
+                .map_err(|error| {
+                    anyhow!(
+                        "check compile capability quorum for {language} faculty {:X}: {error}",
+                        revision.revision_id
+                    )
+                })?;
+                if decision != triblespace::core::capability::QuorumOutcome::Met {
+                    bail!(
+                        "authorize/compile {language} faculty {:X}: CompileRefused({decision:?})",
                         revision.revision_id
                     );
                 }
-                let bundle = crate::lean_faculty::OwnedLeanSourceBundle::decode(
-                    bundle_bytes.as_ref(),
-                )
-                .map_err(|error| {
-                    anyhow!(
-                        "decode Lean source_bundle_blob for revision {:X}: {error}",
-                        revision.revision_id
-                    )
-                })?;
-                let spec = bundle.as_spec();
-                let local_build_inputs = crate::lean_faculty::build_input_resource(
-                    &tc.version,
-                    &tc.target_triple,
-                    &spec,
-                )
-                .map_err(|error| {
-                    anyhow!(
-                        "compute local Lean build_input_resource for revision {:X}: {error}",
-                        revision.revision_id
-                    )
-                })?;
-                if let HostLoadConsent::CapabilityQuorum {
-                    trust_roots,
-                    threshold,
-                } = &self.consent
-                {
-                    let faculties::storage::NodeKey::Legacy(signer) = writer.key() else {
-                        bail!(
-                            "legacy Ed25519 capability-quorum faculty consent is not supported on a keyed node"
-                        );
-                    };
-                    let decision = crate::lean_faculty::decide_capability_quorum(
-                        &snapshot,
-                        trust_roots,
-                        signer.verifying_key(),
-                        local_build_inputs,
-                        crate::lean_faculty::ACTION_FACULTY_COMPILE,
-                        *threshold,
-                    )
-                    .map_err(|error| {
-                        anyhow!(
-                            "check compile capability quorum for Lean faculty {:X}: {error}",
-                            revision.revision_id
-                        )
-                    })?;
-                    if decision != triblespace::core::capability::QuorumOutcome::Met {
-                        bail!(
-                            "authorize/compile Lean faculty {:X}: CompileRefused({decision:?})",
-                            revision.revision_id
-                        );
-                    }
-                }
-                let mut owned_sources: Vec<(String, String)> =
-                    Vec::with_capacity(bundle.modules.len());
-                for m in &bundle.modules {
-                    let src_view: View<str> = BlobStoreGet::get(&snapshot, m.blob_handle)
-                        .map_err(|error| {
+            }
+            build
+                .sources()
+                .into_iter()
+                .map(|(name, handle)| {
+                    let src_view: View<str> =
+                        BlobStoreGet::get(&snapshot, handle).map_err(|error| {
                             anyhow!(
-                                "read Lean source module {:?} (blake3:{}) for revision {:X}: {error:?}",
-                                m.module_name,
-                                hex::encode(m.blob_handle.raw),
+                                "read {language} source {name:?} (blake3:{}) for revision {:X}: {error:?}",
+                                hex::encode(handle.raw),
                                 revision.revision_id
                             )
                         })?;
-                    owned_sources.push((m.module_name.clone(), src_view.to_string()));
-                }
-                Ok((bundle, owned_sources, local_build_inputs))
-            })?;
+                    Ok((name, src_view.to_string()))
+                })
+                .collect()
+        })?;
 
-        // 4. Check host-local disk cache (outside pile lock) before compiling.
+        // 5. Check host-local disk cache (outside pile lock) before compiling.
         let loaded = if let Some((cached_bytes, cached_art)) =
             self.try_read_local_disk_cache(local_key, local_build_inputs)
         {
-            LoadedLeanFaculty::load_verified_bytes(
+            LoadedFaculty::load_verified_bytes(
                 local_build_inputs,
                 cached_art,
                 cached_bytes.as_slice(),
             )
             .map_err(|error| {
                 anyhow!(
-                    "stage/load locally cached Lean faculty {:X}: {error}",
+                    "stage/load locally cached {language} faculty {:X}: {error}",
                     revision.revision_id
                 )
             })?
         } else {
-            // 5. Compile & typecheck/prove locally in a private 0700 scratch dir.
+            // 6. Compile locally in a private 0700 scratch dir.
             struct ScratchBuildDir(std::path::PathBuf);
             impl Drop for ScratchBuildDir {
                 fn drop(&mut self) {
                     let _ = std::fs::remove_dir_all(&self.0);
                 }
             }
-            let scratch_path = std::env::temp_dir()
-                .join(format!("erlkonig-lean-ondemand-{:X}", genid().id));
+            let scratch_path = std::env::temp_dir().join(format!(
+                "erlkonig-{}-ondemand-{:X}",
+                language.to_ascii_lowercase(),
+                genid().id
+            ));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
                 std::fs::DirBuilder::new()
                     .mode(0o700)
                     .create(&scratch_path)
-                    .context("create temporary on-demand Lean build directory")?;
+                    .with_context(|| {
+                        format!("create temporary on-demand {language} build directory")
+                    })?;
             }
             #[cfg(not(unix))]
-            std::fs::create_dir(&scratch_path)
-                .context("create temporary on-demand Lean build directory")?;
-            let temp_dir = ScratchBuildDir(scratch_path);
-            let spec = bundle.as_spec();
-            let module_refs: Vec<(&str, String)> = owned_sources
-                .into_iter()
-                .map(|(name, src)| {
-                    // Match `bundle.modules` lifetimes cleanly via index lookup below.
-                    (
-                        bundle
-                            .modules
-                            .iter()
-                            .find(|m| m.module_name == name)
-                            .expect("module came from bundle")
-                            .module_name
-                            .as_str(),
-                        src,
-                    )
-                })
-                .collect();
-            let compiled = crate::lean_faculty::compile_verified_sources(
-                &tc,
-                local_build_inputs,
-                &spec,
-                &module_refs,
-                &temp_dir.0,
-            )
-            .map_err(|error| {
-                anyhow!(
-                    "on-demand cross-host Lean compile failed for revision {:X}: {error}",
-                    revision.revision_id
-                )
+            std::fs::create_dir(&scratch_path).with_context(|| {
+                format!("create temporary on-demand {language} build directory")
             })?;
+            let temp_dir = ScratchBuildDir(scratch_path);
+            let compiled = build
+                .compile(local_build_inputs, &sources, &temp_dir.0)
+                .map_err(|error| {
+                    anyhow!(
+                        "on-demand cross-host {language} compile failed for revision {:X}: {error}",
+                        revision.revision_id
+                    )
+                })?;
             drop(temp_dir);
 
             self.write_local_disk_cache(local_key, compiled.artifact_resource, &compiled.bytes);
-            LoadedLeanFaculty::load_verified_bytes(
+            LoadedFaculty::load_verified_bytes(
                 local_build_inputs,
                 compiled.artifact_resource,
                 &compiled.bytes,
             )
             .map_err(|error| {
                 anyhow!(
-                    "stage/load on-demand compiled Lean faculty {:X}: {error}",
+                    "stage/load on-demand compiled {language} faculty {:X}: {error}",
                     revision.revision_id
                 )
             })?
@@ -2044,7 +2265,7 @@ impl LeanWorkspaceFacultyRuntime {
             .lock()
             .unwrap()
             .insert(local_key, (Arc::clone(&loaded), local_build_inputs));
-        Ok(Arc::new(LeanToolHandler {
+        Ok(Arc::new(FacultyToolHandler {
             revision_id: revision.revision_id,
             entry_symbol: revision.entry_symbol.clone(),
             loaded,
@@ -2055,6 +2276,6 @@ impl LeanWorkspaceFacultyRuntime {
 pub mod host_abi;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod rust_goals_tests;
+#[cfg(test)]
+mod tests;
