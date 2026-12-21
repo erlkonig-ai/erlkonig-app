@@ -19,4 +19,5 @@
 <key>UILaunchScreen</key><dict/>
 <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 <key>NSLocalNetworkUsageDescription</key><string>Connect to devices you authorize to keep a local replica.</string>
+<key>NSBonjourServices</key><array><string>_erlkonig._udp</string></array>
 </dict></plist>

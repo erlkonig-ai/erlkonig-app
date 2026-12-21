@@ -32,5 +32,9 @@
 	<string>Erlkonig</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Erlkonig finds your other computers on the local network so it can sync your pile with them directly.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_erlkonig._udp</string>
+	</array>
 </dict>
 </plist>
