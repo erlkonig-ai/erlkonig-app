@@ -1,5 +1,6 @@
 //! Goals tools (`goals_list`, `goals_resolve`, `goals_priorities`, `goals_show`,
-//! `goals_add`, `goals_move`, `goals_tag`, `goals_note`) as a native Rust guest.
+//! `goals_add`, `goals_move`, `goals_tag`, `goals_note`, `goals_prioritize`,
+//! `goals_deprioritize`) as a native Rust guest — all 10 Goals MCP tools.
 //!
 //! Read tools compile the hosted tool's own `read.rs` unchanged. Write tools
 //! stage the exact same Compass facts, intrinsic entity IDs, and Relations-
@@ -7,7 +8,7 @@
 //! ops, so the host enforces `write_roles`, host consent, and collection WRITE
 //! admission and commits atomically only on `Ok`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use erlkonig_guest::Host;
@@ -33,7 +34,8 @@ mod schemas {
 
 use compass::{
     board, interval_key, latest_status_event, text_handle, IntervalValue, TextHandle,
-    DEFAULT_SCOPE_ID, DEFAULT_STATUSES, KIND_GOAL_ID, KIND_NOTE_ID, KIND_SPECS, KIND_STATUS_ID,
+    DEFAULT_SCOPE_ID, DEFAULT_STATUSES, KIND_GOAL_ID, KIND_NOTE_ID, KIND_PRIORITY_ID, KIND_SPECS,
+    KIND_STATUS_ID,
 };
 
 erlkonig_guest::export_faculty! {
@@ -45,6 +47,8 @@ erlkonig_guest::export_faculty! {
     "erlkonig_goals_move" => move_goal,
     "erlkonig_goals_tag" => tag,
     "erlkonig_goals_note" => note,
+    "erlkonig_goals_prioritize" => prioritize,
+    "erlkonig_goals_deprioritize" => deprioritize,
 }
 
 fn list(host: &Host) -> Result<String, String> {
@@ -635,6 +639,213 @@ fn note(host: &Host) -> Result<String, String> {
     let note_id = host.stage_intrinsic(DEFAULT_SCOPE_ID, &note_rows)?;
     stage_mentions(host, note_id, &note_mentions)?;
     Ok(format!("Added note {note_id:x} to goal {goal:x}\n"))
+}
+
+struct PriorityPlan {
+    over: BTreeMap<Id, BTreeSet<Id>>,
+}
+
+fn priority_plan<P: TriblePattern>(
+    space: &P,
+    goal: Id,
+    add: Option<Id>,
+    remove: Option<Id>,
+) -> PriorityPlan {
+    let reading = read::priority_reading(space);
+    let mut lowers: BTreeSet<Id> = reading
+        .edges
+        .iter()
+        .filter(|(higher, lower)| *higher == goal && *lower != goal)
+        .map(|(_, lower)| *lower)
+        .collect();
+    lowers.extend(add);
+    if let Some(remove) = remove {
+        lowers.remove(&remove);
+    }
+    PriorityPlan {
+        over: lowers
+            .into_iter()
+            .map(|lower| {
+                let current = reading.current.get(&lower).cloned().unwrap_or_default();
+                (lower, current)
+            })
+            .collect(),
+    }
+}
+
+/// Whether `to` is `from` or an ancestor of `from` along `board::parent` edges.
+fn is_ancestor<P: TriblePattern>(space: &P, from: Id, to: Id) -> bool {
+    if from == to {
+        return true;
+    }
+    let mut visited = HashSet::from([from]);
+    let mut pending = vec![from];
+    while let Some(current) = pending.pop() {
+        for parent in read::task_parents(space, current) {
+            if parent == to {
+                return true;
+            }
+            if visited.insert(parent) {
+                pending.push(parent);
+            }
+        }
+    }
+    false
+}
+
+fn stage_priority(
+    host: &Host,
+    plan: PriorityPlan,
+    goal: Id,
+    at: IntervalValue,
+    by: Option<Id>,
+) -> Result<(), String> {
+    let mut over = BTreeSet::new();
+    for (lower, current) in plan.over {
+        if current.is_empty() {
+            let bottom_rows = [
+                (metadata::tag.id(), id_raw(KIND_PRIORITY_ID)),
+                (board::priority_of.id(), id_raw(lower)),
+                (metadata::created_at.id(), at.raw),
+            ];
+            let snap = host.stage_intrinsic(DEFAULT_SCOPE_ID, &bottom_rows)?;
+            if let Some(actor) = by {
+                host.stage_rooted(DEFAULT_SCOPE_ID, snap, &[(board::by.id(), id_raw(actor))])?;
+            }
+            over.insert(snap);
+        } else {
+            over.extend(current);
+        }
+    }
+    let mut rows = Vec::with_capacity(3 + over.len());
+    rows.push((metadata::tag.id(), id_raw(KIND_PRIORITY_ID)));
+    rows.push((board::priority_of.id(), id_raw(goal)));
+    for pred in &over {
+        rows.push((board::over.id(), id_raw(*pred)));
+    }
+    rows.push((metadata::created_at.id(), at.raw));
+    let snapshot = host.stage_intrinsic(DEFAULT_SCOPE_ID, &rows)?;
+    if let Some(actor) = by {
+        host.stage_rooted(
+            DEFAULT_SCOPE_ID,
+            snapshot,
+            &[(board::by.id(), id_raw(actor))],
+        )?;
+    }
+    Ok(())
+}
+
+fn prioritize(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["higher", "over", "persona"])?;
+    let higher_input = host
+        .string("higher")?
+        .ok_or_else(|| "missing required argument `higher`".to_owned())?;
+    let lower_input = host
+        .string("over")?
+        .ok_or_else(|| "missing required argument `over`".to_owned())?;
+    let persona = host.string("persona")?;
+
+    let by_id = match persona.as_deref() {
+        Some(p) => {
+            if !host.role_present(relations::RELATIONS_SCOPE_ID)? {
+                return Err("Relations role is required to resolve persona attribution".to_owned());
+            }
+            let rel_facts = host.facts(relations::RELATIONS_SCOPE_ID);
+            Some(relations::resolve_person(&host.texts(), &rel_facts, p)?)
+        }
+        None => None,
+    };
+
+    let higher_id = resolve_goal_id(host, &higher_input)?;
+    let lower_id = resolve_goal_id(host, &lower_input)?;
+    if higher_id == lower_id {
+        return Err("cannot prioritize a goal over itself".to_owned());
+    }
+
+    let facts = host.facts(DEFAULT_SCOPE_ID);
+    let plan = priority_plan(&facts, higher_id, Some(lower_id), None);
+    let edges = read::goal_priority_edges_after(&facts, higher_id, plan.over.keys().copied());
+    let on_cycle = edges.iter().any(|&(from, to)| {
+        from == higher_id && read::would_create_priority_cycle(&edges, higher_id, to)
+    });
+    if on_cycle {
+        if is_ancestor(&facts, higher_id, lower_id) || is_ancestor(&facts, lower_id, higher_id) {
+            return Err("children are implicitly prioritized over their parents".to_owned());
+        }
+        return Err("would create a priority cycle".to_owned());
+    }
+
+    let reader = host.texts();
+    let higher_title =
+        read::task_title(&reader, &facts, higher_id).map_err(|e| format!("{e:#}"))?;
+    let lower_title = read::task_title(&reader, &facts, lower_id).map_err(|e| format!("{e:#}"))?;
+
+    let now = host.now_tai()?;
+    stage_kind_catalog(host)?;
+    stage_priority(host, plan, higher_id, now, by_id)?;
+
+    let h = if higher_title.is_empty() {
+        "?"
+    } else {
+        &higher_title
+    };
+    let l = if lower_title.is_empty() {
+        "?"
+    } else {
+        &lower_title
+    };
+    Ok(format!("{h} > {l}\n"))
+}
+
+fn deprioritize(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["higher", "over", "persona"])?;
+    let higher_input = host
+        .string("higher")?
+        .ok_or_else(|| "missing required argument `higher`".to_owned())?;
+    let lower_input = host
+        .string("over")?
+        .ok_or_else(|| "missing required argument `over`".to_owned())?;
+    let persona = host.string("persona")?;
+
+    let by_id = match persona.as_deref() {
+        Some(p) => {
+            if !host.role_present(relations::RELATIONS_SCOPE_ID)? {
+                return Err("Relations role is required to resolve persona attribution".to_owned());
+            }
+            let rel_facts = host.facts(relations::RELATIONS_SCOPE_ID);
+            Some(relations::resolve_person(&host.texts(), &rel_facts, p)?)
+        }
+        None => None,
+    };
+
+    let higher_id = resolve_goal_id(host, &higher_input)?;
+    let lower_id = resolve_goal_id(host, &lower_input)?;
+    let facts = host.facts(DEFAULT_SCOPE_ID);
+    if !read::active_priority_edges(&facts).contains(&(higher_id, lower_id)) {
+        return Err("no active priority relationship between these goals".to_owned());
+    }
+
+    let plan = priority_plan(&facts, higher_id, None, Some(lower_id));
+    let reader = host.texts();
+    let higher_title =
+        read::task_title(&reader, &facts, higher_id).map_err(|e| format!("{e:#}"))?;
+    let lower_title = read::task_title(&reader, &facts, lower_id).map_err(|e| format!("{e:#}"))?;
+
+    let now = host.now_tai()?;
+    stage_kind_catalog(host)?;
+    stage_priority(host, plan, higher_id, now, by_id)?;
+
+    let h = if higher_title.is_empty() {
+        "?"
+    } else {
+        &higher_title
+    };
+    let l = if lower_title.is_empty() {
+        "?"
+    } else {
+        &lower_title
+    };
+    Ok(format!("Removed: {h} > {l}\n"))
 }
 
 fn id_raw(id: Id) -> RawInline {

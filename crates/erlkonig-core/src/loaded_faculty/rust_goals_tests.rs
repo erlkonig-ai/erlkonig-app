@@ -34,6 +34,8 @@ const SYMBOL_ADD: &str = "erlkonig_goals_add";
 const SYMBOL_MOVE: &str = "erlkonig_goals_move";
 const SYMBOL_TAG: &str = "erlkonig_goals_tag";
 const SYMBOL_NOTE: &str = "erlkonig_goals_note";
+const SYMBOL_PRIORITIZE: &str = "erlkonig_goals_prioritize";
+const SYMBOL_DEPRIORITIZE: &str = "erlkonig_goals_deprioritize";
 
 /// The guest image, built once by cargo from this checkout.
 static IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -1068,6 +1070,331 @@ fn rust_guest_goals_note_with_person_and_group_mentions_matches_hosted_parity() 
         );
         assert!(err.contains(expected), "{err}");
     }
+}
+
+#[test]
+fn rust_guest_prioritize_deprioritize_and_merged_cycle_match_hosted_parity() {
+    use faculties::relations::{ProfileInput, Relations};
+    use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = crate::paths::Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir).unwrap();
+    crate::init::prepare(&layout.bootstrap()).unwrap();
+    let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+    let (goals_col, rel_col) = storage
+        .with_store(|store, signer, _| {
+            let g = store
+                .collection("goals", private_policy(signer.verifying_key()))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            let r = store
+                .collection("relations", private_policy(signer.verifying_key()))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok((g, r))
+        })
+        .unwrap();
+    let scoped = storage.clone().with_collections(BTreeMap::from([
+        (GOALS, goals_col.handle()),
+        (RELATIONS, rel_col.handle()),
+    ]));
+    let goals = Goals::with_storage(scoped.clone());
+    let relations = Relations::with_storage(scoped.clone());
+    let ada_id = relations
+        .add(
+            ProfileInput {
+                label: "ada".to_owned(),
+                aliases: Vec::new(),
+                affinities: Vec::new(),
+                first_name: None,
+                last_name: None,
+                display_name: None,
+                note: None,
+                teams_user_ids: Vec::new(),
+                emails: Vec::new(),
+                phones: Vec::new(),
+                company: None,
+                position: None,
+                profile_urls: Vec::new(),
+            },
+            None,
+            &[],
+        )
+        .unwrap()
+        .value
+        .person;
+
+    let parent = add(&goals, "Parent", "todo", None, &[]);
+    let child = add(&goals, "Child", "todo", Some(parent), &[]);
+    let high = add(&goals, "High", "todo", None, &[]);
+    let mid = add(&goals, "Mid", "todo", None, &[]);
+    let low = add(&goals, "Low", "todo", None, &[]);
+    let cyc_a = add(&goals, "Cycle A", "todo", None, &[]);
+    let cyc_b = add(&goals, "Cycle B", "todo", None, &[]);
+    let hex = |id: Id| format!("{id:x}");
+
+    let inputs = CapabilityResource::new([11; 32]);
+    let guest =
+        LoadedFaculty::load_verified_bytes(inputs, artifact_resource(inputs, &IMAGE), &IMAGE)
+            .unwrap();
+    let make_host = |writable: bool| ScopedWorkspaceHost {
+        workspace_id: genid().id,
+        allowed_roles: BTreeSet::from([GOALS, RELATIONS]),
+        allowed_write_roles: if writable {
+            BTreeSet::from([GOALS])
+        } else {
+            BTreeSet::new()
+        },
+        scoped_storage: scoped.clone(),
+    };
+    let invoke = |symbol: &str, writable: bool, args: &Value| -> Result<Board> {
+        let host = make_host(writable);
+        let mut board = Board {
+            text: String::new(),
+            notes: Vec::new(),
+        };
+        let mut emit = |part| {
+            match part {
+                Part::Text { text } => board.text.push_str(&text),
+                Part::Note { text } => board.notes.push(text),
+                _ => panic!("expected text/note"),
+            }
+            Ok(())
+        };
+        host_abi::invoke_host_bytes(
+            &guest,
+            symbol,
+            &host,
+            args.as_object().unwrap(),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(board)
+    };
+    let assert_all_readers_match = |label: &str, ids: &[Id]| {
+        let guest_list = invoke(SYMBOL, false, &json!({"all": true})).unwrap();
+        let hosted_list = goals
+            .board(ListOptions {
+                statuses: &[],
+                tags: &[],
+                all: true,
+            })
+            .unwrap();
+        assert_eq!(guest_list.text, hosted_list.text, "{label}: list text");
+        assert_eq!(guest_list.notes, hosted_list.notes, "{label}: list notes");
+
+        let guest_pri = invoke(SYMBOL_PRIORITIES, false, &json!({"all": true})).unwrap();
+        let hosted_pri = goals
+            .priorities(ListOptions {
+                statuses: &[],
+                tags: &[],
+                all: true,
+            })
+            .unwrap();
+        assert_eq!(guest_pri.text, hosted_pri.text, "{label}: priorities text");
+        assert_eq!(
+            guest_pri.notes, hosted_pri.notes,
+            "{label}: priorities notes"
+        );
+
+        for &id in ids {
+            let h = hex(id);
+            let guest_show = invoke(SYMBOL_SHOW, false, &json!({"id": h})).unwrap();
+            let hosted_show = goals.show(&h).unwrap();
+            assert_eq!(guest_show.text, hosted_show.text, "{label}: show {h}");
+        }
+    };
+
+    // 1. Read-only host refuses both prioritize and deprioritize.
+    for (sym, args) in [
+        (
+            SYMBOL_PRIORITIZE,
+            json!({"higher": hex(high), "over": hex(mid)}),
+        ),
+        (
+            SYMBOL_DEPRIORITIZE,
+            json!({"higher": hex(high), "over": hex(mid)}),
+        ),
+    ] {
+        let err = format!(
+            "{:#}",
+            invoke(sym, false, &args)
+                .err()
+                .expect("read-only must refuse")
+        );
+        // deprioritize checks active edge before staging; prioritize refuses at staging.
+        assert!(
+            err.contains("undeclared write_role")
+                || err.contains("no active priority relationship"),
+            "{sym}: {err}"
+        );
+    }
+
+    // 2. Prioritize chain high > mid > low with persona attribution.
+    assert_eq!(
+        invoke(
+            SYMBOL_PRIORITIZE,
+            true,
+            &json!({"higher": &hex(high)[..10], "over": &hex(mid)[..10], "persona": "ada"})
+        )
+        .unwrap()
+        .text,
+        "High > Mid\n"
+    );
+    assert_eq!(
+        invoke(
+            SYMBOL_PRIORITIZE,
+            true,
+            &json!({"higher": &hex(mid)[..10], "over": &hex(low)[..10]})
+        )
+        .unwrap()
+        .text,
+        "Mid > Low\n"
+    );
+    assert_all_readers_match("after chain", &[high, mid, low]);
+
+    // Verify `board::by` attribution landed on `high`'s priority snapshot.
+    let facts = make_host(false).read_role_facts(GOALS).unwrap();
+    let high_by: BTreeSet<Id> = find!(
+        by: Id,
+        pattern!(&facts, [{ _?snap @
+            metadata::tag: &KIND_PRIORITY_ID,
+            board::priority_of: &high,
+            board::by: ?by,
+        }])
+    )
+    .collect();
+    assert_eq!(high_by, BTreeSet::from([ada_id]));
+
+    // 3. Writer refusals match hosted exactly: self, cycle, parent-over-child.
+    for (args, expected) in [
+        (
+            json!({"higher": hex(high), "over": hex(high)}),
+            "cannot prioritize a goal over itself",
+        ),
+        (
+            json!({"higher": hex(low), "over": hex(high)}),
+            "would create a priority cycle",
+        ),
+        (
+            json!({"higher": hex(parent), "over": hex(child)}),
+            "children are implicitly prioritized over their parents",
+        ),
+    ] {
+        let guest_err = format!(
+            "{:#}",
+            invoke(SYMBOL_PRIORITIZE, true, &args)
+                .err()
+                .expect("guest must refuse")
+        );
+        let hosted_err = format!(
+            "{:#}",
+            goals
+                .prioritize(
+                    args["higher"].as_str().unwrap(),
+                    args["over"].as_str().unwrap(),
+                    None
+                )
+                .err()
+                .expect("hosted must refuse")
+        );
+        assert!(guest_err.contains(expected), "guest: {guest_err}");
+        assert!(hosted_err.contains(expected), "hosted: {hosted_err}");
+    }
+
+    // 4. Direct flip (`low > mid` while `mid > low`) is allowed via causal override!
+    assert_eq!(
+        invoke(
+            SYMBOL_PRIORITIZE,
+            true,
+            &json!({"higher": hex(low), "over": hex(mid)})
+        )
+        .unwrap()
+        .text,
+        "Low > Mid\n"
+    );
+    assert_all_readers_match("after flip", &[high, mid, low]);
+
+    // 5. Deprioritize removes active edge; repeating it fails cleanly.
+    assert_eq!(
+        invoke(
+            SYMBOL_DEPRIORITIZE,
+            true,
+            &json!({"higher": &hex(high)[..10], "over": &hex(mid)[..10], "persona": "ada"})
+        )
+        .unwrap()
+        .text,
+        "Removed: High > Mid\n"
+    );
+    assert_all_readers_match("after deprioritize", &[high, mid, low]);
+    let repeat_err = format!(
+        "{:#}",
+        invoke(
+            SYMBOL_DEPRIORITIZE,
+            true,
+            &json!({"higher": hex(high), "over": hex(mid)})
+        )
+        .err()
+        .expect("repeat deprioritize must fail")
+    );
+    assert!(
+        repeat_err.contains("no active priority relationship between these goals"),
+        "{repeat_err}"
+    );
+
+    // 6. Merged priority cycle written directly (as concurrent replica sync
+    //    produces): two peers concurrently rank `cyc_a` over `cyc_b`'s bottom
+    //    snapshot and `cyc_b` over `cyc_a`'s bottom snapshot. Readers (`list`,
+    //    `priorities`, `show`) MUST cope and match hosted byte-for-byte!
+    storage
+        .with_store(|store, signer, runtime| {
+            let t0 = faculties::clock::point_now()?;
+            let (b_a, snap_a0) = faculties::goals::priority_snapshot_fragment(cyc_a, [], t0);
+            let (b_b, snap_b0) = faculties::goals::priority_snapshot_fragment(cyc_b, [], t0);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let t1 = faculties::clock::point_now()?;
+            let (over_ab, _) = faculties::goals::priority_snapshot_fragment(cyc_a, [snap_b0], t1);
+            let (over_ba, _) = faculties::goals::priority_snapshot_fragment(cyc_b, [snap_a0], t1);
+            let mut frag = faculties::goals::kind_catalog_fragment();
+            frag += b_a;
+            frag += b_b;
+            frag += over_ab;
+            frag += over_ba;
+            store
+                .commit(goals_col, signer, frag)
+                .map_err(|e| anyhow!("{e:?}"))?;
+            runtime.block_on(faculties::storage::ensure_downstream(
+                store, goals_col, signer,
+            ))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert_all_readers_match("with merged cycle", &[cyc_a, cyc_b]);
+    let pri_with_cycle = invoke(SYMBOL_PRIORITIES, false, &json!({"all": true})).unwrap();
+    assert!(
+        pri_with_cycle.text.contains("Cycle A") && pri_with_cycle.text.contains("Cycle B"),
+        "{}",
+        pri_with_cycle.text
+    );
+    assert!(
+        pri_with_cycle.notes.iter().any(|n| n.contains("cycle")),
+        "expected cycle diagnostic note, got {:?}",
+        pri_with_cycle.notes
+    );
+
+    // Deprioritizing one side of the merged cycle resolves it cleanly.
+    assert_eq!(
+        invoke(
+            SYMBOL_DEPRIORITIZE,
+            true,
+            &json!({"higher": hex(cyc_a), "over": hex(cyc_b)})
+        )
+        .unwrap()
+        .text,
+        "Removed: Cycle A > Cycle B\n"
+    );
+    assert_all_readers_match("after breaking merged cycle", &[cyc_a, cyc_b]);
 }
 
 /// What a call costs, by operation. Run by hand:
