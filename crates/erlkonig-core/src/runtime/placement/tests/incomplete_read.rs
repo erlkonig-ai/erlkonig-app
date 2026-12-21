@@ -135,7 +135,7 @@ fn one_pass(
         &mut placement_watch,
         (parent, children),
         #[cfg(feature = "embedded-drive")]
-        &mut residents,
+        (&mut residents, &|| unreachable!("no embedded placement in this fixture")),
     )
 }
 

@@ -233,13 +233,14 @@ impl Mind for Script {
 }
 fn wait(runtime: &Runtime, condition: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !condition() {
+    loop {
+        // An Archive write may precede its index. Require both the expected
+        // result and a clean placement pass, even if the result arrives first.
         let status = runtime.status();
-        assert!(
-            status.zooid_placement_problem.is_none(),
-            "{:?}",
-            status.zooid_placement_problem
-        );
+        assert!(!status.zooid_placement_provision_lost, "{status:?}");
+        if status.zooid_placement_problem.is_none() && condition() {
+            return;
+        }
         assert!(Instant::now() < deadline, "resident deadline: {status:?}");
         thread::sleep(Duration::from_millis(10));
     }
@@ -725,4 +726,32 @@ fn embedded_resident_loads_visual_impression_for_matching_model_root() -> Result
     }
 
     Ok(())
+}
+
+#[test]
+fn placement_and_two_residents_borrow_independently_on_one_node() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (fixture, publisher) = declared(&temp, &Model::new(2), &[])?;
+    publisher.storage().close()?;
+    let mut runtime = fixture.start()?;
+    {
+        let session = fixture.provision.sessions(&runtime.node, runtime.binding())?;
+        let placement = session();
+        let first = session();
+        let second = session();
+        assert_eq!(placement.selected_workspace(), first.selected_workspace());
+        assert_eq!(first.selected_workspace(), second.selected_workspace());
+        placement.with_store(|_, _, _| {
+            // The old clone cannot borrow while placement holds the session.
+            assert!(placement.clone().try_with_store(|_, _, _| Ok(()))?.is_none());
+            first.try_with_store(|_, _, _| {
+                second.try_with_store(|_, _, _| Ok(()))?.context("second resident blocked")
+            })?.context("first resident blocked")
+        })?;
+        first.close()?;
+        second.with_store(|_, _, _| Ok(()))?;
+        second.close()?;
+        placement.close()?;
+    }
+    runtime.finish()
 }

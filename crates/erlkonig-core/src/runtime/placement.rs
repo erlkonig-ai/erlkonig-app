@@ -296,7 +296,7 @@ impl PlacementExecutor {
     /// The executor's Storage: the node's one pile as its host, and the key
     /// path the node writes as (the typed self.key on a switched node), pinned
     /// to the node's identity and exact workspace revision.
-    fn open(&self, node: &SharedNode, binding: &NodeBinding) -> Result<Storage> {
+    fn sessions(&self, node: &SharedNode, binding: &NodeBinding) -> Result<impl Fn() -> Storage + use<>> {
         let (workspace, shared_pile, id) = with_node(node, |node| {
             let workspace = node
                 .config()?
@@ -304,23 +304,29 @@ impl PlacementExecutor {
                 .with_context(|| format!("zooid workspace {:X} is unavailable", self.workspace))?;
             Ok((workspace, node.pile.clone(), node.writer.id()))
         })?;
-        Ok(
+        let pile = binding.pile.clone();
+        let key = binding.storage_key()?;
+        let workspace = faculties::workspace::Workspace {
+            id: workspace.id,
+            anchor: workspace.anchor,
+            label: workspace.label,
+            routes: workspace.routes,
+        };
+        // Pin once. Each call borrows the same open pile with its own session mutex.
+        Ok(move || {
             Storage::shared_local_from_pile(
-                binding.pile.clone(),
-                Some(binding.storage_key()?),
-                shared_pile,
+                pile.clone(),
+                Some(key.clone()),
+                shared_pile.clone(),
                 id.host(),
             )
-            .with_workspace(
-                faculties::workspace::Workspace {
-                    id: workspace.id,
-                    anchor: workspace.anchor,
-                    label: workspace.label,
-                    routes: workspace.routes,
-                },
-                id,
-            ),
-        )
+            .with_workspace(workspace.clone(), id.clone())
+        })
+    }
+
+    #[cfg(test)]
+    fn open(&self, node: &SharedNode, binding: &NodeBinding) -> Result<Storage> {
+        Ok(self.sessions(node, binding)?())
     }
 }
 
@@ -596,7 +602,8 @@ pub(super) fn run(
         // The placement name: the legacy key, or on a switched node its
         // retained key's public half. A name only (see Spawn::local_host).
         let signer = VerifyingKey::from_bytes(&binding.signer)?;
-        let storage = provision.open(&node, &binding)?;
+        let session = provision.sessions(&node, &binding)?;
+        let storage = session();
         let spawn = provision.spawn(storage.clone(), provision.launch.clone());
         #[cfg(unix)]
         let hosted_spawn = provision.spawn(
@@ -850,7 +857,7 @@ pub(super) fn run(
                     #[cfg(unix)]
                     (&hosted_spawn, &mut hosted_children),
                     #[cfg(feature = "embedded-drive")]
-                    &mut residents,
+                    (&mut residents, &session),
                 )?;
                 let mut rule_errors = Vec::new();
                 for res in [
@@ -990,10 +997,12 @@ fn observe(
     lost_runs_out: &mut Option<usize>,
     placement_watch: &mut PlacementWatch,
     #[cfg(unix)] hosted: (&Spawn, &mut hosted::Children),
-    #[cfg(feature = "embedded-drive")] residents: &mut embedded::Residents,
+    #[cfg(feature = "embedded-drive")] embedded: (&mut embedded::Residents, &dyn Fn() -> Storage),
 ) -> Result<()> {
     #[cfg(unix)]
     let (parent, children) = hosted;
+    #[cfg(feature = "embedded-drive")]
+    let (residents, session) = embedded;
     let mut local_attention = false;
     #[cfg(unix)]
     {
@@ -1078,7 +1087,7 @@ fn observe(
             if model.spec() != spec {
                 problems.push(format!("{} binds model {spec:x}, absent from this node", placement.name));
             } else {
-                match residents.start(spawn, placement, model.clone(), host, provision.launcher.clone(), state.clone()) {
+                match residents.start(spawn, placement, model.clone(), host, provision.launcher.clone(), session, state.clone()) {
                     Ok(embedded::StartOutcome::Started) => started_any = true,
                     Ok(embedded::StartOutcome::AlreadyRunning) => {}
                     Ok(embedded::StartOutcome::CapacityFull) => {
