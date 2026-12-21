@@ -43,6 +43,11 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"paused":{"type":"boolean"}},"required":["paused"],"additionalProperties":false}"#,
     },
     Tool {
+        name: "config_workspace_history",
+        description: "Read this node's workspace revisions, including superseded and withdrawn states. Follow supersedes within each config and match anchors across the retained legacy projection. A head can be withdrawn or conflicted. Use config_inspect for usable workspace IDs. No keys, grants or edits.",
+        input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    },
+    Tool {
         name: "config_inspect",
         description: "Inspect this running Erlkonig node's public identity, typed settings, workspace bundles and service runtime state. Runtime includes safe stop/retry reasons and cleanup failure codes, never raw local errors. No workspace required. Returns an opaque observation to pass unchanged on a configuration edit. Conflicted settings remain visible; no secrets, private keys, paths or raw Config facts are returned. Configuration is local administration, not a sharing grant or a global workspace switch.",
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
@@ -333,14 +338,66 @@ fn routes(discovery: &Discovery, values: Vec<Route>) -> Result<BTreeMap<Id, Coll
     Ok(routes)
 }
 
+fn role_json(role: Id, root: CollectionHandle) -> Value {
+    json!({
+        "role": workspace::role_name(role),
+        "role_id": format!("{role:X}"), "root": format!("blake3:{}", hex::encode(root.raw)),
+    })
+}
+
 pub(crate) fn workspace_json(workspace: &Workspace) -> Value {
     json!({
         "workspace": format!("{:X}", workspace.id), "label": workspace.label,
-        "roles": workspace.routes.iter().map(|(role, root)| json!({
-            "role": workspace::role_name(*role),
-            "role_id": format!("{role:X}"), "root": format!("blake3:{}", hex::encode(root.raw)),
-        })).collect::<Vec<_>>(),
+        "roles": workspace.routes.iter().map(|(role, root)| role_json(*role, *root)).collect::<Vec<_>>(),
     })
+}
+
+/// Inspect the register directly. Resolving a workspace for dispatch deliberately
+/// excludes both withdrawn revisions and the history we need here.
+pub(crate) fn workspace_history(view: &ConfigView, legacy: CollectionHandle) -> Result<Value> {
+    fn revisions(view: &ConfigView, facts: &TribleSet) -> Vec<Value> {
+        let order = ObservationOrder::new(facts, metadata::supersedes.id());
+        let states = find!((state: Id, anchor: Id), pattern!(facts, [{
+            ?state @ metadata::tag: attrs::WORKSPACE, config::anchor: ?anchor
+        }])).collect::<BTreeSet<_>>();
+        let heads = find!(id: Id, and!(
+            pattern!(facts, [{ ?id @ metadata::tag: attrs::WORKSPACE }]),
+            maximal(id, &order),
+        )).collect::<BTreeSet<_>>();
+        states.into_iter().map(|(state, anchor)| {
+            let parents = find!(parent: Id, pattern!(facts, [
+                { state @ metadata::supersedes: ?parent }
+            ])).map(|id| format!("{id:X}")).collect::<BTreeSet<_>>();
+            let labels = find!(name: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(facts, [{ state @ metadata::name: ?name }]))
+                .map(|name| view.text(name).ok()).collect::<Vec<_>>();
+            let roles = find!((role: Id, root: CollectionHandle), pattern!(facts, [
+                { state @ attrs::workspace_route: _?route },
+                { _?route @ config::anchor: ?role, config::selects: ?root },
+            ])).collect::<BTreeSet<_>>();
+            json!({
+                "revision": format!("{state:X}"), "anchor": format!("{anchor:X}"),
+                "head": heads.contains(&state),
+                "supersedes": parents, "labels": labels,
+                "enrolled": exists!(pattern!(facts, [{ state @ attrs::enrolled: true }])),
+                "withdrawn": exists!(pattern!(facts, [{ state @ attrs::enrolled: false }])),
+                "roles": roles.into_iter().map(|(role, root)| role_json(role, root)).collect::<Vec<_>>(),
+            })
+        }).collect()
+    }
+
+    let facts = view.facts()?;
+    let mut result = json!({"active_config": revisions(view, &facts)});
+    // The projection retained the old anchor, but began a separate DAG.
+    // Only consult this node's own legacy config on the same frozen snapshot.
+    if legacy != view.observed.cover().collection().handle()
+        && exists!(pattern!(&facts, [{ _?e @ attrs::projected_from_config: legacy }]))
+    {
+        let old = crate::config_projection::view_at(view.observed.snapshot(), legacy)?
+            .context("retained configuration unavailable")?;
+        result["legacy_config"] = json!(revisions(&old, &old.facts()?));
+    }
+    Ok(result)
 }
 
 fn settings_json(value: &NodeSettings) -> Value {
@@ -399,6 +456,13 @@ impl ConfigMcp {
                 } else {
                     json!({"paused":false, "resumed":self.services.resume_placement()?})
                 }
+            }
+            "config_workspace_history" => {
+                let _: Empty = mcp::decode_arguments(arguments)?;
+                let place = node.writer.place();
+                drop(guard);
+                workspace_history(&view, faculties::config::handle(place))
+                    .context("cannot read workspace history")?
             }
             "config_inspect" => {
                 let _: Empty = mcp::decode_arguments(arguments)?;

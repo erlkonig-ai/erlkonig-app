@@ -1275,6 +1275,10 @@ fn conflicting_workspace_is_not_edited_and_exact_withdrawal_stays_available() {
         attrs::enrolled:true, metadata::name:"Concurrent" },
     );
     let inspected = f.inspect();
+    let history = f.call("config_workspace_history", json!({})).unwrap();
+    let states = history["active_config"].as_array().unwrap();
+    assert_eq!(states.len(), 2);
+    assert!(states.iter().all(|row| row["head"] == true && row["anchor"] == format!("{anchor:X}")));
     assert_eq!(inspected["unavailable"].as_array().unwrap().len(), 2);
     assert!(
         f.call(
@@ -3177,4 +3181,36 @@ fn config_mcp_manages_trusted_faculty_collections_and_open_world_custom_roles() 
         .unwrap()["trusted"],
         json!(false)
     );
+}
+
+#[test]
+fn workspace_history_survives_withdrawal_without_reactivating_old_ids() {
+    let f = Fixture::new();
+    let id = f.create("Before");
+    let next = f.call("config_edit_workspace", json!({
+        "observation": f.inspect()["observation"], "workspace": id, "label": "After"
+    })).unwrap()["workspace"].clone();
+    f.call("config_remove_workspace", json!({
+        "observation": f.inspect()["observation"], "workspace": next
+    })).unwrap();
+    let before = std::fs::read(&f.config.binding.pile).unwrap();
+    let history = f.call("config_workspace_history", json!({})).unwrap();
+    assert_eq!(std::fs::read(&f.config.binding.pile).unwrap(), before);
+    assert!(history.get("legacy_config").is_none());
+    let states = history["active_config"].as_array().unwrap();
+    assert_eq!(states.len(), 3);
+    let first = states.iter().find(|r| r["revision"] == id).unwrap();
+    let second = states.iter().find(|r| r["revision"] == next).unwrap();
+    let last = states.iter().find(|r| r["head"] == true).unwrap();
+    assert_eq!(first["labels"], json!(["Before"]));
+    assert_eq!(second["labels"], json!(["After"]));
+    assert_eq!(second["supersedes"], json!([id]));
+    assert_eq!(last["supersedes"], json!([next]));
+    assert_eq!(last["withdrawn"], true);
+    assert_eq!(last["roles"], json!([]));
+    assert_eq!(first["roles"], second["roles"]);
+    assert_eq!(f.inspect()["workspaces"], json!([]));
+    for old in [id, next] {
+        assert!(call(&f.dispatch, "goals_list", json!({"workspace":old})).is_err());
+    }
 }

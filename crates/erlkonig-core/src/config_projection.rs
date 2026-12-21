@@ -258,7 +258,7 @@ fn role(role: Id) -> String {
 }
 
 /// A frozen view of the configuration collection at `handle`, if resident.
-fn view_at(snapshot: &PileSnapshot, handle: CollectionHandle) -> Result<Option<ConfigView>> {
+pub(crate) fn view_at(snapshot: &PileSnapshot, handle: CollectionHandle) -> Result<Option<ConfigView>> {
     if !snapshot.contains_blob(handle)? {
         return Ok(None);
     }

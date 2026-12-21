@@ -420,6 +420,16 @@ workspace exists. `config_inspect` shows the public node identity, settings,
 current workspace bundles and unavailable revisions. People do not need to
 type hexadecimal IDs, select pile/key files or operate a configuration wizard.
 
+`config_workspace_history` takes no arguments. It reads all workspace revisions
+from this node's frozen configuration. In `active_config`, group by `anchor`
+and follow `supersedes` from each head. Compare `roles` by `role_id` to see
+which collection each revision selected. A missing label blob appears as
+`null` in `labels`. Withdrawals and concurrent heads stay visible.
+If the node projected its old configuration into a new one, `legacy_config`
+lists the old register separately. Match anchors across the two registers.
+A historical mapping grants no access. Use `config_inspect` for current
+workspace IDs.
+
 `config_create_workspace` creates a named private bundle for the ordinary
 faculties. Alternatively, `config_list_collections` discovers existing local
 roots and independent READ/WRITE admission; explicit role/root choices create
