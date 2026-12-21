@@ -183,6 +183,29 @@ fn wait_for_run_count(spawn: &Spawn, name: &str, count: usize) -> Vec<faculties:
     }
 }
 
+fn wait_for_sync_addresses_recorded(runtime: &Runtime, fixture: &Scratch) -> Result<()> {
+    // `node_session` commits its initial `record_sync_addresses(&bound)` to
+    // `self.config` once the peer binds. Wait for that exact config fact so
+    // `config_inspect` + `config_edit_workspace` / `config_remove_workspace`
+    // does not race against the startup address write.
+    use triblespace::core::collection::selection;
+    let handle = fixture.typed_key()?.get_handle();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let view = runtime.config()?;
+        let facts: TribleSet = view.observed.view()?;
+        if !selection::keyed_sync_addresses(&facts, handle).is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for initial sync addresses to be recorded: {:?}",
+            runtime.status()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn config_edit_workspace_over_http_drains_hosted_child_and_resumes_on_new_owner() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -195,6 +218,7 @@ fn config_edit_workspace_over_http_drains_hosted_child_and_resumes_on_new_owner(
     let mut runtime = fixture.start()?;
     let start = wait_for_start(&runtime);
     assert_eq!(start.name, name);
+    wait_for_sync_addresses_recorded(&runtime, &fixture)?;
 
     let (addr, token, sid) = mcp_endpoint(&runtime, &fixture.layout);
     let inspect = call_mcp_ok(&addr, &token, &sid, 2, "config_inspect", json!({}));
@@ -331,6 +355,7 @@ fn config_remove_workspace_over_http_drains_without_parent_stopped() -> Result<(
     let mut runtime = fixture.start()?;
     let start = wait_for_start(&runtime);
     assert_eq!(start.name, name);
+    wait_for_sync_addresses_recorded(&runtime, &fixture)?;
 
     let (addr, token, sid) = mcp_endpoint(&runtime, &fixture.layout);
     let inspect = call_mcp_ok(&addr, &token, &sid, 2, "config_inspect", json!({}));
@@ -709,6 +734,7 @@ fn pause_over_http_holds_placement_until_resumed() -> Result<()> {
 
     let mut runtime = fixture.start()?;
     assert_eq!(wait_for_start(&runtime).name, name);
+    wait_for_sync_addresses_recorded(&runtime, &fixture)?;
     let (addr, token, sid) = mcp_endpoint(&runtime, &fixture.layout);
     let call = |id, tool: &str, arguments| call_mcp_ok(&addr, &token, &sid, id, tool, arguments);
     let before = call(2, "config_inspect", json!({}));
