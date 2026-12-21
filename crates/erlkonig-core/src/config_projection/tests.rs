@@ -335,6 +335,15 @@ fn a_full_projection_round_trips_into_the_keyed_config() {
                 "no legacy handle is selected"
             );
         }
+        let history = crate::config_mcp::workspace_history(
+            &view, faculties::config::handle(node.writer.place()),
+        ).unwrap();
+        for source in ["legacy_config", "active_config"] {
+            let states = history[source].as_array().unwrap();
+            let alpha = states.iter().find(|r| r["anchor"] == format!("{:X}", f.alpha.anchor)).unwrap();
+            assert_eq!(alpha["head"], true);
+            assert_eq!(alpha["revision"] == format!("{:X}", f.alpha.id), source == "legacy_config");
+        }
         // Workspaces: same anchors and labels, successor routes, new revisions.
         let ids = view.workspace_ids().unwrap();
         assert_eq!(ids.len(), 2);
@@ -1170,4 +1179,98 @@ fn verify_cutover_maintenance_off_requires_explicit_false_read_only() {
         node.close().unwrap();
     }
     verify_cutover_maintenance_off(&f.pile(), &writer).unwrap();
+}
+
+#[test]
+fn adopting_config_first_keeps_the_workspace_dag_and_both_sync_selections() {
+    use clap::Parser;
+    use trible::cli::pile::collection::{Command, run};
+
+    use triblespace::core::collection::CollectionSnapshotExt;
+    let f = fixture();
+    let original = f.alpha.routes[&MESSAGE];
+    let mut legacy = f.legacy_node();
+    let snapshot = legacy.pile.snapshot().unwrap();
+    let old_messages = Collection::open(&snapshot, original).unwrap();
+    legacy.writer.commit(&mut legacy.pile, old_messages, entity! { metadata::name: "before" }).unwrap();
+    legacy.close().unwrap();
+    drop(snapshot);
+    let (node, _) = keyed_facts(&f);
+    let old = faculties::config::handle(node.writer.place());
+    let target = node.config.handle();
+    node.close().unwrap();
+    let adopt = |old, target| {
+        run(Command::try_parse_from([
+            "trible-pile-collection", "adopt", f.pile().to_str().unwrap(),
+            "--from", &hex_handle(old), "--into", &hex_handle(target),
+            "--key", f.key().to_str().unwrap(), "--apply",
+        ]).unwrap()).unwrap();
+    };
+    adopt(old, target);
+    let adopted = f.bytes();
+    adopt(old, target);
+    assert_eq!(f.bytes(), adopted);
+
+    let (mut node, _) = keyed_facts(&f);
+    let view = node.config().unwrap();
+    let mut alpha = view.workspace(f.alpha.id).unwrap().unwrap();
+    assert_eq!(alpha.routes, f.alpha.routes);
+    assert_eq!(view.settings().unwrap(), scratch_settings());
+    assert_eq!(view.health_destination().unwrap(), Some(f.health));
+    let picker = crate::workspace::Discovery::from_snapshot(
+        view.observed.snapshot().clone(), node.writer.id(),
+    );
+    let old_choice = picker.select(MESSAGE, original).unwrap();
+    assert!(old_choice.read && !old_choice.write);
+    let replacement = node.writer.private_collection(&mut node.pile, &old_choice.name).unwrap();
+    let snapshot = node.pile.snapshot().unwrap();
+    assert!(!node.writer.writes(&snapshot, Collection::open(&snapshot, original).unwrap()).unwrap());
+    assert!(node.writer.writes(&snapshot, replacement).unwrap());
+    let replacement = replacement.handle();
+    alpha.routes.insert(MESSAGE, replacement);
+    let picker = crate::workspace::Discovery::from_snapshot(snapshot.clone(), node.writer.id());
+    for (&role, &root) in &alpha.routes {
+        picker.select(role, root).unwrap();
+    }
+    let revision = node.put_workspace(&view, &alpha).unwrap();
+    let messages = Collection::open(&snapshot, replacement).unwrap();
+    node.writer.commit(&mut node.pile, messages, entity! { metadata::name: "after" }).unwrap();
+    node.close().unwrap();
+
+    adopt(original, replacement);
+    // Simulate an old peer's late edit becoming visible after the first pass.
+    let mut legacy = f.legacy_node();
+    legacy.writer.commit(&mut legacy.pile, old_messages, entity! { metadata::name: "late" }).unwrap();
+    legacy.close().unwrap();
+    adopt(original, replacement);
+    let caught_up = f.bytes();
+    adopt(original, replacement);
+    assert_eq!(f.bytes(), caught_up);
+
+    let (mut node, facts) = keyed_facts(&f);
+    let reopened = node.pile.snapshot().unwrap();
+    let data: TribleSet = reopened.collection(messages).unwrap().view().unwrap();
+    let names = find!(name: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+        pattern!(&data, [{ _?entry @ metadata::name: ?name }]))
+        .map(|name| reopened.get::<View<str>, _>(name).unwrap().to_string())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(names, BTreeSet::from(["before", "after", "late"].map(str::to_owned)));
+    let view = node.config().unwrap();
+    assert_eq!(selection::sync_selection(&facts, original), Selection::Selected);
+    assert_eq!(selection::sync_selection(&facts, replacement), Selection::Selected);
+    assert!(view.workspace(f.alpha.id).unwrap().is_none());
+    assert_eq!(view.workspace(revision).unwrap().unwrap().routes, alpha.routes);
+    let history = crate::config_mcp::workspace_history(&view, old).unwrap();
+    let states = history["active_config"].as_array().unwrap();
+    let prior = states.iter().find(|r| r["revision"] == format!("{:X}", f.alpha.id)).unwrap();
+    let next = states.iter().find(|r| r["revision"] == format!("{revision:X}")).unwrap();
+    assert_eq!(prior["head"], false);
+    assert_eq!(next["head"], true);
+    assert_eq!(next["supersedes"], serde_json::json!([prior["revision"]]));
+    for (state, root) in [(prior, original), (next, replacement)] {
+        let role = state["roles"].as_array().unwrap().iter()
+            .find(|r| r["role_id"] == format!("{MESSAGE:X}")).unwrap();
+        assert_eq!(role["root"], format!("blake3:{}", hex::encode(root.raw)));
+    }
+    node.close().unwrap();
 }
