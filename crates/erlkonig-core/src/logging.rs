@@ -1,14 +1,12 @@
 //! Minimal stderr tracing setup for long-lived Erlkonig owner processes.
 //!
 //! Default filters stay quiet during ordinary operation while surfacing
-//! discovery state and warnings (`lan.rs`, `iroh-mdns-address-lookup`,
-//! `swarm-discovery`) in `owner-*.err` and `journalctl`. `RUST_LOG` overrides
-//! the default filter.
+//! OS DNS-SD discovery state and warnings (`dnssd.rs`) in `owner-*.err`
+//! and `journalctl`. `RUST_LOG` overrides the default filter.
 
 use tracing_subscriber::EnvFilter;
 
-pub const DEFAULT_OWNER_FILTER: &str =
-    "triblespace_net::transport::iroh::lan=info,iroh_mdns_address_lookup=warn,swarm_discovery=warn";
+pub const DEFAULT_OWNER_FILTER: &str = "triblespace_net::transport::iroh::dnssd=info";
 
 /// Install the owner's stderr tracing subscriber if none is installed yet.
 pub fn init_owner_tracing() {
