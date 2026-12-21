@@ -1427,9 +1427,7 @@ fn controller(
             Ok(Some(next)) => {
                 // Workspaces select views: changing their facts must not reopen
                 // the node endpoint or alter what it is allowed to synchronize.
-                let unchanged = settings.as_ref().is_some_and(|old| {
-                    old.maintenance_enabled == next.maintenance_enabled
-                });
+                let unchanged = settings.as_ref().is_some_and(|old| old.same_session(&next));
                 if !unchanged {
                     if let Some(old) = task.take() {
                         old.cancel(StopCause::new("service settings changed", ServiceCode::SettingsChanged), &status, &node);
@@ -1441,6 +1439,11 @@ fn controller(
                     s.config_generation += 1;
                     s.config_problem = None;
                     s.node.maintenance_enabled = next.maintenance_enabled;
+                    s.node.relays = next
+                        .effective_relays()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
                     s.warnings = if next.mcp_port != initial_port {
                         vec!["Restart Erlkonig to use the changed MCP port.".into()]
                     } else {
@@ -1942,7 +1945,8 @@ fn node_session(
                 daemon: None,
                 provider_publication_budget: None,
                 bind: None,
-                relays: Vec::new(),
+                // The node's relay setting, or the app default while unset.
+                relays: settings.effective_relays(),
             },
         )
         .context("cannot start native node endpoint")?;
@@ -2372,8 +2376,15 @@ mod tests {
         crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
-        node.put_settings(&view, &NodeSettings { mcp_port: 0,
-            maintenance_enabled: false }).unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+                relays: Some(Default::default()),
+            },
+        )
+        .unwrap();
         let writer = node.writer.clone();
         let crate::node_keys::NodeWriter::Keyed(active) = &writer else {
             panic!("expected switched fixture");
@@ -2411,6 +2422,45 @@ mod tests {
     }
 
     #[test]
+    fn relay_change_recycles_the_sync_session_and_status_reports_effective_relays() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+                relays: Some(Default::default()),
+            },
+        )
+        .unwrap();
+        node.close().unwrap();
+        let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
+        let first = wait_for(&app, |s| s.node.services == ServiceState::Running);
+        assert_eq!(first.node.sessions_started, 1);
+        assert!(first.node.relays.is_empty(), "explicitly empty: relays off");
+        // A loopback relay nobody serves: the endpoint never leaves the host.
+        let relay = "http://127.0.0.1:9/";
+        with_node(&app.node, |node| {
+            let view = node.config()?;
+            let mut settings = view.settings()?;
+            settings.relays = Some([crate::node_store::parse_relay(relay)?].into());
+            node.put_settings(&view, &settings).map(|_| ())
+        })
+        .unwrap();
+        let recycled = wait_for(&app, |s| {
+            s.node.sessions_started == 2 && s.node.services == ServiceState::Running
+        });
+        assert_eq!(recycled.node.relays, vec![relay.to_owned()]);
+        app.finish().unwrap();
+    }
+
+    #[test]
     fn early_startup_failure_is_persisted_before_any_session_is_ready() {
         use triblespace::core::{collection::CollectionSnapshotExt, metadata, repo::BlobStoreGet};
         use triblespace::prelude::*;
@@ -2422,8 +2472,15 @@ mod tests {
         crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
-        node.put_settings(&view, &NodeSettings { mcp_port: 0,
-            maintenance_enabled: false }).unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+                relays: Some(Default::default()),
+            },
+        )
+        .unwrap();
         node.close().unwrap();
         let identity = std::env::temp_dir().join(format!("erlkonig-endpoint-{}.lock", hex::encode(signer.verifying_key().as_bytes())));
         let competing = lease(&identity).unwrap();
@@ -2473,8 +2530,15 @@ mod tests {
         crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
-        node.put_settings(&view, &NodeSettings { mcp_port: 0,
-            maintenance_enabled: false }).unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+                relays: Some(Default::default()),
+            },
+        )
+        .unwrap();
         node.close().unwrap();
         let mode = Arc::new(AtomicUsize::new(0));
         let guard = {
@@ -2529,9 +2593,15 @@ mod tests {
         crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
-        node.put_settings(&view, &NodeSettings {
-            mcp_port: 0, maintenance_enabled: false,
-        }).unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+                relays: Some(Default::default()),
+            },
+        )
+        .unwrap();
         node.close().unwrap();
 
         let pressure = Arc::new(AtomicBool::new(true));
@@ -2565,8 +2635,15 @@ mod tests {
         crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
-        node.put_settings(&view, &NodeSettings { mcp_port: 0,
-            maintenance_enabled: false }).unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+                relays: Some(Default::default()),
+            },
+        )
+        .unwrap();
         node.close().unwrap();
         let pressure = Arc::new(AtomicBool::new(false));
         let samples = Arc::new(AtomicUsize::new(0));
@@ -2749,9 +2826,15 @@ mod tests {
         let signer = init::prepare(&layout.bootstrap()).unwrap();
         let mut node = NodeStore::open(&layout.default_pile(), signer).unwrap();
         let view = node.config().unwrap();
-        node.put_settings(&view, &NodeSettings {
-            mcp_port: 0, maintenance_enabled: false,
-        }).unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+                relays: Some(Default::default()),
+            },
+        )
+        .unwrap();
         node.close().unwrap();
         let mut runtime = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
         let owner = runtime.node.clone();
@@ -3130,6 +3213,7 @@ mod tests {
             };
             let settings = NodeSettings {
                 maintenance_enabled,
+                relays: Some(Default::default()),
                 ..NodeSettings::default()
             };
             let status = Arc::new(Mutex::new(Status::default()));
@@ -3186,10 +3270,14 @@ mod tests {
         crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
-        node.put_settings(&view, &NodeSettings {
-            mcp_port: 0,
-            maintenance_enabled: true,
-        })
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: true,
+                relays: Some(Default::default()),
+            },
+        )
         .unwrap();
         let view = node.config().unwrap();
         let ws = node.create_workspace(&view, "Single FD").unwrap();
@@ -3275,10 +3363,14 @@ mod tests {
         crate::node_keys::switched_fixture(&layout.default_key());
         let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
         let view = node.config().unwrap();
-        node.put_settings(&view, &NodeSettings {
-            mcp_port: 0,
-            maintenance_enabled: true,
-        })
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: true,
+                relays: Some(Default::default()),
+            },
+        )
         .unwrap();
         let view = node.config().unwrap();
         let keyed = node.create_workspace(&view, "Keyed Discord").unwrap();
@@ -3488,6 +3580,7 @@ mod tests {
             &NodeSettings {
                 mcp_port: 0,
                 maintenance_enabled: false,
+                relays: Some(Default::default()),
             },
         )
         .unwrap();

@@ -24,7 +24,9 @@ role/root choices. Explain ambiguous choices in ordinary language; use returned
 IDs yourself. `config_edit_workspace` preserves omitted routes; supplied routes
 replace the entire bundle. `config_remove_workspace` withdraws one exact
 revision without deleting its collections or choosing a concurrent winner.
-`config_set_settings` takes complete typed port and maintenance settings.
+`config_set_settings` takes complete typed port and maintenance settings, and
+optional `relays`: a URL list sets them, `[]` turns relays off, `null` restores
+the app default, and omitting it keeps the current relays.
 There is no peer-bootstrap field. Old requests containing `peers` or `sync_enabled` are unsupported;
 at the coordinated upgrade refresh the client package/schema and reload the
 client (or upload the refreshed Cowork archive). A port change also requires

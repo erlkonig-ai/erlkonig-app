@@ -99,8 +99,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "config_set_settings",
-        description: "Save the complete typed port and maintenance settings after config_inspect. Explicitly supersedes observed settings forks; never guesses a winner. Native collection selection and participant discovery are independent; no peer bootstrap setting exists. Maintenance changes apply while running; a changed MCP port takes effect after restarting Erlkonig and refreshing client integration. Port 0 requests an ephemeral local port. No keys, tokens, arbitrary paths or collection capabilities are accepted.",
-        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"mcp_port":{"type":"integer","minimum":0,"maximum":65535},"maintenance_enabled":{"type":"boolean"}},"required":["observation","mcp_port","maintenance_enabled"],"additionalProperties":false}"#,
+        description: "Save the complete typed port, maintenance and relay settings after config_inspect. Explicitly supersedes observed settings forks; never guesses a winner. Native collection selection and participant discovery are independent; no peer bootstrap setting exists. relays are the relay URLs the node's sync endpoint homes on and is reached through: a list of http(s) URLs sets exactly those, an empty list turns relays off (direct paths only), null clears the choice back to the app default (https://bootstrap.erlkonig.ai), and leaving relays out keeps the observed relay setting. An invalid URL refuses the whole edit. Maintenance and relay changes apply while running by restarting the sync session; a changed MCP port takes effect after restarting Erlkonig and refreshing client integration. Port 0 requests an ephemeral local port. No keys, tokens, arbitrary paths or collection capabilities are accepted.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"mcp_port":{"type":"integer","minimum":0,"maximum":65535},"maintenance_enabled":{"type":"boolean"},"relays":{"type":["array","null"],"items":{"type":"string"}}},"required":["observation","mcp_port","maintenance_enabled"],"additionalProperties":false}"#,
     },
     Tool {
         name: "config_set_trusted_faculty_collection",
@@ -222,6 +222,19 @@ struct Settings {
     observation: String,
     mcp_port: u16,
     maintenance_enabled: bool,
+    /// Absent keeps the observed relays; `null` clears them to the app
+    /// default; a list (possibly empty) states them explicitly.
+    #[serde(default, deserialize_with = "present")]
+    relays: Option<Option<Vec<String>>>,
+}
+
+/// Distinguish a present `null` from an absent field.
+fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -331,8 +344,12 @@ pub(crate) fn workspace_json(workspace: &Workspace) -> Value {
 }
 
 fn settings_json(value: &NodeSettings) -> Value {
+    let urls = |relays: Vec<_>| relays.iter().map(ToString::to_string).collect::<Vec<_>>();
     json!({"mcp_port":value.mcp_port,
-        "maintenance_enabled":value.maintenance_enabled})
+        "maintenance_enabled":value.maintenance_enabled,
+        // null: unset, the app default applies; []: relays off.
+        "relays":value.relays.as_ref().map(|relays| urls(relays.iter().cloned().collect())),
+        "effective_relays":urls(value.effective_relays())})
 }
 
 impl Faculty for ConfigMcp {
@@ -405,6 +422,11 @@ impl ConfigMcp {
                     "revision":format!("{state:X}"),
                     "mcp_ports":find!(port: u16, pattern!(&facts,[{state @ attrs::mcp_port: ?port}])).collect::<Vec<_>>(),
                     "maintenance_enabled":find!(value: bool, pattern!(&facts,[{state @ attrs::maintenance_enabled: ?value}])).collect::<Vec<_>>(),
+                    "relays":find!(url: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                        pattern!(&facts,[{state @ attrs::relay: ?url}]))
+                        .map(|url| view.text(url).unwrap_or_else(|_| "(relay text not resident)".to_owned()))
+                        .collect::<Vec<_>>(),
+                    "relays_explicit":exists!(pattern!(&facts,[{state @ attrs::relays_explicit: true}])),
                 })).collect::<Vec<_>>();
                 let health_reporting = match view.health_destination() {
                     Ok(root) => json!({"root":root.map(|root| format!("blake3:{}", hex::encode(root.raw)))}),
@@ -763,9 +785,19 @@ impl ConfigMcp {
             "config_set_settings" => {
                 let args: Settings = mcp::decode_arguments(arguments)?;
                 current(&view, &args.observation)?;
+                let relays = match args.relays {
+                    None => view.current_relays()?,
+                    Some(None) => None,
+                    Some(Some(urls)) => Some(
+                        urls.iter()
+                            .map(|url| crate::node_store::parse_relay(url))
+                            .collect::<Result<BTreeSet<_>>>()?,
+                    ),
+                };
                 let value = NodeSettings {
                     mcp_port: args.mcp_port,
                     maintenance_enabled: args.maintenance_enabled,
+                    relays,
                 };
                 let id = node.put_settings(&view, &value)?;
                 json!({"revision":format!("{id:X}"), "settings":settings_json(&value),

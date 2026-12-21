@@ -1118,6 +1118,141 @@ fn settings_conflicts_are_inspected_and_explicitly_reconciled() {
 }
 
 #[test]
+fn set_settings_states_keeps_clears_and_refuses_relays() {
+    let f = Fixture::new();
+    let default = json!(["https://bootstrap.erlkonig.ai/"]);
+    let inspected = f.inspect();
+    assert!(
+        inspected["settings"]["relays"].is_null(),
+        "unset by default"
+    );
+    assert_eq!(inspected["settings"]["effective_relays"], default);
+    // A list round-trips through the store, normalized and as a set.
+    let listed = json!(["https://relay-a.example/", "https://relay-b.example/"]);
+    let saved = f
+        .call(
+            "config_set_settings",
+            json!({"observation":inspected["observation"],
+            "mcp_port":0, "maintenance_enabled":false,
+            "relays":["https://relay-b.example", " https://relay-a.example/ "]}),
+        )
+        .unwrap();
+    assert_eq!(saved["settings"]["relays"], listed);
+    let now = f.inspect();
+    assert_eq!(now["settings"]["relays"], listed);
+    assert_eq!(now["settings"]["effective_relays"], listed);
+    let revision = &now["settings_revisions"][0];
+    assert_eq!(revision["relays_explicit"], true);
+    assert_eq!(revision["relays"].as_array().unwrap().len(), 2);
+    // Leaving relays out keeps the observed setting.
+    f.call(
+        "config_set_settings",
+        json!({"observation":now["observation"],
+        "mcp_port":0, "maintenance_enabled":true}),
+    )
+    .unwrap();
+    let now = f.inspect();
+    assert_eq!(now["settings"]["maintenance_enabled"], true);
+    assert_eq!(now["settings"]["relays"], listed);
+    // An invalid URL refuses the whole edit and appends nothing.
+    let before = std::fs::read(&f.config.binding.pile).unwrap();
+    for bad in [
+        json!(["https://relay-a.example/", "not a url"]),
+        json!(["ftp://relay.example/"]),
+        json!("https://relay-a.example/"),
+        json!([7]),
+    ] {
+        let refused = f.call(
+            "config_set_settings",
+            json!({"observation":now["observation"],
+            "mcp_port":0, "maintenance_enabled":false, "relays":bad}),
+        );
+        assert!(refused.is_err(), "{bad} must be refused");
+        assert_eq!(std::fs::read(&f.config.binding.pile).unwrap(), before);
+    }
+    let message = f
+        .call(
+            "config_set_settings",
+            json!({"observation":now["observation"],
+            "mcp_port":0, "maintenance_enabled":false, "relays":["not a url"]}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("relay") && message.contains("not a url"),
+        "{message}"
+    );
+    // An empty list turns relays off explicitly.
+    f.call(
+        "config_set_settings",
+        json!({"observation":now["observation"],
+        "mcp_port":0, "maintenance_enabled":false, "relays":[]}),
+    )
+    .unwrap();
+    let now = f.inspect();
+    assert_eq!(now["settings"]["relays"], json!([]));
+    assert_eq!(now["settings"]["effective_relays"], json!([]));
+    assert_eq!(now["settings_revisions"][0]["relays_explicit"], true);
+    // null clears the choice back to the app default.
+    f.call(
+        "config_set_settings",
+        json!({"observation":now["observation"],
+        "mcp_port":0, "maintenance_enabled":false, "relays":null}),
+    )
+    .unwrap();
+    let now = f.inspect();
+    assert!(now["settings"]["relays"].is_null());
+    assert_eq!(now["settings"]["effective_relays"], default);
+    assert_eq!(now["settings_revisions"][0]["relays_explicit"], false);
+}
+
+#[test]
+fn omitted_relays_reconcile_port_forks_only_when_their_relays_agree() {
+    let f = Fixture::new();
+    for port in [12123_u16, 12124] {
+        f.annotate(
+            entity! { config::anchor:attrs::NODE_SETTINGS, attrs::mcp_port:port,
+            attrs::maintenance_enabled:false, attrs::relays_explicit:true },
+        );
+    }
+    let inspected = f.inspect();
+    assert!(inspected["settings"].is_null());
+    f.call(
+        "config_set_settings",
+        json!({"observation":inspected["observation"],
+        "mcp_port":0, "maintenance_enabled":false}),
+    )
+    .unwrap();
+    assert_eq!(
+        f.inspect()["settings"]["relays"],
+        json!([]),
+        "agreed explicit-empty kept"
+    );
+
+    let f = Fixture::new();
+    f.annotate(
+        entity! { config::anchor:attrs::NODE_SETTINGS, attrs::mcp_port:12123_u16,
+        attrs::maintenance_enabled:false },
+    );
+    f.annotate(
+        entity! { config::anchor:attrs::NODE_SETTINGS, attrs::mcp_port:12124_u16,
+        attrs::maintenance_enabled:false, attrs::relays_explicit:true },
+    );
+    let inspected = f.inspect();
+    let args =
+        json!({"observation":inspected["observation"], "mcp_port":0, "maintenance_enabled":false});
+    let error = f
+        .call("config_set_settings", args.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("disagree on relays"), "{error}");
+    let mut args = args;
+    args["relays"] = Value::Null;
+    f.call("config_set_settings", args).unwrap();
+    assert!(f.inspect()["settings"]["relays"].is_null());
+}
+
+#[test]
 fn conflicting_workspace_is_not_edited_and_exact_withdrawal_stays_available() {
     let f = Fixture::new();
     let workspace = f.create("Before");

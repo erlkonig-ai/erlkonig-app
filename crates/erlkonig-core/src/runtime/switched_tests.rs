@@ -44,6 +44,7 @@ fn settings(maintenance_enabled: bool) -> NodeSettings {
     NodeSettings {
         mcp_port: 0,
         maintenance_enabled,
+        relays: Some(Default::default()),
     }
 }
 

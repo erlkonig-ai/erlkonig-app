@@ -37,6 +37,10 @@ pub struct NodeStatus {
     pub place: Option<String>,
     pub bound_sockets: Vec<String>,
     pub maintenance_enabled: bool,
+    /// The relay URLs the node's settings give its sync endpoint (the app
+    /// default while unset); empty means relays off.
+    #[serde(default)]
+    pub relays: Vec<String>,
     pub sync_running: bool,
     pub maintenance_running: bool,
     pub services: ServiceState,

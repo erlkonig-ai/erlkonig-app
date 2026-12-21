@@ -90,11 +90,22 @@ impl MigrationPlan {
                     "Settings {state:X} has no understood port; retained without choosing a value"
                 ));
             }
+            // Relay facts travel verbatim (their text blobs with the copied
+            // facts); an unset relay choice stays unset.
+            let relays: Vec<Inline<inlineencodings::Handle<blobencodings::UTF8String>>> = find!(
+                url: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&facts, [{state @ attrs::relay: ?url}])
+            )
+            .collect();
+            let explicit =
+                exists!(pattern!(&facts, [{state @ attrs::relays_explicit: true}])).then_some(true);
             for port in ports {
                 for maintain in &maintain {
                     fragment += entity! {
                         config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: port,
                         attrs::maintenance_enabled: *maintain,
+                        attrs::relays_explicit?: explicit,
+                        attrs::relay*: relays.iter().copied(),
                         metadata::supersedes: state,
                     };
                     plan.settings_successors += 1;

@@ -610,6 +610,7 @@ mod tests {
                 &NodeSettings {
                     mcp_port: port,
                     maintenance_enabled: false,
+                    relays: Some(Default::default()),
                 },
             )
             .unwrap();

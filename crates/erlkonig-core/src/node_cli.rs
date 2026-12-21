@@ -172,7 +172,9 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                 config_report = json!({"handle":hex::encode(config_handle.raw),"resident":true,
                     "has_settings":has_settings,"settings_heads":settings_heads,
                     "settings":match view.settings() {Ok(value)=>json!({"port":value.mcp_port,
-                        "maintenance":value.maintenance_enabled}),
+                        "maintenance":value.maintenance_enabled,
+                        "relays":value.effective_relays().iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        "relays_default":value.relays.is_none()}),
                         Err(error)=>json!({"problem":format!("{error:#}")})},
                     "workspaces":workspaces});
             }
@@ -240,6 +242,7 @@ pub fn run(args: &[OsString]) -> Result<bool> {
             let defaults = NodeSettings {
                 mcp_port: request.mcp_port,
                 maintenance_enabled: request.maintenance_enabled,
+                relays: None,
             };
             let mut plan = crate::migration::MigrationPlan::prepare(
                 &source,

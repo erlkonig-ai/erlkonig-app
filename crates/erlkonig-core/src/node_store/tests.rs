@@ -582,3 +582,170 @@ fn workspace_selector_refuses_split_heads_and_id_label_collisions() -> Result<()
     assert!(view.select_workspace("other branch").is_err());
     node.close()
 }
+
+fn relays(urls: &[&str]) -> Option<BTreeSet<RelayUrl>> {
+    Some(urls.iter().map(|url| parse_relay(url).unwrap()).collect())
+}
+
+#[test]
+fn unset_relays_use_the_app_default_and_explicit_empty_turns_them_off() {
+    let (_dir, _path, _signer, mut node) = scratch();
+    let default = vec![parse_relay("https://bootstrap.erlkonig.ai").unwrap()];
+    // No settings at all, then a revision that leaves relays unset.
+    let view = node.config().unwrap();
+    assert_eq!(view.settings().unwrap().relays, None);
+    assert_eq!(view.settings().unwrap().effective_relays(), default);
+    node.put_settings(
+        &view,
+        &NodeSettings {
+            mcp_port: 0,
+            ..NodeSettings::default()
+        },
+    )
+    .unwrap();
+    let view = node.config().unwrap();
+    let facts = view.facts().unwrap();
+    assert!(!exists!(
+        pattern!(&facts, [{ _?state @ attrs::relays_explicit: _?value }])
+    ));
+    assert_eq!(view.settings().unwrap().relays, None);
+    assert_eq!(view.settings().unwrap().effective_relays(), default);
+    // Explicitly empty is stored as the marker with no relay facts.
+    let off = NodeSettings {
+        mcp_port: 0,
+        relays: Some(BTreeSet::new()),
+        ..NodeSettings::default()
+    };
+    let revision = node.put_settings(&view, &off).unwrap();
+    let view = node.config().unwrap();
+    let facts = view.facts().unwrap();
+    assert!(exists!(
+        pattern!(&facts, [{ revision @ attrs::relays_explicit: true }])
+    ));
+    assert!(!exists!(
+        pattern!(&facts, [{ revision @ attrs::relay: _?url }])
+    ));
+    assert_eq!(view.settings().unwrap(), off);
+    assert!(view.settings().unwrap().effective_relays().is_empty());
+    node.close().unwrap();
+}
+
+#[test]
+fn relay_lists_round_trip_as_one_fact_per_url_and_reads_are_open_world() {
+    let (_dir, _path, _signer, mut node) = scratch();
+    let view = node.config().unwrap();
+    let set = NodeSettings {
+        mcp_port: 0,
+        relays: relays(&["https://relay-b.example", "https://relay-a.example/"]),
+        ..NodeSettings::default()
+    };
+    let revision = node.put_settings(&view, &set).unwrap();
+    let view = node.config().unwrap();
+    let facts = view.facts().unwrap();
+    assert_eq!(
+        find!(url: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            pattern!(&facts, [{ revision @ attrs::relay: ?url }]))
+        .count(),
+        2
+    );
+    assert_eq!(view.settings().unwrap(), set);
+    assert_eq!(
+        view.settings().unwrap().effective_relays(),
+        vec![
+            parse_relay("https://relay-a.example/").unwrap(),
+            parse_relay("https://relay-b.example/").unwrap()
+        ]
+    );
+    // Relay facts without the marker still state the list (open world).
+    node.pile
+        .commit(
+            node.config,
+            &node.writer.compat_signer().unwrap(),
+            entity! {
+                config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: 0_u16,
+                attrs::maintenance_enabled: true,
+                attrs::relay: "https://relay-c.example/",
+                metadata::supersedes: revision,
+            },
+        )
+        .unwrap();
+    node.pile.flush().unwrap();
+    assert_eq!(
+        node.config().unwrap().settings().unwrap().relays,
+        relays(&["https://relay-c.example/"])
+    );
+    // A stored value that is no relay URL makes the revision uninterpretable.
+    let head = node.config().unwrap();
+    let previous = reporting_revisions(&head.facts().unwrap(), attrs::NODE_SETTINGS);
+    node.pile
+        .commit(
+            node.config,
+            &node.writer.compat_signer().unwrap(),
+            entity! {
+                config::anchor: attrs::NODE_SETTINGS, attrs::mcp_port: 0_u16,
+                attrs::maintenance_enabled: true, attrs::relay: "not a relay",
+                metadata::supersedes*: previous,
+            },
+        )
+        .unwrap();
+    node.pile.flush().unwrap();
+    let error = node.config().unwrap().settings().unwrap_err();
+    assert!(format!("{error:#}").contains("not a relay"), "{error:#}");
+    node.close().unwrap();
+}
+
+#[test]
+fn invalid_relay_urls_are_refused() {
+    for bad in [
+        "",
+        "not a url",
+        "relay.example",
+        "ftp://relay.example/",
+        "https://",
+        "mailto:a@b.example",
+    ] {
+        assert!(parse_relay(bad).is_err(), "{bad:?} must be refused");
+    }
+    assert_eq!(
+        parse_relay(" https://bootstrap.erlkonig.ai ")
+            .unwrap()
+            .as_str(),
+        "https://bootstrap.erlkonig.ai/"
+    );
+    assert!(parse_relay("http://127.0.0.1:3340").is_ok());
+}
+
+#[test]
+fn a_relay_change_needs_a_new_session_and_a_port_change_does_not() {
+    let base = NodeSettings {
+        mcp_port: 0,
+        maintenance_enabled: false,
+        relays: Some(BTreeSet::new()),
+    };
+    assert!(base.same_session(&base.clone()));
+    assert!(base.same_session(&NodeSettings {
+        mcp_port: 1,
+        ..base.clone()
+    }));
+    assert!(!base.same_session(&NodeSettings {
+        maintenance_enabled: true,
+        ..base.clone()
+    }));
+    assert!(!base.same_session(&NodeSettings {
+        relays: None,
+        ..base.clone()
+    }));
+    assert!(!base.same_session(&NodeSettings {
+        relays: relays(&["https://relay-a.example/"]),
+        ..base.clone()
+    }));
+    // Unset and the explicitly stated default select the same relays.
+    let unset = NodeSettings {
+        relays: None,
+        ..base.clone()
+    };
+    assert!(unset.same_session(&NodeSettings {
+        relays: relays(DEFAULT_RELAYS),
+        ..base
+    }));
+}

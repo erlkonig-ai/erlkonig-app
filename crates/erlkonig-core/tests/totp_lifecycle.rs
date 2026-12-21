@@ -66,6 +66,7 @@ impl Fixture {
             &NodeSettings {
                 mcp_port: 0,
                 maintenance_enabled: false,
+                relays: Some(Default::default()),
             },
         )
         .unwrap();

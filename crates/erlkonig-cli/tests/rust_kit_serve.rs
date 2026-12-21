@@ -77,6 +77,7 @@ fn prepare_node(prefix: &str) -> (Scratch, PathBuf, PathBuf, PathBuf, PathBuf) {
             &NodeSettings {
                 mcp_port: port,
                 maintenance_enabled: false,
+                relays: Some(Default::default()),
             },
         )
         .unwrap();

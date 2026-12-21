@@ -229,6 +229,7 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
             &NodeSettings {
                 mcp_port: 0,
                 maintenance_enabled: true,
+                relays: Some(Default::default()),
             },
             &identity,
             observed,

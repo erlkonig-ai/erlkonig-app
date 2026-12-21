@@ -848,13 +848,14 @@ pub fn plan(
                 Err(error) => stops.push(format!("node settings: {error:#}")),
                 Ok(value) => {
                     let text = format!(
-                        "port {}, maintenance {}",
+                        "port {}, maintenance {}, relays {}",
                         value.mcp_port,
                         if value.maintenance_enabled {
                             "on"
                         } else {
                             "off"
-                        }
+                        },
+                        crate::node_store::relays_label(&value)
                     );
                     let present = keyed_view.as_ref().filter(|_| {
                         exists!(pattern!(&keyed_facts,
@@ -1295,11 +1296,7 @@ pub fn plan(
 }
 
 fn settings_state(value: &NodeSettings) -> Fragment {
-    entity! {
-        config::anchor: attrs::NODE_SETTINGS,
-        attrs::mcp_port: value.mcp_port,
-        attrs::maintenance_enabled: value.maintenance_enabled,
-    }
+    crate::node_store::settings_entity(value, Vec::new())
 }
 
 fn mint_roots(spec: &MintSpec, keyed: &KeyedWriter) -> Result<Vec<Blob<SigningPublicKey>>> {

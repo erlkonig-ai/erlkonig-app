@@ -323,6 +323,7 @@ impl Scratch {
             &NodeSettings {
                 mcp_port: 0,
                 maintenance_enabled,
+                relays: Some(Default::default()),
             },
         )?;
         let mut workspace = crate::workspace::Workspace::new("Placement fixture");

@@ -48,6 +48,7 @@ fn provisioned_delivery_continues_across_profile_changes_and_replacement() {
             &NodeSettings {
                 mcp_port: 0,
                 maintenance_enabled: false,
+                relays: Some(Default::default()),
             },
         )
         .unwrap();

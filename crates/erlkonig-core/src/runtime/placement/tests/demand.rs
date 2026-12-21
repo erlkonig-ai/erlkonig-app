@@ -42,6 +42,7 @@ fn fixture(dir: &Path) -> Result<Scratch> {
         &NodeSettings {
             mcp_port: 0,
             maintenance_enabled: true,
+            relays: Some(Default::default()),
         },
     )?;
     let view = node.config()?;

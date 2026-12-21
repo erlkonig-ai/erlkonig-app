@@ -70,6 +70,8 @@ fn main() {
         &NodeSettings {
             mcp_port: 0,
             maintenance_enabled: false,
+            // Isolated acceptance: relays off, never the public relay.
+            relays: Some(Default::default()),
         },
     )
     .unwrap();

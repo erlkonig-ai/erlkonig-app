@@ -50,6 +50,7 @@ fn unswitched_fixture(maintenance_enabled: bool) -> (tempfile::TempDir, Layout) 
         &NodeSettings {
             mcp_port: 0,
             maintenance_enabled,
+            relays: Some(Default::default()),
         },
     )
     .unwrap();

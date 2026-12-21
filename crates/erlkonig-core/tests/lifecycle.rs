@@ -39,6 +39,7 @@ fn fixture() -> (tempfile::TempDir, Layout) {
         &NodeSettings {
             mcp_port: 0,
             maintenance_enabled: false,
+            relays: Some(Default::default()),
         },
     )
     .unwrap();
@@ -59,6 +60,7 @@ fn switched_fixture() -> (tempfile::TempDir, Layout) {
         &NodeSettings {
             mcp_port: 0,
             maintenance_enabled: false,
+            relays: Some(Default::default()),
         },
     )
     .unwrap();
@@ -358,6 +360,7 @@ fn one_store_services_ignore_workspace_edits_allow_concurrent_writers_and_close_
         &expected,
         &NodeSettings {
             mcp_port: 0,
+            relays: Some(Default::default()),
             ..NodeSettings::default()
         },
     )
@@ -536,6 +539,7 @@ fn maintenance_changes_do_not_change_identity_or_store_and_restart_preserves_set
         &NodeSettings {
             mcp_port: 0,
             maintenance_enabled: true,
+            relays: Some(Default::default()),
         },
     )
     .unwrap();
@@ -546,6 +550,7 @@ fn maintenance_changes_do_not_change_identity_or_store_and_restart_preserves_set
         &NodeSettings {
             mcp_port: 0,
             maintenance_enabled: false,
+            relays: Some(Default::default()),
         },
     )
     .unwrap();
@@ -575,6 +580,7 @@ fn two_app_directories_cannot_start_two_endpoints_for_one_identity() {
             &NodeSettings {
                 mcp_port: 0,
                 maintenance_enabled: false,
+                relays: Some(Default::default()),
             },
         )
         .unwrap();
@@ -603,6 +609,7 @@ fn unreadable_config_stops_the_owned_session() {
         &NodeSettings {
             mcp_port: 0,
             maintenance_enabled: true,
+            relays: Some(Default::default()),
         },
     )
     .unwrap();
@@ -638,6 +645,7 @@ fn gui_fixture() {
         &NodeSettings {
             mcp_port: 0,
             maintenance_enabled: false,
+            relays: Some(Default::default()),
         },
     )
     .unwrap();
@@ -682,6 +690,7 @@ fn force_quit_fixture() {
             &NodeSettings {
                 mcp_port: 0,
                 maintenance_enabled: false,
+                relays: Some(Default::default()),
             },
         )
         .unwrap();
@@ -829,6 +838,7 @@ mod rules {
             &NodeSettings {
                 mcp_port: 0,
                 maintenance_enabled,
+                relays: Some(Default::default()),
             },
         )
         .unwrap();

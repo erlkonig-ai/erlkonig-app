@@ -172,6 +172,7 @@ fn scratch_settings() -> NodeSettings {
     NodeSettings {
         mcp_port: 0,
         maintenance_enabled: false,
+        relays: Some(Default::default()),
     }
 }
 
@@ -1148,6 +1149,7 @@ fn verify_cutover_maintenance_off_requires_explicit_false_read_only() {
             &NodeSettings {
                 mcp_port: 0,
                 maintenance_enabled: true,
+                relays: Some(Default::default()),
             },
         )
         .unwrap();

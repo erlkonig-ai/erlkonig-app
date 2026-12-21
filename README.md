@@ -519,7 +519,11 @@ publications are not a rollback transaction. A selection error leaves the
 workspace published; reinspect before retrying. Interrupted I/O may leave
 valid evidence resident. No remote-delivery or revocation receipt is implied.
 
-`config_set_settings` saves the complete typed port and maintenance settings.
+`config_set_settings` saves the complete typed port and maintenance settings,
+and optionally the node's relays: a list of http(s) relay URLs sets exactly
+those, `[]` turns relays off, `null` returns to the app default
+(`https://bootstrap.erlkonig.ai`), and omitting `relays` keeps the observed
+choice. Invalid URLs are refused. A relay change restarts the sync session.
 The desktop node starts its peer even when older settings recorded a global
 pause. Check the selected collections before upgrading a previously paused node.
 Old sync and bootstrap-peer facts stay in the pile. Settings requests containing

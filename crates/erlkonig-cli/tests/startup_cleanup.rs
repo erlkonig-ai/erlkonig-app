@@ -62,6 +62,7 @@ fn prepare_synthetic_node(
             &NodeSettings {
                 mcp_port,
                 maintenance_enabled: false,
+                relays: Some(Default::default()),
             },
         )
         .unwrap();

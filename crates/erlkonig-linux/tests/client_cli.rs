@@ -45,6 +45,7 @@ fn start_synthetic_owner() -> (tempfile::TempDir, PathBuf, Runtime, String) {
             &NodeSettings {
                 mcp_port: port,
                 maintenance_enabled: false,
+                relays: Some(Default::default()),
             },
         )
         .unwrap();

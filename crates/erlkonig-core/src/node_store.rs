@@ -6,13 +6,14 @@
 //! cache or an inventory of other piles. Nothing here discovers, opens, creates
 //! or takes ownership of a second pile or identity.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use ed25519_dalek::VerifyingKey;
 use faculties::schemas::config::config;
+use iroh_base::RelayUrl;
 use triblespace::core::collection::{
     Collection, CollectionHandle, CollectionSnapshot, CollectionSnapshotExt, CollectionStoreExt, descriptor,
 };
@@ -29,10 +30,18 @@ use crate::node_keys::NodeWriter;
 use crate::node_schema as attrs;
 use crate::workspace::Workspace;
 
+/// The relays the shipped app's sync endpoint homes on while a node leaves
+/// its relays unset. An app choice: triblespace-net compiles in no operator.
+pub const DEFAULT_RELAYS: &[&str] = &["https://bootstrap.erlkonig.ai"];
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeSettings {
     pub mcp_port: u16,
     pub maintenance_enabled: bool,
+    /// Relays for the sync endpoint. `None` leaves them unset, so
+    /// [`DEFAULT_RELAYS`] applies; `Some` states them explicitly, and an
+    /// empty set turns relays off (tests, offline nodes).
+    pub relays: Option<BTreeSet<RelayUrl>>,
 }
 
 impl Default for NodeSettings {
@@ -40,7 +49,75 @@ impl Default for NodeSettings {
         Self {
             mcp_port: 41773,
             maintenance_enabled: true,
+            relays: None,
         }
+    }
+}
+
+impl NodeSettings {
+    /// The relays the sync endpoint uses under these settings.
+    pub fn effective_relays(&self) -> Vec<RelayUrl> {
+        match &self.relays {
+            Some(relays) => relays.iter().cloned().collect(),
+            None => DEFAULT_RELAYS
+                .iter()
+                .map(|url| parse_relay(url).expect("the app default relay is a valid relay URL"))
+                .collect(),
+        }
+    }
+
+    /// Whether a running sync session can keep these settings' predecessor:
+    /// maintenance and relays shape the session, so a change to either
+    /// recycles it. The MCP port applies after restart and is not compared.
+    pub fn same_session(&self, next: &NodeSettings) -> bool {
+        self.maintenance_enabled == next.maintenance_enabled
+            && self.effective_relays() == next.effective_relays()
+    }
+}
+
+/// A short human description of the relay setting, for reports.
+pub(crate) fn relays_label(value: &NodeSettings) -> String {
+    match &value.relays {
+        None => "default".to_owned(),
+        Some(relays) if relays.is_empty() => "off".to_owned(),
+        Some(relays) => relays
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// Parse one relay URL as written by an operator: an absolute http(s) URL
+/// with a host, as iroh's [`RelayUrl`] understands it.
+pub fn parse_relay(text: &str) -> Result<RelayUrl> {
+    let url: RelayUrl = text
+        .trim()
+        .parse()
+        .map_err(|error| anyhow::anyhow!("relay {text:?} is not a valid URL: {error}"))?;
+    if !matches!(url.scheme(), "https" | "http") || url.host_str().is_none_or(str::is_empty) {
+        bail!("relay {text:?} must be an http or https URL with a host");
+    }
+    Ok(url)
+}
+
+/// One settings revision superseding `previous`. Relays travel as one
+/// `relay` fact per URL; `relays_explicit` marks a stated (possibly empty)
+/// list, and is absent when relays are left to the app default.
+pub(crate) fn settings_entity(value: &NodeSettings, previous: Vec<Id>) -> Fragment {
+    let relays: Vec<String> = value
+        .relays
+        .iter()
+        .flatten()
+        .map(ToString::to_string)
+        .collect();
+    entity! {
+        config::anchor: attrs::NODE_SETTINGS,
+        attrs::mcp_port: value.mcp_port,
+        attrs::maintenance_enabled: value.maintenance_enabled,
+        attrs::relays_explicit?: value.relays.as_ref().map(|_| true),
+        attrs::relay*: relays,
+        metadata::supersedes*: previous,
     }
 }
 
@@ -257,6 +334,7 @@ impl ConfigView {
         let mut candidates = Vec::new();
         for state in states {
             let before = candidates.len();
+            let relays = self.relays_in(&facts, state)?;
             for (mcp_port, maintenance_enabled) in find!(
                 (port: u16, maintain: bool),
                 pattern!(&facts, [{ state @ attrs::mcp_port: ?port,
@@ -265,6 +343,7 @@ impl ConfigView {
                 candidates.push(NodeSettings {
                     mcp_port,
                     maintenance_enabled,
+                    relays: relays.clone(),
                 });
             }
             if candidates.len() == before {
@@ -280,6 +359,57 @@ impl ConfigView {
             );
         }
         Ok(first.clone())
+    }
+
+    /// The relays one settings revision states: `None` when it leaves them
+    /// unset. Every `relay` fact counts (open world); one that is not a
+    /// relay URL makes the revision uninterpretable rather than skipped.
+    fn relays_in(&self, facts: &TribleSet, state: Id) -> Result<Option<BTreeSet<RelayUrl>>> {
+        let urls: Vec<_> = find!(
+            url: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            pattern!(facts, [{ state @ attrs::relay: ?url }])
+        )
+        .collect();
+        let explicit = exists!(pattern!(facts, [{ state @ attrs::relays_explicit: true }]));
+        if urls.is_empty() && !explicit {
+            return Ok(None);
+        }
+        let mut relays = BTreeSet::new();
+        for url in urls {
+            // The outer context alone reaches MCP readers; it never names the
+            // text handle.
+            let text = self.text(url).with_context(|| {
+                format!("node settings revision {state:X} names a relay whose text is not resident")
+            })?;
+            let relay = parse_relay(&text)
+                .map_err(|error| anyhow::anyhow!("node settings revision {state:X}: {error}"))?;
+            relays.insert(relay);
+        }
+        Ok(Some(relays))
+    }
+
+    /// The relay setting all current settings revisions agree on, for an
+    /// edit that keeps relays as observed while it reconciles other fields.
+    pub(crate) fn current_relays(&self) -> Result<Option<BTreeSet<RelayUrl>>> {
+        let facts = self.facts()?;
+        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+        let mut seen = Vec::new();
+        for state in find!(state: Id, and!(
+            pattern!(&facts, [{ ?state @ config::anchor: attrs::NODE_SETTINGS }]),
+            maximal(state, &order),
+        )) {
+            let relays = self.relays_in(&facts, state)?;
+            if !seen.contains(&relays) {
+                seen.push(relays);
+            }
+        }
+        match seen.len() {
+            0 => Ok(None),
+            1 => Ok(seen.pop().unwrap()),
+            _ => bail!(
+                "current node settings revisions disagree on relays; pass relays explicitly (null for the app default)"
+            ),
+        }
     }
 
     /// Exact collection handles explicitly trusted by this host (in its private
@@ -654,12 +784,7 @@ impl NodeStore {
             maximal(state, &order),
         ))
         .collect();
-        let fragment = entity! {
-            config::anchor: attrs::NODE_SETTINGS,
-            attrs::mcp_port: value.mcp_port,
-            attrs::maintenance_enabled: value.maintenance_enabled,
-            metadata::supersedes*: previous,
-        };
+        let fragment = settings_entity(value, previous);
         let id = fragment.root().expect("settings entity has a root");
         self.writer.commit(&mut self.pile, self.config, fragment)?;
         self.pile.flush()?;

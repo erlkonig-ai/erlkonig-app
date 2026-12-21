@@ -63,4 +63,13 @@ attributes! {
     /// this host to authorize native loaded-faculty execution (`b246c8b1`).
     /// Minted with `trible genid` on 2026-12-18.
     "76E6976DBDB5951F60B2E30D739EDFFB" as trusted_faculty_collection: inlineencodings::Handle<blobencodings::SimpleArchive>;
+    /// On a node settings revision: one relay URL this node's sync endpoint
+    /// homes on and is reached through, one fact per URL (a set, unordered).
+    /// Minted with `trible genid` on 2026-12-21.
+    "B56371A9B343429A5A5C578CC5A90C75" as relay: inlineencodings::Handle<blobencodings::UTF8String>;
+    /// On a node settings revision: `true` states the relay list explicitly,
+    /// so the `relay` facts beside it are the whole list and none means relays
+    /// off. Without it (or any `relay` fact) the revision leaves relays unset
+    /// and the app default applies. Minted with `trible genid` on 2026-12-21.
+    "FEC721F3E2F0FB7442A6CAF316EF9C7C" as relays_explicit: inlineencodings::Boolean;
 }
