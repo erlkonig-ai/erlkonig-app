@@ -2,7 +2,11 @@
 use GORBIE::widgets::{Column, TableBuilder};
 use GORBIE::{prelude::CardCtx, state::StateId};
 use erlkonig_core::{
-    faculties_browser::{ViewerInterest, ViewerNode, ViewerWorker, WorkspaceAccess},
+    faculties_browser::{
+        CollectionHandle, GrantedRoot, GrantedShares, ShareLocal, ViewerInterest, ViewerNode,
+        ViewerWorker, WorkspaceAccess,
+    },
+    node_store::ConfigView,
     runtime::Runtime,
     secret_entry::Id,
     workspace::Workspace,
@@ -10,7 +14,7 @@ use erlkonig_core::{
 use faculties::viewer::{self, Host, HostAction, Target};
 use faculties::widgets::storage::WorkspaceObservation;
 use faculties::widgets::{FilesViewer, GameWrite, KnowledgeViewer, SourceKey, WidgetContext};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -31,6 +35,40 @@ struct Observation {
     error: Option<String>,
     invalidated: bool,
     replacement: Option<Workspace>,
+    // The configuration the choices were read from; actions write against it.
+    config: Option<Arc<ConfigView>>,
+    available: Available,
+    available_failed: bool,
+    workspace_status: Option<String>,
+}
+
+/// How Activate publishes one Available row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Activation {
+    /// A role-less root: a project collection, activated as itself.
+    Project(CollectionHandle),
+    /// A legacy share: the unrouted roots the listing shows for its anchor.
+    Share { anchor: Id, roots: BTreeSet<CollectionHandle> },
+}
+
+/// A workspace this device has been granted but does not use yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AvailableWorkspace {
+    name: String,
+    access: &'static str,
+    activation: Activation,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Available {
+    rows: Vec<AvailableWorkspace>,
+    /// Unrouted granted roots this window cannot activate (yet).
+    skipped: usize,
+}
+
+enum WorkspaceAction {
+    Create(String),
+    Activate(AvailableWorkspace),
 }
 
 // Request generations identify transient UI intent, not pile identities.
@@ -46,6 +84,10 @@ enum Request {
         action: HostAction,
     },
     Changed { generation: u64, observation: u64 },
+    Workspace {
+        expected: Arc<ConfigView>,
+        action: WorkspaceAction,
+    },
     Stop,
 }
 
@@ -55,6 +97,7 @@ enum Request {
 struct Source {
     selected: Option<Workspace>,
     notice: Option<String>,
+    new_name: String,
     generation: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     output: Arc<Mutex<Observation>>,
@@ -85,6 +128,7 @@ impl Source {
         Self {
             selected: None,
             notice: None,
+            new_name: String::new(),
             generation,
             stop,
             output,
@@ -131,6 +175,10 @@ impl Source {
             choices: output.choices.clone(),
             unavailable: output.unavailable,
             requested: workspace.clone(),
+            config: output.config.clone(),
+            available: output.available.clone(),
+            available_failed: output.available_failed,
+            workspace_status: output.workspace_status.clone(),
             ..Default::default()
         };
         drop(output);
@@ -150,6 +198,25 @@ impl Source {
         }
     }
 }
+impl Source {
+    /// Queue a workspace write against the configuration the person saw.
+    /// Nothing is shown as Active until an observation reads it back.
+    fn act(&mut self, expected: Option<Arc<ConfigView>>, action: WorkspaceAction) {
+        let status = |text: &str| {
+            self.output.lock().unwrap_or_else(|e| e.into_inner()).workspace_status = Some(text.into());
+        };
+        let Some(expected) = expected else {
+            return status("Workspaces are unavailable.");
+        };
+        status(match action {
+            WorkspaceAction::Create(_) => "Creating workspace…",
+            WorkspaceAction::Activate(_) => "Activating workspace…",
+        });
+        if self.sender.send(Request::Workspace { expected, action }).is_err() {
+            status("The Faculties reader stopped. Close this window and choose View data again.");
+        }
+    }
+}
 impl Drop for Source {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -161,7 +228,10 @@ impl Drop for Source {
 fn publish(output: &Mutex<Observation>, desired: &AtomicU64, result: Observation) {
     let mut output = output.lock().unwrap_or_else(|e| e.into_inner());
     if desired.load(Ordering::Acquire) == result.generation {
+        // The last workspace action's answer outlives refreshes.
+        let status = output.workspace_status.take();
         *output = result;
+        output.workspace_status = status;
     }
 }
 
@@ -197,6 +267,11 @@ fn observe(
         if let Ok(access) = node.workspace_access(&result.choices, &tracker, cancelled) {
             result.access = access;
         }
+        match node.granted_shares(&config, &tracker, cancelled) {
+            Ok(shares) => result.available = available(&shares),
+            Err(_) => result.available_failed = true,
+        }
+        result.config = Some(Arc::new(config.clone()));
         let Some(choice) = selected.as_ref() else { return Ok(()); };
         let current = config.workspace(choice.id).ok().flatten();
         let Some(current) = current else {
@@ -247,6 +322,100 @@ fn admit_viewer_action(
         return Err("The viewer request was cancelled.".into());
     }
     Ok(())
+}
+
+/// Displayed names are presentation only; control characters are dropped.
+fn display_name(name: Option<&str>, fallback: impl FnOnce() -> String) -> String {
+    let name: String = name.unwrap_or_default().chars().filter(|c| !c.is_control()).take(160).collect();
+    if name.trim().is_empty() { fallback() } else { name.trim().to_owned() }
+}
+
+fn short_handle(root: &CollectionHandle) -> String {
+    let short: String = root.raw.iter().take(4).map(|byte| format!("{byte:02x}")).collect();
+    format!("blake3:{short}")
+}
+
+/// Admitted access only; a root no READ admits is not offered.
+fn admitted_access(roots: &[&GrantedRoot]) -> Option<&'static str> {
+    let admitted: Vec<(bool, bool)> = roots.iter()
+        .map(|root| if root.descriptor_resident { root.admitted.unwrap_or((false, false)) } else { (false, false) })
+        .collect();
+    if admitted.is_empty() || !admitted.iter().any(|(read, _)| *read) {
+        None
+    } else if admitted.iter().all(|(read, write)| *read && *write) {
+        Some("Read and write")
+    } else if admitted.iter().all(|(read, _)| *read) {
+        Some("Read only")
+    } else {
+        Some("Partial")
+    }
+}
+
+/// Classify by descriptor: a role-less root is a project collection, one
+/// row each. Roots declaring a role are a legacy share, one row per anchor,
+/// enrolled as the listing shows them. Unknown entries are skipped and
+/// counted; routed roots are already Active.
+fn available(shares: &GrantedShares) -> Available {
+    let mut out = Available::default();
+    for share in &shares.shares {
+        let unrouted: Vec<&GrantedRoot> = share.roots.iter().filter(|root| !root.routed).collect();
+        for root in unrouted.iter().filter(|root| root.role.is_none()) {
+            match admitted_access(&[root]) {
+                Some(access) => out.rows.push(AvailableWorkspace {
+                    name: display_name(root.name.as_deref(), || short_handle(&root.root)),
+                    access,
+                    activation: Activation::Project(root.root),
+                }),
+                None => out.skipped += 1,
+            }
+        }
+        let legacy: Vec<&GrantedRoot> = unrouted.iter().copied().filter(|root| root.role.is_some()).collect();
+        if legacy.is_empty() {
+            continue;
+        }
+        match (share.local, admitted_access(&legacy)) {
+            (ShareLocal::None, Some(access)) => out.rows.push(AvailableWorkspace {
+                name: display_name(share.label.as_deref(), || format!("{:X}", share.anchor).chars().take(8).collect()),
+                access,
+                activation: Activation::Share {
+                    anchor: share.anchor,
+                    roots: unrouted.iter().map(|root| root.root).collect(),
+                },
+            }),
+            _ => out.skipped += legacy.len(),
+        }
+    }
+    out.skipped += shares.ungrouped.iter().filter(|root| !root.routed).count();
+    out.rows.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Runs on the worker only. The owner refuses a changed configuration.
+fn workspace_action(
+    node: &ViewerNode,
+    expected: &ConfigView,
+    action: &WorkspaceAction,
+    cancelled: impl Fn() -> bool,
+) -> String {
+    match action {
+        WorkspaceAction::Create(name) => {
+            let name = name.trim();
+            match node.create_project(expected, name, None, &cancelled) {
+                Ok(_) => format!("Created {name}"),
+                Err(error) => format!("Could not create {name}: {error:#}"),
+            }
+        }
+        WorkspaceAction::Activate(row) => {
+            let activated = match &row.activation {
+                Activation::Project(root) => node.create_project(expected, &row.name, Some(*root), &cancelled),
+                Activation::Share { anchor, roots } => node.enroll_share(expected, *anchor, roots, &row.name, &cancelled),
+            };
+            match activated {
+                Ok(_) => format!("Activated {}", row.name),
+                Err(error) => format!("Could not activate {}: {error:#}", row.name),
+            }
+        }
+    }
 }
 
 fn work(
@@ -303,6 +472,20 @@ fn work(
         match request {
             Request::Stop => break,
             Request::Changed { .. } => unreachable!(),
+            Request::Workspace { expected, action } => {
+                let status = workspace_action(&node, &expected, &action, || stop.load(Ordering::Acquire));
+                // Read the outcome back from config; nothing is inserted here.
+                let (generation, selected) = {
+                    let output = output.lock().unwrap_or_else(|e| e.into_inner());
+                    (output.generation, output.requested.clone())
+                };
+                serial = serial.wrapping_add(1);
+                let result = observe(&node, &stop, &desired, generation, selected, &interest, serial);
+                if !stop.load(Ordering::Acquire) {
+                    publish(&output, &desired, result);
+                    output.lock().unwrap_or_else(|e| e.into_inner()).workspace_status = Some(status);
+                }
+            }
             Request::Observe {
                 generation,
                 selected,
@@ -599,6 +782,61 @@ pub(crate) fn workspace_picker_ui(
     clicked
 }
 
+/// Granted workspaces this device does not use yet, each with Activate.
+fn available_ui(ui: &mut egui::Ui, available: &Available, failed: bool) -> Option<AvailableWorkspace> {
+    ui.strong("Available");
+    if failed {
+        ui.label("Available workspaces could not be read.");
+        return None;
+    }
+    let mut clicked = None;
+    if available.rows.is_empty() {
+        ui.label("No other workspaces are shared with this device.");
+    } else {
+        TableBuilder::new(ui)
+            .id_salt("faculties-available-table")
+            .striped(true)
+            .vscroll(false)
+            .column(Column::remainder().at_least(180.0))
+            .column(Column::auto().at_least(120.0))
+            .column(Column::auto().at_least(84.0))
+            .body(|mut body| {
+                for row in &available.rows {
+                    body.row(26.0, |mut cells| {
+                        cells.col(|ui| { ui.add(egui::Label::new(&row.name).selectable(false)); });
+                        cells.col(|ui| { ui.add(egui::Label::new(row.access).selectable(false)); });
+                        cells.col(|ui| {
+                            if ui.button("Activate").clicked() { clicked = Some(row.clone()); }
+                        });
+                    });
+                }
+            });
+    }
+    if available.skipped > 0 {
+        ui.label(format!("{} granted collection(s) cannot be activated here yet.", available.skipped));
+    }
+    clicked
+}
+
+/// A blank name never reaches the worker.
+fn new_workspace_name(text: &str) -> Option<String> {
+    Some(text.trim()).filter(|name| !name.is_empty()).map(str::to_owned)
+}
+
+fn new_workspace_ui(ui: &mut egui::Ui, text: &mut String) -> Option<String> {
+    ui.strong("New workspace");
+    let mut created = None;
+    ui.horizontal(|ui| {
+        ui.add(egui::TextEdit::singleline(text).hint_text("Name"));
+        let name = new_workspace_name(text);
+        if ui.add_enabled(name.is_some(), egui::Button::new("Create")).clicked() {
+            created = name;
+            text.clear();
+        }
+    });
+    created
+}
+
 pub(super) fn notebook(
     runtime: &mut Runtime,
     context: &egui::Context,
@@ -613,10 +851,11 @@ pub(super) fn notebook(
             source.reconcile(&observed);
             ctx.heading("Workspace");
             ctx.set_default_section_open(false);
+            if observed.ready { ctx.strong("Active on this device"); }
             if !observed.ready {
                 ctx.label("Loading workspaces…");
             } else if observed.choices.is_empty() && observed.error.is_none() {
-                ctx.label("No workspaces are available. Create or enroll one through Erlkonig's connected tools.");
+                ctx.label("No workspaces are active on this device yet.");
             } else if !observed.choices.is_empty() {
                 let selected_id = source.selected.as_ref().map(|workspace| workspace.id);
                 if let Some(workspace) = workspace_picker_ui(
@@ -632,6 +871,16 @@ pub(super) fn notebook(
             }
             if let Some(notice) = &source.notice { ctx.label(egui::RichText::new(notice).color(egui::Color32::LIGHT_RED)); }
             if observed.unavailable > 0 { ctx.label(format!("{} workspace revision(s) are unavailable.", observed.unavailable)); }
+            if observed.ready {
+                let failed = observed.available_failed || observed.config.is_none();
+                if let Some(row) = available_ui(ctx, &observed.available, failed) {
+                    source.act(observed.config.clone(), WorkspaceAction::Activate(row));
+                }
+                if let Some(name) = new_workspace_ui(ctx, &mut source.new_name) {
+                    source.act(observed.config.clone(), WorkspaceAction::Create(name));
+                }
+                if let Some(status) = source.snapshot().workspace_status { ctx.label(status); }
+            }
             if let Some(error) = &observed.error { ctx.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED)); }
             if let Some(data) = &observed.data {
                 let unavailable: Vec<_> = data.unavailable_labels().collect();
@@ -660,6 +909,7 @@ mod tests {
             Source {
                 selected: None,
                 notice: None,
+                new_name: String::new(),
                 generation: Arc::new(AtomicU64::new(0)),
                 stop: Arc::new(AtomicBool::new(false)),
                 output: Arc::new(Mutex::new(Observation::default())),
@@ -893,5 +1143,173 @@ mod tests {
             },
         ]);
         assert_eq!(picked1.map(|w| w.id), Some(ws_b.id));
+    }
+
+    fn scratch_node() -> (tempfile::TempDir, ViewerNode) {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = erlkonig_core::config::Bootstrap::new(dir.path());
+        let signer = erlkonig_core::init::prepare(&bootstrap).unwrap();
+        let node = erlkonig_core::node_store::NodeStore::open(&bootstrap.pile, signer).unwrap();
+        (dir, ViewerNode::scratch(node))
+    }
+
+    fn observed(node: &ViewerNode) -> Observation {
+        let stop = Arc::new(AtomicBool::new(false));
+        let interest = node.watch(stop.clone(), |_, _| {}).unwrap();
+        observe(node, &stop, &AtomicU64::new(0), 0, None, &interest, 1)
+    }
+
+    fn named<'a>(observed: &'a Observation, label: &str) -> Vec<&'a Workspace> {
+        observed.choices.iter().filter(|workspace| workspace.label == label).collect()
+    }
+
+    #[test]
+    fn create_queues_without_showing_and_appears_in_the_next_observation() {
+        let (_dir, node) = scratch_node();
+        let before = observed(&node);
+        assert!(before.error.is_none() && before.config.is_some());
+        assert!(!before.available_failed);
+        assert_eq!(before.available, Available::default(), "a scratch node has no grants");
+        let (mut source, requests) = source();
+        publish(&source.output, &source.generation, before.clone());
+        source.act(before.config.clone(), WorkspaceAction::Create("Fresh".into()));
+        assert_eq!(source.snapshot().choices, before.choices, "no optimistic Active row");
+        assert_eq!(source.snapshot().workspace_status.as_deref(), Some("Creating workspace…"));
+        let Ok(Request::Workspace { expected, action }) = requests.try_recv() else { panic!("worker request") };
+        assert_eq!(workspace_action(&node, &expected, &action, || false), "Created Fresh");
+        assert!(named(&source.snapshot(), "Fresh").is_empty(), "only an observation shows it");
+        let after = observed(&node);
+        assert_eq!(named(&after, "Fresh").len(), 1);
+        assert_eq!(after.choices.len(), before.choices.len() + 1);
+    }
+
+    #[test]
+    fn worker_reads_a_created_workspace_back_and_keeps_the_status() {
+        let (_dir, node) = scratch_node();
+        let (sender, receiver) = mpsc::channel();
+        let output = Arc::new(Mutex::new(Observation::default()));
+        let generation = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (output, generation, stop, sender) = (output.clone(), generation.clone(), stop.clone(), sender.clone());
+            std::thread::spawn(move || work(node, stop, generation, receiver, sender, output, egui::Context::default()))
+        };
+        let mut source = Source { selected: None, notice: None, new_name: String::new(), generation,
+            stop: stop.clone(), output, sender, worker: None };
+        let wait = |source: &Source, done: &dyn Fn(&Observation) -> bool| {
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let observed = source.snapshot();
+                if done(&observed) { return observed; }
+                assert!(std::time::Instant::now() < until, "worker timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let before = wait(&source, &|observed| observed.ready && observed.config.is_some());
+        source.act(before.config.clone(), WorkspaceAction::Create("  Garden  ".into()));
+        let after = wait(&source, &|observed| observed.workspace_status.as_deref() == Some("Created Garden"));
+        assert_eq!(named(&after, "Garden").len(), 1);
+        // The configuration the person saw is now stale: a second click refuses.
+        source.act(before.config.clone(), WorkspaceAction::Create("Garden".into()));
+        let refused = wait(&source, &|observed| observed.workspace_status.as_deref()
+            .is_some_and(|status| status.starts_with("Could not create")));
+        assert!(refused.workspace_status.as_deref().unwrap().contains("Workspaces changed"));
+        assert_eq!(named(&refused, "Garden").len(), 1);
+        drop(source);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn changed_configuration_refuses_create_and_activate() {
+        let (_dir, node) = scratch_node();
+        let seen = observed(&node).config.unwrap();
+        assert_eq!(workspace_action(&node, &seen, &WorkspaceAction::Create("First".into()), || false), "Created First");
+        let refused = workspace_action(&node, &seen, &WorkspaceAction::Create("Second".into()), || false);
+        assert!(refused.contains("Workspaces changed since this list was shown"), "{refused}");
+        let now = observed(&node);
+        assert!(named(&now, "Second").is_empty());
+        // Activate an admitted root (here this node's own) as a project.
+        let root = *named(&now, "First")[0].routes.values().next().unwrap();
+        let row = AvailableWorkspace { name: "Again".into(), access: "Read and write",
+            activation: Activation::Project(root) };
+        let stale = workspace_action(&node, &seen, &WorkspaceAction::Activate(row.clone()), || false);
+        assert!(stale.starts_with("Could not activate Again: Workspaces changed"), "{stale}");
+        assert!(named(&observed(&node), "Again").is_empty());
+        let fresh = now.config.unwrap();
+        assert_eq!(workspace_action(&node, &fresh, &WorkspaceAction::Activate(row), || false), "Activated Again");
+        let after = observed(&node);
+        let again = named(&after, "Again");
+        assert_eq!(again.len(), 1);
+        assert!(again[0].routes.values().all(|route| *route == root));
+    }
+
+    fn granted(byte: u8, name: Option<&str>, role: Option<Id>, admitted: Option<(bool, bool)>) -> GrantedRoot {
+        GrantedRoot { root: CollectionHandle::new([byte; 32]), descriptor_resident: true,
+            name: name.map(str::to_owned), role, admitted, routed: false }
+    }
+
+    fn share(label: Option<&str>, local: ShareLocal, roots: Vec<GrantedRoot>) -> erlkonig_core::faculties_browser::GrantedShare {
+        erlkonig_core::faculties_browser::GrantedShare {
+            anchor: Workspace::new("anchor").anchor, label: label.map(str::to_owned), local, roots }
+    }
+
+    #[test]
+    fn available_rows_classify_by_descriptor_role_and_skip_what_cannot_activate() {
+        let role = Workspace::new("role").anchor;
+        let other_role = Workspace::new("other role").anchor;
+        let mut routed_elsewhere = granted(4, Some("Bundle · files"), Some(other_role), Some((true, true)));
+        routed_elsewhere.routed = true;
+        let mut pending = granted(9, None, None, None);
+        pending.descriptor_resident = false;
+        let mut routed_project = granted(10, Some("Already active"), None, Some((true, true)));
+        routed_project.routed = true;
+        let listing = GrantedShares {
+            shares: vec![
+                // A fresh project descriptor: an anchor and no role.
+                share(None, ShareLocal::None, vec![granted(1, Some("Garden"), None, Some((true, false)))]),
+                // A single legacy root that declares a role is legacy, not a project.
+                share(Some("Lonely"), ShareLocal::None, vec![granted(2, Some("Lonely · compass"), Some(role), Some((true, true)))]),
+                // A legacy bundle: one row; enroll the unrouted roots it shows.
+                share(Some("Bundle"), ShareLocal::None, vec![
+                    granted(3, Some("Bundle · compass"), Some(role), Some((true, true))),
+                    routed_elsewhere,
+                    granted(5, Some("Bundle · notes"), Some(other_role), Some((false, false))),
+                ]),
+                // Role-less root without a resident name: its own explicit row.
+                share(None, ShareLocal::None, vec![granted(6, None, None, Some((true, true)))]),
+                // Not admitted, admission unknown, and a changed local workspace.
+                share(None, ShareLocal::None, vec![granted(7, Some("Claimed"), None, Some((false, false)))]),
+                share(None, ShareLocal::None, vec![granted(8, Some("Unknown"), None, None)]),
+                share(Some("Changed"), ShareLocal::ChangedOrWithdrawn, vec![granted(11, Some("Changed · compass"), Some(role), Some((true, true)))]),
+                share(None, ShareLocal::None, vec![routed_project]),
+            ],
+            ungrouped: vec![pending],
+        };
+        let shown = available(&listing);
+        let rows: Vec<(&str, &str)> = shown.rows.iter().map(|row| (row.name.as_str(), row.access)).collect();
+        assert_eq!(rows, vec![("Bundle", "Partial"), ("Garden", "Read only"), ("Lonely", "Read and write"),
+            ("blake3:06060606", "Read and write")]);
+        let activation = |name: &str| shown.rows.iter().find(|row| row.name == name).unwrap().activation.clone();
+        assert_eq!(activation("Garden"), Activation::Project(CollectionHandle::new([1; 32])));
+        assert_eq!(activation("Lonely"), Activation::Share { anchor: listing.shares[1].anchor,
+            roots: BTreeSet::from([CollectionHandle::new([2; 32])]) });
+        assert_eq!(activation("Bundle"), Activation::Share { anchor: listing.shares[2].anchor,
+            roots: BTreeSet::from([CollectionHandle::new([3; 32]), CollectionHandle::new([5; 32])]) });
+        // Claimed-only, unknown admission, changed local workspace, descriptor pending.
+        assert_eq!(shown.skipped, 4);
+
+        // Once a local workspace routes Garden, it is Active and no longer Available.
+        let mut activated = listing.clone();
+        activated.shares[0].roots[0].routed = true;
+        let after = available(&activated);
+        assert!(after.rows.iter().all(|row| row.name != "Garden"));
+        assert_eq!(after.rows.len(), 3);
+        assert_eq!(after.skipped, 4);
+    }
+
+    #[test]
+    fn create_needs_a_name() {
+        assert_eq!(new_workspace_name("  "), None);
+        assert_eq!(new_workspace_name(" Garden "), Some("Garden".into()));
     }
 }

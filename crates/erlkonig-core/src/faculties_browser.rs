@@ -1,7 +1,7 @@
 //! The viewer borrows the application's already-loaded NodeStore.
 //! No path-based open, signer reload, peer, or independent storage lifetime.
 use anyhow::{Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}, TryLockError};
 use std::time::Duration;
 use triblespace::core::capability::QuorumOutcome;
@@ -17,6 +17,7 @@ use triblespace::core::repo::{
 use triblespace::core::trible::TribleSet;
 use triblespace::prelude::blobencodings::SimpleArchive;
 use crate::{node_store::ConfigView, runtime::SharedNode, workspace::Workspace};
+pub use triblespace::core::collection::CollectionHandle;
 
 /// Read-only per-workspace summary of configured collections and this node's
 /// locally provable READ/WRITE admission. Unresident descriptors or missing
@@ -80,6 +81,55 @@ impl ViewerInterest {
         }
     }
 }
+
+/// One granted collection root from the pending-shares listing, as plain
+/// values. Admission only: what a proof merely claims is not carried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantedRoot {
+    pub root: CollectionHandle,
+    pub descriptor_resident: bool,
+    pub name: Option<String>,
+    /// The sole understood role the descriptor declares, if unambiguous.
+    pub role: Option<Id>,
+    /// Admitted (READ, WRITE) under the resident descriptor, when evaluated.
+    pub admitted: Option<(bool, bool)>,
+    /// A current local workspace already routes this root.
+    pub routed: bool,
+}
+
+/// The local workspace state of one issuing anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareLocal { None, Enrolled, ChangedOrWithdrawn }
+
+/// Granted roots sharing one issuing workspace anchor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantedShare {
+    pub anchor: Id,
+    pub label: Option<String>,
+    pub local: ShareLocal,
+    pub roots: Vec<GrantedRoot>,
+}
+
+/// The listing config_list_pending_shares reads, for the viewer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GrantedShares {
+    pub shares: Vec<GrantedShare>,
+    pub ungrouped: Vec<GrantedRoot>,
+}
+
+fn granted_root(row: &crate::workspace_grants::GrantedCollection) -> GrantedRoot {
+    GrantedRoot {
+        root: row.root,
+        descriptor_resident: row.descriptor_resident,
+        name: row.name.clone(),
+        role: row.role,
+        admitted: row.admitted(),
+        routed: !row.routed_in.is_empty(),
+    }
+}
+
+/// The viewer writes only against the configuration the person saw.
+const CONFIG_CHANGED: &str = "Workspaces changed since this list was shown. Check the list and try again.";
 
 impl ViewerNode {
     pub fn is_stopping(&self) -> bool { *self.shutdown.borrow() }
@@ -266,6 +316,84 @@ impl ViewerNode {
 
     pub fn revalidate(&self, selected: &Workspace, cancelled: impl Fn() -> bool) -> Result<()> {
         self.with_workspace(selected, cancelled, |_, _| Ok(()))
+    }
+
+    /// Read-only: the same listing as config_list_pending_shares. Proof and
+    /// root arrivals are recorded in `tracker` so sync refreshes the view.
+    pub fn granted_shares(
+        &self,
+        expected: &ConfigView,
+        tracker: &DependencyTracker,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<GrantedShares> {
+        self.with_node(cancelled, |node| {
+            let listing = node.pending_shares(expected, false)?;
+            let mut reads = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            reads.capability_proofs = true;
+            let rows = listing.shares.iter().flat_map(|share| share.collections.iter());
+            for row in rows.chain(listing.ungrouped.iter()) {
+                reads.blobs.insert(triblespace::core::inline::Inline::new(row.root.raw));
+            }
+            Ok(GrantedShares {
+                shares: listing.shares.iter().map(|share| GrantedShare {
+                    anchor: share.anchor,
+                    label: share.label.clone(),
+                    local: match share.local {
+                        crate::workspace_grants::LocalWorkspace::None => ShareLocal::None,
+                        crate::workspace_grants::LocalWorkspace::Enrolled(_) => ShareLocal::Enrolled,
+                        crate::workspace_grants::LocalWorkspace::ChangedOrWithdrawn => ShareLocal::ChangedOrWithdrawn,
+                    },
+                    roots: share.collections.iter().map(granted_root).collect(),
+                }).collect(),
+                ungrouped: listing.ungrouped.iter().map(granted_root).collect(),
+            })
+        })
+    }
+
+    /// Runtime::create_project for the viewer's worker. None creates a fresh
+    /// single-collection workspace; Some activates an admitted root.
+    pub fn create_project(
+        &self,
+        expected: &ConfigView,
+        label: &str,
+        root: Option<CollectionHandle>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Id> {
+        self.with_node(cancelled, |node| {
+            if node.config_changed(expected)? { bail!(CONFIG_CHANGED); }
+            node.create_project(expected, label, root)
+        })
+    }
+
+    /// config_enroll_pending_share for a first enrollment only. Extending or
+    /// replacing a local workspace stays with the connected tools, which
+    /// also settle a provisioned placement first.
+    pub fn enroll_share(
+        &self,
+        expected: &ConfigView,
+        anchor: Id,
+        roots: &BTreeSet<CollectionHandle>,
+        label: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Id> {
+        self.with_node(cancelled, |node| {
+            if node.config_changed(expected)? { bail!(CONFIG_CHANGED); }
+            if node.pending_share_replaces_revision(expected, anchor, roots, Some(label))?.is_some() {
+                bail!("This share extends an active workspace. Use Erlkonig's connected tools for that.");
+            }
+            Ok(node.enroll_pending_share(expected, anchor, roots, Some(label))?.workspace.id)
+        })
+    }
+
+    /// Test fixtures outside this crate: a viewer over a scratch store that
+    /// no Runtime owns. The application only uses Runtime::spawn_faculties.
+    #[doc(hidden)]
+    pub fn scratch(node: crate::node_store::NodeStore) -> Self {
+        Self {
+            node: Arc::new(Mutex::new(Some(node))),
+            shutdown: tokio::sync::watch::channel(false).1,
+            interests: Default::default(),
+        }
     }
 }
 
