@@ -3261,6 +3261,12 @@ fn foreign_target_kit_linked_rust_goals_revision_rebuilds_against_local_compiled
         &kit_target,
     )
     .expect("build local host RustDepKit");
+    eprintln!(
+        "erlkonig-goals-guest kit source_digest={} compiled_digest={} host={}",
+        hex::encode(local_kit.source_digest),
+        hex::encode(local_kit.digest().unwrap()),
+        crate::HOST_TARGET,
+    );
 
     // Simulate a foreign publisher's compiled kit: identical `source_digest`,
     // completely different compiled artifact filename/bytes (as macOS vs Linux).

@@ -49,6 +49,10 @@ const LOCAL_CACHE_KEY_DOMAIN: &[u8] = b"erlkonig-rust-local-cache-v1\0";
 
 /// Cargo build arguments used by [`RustDepKit::from_cargo_build`] and bound
 /// into the kit's target-independent `source_digest`.
+///
+/// Ambient rustflags from `RUSTFLAGS`, `~/.cargo/config.toml`, and parent
+/// directories (including `target.<...>.rustflags`) are neutralized via
+/// `CARGO_ENCODED_RUSTFLAGS=""` in [`clear_cargo_build_env`].
 const CARGO_KIT_BUILD_ARGS: &[&str] = &["build", "--release", "--locked"];
 
 /// Rust edition every guest faculty is compiled with.
@@ -197,6 +201,15 @@ pub struct RustKitFile {
 /// sources, lockfile, and build configuration (features, profile, portable
 /// codegen flags, edition), which [`OwnedRustSourceBundle`] replicates so a
 /// rebuilding host matches its own compiled build of the same kit.
+///
+/// Known limits of [`Self::source_digest`] as computed by
+/// [`Self::from_cargo_build`]:
+/// - Files pulled by a path dependency via `include_str!`/`include_bytes!`
+///   from outside its `src/` tree and `build.rs` are not hashed.
+/// - A kit assembled directly via [`Self::from_cargo_json`] (without a
+///   workspace on disk) sets `source_digest` to its compiled [`Self::digest`],
+///   so it matches only that exact compiled kit rather than another target's
+///   build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustDepKit {
     /// Target-independent identity of the kit's sources, lockfile, and build
@@ -245,6 +258,12 @@ impl RustDepKit {
     /// Parse `cargo build --release --locked --message-format=json` stdout
     /// into a content-pinned kit, excluding `exclude_crate` (and build-script
     /// host libraries) and hashing every selected artifact file on disk.
+    ///
+    /// Because no workspace manifests or path-dependency sources are inspected
+    /// here, `source_digest` defaults to the compiled [`Self::digest`] (so a
+    /// kit built solely through this helper matches only that exact compiled
+    /// kit across hosts). [`Self::from_cargo_build`] replaces it with the
+    /// target-independent source/config digest.
     pub fn from_cargo_json(
         messages: &str,
         exclude_crate: &str,
@@ -423,18 +442,27 @@ impl RustDepKit {
 }
 
 /// Remove ambient Cargo/Rust build-flag environment variables so two hosts
-/// building the same kit cannot silently diverge via environment overrides.
+/// building the same kit cannot silently diverge via environment overrides or
+/// inherited `.cargo/config.toml` rustflags.
+///
+/// Setting `CARGO_ENCODED_RUSTFLAGS=""` takes highest precedence in Cargo's
+/// rustflags resolution order, neutralizing `RUSTFLAGS`, `build.rustflags`, and
+/// `target.<...>.rustflags` from `~/.cargo/config.toml` or parent directories
+/// while keeping Cargo's local registry cache usable offline.
+/// `CARGO_BUILD_JOBS` is preserved because it caps build parallelism rather
+/// than changing codegen or features.
 fn clear_cargo_build_env(cmd: &mut Command) {
     cmd.env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env("CARGO_ENCODED_RUSTFLAGS", "")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER");
     for (k, _) in std::env::vars_os() {
         let Some(name) = k.to_str() else {
             continue;
         };
-        if name.starts_with("CARGO_BUILD_")
+        // Preserve `CARGO_BUILD_JOBS` (resource cap, not a codegen or feature setting).
+        if (name.starts_with("CARGO_BUILD_") && name != "CARGO_BUILD_JOBS")
             || name.starts_with("CARGO_PROFILE_")
             || name.starts_with("CARGO_TARGET_")
         {
@@ -2763,5 +2791,76 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
         )
         .unwrap();
         assert_ne!(kit_a.source_digest, kit_cfg.source_digest);
+
+        // Ambient `[build]` and `[target.'cfg(all())']` rustflags in a parent
+        // `.cargo/config.toml` are neutralized by `CARGO_ENCODED_RUSTFLAGS=""`.
+        let ambient_parent = tmp.path().join("ambient-parent");
+        fs::create_dir_all(ambient_parent.join(".cargo")).unwrap();
+        fs::write(
+            ambient_parent.join(".cargo/config.toml"),
+            "[build]\nrustflags = [\"--cfg\", \"ambient_probe\"]\n\n[target.'cfg(all())']\nrustflags = [\"--cfg\", \"ambient_target_probe\"]\n",
+        )
+        .unwrap();
+        let ws_ambient = ambient_parent.join("kit-ws");
+        let probe_helper = concat!(
+            "#[cfg(any(ambient_probe, ambient_target_probe))]\n",
+            "compile_error!(\"ambient rustflags leaked into kit build\");\n",
+            "pub fn value() -> u32 { 41 }\n",
+        );
+        write_workspace(
+            &ws_ambient,
+            base_profile,
+            base_dep,
+            base_guest,
+            probe_helper,
+            None,
+        );
+        // Positive control: raw Cargo without `CARGO_ENCODED_RUSTFLAGS=""` picks up
+        // the parent config and trips `compile_error!`.
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let raw_fail = Command::new(&cargo)
+            .args(["build", "--release", "--locked", "-p", "guest"])
+            .arg("--target-dir")
+            .arg(tmp.path().join("target-ambient-raw"))
+            .current_dir(&ws_ambient)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .unwrap();
+        assert!(
+            !raw_fail.status.success(),
+            "positive control must trip parent ambient rustflags"
+        );
+        assert!(
+            String::from_utf8_lossy(&raw_fail.stderr)
+                .contains("ambient rustflags leaked into kit build"),
+            "{}",
+            String::from_utf8_lossy(&raw_fail.stderr)
+        );
+        // `from_cargo_build` neutralizes both `[build]` and `[target.'cfg(all())']` rustflags.
+        let kit_ambient = RustDepKit::from_cargo_build(
+            &ws_ambient,
+            "guest",
+            &["helper"],
+            &tmp.path().join("target-ambient-clean"),
+        )
+        .expect("from_cargo_build must neutralize parent ambient rustflags");
+        let ws_clean_probe = tmp.path().join("clean-probe/kit-ws");
+        write_workspace(
+            &ws_clean_probe,
+            base_profile,
+            base_dep,
+            base_guest,
+            probe_helper,
+            None,
+        );
+        let kit_clean_probe = RustDepKit::from_cargo_build(
+            &ws_clean_probe,
+            "guest",
+            &["helper"],
+            &tmp.path().join("target-clean-probe"),
+        )
+        .unwrap();
+        assert_eq!(kit_ambient.source_digest, kit_clean_probe.source_digest);
     }
 }
