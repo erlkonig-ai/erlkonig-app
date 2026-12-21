@@ -7,6 +7,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
   erlkonig erp --help
   erlkonig zooid --help
   erlkonig discord-live --help
+  erlkonig rust-kit --help
   erlkonig mcp-stdio --data-dir DIR --url LOOPBACK [--delivery-credential-file PRIVATE_PATH]
   erlkonig delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING]
       claude-channel requires --credential-file. codex-app-server omits it.
@@ -19,6 +20,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
        [--wemm-voice-yield-quiet SECS]]
       [--tier1-watcher-socket ABSOLUTE_PATH]
       [--discord-live-config ABSOLUTE_JSON_PATH]
+      [--rust-kits-dir ABSOLUTE_PATH]
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig tools list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig call TOOL --url http://127.0.0.1:PORT/ [--workspace LABEL_OR_ID]
@@ -54,6 +56,7 @@ pub struct Args {
     pub wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
     pub tier1_watcher_socket: Option<PathBuf>,
     pub discord_live_config: Option<PathBuf>,
+    pub rust_kits_dir: Option<PathBuf>,
 }
 
 pub struct Zooids {
@@ -71,6 +74,7 @@ fn bare(command: Command) -> Args {
         wemm: None,
         tier1_watcher_socket: None,
         discord_live_config: None,
+        rust_kits_dir: None,
     }
 }
 
@@ -139,6 +143,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                     | "--wemm-voice-yield-quiet"
                     | "--tier1-watcher-socket"
                     | "--discord-live-config"
+                    | "--rust-kits-dir"
             ) {
                 bail!("unknown option; use --help");
             }
@@ -267,6 +272,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
             bail!("--discord-live-config must be an absolute path");
         }
     }
+    let rust_kits_dir = options.remove("--rust-kits-dir").map(PathBuf::from);
+    if let Some(path) = &rust_kits_dir {
+        if !path.is_absolute() {
+            bail!("--rust-kits-dir must be an absolute path");
+        }
+    }
     if url.is_some() || output_json {
         bail!("serve uses the configured endpoint and prints its actual URL");
     }
@@ -277,6 +288,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         wemm,
         tier1_watcher_socket,
         discord_live_config,
+        rust_kits_dir,
     })
 }
 
@@ -401,5 +413,13 @@ mod tests {
         );
         assert!(args(&["serve", "--discord-live-config", "relative.json"]).is_err());
         assert!(args(&["tools", "list", "--discord-live-config", "/etc/discord.json"]).is_err());
+        assert_eq!(
+            args(&["serve", "--rust-kits-dir", "/opt/erlkonig/rust-kits"])
+                .unwrap()
+                .rust_kits_dir,
+            Some(PathBuf::from("/opt/erlkonig/rust-kits"))
+        );
+        assert!(args(&["serve", "--rust-kits-dir", "relative-kits"]).is_err());
+        assert!(args(&["tools", "list", "--rust-kits-dir", "/opt/erlkonig/rust-kits"]).is_err());
     }
 }

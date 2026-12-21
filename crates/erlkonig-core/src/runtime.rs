@@ -241,6 +241,16 @@ impl Runtime {
         // network/TLS worker (Discord gateway, Songbird, Teams, Mail, Web) starts.
         faculties::tls::install_default_provider();
         control.check()?;
+        let initial_rust_dep_kits = match control.rust_kits_dir() {
+            Some(dir) => crate::rust_faculty::load_rust_dep_kits_dir(&dir)
+                .with_context(|| format!("load Rust dependency kits from {}", dir.display()))?,
+            None => match crate::rust_faculty::discover_bundled_rust_kits_dir() {
+                Some(dir) => crate::rust_faculty::load_rust_dep_kits_dir(&dir).with_context(
+                    || format!("load bundled Rust dependency kits from {}", dir.display()),
+                )?,
+                None => std::collections::BTreeMap::new(),
+            },
+        };
         ensure_private_dir(&layout.dir)?;
         let lock = lease(&layout.lock()).context(
             "another Erlkonig owner is using this data directory; stop it before starting this app",
@@ -506,7 +516,7 @@ impl Runtime {
             protected_access: crate::protected_access::ProtectedAccessBridge::default(),
             local_import: crate::local_import::LocalImport::default(),
             tool_gate: control.tool_gate(),
-            rust_dep_kits: Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
+            rust_dep_kits: Arc::new(std::sync::RwLock::new(initial_rust_dep_kits)),
             workers: Vec::new(),
             viewer_workers: Vec::new(),
             viewer_interests: Default::default(),

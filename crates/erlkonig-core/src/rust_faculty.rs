@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Serialize};
 use triblespace::core::blob::IntoBlob;
 use triblespace::core::capability::{CapabilityResource, QuorumOutcome};
 use triblespace::core::repo::CapabilityProofRead;
@@ -46,6 +47,17 @@ const DEP_KIT_SOURCE_DOMAIN: &[u8] = b"rust-faculty-dep-kit-source-v1\0";
 /// Magic and version of an encoded [`OwnedRustSourceBundle`].
 pub const SOURCE_BUNDLE_MAGIC: &[u8; 5] = b"ERSB\x01";
 const LOCAL_CACHE_KEY_DOMAIN: &[u8] = b"erlkonig-rust-local-cache-v1\0";
+const RUST_KIT_MANIFEST_FILE: &str = "kit.json";
+const RUST_KIT_MANIFEST_SCHEMA_VERSION: u32 = 1;
+const RUST_KITS_SUBDIR: &str = "rust-kits";
+
+/// Canonical host-registered kit name built from this release's `guests/` workspace.
+pub const DEFAULT_RUST_GUEST_KIT_NAME: &str = "erlkonig-guest";
+/// Package inside `guests/` whose dependency closure defines [`DEFAULT_RUST_GUEST_KIT_NAME`].
+pub const DEFAULT_RUST_GUEST_PACKAGE: &str = "erlkonig-goals-guest";
+/// Direct `--extern` crates exposed by [`DEFAULT_RUST_GUEST_KIT_NAME`].
+pub const DEFAULT_RUST_GUEST_DIRECT_CRATES: &[&str] =
+    &["anybytes", "anyhow", "erlkonig_guest", "triblespace"];
 
 /// Cargo build arguments used by [`RustDepKit::from_cargo_build`] and bound
 /// into the kit's target-independent `source_digest`.
@@ -439,6 +451,420 @@ impl RustDepKit {
             compute_kit_source_digest(&cargo, manifest_dir, package, direct_crates, &stdout)?;
         Ok(kit)
     }
+
+    /// Export this kit into a self-contained host directory (`kit.json` plus
+    /// verified copies of every `.rlib`/`.so`/`.dylib` file).
+    ///
+    /// Every source file is re-hashed on copy; any mismatch fails with
+    /// [`RustFacultyError::KitDigestMismatch`] before writing `kit.json`.
+    pub fn save_to_dir(
+        &self,
+        dir: &Path,
+        name: &str,
+        target: &str,
+    ) -> Result<(), RustFacultyError> {
+        validate_kit_dir_name(name)?;
+        if target.trim().is_empty() {
+            return Err(RustFacultyError::InvalidSpec(
+                "kit target triple must be non-empty".into(),
+            ));
+        }
+        let digest = self.digest()?;
+        let source_digest = self.source_digest()?;
+
+        fs::create_dir_all(dir)?;
+        let mut sorted: Vec<&RustKitFile> = self.files.iter().collect();
+        sorted.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+
+        let mut manifest_files = Vec::with_capacity(sorted.len());
+        for kf in sorted {
+            let bytes = fs::read(&kf.path).map_err(|e| RustFacultyError::KitRead {
+                file_name: kf.file_name.clone(),
+                detail: e.to_string(),
+            })?;
+            if *blake3::hash(&bytes).as_bytes() != kf.blake3 {
+                return Err(RustFacultyError::KitDigestMismatch {
+                    file_name: kf.file_name.clone(),
+                });
+            }
+            let dest = dir.join(&kf.file_name);
+            fs::write(&dest, &bytes)?;
+            manifest_files.push(RustKitManifestFile {
+                file_name: kf.file_name.clone(),
+                blake3: hex::encode(kf.blake3),
+            });
+        }
+
+        let manifest = RustKitManifest {
+            schema_version: RUST_KIT_MANIFEST_SCHEMA_VERSION,
+            name: name.to_owned(),
+            target: target.to_owned(),
+            source_digest: hex::encode(source_digest),
+            digest: hex::encode(digest),
+            direct: self.direct.clone(),
+            files: manifest_files,
+        };
+        let encoded = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+            RustFacultyError::InvalidSpec(format!("serialize rust kit manifest: {e}"))
+        })?;
+        let tmp = dir.join(format!("{RUST_KIT_MANIFEST_FILE}.tmp"));
+        fs::write(&tmp, &encoded)?;
+        fs::rename(&tmp, dir.join(RUST_KIT_MANIFEST_FILE))?;
+        Ok(())
+    }
+
+    /// Load and verify a self-contained host kit directory written by
+    /// [`Self::save_to_dir`].
+    ///
+    /// Enforces `schema_version == 1`, `target == crate::HOST_TARGET`, regular
+    /// non-symlink files inside `dir`, exact per-file BLAKE3 verification, and
+    /// canonical `digest` equality before returning `(name, kit)`.
+    pub fn load_from_dir(dir: &Path) -> Result<(String, Self), RustFacultyError> {
+        let manifest_path = dir.join(RUST_KIT_MANIFEST_FILE);
+        let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|e| {
+            RustFacultyError::InvalidSpec(format!(
+                "missing rust kit manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        if !manifest_meta.file_type().is_file() {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "rust kit manifest {} must be a regular file",
+                manifest_path.display()
+            )));
+        }
+        let manifest_bytes = fs::read(&manifest_path)?;
+        let manifest: RustKitManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+            RustFacultyError::InvalidSpec(format!(
+                "invalid rust kit manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        if manifest.schema_version != RUST_KIT_MANIFEST_SCHEMA_VERSION {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "unsupported rust kit manifest schema_version {} in {} (expected {})",
+                manifest.schema_version,
+                manifest_path.display(),
+                RUST_KIT_MANIFEST_SCHEMA_VERSION
+            )));
+        }
+        validate_kit_dir_name(&manifest.name)?;
+        if manifest.target != crate::HOST_TARGET {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "rust dependency kit {:?} targets {:?}, but this host is {:?}",
+                manifest.name,
+                manifest.target,
+                crate::HOST_TARGET
+            )));
+        }
+        let source_digest = parse_hex32(&manifest.source_digest, "source_digest")?;
+        let expected_digest = parse_hex32(&manifest.digest, "digest")?;
+
+        let mut files = Vec::with_capacity(manifest.files.len());
+        for entry in manifest.files {
+            validate_kit_file_name(&entry.file_name)?;
+            let expected_blake3 = parse_hex32(&entry.blake3, &entry.file_name)?;
+            let file_path = dir.join(&entry.file_name);
+            let meta = fs::symlink_metadata(&file_path).map_err(|e| RustFacultyError::KitRead {
+                file_name: entry.file_name.clone(),
+                detail: e.to_string(),
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(RustFacultyError::KitRead {
+                    file_name: entry.file_name,
+                    detail: "kit artifact must be a regular file, not a symlink or directory"
+                        .into(),
+                });
+            }
+            let bytes = fs::read(&file_path).map_err(|e| RustFacultyError::KitRead {
+                file_name: entry.file_name.clone(),
+                detail: e.to_string(),
+            })?;
+            if *blake3::hash(&bytes).as_bytes() != expected_blake3 {
+                return Err(RustFacultyError::KitDigestMismatch {
+                    file_name: entry.file_name,
+                });
+            }
+            files.push(RustKitFile {
+                file_name: entry.file_name,
+                path: file_path,
+                blake3: expected_blake3,
+            });
+        }
+
+        let kit = Self {
+            source_digest,
+            direct: manifest.direct,
+            files,
+        };
+        let actual_digest = kit.digest()?;
+        if actual_digest != expected_digest {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "rust dependency kit {:?} digest mismatch: manifest {}, computed {}",
+                manifest.name,
+                hex::encode(expected_digest),
+                hex::encode(actual_digest)
+            )));
+        }
+        Ok((manifest.name, kit))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RustKitManifest {
+    schema_version: u32,
+    name: String,
+    target: String,
+    source_digest: String,
+    digest: String,
+    direct: BTreeMap<String, String>,
+    files: Vec<RustKitManifestFile>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RustKitManifestFile {
+    file_name: String,
+    blake3: String,
+}
+
+fn validate_kit_dir_name(name: &str) -> Result<(), RustFacultyError> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(RustFacultyError::InvalidSpec(format!(
+            "invalid rust kit name {name:?}"
+        )));
+    }
+    if name == "." || name == ".." {
+        return Err(RustFacultyError::InvalidSpec(format!(
+            "invalid rust kit name {name:?}"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(RustFacultyError::InvalidSpec(format!(
+            "invalid rust kit name {name:?}: only ASCII letters, digits, '-' and '_' are allowed"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_hex32(text: &str, label: &str) -> Result<[u8; 32], RustFacultyError> {
+    if text.len() != 64 {
+        return Err(RustFacultyError::InvalidSpec(format!(
+            "expected 64-char hex digest for {label}, got {} bytes",
+            text.len()
+        )));
+    }
+    let decoded = hex::decode(text).map_err(|e| {
+        RustFacultyError::InvalidSpec(format!("invalid hex digest for {label}: {e}"))
+    })?;
+    decoded
+        .try_into()
+        .map_err(|_| RustFacultyError::InvalidSpec(format!("invalid 32-byte digest for {label}")))
+}
+
+/// Load every host-owned Rust dependency kit under `kits_root`.
+///
+/// Each non-hidden subdirectory under `kits_root` must be a valid kit directory
+/// (containing `kit.json` with `name` matching the directory name) targeting
+/// [`crate::HOST_TARGET`]. Any corrupted, wrong-target, or malformed kit fails
+/// loudly rather than being skipped silently.
+pub fn load_rust_dep_kits_dir(
+    kits_root: &Path,
+) -> Result<BTreeMap<String, RustDepKit>, RustFacultyError> {
+    let meta = fs::metadata(kits_root).map_err(|e| {
+        RustFacultyError::InvalidSpec(format!(
+            "cannot read rust kits directory {}: {e}",
+            kits_root.display()
+        ))
+    })?;
+    if !meta.is_dir() {
+        return Err(RustFacultyError::InvalidSpec(format!(
+            "rust kits path {} is not a directory",
+            kits_root.display()
+        )));
+    }
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(kits_root)? {
+        let entry = entry?;
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let child_meta = fs::symlink_metadata(&path)?;
+        if child_meta.file_type().is_dir() {
+            subdirs.push((name.into_owned(), path));
+        }
+    }
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut kits = BTreeMap::new();
+    for (dir_name, subdir) in subdirs {
+        let (kit_name, kit) = RustDepKit::load_from_dir(&subdir)?;
+        if kit_name != dir_name {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "rust kit directory {:?} contains manifest for {:?}",
+                dir_name, kit_name
+            )));
+        }
+        if kits.insert(kit_name.clone(), kit).is_some() {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "duplicate rust kit name {kit_name:?}"
+            )));
+        }
+    }
+    Ok(kits)
+}
+
+/// Locate a release-bundled `rust-kits/` directory adjacent to `exe`, checking:
+/// 1. `<exe_dir>/rust-kits` (Linux staged release directory)
+/// 2. `<exe_dir>/../Resources/rust-kits` (macOS `.app/Contents/Resources/rust-kits`)
+pub fn discover_bundled_rust_kits_dir_from(exe: &Path) -> Option<PathBuf> {
+    let exe_dir = exe.parent()?;
+    let adjacent = exe_dir.join(RUST_KITS_SUBDIR);
+    if adjacent.is_dir() {
+        return Some(adjacent);
+    }
+    let resources = exe_dir.parent()?.join("Resources").join(RUST_KITS_SUBDIR);
+    if resources.is_dir() {
+        return Some(resources);
+    }
+    None
+}
+
+/// Locate a release-bundled `rust-kits/` directory adjacent to the running
+/// `erlkonig` executable. Returns `None` if no bundled kit directory exists.
+pub fn discover_bundled_rust_kits_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    discover_bundled_rust_kits_dir_from(&exe)
+}
+
+/// Build the release's default [`DEFAULT_RUST_GUEST_KIT_NAME`] kit from the
+/// release's own `guests/` workspace into `target_dir`.
+pub fn build_default_guest_kit(
+    guests_workspace: &Path,
+    target_dir: &Path,
+) -> Result<RustDepKit, RustFacultyError> {
+    RustDepKit::from_cargo_build(
+        guests_workspace,
+        DEFAULT_RUST_GUEST_PACKAGE,
+        DEFAULT_RUST_GUEST_DIRECT_CRATES,
+        target_dir,
+    )
+}
+
+/// Build [`DEFAULT_RUST_GUEST_KIT_NAME`] from `guests_workspace` and atomically
+/// stage it as a self-contained host kit directory under
+/// `out_kits_dir/<DEFAULT_RUST_GUEST_KIT_NAME>/`.
+pub fn stage_rust_guest_kit(
+    guests_workspace: &Path,
+    target_dir: &Path,
+    out_kits_dir: &Path,
+) -> Result<RustDepKit, RustFacultyError> {
+    let kit = build_default_guest_kit(guests_workspace, target_dir)?;
+    fs::create_dir_all(out_kits_dir)?;
+    let dest = out_kits_dir.join(DEFAULT_RUST_GUEST_KIT_NAME);
+    let staging = out_kits_dir.join(format!(
+        ".{DEFAULT_RUST_GUEST_KIT_NAME}.tmp-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&staging);
+    kit.save_to_dir(&staging, DEFAULT_RUST_GUEST_KIT_NAME, crate::HOST_TARGET)?;
+    if dest.exists() {
+        fs::remove_dir_all(&dest)?;
+    }
+    fs::rename(&staging, &dest)?;
+    let (_, reloaded) = RustDepKit::load_from_dir(&dest)?;
+    Ok(reloaded)
+}
+
+const RUST_KIT_HELP: &str = "Usage:
+  erlkonig rust-kit stage --guests-dir ABSOLUTE_PATH --out-dir ABSOLUTE_PATH [--target-dir ABSOLUTE_PATH]
+
+Build this release's default Rust guest dependency kit (`erlkonig-guest`) from
+its own `guests/` workspace and stage a self-contained, BLAKE3-verified kit
+directory under `<out-dir>/erlkonig-guest/`. Place `rust-kits/` beside the
+`erlkonig` binary (or inside `Contents/Resources/rust-kits/` on macOS), or pass
+`--rust-kits-dir` to `erlkonig serve`.";
+
+/// Host-side CLI entrypoint for `erlkonig rust-kit ...`.
+pub fn run_rust_kit_command(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> anyhow::Result<()> {
+    let raw: Vec<std::ffi::OsString> = args.into_iter().collect();
+    if raw.is_empty()
+        || raw
+            .first()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| matches!(s, "-h" | "--help" | "help"))
+    {
+        println!("{RUST_KIT_HELP}");
+        return Ok(());
+    }
+    let sub = raw[0]
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("rust-kit subcommand must be UTF-8"))?;
+    if sub != "stage" {
+        anyhow::bail!("unknown rust-kit subcommand {sub:?}; use `erlkonig rust-kit --help`");
+    }
+    let mut iter = raw.into_iter().skip(1);
+    let mut guests_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut target_dir: Option<PathBuf> = None;
+    while let Some(arg) = iter.next() {
+        let flag = arg
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("rust-kit option must be UTF-8"))?;
+        if flag == "-h" || flag == "--help" {
+            println!("{RUST_KIT_HELP}");
+            return Ok(());
+        }
+        let value = iter
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("option {flag} requires a value"))?;
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            anyhow::bail!("{flag} must be an absolute path");
+        }
+        match flag {
+            "--guests-dir" => {
+                if guests_dir.replace(path).is_some() {
+                    anyhow::bail!("duplicate option --guests-dir");
+                }
+            }
+            "--out-dir" => {
+                if out_dir.replace(path).is_some() {
+                    anyhow::bail!("duplicate option --out-dir");
+                }
+            }
+            "--target-dir" => {
+                if target_dir.replace(path).is_some() {
+                    anyhow::bail!("duplicate option --target-dir");
+                }
+            }
+            _ => anyhow::bail!("unknown option {flag}; use `erlkonig rust-kit --help`"),
+        }
+    }
+    let guests_dir =
+        guests_dir.ok_or_else(|| anyhow::anyhow!("rust-kit stage requires --guests-dir"))?;
+    let out_dir = out_dir.ok_or_else(|| anyhow::anyhow!("rust-kit stage requires --out-dir"))?;
+    let target_dir = target_dir.unwrap_or_else(|| guests_dir.join("target"));
+    let kit = stage_rust_guest_kit(&guests_dir, &target_dir, &out_dir)?;
+    let receipt = serde_json::json!({
+        "name": DEFAULT_RUST_GUEST_KIT_NAME,
+        "target": crate::HOST_TARGET,
+        "source_digest": hex::encode(kit.source_digest()?),
+        "digest": hex::encode(kit.digest()?),
+        "file_count": kit.files.len(),
+        "dir": out_dir.join(DEFAULT_RUST_GUEST_KIT_NAME).display().to_string(),
+    });
+    println!("{}", serde_json::to_string_pretty(&receipt)?);
+    Ok(())
 }
 
 /// Remove ambient Cargo/Rust build-flag environment variables so two hosts
@@ -2903,5 +3329,110 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
         )
         .unwrap();
         assert_eq!(kit_ambient.source_digest, kit_clean_probe.source_digest);
+    }
+
+    #[test]
+    fn dep_kit_save_and_load_round_trip_verifies_target_digests_and_rejects_tampering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src-artifacts");
+        fs::create_dir_all(&src_dir).unwrap();
+        let rlib_path = src_dir.join("libhelper-abc.rlib");
+        fs::write(&rlib_path, b"synthetic-rlib-bytes").unwrap();
+        let blake3 = *blake3::hash(b"synthetic-rlib-bytes").as_bytes();
+        let kit = RustDepKit {
+            source_digest: [0x42; 32],
+            direct: BTreeMap::from([("helper".to_owned(), "libhelper-abc.rlib".to_owned())]),
+            files: vec![RustKitFile {
+                file_name: "libhelper-abc.rlib".to_owned(),
+                path: rlib_path,
+                blake3,
+            }],
+        };
+
+        let kits_root = tmp.path().join("rust-kits");
+        let kit_dir = kits_root.join("sample-kit");
+        kit.save_to_dir(&kit_dir, "sample-kit", crate::HOST_TARGET)
+            .unwrap();
+
+        // Clean round-trip via load_rust_dep_kits_dir preserves both digests.
+        let loaded = load_rust_dep_kits_dir(&kits_root).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let reloaded = loaded.get("sample-kit").expect("sample-kit loaded");
+        assert_eq!(reloaded.source_digest, [0x42; 32]);
+        assert_eq!(reloaded.digest().unwrap(), kit.digest().unwrap());
+        assert_eq!(reloaded.files[0].path, kit_dir.join("libhelper-abc.rlib"));
+
+        // Wrong target triple is refused naming both triples.
+        let wrong_target_dir = tmp.path().join("wrong-target");
+        kit.save_to_dir(
+            &wrong_target_dir,
+            "sample-kit",
+            "riscv64gc-unknown-linux-musl",
+        )
+        .unwrap();
+        let err = RustDepKit::load_from_dir(&wrong_target_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("riscv64gc-unknown-linux-musl"),
+            "{err}"
+        );
+        assert!(err.to_string().contains(crate::HOST_TARGET), "{err}");
+
+        // Tampered artifact byte is refused with KitDigestMismatch.
+        let tampered_dir = tmp.path().join("tampered-bytes");
+        kit.save_to_dir(&tampered_dir, "sample-kit", crate::HOST_TARGET)
+            .unwrap();
+        fs::write(tampered_dir.join("libhelper-abc.rlib"), b"tampered-bytes").unwrap();
+        let err = RustDepKit::load_from_dir(&tampered_dir).unwrap_err();
+        assert!(
+            matches!(err, RustFacultyError::KitDigestMismatch { .. }),
+            "{err}"
+        );
+
+        // Symlinked artifact is refused (cannot escape kit dir).
+        #[cfg(unix)]
+        {
+            let symlink_dir = tmp.path().join("symlink-kit");
+            kit.save_to_dir(&symlink_dir, "sample-kit", crate::HOST_TARGET)
+                .unwrap();
+            let outside = tmp.path().join("outside.rlib");
+            fs::write(&outside, b"synthetic-rlib-bytes").unwrap();
+            fs::remove_file(symlink_dir.join("libhelper-abc.rlib")).unwrap();
+            std::os::unix::fs::symlink(&outside, symlink_dir.join("libhelper-abc.rlib")).unwrap();
+            let err = RustDepKit::load_from_dir(&symlink_dir).unwrap_err();
+            assert!(err.to_string().contains("not a symlink"), "{err}");
+        }
+
+        // Subdirectory name mismatch with manifest name is refused.
+        let mismatch_root = tmp.path().join("mismatch-root");
+        kit.save_to_dir(
+            &mismatch_root.join("other-name"),
+            "sample-kit",
+            crate::HOST_TARGET,
+        )
+        .unwrap();
+        let err = load_rust_dep_kits_dir(&mismatch_root).unwrap_err();
+        assert!(err.to_string().contains("contains manifest for"), "{err}");
+
+        // Bundled discovery finds both Linux `<exe_dir>/rust-kits` and macOS
+        // `<exe_dir>/../Resources/rust-kits`.
+        let linux_dir = tmp.path().join("linux-stage");
+        fs::create_dir_all(linux_dir.join("rust-kits")).unwrap();
+        assert_eq!(
+            discover_bundled_rust_kits_dir_from(&linux_dir.join("erlkonig")),
+            Some(linux_dir.join("rust-kits"))
+        );
+
+        let mac_app = tmp.path().join("Erlkonig.app/Contents");
+        fs::create_dir_all(mac_app.join("MacOS")).unwrap();
+        fs::create_dir_all(mac_app.join("Resources/rust-kits")).unwrap();
+        assert_eq!(
+            discover_bundled_rust_kits_dir_from(&mac_app.join("MacOS/erlkonig")),
+            Some(mac_app.join("Resources/rust-kits"))
+        );
+
+        assert_eq!(
+            discover_bundled_rust_kits_dir_from(&tmp.path().join("no-kits/bin/erlkonig")),
+            None
+        );
     }
 }

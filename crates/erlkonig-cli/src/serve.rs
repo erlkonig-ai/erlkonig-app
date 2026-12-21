@@ -20,8 +20,12 @@ pub fn run(
     wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
     tier1_watcher_socket: Option<PathBuf>,
     discord_live_config: Option<PathBuf>,
+    rust_kits_dir: Option<PathBuf>,
 ) -> Result<()> {
     let mut control = StartupControl::new(false);
+    if let Some(dir) = rust_kits_dir {
+        control = control.with_rust_kits_dir(dir);
+    }
     if let Some(path) = discord_live_config {
         let cfg = erlkonig_core::runtime::DiscordLiveConfig::from_json_file(&path)?;
         control = control.with_discord_live(cfg);
