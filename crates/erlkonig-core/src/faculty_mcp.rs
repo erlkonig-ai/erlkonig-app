@@ -781,9 +781,11 @@ pub(crate) fn call_faculty_tool(
                     .iter()
                     .map(|(kit_name, kit)| {
                         let digest = kit.digest().ok().map(hex::encode);
+                        let source_digest = kit.source_digest().ok().map(hex::encode);
                         json!({
                             "name": kit_name,
                             "digest": digest,
+                            "source_digest": source_digest,
                             "direct_crates": kit.direct.keys().cloned().collect::<Vec<_>>(),
                             "file_count": kit.files.len(),
                         })
@@ -1071,7 +1073,15 @@ pub(crate) fn call_faculty_tool(
                             let digest = kit.digest().map_err(|e| {
                                 anyhow!("validate Rust dependency kit {kit_name:?}: {e}")
                             })?;
-                            Some((kit_name, kit, hex::encode(digest)))
+                            let source_digest = kit.source_digest().map_err(|e| {
+                                anyhow!("validate Rust dependency kit {kit_name:?}: {e}")
+                            })?;
+                            Some((
+                                kit_name,
+                                kit,
+                                hex::encode(digest),
+                                hex::encode(source_digest),
+                            ))
                         }
                         None => None,
                     };
@@ -1107,7 +1117,7 @@ pub(crate) fn call_faculty_tool(
                         crate_root,
                         files: file_specs,
                         exports,
-                        kit: selected_kit.as_ref().map(|(_, kit, _)| *kit),
+                        kit: selected_kit.as_ref().map(|(_, kit, _, _)| *kit),
                     };
                     let build_inputs =
                         rust_faculty::build_input_resource(&tc.version, &tc.target_triple, &spec)
@@ -1128,7 +1138,7 @@ pub(crate) fn call_faculty_tool(
                     let artifact_hex = hex::encode(compiled.artifact_resource.as_bytes());
                     let bundle_bytes = OwnedRustSourceBundle::from_spec(
                         &spec,
-                        selected_kit.as_ref().map(|(name, _, _)| *name),
+                        selected_kit.as_ref().map(|(name, _, _, _)| *name),
                     )
                     .map_err(|e| anyhow!("encode Rust source bundle: {e}"))?
                     .encode();
@@ -1206,8 +1216,11 @@ pub(crate) fn call_faculty_tool(
                         "target_triple": tc.target_triple,
                         "source_digest": source_digest_hex,
                         "file_count": resolved_files.len(),
-                        "kit": selected_kit.as_ref().map(|(name, _, _)| *name),
-                        "kit_digest": selected_kit.as_ref().map(|(_, _, digest)| digest.as_str()),
+                        "kit": selected_kit.as_ref().map(|(name, _, _, _)| *name),
+                        "kit_digest": selected_kit.as_ref().map(|(_, _, digest, _)| digest.as_str()),
+                        "kit_source_digest": selected_kit
+                            .as_ref()
+                            .map(|(_, _, _, source_digest)| source_digest.as_str()),
                         "build_input_digest": build_input_hex,
                         "artifact_digest": artifact_hex,
                         "artifact_bytes": compiled.bytes.len(),

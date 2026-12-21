@@ -1464,7 +1464,8 @@ impl WorkspaceFacultyRuntime {
         }
     }
 
-    /// The registered kit a Rust source bundle names, matched by digest.
+    /// The registered kit a Rust source bundle names, matched by its
+    /// target-independent `source_digest`.
     fn registered_kit(
         &self,
         revision: &FacultyToolRevision,
@@ -1476,10 +1477,13 @@ impl WorkspaceFacultyRuntime {
         let kits = self.rust_dep_kits.read().unwrap_or_else(|e| e.into_inner());
         let kit = kits
             .values()
-            .find(|kit| kit.digest().is_ok_and(|digest| digest == wanted.digest))
+            .find(|kit| {
+                kit.source_digest()
+                    .is_ok_and(|digest| digest == wanted.digest)
+            })
             .with_context(|| {
                 format!(
-                    "faculty revision {:X} needs Rust dependency kit {:?} (digest {}), and this host has registered no kit with that digest",
+                    "faculty revision {:X} needs Rust dependency kit {:?} (source digest {}), and this host has registered no kit with that source digest",
                     revision.revision_id,
                     wanted.name,
                     hex::encode(wanted.digest)
@@ -1911,14 +1915,27 @@ impl LocalBuild<'_> {
         }
     }
 
-    /// Host-local cache key over the bundle digest, compiler version and target.
-    fn cache_key(&self, bundle_digest: [u8; 32]) -> [u8; 32] {
+    /// Host-local cache key over the bundle digest, compiler version, target,
+    /// and (for Rust) this host's local compiled dependency kit digest.
+    fn cache_key(&self, bundle_digest: [u8; 32]) -> Result<[u8; 32]> {
         match self {
-            Self::Lean { tc, .. } => {
-                crate::lean_faculty::local_cache_key(bundle_digest, &tc.version, &tc.target_triple)
-            }
-            Self::Rust { tc, .. } => {
-                crate::rust_faculty::local_cache_key(bundle_digest, &tc.version, &tc.target_triple)
+            Self::Lean { tc, .. } => Ok(crate::lean_faculty::local_cache_key(
+                bundle_digest,
+                &tc.version,
+                &tc.target_triple,
+            )),
+            Self::Rust { tc, spec } => {
+                let kit_compiled = spec
+                    .kit
+                    .map(crate::rust_faculty::RustDepKit::digest)
+                    .transpose()
+                    .map_err(|e| anyhow!("{e}"))?;
+                Ok(crate::rust_faculty::local_cache_key(
+                    bundle_digest,
+                    &tc.version,
+                    &tc.target_triple,
+                    kit_compiled.as_ref(),
+                ))
             }
         }
     }
@@ -2057,7 +2074,7 @@ impl WorkspaceFacultyRuntime {
             },
         };
         let language = build.language();
-        let local_key = build.cache_key(bundle_raw);
+        let local_key = build.cache_key(bundle_raw)?;
         let local_build_inputs = build.build_inputs().map_err(|error| {
             anyhow!(
                 "compute local {language} build_input_resource for revision {:X}: {error}",

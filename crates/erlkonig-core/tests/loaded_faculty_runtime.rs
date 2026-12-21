@@ -1786,6 +1786,8 @@ pub unsafe extern "C" fn erlkonig_faculty_call_host(
     )
     .expect("build pinned erlkonig-guest RustDepKit");
     let expected_kit_digest = hex::encode(kit.digest().unwrap());
+    let expected_kit_source_digest = hex::encode(kit.source_digest().unwrap());
+    assert_ne!(expected_kit_source_digest, expected_kit_digest);
     runtime
         .register_rust_dep_kit("erlkonig-guest", kit)
         .unwrap();
@@ -1803,6 +1805,10 @@ pub unsafe extern "C" fn erlkonig_faculty_call_host(
     assert_eq!(
         kit_entry["digest"].as_str(),
         Some(expected_kit_digest.as_str())
+    );
+    assert_eq!(
+        kit_entry["source_digest"].as_str(),
+        Some(expected_kit_source_digest.as_str())
     );
 
     let raw_lib = std::fs::read_to_string(guests_dir.join("goals/src/lib.rs")).unwrap();
@@ -1894,6 +1900,10 @@ pub unsafe extern "C" fn erlkonig_faculty_call_host(
     assert_eq!(pub_goals["language"], json!("rust"));
     assert_eq!(pub_goals["kit"], json!("erlkonig-guest"));
     assert_eq!(pub_goals["kit_digest"], json!(expected_kit_digest));
+    assert_eq!(
+        pub_goals["kit_source_digest"],
+        json!(expected_kit_source_digest)
+    );
     assert_eq!(pub_goals["file_count"], json!(3));
     let rev_goals_v1 = pub_goals["published"][0]["revision"]
         .as_str()

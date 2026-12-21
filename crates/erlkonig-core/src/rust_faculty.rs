@@ -42,9 +42,14 @@ use crate::faculty_artifact::{
 
 const BUILD_INPUT_DOMAIN: &[u8] = b"rust-faculty-build-inputs-v1\0";
 const DEP_KIT_DOMAIN: &[u8] = b"rust-faculty-dep-kit-v1\0";
+const DEP_KIT_SOURCE_DOMAIN: &[u8] = b"rust-faculty-dep-kit-source-v1\0";
 /// Magic and version of an encoded [`OwnedRustSourceBundle`].
 pub const SOURCE_BUNDLE_MAGIC: &[u8; 5] = b"ERSB\x01";
 const LOCAL_CACHE_KEY_DOMAIN: &[u8] = b"erlkonig-rust-local-cache-v1\0";
+
+/// Cargo build arguments used by [`RustDepKit::from_cargo_build`] and bound
+/// into the kit's target-independent `source_digest`.
+const CARGO_KIT_BUILD_ARGS: &[&str] = &["build", "--release", "--locked"];
 
 /// Rust edition every guest faculty is compiled with.
 pub const RUST_FACULTY_EDITION: &str = "2021";
@@ -55,8 +60,9 @@ pub const RUST_FACULTY_CRATE_NAME: &str = "erlkonig_faculty";
 /// Prefix that `<scratch>` is remapped to in any path embedded in the artifact.
 const REMAP_TARGET: &str = "/erlkonig-faculty";
 
-/// Fixed (scratch-independent) rustc arguments, in order.
-const RUSTC_FIXED_ARGS: &[&str] = &[
+/// Target-independent guest rustc arguments, bound into both [`CODEGEN_FLAGS`]
+/// and [`RustDepKit::source_digest`].
+const RUSTC_PORTABLE_ARGS: &[&str] = &[
     "--edition",
     RUST_FACULTY_EDITION,
     "--crate-type",
@@ -73,19 +79,27 @@ const RUSTC_FIXED_ARGS: &[&str] = &[
     "metadata=erlkonig-faculty",
     // dep-info is read back to prove rustc read nothing outside the spec.
     "--emit=dep-info,link",
+];
+
+/// Platform-specific guest rustc arguments (not hashed into target-independent
+/// kit source identities, still bound into [`CODEGEN_FLAGS`] and
+/// [`build_input_resource`]).
+#[cfg(target_os = "macos")]
+const RUSTC_PLATFORM_ARGS: &[&str] = &[
     // macOS ld writes the output path into the install name (and from there
     // into the UUID and ad-hoc signature); a fixed name makes identical build
     // inputs give identical bytes.
-    #[cfg(target_os = "macos")]
     "-C",
-    #[cfg(target_os = "macos")]
     "link-arg=-Wl,-install_name,@rpath/liberlkonig_faculty.dylib",
 ];
+#[cfg(not(target_os = "macos"))]
+const RUSTC_PLATFORM_ARGS: &[&str] = &[];
 
 /// Canonical description of the exact rustc command line. Hashed into every
 /// build-input digest, so any flag change rebinds (and re-requires
 /// authorization for) every build. Must stay in sync with
-/// [`RUSTC_FIXED_ARGS`] and [`compile_verified_sources`] (checked by a test).
+/// [`RUSTC_PORTABLE_ARGS`], [`RUSTC_PLATFORM_ARGS`], and
+/// [`compile_verified_sources`] (checked by a test).
 #[cfg(target_os = "macos")]
 pub const CODEGEN_FLAGS: &str = "--edition 2021 --crate-type cdylib --crate-name erlkonig_faculty \
 -C opt-level=2 -C panic=unwind -C codegen-units=1 -C metadata=erlkonig-faculty \
@@ -173,10 +187,21 @@ pub struct RustKitFile {
 ///
 /// Every direct `--extern <name>=<file_name>` and every transitive artifact
 /// exposed via `-L dependency=<scratch>/deps` is hashed into
-/// [`build_input_resource`] and verified byte-for-byte into `<scratch>/deps`
-/// before `rustc` runs, isolating the guest from ambient files on disk.
+/// [`build_input_resource`] (via [`Self::digest`]) and verified byte-for-byte
+/// into `<scratch>/deps` before `rustc` runs, isolating the guest from ambient
+/// files on disk.
+///
+/// Across targets (e.g. macOS -> Linux), each host compiles its own `.rlib` /
+/// `.dylib` / `.so` files, so [`Self::digest`] differs by target and toolchain.
+/// [`Self::source_digest`] carries the target-independent identity of the kit's
+/// sources, lockfile, and build configuration (features, profile, portable
+/// codegen flags, edition), which [`OwnedRustSourceBundle`] replicates so a
+/// rebuilding host matches its own compiled build of the same kit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustDepKit {
+    /// Target-independent identity of the kit's sources, lockfile, and build
+    /// configuration (replicated in `ERSB\x01`).
+    pub source_digest: [u8; 32],
     /// Direct `--extern` bindings: Rust crate name -> `file_name` in `files`.
     pub direct: BTreeMap<String, String>,
     /// Complete set of staged artifacts (direct + transitive + proc-macros).
@@ -184,9 +209,17 @@ pub struct RustDepKit {
 }
 
 impl RustDepKit {
+    /// Target-independent BLAKE3 digest of this kit's sources, lockfile, and
+    /// build configuration, after validating the kit structure.
+    pub fn source_digest(&self) -> Result<[u8; 32], RustFacultyError> {
+        validate_dep_kit(self)?;
+        Ok(self.source_digest)
+    }
+
     /// Canonical BLAKE3 digest binding every direct extern binding and every
-    /// staged file's filename and content hash (independent of `files` order
-    /// and host paths).
+    /// staged compiled file's filename and content hash (independent of `files`
+    /// order and host paths). Used for local `build_input_resource` and
+    /// `local_cache_key`.
     pub fn digest(&self) -> Result<[u8; 32], RustFacultyError> {
         validate_dep_kit(self)?;
         let mut h = blake3::Hasher::new();
@@ -340,17 +373,19 @@ impl RustDepKit {
             }
         }
 
-        let kit = Self {
+        let mut kit = Self {
+            source_digest: [0u8; 32],
             direct,
             files: files_by_name.into_values().collect(),
         };
-        validate_dep_kit(&kit)?;
+        kit.source_digest = kit.digest()?;
         Ok(kit)
     }
 
     /// Build `package` in `manifest_dir` with Cargo (`--release --locked`) into
     /// `target_dir` and assemble a pinned [`RustDepKit`] from its dependency
-    /// closure (excluding `package` itself).
+    /// closure (excluding `package` itself), computing both its local compiled
+    /// artifact digest and its target-independent [`Self::source_digest`].
     pub fn from_cargo_build(
         manifest_dir: &Path,
         package: &str,
@@ -358,19 +393,14 @@ impl RustDepKit {
         target_dir: &Path,
     ) -> Result<Self, RustFacultyError> {
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let out = Command::new(cargo)
-            .args([
-                "build",
-                "--release",
-                "--locked",
-                "-p",
-                package,
-                "--message-format=json",
-            ])
+        let mut cmd = Command::new(&cargo);
+        clear_cargo_build_env(&mut cmd);
+        let out = cmd
+            .args(CARGO_KIT_BUILD_ARGS)
+            .args(["-p", package, "--message-format=json"])
             .arg("--target-dir")
             .arg(target_dir)
             .current_dir(manifest_dir)
-            .env_remove("CARGO_TARGET_DIR")
             .output()?;
         if !out.status.success() {
             let diagnostics = format!(
@@ -385,8 +415,328 @@ impl RustDepKit {
         let stdout = String::from_utf8(out.stdout).map_err(|_| {
             RustFacultyError::InvalidSpec("cargo --message-format=json printed non-UTF-8".into())
         })?;
-        Self::from_cargo_json(&stdout, package, direct_crates)
+        let mut kit = Self::from_cargo_json(&stdout, package, direct_crates)?;
+        kit.source_digest =
+            compute_kit_source_digest(&cargo, manifest_dir, package, direct_crates, &stdout)?;
+        Ok(kit)
     }
+}
+
+/// Remove ambient Cargo/Rust build-flag environment variables so two hosts
+/// building the same kit cannot silently diverge via environment overrides.
+fn clear_cargo_build_env(cmd: &mut Command) {
+    cmd.env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER");
+    for (k, _) in std::env::vars_os() {
+        let Some(name) = k.to_str() else {
+            continue;
+        };
+        if name.starts_with("CARGO_BUILD_")
+            || name.starts_with("CARGO_PROFILE_")
+            || name.starts_with("CARGO_TARGET_")
+        {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+fn parse_path_dep_version(package_id: &str) -> Option<String> {
+    if let Some((_, frag)) = package_id
+        .strip_prefix("path+file://")
+        .and_then(|rest| rest.rsplit_once('#'))
+    {
+        let ver = frag.rsplit_once('@').map_or(frag, |(_, v)| v);
+        return Some(ver.to_owned());
+    }
+    // Legacy Cargo package_id form: "<name> <version> (path+file://...)"
+    if package_id.contains("(path+file://") {
+        let mut parts = package_id.split_whitespace();
+        let _name = parts.next()?;
+        let ver = parts.next()?;
+        return Some(ver.to_owned());
+    }
+    None
+}
+
+fn collect_src_tree_files(
+    pkg_dir: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), RustFacultyError> {
+    let entries = fs::read_dir(dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        if file_name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            collect_src_tree_files(pkg_dir, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path.strip_prefix(pkg_dir).map_err(|_| {
+                RustFacultyError::InvalidSpec(format!(
+                    "kit source {} escaped package root {}",
+                    path.display(),
+                    pkg_dir.display()
+                ))
+            })?;
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            out.insert(rel_posix, path);
+        }
+    }
+    Ok(())
+}
+
+fn hash_tagged_bytes(h: &mut blake3::Hasher, tag: &[u8], bytes: &[u8]) {
+    h.update(tag);
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
+fn compute_kit_source_digest(
+    cargo: &std::ffi::OsStr,
+    manifest_dir: &Path,
+    package: &str,
+    direct_crates: &[&str],
+    cargo_json: &str,
+) -> Result<[u8; 32], RustFacultyError> {
+    // `--no-deps` never touches the network or external registries; it gives us
+    // exact workspace_root and `package`'s manifest path offline.
+    let mut meta_cmd = Command::new(cargo);
+    clear_cargo_build_env(&mut meta_cmd);
+    let meta_out = meta_cmd
+        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
+        .current_dir(manifest_dir)
+        .output()?;
+    if !meta_out.status.success() {
+        let diagnostics = String::from_utf8_lossy(&meta_out.stderr).trim().to_owned();
+        return Err(RustFacultyError::RustcFailed { diagnostics });
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&meta_out.stdout).map_err(|e| {
+        RustFacultyError::InvalidSpec(format!("invalid cargo metadata output: {e}"))
+    })?;
+    let workspace_root = meta
+        .get("workspace_root")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            RustFacultyError::InvalidSpec("cargo metadata missing workspace_root".into())
+        })?;
+    let package_manifest = meta
+        .get("packages")
+        .and_then(|v| v.as_array())
+        .and_then(|pkgs| {
+            pkgs.iter().find_map(|p| {
+                (p.get("name").and_then(|v| v.as_str()) == Some(package))
+                    .then(|| p.get("manifest_path").and_then(|v| v.as_str()))
+                    .flatten()
+                    .map(PathBuf::from)
+            })
+        })
+        .ok_or_else(|| {
+            RustFacultyError::InvalidSpec(format!(
+                "package {package:?} not found in cargo metadata for {}",
+                manifest_dir.display()
+            ))
+        })?;
+
+    let ws_manifest_bytes = fs::read(workspace_root.join("Cargo.toml"))?;
+    let ws_lock_bytes = fs::read(workspace_root.join("Cargo.lock"))?;
+    let pkg_manifest_bytes = fs::read(&package_manifest)?;
+
+    // Hash every non-registry (`path+file://`) dependency compiled into the kit
+    // along with its resolved edition, features, profile, Cargo.toml, build.rs,
+    // and src/ tree — keyed by `(crate_name, version)` with zero host paths.
+    struct PathDepRecord {
+        manifest_path: PathBuf,
+        edition: String,
+        features: BTreeSet<String>,
+        profile: (String, String, bool, bool),
+        extra_src_paths: BTreeSet<PathBuf>,
+    }
+    let exclude = package.replace('-', "_");
+    let mut path_deps: BTreeMap<(String, String), PathDepRecord> = BTreeMap::new();
+    for line in cargo_json.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let msg: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            RustFacultyError::InvalidSpec(format!("invalid cargo json message: {e}"))
+        })?;
+        if msg.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+            continue;
+        }
+        let Some(pkg_id) = msg.get("package_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(version) = parse_path_dep_version(pkg_id) else {
+            continue;
+        };
+        let Some(target) = msg.get("target") else {
+            continue;
+        };
+        let crate_name = target
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .replace('-', "_");
+        if crate_name.is_empty() || crate_name == exclude {
+            continue;
+        }
+        let kinds: Vec<&str> = target
+            .get("kind")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        let is_proc_macro = kinds.iter().any(|&k| k == "proc-macro");
+        let is_lib = kinds.iter().any(|&k| k == "lib" || k == "rlib");
+        if !is_proc_macro && !is_lib {
+            continue;
+        }
+        let profile_val = msg.get("profile");
+        let opt_level = profile_val
+            .and_then(|p| p.get("opt_level"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("0")
+            .to_owned();
+        if !is_proc_macro && opt_level == "0" {
+            continue;
+        }
+        let debuginfo = profile_val
+            .and_then(|p| p.get("debuginfo"))
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let debug_assertions = profile_val
+            .and_then(|p| p.get("debug_assertions"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let overflow_checks = profile_val
+            .and_then(|p| p.get("overflow_checks"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let Some(manifest_path) = msg
+            .get("manifest_path")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+        else {
+            continue;
+        };
+        let edition = target
+            .get("edition")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let entry = path_deps
+            .entry((crate_name, version))
+            .or_insert_with(|| PathDepRecord {
+                manifest_path,
+                edition,
+                features: BTreeSet::new(),
+                profile: (opt_level, debuginfo, debug_assertions, overflow_checks),
+                extra_src_paths: BTreeSet::new(),
+            });
+        if let Some(feats) = msg.get("features").and_then(|v| v.as_array()) {
+            for f in feats.iter().filter_map(|v| v.as_str()) {
+                entry.features.insert(f.to_owned());
+            }
+        }
+        if let Some(src_path) = target.get("src_path").and_then(|v| v.as_str()) {
+            entry.extra_src_paths.insert(PathBuf::from(src_path));
+        }
+    }
+
+    let mut h = blake3::Hasher::new();
+    h.update(DEP_KIT_SOURCE_DOMAIN);
+    hash_tagged_bytes(&mut h, b"P\0", package.as_bytes());
+    let mut sorted_direct: Vec<String> =
+        direct_crates.iter().map(|c| c.replace('-', "_")).collect();
+    sorted_direct.sort();
+    sorted_direct.dedup();
+    h.update(b"DC\0");
+    h.update(&(sorted_direct.len() as u64).to_le_bytes());
+    for dc in &sorted_direct {
+        hash_tagged_bytes(&mut h, b"d\0", dc.as_bytes());
+    }
+    h.update(b"CA\0");
+    h.update(&(CARGO_KIT_BUILD_ARGS.len() as u64).to_le_bytes());
+    for arg in CARGO_KIT_BUILD_ARGS {
+        hash_tagged_bytes(&mut h, b"a\0", arg.as_bytes());
+    }
+    h.update(b"RA\0");
+    h.update(&(RUSTC_PORTABLE_ARGS.len() as u64).to_le_bytes());
+    for arg in RUSTC_PORTABLE_ARGS {
+        hash_tagged_bytes(&mut h, b"r\0", arg.as_bytes());
+    }
+    hash_tagged_bytes(&mut h, b"WM\0", &ws_manifest_bytes);
+    hash_tagged_bytes(&mut h, b"WL\0", &ws_lock_bytes);
+    hash_tagged_bytes(&mut h, b"PM\0", &pkg_manifest_bytes);
+
+    for rel_cfg in [".cargo/config.toml", ".cargo/config"] {
+        let cfg_path = workspace_root.join(rel_cfg);
+        if cfg_path.is_file() {
+            h.update(b"CFG1\0");
+            hash_tagged_bytes(&mut h, b"c\0", rel_cfg.as_bytes());
+            hash_tagged_bytes(&mut h, b"b\0", &fs::read(&cfg_path)?);
+        } else {
+            h.update(b"CFG0\0");
+        }
+    }
+
+    h.update(b"PD\0");
+    h.update(&(path_deps.len() as u64).to_le_bytes());
+    for ((crate_name, version), rec) in &path_deps {
+        hash_tagged_bytes(&mut h, b"N\0", crate_name.as_bytes());
+        hash_tagged_bytes(&mut h, b"V\0", version.as_bytes());
+        hash_tagged_bytes(&mut h, b"ED\0", rec.edition.as_bytes());
+        h.update(b"FT\0");
+        h.update(&(rec.features.len() as u64).to_le_bytes());
+        for f in &rec.features {
+            hash_tagged_bytes(&mut h, b"f\0", f.as_bytes());
+        }
+        hash_tagged_bytes(&mut h, b"PO\0", rec.profile.0.as_bytes());
+        hash_tagged_bytes(&mut h, b"PDi\0", rec.profile.1.as_bytes());
+        h.update(&[rec.profile.2 as u8, rec.profile.3 as u8]);
+        hash_tagged_bytes(&mut h, b"M\0", &fs::read(&rec.manifest_path)?);
+
+        let pkg_dir = rec.manifest_path.parent().ok_or_else(|| {
+            RustFacultyError::InvalidSpec(format!(
+                "path dep manifest has no parent dir: {}",
+                rec.manifest_path.display()
+            ))
+        })?;
+        let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let build_rs = pkg_dir.join("build.rs");
+        if build_rs.is_file() {
+            files.insert("build.rs".to_owned(), build_rs);
+        }
+        let src_dir = pkg_dir.join("src");
+        if src_dir.is_dir() {
+            collect_src_tree_files(pkg_dir, &src_dir, &mut files)?;
+        }
+        for extra in &rec.extra_src_paths {
+            if extra.is_file()
+                && let Ok(rel) = extra.strip_prefix(pkg_dir)
+            {
+                let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                files.entry(rel_posix).or_insert_with(|| extra.clone());
+            }
+        }
+        h.update(b"SF\0");
+        h.update(&(files.len() as u64).to_le_bytes());
+        for (rel_posix, path) in &files {
+            let bytes = fs::read(path)?;
+            hash_tagged_bytes(&mut h, b"sp\0", rel_posix.as_bytes());
+            h.update(blake3::hash(&bytes).as_bytes());
+        }
+    }
+
+    Ok(*h.finalize().as_bytes())
 }
 
 /// Canonical specification of a Rust guest faculty build from content-addressed
@@ -401,8 +751,9 @@ pub struct RustBuildSpec<'a> {
 }
 
 /// A dependency kit as a source bundle names it. A rebuilding host matches its
-/// registered kits by `digest` ([`RustDepKit::digest`]); `name` is the
-/// publisher's registration name, kept for messages only.
+/// registered kits by `digest` ([`RustDepKit::source_digest`], the
+/// target-independent source/config identity); `name` is the publisher's
+/// registration name, kept for messages only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustKitIdentity {
     pub name: String,
@@ -454,7 +805,7 @@ impl OwnedRustSourceBundle {
                 validate_kit_name(name)?;
                 Some(RustKitIdentity {
                     name: name.to_owned(),
-                    digest: kit.digest()?,
+                    digest: kit.source_digest()?,
                 })
             }
             _ => {
@@ -479,18 +830,18 @@ impl OwnedRustSourceBundle {
     }
 
     /// The build spec this bundle describes, linked against `kit`, which must
-    /// be the host kit whose digest the bundle names (or `None` when it names
-    /// none).
+    /// be a host kit whose target-independent [`RustDepKit::source_digest`]
+    /// matches what the bundle names (or `None` when it names none).
     pub fn as_spec<'a>(
         &'a self,
         kit: Option<&'a RustDepKit>,
     ) -> Result<RustBuildSpec<'a>, RustFacultyError> {
         match (&self.kit, kit) {
             (None, None) => {}
-            (Some(wanted), Some(kit)) if kit.digest()? == wanted.digest => {}
+            (Some(wanted), Some(kit)) if kit.source_digest()? == wanted.digest => {}
             (Some(wanted), _) => {
                 return Err(RustFacultyError::InvalidSpec(format!(
-                    "bundle needs Rust dependency kit {:?} with digest {}",
+                    "bundle needs Rust dependency kit {:?} with source digest {}",
                     wanted.name,
                     hex::encode(wanted.digest)
                 )));
@@ -658,11 +1009,13 @@ fn validate_kit_name(name: &str) -> Result<(), RustFacultyError> {
 }
 
 /// Host-local cache key binding a Rust source bundle digest to this host's
-/// exact rustc version and target triple.
+/// exact rustc version, target triple, codegen flags, and local compiled
+/// dependency kit digest (if any).
 pub fn local_cache_key(
     source_bundle_digest: [u8; 32],
     toolchain_version: &str,
     target_triple: &str,
+    kit_compiled_digest: Option<&[u8; 32]>,
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(LOCAL_CACHE_KEY_DOMAIN);
@@ -671,6 +1024,17 @@ pub fn local_cache_key(
     hasher.update(toolchain_version.as_bytes());
     hasher.update(&(target_triple.len() as u64).to_le_bytes());
     hasher.update(target_triple.as_bytes());
+    hasher.update(&(CODEGEN_FLAGS.len() as u64).to_le_bytes());
+    hasher.update(CODEGEN_FLAGS.as_bytes());
+    match kit_compiled_digest {
+        None => {
+            hasher.update(&[0]);
+        }
+        Some(digest) => {
+            hasher.update(&[1]);
+            hasher.update(digest);
+        }
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -1130,7 +1494,8 @@ pub fn compile_verified_sources(
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTC_WRAPPER")
-        .args(RUSTC_FIXED_ARGS);
+        .args(RUSTC_PORTABLE_ARGS)
+        .args(RUSTC_PLATFORM_ARGS);
 
     let mut staged_kit_paths: HashSet<PathBuf> = HashSet::new();
     if let Some(kit) = spec.kit {
@@ -1358,7 +1723,10 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
 
     #[test]
     fn codegen_flags_constant_matches_rustc_args() {
-        let fixed = RUSTC_FIXED_ARGS.join(" ");
+        let mut all_fixed = Vec::new();
+        all_fixed.extend_from_slice(RUSTC_PORTABLE_ARGS);
+        all_fixed.extend_from_slice(RUSTC_PLATFORM_ARGS);
+        let fixed = all_fixed.join(" ");
         let expected = format!(
             "{fixed} --remap-path-prefix <scratch>={REMAP_TARGET} --out-dir <scratch>/out <scratch>/src/<crate_root>"
         );
@@ -1710,6 +2078,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
 
     fn fake_kit() -> RustDepKit {
         RustDepKit {
+            source_digest: [0x55; 32],
             direct: BTreeMap::from([("foo".into(), "libfoo-1.rlib".into())]),
             files: vec![RustKitFile {
                 file_name: "libfoo-1.rlib".into(),
@@ -1738,6 +2107,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
         );
 
         let kit = fake_kit();
+        assert_ne!(kit.source_digest, kit.digest().unwrap());
         let mut kit_spec = spec.clone();
         kit_spec.kit = Some(&kit);
         let with_kit = OwnedRustSourceBundle::from_spec(&kit_spec, Some("guest-kit")).unwrap();
@@ -1745,7 +2115,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
             with_kit.kit,
             Some(RustKitIdentity {
                 name: "guest-kit".into(),
-                digest: kit.digest().unwrap(),
+                digest: kit.source_digest().unwrap(),
             })
         );
         let decoded = OwnedRustSourceBundle::decode(&with_kit.encode()).unwrap();
@@ -1755,10 +2125,39 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
             build_input_resource("v", "t", &kit_spec).unwrap()
         );
 
-        // A kit is matched by digest, not by name.
-        let mut other_kit = fake_kit();
-        other_kit.files[0].blake3 = [8; 32];
-        let err = decoded.as_spec(Some(&other_kit)).unwrap_err().to_string();
+        // Another host's compiled build of the SAME kit (same source_digest,
+        // different compiled .rlib bytes/filename) links cleanly and produces
+        // a distinct build_input_resource and local_cache_key.
+        let mut other_host_kit = fake_kit();
+        other_host_kit.files[0].blake3 = [8; 32];
+        assert_ne!(other_host_kit.digest().unwrap(), kit.digest().unwrap());
+        let linked_other = decoded.as_spec(Some(&other_host_kit)).unwrap();
+        assert_ne!(
+            build_input_resource("v", "t", &linked_other).unwrap(),
+            build_input_resource("v", "t", &kit_spec).unwrap()
+        );
+        let bundle_digest = *blake3::hash(&with_kit.encode()).as_bytes();
+        assert_ne!(
+            local_cache_key(bundle_digest, "v", "t", Some(&kit.digest().unwrap())),
+            local_cache_key(
+                bundle_digest,
+                "v",
+                "t",
+                Some(&other_host_kit.digest().unwrap())
+            )
+        );
+        assert_ne!(
+            local_cache_key(bundle_digest, "v", "t", None),
+            local_cache_key(bundle_digest, "v", "t", Some(&kit.digest().unwrap()))
+        );
+
+        // A kit with a different source_digest is refused by name.
+        let mut diff_source_kit = fake_kit();
+        diff_source_kit.source_digest = [0x66; 32];
+        let err = decoded
+            .as_spec(Some(&diff_source_kit))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("\"guest-kit\""), "{err}");
         assert!(decoded.as_spec(None).is_err());
         assert!(plain.as_spec(Some(&kit)).is_err());
@@ -1820,6 +2219,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
             blake3: [1; 32],
         };
         let ok = RustDepKit {
+            source_digest: [0x11; 32],
             direct: BTreeMap::from([("foo".into(), "libfoo-1234.rlib".into())]),
             files: vec![valid_file.clone()],
         };
@@ -1836,6 +2236,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
             "..",
         ] {
             let kit = RustDepKit {
+                source_digest: [0x11; 32],
                 direct: BTreeMap::from([("foo".into(), bad.into())]),
                 files: vec![RustKitFile {
                     file_name: bad.into(),
@@ -1853,6 +2254,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
         }
 
         let dup = RustDepKit {
+            source_digest: [0x11; 32],
             direct: BTreeMap::from([("foo".into(), "libfoo-1234.rlib".into())]),
             files: vec![valid_file.clone(), valid_file.clone()],
         };
@@ -1862,6 +2264,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
         ));
 
         let dangling = RustDepKit {
+            source_digest: [0x11; 32],
             direct: BTreeMap::from([("foo".into(), "libmissing.rlib".into())]),
             files: vec![valid_file.clone()],
         };
@@ -1871,6 +2274,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
         ));
 
         let empty_direct = RustDepKit {
+            source_digest: [0x11; 32],
             direct: BTreeMap::new(),
             files: vec![valid_file.clone()],
         };
@@ -1880,6 +2284,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
         ));
 
         let bad_crate = RustDepKit {
+            source_digest: [0x11; 32],
             direct: BTreeMap::from([("bad-crate".into(), "libfoo-1234.rlib".into())]),
             files: vec![valid_file],
         };
@@ -1902,11 +2307,13 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
             blake3: [20; 32],
         };
         let kit1 = RustDepKit {
+            source_digest: [0x22; 32],
             direct: BTreeMap::from([("a".into(), "liba-1.rlib".into())]),
             files: vec![f_a.clone(), f_b.clone()],
         };
         // Reversed file order and different host paths must yield the exact same digest.
         let kit1_reordered = RustDepKit {
+            source_digest: [0x22; 32],
             direct: BTreeMap::from([("a".into(), "liba-1.rlib".into())]),
             files: vec![
                 RustKitFile {
@@ -1923,6 +2330,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
 
         // Changing a transitive file's hash changes both kit.digest() and build_input_resource.
         let kit_diff_hash = RustDepKit {
+            source_digest: [0x22; 32],
             direct: kit1.direct.clone(),
             files: vec![
                 f_a.clone(),
@@ -1936,6 +2344,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
 
         // Changing direct bindings changes kit.digest().
         let kit_diff_direct = RustDepKit {
+            source_digest: [0x22; 32],
             direct: BTreeMap::from([
                 ("a".into(), "liba-1.rlib".into()),
                 ("b".into(), "libb-2.rlib".into()),
@@ -2065,6 +2474,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
         let rlib_hash = *blake3::hash(&rlib_bytes).as_bytes();
 
         let kit = RustDepKit {
+            source_digest: [0x33; 32],
             direct: BTreeMap::from([("kit_math".into(), "libkit_math.rlib".into())]),
             files: vec![RustKitFile {
                 file_name: "libkit_math.rlib".into(),
@@ -2158,6 +2568,7 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
             pile.close().unwrap();
         }
         let kit_v2 = RustDepKit {
+            source_digest: [0x33; 32],
             direct: kit.direct.clone(),
             files: vec![RustKitFile {
                 file_name: "libkit_math.rlib".into(),
@@ -2187,5 +2598,170 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
         ));
         drop(reader);
         pile.close().unwrap();
+    }
+
+    #[test]
+    fn dep_kit_source_digest_is_path_independent_and_sensitive_to_sources_and_config() {
+        let write_workspace = |root: &Path,
+                               ws_profile: &str,
+                               guest_dep_line: &str,
+                               guest_src: &str,
+                               helper_src: &str,
+                               cargo_cfg: Option<&str>| {
+            fs::create_dir_all(root.join("helper/src")).unwrap();
+            fs::create_dir_all(root.join("guest/src")).unwrap();
+            fs::write(
+                root.join("Cargo.toml"),
+                format!(
+                    "[workspace]\nresolver = \"2\"\nmembers = [\"helper\", \"guest\"]\n\n{ws_profile}\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                root.join("helper/Cargo.toml"),
+                "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+            )
+            .unwrap();
+            fs::write(root.join("helper/src/lib.rs"), helper_src).unwrap();
+            fs::write(
+                root.join("guest/Cargo.toml"),
+                format!(
+                    "[package]\nname = \"guest\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{guest_dep_line}\n"
+                ),
+            )
+            .unwrap();
+            fs::write(root.join("guest/src/lib.rs"), guest_src).unwrap();
+            if let Some(cfg) = cargo_cfg {
+                fs::create_dir_all(root.join(".cargo")).unwrap();
+                fs::write(root.join(".cargo/config.toml"), cfg).unwrap();
+            }
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let lock = Command::new(cargo)
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                lock.status.success(),
+                "generate-lockfile failed: {}",
+                String::from_utf8_lossy(&lock.stderr)
+            );
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_profile = "[profile.release]\npanic = \"unwind\"\ncodegen-units = 1";
+        let base_dep = "helper = { path = \"../helper\" }";
+        let base_guest = "pub fn entry() -> u32 { helper::value() }\n";
+        let base_helper = "pub fn value() -> u32 { 41 }\n";
+
+        let ws_a = tmp.path().join("host-alpha/kit-ws");
+        let ws_b = tmp.path().join("host-beta/nested/kit-ws");
+        write_workspace(&ws_a, base_profile, base_dep, base_guest, base_helper, None);
+        write_workspace(&ws_b, base_profile, base_dep, base_guest, base_helper, None);
+        // Dotfiles inside src/ (like macOS .DS_Store) must not diverge across hosts.
+        fs::write(ws_a.join("helper/src/.DS_Store"), b"finder-junk").unwrap();
+
+        let kit_a =
+            RustDepKit::from_cargo_build(&ws_a, "guest", &["helper"], &tmp.path().join("target-a"))
+                .unwrap();
+        let kit_b =
+            RustDepKit::from_cargo_build(&ws_b, "guest", &["helper"], &tmp.path().join("target-b"))
+                .unwrap();
+        assert_eq!(
+            kit_a.source_digest, kit_b.source_digest,
+            "identical kit built at different host paths must share source_digest"
+        );
+        assert_ne!(
+            kit_a.source_digest,
+            kit_a.digest().unwrap(),
+            "source_digest must be distinct from compiled artifact digest"
+        );
+
+        // Editing ONLY the excluded guest's src/lib.rs keeps the kit's source_digest unchanged.
+        fs::write(
+            ws_b.join("guest/src/lib.rs"),
+            "pub fn entry() -> u32 { helper::value() + 1 }\n",
+        )
+        .unwrap();
+        let kit_guest_edit =
+            RustDepKit::from_cargo_build(&ws_b, "guest", &["helper"], &tmp.path().join("target-b"))
+                .unwrap();
+        assert_eq!(kit_a.source_digest, kit_guest_edit.source_digest);
+
+        // Editing a path dependency source changes source_digest.
+        let ws_src = tmp.path().join("changed-src/kit-ws");
+        write_workspace(
+            &ws_src,
+            base_profile,
+            base_dep,
+            base_guest,
+            "pub fn value() -> u32 { 42 }\n",
+            None,
+        );
+        let kit_src = RustDepKit::from_cargo_build(
+            &ws_src,
+            "guest",
+            &["helper"],
+            &tmp.path().join("target-src"),
+        )
+        .unwrap();
+        assert_ne!(kit_a.source_digest, kit_src.source_digest);
+
+        // Enabling a Cargo feature on a dependency changes source_digest.
+        let ws_feat = tmp.path().join("changed-feat/kit-ws");
+        write_workspace(
+            &ws_feat,
+            base_profile,
+            "helper = { path = \"../helper\", features = [\"extra\"] }",
+            base_guest,
+            base_helper,
+            None,
+        );
+        let kit_feat = RustDepKit::from_cargo_build(
+            &ws_feat,
+            "guest",
+            &["helper"],
+            &tmp.path().join("target-feat"),
+        )
+        .unwrap();
+        assert_ne!(kit_a.source_digest, kit_feat.source_digest);
+
+        // Changing [profile.release] changes source_digest.
+        let ws_prof = tmp.path().join("changed-prof/kit-ws");
+        write_workspace(
+            &ws_prof,
+            "[profile.release]\nopt-level = 2\npanic = \"unwind\"\ncodegen-units = 1",
+            base_dep,
+            base_guest,
+            base_helper,
+            None,
+        );
+        let kit_prof = RustDepKit::from_cargo_build(
+            &ws_prof,
+            "guest",
+            &["helper"],
+            &tmp.path().join("target-prof"),
+        )
+        .unwrap();
+        assert_ne!(kit_a.source_digest, kit_prof.source_digest);
+
+        // Adding a workspace .cargo/config.toml changes source_digest.
+        let ws_cfg = tmp.path().join("changed-cfg/kit-ws");
+        write_workspace(
+            &ws_cfg,
+            base_profile,
+            base_dep,
+            base_guest,
+            base_helper,
+            Some("[build]\njobs = 2\n"),
+        );
+        let kit_cfg = RustDepKit::from_cargo_build(
+            &ws_cfg,
+            "guest",
+            &["helper"],
+            &tmp.path().join("target-cfg"),
+        )
+        .unwrap();
+        assert_ne!(kit_a.source_digest, kit_cfg.source_digest);
     }
 }

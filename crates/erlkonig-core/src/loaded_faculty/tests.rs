@@ -3184,8 +3184,9 @@ fn rust_bundle_naming_an_unregistered_kit_or_an_unknown_bundle_is_refused_by_nam
         ],
     );
     let ws_hex = format!("{ws:X}");
-    // Registered under the very name the bundle uses, but with another digest.
+    // Registered under the very name the bundle uses, but with another source digest.
     let same_name_kit = RustDepKit {
+        source_digest: [0xCD; 32],
         direct: BTreeMap::from([("foo".into(), "libfoo-1.rlib".into())]),
         files: vec![RustKitFile {
             file_name: "libfoo-1.rlib".into(),
@@ -3193,7 +3194,7 @@ fn rust_bundle_naming_an_unregistered_kit_or_an_unknown_bundle_is_refused_by_nam
             blake3: [7; 32],
         }],
     };
-    assert_ne!(same_name_kit.digest().unwrap(), wanted_digest);
+    assert_ne!(same_name_kit.source_digest().unwrap(), wanted_digest);
     let kits = Arc::new(std::sync::RwLock::new(BTreeMap::from([(
         "guest-kit".to_owned(),
         same_name_kit,
@@ -3233,6 +3234,244 @@ fn rust_bundle_naming_an_unregistered_kit_or_an_unknown_bundle_is_refused_by_nam
         "{refused}"
     );
     assert!(runtime.toolchain.lock().unwrap().is_none());
+}
+
+/// Cross-host rebuild of a kit-linked Rust guest (`goals_list`): a bundle
+/// published on a foreign target carrying `kit.source_digest` matches this
+/// host's own compiled `RustDepKit` (different registration name and different
+/// compiled `.rlib`/`.dylib` bytes, same `source_digest`), rebuilds locally
+/// with `rustc`, and matches hosted `Goals::board` byte for byte.
+#[test]
+fn foreign_target_kit_linked_rust_goals_revision_rebuilds_against_local_compiled_kit() {
+    use std::path::PathBuf;
+
+    use crate::faculty_artifact::FacultyExportSpec;
+    use crate::rust_faculty::{
+        OwnedRustSourceBundle, RustBuildSpec, RustDepKit, RustKitFile, RustSourceFile,
+    };
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let guests_dir = manifest_dir.join("../../guests");
+    let kit_target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+        .map_or_else(|| guests_dir.join("target"), PathBuf::from);
+    let local_kit = RustDepKit::from_cargo_build(
+        &guests_dir,
+        "erlkonig-goals-guest",
+        &["anybytes", "anyhow", "erlkonig_guest", "triblespace"],
+        &kit_target,
+    )
+    .expect("build local host RustDepKit");
+
+    // Simulate a foreign publisher's compiled kit: identical `source_digest`,
+    // completely different compiled artifact filename/bytes (as macOS vs Linux).
+    let foreign_kit = RustDepKit {
+        source_digest: local_kit.source_digest,
+        direct: BTreeMap::from([("erlkonig_guest".into(), "libforeign_guest.rlib".into())]),
+        files: vec![RustKitFile {
+            file_name: "libforeign_guest.rlib".into(),
+            path: PathBuf::from("/foreign-host/libforeign_guest.rlib"),
+            blake3: [0xEE; 32],
+        }],
+    };
+    assert_ne!(foreign_kit.digest().unwrap(), local_kit.digest().unwrap());
+    assert_eq!(foreign_kit.source_digest, local_kit.source_digest);
+
+    let raw_lib = std::fs::read_to_string(guests_dir.join("goals/src/lib.rs")).unwrap();
+    let lib_src = raw_lib
+        .replace(
+            "#[path = \"../../../../faculties/src/schemas/compass.rs\"]\n",
+            "",
+        )
+        .replace(
+            "#[path = \"../../../../faculties/src/goals/read.rs\"]\n",
+            "",
+        );
+    let compass_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/schemas/compass.rs"))
+            .unwrap();
+    let read_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/goals/read.rs")).unwrap();
+
+    let h = |s: &str| {
+        triblespace::core::blob::IntoBlob::<triblespace::prelude::blobencodings::UTF8String>::to_blob(
+            s.to_owned(),
+        )
+        .get_handle()
+    };
+    let foreign_spec = RustBuildSpec {
+        crate_root: "lib.rs",
+        files: vec![
+            RustSourceFile {
+                path: "lib.rs",
+                blob_handle: h(&lib_src),
+            },
+            RustSourceFile {
+                path: "compass.rs",
+                blob_handle: h(&compass_src),
+            },
+            RustSourceFile {
+                path: "read.rs",
+                blob_handle: h(&read_src),
+            },
+        ],
+        exports: vec![FacultyExportSpec::host_bytes("erlkonig_goals_list")],
+        kit: Some(&foreign_kit),
+    };
+    let bundle = OwnedRustSourceBundle::from_spec(&foreign_spec, Some("mac-guest-kit")).unwrap();
+    let bundle_bytes = bundle.encode();
+    let source_digest_hex = hex::encode(crate::lean_faculty::source_bundle_digest(&bundle_bytes));
+
+    let f = Fixture::new();
+    let faculty_col = f.private_collection("ersb-kit-cross-faculties");
+    let sel_col = f.private_collection("ersb-kit-cross-selection");
+    let compass_col = f.private_collection("ersb-kit-cross-compass");
+    let ws = f.register_workspace(
+        "Cross-Host Kit Goals WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+            (
+                faculties::schemas::compass::DEFAULT_SCOPE_ID,
+                compass_col.handle(),
+            ),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+
+    // Seed one real goal via built-in `goals_add` and capture hosted `goals_list`.
+    let baseline_dispatch = f.dispatch(
+        Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([]))
+            as Arc<dyn LoadedFacultyRuntime>,
+        &[],
+    );
+    let mut base_server = open_session(&baseline_dispatch);
+    call_text(&rpc_call(
+        &mut base_server,
+        2,
+        "goals_add",
+        json!({"workspace": ws_hex, "title": "Cross-host kit rebuild goal", "tags": ["rust"]}),
+    ));
+    let expected_board = call_text(&rpc_call(
+        &mut base_server,
+        3,
+        "goals_list",
+        json!({"workspace": ws_hex}),
+    ));
+    assert!(
+        expected_board.contains("Cross-host kit rebuild goal"),
+        "{expected_board}"
+    );
+
+    // Publish the foreign-target ERSB revision (no valid native artifact for this host).
+    let rev = publish_tool_revision_with_bundle(
+        &f.storage,
+        faculty_col,
+        "goals_list",
+        "Foreign-target kit-linked Rust goals_list",
+        GOALS_LIST_SCHEMA,
+        &[faculties::schemas::compass::DEFAULT_SCOPE_ID],
+        &[],
+        &[],
+        "erlkonig_goals_list",
+        Some(lib_src.as_bytes()),
+        Some(&SourceBundlePublish {
+            bundle_bytes: &bundle_bytes,
+            module_sources: &[&lib_src, &compass_src, &read_src],
+            source_digest: &source_digest_hex,
+        }),
+        Some(&ArtifactPublish {
+            bytes: b"FOREIGN-MACHO-OR-ELF-BYTES",
+            build_input_digest: &hex::encode([0x11u8; 32]),
+            artifact_digest: &hex::encode([0x22u8; 32]),
+            target: "riscv64gc-unknown-linux-musl",
+            toolchain: Some("rustc 0.0.0-foreign"),
+        }),
+        &[],
+    )
+    .unwrap();
+    select_workspace_tool_pinned_with_source(
+        &f.storage,
+        sel_col,
+        "goals_list",
+        rev,
+        None,
+        None,
+        Some(&source_digest_hex),
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap();
+
+    // Register `local_kit` under a DIFFERENT local name ("linux-guest-kit") and
+    // exclude built-in `goals_list` so only the locally rebuilt Rust guest can answer.
+    let cache_dir = f.layout.dir.join("cross-host-kit-cache");
+    let kits = Arc::new(std::sync::RwLock::new(BTreeMap::from([(
+        "linux-guest-kit".to_owned(),
+        local_kit.clone(),
+    )])));
+    let runtime = Arc::new(
+        WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ])
+        .with_local_cache_dir(cache_dir.clone())
+        .with_rust_dep_kits(Arc::clone(&kits)),
+    );
+    let dispatch = f.dispatch(
+        Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>,
+        &["goals_list"],
+    );
+    let mut server = open_session(&dispatch);
+    let rebuilt_board = call_text(&rpc_call(
+        &mut server,
+        2,
+        "goals_list",
+        json!({"workspace": ws_hex}),
+    ));
+    assert_eq!(rebuilt_board, expected_board);
+    assert_eq!(
+        runtime.loaded_modules.lock().unwrap().len(),
+        1,
+        "local rebuild must cache one compiled module"
+    );
+    assert!(
+        runtime.toolchain.lock().unwrap().is_none(),
+        "rebuilding a Rust ERSB bundle must never discover Lean"
+    );
+    assert!(
+        runtime.rust_toolchain.lock().unwrap().is_some(),
+        "rebuilding a foreign-target Rust ERSB bundle must use rustc"
+    );
+
+    // Cold runtime pointing at the same disk cache with a DIFFERENT compiled kit
+    // digest (same source_digest) must compute a distinct cache key and never
+    // reuse the stale cached artifact built against the previous local kit.
+    let tc = runtime.rust_toolchain.lock().unwrap().clone().unwrap();
+    let bundle_raw = *blake3::hash(&bundle_bytes).as_bytes();
+    let key_before = crate::rust_faculty::local_cache_key(
+        bundle_raw,
+        &tc.version,
+        &tc.target_triple,
+        Some(&local_kit.digest().unwrap()),
+    );
+    let key_after = crate::rust_faculty::local_cache_key(
+        bundle_raw,
+        &tc.version,
+        &tc.target_triple,
+        Some(&foreign_kit.digest().unwrap()),
+    );
+    assert_ne!(key_before, key_after);
+    assert!(
+        cache_dir
+            .join(format!("{}.bin", hex::encode(key_before)))
+            .is_file()
+    );
+    assert!(
+        !cache_dir
+            .join(format!("{}.bin", hex::encode(key_after)))
+            .is_file()
+    );
 }
 
 #[test]
