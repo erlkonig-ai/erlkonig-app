@@ -1405,7 +1405,7 @@ impl WorkspaceFacultyRuntime {
         if let Some(tc) = guard.as_ref() {
             return Ok(tc.clone());
         }
-        let tc = crate::rust_faculty::RustToolchain::discover()
+        let tc = crate::rust_faculty::RustToolchain::discover_for_host()
             .map_err(|e| anyhow!("discover local Rust toolchain for on-demand compile: {e}"))?;
         *guard = Some(tc.clone());
         Ok(tc)
@@ -1441,8 +1441,8 @@ impl WorkspaceFacultyRuntime {
     /// rebuild it, so it always loads as published (its digest is still
     /// checked) and rustc is never asked. A Lean guest links `libleanshared`,
     /// so it only loads as published when the local Lean is the one that built
-    /// it. A bundle that is neither Lean nor Rust is compared against Lean as
-    /// before and refused by name in [`Self::load_from_source_bundle`].
+    /// it. A bundle that is neither Lean nor Rust asks no compiler: it goes on
+    /// to [`Self::load_from_source_bundle`], which refuses it by name.
     fn precompiled_toolchain_matches(
         &self,
         revision: &FacultyToolRevision,
@@ -1453,14 +1453,14 @@ impl WorkspaceFacultyRuntime {
         let Ok(bundle_bytes) = self.read_source_bundle(revision, storage, bundle_raw) else {
             return false;
         };
-        if bundle_bytes
-            .as_ref()
-            .starts_with(crate::rust_faculty::SOURCE_BUNDLE_MAGIC)
-        {
+        let bytes = bundle_bytes.as_ref();
+        if bytes.starts_with(crate::rust_faculty::SOURCE_BUNDLE_MAGIC) {
             true
-        } else {
+        } else if bytes.starts_with(crate::lean_faculty::SOURCE_BUNDLE_MAGIC) {
             self.discover_toolchain()
                 .is_ok_and(|tc| tc.version == artifact_toolchain)
+        } else {
+            false
         }
     }
 

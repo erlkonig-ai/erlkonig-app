@@ -1079,6 +1079,27 @@ pub struct RustToolchain {
 }
 
 impl RustToolchain {
+    /// Discover rustc as [`Self::discover`] does, and require that it builds
+    /// for this host ([`crate::HOST_TARGET`]): a faculty it compiled for any
+    /// other target (an x86 rustc under Rosetta, say) could not load here.
+    pub fn discover_for_host() -> Result<Self, RustFacultyError> {
+        let tc = Self::discover()?;
+        tc.require_target(crate::HOST_TARGET)?;
+        Ok(tc)
+    }
+
+    /// Refuse a toolchain whose host triple is not `host_target`.
+    pub fn require_target(&self, host_target: &str) -> Result<(), RustFacultyError> {
+        if self.target_triple == host_target {
+            return Ok(());
+        }
+        Err(RustFacultyError::ToolchainUnavailable(format!(
+            "rustc {} builds for {}, but this host is {host_target}; a faculty built with it could not load here",
+            self.rustc_bin.display(),
+            self.target_triple
+        )))
+    }
+
     /// Discover rustc from `RUSTC`, `PATH`, or `$HOME/.cargo/bin/rustc`.
     pub fn discover() -> Result<Self, RustFacultyError> {
         let mut candidates = Vec::new();
@@ -1660,6 +1681,26 @@ mod tests {
     use triblespace::core::repo::pile::PileFile;
     use triblespace::prelude::blobencodings::SimpleArchive;
     use triblespace::prelude::{BlobStorePut, Id, TribleSet, entity};
+
+    #[test]
+    fn a_rustc_for_another_target_is_refused_by_both_triples() {
+        let tc = RustToolchain {
+            rustc_bin: PathBuf::from("/opt/x86/bin/rustc"),
+            sysroot: PathBuf::from("/opt/x86"),
+            version: "rustc 0.0.0".into(),
+            target_triple: "x86_64-apple-darwin".into(),
+        };
+        assert!(tc.require_target("x86_64-apple-darwin").is_ok());
+        let refused = tc
+            .require_target("aarch64-apple-darwin")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("builds for x86_64-apple-darwin")
+                && refused.contains("this host is aarch64-apple-darwin"),
+            "{refused}"
+        );
+    }
 
     const LIB_RS: &str = r#"mod ops;
 

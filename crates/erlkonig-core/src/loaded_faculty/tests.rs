@@ -1872,7 +1872,7 @@ fn toolchain_discovery_never_runs_before_host_consent_or_target_check() {
     let fac_col = f.private_collection("consent-order-faculties");
     let sel_col = f.private_collection("consent-order-selection");
     let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
-    let fake_bundle_bytes = b"NOT-A-VALID-ELSB-BUNDLE";
+    let fake_bundle_bytes = b"ELSB\x01not-a-valid-bundle";
     let actual_bundle_digest = hex::encode(
         triblespace::core::blob::IntoBlob::<blobencodings::RawBytes>::to_blob(
             fake_bundle_bytes.to_vec(),
@@ -3163,12 +3163,14 @@ fn rust_bundle_naming_an_unregistered_kit_or_an_unknown_bundle_is_refused_by_nam
             module_sources: &[],
             source_digest: &unknown_digest,
         }),
+        // Same target and a toolchain label, so the precompiled check itself
+        // meets the unknown magic: it must ask no compiler.
         Some(&ArtifactPublish {
             bytes: b"FOREIGN-BYTES",
             build_input_digest: &hex::encode([1u8; 32]),
             artifact_digest: &hex::encode([2u8; 32]),
-            target: "riscv64gc-unknown-linux-musl",
-            toolchain: None,
+            target: HOST_TARGET,
+            toolchain: Some("rustc 0.0.0-unknown"),
         }),
         &[missing_kit],
     )
@@ -3233,7 +3235,11 @@ fn rust_bundle_naming_an_unregistered_kit_or_an_unknown_bundle_is_refused_by_nam
         )),
         "{refused}"
     );
-    assert!(runtime.toolchain.lock().unwrap().is_none());
+    assert!(
+        runtime.toolchain.lock().unwrap().is_none()
+            && runtime.rust_toolchain.lock().unwrap().is_none(),
+        "an unknown bundle must not discover any compiler"
+    );
 }
 
 /// Cross-host rebuild of a kit-linked Rust guest (`goals_list`): a bundle

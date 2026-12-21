@@ -1093,7 +1093,7 @@ pub(crate) fn call_faculty_tool(
                         resolved_files.push((f.path.clone(), source_text));
                     }
 
-                    let tc = RustToolchain::discover()
+                    let tc = RustToolchain::discover_for_host()
                         .map_err(|e| anyhow!("discover Rust toolchain: {e}"))?;
                     let mut file_specs = Vec::with_capacity(resolved_files.len());
                     let mut file_sources = Vec::with_capacity(resolved_files.len());
