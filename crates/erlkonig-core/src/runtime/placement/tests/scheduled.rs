@@ -323,7 +323,7 @@ fn scheduled_occurrence_rule_fires_with_auto_provider_through_real_node_clock() 
 
     let dir = tempfile::tempdir()?;
     let mut fixture = hosted_live_scratch(dir.path())?;
-    let mut node = NodeStore::open(&fixture.layout.default_pile(), fixture.signer.clone())?;
+    let mut node = fixture.node()?;
     let config = node.config()?;
     node.put_settings(
         &config,

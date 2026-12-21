@@ -189,6 +189,7 @@ impl Residents {
         model: Arc<dyn ResidentModel>,
         host: HostKey,
         launcher: Arc<dyn Launcher>,
+        session: &dyn Fn() -> Storage,
         state: Arc<Mutex<Status>>,
     ) -> Result<StartOutcome> {
         if self.workers.iter().any(|w| w.zooid == placement.zooid) {
@@ -202,12 +203,16 @@ impl Residents {
         let owner_stop = self.stops.owner.clone();
         let bound = self.bound.clone();
         let named = placement.clone();
+        // Keep lifecycle writes (including Relations retire/unretire) on
+        // placement's session. Each mind borrows independently for its tools.
         let spawn = spawn.clone();
+        let tools = session();
         let join = std::thread::Builder::new()
             .name(format!("resident-{:x}", placement.zooid))
             .spawn(move || {
                 let result = live(
                     &spawn,
+                    &tools,
                     &named,
                     model.as_ref(),
                     &bound,
@@ -216,6 +221,7 @@ impl Residents {
                     host,
                     launcher.as_ref(),
                 );
+                let result = tools.finish(result);
                 if let Err(error) = &result {
                     if !life_stop.flag().load(Ordering::Acquire) {
                         update(&state, |s| {
@@ -308,6 +314,7 @@ fn joining_a_stopped_life_accepts_only_its_wrapped_cancellation() {
 
 fn live(
     spawn: &Spawn,
+    tools: &Storage,
     placement: &Placement,
     model: &dyn ResidentModel,
     bound: &Bound,
@@ -325,7 +332,7 @@ fn live(
         .get(&blockdag::DEFAULT_SCOPE_ID)
         .context("missing Archive route")?;
     let mut native =
-        NativeFaculties::with_storage(storage.clone(), placement.name.clone(), destination)?
+        NativeFaculties::with_storage(tools.clone(), placement.name.clone(), destination)?
             .with_read_control(stop.reads().clone());
     if let Some(tail) = placement.tip {
         native = native.resuming(tail);
