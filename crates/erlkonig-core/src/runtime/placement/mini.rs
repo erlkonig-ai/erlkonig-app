@@ -9,11 +9,14 @@ use drive::{
     mini::{
         host::{self, LocalSessions},
         startup::{self, KvFormat, ModelOptions},
+        visual_impressions::maintain_visual_impressions,
     },
     shell::PreparedShell,
 };
+use faculties::{memory::Memory, storage::Storage};
 use serde::Deserialize;
 use std::{
+    collections::HashSet,
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, atomic::Ordering},
@@ -21,6 +24,11 @@ use std::{
     time::Duration,
 };
 use triblespace::prelude::Id;
+
+const VISUAL_IMPRESSION_BATCH_SIZE: usize = 4;
+const VISUAL_IMPRESSION_IDLE_SLEEP: Duration = Duration::from_secs(15);
+const VISUAL_IMPRESSION_ERROR_BACKOFF: Duration = Duration::from_secs(60);
+const VISUAL_IMPRESSION_YIELD_SLEEP: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -197,6 +205,7 @@ impl ResidentModel for Mini {
             state: Default::default(),
             worker: Default::default(),
             monitor: Mutex::new(Some(monitor)),
+            visual_maintainer: Default::default(),
         }))
     }
 }
@@ -207,6 +216,7 @@ struct Sessions {
     state: Arc<(Mutex<Option<Result<LocalSessions, String>>>, Condvar)>,
     worker: Mutex<Option<thread::JoinHandle<Result<()>>>>,
     monitor: Mutex<Option<thread::JoinHandle<Result<()>>>>,
+    visual_maintainer: Mutex<Option<thread::JoinHandle<Result<()>>>>,
 }
 
 impl Sessions {
@@ -358,10 +368,36 @@ impl ResidentSessions for Sessions {
         stop.reads().check()?;
         admitted.attach_in_process(&sessions, move || stop.flag().load(Ordering::Acquire))
     }
+    fn start_visual_impressions(&self, storage: Storage) -> Result<()> {
+        if !self.mini.options.vision {
+            return storage.finish(Ok(()));
+        }
+        let mut slot = self
+            .visual_maintainer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if slot.is_some() {
+            return storage.finish(Ok(()));
+        }
+        let state = self.state.clone();
+        let stop = self.stop.clone();
+        let model_root = self.mini.options.root;
+        *slot = Some(
+            thread::Builder::new()
+                .name("mini-visual-impressions".into())
+                .spawn(move || {
+                    let result = run_visual_impression_maintainer(&storage, state, &stop, model_root);
+                    let _ = storage.finish(Ok(()));
+                    result
+                })?,
+        );
+        Ok(())
+    }
     fn finish(&self) -> Result<()> {
         self.stop.cancel();
         let mut failures = Vec::new();
         for (name, worker) in [
+            ("visual impressions", &self.visual_maintainer),
             ("model owner", &self.worker),
             ("resource observer", &self.monitor),
         ] {
@@ -376,6 +412,86 @@ impl ResidentSessions for Sessions {
         ensure!(failures.is_empty(), "{}", failures.join("; "));
         Ok(())
     }
+}
+
+fn sleep_until_stopped(stop: &ResidentStop, total: Duration) {
+    let step = Duration::from_millis(100);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < total && !stop.flag().load(Ordering::Acquire) {
+        let wait = (total - elapsed).min(step);
+        thread::sleep(wait);
+        elapsed += wait;
+    }
+}
+
+fn run_visual_impression_maintainer(
+    storage: &Storage,
+    state: Arc<(Mutex<Option<Result<LocalSessions, String>>>, Condvar)>,
+    stop: &ResidentStop,
+    model_root: Id,
+) -> Result<()> {
+    let sessions = {
+        let mut guard = state.0.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if stop.flag().load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(res) = guard.as_ref() {
+                match res {
+                    Ok(sessions) => break sessions.clone(),
+                    Err(_) => return Ok(()),
+                }
+            }
+            guard = state
+                .1
+                .wait_timeout(guard, Duration::from_millis(100))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    };
+
+    let Some(geometry) = sessions.vision_geometry()? else {
+        return Ok(());
+    };
+    let memory = Memory::with_storage(storage.clone());
+    let mut permanently_skipped = HashSet::new();
+
+    while !stop.flag().load(Ordering::Acquire) {
+        match maintain_visual_impressions(
+            &memory,
+            &sessions,
+            geometry,
+            model_root,
+            VISUAL_IMPRESSION_BATCH_SIZE,
+            &mut permanently_skipped,
+            stop.flag(),
+        ) {
+            Ok(report) => {
+                if report.attached > 0 || report.skipped_invalid_image > 0 {
+                    eprintln!(
+                        "Mini visual impressions: attached={} remaining={} skipped_missing={} skipped_invalid={}",
+                        report.attached,
+                        report.remaining,
+                        report.skipped_missing_blob,
+                        report.skipped_invalid_image
+                    );
+                }
+                if report.remaining > 0 && report.attached > 0 {
+                    sleep_until_stopped(stop, VISUAL_IMPRESSION_YIELD_SLEEP);
+                } else {
+                    sleep_until_stopped(stop, VISUAL_IMPRESSION_IDLE_SLEEP);
+                }
+            }
+            Err(error) => {
+                if stop.flag().load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                eprintln!("Mini visual impressions pass deferred: {error:#}");
+                sleep_until_stopped(stop, VISUAL_IMPRESSION_ERROR_BACKOFF);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

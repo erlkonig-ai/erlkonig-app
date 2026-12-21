@@ -42,6 +42,12 @@ pub trait ResidentSessions: Send + Sync {
         prepared: PreparedShell,
         stop: ResidentStop,
     ) -> Result<(PreparedShell, Box<dyn Mind>)>;
+    /// Start background visual-impression maintenance once the model is bound,
+    /// using an independent workspace `Storage` borrow. Called at most once
+    /// when [`ResidentModel::visual_impression_model_root`] is `Some(_)`.
+    fn start_visual_impressions(&self, storage: Storage) -> Result<()> {
+        storage.finish(Ok(()))
+    }
     fn finish(&self) -> Result<()> {
         Ok(())
     }
@@ -115,6 +121,7 @@ pub(super) struct Residents {
     workers: Vec<Worker>,
     stops: Stops,
     bound: Bound,
+    visual_started: Arc<AtomicBool>,
 }
 pub(super) enum StartOutcome {
     Started,
@@ -128,6 +135,7 @@ impl Residents {
             workers: Vec::new(),
             stops,
             bound: Default::default(),
+            visual_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -202,11 +210,19 @@ impl Residents {
         let life_stop = stop.clone();
         let owner_stop = self.stops.owner.clone();
         let bound = self.bound.clone();
+        let visual_started = self.visual_started.clone();
         let named = placement.clone();
         // Keep lifecycle writes (including Relations retire/unretire) on
         // placement's session. Each mind borrows independently for its tools.
         let spawn = spawn.clone();
         let tools = session();
+        let mut visual_storage = if model.visual_impression_model_root().is_some()
+            && !visual_started.swap(true, Ordering::AcqRel)
+        {
+            Some(session())
+        } else {
+            None
+        };
         let join = std::thread::Builder::new()
             .name(format!("resident-{:x}", placement.zooid))
             .spawn(move || {
@@ -216,11 +232,16 @@ impl Residents {
                     &named,
                     model.as_ref(),
                     &bound,
+                    &mut visual_storage,
                     owner_stop,
                     &life_stop,
                     host,
                     launcher.as_ref(),
                 );
+                if let Some(unused) = visual_storage.take() {
+                    visual_started.store(false, Ordering::Release);
+                    let _ = unused.finish(Ok(()));
+                }
                 let result = tools.finish(result);
                 if let Err(error) = &result {
                     if !life_stop.flag().load(Ordering::Acquire) {
@@ -318,6 +339,7 @@ fn live(
     placement: &Placement,
     model: &dyn ResidentModel,
     bound: &Bound,
+    visual_storage: &mut Option<Storage>,
     owner_stop: ResidentStop,
     stop: &ResidentStop,
     host: HostKey,
@@ -392,6 +414,11 @@ fn live(
         .get_or_init(|| model.bind(owner_stop).map_err(|e| format!("{e:#}")))
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(storage) = visual_storage.take() {
+        if let Err(error) = sessions.start_visual_impressions(storage) {
+            eprintln!("Mini visual impression maintainer start failed: {error:#}");
+        }
+    }
     let mut prepared =
         PreparedShell::workspace(native, model.system(&placement.name), memory, model.folds())?;
     if placement.tip.is_none() {

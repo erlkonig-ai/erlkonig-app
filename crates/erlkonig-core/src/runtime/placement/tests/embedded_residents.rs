@@ -24,6 +24,7 @@ struct Measurements {
     preparing: std::sync::atomic::AtomicBool,
     opening: Mutex<Vec<drive::world::Event>>,
     wake_visual_impressions: Mutex<Vec<(usize, Vec<Vec<u8>>)>>,
+    visual_maintainer_starts: AtomicUsize,
 }
 #[derive(Clone)]
 struct Model(
@@ -123,6 +124,15 @@ impl ResidentSessions for Model {
                 position: 0,
             }),
         ))
+    }
+    fn start_visual_impressions(&self, storage: faculties::storage::Storage) -> Result<()> {
+        self.0
+            .visual_maintainer_starts
+            .fetch_add(1, Ordering::SeqCst);
+        let mem = faculties::memory::Memory::with_storage(storage.clone());
+        let model_root = self.3.unwrap();
+        let _ = mem.pending_visual_impressions(model_root)?;
+        storage.finish(Ok(()))
     }
 }
 struct Script {
@@ -695,6 +705,11 @@ fn embedded_resident_loads_visual_impression_for_matching_model_root() -> Result
         let seen = model.0.wake_visual_impressions.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].1, vec![payload_bytes.clone()]);
+        assert_eq!(
+            model.0.visual_maintainer_starts.load(Ordering::SeqCst),
+            1,
+            "visual impression maintainer starts once when visual_impression_model_root is set"
+        );
         runtime.finish()?;
         publisher.storage().close()?;
     }
@@ -721,6 +736,21 @@ fn embedded_resident_loads_visual_impression_for_matching_model_root() -> Result
         let seen = model.0.wake_visual_impressions.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].1.is_empty());
+        assert_eq!(model.0.visual_maintainer_starts.load(Ordering::SeqCst), 1);
+        runtime.finish()?;
+        publisher.storage().close()?;
+    }
+
+    // 3) Disabled vision (visual_impression_model_root = None) never starts visual maintainer.
+    {
+        let temp = tempfile::tempdir()?;
+        let model = Model::new(1).with_visual_memory(budget, None);
+        let (fixture, publisher) = declared(&temp, &model, &[NAMES[0]])?;
+        let mut runtime = fixture.start()?;
+        wait(&runtime, || {
+            !model.0.wake_visual_impressions.lock().unwrap().is_empty()
+        });
+        assert_eq!(model.0.visual_maintainer_starts.load(Ordering::SeqCst), 0);
         runtime.finish()?;
         publisher.storage().close()?;
     }
