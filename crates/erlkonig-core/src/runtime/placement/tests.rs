@@ -1120,3 +1120,55 @@ fn from_local_account_uses_embedded_erlkonig_zooid_and_with_tools_overrides() ->
     assert!(overridden.launch.spawn_args.is_empty());
     Ok(())
 }
+
+#[test]
+fn require_placement_write_observed_ignores_unrelated_message_and_archive_commits() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let fixture = Scratch::configure_switched(
+        layout,
+        signer,
+        policy,
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+    let spawn = fixture.fixture_spawn()?;
+    let deps = require_placement_write_observed(&spawn)?;
+    assert!(
+        deps.records.is_empty(),
+        "write preflight depends on descriptors and capability proofs, not collection commits"
+    );
+    assert!(
+        !deps.blobs.is_empty(),
+        "write preflight must record the workspace route descriptor blobs"
+    );
+    let mut watch = faculties::storage::ScopeWatch::default();
+    let (snap1, host_id) = spawn.storage().with_authored(|authored, _| {
+        Ok((authored.store().snapshot()?, authored.key().id().host()))
+    })?;
+    watch.record_dependencies(snap1, host_id, deps);
+
+    // Committing to Message must NOT invalidate the write-authority watch.
+    let workspace = spawn
+        .storage()
+        .selected_workspace()
+        .context("missing workspace")?;
+    let message_root = workspace.routes[&faculties::schemas::message::DEFAULT_SCOPE_ID];
+    spawn.storage().with_authored(|writer, _| {
+        let snap = writer.store().snapshot()?;
+        let col = faculties::collection_names::open_workspace_in(&snap, message_root)?;
+        writer.commit(col, entity! { triblespace::core::metadata::tag: &*genid() })?;
+        Ok(())
+    })?;
+    let snap2 = spawn
+        .storage()
+        .with_authored(|authored, _| Ok(authored.store().snapshot()?))?;
+    assert!(
+        watch.is_unchanged(&snap2, host_id),
+        "Message commit should not invalidate placement write-authority watch"
+    );
+    spawn.storage().close()?;
+    Ok(())
+}

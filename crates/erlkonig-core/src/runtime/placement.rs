@@ -946,16 +946,12 @@ fn require_placement_write_observed(
             writer
                 .preflight_write(collection, runtime)
                 .with_context(|| format!("zooid executor needs {label} WRITE"))?;
-            observed
-                .tracker()
-                .lock()
-                .expect("store dependency tracker is not poisoned")
-                .records
-                .insert(
-                    triblespace::core::collection::CollectionRecordSelector::Collection(
-                        collection.handle(),
-                    ),
-                );
+            // `open_workspace_in` records the descriptor blob in `observed.blobs`,
+            // and `preflight_write` checks admission from descriptor + capability
+            // proofs (never COMMIT/DERIVE/ATTACH/MERGE records). `ScopeWatch`
+            // always watches `capability_proofs` (both legacy and keyed), so
+            // unrelated Message/Archive/Relations commits must not invalidate
+            // placement.
         }
         Ok(observed.dependencies())
     })
