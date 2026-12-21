@@ -920,13 +920,17 @@ pub(super) fn run(
 mod tests;
 
 /// Placement and settlement publish all four routes as the active node.
-fn require_placement_write(spawn: &Spawn) -> Result<()> {
+fn require_placement_write_observed(
+    spawn: &Spawn,
+) -> Result<triblespace::core::repo::StoreDependencies> {
+    use triblespace::core::collection::observed_store::ObservedStore;
     let storage = spawn.storage();
     let workspace = storage
         .selected_workspace()
         .context("missing zooid workspace binding")?;
     storage.with_authored(|writer, runtime| {
         let snapshot = writer.store().snapshot()?;
+        let observed = ObservedStore::new(snapshot);
         for (role, label) in [
             (faculties::schemas::spawn::DEFAULT_SCOPE_ID, "Spawn"),
             (faculties::schemas::blockdag::DEFAULT_SCOPE_ID, "Archive"),
@@ -937,12 +941,28 @@ fn require_placement_write(spawn: &Spawn) -> Result<()> {
                 .routes
                 .get(&role)
                 .with_context(|| format!("zooid workspace has no {label} route"))?;
-            faculties::collection_names::open_workspace_in(&snapshot, root)
-                .and_then(|collection| writer.preflight_write(collection, runtime))
+            let collection = faculties::collection_names::open_workspace_in(&observed, root)
                 .with_context(|| format!("zooid executor needs {label} WRITE"))?;
+            writer
+                .preflight_write(collection, runtime)
+                .with_context(|| format!("zooid executor needs {label} WRITE"))?;
+            observed
+                .tracker()
+                .lock()
+                .expect("store dependency tracker is not poisoned")
+                .records
+                .insert(
+                    triblespace::core::collection::CollectionRecordSelector::Collection(
+                        collection.handle(),
+                    ),
+                );
         }
-        Ok(())
+        Ok(observed.dependencies())
     })
+}
+
+fn require_placement_write(spawn: &Spawn) -> Result<()> {
+    require_placement_write_observed(spawn).map(drop)
 }
 
 /// Whether `error` is an observation that selected a foundation it could not
@@ -1012,15 +1032,17 @@ fn observe(
     {
         local_attention |= residents.needs_attention();
     }
-    let pre_snapshot = spawn
-        .storage()
-        .with_store(|store, signer, _| Ok((store.snapshot()?, signer.verifying_key())))
-        .ok();
-    if !local_attention
-        && let Some((ref sampled_before, key)) = pre_snapshot
-        && placement_watch.watch.is_unchanged(sampled_before, key)
-        && let Some((lost_runs, ref problem)) = placement_watch.settled
-    {
+    let unchanged = !local_attention
+        && placement_watch.settled.is_some()
+        && spawn
+            .storage()
+            .with_authored(|authored, _| {
+                let host_id = authored.key().id().host();
+                let sampled = authored.store().snapshot()?;
+                Ok(placement_watch.watch.is_unchanged(&sampled, host_id))
+            })
+            .unwrap_or(false);
+    if unchanged && let Some((lost_runs, ref problem)) = placement_watch.settled {
         *lost_runs_out = Some(lost_runs);
         if let Some(problem) = problem {
             anyhow::bail!("{problem}");
@@ -1028,7 +1050,7 @@ fn observe(
         return Ok(());
     }
     placement_watch.clear();
-    let placed = spawn.placed(host);
+    let placed = spawn.placed_observed(host);
     // A read that selects a foundation it cannot read is an incomplete
     // observation: it says nothing about who is placed here, so the running
     // children stay as they are, nothing starts on it, and the next complete
@@ -1042,16 +1064,22 @@ fn observe(
             placement_fault(parent, children, error)
         }
     });
-    let placed = placed?;
+    let (placed, sampled_placed, host_id, mut watch_deps) = placed?;
     #[cfg(feature = "embedded-drive")]
     residents.reconcile(&placed)?;
     if placed.here().next().is_some() {
-        let authority = require_placement_write(spawn);
+        let authority = require_placement_write_observed(spawn);
         #[cfg(unix)]
         let authority = authority.map_err(|error| placement_fault(parent, children, error));
         #[cfg(not(unix))]
         let authority = authority.map_err(|error| anyhow::Error::new(ProvisionLost(error)));
-        authority?;
+        let auth_deps = authority?;
+        watch_deps.records.union(auth_deps.records);
+        watch_deps.blobs.union(auth_deps.blobs);
+        watch_deps.locators.union(auth_deps.locators);
+        watch_deps.capability_proofs |= auth_deps.capability_proofs;
+        watch_deps.all_records |= auth_deps.all_records;
+        watch_deps.all_blobs |= auth_deps.all_blobs;
     }
     #[cfg(unix)]
     let mut problems = {
@@ -1080,6 +1108,9 @@ fn observe(
         };
         if let Some(refusal) = &placement.pending_refusal {
             problems.push(refusal.line(&placement.name));
+            continue;
+        }
+        if placed.is_settled(placement.zooid) {
             continue;
         }
         #[cfg(feature = "embedded-drive")]
@@ -1237,19 +1268,10 @@ fn observe(
     {
         settle_ready &= !residents.needs_attention();
     }
-    if settle_ready
-        && let Some((sampled_before, key)) = pre_snapshot
-        && let Some(workspace) = spawn.storage().selected_workspace()
-    {
-        let watched = [
-            faculties::schemas::spawn::DEFAULT_SCOPE_ID,
-            faculties::schemas::blockdag::DEFAULT_SCOPE_ID,
-            faculties::schemas::relations::DEFAULT_SCOPE_ID,
-            faculties::schemas::message::DEFAULT_SCOPE_ID,
-        ]
-        .into_iter()
-        .filter_map(|role| workspace.routes.get(&role).copied());
-        placement_watch.watch.record(sampled_before, key, watched);
+    if settle_ready {
+        placement_watch
+            .watch
+            .record_dependencies(sampled_placed, host_id, watch_deps);
         placement_watch.settled = Some((lost_runs, problem_text.clone()));
     }
     if let Some(problem) = problem_text {
