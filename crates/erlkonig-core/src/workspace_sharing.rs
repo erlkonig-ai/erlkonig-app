@@ -60,9 +60,19 @@ pub(crate) fn public_identity(value: &str) -> Result<VerifyingKey> {
 /// Resident invocation support at one resource/action. Each alternative has
 /// its own distinct trust roots. No invitation or vote counter is stored.
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct ActionAdmission {
+pub struct ActionAdmission {
     pub admitted: bool,
     alternatives: Vec<PolicySupport>,
+}
+
+impl ActionAdmission {
+    /// A bare verdict without per-alternative support, for listing fixtures
+    /// outside this crate. A listing value grants nothing: writes re-read
+    /// admission from the pile.
+    #[doc(hidden)]
+    pub fn verdict(admitted: bool) -> Self {
+        Self { admitted, alternatives: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

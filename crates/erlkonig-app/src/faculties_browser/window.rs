@@ -3,8 +3,8 @@ use GORBIE::widgets::{Column, TableBuilder};
 use GORBIE::{prelude::CardCtx, state::StateId};
 use erlkonig_core::{
     faculties_browser::{
-        CollectionHandle, GrantedRoot, GrantedShares, ShareLocal, ViewerInterest, ViewerNode,
-        ViewerWorker, WorkspaceAccess,
+        CollectionHandle, GrantedCollection, LocalWorkspace, PendingListing, ViewerInterest,
+        ViewerNode, ViewerWorker, WorkspaceAccess,
     },
     node_store::ConfigView,
     runtime::Runtime,
@@ -336,9 +336,9 @@ fn short_handle(root: &CollectionHandle) -> String {
 }
 
 /// Admitted access only; a root no READ admits is not offered.
-fn admitted_access(roots: &[&GrantedRoot]) -> Option<&'static str> {
+fn admitted_access(roots: &[&GrantedCollection]) -> Option<&'static str> {
     let admitted: Vec<(bool, bool)> = roots.iter()
-        .map(|root| if root.descriptor_resident { root.admitted.unwrap_or((false, false)) } else { (false, false) })
+        .map(|root| if root.descriptor_resident { root.admitted().unwrap_or((false, false)) } else { (false, false) })
         .collect();
     if admitted.is_empty() || !admitted.iter().any(|(read, _)| *read) {
         None
@@ -355,10 +355,11 @@ fn admitted_access(roots: &[&GrantedRoot]) -> Option<&'static str> {
 /// row each. Roots declaring a role are a legacy share, one row per anchor,
 /// enrolled as the listing shows them. Unknown entries are skipped and
 /// counted; routed roots are already Active.
-fn available(shares: &GrantedShares) -> Available {
+fn available(listing: &PendingListing) -> Available {
     let mut out = Available::default();
-    for share in &shares.shares {
-        let unrouted: Vec<&GrantedRoot> = share.roots.iter().filter(|root| !root.routed).collect();
+    for share in &listing.shares {
+        let unrouted: Vec<&GrantedCollection> =
+            share.collections.iter().filter(|root| root.routed_in.is_empty()).collect();
         for root in unrouted.iter().filter(|root| root.role.is_none()) {
             match admitted_access(&[root]) {
                 Some(access) => out.rows.push(AvailableWorkspace {
@@ -369,12 +370,12 @@ fn available(shares: &GrantedShares) -> Available {
                 None => out.skipped += 1,
             }
         }
-        let legacy: Vec<&GrantedRoot> = unrouted.iter().copied().filter(|root| root.role.is_some()).collect();
+        let legacy: Vec<&GrantedCollection> = unrouted.iter().copied().filter(|root| root.role.is_some()).collect();
         if legacy.is_empty() {
             continue;
         }
-        match (share.local, admitted_access(&legacy)) {
-            (ShareLocal::None, Some(access)) => out.rows.push(AvailableWorkspace {
+        match (&share.local, admitted_access(&legacy)) {
+            (LocalWorkspace::None, Some(access)) => out.rows.push(AvailableWorkspace {
                 name: display_name(share.label.as_deref(), || format!("{:X}", share.anchor).chars().take(8).collect()),
                 access,
                 activation: Activation::Share {
@@ -385,7 +386,7 @@ fn available(shares: &GrantedShares) -> Available {
             _ => out.skipped += legacy.len(),
         }
     }
-    out.skipped += shares.ungrouped.iter().filter(|root| !root.routed).count();
+    out.skipped += listing.ungrouped.iter().filter(|root| root.routed_in.is_empty()).count();
     out.rows.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
@@ -1243,47 +1244,57 @@ mod tests {
         assert!(again[0].routes.values().all(|route| *route == root));
     }
 
-    fn granted(byte: u8, name: Option<&str>, role: Option<Id>, admitted: Option<(bool, bool)>) -> GrantedRoot {
-        GrantedRoot { root: CollectionHandle::new([byte; 32]), descriptor_resident: true,
-            name: name.map(str::to_owned), role, admitted, routed: false }
+    use erlkonig_core::faculties_browser::{ActionAdmission, LocalRoute, PendingShare};
+
+    fn granted(byte: u8, name: Option<&str>, role: Option<Id>, admitted: Option<(bool, bool)>) -> GrantedCollection {
+        GrantedCollection { root: CollectionHandle::new([byte; 32]), descriptor_resident: true,
+            name: name.map(str::to_owned), name_blob: None, reason: None, anchor: None, role,
+            issuers: Default::default(), claimed_read: true, claimed_write: true, claimed_delegate: false,
+            definitions_pending: 0,
+            admission: admitted.map(|(read, write)| (ActionAdmission::verdict(read), ActionAdmission::verdict(write))),
+            routed_in: Vec::new() }
     }
 
-    fn share(label: Option<&str>, local: ShareLocal, roots: Vec<GrantedRoot>) -> erlkonig_core::faculties_browser::GrantedShare {
-        erlkonig_core::faculties_browser::GrantedShare {
-            anchor: Workspace::new("anchor").anchor, label: label.map(str::to_owned), local, roots }
+    fn routed(mut row: GrantedCollection) -> GrantedCollection {
+        let elsewhere = Workspace::new("elsewhere");
+        row.routed_in.push(LocalRoute { workspace: elsewhere.id, anchor: elsewhere.anchor });
+        row
+    }
+
+    fn share(label: Option<&str>, local: LocalWorkspace, collections: Vec<GrantedCollection>) -> PendingShare {
+        PendingShare { anchor: Workspace::new("anchor").anchor, label: label.map(str::to_owned), local, collections }
     }
 
     #[test]
     fn available_rows_classify_by_descriptor_role_and_skip_what_cannot_activate() {
         let role = Workspace::new("role").anchor;
         let other_role = Workspace::new("other role").anchor;
-        let mut routed_elsewhere = granted(4, Some("Bundle · files"), Some(other_role), Some((true, true)));
-        routed_elsewhere.routed = true;
+        let routed_elsewhere = routed(granted(4, Some("Bundle · files"), Some(other_role), Some((true, true))));
         let mut pending = granted(9, None, None, None);
         pending.descriptor_resident = false;
-        let mut routed_project = granted(10, Some("Already active"), None, Some((true, true)));
-        routed_project.routed = true;
-        let listing = GrantedShares {
+        let routed_project = routed(granted(10, Some("Already active"), None, Some((true, true))));
+        let listing = PendingListing {
             shares: vec![
                 // A fresh project descriptor: an anchor and no role.
-                share(None, ShareLocal::None, vec![granted(1, Some("Garden"), None, Some((true, false)))]),
+                share(None, LocalWorkspace::None, vec![granted(1, Some("Garden"), None, Some((true, false)))]),
                 // A single legacy root that declares a role is legacy, not a project.
-                share(Some("Lonely"), ShareLocal::None, vec![granted(2, Some("Lonely · compass"), Some(role), Some((true, true)))]),
+                share(Some("Lonely"), LocalWorkspace::None, vec![granted(2, Some("Lonely · compass"), Some(role), Some((true, true)))]),
                 // A legacy bundle: one row; enroll the unrouted roots it shows.
-                share(Some("Bundle"), ShareLocal::None, vec![
+                share(Some("Bundle"), LocalWorkspace::None, vec![
                     granted(3, Some("Bundle · compass"), Some(role), Some((true, true))),
                     routed_elsewhere,
                     granted(5, Some("Bundle · notes"), Some(other_role), Some((false, false))),
                 ]),
                 // Role-less root without a resident name: its own explicit row.
-                share(None, ShareLocal::None, vec![granted(6, None, None, Some((true, true)))]),
+                share(None, LocalWorkspace::None, vec![granted(6, None, None, Some((true, true)))]),
                 // Not admitted, admission unknown, and a changed local workspace.
-                share(None, ShareLocal::None, vec![granted(7, Some("Claimed"), None, Some((false, false)))]),
-                share(None, ShareLocal::None, vec![granted(8, Some("Unknown"), None, None)]),
-                share(Some("Changed"), ShareLocal::ChangedOrWithdrawn, vec![granted(11, Some("Changed · compass"), Some(role), Some((true, true)))]),
-                share(None, ShareLocal::None, vec![routed_project]),
+                share(None, LocalWorkspace::None, vec![granted(7, Some("Claimed"), None, Some((false, false)))]),
+                share(None, LocalWorkspace::None, vec![granted(8, Some("Unknown"), None, None)]),
+                share(Some("Changed"), LocalWorkspace::ChangedOrWithdrawn, vec![granted(11, Some("Changed · compass"), Some(role), Some((true, true)))]),
+                share(None, LocalWorkspace::None, vec![routed_project]),
             ],
             ungrouped: vec![pending],
+            skipped: 0,
         };
         let shown = available(&listing);
         let rows: Vec<(&str, &str)> = shown.rows.iter().map(|row| (row.name.as_str(), row.access)).collect();
@@ -1300,7 +1311,7 @@ mod tests {
 
         // Once a local workspace routes Garden, it is Active and no longer Available.
         let mut activated = listing.clone();
-        activated.shares[0].roots[0].routed = true;
+        activated.shares[0].collections[0] = routed(activated.shares[0].collections[0].clone());
         let after = available(&activated);
         assert!(after.rows.iter().all(|row| row.name != "Garden"));
         assert_eq!(after.rows.len(), 3);

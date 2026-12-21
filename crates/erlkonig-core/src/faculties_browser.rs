@@ -18,6 +18,11 @@ use triblespace::core::trible::TribleSet;
 use triblespace::prelude::blobencodings::SimpleArchive;
 use crate::{node_store::ConfigView, runtime::SharedNode, workspace::Workspace};
 pub use triblespace::core::collection::CollectionHandle;
+// The pending-shares listing itself, read-only outside this crate.
+pub use crate::workspace_grants::{
+    GrantedCollection, LocalRoute, LocalWorkspace, PendingListing, PendingShare,
+};
+pub use crate::workspace_sharing::ActionAdmission;
 
 /// Read-only per-workspace summary of configured collections and this node's
 /// locally provable READ/WRITE admission. Unresident descriptors or missing
@@ -79,52 +84,6 @@ impl ViewerInterest {
             state.queued = true;
             (self.notify)(state.generation, state.observation);
         }
-    }
-}
-
-/// One granted collection root from the pending-shares listing, as plain
-/// values. Admission only: what a proof merely claims is not carried.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GrantedRoot {
-    pub root: CollectionHandle,
-    pub descriptor_resident: bool,
-    pub name: Option<String>,
-    /// The sole understood role the descriptor declares, if unambiguous.
-    pub role: Option<Id>,
-    /// Admitted (READ, WRITE) under the resident descriptor, when evaluated.
-    pub admitted: Option<(bool, bool)>,
-    /// A current local workspace already routes this root.
-    pub routed: bool,
-}
-
-/// The local workspace state of one issuing anchor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShareLocal { None, Enrolled, ChangedOrWithdrawn }
-
-/// Granted roots sharing one issuing workspace anchor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GrantedShare {
-    pub anchor: Id,
-    pub label: Option<String>,
-    pub local: ShareLocal,
-    pub roots: Vec<GrantedRoot>,
-}
-
-/// The listing config_list_pending_shares reads, for the viewer.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GrantedShares {
-    pub shares: Vec<GrantedShare>,
-    pub ungrouped: Vec<GrantedRoot>,
-}
-
-fn granted_root(row: &crate::workspace_grants::GrantedCollection) -> GrantedRoot {
-    GrantedRoot {
-        root: row.root,
-        descriptor_resident: row.descriptor_resident,
-        name: row.name.clone(),
-        role: row.role,
-        admitted: row.admitted(),
-        routed: !row.routed_in.is_empty(),
     }
 }
 
@@ -318,14 +277,15 @@ impl ViewerNode {
         self.with_workspace(selected, cancelled, |_, _| Ok(()))
     }
 
-    /// Read-only: the same listing as config_list_pending_shares. Proof and
-    /// root arrivals are recorded in `tracker` so sync refreshes the view.
+    /// Read-only: the same listing as config_list_pending_shares. Proof,
+    /// descriptor and name arrivals are recorded in `tracker` so sync
+    /// refreshes the view, including a name that lands after its descriptor.
     pub fn granted_shares(
         &self,
         expected: &ConfigView,
         tracker: &DependencyTracker,
         cancelled: impl Fn() -> bool,
-    ) -> Result<GrantedShares> {
+    ) -> Result<PendingListing> {
         self.with_node(cancelled, |node| {
             let listing = node.pending_shares(expected, false)?;
             let mut reads = tracker.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,20 +293,12 @@ impl ViewerNode {
             let rows = listing.shares.iter().flat_map(|share| share.collections.iter());
             for row in rows.chain(listing.ungrouped.iter()) {
                 reads.blobs.insert(triblespace::core::inline::Inline::new(row.root.raw));
+                if let Some(name) = row.name_blob {
+                    reads.blobs.insert(triblespace::core::inline::Inline::new(name.raw));
+                }
             }
-            Ok(GrantedShares {
-                shares: listing.shares.iter().map(|share| GrantedShare {
-                    anchor: share.anchor,
-                    label: share.label.clone(),
-                    local: match share.local {
-                        crate::workspace_grants::LocalWorkspace::None => ShareLocal::None,
-                        crate::workspace_grants::LocalWorkspace::Enrolled(_) => ShareLocal::Enrolled,
-                        crate::workspace_grants::LocalWorkspace::ChangedOrWithdrawn => ShareLocal::ChangedOrWithdrawn,
-                    },
-                    roots: share.collections.iter().map(granted_root).collect(),
-                }).collect(),
-                ungrouped: listing.ungrouped.iter().map(granted_root).collect(),
-            })
+            drop(reads);
+            Ok(listing)
         })
     }
 
@@ -655,5 +607,70 @@ mod tests {
         assert!(tracker.lock().unwrap().capability_proofs);
         drop(reader);
         shared.lock().unwrap().take().unwrap().close().unwrap();
+    }
+
+    #[test]
+    fn a_name_arriving_after_its_descriptor_refreshes_the_listing() {
+        use crate::workspace_sharing::Access;
+        use triblespace::core::repo::{CapabilityProofStore, StorageFlush, transfer};
+        let open = |dir: &std::path::Path| {
+            let bootstrap = Bootstrap::new(dir);
+            let signer = init::prepare(&bootstrap).unwrap();
+            let key = signer.verifying_key();
+            (NodeStore::open(&bootstrap.pile, signer).unwrap(), key)
+        };
+        let (owner_dir, recipient_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (mut owner, _) = open(owner_dir.path());
+        let (recipient, subject) = open(recipient_dir.path());
+        let before = owner.config().unwrap();
+        let revision = owner.create_project(&before, "Garden", None).unwrap();
+        let view = owner.config().unwrap();
+        owner.share_workspace(&view, revision, subject, Access::ReadOnly, false).unwrap();
+        let root = *view.workspace(revision).unwrap().unwrap().routes.values().next().unwrap();
+        let source = owner.pile.snapshot().unwrap();
+        let overlay = triblespace_net::collection_activation::collection_repair_overlay(&source, root).unwrap();
+        let proofs: Vec<_> = overlay.authorization_evidence().proofs().cloned().collect();
+        let reader = ViewerNode::scratch(recipient);
+        // Grant exchange lands the proofs; sync lands the descriptor first.
+        reader.with_node(|| false, |node| {
+            for proof in &proofs { node.pile.insert_proof(proof.clone())?; }
+            let blobs = proofs.iter().flat_map(|proof| proof.blob_references())
+                .chain([root.transmute()]).collect::<Vec<_>>();
+            for copied in transfer(&source, &mut node.pile, blobs) { copied.unwrap(); }
+            node.pile.flush()?;
+            Ok(())
+        }).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sender, notifications) = std::sync::mpsc::channel();
+        let interest = reader.watch(stop.clone(), move |generation, serial| {
+            sender.send((generation, serial)).unwrap();
+        }).unwrap();
+        let baseline = reader.snapshot(|| false).unwrap();
+        let tracker = DependencyTracker::default();
+        let config = reader.config(|| false).unwrap();
+        let listing = reader.granted_shares(&config, &tracker, || false).unwrap();
+        assert_eq!(listing.shares.len(), 1);
+        let row = &listing.shares[0].collections[0];
+        assert_eq!((row.root, row.name.as_deref(), row.reason.as_deref()), (root, None, Some("name pending")));
+        assert!(row.role.is_none(), "a project descriptor declares no role");
+        let name = row.name_blob.expect("the descriptor references its name");
+        reader.arm(&interest, 1, 1, Some(baseline), Some(config), tracker, || false).unwrap();
+        let now = reader.snapshot(|| false).unwrap();
+        interest.check(Some(&now), false);
+        assert!(notifications.try_recv().is_err(), "nothing arrived yet");
+
+        reader.with_node(|| false, |node| {
+            for copied in transfer(&source, &mut node.pile, [name.transmute()]) { copied.unwrap(); }
+            node.pile.flush()?;
+            Ok(())
+        }).unwrap();
+        let now = reader.snapshot(|| false).unwrap();
+        interest.check(Some(&now), false);
+        assert_eq!(notifications.try_recv().unwrap(), (1, 1), "the name alone refreshes the view");
+        let config = reader.config(|| false).unwrap();
+        let listing = reader.granted_shares(&config, &DependencyTracker::default(), || false).unwrap();
+        assert_eq!(listing.shares[0].collections[0].name.as_deref(), Some("Garden"));
+        owner.close().unwrap();
     }
 }

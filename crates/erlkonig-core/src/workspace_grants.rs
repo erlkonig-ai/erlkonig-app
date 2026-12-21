@@ -59,10 +59,12 @@ fn handle_hex(root: &CollectionHandle) -> String {
 /// One collection some resident proof grants to this node. A projection of
 /// one snapshot, recomputed per request; nothing here is persisted.
 #[derive(Clone, Debug)]
-pub(crate) struct GrantedCollection {
+pub struct GrantedCollection {
     pub root: CollectionHandle,
     pub descriptor_resident: bool,
     pub name: Option<String>,
+    /// The name blob a resident descriptor references, resident or not.
+    pub name_blob: Option<Inline<inlineencodings::Handle<blobencodings::UTF8String>>>,
     /// Why `name` or `anchor` is missing from a resident descriptor.
     pub reason: Option<String>,
     /// The single non-kind tag of the descriptor, when there is exactly one.
@@ -87,7 +89,7 @@ pub(crate) struct GrantedCollection {
 
 /// One current local workspace routing a granted root.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct LocalRoute {
+pub struct LocalRoute {
     pub workspace: Id,
     pub anchor: Id,
 }
@@ -105,7 +107,7 @@ impl GrantedCollection {
 
 /// The local workspace state for one anchor.
 #[derive(Clone, Debug)]
-pub(crate) enum LocalWorkspace {
+pub enum LocalWorkspace {
     /// No local revision exists.
     None,
     /// One current local workspace, every route of it granted; roots shown
@@ -128,7 +130,7 @@ impl LocalWorkspace {
 
 /// Granted collections sharing one issuing workspace anchor.
 #[derive(Clone, Debug)]
-pub(crate) struct PendingShare {
+pub struct PendingShare {
     pub anchor: Id,
     pub label: Option<String>,
     pub collections: Vec<GrantedCollection>,
@@ -161,7 +163,7 @@ impl PendingShare {
 /// One listing: grouped shares, roots without a single anchor, and the
 /// number of granted resources that are no collection descriptor.
 #[derive(Clone, Debug)]
-pub(crate) struct PendingListing {
+pub struct PendingListing {
     pub shares: Vec<PendingShare>,
     pub ungrouped: Vec<GrantedCollection>,
     pub skipped: usize,
@@ -258,6 +260,7 @@ impl NodeStore {
                 root,
                 descriptor_resident: false,
                 name: None,
+                name_blob: None,
                 reason: None,
                 anchor: None,
                 role: None,
@@ -322,7 +325,8 @@ impl NodeStore {
                 continue;
             };
             row.descriptor_resident = true;
-            match descriptor::name(&facts).ok().flatten() {
+            row.name_blob = descriptor::name(&facts).ok().flatten();
+            match row.name_blob {
                 Some(name) if snapshot.contains_blob(name)? => {
                     let name: Result<View<str>, _> = snapshot.get(name);
                     match name {
