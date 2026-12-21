@@ -152,15 +152,20 @@ fn hosted_live_scratch(directory: &Path) -> Result<Scratch> {
         "#!/bin/sh\ntrap 'exit 0' TERM INT\ncat >/dev/null\nexit 0\n",
     )?;
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700))?;
+    let bin = bin.canonicalize()?;
     let mut launch = LaunchConfig::under_home(&fixture.layout.dir);
     launch.claude = claude;
+    launch.spawn = bin.join("zooid").display().to_string();
+    launch.spawn_args.clear();
+    launch.faculties = bin.join("faculties");
+    launch.secrets = bin.join("secrets").display().to_string();
+    launch.path = format!("{}:{}", bin.display(), launch.path);
     let mut provision = PlacementExecutor::new(
         fixture.provision.workspace,
         fixture.layout.dir.clone(),
         Provider::Claude,
         launch,
     )?
-    .with_tools(&bin)?
     .with_mcp_bridge(bin.join("erlkonig"))?;
     provision.renderer = fixture.provision.renderer.clone();
     fixture.provision = provision;

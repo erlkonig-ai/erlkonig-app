@@ -151,47 +151,6 @@ impl<W> PlacementExecutor<W> {
         Ok(self)
     }
 
-    /// Pin the operator-selected tool generation rather than using installed
-    /// cohort aliases. Resolving each executable also freezes symlink targets.
-    pub fn with_tools(mut self, directory: &std::path::Path) -> Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            directory.is_absolute(),
-            "zooid tools directory must be absolute"
-        );
-        let directory = directory
-            .canonicalize()
-            .context("resolve zooid tools directory")?;
-        let executable = |name: &str| -> Result<PathBuf> {
-            let path = directory
-                .join(name)
-                .canonicalize()
-                .with_context(|| format!("resolve provisioned {name}"))?;
-            let metadata = std::fs::metadata(&path)?;
-            ensure!(
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
-                "provisioned {name} is not an executable file"
-            );
-            Ok(path)
-        };
-        self.launch.spawn = executable("zooid")?
-            .to_str()
-            .context("zooid path is not UTF-8")?
-            .to_owned();
-        self.launch.spawn_args.clear();
-        self.launch.faculties = executable("faculties")?;
-        self.launch.secrets = executable("secrets")?
-            .to_str()
-            .context("secrets path is not UTF-8")?
-            .to_owned();
-        self.launch.path = format!(
-            "{}:{}",
-            directory.to_str().context("tools path is not UTF-8")?,
-            self.launch.path
-        );
-        Ok(self)
-    }
-
     pub fn new(
         workspace: W,
         workdir: PathBuf,
@@ -275,7 +234,7 @@ impl<W> PlacementExecutor<W> {
     }
 
     /// Take one snapshot for the launch script (including its inbox hook)
-    /// and the adapter. An explicit with_tools selection is already absolute.
+    /// and the adapter. An embedded `erlkonig` path is already absolute.
     #[cfg(unix)]
     fn hosted_launch(
         &self,

@@ -7,12 +7,10 @@ use erlkonig_core::{
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 pub const HELP: &str = "erlkonig gui [--data-dir ABSOLUTE_PATH]
-    [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
-     [--zooid-tools ABSOLUTE_GENERATION_DIRECTORY]]
+    [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH]
 Without zooid options, the GUI starts no declaration executor.
 Provisioning requires --zooid-workspace, --zooid-provider, --zooid-workdir, and an existing bind-node locator.
-Without --zooid-tools, hosted zooids run through this erlkonig executable's embedded `zooid` subcommand.
-When --zooid-tools is given, the directory must contain executable zooid, faculties and secrets.
+Hosted zooids run through this erlkonig executable's embedded `zooid` subcommand.
 Use bind-node with the expected public identity before this explicit launch.";
 
 pub struct GuiStartup {
@@ -63,6 +61,7 @@ mod tests {
             vec!["gui", "--zooid-provider", "local"],
             vec!["gui", "--data-dir", "/tmp/a", "--data-dir", "/tmp/b"],
             vec!["gui", "--unknown", "value"],
+            vec!["gui", "--zooid-tools", "/tmp/cohort"],
             vec!["gui", "--data-dir", "relative"],
             vec!["gui", "--zooid-provider"],
         ] {
@@ -70,23 +69,7 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("unbound");
-        let result = GuiStartup::parse(&[
-            "gui".into(),
-            "--data-dir".into(),
-            data.clone().into_os_string(),
-            "--zooid-workspace".into(),
-            "not-yet-validated".into(),
-            "--zooid-provider".into(),
-            "local".into(),
-            "--zooid-workdir".into(),
-            temp.path().into(),
-            "--zooid-tools".into(),
-            temp.path().into(),
-        ]);
-        assert!(result.err().unwrap().contains("bind-node identity locator"));
-        assert!(!data.exists());
-
-        // Three-option self-hosted launch (no --zooid-tools) reaches the bind-node check cleanly.
+        // Three-option self-hosted launch reaches the bind-node check cleanly.
         let three_opt = GuiStartup::parse(&[
             "gui".into(),
             "--data-dir".into(),
@@ -120,11 +103,7 @@ impl GuiStartup {
             let name = pair[0].to_str().ok_or("GUI option is not UTF-8")?;
             if !matches!(
                 name,
-                "--data-dir"
-                    | "--zooid-workspace"
-                    | "--zooid-provider"
-                    | "--zooid-workdir"
-                    | "--zooid-tools"
+                "--data-dir" | "--zooid-workspace" | "--zooid-provider" | "--zooid-workdir"
             ) {
                 return Err(format!("unknown GUI option {name}"));
             }
@@ -148,7 +127,6 @@ impl GuiStartup {
             let workspace = options.remove("--zooid-workspace");
             let provider = options.remove("--zooid-provider");
             let workdir = options.remove("--zooid-workdir");
-            let tools = options.remove("--zooid-tools");
             let (Some(workspace), Some(provider), Some(workdir)) = (workspace, provider, workdir)
             else {
                 return Err(
@@ -166,10 +144,6 @@ impl GuiStartup {
                 workdir,
                 provider.to_str().ok_or("provider is not UTF-8")?,
             );
-            let executor = match tools {
-                Some(tools) => executor.and_then(|executor| executor.with_tools(&PathBuf::from(tools))),
-                None => executor,
-            };
             Some(executor.map_err(|e| format!("{e:#}"))?)
         };
         Ok(Some(Self { layout, executor }))
