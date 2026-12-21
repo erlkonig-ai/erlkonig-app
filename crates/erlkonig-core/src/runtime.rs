@@ -3431,7 +3431,7 @@ mod tests {
         std::fs::write(
             &cfg_path,
             serde_json::json!({
-                "workspace": "Discord In-Process",
+                "workspace": workspace.label,
                 "state_dir": dir.path().join("discord-state"),
                 "intake_channels": ["200000000000000201"],
                 "intake_dms": true

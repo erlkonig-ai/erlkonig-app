@@ -1500,7 +1500,6 @@ mod tests {
         bootstrap: erlkonig_core::config::Bootstrap,
         public: String,
         workspace: String,
-        tools: PathBuf,
         workdir: PathBuf,
     }
 
@@ -1511,7 +1510,6 @@ mod tests {
                 init,
                 node_store::{NodeSettings, NodeStore},
             };
-            use std::os::unix::fs::PermissionsExt;
             let temp = tempfile::tempdir().unwrap();
             let bootstrap = erlkonig_core::config::Bootstrap::new(&temp.path().join("custody"));
             std::fs::create_dir(bootstrap.pile.parent().unwrap()).unwrap();
@@ -1536,21 +1534,13 @@ mod tests {
             let view = node.config().unwrap();
             let workspace = format!("{:X}", node.create_workspace(&view, "GUI scratch").unwrap());
             node.close().unwrap();
-            let tools = temp.path().join("tools");
             let workdir = temp.path().join("work");
-            std::fs::create_dir(&tools).unwrap();
             std::fs::create_dir(&workdir).unwrap();
-            for name in ["zooid", "faculties", "secrets"] {
-                let path = tools.join(name);
-                std::fs::write(&path, "#!/bin/sh\nexit 97\n").unwrap();
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            }
             Self {
                 _temp: temp,
                 bootstrap,
                 public,
                 workspace,
-                tools,
                 workdir,
             }
         }
@@ -1585,8 +1575,6 @@ mod tests {
                 "local".into(),
                 "--zooid-workdir".into(),
                 self.workdir.clone().into_os_string(),
-                "--zooid-tools".into(),
-                self.tools.clone().into_os_string(),
             ]
         }
 

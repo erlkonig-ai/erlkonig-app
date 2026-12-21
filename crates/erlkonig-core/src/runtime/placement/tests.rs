@@ -39,50 +39,6 @@ mod recurring;
 #[cfg(unix)]
 mod workspace_drain;
 
-#[test]
-fn provisioned_tools_pin_canonical_executables_without_using_active_aliases() -> Result<()> {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    let temp = tempfile::tempdir()?;
-    let generation = temp.path().join("generation");
-    std::fs::create_dir(&generation)?;
-    for name in ["zooid", "faculties", "secrets"] {
-        let path = generation.join(name);
-        std::fs::write(&path, "#!/bin/sh\nexit 0\n")?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let alias = temp.path().join("current");
-    symlink(&generation, &alias)?;
-    let provision = PlacementExecutor::new(
-        *genid(),
-        temp.path().into(),
-        Provider::Local,
-        LaunchConfig::under_home(temp.path()),
-    )?
-    .with_tools(&alias)?;
-    std::fs::remove_file(&alias)?;
-    symlink(temp.path().join("different-generation"), &alias)?;
-    let canonical_generation = generation.canonicalize()?;
-    assert_eq!(
-        Path::new(&provision.launch.spawn),
-        canonical_generation.join("zooid")
-    );
-    #[cfg(unix)]
-    assert_eq!(provision.hosted_launch(None)?.spawn, provision.launch.spawn);
-    assert_eq!(
-        provision.launch.faculties,
-        canonical_generation.join("faculties")
-    );
-    assert_eq!(
-        Path::new(&provision.launch.secrets),
-        canonical_generation.join("secrets")
-    );
-    assert_eq!(
-        provision.launch.path.split(':').next(),
-        canonical_generation.to_str()
-    );
-    Ok(())
-}
-
 #[cfg(unix)]
 #[test]
 fn each_hosted_launch_pins_the_current_zooid_for_its_hook_and_shim() -> Result<()> {
@@ -110,38 +66,6 @@ fn each_hosted_launch_pins_the_current_zooid_for_its_hook_and_shim() -> Result<(
     assert_eq!(Path::new(&second.spawn), root.join("second/zooid"));
     assert!(first.parent_owned && second.parent_owned);
     assert_eq!(provision.launch.spawn, "zooid");
-    Ok(())
-}
-
-#[test]
-fn provisioned_tools_refuse_missing_nonexecutable_or_relative_paths() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir()?;
-    let provision = PlacementExecutor::new(
-        *genid(),
-        temp.path().into(),
-        Provider::Local,
-        LaunchConfig::under_home(temp.path()),
-    )?;
-    assert!(provision.clone().with_tools(Path::new("relative")).is_err());
-    assert!(provision.clone().with_tools(temp.path()).is_err());
-    for name in ["zooid", "faculties", "secrets"] {
-        let path = temp.path().join(name);
-        std::fs::write(&path, "#!/bin/sh\nexit 0\n")?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
-    std::fs::set_permissions(
-        temp.path().join("secrets"),
-        std::fs::Permissions::from_mode(0o600),
-    )?;
-    assert!(
-        provision
-            .with_tools(temp.path())
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("not an executable")
-    );
     Ok(())
 }
 
@@ -1090,8 +1014,7 @@ fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> 
 }
 
 #[test]
-fn from_local_account_uses_embedded_erlkonig_zooid_and_with_tools_overrides() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+fn from_local_account_uses_embedded_erlkonig_zooid() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let executor = PlacementExecutor::from_local_account("private", temp.path().into(), "agy")?;
     let current = std::env::current_exe()?.canonicalize()?;
@@ -1105,19 +1028,6 @@ fn from_local_account_uses_embedded_erlkonig_zooid_and_with_tools_overrides() ->
         assert_eq!(Path::new(&hosted.spawn), current);
         assert_eq!(hosted.spawn_args, vec!["zooid".to_owned()]);
     }
-    let tools = temp.path().join("tools");
-    std::fs::create_dir(&tools)?;
-    for name in ["zooid", "faculties", "secrets"] {
-        let bin = tools.join(name);
-        std::fs::write(&bin, "#!/bin/sh\nexit 0\n")?;
-        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let overridden = executor.with_tools(&tools)?;
-    assert_eq!(
-        Path::new(&overridden.launch.spawn),
-        tools.canonicalize()?.join("zooid")
-    );
-    assert!(overridden.launch.spawn_args.is_empty());
     Ok(())
 }
 
