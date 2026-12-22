@@ -1053,10 +1053,13 @@ It does not open credential-entry UI: invented native Save/Cancel and plaintext
 output guards belong to the core local-entry/dispatch tests. Do not reuse a
 previous app executable or fixture directory as evidence for a new candidate.
 
-To package an already signed candidate without rebuilding or changing it:
+To package an already signed candidate, use the trusted `erlkonig-mac` build
+output outside the app as the kit verifier. Bundles with Rust kits require
+`--kit-tool`. The packager verifies the kits in the input and the mounted image.
 
 ```sh
-scripts/package-dmg.sh --app /absolute/path/Erlkonig.app --out /absolute/output/directory
+kit_tool=/absolute/path/to/target/release/erlkonig-mac
+scripts/package-dmg.sh --app /absolute/path/Erlkonig.app --out /absolute/output/directory --kit-tool "$kit_tool"
 ```
 
 The default output directory is `dist.noindex`; the selected directory is
@@ -1069,8 +1072,8 @@ bundle, adds an `/Applications` link, creates a read-only compressed UDZO image,
 then mounts it read-only without opening Finder. It checks the root inventory,
 byte equality with the input bundle and its signature, and detaches before
 publishing. Temporary staging and owned mounts are cleaned up on failure.
-Nothing is launched, installed or configured. Run the narrow packaging checks
-with `scripts/accept/dmg.sh /absolute/path/Erlkonig.app`.
+The candidate app stays closed and unchanged. Run the narrow packaging checks
+with `scripts/accept/dmg.sh /absolute/path/Erlkonig.app --kit-tool "$kit_tool"`.
 
 This is **local development packaging**, not an external release gate. It
 preserves the app's existing signature, does not sign the DMG, and does not

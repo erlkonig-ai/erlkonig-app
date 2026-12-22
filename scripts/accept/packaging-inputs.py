@@ -361,6 +361,12 @@ else:
         package("forbidden-" + extra.name, expected="unexpected bundle file")
         extra.unlink()
     package("final-notices-package")
+    # Exercise the actual CI smoke script too. Its failure injector normally
+    # delegates to the system disk tool. Keep it inside this synthetic fixture.
+    injector = app / "scripts/accept/dmg-hdiutil.sh"
+    injector.write_text(injector.read_text().replace("/usr/bin/hdiutil", '"$FIXTURE/stubs/hdiutil"'))
+    invoke(["sh", app / "scripts/accept/dmg.sh", bundled, "--kit-tool", kit_tool])
+    checks.append("dmg-acceptance-with-kit-tool")
     assert subprocess.run([str(binary)], env=env, capture_output=True).returncode == 94
     assert not any(c["tool"] == "cargo" for c in calls())
 

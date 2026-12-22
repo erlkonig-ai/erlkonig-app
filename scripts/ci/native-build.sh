@@ -91,7 +91,8 @@ else
   sh scripts/accept.sh "$output/Erlkonig.app"
   test -s "$output/Erlkonig.app/Contents/Resources/notices/manifest.json"
   test -s "$output/Erlkonig.app/Contents/Resources/notices/README.txt"
-  sh scripts/accept/dmg.sh "$output/Erlkonig.app"
-  sh scripts/package-dmg.sh --app "$output/Erlkonig.app" --out "$output"
+  kit_tool="$CARGO_TARGET_DIR/release/erlkonig-mac"
+  sh scripts/accept/dmg.sh "$output/Erlkonig.app" --kit-tool "$kit_tool"
+  sh scripts/package-dmg.sh --app "$output/Erlkonig.app" --out "$output" --kit-tool "$kit_tool"
 fi
 cp ci/source-inputs.json "$output/source-inputs.json"

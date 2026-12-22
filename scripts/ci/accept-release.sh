@@ -19,6 +19,7 @@ case "$target" in
     : "${MAC_SIGN_IDENTITY:?accepted existing Developer ID identity required}"
     : "${MAC_NOTARY_PROFILE:?accepted existing keychain profile required}"
     sh "$app/scripts/release-dmg.sh" --app "$output/Erlkonig.app" --out "$packages" \
+      --kit-tool "$RUNNER_TEMP/app-target/release/erlkonig-mac" \
       --identity "$MAC_SIGN_IDENTITY" --notary-profile "$MAC_NOTARY_PROFILE" \
       --source-commit "$commit" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
     ;;
