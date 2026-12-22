@@ -735,7 +735,7 @@ fn stage_priority(
     Ok(())
 }
 
-fn prioritize(host: &Host) -> Result<String, String> {
+fn priority_inputs(host: &Host) -> Result<(Id, Id, Option<Id>), String> {
     host.only_arguments(&["higher", "over", "persona"])?;
     let higher_input = host
         .string("higher")?
@@ -745,11 +745,15 @@ fn prioritize(host: &Host) -> Result<String, String> {
         .ok_or_else(|| "missing required argument `over`".to_owned())?;
     let persona = host.string("persona")?;
 
+    // A replacement snapshot must see every selected foundation, including
+    // the attribution source only when we actually resolve a persona.
+    host.require_complete(DEFAULT_SCOPE_ID)?;
     let by_id = match persona.as_deref() {
         Some(p) => {
             if !host.role_present(relations::RELATIONS_SCOPE_ID)? {
                 return Err("Relations role is required to resolve persona attribution".to_owned());
             }
+            host.require_complete(relations::RELATIONS_SCOPE_ID)?;
             let rel_facts = host.facts(relations::RELATIONS_SCOPE_ID);
             Some(relations::resolve_person(&host.texts(), &rel_facts, p)?)
         }
@@ -758,6 +762,11 @@ fn prioritize(host: &Host) -> Result<String, String> {
 
     let higher_id = resolve_goal_id(host, &higher_input)?;
     let lower_id = resolve_goal_id(host, &lower_input)?;
+    Ok((higher_id, lower_id, by_id))
+}
+
+fn prioritize(host: &Host) -> Result<String, String> {
+    let (higher_id, lower_id, by_id) = priority_inputs(host)?;
     if higher_id == lower_id {
         return Err("cannot prioritize a goal over itself".to_owned());
     }
@@ -798,28 +807,7 @@ fn prioritize(host: &Host) -> Result<String, String> {
 }
 
 fn deprioritize(host: &Host) -> Result<String, String> {
-    host.only_arguments(&["higher", "over", "persona"])?;
-    let higher_input = host
-        .string("higher")?
-        .ok_or_else(|| "missing required argument `higher`".to_owned())?;
-    let lower_input = host
-        .string("over")?
-        .ok_or_else(|| "missing required argument `over`".to_owned())?;
-    let persona = host.string("persona")?;
-
-    let by_id = match persona.as_deref() {
-        Some(p) => {
-            if !host.role_present(relations::RELATIONS_SCOPE_ID)? {
-                return Err("Relations role is required to resolve persona attribution".to_owned());
-            }
-            let rel_facts = host.facts(relations::RELATIONS_SCOPE_ID);
-            Some(relations::resolve_person(&host.texts(), &rel_facts, p)?)
-        }
-        None => None,
-    };
-
-    let higher_id = resolve_goal_id(host, &higher_input)?;
-    let lower_id = resolve_goal_id(host, &lower_input)?;
+    let (higher_id, lower_id, by_id) = priority_inputs(host)?;
     let facts = host.facts(DEFAULT_SCOPE_ID);
     if !read::active_priority_edges(&facts).contains(&(higher_id, lower_id)) {
         return Err("no active priority relationship between these goals".to_owned());

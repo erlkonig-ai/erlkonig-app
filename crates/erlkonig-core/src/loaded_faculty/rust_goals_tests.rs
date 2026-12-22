@@ -1073,7 +1073,7 @@ fn rust_guest_goals_note_with_person_and_group_mentions_matches_hosted_parity() 
 }
 
 #[test]
-fn rust_guest_prioritize_deprioritize_and_merged_cycle_match_hosted_parity() {
+fn rust_guest_priority_writes_require_complete_inputs_and_handle_merged_cycles() {
     use faculties::relations::{ProfileInput, Relations};
     use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS;
 
@@ -1395,6 +1395,65 @@ fn rust_guest_prioritize_deprioritize_and_merged_cycle_match_hosted_parity() {
         "Removed: Cycle A > Cycle B\n"
     );
     assert_all_readers_match("after breaking merged cycle", &[cyc_a, cyc_b]);
+
+    // A priority change replaces what it read. Leave one foundation outside
+    // the stored index, first in Relations alone and then in Goals.
+    let leave_unindexed = |source: Collection<blobencodings::SimpleArchive>, label: &str| {
+        storage
+            .with_store(|store, signer, _| {
+                let fragment = entity! { metadata::name: label.to_owned() };
+                let commit = store
+                    .commit(source, signer, fragment)
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(hex::encode(commit.data().raw))
+            })
+            .unwrap()
+    };
+    let assert_refused = |missing: &str, persona: Option<&str>| {
+        let pile_len = || std::fs::metadata(layout.default_pile()).unwrap().len();
+        let before = pile_len();
+        for (symbol, higher) in [(SYMBOL_PRIORITIZE, high), (SYMBOL_DEPRIORITIZE, low)] {
+            let mut args = json!({"higher": hex(higher), "over": hex(mid)});
+            if let Some(person) = persona {
+                args["persona"] = json!(person);
+            }
+            let err = invoke(symbol, true, &args)
+                .err()
+                .expect("incomplete priority input");
+            assert!(format!("{err:#}").contains(missing), "{symbol}: {err:#}");
+        }
+        assert_eq!(pile_len(), before);
+    };
+
+    // A host predating op 21 cannot confirm completeness. Never retry
+    // the write as a permissive one.
+    let pair = json!({"higher": hex(high), "over": hex(mid)});
+    let unsupported = host_op_probe::during(
+        |op| {
+            if op == host_abi::OP_REQUIRE_COMPLETE {
+                Err(format!("unknown ABI v2 host op {op}"))
+            } else {
+                Ok(())
+            }
+        },
+        || invoke(SYMBOL_PRIORITIZE, true, &pair),
+    )
+    .err()
+    .expect("an older host must refuse");
+    assert!(format!("{unsupported:#}").contains("unknown ABI v2 host op 21"));
+
+    let unread_person = leave_unindexed(rel_col, "Pending relation");
+    assert_refused(&unread_person, Some("ada"));
+
+    // Without attribution neither change consults Relations.
+    invoke(SYMBOL_PRIORITIZE, true, &pair).unwrap();
+    invoke(SYMBOL_DEPRIORITIZE, true, &pair).unwrap();
+
+    let unread_goal = leave_unindexed(goals_col, "Pending goal");
+    assert_refused(&unread_goal, None);
+    let list = invoke(SYMBOL_PRIORITIES, false, &json!({"all": true})).unwrap();
+    assert!(list.notes.iter().any(|note| note.contains(&unread_goal)));
 }
 
 /// What a call costs, by operation. Run by hand:
