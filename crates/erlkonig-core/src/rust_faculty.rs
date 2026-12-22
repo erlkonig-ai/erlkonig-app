@@ -516,10 +516,24 @@ impl RustDepKit {
     /// Load and verify a self-contained host kit directory written by
     /// [`Self::save_to_dir`].
     ///
-    /// Enforces `schema_version == 1`, `target == crate::HOST_TARGET`, regular
-    /// non-symlink files inside `dir`, exact per-file BLAKE3 verification, and
+    /// Enforces that `dir` itself is a real directory (not a symlink),
+    /// `schema_version == 1`, `target == crate::HOST_TARGET`, regular
+    /// non-symlink files inside `dir`, zero unexpected extra files, dotfiles,
+    /// subdirectories, or symlinks, exact per-file BLAKE3 verification, and
     /// canonical `digest` equality before returning `(name, kit)`.
     pub fn load_from_dir(dir: &Path) -> Result<(String, Self), RustFacultyError> {
+        let dir_meta = fs::symlink_metadata(dir).map_err(|e| {
+            RustFacultyError::InvalidSpec(format!(
+                "cannot read rust kit directory {}: {e}",
+                dir.display()
+            ))
+        })?;
+        if !dir_meta.file_type().is_dir() {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "rust kit path {} must be a real directory, not a symlink or file",
+                dir.display()
+            )));
+        }
         let manifest_path = dir.join(RUST_KIT_MANIFEST_FILE);
         let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|e| {
             RustFacultyError::InvalidSpec(format!(
@@ -560,9 +574,17 @@ impl RustDepKit {
         let source_digest = parse_hex32(&manifest.source_digest, "source_digest")?;
         let expected_digest = parse_hex32(&manifest.digest, "digest")?;
 
+        let mut declared_names = BTreeSet::new();
         let mut files = Vec::with_capacity(manifest.files.len());
         for entry in manifest.files {
             validate_kit_file_name(&entry.file_name)?;
+            if !declared_names.insert(entry.file_name.clone()) {
+                return Err(RustFacultyError::InvalidSpec(format!(
+                    "duplicate file {:?} in rust kit manifest {}",
+                    entry.file_name,
+                    manifest_path.display()
+                )));
+            }
             let expected_blake3 = parse_hex32(&entry.blake3, &entry.file_name)?;
             let file_path = dir.join(&entry.file_name);
             let meta = fs::symlink_metadata(&file_path).map_err(|e| RustFacultyError::KitRead {
@@ -590,6 +612,35 @@ impl RustDepKit {
                 path: file_path,
                 blake3: expected_blake3,
             });
+        }
+
+        // Strict directory inventory: reject any extra files, dotfiles,
+        // subdirectories, or symlinks inside the kit directory.
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let raw_name = entry.file_name();
+            let Some(name) = raw_name.to_str() else {
+                return Err(RustFacultyError::InvalidSpec(format!(
+                    "non-UTF-8 entry {:?} inside rust kit directory {}",
+                    raw_name,
+                    dir.display()
+                )));
+            };
+            let child_meta = fs::symlink_metadata(entry.path())?;
+            if !child_meta.file_type().is_file() {
+                return Err(RustFacultyError::InvalidSpec(format!(
+                    "unexpected non-file entry {:?} inside rust kit directory {}",
+                    name,
+                    dir.display()
+                )));
+            }
+            if name != RUST_KIT_MANIFEST_FILE && !declared_names.contains(name) {
+                return Err(RustFacultyError::InvalidSpec(format!(
+                    "unexpected extra file {:?} inside rust kit directory {}",
+                    name,
+                    dir.display()
+                )));
+            }
         }
 
         let kit = Self {
@@ -668,22 +719,23 @@ fn parse_hex32(text: &str, label: &str) -> Result<[u8; 32], RustFacultyError> {
 
 /// Load every host-owned Rust dependency kit under `kits_root`.
 ///
-/// Each non-hidden subdirectory under `kits_root` must be a valid kit directory
-/// (containing `kit.json` with `name` matching the directory name) targeting
-/// [`crate::HOST_TARGET`]. Any corrupted, wrong-target, or malformed kit fails
-/// loudly rather than being skipped silently.
+/// `kits_root` itself must be a real directory (not a symlink), and every entry
+/// inside `kits_root` must be a regular (non-symlink) subdirectory holding a
+/// valid kit directory targeting [`crate::HOST_TARGET`] with `name` matching
+/// the subdirectory name. Any symlink, dotfile, stray file, corrupted,
+/// wrong-target, or malformed kit fails loudly rather than being skipped.
 pub fn load_rust_dep_kits_dir(
     kits_root: &Path,
 ) -> Result<BTreeMap<String, RustDepKit>, RustFacultyError> {
-    let meta = fs::metadata(kits_root).map_err(|e| {
+    let meta = fs::symlink_metadata(kits_root).map_err(|e| {
         RustFacultyError::InvalidSpec(format!(
             "cannot read rust kits directory {}: {e}",
             kits_root.display()
         ))
     })?;
-    if !meta.is_dir() {
+    if !meta.file_type().is_dir() {
         return Err(RustFacultyError::InvalidSpec(format!(
-            "rust kits path {} is not a directory",
+            "rust kits path {} must be a real directory, not a symlink or file",
             kits_root.display()
         )));
     }
@@ -691,15 +743,24 @@ pub fn load_rust_dep_kits_dir(
     for entry in fs::read_dir(kits_root)? {
         let entry = entry?;
         let raw_name = entry.file_name();
-        let name = raw_name.to_string_lossy();
-        if name.starts_with('.') {
-            continue;
-        }
+        let Some(name) = raw_name.to_str() else {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "non-UTF-8 entry {:?} inside rust kits directory {}",
+                raw_name,
+                kits_root.display()
+            )));
+        };
         let path = entry.path();
         let child_meta = fs::symlink_metadata(&path)?;
-        if child_meta.file_type().is_dir() {
-            subdirs.push((name.into_owned(), path));
+        if !child_meta.file_type().is_dir() {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "unexpected non-directory entry {:?} inside rust kits directory {}",
+                name,
+                kits_root.display()
+            )));
         }
+        validate_kit_dir_name(name)?;
+        subdirs.push((name.to_owned(), path));
     }
     subdirs.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -719,6 +780,223 @@ pub fn load_rust_dep_kits_dir(
         }
     }
     Ok(kits)
+}
+
+/// Verify a host-owned `rust-kits/` directory using [`load_rust_dep_kits_dir`],
+/// additionally refusing an empty directory so verification cannot pass
+/// vacuously.
+pub fn verify_rust_dep_kits_dir(
+    kits_root: &Path,
+) -> Result<BTreeMap<String, RustDepKit>, RustFacultyError> {
+    let kits = load_rust_dep_kits_dir(kits_root)?;
+    if kits.is_empty() {
+        return Err(RustFacultyError::InvalidSpec(format!(
+            "rust kits directory {} contains no kits",
+            kits_root.display()
+        )));
+    }
+    Ok(kits)
+}
+
+/// Sign every `.dylib` inside every verified kit under `from_kits_dir` into a
+/// fresh destination `out_kits_dir` on macOS, refreshing each signed `.dylib`'s
+/// BLAKE3 digest and the kit's compiled `digest` while keeping `source_digest`
+/// untouched.
+///
+/// Every input file in `from_kits_dir` is strictly verified via
+/// [`verify_rust_dep_kits_dir`] before any code-signing tool runs. `out_kits_dir`
+/// must not already exist; callers discard `out_kits_dir` on error.
+pub fn sign_rust_dep_kits_dir(
+    from_kits_dir: &Path,
+    out_kits_dir: &Path,
+    identity: &str,
+    options_runtime: bool,
+    timestamp: bool,
+) -> Result<BTreeMap<String, (RustDepKit, usize)>, RustFacultyError> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            from_kits_dir,
+            out_kits_dir,
+            identity,
+            options_runtime,
+            timestamp,
+        );
+        Err(RustFacultyError::InvalidSpec(
+            "rust-kit sign is supported on macOS only".into(),
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if identity.is_empty()
+            || identity.contains('\0')
+            || identity.contains('\n')
+            || identity.contains('\r')
+        {
+            return Err(RustFacultyError::InvalidSpec(
+                "codesign identity must be non-empty and single-line".into(),
+            ));
+        }
+        let existing_kits = verify_rust_dep_kits_dir(from_kits_dir)?;
+        if fs::symlink_metadata(out_kits_dir).is_ok() {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "rust-kit sign destination {} must not already exist",
+                out_kits_dir.display()
+            )));
+        }
+        let canon_from = fs::canonicalize(from_kits_dir)?;
+        if let Some(parent) = out_kits_dir.parent()
+            && parent.exists()
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+            && (canon_parent == canon_from || canon_parent.starts_with(&canon_from))
+        {
+            return Err(RustFacultyError::InvalidSpec(format!(
+                "rust-kit sign destination {} must not be inside source {}",
+                out_kits_dir.display(),
+                from_kits_dir.display()
+            )));
+        }
+
+        fs::create_dir_all(out_kits_dir)?;
+        let result = (|| -> Result<BTreeMap<String, (RustDepKit, usize)>, RustFacultyError> {
+            let mut signed_kits = BTreeMap::new();
+            for (kit_name, existing) in &existing_kits {
+                let kit_out = out_kits_dir.join(kit_name);
+                fs::create_dir_all(&kit_out)?;
+
+                let mut updated_files = Vec::with_capacity(existing.files.len());
+                let mut signed_dylibs = 0usize;
+                for kf in &existing.files {
+                    let bytes = fs::read(&kf.path).map_err(|e| RustFacultyError::KitRead {
+                        file_name: kf.file_name.clone(),
+                        detail: e.to_string(),
+                    })?;
+                    if *blake3::hash(&bytes).as_bytes() != kf.blake3 {
+                        return Err(RustFacultyError::KitDigestMismatch {
+                            file_name: kf.file_name.clone(),
+                        });
+                    }
+                    let dest = kit_out.join(&kf.file_name);
+                    fs::write(&dest, &bytes)?;
+
+                    let new_blake3 = if kf.file_name.ends_with(".dylib") {
+                        let mut cmd = Command::new("/usr/bin/codesign");
+                        cmd.args(["--force", "--sign", identity]);
+                        if options_runtime {
+                            cmd.args(["--options", "runtime"]);
+                        }
+                        if timestamp {
+                            cmd.arg("--timestamp");
+                        } else {
+                            cmd.arg("--timestamp=none");
+                        }
+                        cmd.arg(&dest);
+                        let output = cmd.output().map_err(|e| {
+                            RustFacultyError::InvalidSpec(format!(
+                                "failed to run /usr/bin/codesign on {}: {e}",
+                                dest.display()
+                            ))
+                        })?;
+                        if !output.status.success() {
+                            return Err(RustFacultyError::InvalidSpec(format!(
+                                "codesign failed on {} ({}): {}",
+                                kf.file_name,
+                                output.status,
+                                String::from_utf8_lossy(&output.stderr).trim()
+                            )));
+                        }
+                        let verify = Command::new("/usr/bin/codesign")
+                            .args(["--verify", "--strict"])
+                            .arg(&dest)
+                            .output()
+                            .map_err(|e| {
+                                RustFacultyError::InvalidSpec(format!(
+                                    "failed to verify signature on {}: {e}",
+                                    dest.display()
+                                ))
+                            })?;
+                        if !verify.status.success() {
+                            return Err(RustFacultyError::InvalidSpec(format!(
+                                "codesign --verify failed on {} ({}): {}",
+                                kf.file_name,
+                                verify.status,
+                                String::from_utf8_lossy(&verify.stderr).trim()
+                            )));
+                        }
+                        signed_dylibs += 1;
+                        let signed_bytes = fs::read(&dest)?;
+                        *blake3::hash(&signed_bytes).as_bytes()
+                    } else {
+                        kf.blake3
+                    };
+
+                    updated_files.push(RustKitFile {
+                        file_name: kf.file_name.clone(),
+                        path: dest,
+                        blake3: new_blake3,
+                    });
+                }
+
+                let updated_kit = RustDepKit {
+                    source_digest: existing.source_digest,
+                    direct: existing.direct.clone(),
+                    files: updated_files,
+                };
+                let digest = updated_kit.digest()?;
+                let source_digest = updated_kit.source_digest()?;
+                let mut sorted: Vec<&RustKitFile> = updated_kit.files.iter().collect();
+                sorted.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+                let manifest_files = sorted
+                    .into_iter()
+                    .map(|kf| RustKitManifestFile {
+                        file_name: kf.file_name.clone(),
+                        blake3: hex::encode(kf.blake3),
+                    })
+                    .collect();
+                let manifest = RustKitManifest {
+                    schema_version: RUST_KIT_MANIFEST_SCHEMA_VERSION,
+                    name: kit_name.clone(),
+                    target: crate::HOST_TARGET.to_owned(),
+                    source_digest: hex::encode(source_digest),
+                    digest: hex::encode(digest),
+                    direct: updated_kit.direct.clone(),
+                    files: manifest_files,
+                };
+                let encoded = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+                    RustFacultyError::InvalidSpec(format!("serialize rust kit manifest: {e}"))
+                })?;
+                let tmp_manifest = kit_out.join(format!("{RUST_KIT_MANIFEST_FILE}.tmp"));
+                fs::write(&tmp_manifest, &encoded)?;
+                fs::rename(&tmp_manifest, kit_out.join(RUST_KIT_MANIFEST_FILE))?;
+
+                let (reloaded_name, reloaded) = RustDepKit::load_from_dir(&kit_out)?;
+                if reloaded_name != *kit_name {
+                    return Err(RustFacultyError::InvalidSpec(format!(
+                        "reloaded rust kit name mismatch: expected {kit_name:?}, got {reloaded_name:?}"
+                    )));
+                }
+                if reloaded.source_digest != existing.source_digest {
+                    return Err(RustFacultyError::InvalidSpec(format!(
+                        "rust-kit sign unexpectedly changed source_digest for {kit_name:?}"
+                    )));
+                }
+                signed_kits.insert(kit_name.clone(), (reloaded, signed_dylibs));
+            }
+            let verified = verify_rust_dep_kits_dir(out_kits_dir)?;
+            if verified.len() != signed_kits.len() {
+                return Err(RustFacultyError::InvalidSpec(format!(
+                    "rust-kit sign verification count mismatch: expected {}, got {}",
+                    signed_kits.len(),
+                    verified.len()
+                )));
+            }
+            Ok(signed_kits)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(out_kits_dir);
+        }
+        result
+    }
 }
 
 /// Locate a release-bundled `rust-kits/` directory adjacent to `exe`, checking:
@@ -785,12 +1063,17 @@ pub fn stage_rust_guest_kit(
 
 const RUST_KIT_HELP: &str = "Usage:
   erlkonig rust-kit stage --guests-dir ABSOLUTE_PATH --out-dir ABSOLUTE_PATH [--target-dir ABSOLUTE_PATH]
+  erlkonig rust-kit sign --from ABSOLUTE_PATH --out-dir ABSOLUTE_PATH --identity IDENTITY [--options-runtime] [--timestamp | --timestamp=none]
+  erlkonig rust-kit verify --dir ABSOLUTE_PATH
 
-Build this release's default Rust guest dependency kit (`erlkonig-guest`) from
-its own `guests/` workspace and stage a self-contained, BLAKE3-verified kit
-directory under `<out-dir>/erlkonig-guest/`. Place `rust-kits/` beside the
-`erlkonig` binary (or inside `Contents/Resources/rust-kits/` on macOS), or pass
-`--rust-kits-dir` to `erlkonig serve`.";
+Manage this release's host-owned Rust guest dependency kits:
+- `stage`: build `erlkonig-guest` from `guests/` and stage a BLAKE3-verified kit
+  directory under `<out-dir>/erlkonig-guest/`.
+- `sign` (macOS): strictly verify every kit in `--from`, sign every `.dylib`
+  into fresh `--out-dir` with `/usr/bin/codesign`, refresh `.dylib` BLAKE3 and
+  compiled `digest` (preserving `source_digest`), and reload.
+- `verify`: strictly load and verify every kit under `--dir` through
+  `RustDepKit::load_from_dir` and print the verified JSON receipt.";
 
 /// Host-side CLI entrypoint for `erlkonig rust-kit ...`.
 pub fn run_rust_kit_command(
@@ -809,62 +1092,195 @@ pub fn run_rust_kit_command(
     let sub = raw[0]
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("rust-kit subcommand must be UTF-8"))?;
-    if sub != "stage" {
-        anyhow::bail!("unknown rust-kit subcommand {sub:?}; use `erlkonig rust-kit --help`");
+    match sub {
+        "stage" => {
+            let mut iter = raw.into_iter().skip(1);
+            let mut guests_dir: Option<PathBuf> = None;
+            let mut out_dir: Option<PathBuf> = None;
+            let mut target_dir: Option<PathBuf> = None;
+            while let Some(arg) = iter.next() {
+                let flag = arg
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("rust-kit option must be UTF-8"))?;
+                if flag == "-h" || flag == "--help" {
+                    println!("{RUST_KIT_HELP}");
+                    return Ok(());
+                }
+                let value = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("option {flag} requires a value"))?;
+                let path = PathBuf::from(value);
+                if !path.is_absolute() {
+                    anyhow::bail!("{flag} must be an absolute path");
+                }
+                match flag {
+                    "--guests-dir" => {
+                        if guests_dir.replace(path).is_some() {
+                            anyhow::bail!("duplicate option --guests-dir");
+                        }
+                    }
+                    "--out-dir" => {
+                        if out_dir.replace(path).is_some() {
+                            anyhow::bail!("duplicate option --out-dir");
+                        }
+                    }
+                    "--target-dir" => {
+                        if target_dir.replace(path).is_some() {
+                            anyhow::bail!("duplicate option --target-dir");
+                        }
+                    }
+                    _ => anyhow::bail!("unknown option {flag}; use `erlkonig rust-kit --help`"),
+                }
+            }
+            let guests_dir = guests_dir
+                .ok_or_else(|| anyhow::anyhow!("rust-kit stage requires --guests-dir"))?;
+            let out_dir =
+                out_dir.ok_or_else(|| anyhow::anyhow!("rust-kit stage requires --out-dir"))?;
+            let target_dir = target_dir.unwrap_or_else(|| guests_dir.join("target"));
+            let kit = stage_rust_guest_kit(&guests_dir, &target_dir, &out_dir)?;
+            let receipt = serde_json::json!({
+                "name": DEFAULT_RUST_GUEST_KIT_NAME,
+                "target": crate::HOST_TARGET,
+                "source_digest": hex::encode(kit.source_digest()?),
+                "digest": hex::encode(kit.digest()?),
+                "file_count": kit.files.len(),
+                "dir": out_dir.join(DEFAULT_RUST_GUEST_KIT_NAME).display().to_string(),
+            });
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            Ok(())
+        }
+        "sign" => {
+            let mut iter = raw.into_iter().skip(1);
+            let mut from_dir: Option<PathBuf> = None;
+            let mut out_dir: Option<PathBuf> = None;
+            let mut identity: Option<String> = None;
+            let mut options_runtime = false;
+            let mut timestamp: Option<bool> = None;
+            while let Some(arg) = iter.next() {
+                let flag = arg
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("rust-kit option must be UTF-8"))?;
+                match flag {
+                    "-h" | "--help" => {
+                        println!("{RUST_KIT_HELP}");
+                        return Ok(());
+                    }
+                    "--options-runtime" => {
+                        options_runtime = true;
+                    }
+                    "--timestamp" => {
+                        if timestamp.replace(true).is_some() {
+                            anyhow::bail!("duplicate timestamp option");
+                        }
+                    }
+                    "--timestamp=none" => {
+                        if timestamp.replace(false).is_some() {
+                            anyhow::bail!("duplicate timestamp option");
+                        }
+                    }
+                    "--from" | "--out-dir" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("option {flag} requires a value"))?;
+                        let path = PathBuf::from(value);
+                        if !path.is_absolute() {
+                            anyhow::bail!("{flag} must be an absolute path");
+                        }
+                        if flag == "--from" {
+                            if from_dir.replace(path).is_some() {
+                                anyhow::bail!("duplicate option --from");
+                            }
+                        } else if out_dir.replace(path).is_some() {
+                            anyhow::bail!("duplicate option --out-dir");
+                        }
+                    }
+                    "--identity" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("option --identity requires a value"))?;
+                        let text = value
+                            .into_string()
+                            .map_err(|_| anyhow::anyhow!("--identity must be UTF-8"))?;
+                        if identity.replace(text).is_some() {
+                            anyhow::bail!("duplicate option --identity");
+                        }
+                    }
+                    _ => anyhow::bail!("unknown option {flag}; use `erlkonig rust-kit --help`"),
+                }
+            }
+            let from_dir =
+                from_dir.ok_or_else(|| anyhow::anyhow!("rust-kit sign requires --from"))?;
+            let out_dir =
+                out_dir.ok_or_else(|| anyhow::anyhow!("rust-kit sign requires --out-dir"))?;
+            let identity =
+                identity.ok_or_else(|| anyhow::anyhow!("rust-kit sign requires --identity"))?;
+            let timestamp = timestamp.unwrap_or(identity != "-");
+            let signed =
+                sign_rust_dep_kits_dir(&from_dir, &out_dir, &identity, options_runtime, timestamp)?;
+            let mut kits_json = Vec::with_capacity(signed.len());
+            for (name, (kit, signed_dylibs)) in &signed {
+                kits_json.push(serde_json::json!({
+                    "name": name,
+                    "target": crate::HOST_TARGET,
+                    "source_digest": hex::encode(kit.source_digest()?),
+                    "digest": hex::encode(kit.digest()?),
+                    "file_count": kit.files.len(),
+                    "signed_dylibs": signed_dylibs,
+                    "dir": out_dir.join(name).display().to_string(),
+                }));
+            }
+            let receipt = serde_json::json!({ "kits": kits_json });
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            Ok(())
+        }
+        "verify" => {
+            let mut iter = raw.into_iter().skip(1);
+            let mut dir: Option<PathBuf> = None;
+            while let Some(arg) = iter.next() {
+                let flag = arg
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("rust-kit option must be UTF-8"))?;
+                if flag == "-h" || flag == "--help" {
+                    println!("{RUST_KIT_HELP}");
+                    return Ok(());
+                }
+                match flag {
+                    "--dir" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| anyhow::anyhow!("option --dir requires a value"))?;
+                        let path = PathBuf::from(value);
+                        if !path.is_absolute() {
+                            anyhow::bail!("--dir must be an absolute path");
+                        }
+                        if dir.replace(path).is_some() {
+                            anyhow::bail!("duplicate option --dir");
+                        }
+                    }
+                    _ => anyhow::bail!("unknown option {flag}; use `erlkonig rust-kit --help`"),
+                }
+            }
+            let dir = dir.ok_or_else(|| anyhow::anyhow!("rust-kit verify requires --dir"))?;
+            let kits = verify_rust_dep_kits_dir(&dir)?;
+            let mut kits_json = Vec::with_capacity(kits.len());
+            for (name, kit) in &kits {
+                kits_json.push(serde_json::json!({
+                    "name": name,
+                    "target": crate::HOST_TARGET,
+                    "source_digest": hex::encode(kit.source_digest()?),
+                    "digest": hex::encode(kit.digest()?),
+                    "file_count": kit.files.len(),
+                    "dir": dir.join(name).display().to_string(),
+                }));
+            }
+            let receipt = serde_json::json!({ "kits": kits_json });
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            Ok(())
+        }
+        other => {
+            anyhow::bail!("unknown rust-kit subcommand {other:?}; use `erlkonig rust-kit --help`")
+        }
     }
-    let mut iter = raw.into_iter().skip(1);
-    let mut guests_dir: Option<PathBuf> = None;
-    let mut out_dir: Option<PathBuf> = None;
-    let mut target_dir: Option<PathBuf> = None;
-    while let Some(arg) = iter.next() {
-        let flag = arg
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("rust-kit option must be UTF-8"))?;
-        if flag == "-h" || flag == "--help" {
-            println!("{RUST_KIT_HELP}");
-            return Ok(());
-        }
-        let value = iter
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("option {flag} requires a value"))?;
-        let path = PathBuf::from(value);
-        if !path.is_absolute() {
-            anyhow::bail!("{flag} must be an absolute path");
-        }
-        match flag {
-            "--guests-dir" => {
-                if guests_dir.replace(path).is_some() {
-                    anyhow::bail!("duplicate option --guests-dir");
-                }
-            }
-            "--out-dir" => {
-                if out_dir.replace(path).is_some() {
-                    anyhow::bail!("duplicate option --out-dir");
-                }
-            }
-            "--target-dir" => {
-                if target_dir.replace(path).is_some() {
-                    anyhow::bail!("duplicate option --target-dir");
-                }
-            }
-            _ => anyhow::bail!("unknown option {flag}; use `erlkonig rust-kit --help`"),
-        }
-    }
-    let guests_dir =
-        guests_dir.ok_or_else(|| anyhow::anyhow!("rust-kit stage requires --guests-dir"))?;
-    let out_dir = out_dir.ok_or_else(|| anyhow::anyhow!("rust-kit stage requires --out-dir"))?;
-    let target_dir = target_dir.unwrap_or_else(|| guests_dir.join("target"));
-    let kit = stage_rust_guest_kit(&guests_dir, &target_dir, &out_dir)?;
-    let receipt = serde_json::json!({
-        "name": DEFAULT_RUST_GUEST_KIT_NAME,
-        "target": crate::HOST_TARGET,
-        "source_digest": hex::encode(kit.source_digest()?),
-        "digest": hex::encode(kit.digest()?),
-        "file_count": kit.files.len(),
-        "dir": out_dir.join(DEFAULT_RUST_GUEST_KIT_NAME).display().to_string(),
-    });
-    println!("{}", serde_json::to_string_pretty(&receipt)?);
-    Ok(())
 }
 
 /// Remove ambient Cargo/Rust build-flag environment variables so two hosts
@@ -3433,6 +3849,188 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
         assert_eq!(
             discover_bundled_rust_kits_dir_from(&tmp.path().join("no-kits/bin/erlkonig")),
             None
+        );
+
+        // Strict inventory checks: empty kits root, extra files, dotfiles, stray
+        // root files, and symlinked root directories are all refused loudly.
+        let empty_root = tmp.path().join("empty-root");
+        fs::create_dir_all(&empty_root).unwrap();
+        let err = verify_rust_dep_kits_dir(&empty_root).unwrap_err();
+        assert!(err.to_string().contains("contains no kits"), "{err}");
+
+        let extra_file_root = tmp.path().join("extra-file-root");
+        kit.save_to_dir(
+            &extra_file_root.join("sample-kit"),
+            "sample-kit",
+            crate::HOST_TARGET,
+        )
+        .unwrap();
+        fs::write(extra_file_root.join("sample-kit/stray.txt"), b"stray").unwrap();
+        let err = verify_rust_dep_kits_dir(&extra_file_root).unwrap_err();
+        assert!(err.to_string().contains("unexpected extra file"), "{err}");
+        fs::remove_file(extra_file_root.join("sample-kit/stray.txt")).unwrap();
+        fs::write(extra_file_root.join("sample-kit/.hidden"), b"dot").unwrap();
+        let err = verify_rust_dep_kits_dir(&extra_file_root).unwrap_err();
+        assert!(err.to_string().contains("unexpected extra file"), "{err}");
+        fs::remove_file(extra_file_root.join("sample-kit/.hidden")).unwrap();
+        fs::write(extra_file_root.join(".DS_Store"), b"junk").unwrap();
+        let err = verify_rust_dep_kits_dir(&extra_file_root).unwrap_err();
+        assert!(
+            err.to_string().contains("unexpected non-directory entry"),
+            "{err}"
+        );
+        fs::remove_file(extra_file_root.join(".DS_Store")).unwrap();
+        assert_eq!(verify_rust_dep_kits_dir(&extra_file_root).unwrap().len(), 1);
+
+        #[cfg(unix)]
+        {
+            let symlink_root = tmp.path().join("symlink-root");
+            std::os::unix::fs::symlink(&extra_file_root, &symlink_root).unwrap();
+            let err = verify_rust_dep_kits_dir(&symlink_root).unwrap_err();
+            assert!(
+                err.to_string().contains("must be a real directory"),
+                "{err}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_rust_kit_sign_refreshes_dylib_digests_keeps_source_digest_and_compiles_proc_macro_guest()
+     {
+        let tc = RustToolchain::discover_for_host().expect("Rust toolchain for host");
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let guests_dir = manifest_dir.join("../../guests");
+        let kit_target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+            .map_or_else(|| guests_dir.join("target"), PathBuf::from)
+            .join("macos-sign-kit");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let unsigned_root = tmp.path().join("unsigned-kits");
+        let signed_root = tmp.path().join("signed-kits");
+
+        let unsigned_kit = stage_rust_guest_kit(&guests_dir, &kit_target, &unsigned_root)
+            .expect("stage unsigned default guest kit");
+        let pre_source = unsigned_kit.source_digest().unwrap();
+        let pre_digest = unsigned_kit.digest().unwrap();
+
+        // Sign every proc-macro .dylib with ad-hoc + hardened runtime into a fresh dir.
+        let signed_map = sign_rust_dep_kits_dir(&unsigned_root, &signed_root, "-", true, false)
+            .expect("sign rust kit into fresh destination");
+        let (signed_kit, signed_dylibs) = signed_map
+            .get(DEFAULT_RUST_GUEST_KIT_NAME)
+            .expect("default kit present after signing");
+        assert!(
+            *signed_dylibs >= 1,
+            "expected at least one proc-macro .dylib to be signed"
+        );
+        assert_eq!(
+            signed_kit.source_digest().unwrap(),
+            pre_source,
+            "signing must preserve target-independent source_digest"
+        );
+        assert_ne!(
+            signed_kit.digest().unwrap(),
+            pre_digest,
+            "signing .dylibs must refresh compiled kit digest"
+        );
+
+        // Every staged .dylib passes `codesign --verify --strict`.
+        let mut first_dylib = None;
+        for kf in &signed_kit.files {
+            if kf.file_name.ends_with(".dylib") {
+                if first_dylib.is_none() {
+                    first_dylib = Some(kf.path.clone());
+                }
+                let status = Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--strict"])
+                    .arg(&kf.path)
+                    .status()
+                    .unwrap();
+                assert!(
+                    status.success(),
+                    "codesign --verify failed for {:?}",
+                    kf.path
+                );
+            }
+        }
+        let first_dylib = first_dylib.expect("signed kit has at least one .dylib");
+
+        // Real `rustc` compile check: compile a guest invoking `triblespace`
+        // proc-macros (`id_hex!`, `entity!`, `find!`, `pattern!`) against the
+        // signed kit, proving macOS `rustc` loads the signed proc-macro .dylibs.
+        let guest_src = r#"
+use triblespace::core::metadata;
+use triblespace::macros::{entity, find, id_hex, pattern};
+use triblespace::prelude::{ExclusiveId, Fragment, Id};
+
+erlkonig_guest::export_faculty! {
+    "erlkonig_signed_macro_probe" => probe,
+}
+
+fn probe(_host: &erlkonig_guest::Host) -> Result<String, String> {
+    let tag: Id = id_hex!("11111111111111111111111111111111");
+    let ent: Id = id_hex!("22222222222222222222222222222222");
+    let frag: Fragment = entity! { ExclusiveId::force_ref(&ent) @ metadata::tag: &tag };
+    let count = find!(x: Id, pattern!(frag.facts(), [{ ?x @ metadata::tag: tag }])).count();
+    Ok(format!("macro-ok:{count}"))
+}
+"#
+        .to_owned();
+        let h_src =
+            Inline::<Handle<UTF8String>>::new(*blake3::hash(guest_src.as_bytes()).as_bytes());
+        let spec = RustBuildSpec {
+            crate_root: "lib.rs",
+            files: vec![RustSourceFile {
+                path: "lib.rs",
+                blob_handle: h_src,
+            }],
+            exports: vec![FacultyExportSpec::host_bytes("erlkonig_signed_macro_probe")],
+            kit: Some(signed_kit),
+        };
+        let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+        let compile_dir = tempfile::tempdir().unwrap();
+        let compiled = compile_verified_sources(
+            &tc,
+            inputs,
+            &spec,
+            &[("lib.rs", guest_src)],
+            compile_dir.path(),
+        )
+        .expect("compile proc-macro guest against signed macOS RustDepKit");
+        let loaded = crate::faculty_artifact::LoadedFaculty::load_verified_bytes(
+            inputs,
+            compiled.artifact_resource,
+            &compiled.bytes,
+        )
+        .unwrap();
+        let out = loaded
+            .call_host("erlkonig_signed_macro_probe", &[], |_, _| {
+                Err("unused".into())
+            })
+            .unwrap();
+        assert_eq!(out, b"macro-ok:1");
+
+        // Negative control: re-signing one .dylib after `rust-kit sign` (without
+        // refreshing `kit.json`) must fail `verify_rust_dep_kits_dir` with
+        // `KitDigestMismatch`.
+        let status = Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--timestamp=none",
+                "--identifier",
+                "ai.erlkonig.test.post-sign-tamper",
+            ])
+            .arg(&first_dylib)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = verify_rust_dep_kits_dir(&signed_root).unwrap_err();
+        assert!(
+            matches!(err, RustFacultyError::KitDigestMismatch { .. }),
+            "expected KitDigestMismatch after post-sign dylib mutation, got: {err}"
         );
     }
 }
