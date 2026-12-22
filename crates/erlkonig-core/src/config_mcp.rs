@@ -433,6 +433,15 @@ pub(crate) fn workspace_history(view: &ConfigView, legacy: CollectionHandle) -> 
     Ok(result)
 }
 
+fn media_worker_state_label(state: &faculties::discord::live::MediaWorkerState) -> &'static str {
+    match state {
+        faculties::discord::live::MediaWorkerState::Disabled => "disabled",
+        faculties::discord::live::MediaWorkerState::Loading => "loading",
+        faculties::discord::live::MediaWorkerState::Ready { .. } => "ready",
+        faculties::discord::live::MediaWorkerState::Failed { .. } => "failed",
+    }
+}
+
 fn settings_json(value: &NodeSettings) -> Value {
     let urls = |relays: Vec<_>| relays.iter().map(ToString::to_string).collect::<Vec<_>>();
     json!({"mcp_port":value.mcp_port,
@@ -579,6 +588,8 @@ impl ConfigMcp {
                         "discord_live_running":status.discord_live_running,
                         "discord_live_failed":status.discord_live_problem.is_some(),
                         "discord_live_restarts":status.discord_live_restarts,
+                        "discord_speech_state":media_worker_state_label(&status.discord_media.speech),
+                        "discord_hearing_state":media_worker_state_label(&status.discord_media.hearing),
                         "cleanup_failures":status.node.cleanup_failures,
                         "retry_pending":status.node.retry_pending,
                         "retry_available":status.config_problem.is_none()

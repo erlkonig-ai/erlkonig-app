@@ -4066,3 +4066,30 @@ fn config_set_settings_sets_preserves_and_clears_mesh_seeds() {
         .unwrap();
     assert_eq!(cleared["settings"]["mesh_seeds"], json!([]));
 }
+
+#[test]
+fn runtime_inspection_exposes_redacted_discord_media_states_without_error_details() {
+    use faculties::discord::live::MediaWorkerState;
+    let f = Fixture::new();
+    {
+        let mut status = f.config.services.status.lock().unwrap();
+        status.discord_live_running = true;
+        status.discord_live_problem = None;
+        status.discord_media.speech = MediaWorkerState::Ready {
+            detail: Some("loaded".to_owned()),
+        };
+        status.discord_media.hearing = MediaWorkerState::Failed {
+            error: "/private/secret/path CUDA_ERROR_OUT_OF_MEMORY".to_owned(),
+        };
+    }
+    let inspected = f.inspect();
+    assert_eq!(inspected["runtime"]["discord_live_running"], json!(true));
+    assert_eq!(inspected["runtime"]["discord_live_failed"], json!(false));
+    assert_eq!(inspected["runtime"]["discord_speech_state"], json!("ready"));
+    assert_eq!(inspected["runtime"]["discord_hearing_state"], json!("failed"));
+    let rendered = inspected.to_string();
+    assert!(
+        !rendered.contains("/private/secret/path") && !rendered.contains("CUDA_ERROR_OUT_OF_MEMORY"),
+        "raw media error details must stay redacted from config_inspect: {rendered}"
+    );
+}
