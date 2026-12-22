@@ -282,13 +282,18 @@ impl ResidentSessions for Sessions {
             .native()
             .context("missing admitted workspace")?
             .clone();
-        let admitted = startup::prepare(self.mini.options.clone(), prepared, native.catalog())?;
+        let limit = self.mini.provision.initial_token_price_limit.get();
+        let admitted = startup::prepare_within(
+            self.mini.options.clone(),
+            prepared,
+            native.catalog(),
+            Some(limit),
+        )?;
         ensure!(
             admitted.model_spec() == self.mini.spec,
             "prepared release differs from the declared model"
         );
         let (prompt, floor) = admitted.initial_token_counts();
-        let limit = self.mini.provision.initial_token_price_limit.get();
         check_initial_token_price(prompt, floor, limit)?;
         eprintln!("Mini initial tokens: prompt={prompt} floor={floor} limit={limit}");
         let sessions = self.owner(&stop)?;
