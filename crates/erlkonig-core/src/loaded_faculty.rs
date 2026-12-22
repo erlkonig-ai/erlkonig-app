@@ -2313,4 +2313,6 @@ mod rust_decisions_tests;
 #[cfg(test)]
 mod rust_goals_tests;
 #[cfg(test)]
+mod rust_message_tests;
+#[cfg(test)]
 mod tests;

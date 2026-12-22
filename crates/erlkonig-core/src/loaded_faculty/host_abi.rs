@@ -68,6 +68,7 @@ pub const OP_ROLE_COLLECTION: u32 = 18;
 pub const OP_ARG_KEYS_PATH: u32 = 19;
 pub const OP_ARG_GET_PATH: u32 = 20;
 pub const OP_REQUIRE_COMPLETE: u32 = 21;
+pub const OP_TRY_GET_BLOB: u32 = 22;
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
@@ -150,6 +151,18 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
 
         Ok(FrozenHostInvocation { snapshot, roles })
     })
+}
+
+fn is_missing_blob(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if error.is::<triblespace::core::repo::MissingBlob>() {
+            return true;
+        }
+        match error.source() {
+            Some(next) => error = next,
+            None => return false,
+        }
+    }
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> Result<usize, String> {
@@ -846,6 +859,38 @@ pub(super) fn invoke_host_bytes(
                     .to_string());
                 }
                 Ok(Vec::new())
+            }
+            OP_TRY_GET_BLOB => {
+                if req.len() != 32 {
+                    return Err("OP_TRY_GET_BLOB requires 32-byte handle".into());
+                }
+                let raw: [u8; 32] = req.try_into().unwrap();
+                let handle = Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(raw);
+                if !staged_fragment.blobs().is_empty() {
+                    let staged = staged_fragment.blobs_mut().snapshot().unwrap();
+                    if let Ok(bytes) = BlobStoreGet::get::<Bytes, _>(&staged, handle) {
+                        let mut out = Vec::with_capacity(1 + bytes.len());
+                        out.push(1u8);
+                        out.extend_from_slice(&bytes);
+                        return Ok(out);
+                    }
+                }
+                if !projected_blobs.contains(&raw) {
+                    return Err(format!(
+                        "blob {} was not projected from any admitted role view",
+                        hex::encode(raw)
+                    ));
+                }
+                match BlobStoreGet::get::<Bytes, _>(&frozen.snapshot, handle) {
+                    Ok(bytes) => {
+                        let mut out = Vec::with_capacity(1 + bytes.len());
+                        out.push(1u8);
+                        out.extend_from_slice(&bytes);
+                        Ok(out)
+                    }
+                    Err(error) if is_missing_blob(&error) => Ok(vec![0u8]),
+                    Err(error) => Err(format!("read blob {}: {error:?}", hex::encode(raw))),
+                }
             }
             other => Err(format!("unknown ABI v2 host op {other}")),
         });

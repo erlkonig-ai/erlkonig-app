@@ -65,6 +65,7 @@ const OP_EMIT_NOTE: u32 = 15;
 const OP_PATTERN_SATISFIED: u32 = 16;
 const OP_ARG_KEYS: u32 = 17;
 const OP_REQUIRE_COMPLETE: u32 = 21;
+const OP_TRY_GET_BLOB: u32 = 22;
 
 /// One call's host. Valid until the guest entry point that received it returns.
 pub struct Host {
@@ -790,6 +791,33 @@ impl<'h> Constraint<'h> for HostCurrent<'h> {
 #[derive(Clone, Copy)]
 pub struct HostTexts<'h> {
     host: &'h Host,
+}
+
+impl HostTexts<'_> {
+    /// Read raw bytes for one projected blob handle if resident, returning
+    /// `Ok(None)` when the host confirms the blob is absent without poisoning
+    /// this invocation. Present empty blobs return `Ok(Some(Bytes::empty()))`.
+    /// Unprojected handles and storage faults still fail the invocation.
+    pub fn try_get_raw(
+        &self,
+        raw: RawInline,
+    ) -> Result<Option<Bytes>, HostBlobError<std::convert::Infallible>> {
+        let response = self
+            .host
+            .call(OP_TRY_GET_BLOB, &raw)
+            .ok_or(HostBlobError::Host)?;
+        match response.split_first() {
+            Some((&0, &[])) => Ok(None),
+            Some((&1, rest)) => Ok(Some(Bytes::from_source(rest.to_vec()))),
+            _ => {
+                self.host.fail(format!(
+                    "host operation {OP_TRY_GET_BLOB} answered {} bytes this guest cannot read",
+                    response.len()
+                ));
+                Err(HostBlobError::Host)
+            }
+        }
+    }
 }
 
 /// Why a blob could not be read.

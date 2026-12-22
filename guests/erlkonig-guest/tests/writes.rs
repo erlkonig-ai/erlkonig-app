@@ -19,6 +19,7 @@ struct WriteHost {
     allowed_roles: BTreeSet<Id>,
     allowed_write_roles: BTreeSet<Id>,
     incomplete_roles: BTreeSet<Id>,
+    try_blobs: BTreeMap<[u8; 32], Option<Vec<u8>>>,
     now_tai: [u8; 32],
     args: BTreeMap<String, Vec<u8>>,
     staged_role: RefCell<Option<Id>>,
@@ -39,6 +40,7 @@ impl WriteHost {
             allowed_roles,
             allowed_write_roles,
             incomplete_roles: BTreeSet::new(),
+            try_blobs: BTreeMap::new(),
             now_tai: [0x80; 32],
             args: BTreeMap::new(),
             staged_role: RefCell::new(None),
@@ -110,6 +112,19 @@ impl WriteHost {
                 *self.staged.borrow_mut() += Fragment::rooted(entity, facts);
                 *self.staged_role.borrow_mut() = Some(role);
                 Ok(Vec::new())
+            }
+            22 => {
+                let raw: [u8; 32] = req.try_into().map_err(|_| "bad handle len".to_owned())?;
+                match self.try_blobs.get(&raw) {
+                    None => Err("blob was not projected".to_owned()),
+                    Some(None) => Ok(vec![0u8]),
+                    Some(Some(bytes)) => {
+                        let mut out = Vec::with_capacity(1 + bytes.len());
+                        out.push(1u8);
+                        out.extend_from_slice(bytes);
+                        Ok(out)
+                    }
+                }
             }
             11 => Ok(self.now_tai.to_vec()),
             12 => {
@@ -345,6 +360,40 @@ fn require_complete_passes_complete_role_and_refuses_incomplete_or_undeclared() 
     });
     match outcome {
         Outcome::Error(msg) => assert!(msg.contains("not admitted"), "{msg}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+}
+
+#[test]
+fn try_get_raw_distinguishes_absent_empty_present_and_unprojected() {
+    let role = genid().id;
+    let missing_h = [0x11u8; 32];
+    let empty_h = [0x22u8; 32];
+    let present_h = [0x33u8; 32];
+    let unprojected_h = [0x44u8; 32];
+
+    let mut host = WriteHost::new(role, false);
+    host.try_blobs.insert(missing_h, None);
+    host.try_blobs.insert(empty_h, Some(Vec::new()));
+    host.try_blobs.insert(present_h, Some(b"hello".to_vec()));
+
+    let outcome = host.run(|h| {
+        let texts = h.texts();
+        assert!(texts.try_get_raw(missing_h).unwrap().is_none());
+        let empty = texts.try_get_raw(empty_h).unwrap().expect("empty is present");
+        assert!(empty.is_empty());
+        let present = texts.try_get_raw(present_h).unwrap().expect("present");
+        assert_eq!(present.as_ref(), b"hello");
+        Ok("ok".to_owned())
+    });
+    assert_eq!(outcome, Outcome::Text("ok".to_owned()));
+
+    let outcome = host.run(|h| {
+        let _ = h.texts().try_get_raw(unprojected_h);
+        Ok("unreachable".to_owned())
+    });
+    match outcome {
+        Outcome::Error(msg) => assert!(msg.contains("was not projected"), "{msg}"),
         other => panic!("expected Error, got {other:?}"),
     }
 }

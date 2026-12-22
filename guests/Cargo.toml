@@ -3,7 +3,7 @@
 # from the thread that entered it.
 [workspace]
 resolver = "3"
-members = ["erlkonig-guest", "goals", "decisions"]
+members = ["erlkonig-guest", "goals", "decisions", "message"]
 
 [workspace.package]
 version = "0.1.2"
