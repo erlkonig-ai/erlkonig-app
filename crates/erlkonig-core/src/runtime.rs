@@ -63,7 +63,7 @@ pub fn run_alarm_command(args: &[std::ffi::OsString]) -> Result<()> {
     faculties::alarm::cli::run_from(args.iter().cloned())
 }
 mod body_host;
-pub use body_host::run_body_command;
+pub use body_host::{run_body_command, run_body_command_with_env};
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
 mod wemm_upkeep;

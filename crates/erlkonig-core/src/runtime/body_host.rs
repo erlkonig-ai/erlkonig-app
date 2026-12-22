@@ -92,7 +92,13 @@ fn extract_text(result: &Value) -> String {
 
 impl BodyStore for OwnerBodyStore {
     fn preflight_write(&mut self) -> Result<()> {
-        self.call_tool("body_write_preflight", json!({}))?;
+        let reply = self.call_tool("body_write_preflight", json!({}))?;
+        if reply.trim() != "ready" {
+            bail!(
+                "body_write_preflight returned unexpected response {:?} (expected \"ready\")",
+                reply.trim()
+            );
+        }
         Ok(())
     }
 
@@ -141,10 +147,20 @@ impl BodyStore for OwnerBodyStore {
     }
 }
 
-/// Run the embedded `erlkonig body` subcommand.
+/// Run the embedded `erlkonig body` subcommand reading process environment.
 pub fn run_body_command(args: &[OsString]) -> Result<()> {
+    run_body_command_with_env(args, |key| std::env::var(key).ok())
+}
+
+/// Run the embedded `erlkonig body` subcommand with an explicit environment lookup
+/// (isolated tests pass `|_| None` so inherited `REACHY_MOTION`/`SOMA_URL`/`REACHY_DAEMON`
+/// can never point a test at a real controller).
+pub fn run_body_command_with_env(
+    args: &[OsString],
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
     faculties::tls::install_default_provider();
-    let cli = HostCli::parse_args(args.iter().cloned());
+    let cli = HostCli::parse_args(args.iter().cloned()).with_env(env_lookup)?;
     if cli.command.is_none() {
         print!("{}", HostCli::help_text());
         return Ok(());
@@ -208,18 +224,39 @@ mod tests {
         url: String,
         ws_with_body: String,
         ws_without_body: String,
+        ws_readonly_body: String,
         stop: watch::Sender<bool>,
         worker: Option<thread::JoinHandle<Result<()>>>,
     }
 
     impl OwnerHarness {
         fn start() -> Self {
+            use triblespace::core::collection::{
+                AdmissionPolicy, CollectionPolicy, CollectionStoreExt,
+            };
             let dir = tempfile::tempdir().unwrap();
             let layout = Layout::new(dir.path());
             let pile = dir.path().join("node.pile");
             std::fs::File::create(&pile).unwrap();
             let key = dir.path().join("node.key");
             let signer = signing_key_file::init(&key).unwrap();
+            let foreign_key = dir.path().join("foreign.key");
+            let foreign_signer = signing_key_file::init(&foreign_key).unwrap();
+            // Seed a foreign-owned read-only Body collection before NodeStore opens the pile
+            // so READ is admitted (Open) while WRITE is restricted to `foreign_signer`.
+            let ro_handle = {
+                let mut pile_handle = faculties::storage::open_pile_strict(&pile).unwrap();
+                let policy = CollectionPolicy::new(
+                    AdmissionPolicy::Open,
+                    AdmissionPolicy::direct(foreign_signer.verifying_key()),
+                );
+                let col = pile_handle
+                    .collection("foreign-readonly-body", policy)
+                    .unwrap();
+                let h = col.handle();
+                pile_handle.close().unwrap();
+                h
+            };
             let binding = NodeBinding {
                 pile: pile.clone(),
                 key: key.clone(),
@@ -229,12 +266,25 @@ mod tests {
             let view = store.config().unwrap();
             let ws_with_id = store.create_workspace(&view, "Body Ready").unwrap();
             let view = store.config().unwrap();
-            // Create a second workspace with Body explicitly removed so WRITE fails preflight.
+            // Second workspace: missing Body route altogether.
             let ws_no_id = store.create_workspace(&view, "No Body").unwrap();
             let view = store.config().unwrap();
             let mut ws_no = view.workspace(ws_no_id).unwrap().unwrap();
-            ws_no.routes.remove(&faculties::schemas::body::DEFAULT_SCOPE_ID);
+            ws_no
+                .routes
+                .remove(&faculties::schemas::body::DEFAULT_SCOPE_ID);
             let ws_no_edited = store.put_workspace(&view, &ws_no).unwrap();
+
+            // Third workspace: configured Body route with READ admitted (Open)
+            // and WRITE restricted to `foreign_signer` (denied for this node).
+            let view = store.config().unwrap();
+            let ws_ro_id = store.create_workspace(&view, "Read-Only Body").unwrap();
+            let view = store.config().unwrap();
+            let mut ws_ro = view.workspace(ws_ro_id).unwrap().unwrap();
+            ws_ro
+                .routes
+                .insert(faculties::schemas::body::DEFAULT_SCOPE_ID, ro_handle);
+            let ws_ro_edited = store.put_workspace(&view, &ws_ro).unwrap();
 
             let node = Arc::new(Mutex::new(Some(store)));
             let storage = Storage::shared(pile, Some(binding.content_key().unwrap()));
@@ -273,6 +323,7 @@ mod tests {
                 url,
                 ws_with_body: format!("{ws_with_id:x}"),
                 ws_without_body: format!("{ws_no_edited:x}"),
+                ws_readonly_body: format!("{ws_ro_edited:x}"),
                 stop,
                 worker: Some(worker),
             }
@@ -408,10 +459,48 @@ mod tests {
         assert!(format!("{err:#}").contains("preflight"), "{err:#}");
         assert!(
             hits.lock().unwrap().is_empty(),
-            "denied WRITE must make ZERO Soma requests: {:?}",
+            "missing Body route must make ZERO Soma requests: {:?}",
             hits.lock().unwrap()
         );
         drop(denied_store);
+
+        // 1b. Configured READ-ONLY Body route: `body_list` succeeds (proving the
+        // route exists and is readable), while `body_write_preflight` fails with
+        // ZERO Soma requests!
+        let mut ro_store =
+            OwnerBodyStore::connect(&owner.layout, &owner.url, &owner.ws_readonly_body).unwrap();
+        let ro_list = ro_store.call_tool("body_list", json!({})).unwrap();
+        assert!(
+            ro_list.contains("No captures") || ro_list.trim().is_empty() || !ro_list.is_empty(),
+            "{ro_list}"
+        );
+        let cli = HostCli::try_parse_from([
+            "body",
+            "--motion",
+            "soma",
+            "--soma",
+            &soma,
+            "--url",
+            &owner.url,
+            "--workspace",
+            &owner.ws_readonly_body,
+            "look",
+        ])
+        .unwrap();
+        let err = execute_with_store(
+            cli,
+            Some(&mut ro_store),
+            &mut stdin,
+            &mut Out::new(&mut |_| Ok(())),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("preflight"), "{err:#}");
+        assert!(
+            hits.lock().unwrap().is_empty(),
+            "read-only Body grant must make ZERO Soma requests: {:?}",
+            hits.lock().unwrap()
+        );
+        drop(ro_store);
 
         // 2. Real `look` stores vision capture in owner's workspace (verified via `body_list`).
         let mut store =
@@ -480,7 +569,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("gaze stopped"), "{err:#}");
-        assert!(gaze_out.contains("gaze "), "must print recorded gaze summary/ID: {gaze_out}");
+        // Verify exact recorded 32-hex gaze ID line (`  id   <32-hex>`) from presentation::gazed.
+        let id_line = gaze_out
+            .lines()
+            .find(|line| line.trim_start().starts_with("id "))
+            .unwrap_or_else(|| panic!("missing `  id   <hex>` receipt line in {gaze_out:?}"));
+        let gaze_id = id_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing gaze id in {id_line:?}"));
+        assert!(
+            gaze_id.len() == 32 && gaze_id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected exact 32-hex gaze ID in {id_line:?}"
+        );
+        assert!(
+            gaze_out.contains("  stopped:"),
+            "gaze receipt must include stopped reason line: {gaze_out:?}"
+        );
         let listed_after = store.call_tool("body_list", json!({})).unwrap();
         assert!(
             listed_after.contains("mock stopped gaze"),

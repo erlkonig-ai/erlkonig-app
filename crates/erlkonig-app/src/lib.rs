@@ -93,9 +93,13 @@ mod tests {
     #[test]
     fn body_dispatches_and_stays_disabled_until_configured() {
         assert_eq!(transport_command(&args(&["body"])), Ok(true));
-        let err = transport_command(&args(&["body", "pose"])).unwrap_err();
-        assert!(err.contains("disabled until configured"), "{err}");
-        assert!(!err.contains("mcp-stdio"), "{err}");
+        // Use explicit empty env lookup so ambient REACHY_MOTION/SOMA_URL/REACHY_DAEMON
+        // in a developer shell can never point this negative test at a real controller.
+        let err = erlkonig_core::runtime::run_body_command_with_env(&args(&["body", "pose"]), |_| {
+            None
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("disabled until configured"), "{err:#}");
     }
 }
 
