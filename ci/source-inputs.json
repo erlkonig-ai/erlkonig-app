@@ -7,7 +7,7 @@
     "licenses_and_notices_packaged": false
   },
   "app": {
-    "retained_lock_sha256": "be284f2e18b2383a61447f3b6f5ab0d1cfc6fb4bb747ce37f6c51db864391cd3",
+    "retained_lock_sha256": "ff9a7b5dba50d846af4563560d57df0928c1880f16ef1f2bc061373f63520504",
     "icon_lock_sha256": "c170177d6d038cbce66728c0693a05b22ca3ce7d65aaca04837867d040ddd75c",
     "candidate_change": "Adds workspace-scoped bookkeeping tools and the Revolver operator command."
   },
