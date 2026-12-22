@@ -1215,12 +1215,22 @@ impl NodeStore {
                     .map_err(|error| anyhow::anyhow!("carry legacy commits into target: {error:?}"))?
             }
         };
-        self.pile.flush()?;
+        let target_hex = hex::encode(final_target.raw);
+        let carried_prefix = format!(
+            "{carried_count} carried commit(s) were already appended to target blake3:{target_hex}"
+        );
+        let pre_publish_note = format!("{carried_prefix}; workspace revision left unchanged");
+        self.pile
+            .flush()
+            .with_context(|| format!("flush carried commits ({pre_publish_note})"))?;
 
         // Post-carry completeness proof BEFORE touching workspace config:
         // verify missing(Admitted) == 0, outstanding(Admitted) == 0, AND that
         // the target reads cleanly through an admitted Collection view.
-        let post_snap = self.pile.snapshot()?;
+        let post_snap = self
+            .pile
+            .snapshot()
+            .with_context(|| format!("post-carry snapshot failed ({pre_publish_note})"))?;
         let post_survey = match &self.writer {
             NodeWriter::Keyed(keyed) => migration::survey_keyed(
                 &post_snap,
@@ -1228,45 +1238,45 @@ impl NodeStore {
                 final_target,
                 Some(keyed.handle()),
             )
-            .map_err(|error| anyhow::anyhow!("post-carry keyed survey failed: {error}"))?,
+            .map_err(|error| {
+                anyhow::anyhow!("post-carry keyed survey failed ({pre_publish_note}): {error}")
+            })?,
             NodeWriter::Legacy(signing_key) => migration::survey(
                 &post_snap,
                 &distinct_sources,
                 final_target,
                 Some(signing_key.verifying_key()),
             )
-            .map_err(|error| anyhow::anyhow!("post-carry legacy survey failed: {error:?}"))?,
+            .map_err(|error| {
+                anyhow::anyhow!("post-carry legacy survey failed ({pre_publish_note}): {error:?}")
+            })?,
         };
         let missing_after = post_survey.missing(Scope::Admitted).len();
         let outstanding_after = post_survey.outstanding(Scope::Admitted).len();
-        let target_hex = hex::encode(final_target.raw);
-        let carried_note = format!(
-            "{carried_count} carried commit(s) were already appended to target blake3:{target_hex}; workspace revision left unchanged"
-        );
         if missing_after != 0 || outstanding_after != 0 {
             bail!(
                 "post-carry completeness proof failed for target blake3:{target_hex}: missing={missing_after}, \
-                 outstanding={outstanding_after} ({carried_note})"
+                 outstanding={outstanding_after} ({pre_publish_note})"
             );
         }
         let final_target_col =
             Collection::<blobencodings::SimpleArchive>::open(&post_snap, final_target)
                 .map_err(|error| {
                     anyhow::anyhow!(
-                        "consolidated target blake3:{target_hex} could not be opened as SimpleArchive ({carried_note}): {error:?}"
+                        "consolidated target blake3:{target_hex} could not be opened as SimpleArchive ({pre_publish_note}): {error:?}"
                     )
                 })?;
         let _ = post_snap
             .collection_acquiring(final_target_col)
             .with_context(|| {
                 format!(
-                    "admitted reader could not open consolidated target blake3:{target_hex} ({carried_note})"
+                    "admitted reader could not open consolidated target blake3:{target_hex} ({pre_publish_note})"
                 )
             })?
             .view::<TribleSet>()
             .with_context(|| {
                 format!(
-                    "admitted reader could not materialize consolidated target blake3:{target_hex} ({carried_note})"
+                    "admitted reader could not materialize consolidated target blake3:{target_hex} ({pre_publish_note})"
                 )
             })?;
         drop(post_snap);
@@ -1277,11 +1287,18 @@ impl NodeStore {
         // sees 100% of the carried content immediately with zero lag.
         let mut attached_targets = Vec::new();
         for &(role, _) in &eligible_roles {
-            attached_targets.extend(faculties::maintenance::workspace::register(
-                &mut self.pile,
-                role,
-                final_target_col,
-            )?);
+            attached_targets.extend(
+                faculties::maintenance::workspace::register(
+                    &mut self.pile,
+                    role,
+                    final_target_col,
+                )
+                .with_context(|| {
+                    format!(
+                        "register attached views for consolidated target blake3:{target_hex} ({pre_publish_note})"
+                    )
+                })?,
+            );
         }
         attached_targets.sort_unstable();
         attached_targets.dedup();
@@ -1290,25 +1307,44 @@ impl NodeStore {
                 attached_targets
                     .into_iter()
                     .map(trible::maintenance::Target::Handle),
-            )?;
+            )
+            .with_context(|| {
+                format!(
+                    "build attached view upkeep driver for consolidated target blake3:{target_hex} ({pre_publish_note})"
+                )
+            })?;
             let upkeep_target_hex = target_hex.clone();
-            let upkeep_note = carried_note.clone();
+            let upkeep_note = pre_publish_note.clone();
             let run_upkeep =
                 move |pile: &mut faculties::storage::SharedPile, writer: &NodeWriter| -> Result<()> {
                     let mut driver = driver;
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .context("build temporary runtime for consolidation view upkeep")?;
+                    .with_context(|| {
+                        format!(
+                            "build temporary runtime for consolidation view upkeep ({upkeep_note})"
+                        )
+                    })?;
                 runtime.block_on(async {
                     for _ in 0..32 {
                         let pass = match writer {
-                            NodeWriter::Keyed(keyed) => {
-                                driver.tick_keyed(pile, keyed.signer(), &mut |_| {}).await?
-                            }
-                            NodeWriter::Legacy(signing_key) => {
-                                driver.tick(pile, signing_key, &mut |_| {}).await?
-                            }
+                            NodeWriter::Keyed(keyed) => driver
+                                .tick_keyed(pile, keyed.signer(), &mut |_| {})
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "attached view upkeep tick failed for consolidated target blake3:{upkeep_target_hex} ({upkeep_note})"
+                                    )
+                                })?,
+                            NodeWriter::Legacy(signing_key) => driver
+                                .tick(pile, signing_key, &mut |_| {})
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "attached view upkeep tick failed for consolidated target blake3:{upkeep_target_hex} ({upkeep_note})"
+                                    )
+                                })?,
                         };
                         match pass {
                             Some(pass) if pass.failures > 0 => {
@@ -1333,12 +1369,18 @@ impl NodeStore {
                     scope
                         .spawn(move || run_upkeep(pile, writer))
                         .join()
-                        .map_err(|_| anyhow::anyhow!("consolidation view upkeep thread panicked"))?
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "consolidation view upkeep thread panicked ({pre_publish_note})"
+                            )
+                        })?
                 })?;
             } else {
                 run_upkeep(&mut self.pile, &self.writer)?;
             }
-            self.pile.flush()?;
+            self.pile
+                .flush()
+                .with_context(|| format!("flush consolidated attached views ({pre_publish_note})"))?;
         }
 
         // Preserve exact role-ID set (including erp, faculty, custom opaque roles)
@@ -1349,7 +1391,11 @@ impl NodeStore {
         }
         let new_revision = self
             .publish_workspace(expected, &updated, Default::default())
-            .with_context(|| format!("publish consolidated workspace revision ({carried_note})"))?;
+            .with_context(|| {
+                format!(
+                    "publish consolidated workspace revision ({carried_prefix}; reinspect before retrying)"
+                )
+            })?;
 
         Ok(WorkspaceConsolidationReport {
             applied: true,
