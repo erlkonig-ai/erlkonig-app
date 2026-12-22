@@ -529,3 +529,123 @@ fn existing_collection_data_does_not_repeat_scope_discovery() {
     select(&mut store, &host, root.handle());
     assert!(discovery_due(&store.snapshot().unwrap(), Some(&discovery)).unwrap());
 }
+
+/// A node that declines the Archive BM25 index leaves it out of upkeep after
+/// a restart, whether the index arrives as an already registered target or
+/// through a workspace route, while it keeps maintaining everything else; the
+/// partly built index stays readable, and re-selecting brings it back.
+#[test]
+fn a_declined_partly_built_index_leaves_upkeep_across_a_restart() {
+    use faculties::schemas::blockdag;
+    use triblespace::core::collection::descriptor::attachment_handle_to_read;
+    use triblespace::core::collection::selection;
+    use triblespace::core::repo::pile::Pile;
+
+    let host = SigningKey::from_bytes(&[71; 32]);
+    let author = SigningKey::from_bytes(&[72; 32]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("decline.pile");
+    std::fs::File::create(&path).unwrap();
+    let mut store = Pile::open_as(&path, host.verifying_key()).unwrap();
+    let archive = store
+        .collection(
+            "readable Archive",
+            CollectionPolicy::new(
+                AdmissionPolicy::Open,
+                AdmissionPolicy::direct(author.verifying_key()),
+            ),
+        )
+        .unwrap();
+    let ordinary = store
+        .collection(
+            "ordinary app root",
+            faculties::collection_names::private_policy(host.verifying_key()),
+        )
+        .unwrap();
+    select(&mut store, &host, archive.handle());
+    let index = store.attach(archive, ArchiveTextBm25Mapping).unwrap();
+    assert_eq!(
+        attachment_handle_to_read(archive.handle(), &ArchiveTextBm25Mapping),
+        index.handle()
+    );
+    let ordinary_index = store.attach(ordinary, simple_to_succinct()).unwrap();
+    store
+        .commit(
+            archive,
+            &author,
+            entity! { content_fact::payload: "first comet" },
+        )
+        .unwrap();
+    store
+        .commit(
+            ordinary,
+            &host,
+            entity! { metadata::name: "first ordinary" },
+        )
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        store
+            .maintain_attached_with::<ArchiveTextBm25Mapping>(index, &host)
+            .await
+            .unwrap();
+        store
+            .maintain_attached(ordinary_index, &host)
+            .await
+            .unwrap();
+    });
+    // Partly built: one commit indexed, the next one still residual.
+    store
+        .commit(
+            archive,
+            &author,
+            entity! { content_fact::payload: "second comet" },
+        )
+        .unwrap();
+    let config = store
+        .collection(
+            "config",
+            faculties::collection_names::private_policy(host.verifying_key()),
+        )
+        .unwrap();
+    selection::write_maintenance_selection(&mut store, config, &host, index.handle(), false)
+        .unwrap();
+    store.close().unwrap();
+
+    let mut store = Pile::open_as(&path, host.verifying_key()).unwrap();
+    let snapshot = store.snapshot().unwrap();
+    assert!(!snapshot.attached(index).unwrap().residual().is_empty());
+    let routes = [(blockdag::DEFAULT_SCOPE_ID, archive.handle())];
+    let mut selected =
+        AllAccessible::discover(&snapshot, host.verifying_key(), [archive.handle()]).unwrap();
+    register_workspace_targets(&mut store, host.verifying_key(), &mut selected, routes).unwrap();
+    assert!(
+        !selected.maintenance.contains(&index.handle()),
+        "a declined index left upkeep"
+    );
+    assert!(selected.maintenance.contains(&ordinary_index.handle()));
+    let mut selected = AllAccessible::discover(&snapshot, host.verifying_key(), []).unwrap();
+    register_workspace_targets(&mut store, host.verifying_key(), &mut selected, []).unwrap();
+    assert!(!selected.maintenance.contains(&index.handle()));
+    assert!(selected.maintenance.contains(&ordinary_index.handle()));
+    drop(snapshot);
+    let snapshot = store.snapshot().unwrap();
+    assert!(
+        snapshot.attached(index).is_ok(),
+        "what was built stays readable"
+    );
+    drop(snapshot);
+
+    selection::write_maintenance_selection(&mut store, config, &host, index.handle(), true)
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let mut selected = AllAccessible::discover(&snapshot, host.verifying_key(), []).unwrap();
+    drop(snapshot);
+    register_workspace_targets(&mut store, host.verifying_key(), &mut selected, []).unwrap();
+    assert!(
+        selected.maintenance.contains(&index.handle()),
+        "re-selecting resumes upkeep"
+    );
+}

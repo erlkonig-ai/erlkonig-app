@@ -82,7 +82,7 @@ use discovery::Discovery;
 mod maintenance_tests;
 #[cfg(test)]
 mod switched_tests;
-pub(crate) use workspace_upkeep::{register_workspace_targets, discover_workspace_targets};
+pub(crate) use workspace_upkeep::{register_workspace_targets, discover_workspace_targets, retain_maintained};
 pub use placement::PlacementExecutor;
 #[cfg(feature = "embedded-drive")]
 pub use placement::embedded::{ResidentModel, ResidentSessions, ResidentStop};

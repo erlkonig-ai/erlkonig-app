@@ -815,6 +815,37 @@ impl NodeStore {
         Ok(id)
     }
 
+    /// Select or decline maintenance of one attached collection on this node.
+    /// Declining leaves the target registered and readable; this node simply
+    /// stops building and extending it. Re-selecting resumes upkeep.
+    pub fn set_maintenance_selection(
+        &mut self,
+        expected: &ConfigView,
+        target: CollectionHandle,
+        maintained: bool,
+    ) -> Result<()> {
+        use triblespace::core::collection::selection;
+        if self.config_changed(expected)? {
+            bail!("node configuration changed since this edit was opened; reload before saving");
+        }
+        match &self.writer.clone() {
+            NodeWriter::Legacy(signer) => {
+                selection::write_maintenance_selection(
+                    &mut self.pile, self.config, signer, target, maintained,
+                )?;
+            }
+            NodeWriter::Keyed(keyed) => {
+                self.require_config_write()?;
+                selection::write_keyed_maintenance_selection(
+                    &mut self.pile, self.config, keyed.signer(), target, maintained,
+                )
+                .map_err(|error| anyhow::anyhow!("write maintenance selection: {error:?}"))?;
+            }
+        }
+        self.pile.flush()?;
+        Ok(())
+    }
+
     /// Explicitly trust or revoke one collection handle in this host's private
     /// `config` collection for authorizing native loaded-faculty execution.
     pub fn set_trusted_faculty_collection(
@@ -1300,6 +1331,8 @@ impl NodeStore {
                 })?,
             );
         }
+        let config_facts = self.writer.config_facts(&self.pile.snapshot()?)?;
+        crate::runtime::retain_maintained(&config_facts, &mut attached_targets);
         attached_targets.sort_unstable();
         attached_targets.dedup();
         if !attached_targets.is_empty() {
