@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-alarm-guest"
+description = "Pure-pile Alarm faculty tools (alarm_show, alarm_ack, alarm_resolve, alarm_note) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
