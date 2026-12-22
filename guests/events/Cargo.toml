@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-events-guest"
+description = "Pure-pile Events (Planner) faculty tools (events_add, events_show, events_note, events_cancel, events_resolve) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
