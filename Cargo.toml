@@ -69,7 +69,7 @@ triblespace-core = { path = "../triblespace-rs/triblespace-core" }
 # PRIVATE /38 LINE: the iroh endpoint-identity fork the candidate pins, by
 # revision. Dependency patch tables are not inherited, so this root repeats
 # triblespace-rs's four entries exactly.
-iroh = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
-iroh-base = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
-iroh-relay = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
-iroh-dns = { git = "https://github.com/erlkonig-ai/iroh", rev = "05ca39500c288eef75aeadb5f5f8c7d6407f594d" }
+iroh = { git = "https://github.com/erlkonig-ai/iroh", rev = "41293408a2ffa13220481ce68cbda3ae8df2af7e" }
+iroh-base = { git = "https://github.com/erlkonig-ai/iroh", rev = "41293408a2ffa13220481ce68cbda3ae8df2af7e" }
+iroh-relay = { git = "https://github.com/erlkonig-ai/iroh", rev = "41293408a2ffa13220481ce68cbda3ae8df2af7e" }
+iroh-dns = { git = "https://github.com/erlkonig-ai/iroh", rev = "41293408a2ffa13220481ce68cbda3ae8df2af7e" }
