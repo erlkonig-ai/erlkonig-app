@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-profiles-guest"
+description = "Pure-pile, Secrets-independent Profiles faculty tools (profiles_list, profiles_use, profiles_set, profiles_unset, profiles_secret_unset, profiles_reconcile) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
