@@ -223,6 +223,7 @@ mod tests {
         layout: Layout,
         url: String,
         ws_with_body: String,
+        ws_with_body_col: triblespace::core::collection::CollectionHandle,
         ws_without_body: String,
         ws_readonly_body: String,
         stop: watch::Sender<bool>,
@@ -266,6 +267,13 @@ mod tests {
             let view = store.config().unwrap();
             let ws_with_id = store.create_workspace(&view, "Body Ready").unwrap();
             let view = store.config().unwrap();
+            let ws_with_body_col = *view
+                .workspace(ws_with_id)
+                .unwrap()
+                .unwrap()
+                .routes
+                .get(&faculties::schemas::body::DEFAULT_SCOPE_ID)
+                .expect("Body Ready workspace has Body route");
             // Second workspace: missing Body route altogether.
             let ws_no_id = store.create_workspace(&view, "No Body").unwrap();
             let view = store.config().unwrap();
@@ -322,6 +330,7 @@ mod tests {
                 layout,
                 url,
                 ws_with_body: format!("{ws_with_id:x}"),
+                ws_with_body_col,
                 ws_without_body: format!("{ws_no_edited:x}"),
                 ws_readonly_body: format!("{ws_ro_edited:x}"),
                 stop,
@@ -471,8 +480,8 @@ mod tests {
             OwnerBodyStore::connect(&owner.layout, &owner.url, &owner.ws_readonly_body).unwrap();
         let ro_list = ro_store.call_tool("body_list", json!({})).unwrap();
         assert!(
-            ro_list.contains("No captures") || ro_list.trim().is_empty() || !ro_list.is_empty(),
-            "{ro_list}"
+            ro_list.contains("no captures yet"),
+            "expected empty Body list on read-only grant, got {ro_list:?}"
         );
         let cli = HostCli::try_parse_from([
             "body",
@@ -585,6 +594,34 @@ mod tests {
         assert!(
             gaze_out.contains("  stopped:"),
             "gaze receipt must include stopped reason line: {gaze_out:?}"
+        );
+        // Cross-check that the printed 32-hex gaze ID equals the actual persisted
+        // KIND_GAZE entity ID in the workspace's Body collection (not just hex format).
+        let persisted_id = triblespace::prelude::Id::from_hex(gaze_id).unwrap();
+        let body_facts = {
+            use triblespace::core::collection::{Collection, CollectionSnapshotExt};
+            use triblespace::core::repo::pile::PileFile;
+            use triblespace::core::repo::SnapshotSource;
+            use triblespace::prelude::blobencodings::SimpleArchive;
+            let pile_path = owner.layout.dir.join("node.pile");
+            let mut pile = PileFile::open_read_only(&pile_path).unwrap();
+            let snap = pile.snapshot().unwrap();
+            let col = Collection::<SimpleArchive>::open(&snap, owner.ws_with_body_col).unwrap();
+            let view = snap.collection(col).unwrap().view().unwrap();
+            pile.close().unwrap();
+            view
+        };
+        let persisted_gazes: Vec<triblespace::prelude::Id> = triblespace::macros::find!(
+            id: triblespace::prelude::Id,
+            triblespace::macros::pattern!(&body_facts, [{
+                ?id @ triblespace::core::metadata::tag: &faculties::schemas::body::KIND_GAZE
+            }])
+        )
+        .collect();
+        assert_eq!(
+            persisted_gazes,
+            vec![persisted_id],
+            "printed gaze ID must equal the exact persisted KIND_GAZE entity ID"
         );
         let listed_after = store.call_tool("body_list", json!({})).unwrap();
         assert!(
