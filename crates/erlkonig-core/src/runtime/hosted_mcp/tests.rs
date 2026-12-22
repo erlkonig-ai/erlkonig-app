@@ -1489,10 +1489,15 @@ fn multi_grant_run_isolates_private_and_project_connections_and_revokes_both() {
         .unwrap();
     let (grant_project, cred_project) = h
         .authority
-        .provision_additional("multi-zooid", run, ws_project.clone())
+        .provision_server("multi-zooid", run, "work", ws_project.clone())
         .unwrap();
     assert_ne!(grant_project, run);
     assert_ne!(cred_private, cred_project);
+    assert_eq!(
+        cred_project,
+        h.authority
+            .server_credential_path("multi-zooid", run, "work")
+    );
     assert_eq!(
         fs::metadata(&cred_project).unwrap().permissions().mode() & 0o777,
         0o600

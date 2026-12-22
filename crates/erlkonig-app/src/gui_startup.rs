@@ -7,7 +7,8 @@ use erlkonig_core::{
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 pub const HELP: &str = "erlkonig gui [--data-dir ABSOLUTE_PATH]
-    [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH]
+    [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
+     [--zooid-mcp-workspace LABEL_OR_ID]...]
 Without zooid options, the GUI starts no declaration executor.
 Provisioning requires --zooid-workspace, --zooid-provider, --zooid-workdir, and an existing bind-node locator.
 Hosted zooids run through this erlkonig executable's embedded `zooid` subcommand.
@@ -59,6 +60,7 @@ mod tests {
     fn gui_partial_duplicate_unknown_and_unbound_executor_options_refuse() {
         for words in [
             vec!["gui", "--zooid-provider", "local"],
+            vec!["gui", "--zooid-mcp-workspace", "work"],
             vec!["gui", "--data-dir", "/tmp/a", "--data-dir", "/tmp/b"],
             vec!["gui", "--unknown", "value"],
             vec!["gui", "--zooid-tools", "/tmp/cohort"],
@@ -69,13 +71,17 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("unbound");
-        // Three-option self-hosted launch reaches the bind-node check cleanly.
+        // Three-option self-hosted launch plus repeatable --zooid-mcp-workspace reaches the bind-node check cleanly.
         let three_opt = GuiStartup::parse(&[
             "gui".into(),
             "--data-dir".into(),
             data.clone().into_os_string(),
             "--zooid-workspace".into(),
             "private".into(),
+            "--zooid-mcp-workspace".into(),
+            "work".into(),
+            "--zooid-mcp-workspace".into(),
+            "work/management".into(),
             "--zooid-provider".into(),
             "agy".into(),
             "--zooid-workdir".into(),
@@ -99,8 +105,21 @@ impl GuiStartup {
         }
         // Ephemeral argument map, discarded before the owner starts.
         let mut options = BTreeMap::new();
+        let mut extra_mcp_workspaces = Vec::new();
         for pair in args.chunks_exact(2) {
             let name = pair[0].to_str().ok_or("GUI option is not UTF-8")?;
+            if name == "--zooid-mcp-workspace" {
+                let value = pair[1]
+                    .to_str()
+                    .ok_or("GUI option --zooid-mcp-workspace is not UTF-8")?;
+                if value.trim().is_empty() {
+                    return Err(
+                        "--zooid-mcp-workspace requires a non-empty workspace label or ID".into(),
+                    );
+                }
+                extra_mcp_workspaces.push(value.to_owned());
+                continue;
+            }
             if !matches!(
                 name,
                 "--data-dir" | "--zooid-workspace" | "--zooid-provider" | "--zooid-workdir"
@@ -121,7 +140,7 @@ impl GuiStartup {
             return Err("GUI data directory must be absolute".into());
         }
         let layout = Layout::application(data).map_err(|e| e.to_string())?;
-        let executor = if options.is_empty() {
+        let executor = if options.is_empty() && extra_mcp_workspaces.is_empty() {
             None
         } else {
             let workspace = options.remove("--zooid-workspace");
@@ -143,7 +162,8 @@ impl GuiStartup {
                 workspace.to_str().ok_or("workspace is not UTF-8")?,
                 workdir,
                 provider.to_str().ok_or("provider is not UTF-8")?,
-            );
+            )
+            .map(|exec| exec.with_extra_mcp_workspaces(extra_mcp_workspaces));
             Some(executor.map_err(|e| format!("{e:#}"))?)
         };
         Ok(Some(Self { layout, executor }))

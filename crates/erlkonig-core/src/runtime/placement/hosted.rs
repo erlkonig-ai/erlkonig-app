@@ -74,6 +74,7 @@ pub(super) struct HostedMcpSession {
     pub(super) url: String,
     pub(super) authority: Arc<HostedMcpAuthority>,
     pub(super) workspace: Arc<dyn Fn() -> Result<Workspace> + Send + Sync>,
+    pub(super) extra_workspaces: Arc<dyn Fn() -> Result<Vec<(String, Workspace)>> + Send + Sync>,
 }
 
 #[derive(Default)]
@@ -380,20 +381,24 @@ impl Children {
         // after acquiring the launch lock and before rendering any scripts.
         // Hosted MCP failures fail closed before commit; never fall back to
         // standalone `faculties mcp` or a node bearer.
-        let (hosted_mcp_spec, hosted_workspace) = match &self.hosted_mcp {
+        let (hosted_mcp_spec, hosted_workspace, hosted_extra_workspaces) = match &self.hosted_mcp {
             Some(session) => {
                 let bridge = provision.resolve_mcp_bridge()?;
                 let workspace = (session.workspace)()?;
+                let extra = (session.extra_workspaces)()?;
+                let extra_servers = extra.iter().map(|(name, _)| name.clone()).collect();
                 (
                     Some(HostedMcp {
                         program: bridge,
                         url: session.url.clone(),
                         credential_dir: session.authority.credential_dir().to_path_buf(),
+                        extra_servers,
                     }),
                     Some(workspace),
+                    extra,
                 )
             }
-            None => (None, None),
+            None => (None, None, Vec::new()),
         };
         let pinned;
         let (spawn, launch) = if self.delivery.is_some() || hosted_mcp_spec.is_some() {
@@ -505,10 +510,22 @@ impl Children {
         };
         let mcp_authority = self.hosted_mcp.as_ref().map(|s| s.authority.clone());
         let provisioned_mcp = match (&self.hosted_mcp, hosted_workspace) {
-            (Some(session), Some(workspace)) => session
-                .authority
-                .provision(&launched.name, run, workspace)
-                .map(|_| ()),
+            (Some(session), Some(workspace)) => {
+                session
+                    .authority
+                    .provision(&launched.name, run, workspace)
+                    .and_then(|_| {
+                        for (server, extra_ws) in hosted_extra_workspaces {
+                            session.authority.provision_server(
+                                &launched.name,
+                                run,
+                                &server,
+                                extra_ws,
+                            )?;
+                        }
+                        Ok(())
+                    })
+            }
             (Some(_), None) => Err(anyhow::anyhow!(
                 "hosted MCP session had no resolved workspace binding"
             )),
@@ -823,6 +840,7 @@ mod hosted_mcp_fence_tests {
                 url: "http://127.0.0.1:41234/".into(),
                 authority: authority.clone(),
                 workspace: Arc::new(|| anyhow::bail!("unused")),
+                extra_workspaces: Arc::new(|| Ok(Vec::new())),
             }),
         );
         // Bind sender after `children` so unwind disconnects the channel before `Children::drop` joins.
@@ -889,6 +907,7 @@ mod hosted_mcp_fence_tests {
                 url: "http://127.0.0.1:41234/".into(),
                 authority: authority.clone(),
                 workspace: Arc::new(|| anyhow::bail!("unused")),
+                extra_workspaces: Arc::new(|| Ok(Vec::new())),
             }),
         );
         // Bind sender after `children` so unwind disconnects the channel before `Children::drop` joins.

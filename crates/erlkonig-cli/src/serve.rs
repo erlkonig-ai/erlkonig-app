@@ -63,7 +63,8 @@ pub fn run(
             &zooids.workspace,
             zooids.workdir,
             &zooids.provider,
-        )?;
+        )?
+        .with_extra_mcp_workspaces(zooids.extra_mcp_workspaces);
         #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
         if let Some(path) = zooids.local_mind {
             control = control.with_local_mind(path);

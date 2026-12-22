@@ -1082,3 +1082,296 @@ fn require_placement_write_observed_ignores_unrelated_message_and_archive_commit
     spawn.storage().close()?;
     Ok(())
 }
+
+#[test]
+fn mcp_server_name_sanitizes_and_rejects_reserved_or_empty() {
+    assert_eq!(mcp_server_name_for_workspace("work").unwrap(), "work");
+    assert_eq!(
+        mcp_server_name_for_workspace("work/management").unwrap(),
+        "work-management"
+    );
+    assert_eq!(
+        mcp_server_name_for_workspace("Research 2026!").unwrap(),
+        "Research-2026"
+    );
+    assert_eq!(
+        mcp_server_name_for_workspace("  team_alpha / ops  ").unwrap(),
+        "team_alpha-ops"
+    );
+    for bad in ["", "///", "---", "faculties", "FACULTIES", "  faculties  "] {
+        assert!(
+            mcp_server_name_for_workspace(bad).is_err(),
+            "expected {bad:?} to be rejected"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hosted_placement_mounts_extra_project_workspace_and_isolates_tools_live() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir()?;
+    let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let mut fixture = Scratch::configure_switched(
+        layout,
+        signer,
+        policy,
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+
+    // Add Goals and Memory routes to the primary workspace and create a second
+    // single-collection project workspace ("work/management") so we exercise
+    // both single-collection tool isolation and label sanitization end to end.
+    let project_id = {
+        let mut node = fixture.node()?;
+        let keys = [fixture.typed_key()?];
+        let goals = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(successor_descriptor(
+                "private-goals",
+                &keys,
+            )?)?;
+        let memory = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(successor_descriptor(
+                "private-memory",
+                &keys,
+            )?)?;
+        let view = node.config()?;
+        let mut primary = view
+            .workspace(fixture.provision.workspace)?
+            .context("missing primary workspace")?;
+        primary
+            .routes
+            .insert(faculties::schemas::compass::DEFAULT_SCOPE_ID, goals.handle());
+        primary
+            .routes
+            .insert(faculties::schemas::memory::DEFAULT_SCOPE_ID, memory.handle());
+        let new_primary_id = node.put_workspace(&view, &primary)?;
+        fixture.provision.workspace = new_primary_id;
+        let view = node.config()?;
+        let id = node.create_project(&view, "work/management", None)?;
+        node.close()?;
+        id
+    };
+
+    // Fake claude and zooid executables; fake_claude stays alive until `release_file` appears
+    // or it receives SIGTERM/SIGINT on test unwind.
+    let release_file = directory.path().join("release-zooid");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "drop\n");
+        }
+    }
+    let _release_guard = ReleaseOnDrop(release_file.clone());
+    let fake_claude = directory.path().join("fake-claude");
+    std::fs::write(
+        &fake_claude,
+        format!(
+            "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\"}}\\n'\n",
+            release_file.display()
+        ),
+    )?;
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755))?;
+    let fake_zooid = directory.path().join("fake-zooid");
+    std::fs::write(&fake_zooid, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&fake_zooid, std::fs::Permissions::from_mode(0o755))?;
+    fixture.provision.provider = Provider::Claude;
+    fixture.provision.launch.claude = fake_claude;
+    fixture.provision.launch.spawn = fake_zooid.display().to_string();
+    fixture.provision.launch.claude_projects = Some(directory.path().join("claude-projects"));
+    fixture.provision.extra_mcp_workspaces = vec![project_id];
+
+    // Publish one non-standing hosted zooid onto this host before starting Runtime.
+    let name = "multi-ws-zooid";
+    {
+        let spawn = fixture.fixture_spawn()?;
+        publish(&spawn, name, PlaceWish::Here)?;
+        spawn.storage().close()?;
+    }
+
+    let mut runtime = fixture.start()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mcp_url = loop {
+        let status = runtime.status();
+        if let Some(url) = status.mcp_url {
+            break url;
+        }
+        assert!(Instant::now() < deadline, "runtime MCP URL timed out: {status:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let started = wait_for_start(&runtime);
+    assert_eq!(started.name, name);
+    let run = Id::from_hex(&started.run).context("parse run id")?;
+
+    // 1. Verify generated Claude MCP config mounts both "faculties" and "work-management".
+    let mcp_json_path = fixture.provision.launch.state_dir.join(format!("{name}.mcp.json"));
+    let script_path = fixture.provision.launch.state_dir.join(format!("{name}.sh"));
+    let mcp_json: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_json_path)?)?;
+    assert_eq!(
+        mcp_json["mcpServers"]["faculties"]["args"],
+        json!([script_path.display().to_string(), "mcp"])
+    );
+    assert_eq!(
+        mcp_json["mcpServers"]["work-management"]["args"],
+        json!([script_path.display().to_string(), "mcp", "work-management"])
+    );
+
+    // 2. Verify generated unit script dispatches both credentials statically.
+    let script = std::fs::read_to_string(&script_path)?;
+    let cred_dir = fixture.layout.dir.join("hosted-mcp");
+    let primary_cred = cred_dir.join(format!("{name}-{run:x}.mcp-token"));
+    let work_cred = cred_dir.join(format!("{name}-{run:x}-work-management.mcp-token"));
+    assert!(script.contains("case \"${2:-}\" in"), "{script}");
+    assert!(script.contains(&primary_cred.display().to_string()), "{script}");
+    assert!(script.contains(&work_cred.display().to_string()), "{script}");
+    assert!(primary_cred.exists(), "primary credential must exist while running");
+    assert!(work_cred.exists(), "extra workspace credential must exist while running");
+
+    // 3. Exercise BOTH live HTTP MCP grants against the running owner.
+    let tok_priv = std::fs::read_to_string(&primary_cred)?;
+    let tok_work = std::fs::read_to_string(&work_cred)?;
+    let client = reqwest::blocking::Client::new();
+    let init = |tok: &str| -> (u16, Option<String>) {
+        let resp = client
+            .post(&mcp_url)
+            .bearer_auth(tok)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "placement-test", "version": "0.1"}
+                }
+            }))
+            .send()
+            .unwrap();
+        let status = resp.status().as_u16();
+        let sess = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let _ = resp.text();
+        if let Some(ref sess_id) = sess {
+            let notif = client
+                .post(&mcp_url)
+                .bearer_auth(tok)
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .header("mcp-session-id", sess_id)
+                .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                .send()
+                .unwrap();
+            assert_eq!(notif.status().as_u16(), 202);
+        }
+        (status, sess)
+    };
+    let post = |tok: &str, sess: &str, body: Value| -> (u16, String) {
+        let resp = client
+            .post(&mcp_url)
+            .bearer_auth(tok)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("mcp-session-id", sess)
+            .json(&body)
+            .send()
+            .unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.text().unwrap())
+    };
+
+    let (s_priv, sess_priv) = init(&tok_priv);
+    let (s_work, sess_work) = init(&tok_work);
+    assert_eq!((s_priv, s_work), (200, 200));
+    let sess_priv = sess_priv.unwrap();
+    let sess_work = sess_work.unwrap();
+
+    // Primary ("faculties") advertises memory_create; extra ("work-management") hides & refuses it.
+    let (_, list_priv) = post(
+        &tok_priv,
+        &sess_priv,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    let (_, list_work) = post(
+        &tok_work,
+        &sess_work,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    assert!(list_priv.contains("\"memory_create\""), "{list_priv}");
+    assert!(!list_work.contains("\"memory_create\""), "{list_work}");
+    assert!(!list_work.contains("\"orient_show\""), "{list_work}");
+    assert!(list_work.contains("\"goals_add\""), "{list_work}");
+
+    let (s_refuse, refuse_body) = post(
+        &tok_work,
+        &sess_work,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_create","arguments":{"summary":"nope"}}}),
+    );
+    assert_eq!(s_refuse, 200);
+    let refuse_json: Value = serde_json::from_str(&refuse_body)?;
+    assert_eq!(refuse_json["error"]["code"], -32602, "{refuse_body}");
+
+    // Writing a goal on "work-management" stays strictly inside that workspace.
+    let (s_add, add_body) = post(
+        &tok_work,
+        &sess_work,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"goals_add","arguments":{"title":"Work-only goal"}}}),
+    );
+    assert_eq!(s_add, 200, "{add_body}");
+    let (_, goals_work) = post(
+        &tok_work,
+        &sess_work,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}),
+    );
+    let (_, goals_priv) = post(
+        &tok_priv,
+        &sess_priv,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}),
+    );
+    assert!(goals_work.contains("Work-only goal"), "{goals_work}");
+    assert!(!goals_priv.contains("Work-only goal"), "{goals_priv}");
+
+    // 4. Release the zooid; once it exits, BOTH credentials unlink and return 401.
+    std::fs::write(&release_file, "go\n")?;
+    let exit_deadline = Instant::now() + Duration::from_secs(30);
+    while primary_cred.exists() || work_cred.exists() {
+        assert!(
+            Instant::now() < exit_deadline,
+            "credentials still present after zooid exit"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        post(
+            &tok_priv,
+            &sess_priv,
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/list","params":{}}),
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        post(
+            &tok_work,
+            &sess_work,
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/list","params":{}}),
+        )
+        .0,
+        401
+    );
+
+    runtime.finish()?;
+    Ok(())
+}

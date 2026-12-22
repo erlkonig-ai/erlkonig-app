@@ -64,6 +64,28 @@ impl Launcher for NoSystemdLauncher {
     }
 }
 
+/// Convert a workspace label (e.g. `"work"`, `"work/management"`) into a
+/// harness-safe MCP server name (`"work"`, `"work-management"`), failing closed
+/// if the result is empty, reserved (`"faculties"`), or invalid.
+pub fn mcp_server_name_for_workspace(label: &str) -> Result<String> {
+    let mut sanitized = String::with_capacity(label.len());
+    let mut pending_dash = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if pending_dash && !sanitized.is_empty() {
+                sanitized.push('-');
+            }
+            pending_dash = false;
+            sanitized.push(ch);
+        } else if !sanitized.is_empty() {
+            pending_dash = true;
+        }
+    }
+    let sanitized = sanitized.trim_matches(|c| c == '-' || c == '_').to_owned();
+    faculties::spawn::validate_mcp_server_name(&sanitized)?;
+    Ok(sanitized)
+}
+
 /// Only the node operator supplies this binding. A replicated placement
 /// cannot choose a local executable, account or workspace. Portable declaration
 /// directories resolve under this operator's root; host-local occurrence paths
@@ -71,6 +93,7 @@ impl Launcher for NoSystemdLauncher {
 #[derive(Clone)]
 pub struct PlacementExecutor<W = Id> {
     workspace: W,
+    extra_mcp_workspaces: Vec<W>,
     workdir: PathBuf,
     provider: Provider,
     launch: LaunchConfig,
@@ -91,7 +114,12 @@ impl PlacementExecutor {
 impl From<PlacementExecutor> for PlacementExecutor<String> {
     fn from(executor: PlacementExecutor) -> Self {
         let selector = format!("{:X}", executor.workspace);
-        executor.bind(selector)
+        let extra = executor
+            .extra_mcp_workspaces
+            .iter()
+            .map(|id| format!("{id:X}"))
+            .collect();
+        executor.bind_all(selector, extra)
     }
 }
 
@@ -123,15 +151,58 @@ impl PlacementExecutor<String> {
     pub(super) fn pin(self, node: &SharedNode) -> Result<PlacementExecutor> {
         // Preserve the existing exact-ID path, including the owner's ability
         // to report a missing enrollment through placement diagnostics.
-        let id = with_node(node, |node| node.config()?.workspace_pin(&self.workspace))?;
-        Ok(self.bind(id))
+        let (id, extra_ids) = with_node(node, |node| {
+            let config = node.config()?;
+            let primary_id = config.workspace_pin(&self.workspace)?;
+            let primary_anchor = config.workspace(primary_id)?.map(|w| w.anchor);
+            let mut seen_ids = std::collections::BTreeSet::from([primary_id]);
+            let mut seen_anchors = std::collections::BTreeSet::new();
+            if let Some(anchor) = primary_anchor {
+                seen_anchors.insert(anchor);
+            }
+            let mut seen_names = std::collections::BTreeSet::new();
+            let mut pinned_extra = Vec::with_capacity(self.extra_mcp_workspaces.len());
+            for selector in &self.extra_mcp_workspaces {
+                let extra_id = config
+                    .workspace_pin(selector)
+                    .with_context(|| format!("extra hosted MCP workspace {selector:?}"))?;
+                ensure!(
+                    seen_ids.insert(extra_id),
+                    "duplicate hosted MCP workspace {selector:?} ({extra_id:X})"
+                );
+                let ws = config.workspace(extra_id)?.with_context(|| {
+                    format!("extra hosted MCP workspace {selector:?} ({extra_id:X}) is unavailable")
+                })?;
+                ensure!(
+                    seen_anchors.insert(ws.anchor),
+                    "duplicate hosted MCP workspace anchor {:X} for {selector:?}",
+                    ws.anchor
+                );
+                let server = mcp_server_name_for_workspace(&ws.label)
+                    .with_context(|| format!("extra hosted MCP workspace {:?}", ws.label))?;
+                ensure!(
+                    seen_names.insert(server.to_ascii_lowercase()),
+                    "hosted MCP server name collision for workspace {:?} ({server:?})",
+                    ws.label
+                );
+                pinned_extra.push(extra_id);
+            }
+            Ok((primary_id, pinned_extra))
+        })?;
+        Ok(self.bind_all(id, extra_ids))
     }
 }
 
 impl<W> PlacementExecutor<W> {
+    #[cfg(test)]
     fn bind<T>(self, workspace: T) -> PlacementExecutor<T> {
+        self.bind_all(workspace, Vec::new())
+    }
+
+    fn bind_all<T>(self, workspace: T, extra_mcp_workspaces: Vec<T>) -> PlacementExecutor<T> {
         PlacementExecutor {
             workspace,
+            extra_mcp_workspaces,
             workdir: self.workdir,
             provider: self.provider,
             launch: self.launch,
@@ -142,6 +213,17 @@ impl<W> PlacementExecutor<W> {
             #[cfg(test)]
             renderer: self.renderer,
         }
+    }
+
+    /// Mount additional named workspace-scoped MCP server connections alongside
+    /// the primary `"faculties"` server for every hosted zooid run.
+    pub fn with_extra_mcp_workspaces(mut self, workspaces: Vec<W>) -> Self {
+        self.extra_mcp_workspaces = workspaces;
+        self
+    }
+
+    pub fn extra_mcp_workspaces(&self) -> &[W] {
+        &self.extra_mcp_workspaces
     }
 
     #[cfg(feature = "embedded-drive")]
@@ -170,6 +252,7 @@ impl<W> PlacementExecutor<W> {
         launch.colony_env = None;
         Ok(Self {
             workspace,
+            extra_mcp_workspaces: Vec::new(),
             workdir,
             provider,
             launch,
@@ -589,14 +672,54 @@ pub(super) fn run(
         let mut residents = embedded::Residents::new(resident_stops);
         #[cfg(unix)]
         let hosted_mcp_session = hosted_mcp.map(|(url, authority)| {
-            let (node, workspace) = (node.clone(), provision.workspace);
+            let (node_primary, primary_ws) = (node.clone(), provision.workspace);
+            let (node_extra, extra_ids) = (node.clone(), provision.extra_mcp_workspaces.clone());
             hosted::HostedMcpSession {
                 url,
                 authority,
                 workspace: Arc::new(move || {
-                    with_node(&node, |node| node.config()?.workspace(workspace))?.with_context(
-                        || format!("zooid workspace {workspace:x} is unavailable"),
-                    )
+                    with_node(&node_primary, |node| node.config()?.workspace(primary_ws))?
+                        .with_context(|| format!("zooid workspace {primary_ws:x} is unavailable"))
+                }),
+                extra_workspaces: Arc::new(move || {
+                    if extra_ids.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    with_node(&node_extra, |node| {
+                        let config = node.config()?;
+                        let primary_anchor = config.workspace(primary_ws)?.map(|w| w.anchor);
+                        let mut seen_ids = std::collections::BTreeSet::from([primary_ws]);
+                        let mut seen_anchors = std::collections::BTreeSet::new();
+                        if let Some(anchor) = primary_anchor {
+                            seen_anchors.insert(anchor);
+                        }
+                        let mut seen_names = std::collections::BTreeSet::new();
+                        let mut resolved = Vec::with_capacity(extra_ids.len());
+                        for &extra_id in &extra_ids {
+                            ensure!(
+                                seen_ids.insert(extra_id),
+                                "duplicate hosted MCP workspace {extra_id:X}"
+                            );
+                            let ws = config.workspace(extra_id)?.with_context(|| {
+                                format!("extra hosted MCP workspace {extra_id:X} is unavailable")
+                            })?;
+                            ensure!(
+                                seen_anchors.insert(ws.anchor),
+                                "duplicate hosted MCP workspace anchor {:X} ({:?})",
+                                ws.anchor,
+                                ws.label
+                            );
+                            let server = mcp_server_name_for_workspace(&ws.label)
+                                .with_context(|| format!("extra hosted MCP workspace {:?}", ws.label))?;
+                            ensure!(
+                                seen_names.insert(server.to_ascii_lowercase()),
+                                "hosted MCP server name collision for workspace {:?} ({server:?})",
+                                ws.label
+                            );
+                            resolved.push((server, ws));
+                        }
+                        Ok(resolved)
+                    })
                 }),
             }
         });

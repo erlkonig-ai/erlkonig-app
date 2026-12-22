@@ -19,6 +19,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
       Verify the switched identity before starting the /38 peer with maintenance off.
   erlkonig serve [--data-dir ABSOLUTE_PATH]
       [--zooid-workspace LABEL_OR_ID --zooid-provider PROVIDER --zooid-workdir ABSOLUTE_PATH
+       [--zooid-mcp-workspace LABEL_OR_ID]...
        [--local-mind ABSOLUTE_JSON_PATH]]
       [--wemm-models SPEC[,SPEC...] [--wemm-copy-weights 0|1]
        [--wemm-poll SECS] [--wemm-max-bound N] [--wemm-copy-min-free BYTES]
@@ -66,6 +67,7 @@ pub struct Args {
 
 pub struct Zooids {
     pub workspace: String,
+    pub extra_mcp_workspaces: Vec<String>,
     pub provider: String,
     pub workdir: PathBuf,
     pub local_mind: Option<PathBuf>,
@@ -119,6 +121,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
     let mut args = raw.into_iter();
     let mut words = Vec::new();
     let mut options = BTreeMap::new();
+    let mut zooid_mcp_workspaces = Vec::new();
     while let Some(arg) = args.next() {
         let word = arg.to_str().context("command option is not UTF-8")?;
         if word == "--help" || word == "-h" || word == "--version" {
@@ -129,6 +132,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
             }));
         }
         if word.starts_with('-') {
+            if word == "--zooid-mcp-workspace" {
+                let value = args
+                    .next()
+                    .context("option requires a value")?
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("option value must be UTF-8"))?;
+                if value.trim().is_empty() {
+                    bail!("--zooid-mcp-workspace requires a non-empty workspace label or ID");
+                }
+                zooid_mcp_workspaces.push(value);
+                continue;
+            }
             if !matches!(
                 word,
                 "--data-dir"
@@ -204,10 +219,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         zooid_provider,
         options.remove("--zooid-workdir"),
         options.remove("--local-mind"),
+        zooid_mcp_workspaces.is_empty(),
     ) {
-        (None, None, None, None) => None,
-        (Some(workspace), Some(provider), Some(workdir), local_mind) => Some(Zooids {
+        (None, None, None, None, true) => None,
+        (Some(workspace), Some(provider), Some(workdir), local_mind, _) => Some(Zooids {
             workspace,
+            extra_mcp_workspaces: zooid_mcp_workspaces,
             provider,
             workdir: workdir.into(),
             local_mind: local_mind.map(PathBuf::from),
@@ -365,6 +382,22 @@ mod tests {
             args(&with_mind).unwrap().zooids.unwrap().local_mind,
             Some(PathBuf::from("/provision/mini.json"))
         );
+        let with_extra = [
+            &["serve"][..],
+            &options,
+            &[
+                "--zooid-mcp-workspace",
+                "work",
+                "--zooid-mcp-workspace",
+                "work/management",
+            ],
+        ]
+        .concat();
+        assert_eq!(
+            args(&with_extra).unwrap().zooids.unwrap().extra_mcp_workspaces,
+            vec!["work".to_owned(), "work/management".to_owned()]
+        );
+        assert!(args(&["serve", "--zooid-mcp-workspace", "work"]).is_err());
         assert!(args(&["serve", "--local-mind", "/provision/mini.json"]).is_err());
         assert!(args(&[&["tools", "list"][..], &options].concat()).is_err());
 

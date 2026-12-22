@@ -97,13 +97,9 @@ impl HostedMcpAuthority {
         self.credential_dir.join(format!("{name}-{run:x}.mcp-token"))
     }
 
-    pub(super) fn grant_credential_path(&self, name: &str, run: Id, grant: Id) -> PathBuf {
-        if grant == run {
-            self.credential_path(name, run)
-        } else {
-            self.credential_dir
-                .join(format!("{name}-{run:x}-{grant:x}.mcp-token"))
-        }
+    pub(super) fn server_credential_path(&self, name: &str, run: Id, server: &str) -> PathBuf {
+        self.credential_dir
+            .join(format!("{name}-{run:x}-{server}.mcp-token"))
     }
 
     fn provision_grant(
@@ -111,6 +107,7 @@ impl HostedMcpAuthority {
         name: &str,
         run: Id,
         grant: Id,
+        path: PathBuf,
         workspace: Workspace,
     ) -> Result<PathBuf> {
         ensure_private_dir(&self.credential_dir).with_context(|| {
@@ -123,7 +120,6 @@ impl HostedMcpAuthority {
         getrandom::fill(&mut *raw).context("generate hosted MCP bearer credential")?;
         let token = Zeroizing::new(hex::encode(&*raw));
         let token_hash = blake3::hash(token.as_bytes());
-        let path = self.grant_credential_path(name, run, grant);
         write_atomic(&path, token.as_bytes())
             .with_context(|| format!("write hosted MCP credential {}", path.display()))?;
         let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,22 +153,25 @@ impl HostedMcpAuthority {
         run: Id,
         workspace: Workspace,
     ) -> Result<PathBuf> {
-        self.provision_grant(name, run, run, workspace)
+        let path = self.credential_path(name, run);
+        self.provision_grant(name, run, run, path, workspace)
     }
 
-    /// Issue an additional workspace-scoped bearer credential for the same
-    /// running zooid (`<name>-<run:x>-<grant:x>.mcp-token`), so one run can
-    /// hold distinct named MCP connections per workspace (e.g. `private` and
-    /// `work`) that all revoke atomically when `run` ends.
-    #[allow(dead_code)]
-    pub(super) fn provision_additional(
+    /// Issue an additional named workspace-scoped bearer credential for the same
+    /// running zooid (`<name>-<run:x>-<server>.mcp-token`), so one run can hold
+    /// distinct named MCP connections per workspace (e.g. `"faculties"` for
+    /// `private` and `"work"` for `work`) that all revoke atomically when `run` ends.
+    pub(super) fn provision_server(
         &self,
         name: &str,
         run: Id,
+        server: &str,
         workspace: Workspace,
     ) -> Result<(Id, PathBuf)> {
+        faculties::spawn::validate_mcp_server_name(server)?;
         let grant = *triblespace::core::id::genid();
-        let path = self.provision_grant(name, run, grant, workspace)?;
+        let path = self.server_credential_path(name, run, server);
+        let path = self.provision_grant(name, run, grant, path, workspace)?;
         Ok((grant, path))
     }
 
@@ -259,9 +258,21 @@ impl HostedMcpAuthority {
         }
     }
 
-    /// Remove a leftover credential file from a run owned by a previous process.
+    /// Remove leftover primary and extra-server credential files from a run
+    /// owned by a previous process.
     pub(super) fn cleanup_stale_credential(&self, name: &str, run: Id) {
         let _ = fs::remove_file(self.credential_path(name, run));
+        let prefix = format!("{name}-{run:x}-");
+        if let Ok(entries) = fs::read_dir(&self.credential_dir) {
+            for entry in entries.flatten() {
+                if let Some(file_name) = entry.file_name().to_str()
+                    && file_name.starts_with(&prefix)
+                    && file_name.ends_with(".mcp-token")
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 
     pub(super) fn grant_for(&self, grant: Id) -> Option<(String, Workspace)> {
