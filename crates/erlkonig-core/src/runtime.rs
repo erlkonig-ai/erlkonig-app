@@ -3681,8 +3681,14 @@ mod tests {
         // Provision two distinct hosted zooid runs on the same workspace.
         let run_a = *genid();
         let run_b = *genid();
-        let cred_a = app.hosted_mcp.provision("zooid-a", run_a, workspace.clone()).unwrap();
-        let cred_b = app.hosted_mcp.provision("zooid-b", run_b, workspace.clone()).unwrap();
+        let cred_a = app
+            .hosted_mcp
+            .provision("zooid-a", *genid(), run_a, workspace.clone())
+            .unwrap();
+        let cred_b = app
+            .hosted_mcp
+            .provision("zooid-b", *genid(), run_b, workspace.clone())
+            .unwrap();
         let token_a = std::fs::read_to_string(&cred_a).unwrap().trim().to_owned();
         let token_b = std::fs::read_to_string(&cred_b).unwrap().trim().to_owned();
 

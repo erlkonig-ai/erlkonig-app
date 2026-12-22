@@ -510,22 +510,21 @@ impl Children {
         };
         let mcp_authority = self.hosted_mcp.as_ref().map(|s| s.authority.clone());
         let provisioned_mcp = match (&self.hosted_mcp, hosted_workspace) {
-            (Some(session), Some(workspace)) => {
-                session
-                    .authority
-                    .provision(&launched.name, run, workspace)
-                    .and_then(|_| {
-                        for (server, extra_ws) in hosted_extra_workspaces {
-                            session.authority.provision_server(
-                                &launched.name,
-                                run,
-                                &server,
-                                extra_ws,
-                            )?;
-                        }
-                        Ok(())
-                    })
-            }
+            (Some(session), Some(workspace)) => session
+                .authority
+                .provision(&launched.name, launched.persona, run, workspace)
+                .and_then(|_| {
+                    for (server, extra_ws) in hosted_extra_workspaces {
+                        session.authority.provision_server(
+                            &launched.name,
+                            launched.persona,
+                            run,
+                            &server,
+                            extra_ws,
+                        )?;
+                    }
+                    Ok(())
+                }),
             (Some(_), None) => Err(anyhow::anyhow!(
                 "hosted MCP session had no resolved workspace binding"
             )),
@@ -812,7 +811,9 @@ mod hosted_mcp_fence_tests {
         let ws = test_workspace(dir.path());
         let authority = Arc::new(HostedMcpAuthority::new(dir.path().join("hosted-mcp")));
         let run = *genid();
-        let cred = authority.provision("still-running", run, ws).unwrap();
+        let cred = authority
+            .provision("still-running", *genid(), run, ws)
+            .unwrap();
         let token = std::fs::read_to_string(&cred).unwrap();
         assert_eq!(authority.authenticate(&token), Some(run));
         assert!(cred.exists());
@@ -873,9 +874,13 @@ mod hosted_mcp_fence_tests {
         let ws = test_workspace(dir.path());
         let authority = Arc::new(HostedMcpAuthority::new(dir.path().join("hosted-mcp")));
         let run_exit = *genid();
-        let cred_exit = authority.provision("exit-child", run_exit, ws.clone()).unwrap();
+        let cred_exit = authority
+            .provision("exit-child", *genid(), run_exit, ws.clone())
+            .unwrap();
         let run_shut = *genid();
-        let cred_shut = authority.provision("shut-child", run_shut, ws).unwrap();
+        let cred_shut = authority
+            .provision("shut-child", *genid(), run_shut, ws)
+            .unwrap();
 
         let worker_exit = std::thread::spawn(|| {
             Ok(Reaped {

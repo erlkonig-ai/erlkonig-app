@@ -46,6 +46,7 @@ use zeroize::Zeroizing;
 struct GrantRecord {
     run: Id,
     name: String,
+    persona: Id,
     workspace: Workspace,
     token_hash: blake3::Hash,
     credential_path: PathBuf,
@@ -105,6 +106,7 @@ impl HostedMcpAuthority {
     fn provision_grant(
         &self,
         name: &str,
+        persona: Id,
         run: Id,
         grant: Id,
         path: PathBuf,
@@ -132,6 +134,7 @@ impl HostedMcpAuthority {
             GrantRecord {
                 run,
                 name: name.to_owned(),
+                persona,
                 workspace,
                 token_hash,
                 credential_path: path.clone(),
@@ -145,16 +148,17 @@ impl HostedMcpAuthority {
     }
 
     /// Issue a fresh ephemeral per-run bearer credential bound to `workspace`
-    /// and publish it atomically (mode 0600) to `<name>-<run:x>.mcp-token`.
+    /// and `persona` and publish it atomically (mode 0600) to `<name>-<run:x>.mcp-token`.
     /// Fails closed without registering a grant if directory/file setup fails.
     pub(super) fn provision(
         &self,
         name: &str,
+        persona: Id,
         run: Id,
         workspace: Workspace,
     ) -> Result<PathBuf> {
         let path = self.credential_path(name, run);
-        self.provision_grant(name, run, run, path, workspace)
+        self.provision_grant(name, persona, run, run, path, workspace)
     }
 
     /// Issue an additional named workspace-scoped bearer credential for the same
@@ -164,6 +168,7 @@ impl HostedMcpAuthority {
     pub(super) fn provision_server(
         &self,
         name: &str,
+        persona: Id,
         run: Id,
         server: &str,
         workspace: Workspace,
@@ -171,7 +176,7 @@ impl HostedMcpAuthority {
         faculties::spawn::validate_mcp_server_name(server)?;
         let grant = *triblespace::core::id::genid();
         let path = self.server_credential_path(name, run, server);
-        let path = self.provision_grant(name, run, grant, path, workspace)?;
+        let path = self.provision_grant(name, persona, run, grant, path, workspace)?;
         Ok((grant, path))
     }
 
@@ -298,6 +303,14 @@ impl HostedMcpAuthority {
                     .map(|record| (*grant, record.workspace.clone()))
             })
             .collect()
+    }
+
+    pub(super) fn identity_for(&self, grant: Id) -> Option<(String, Id)> {
+        let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .by_grant
+            .get(&grant)
+            .map(|record| (record.name.clone(), record.persona))
     }
 
     pub(super) fn workspace_for(&self, grant: Id) -> Option<Workspace> {
@@ -494,6 +507,151 @@ impl HostedDispatch {
         Ok(())
     }
 
+    /// Validate hosted MCP arguments (no workspace override, and actor-bound
+    /// write fields match the authenticated run's typed persona `Id`) and pin
+    /// Relations-resolved selectors to the canonical lowercase 32-hex `Id` so
+    /// boundary approval hashing and downstream execution share identical bytes.
+    fn prepare_hosted_arguments(
+        &self,
+        grant: Id,
+        workspace: &Workspace,
+        signer: faculties::storage::NodeId,
+        name: &str,
+        arguments: Bytes,
+    ) -> Result<Bytes> {
+        let value: Value = serde_json::from_slice(arguments.as_ref())
+            .map_err(|_| mcp::invalid_arguments("tool arguments must be a JSON object"))?;
+        let Value::Object(mut map) = value else {
+            return Err(mcp::invalid_arguments("tool arguments must be a JSON object"));
+        };
+        if map.contains_key("workspace") {
+            return Err(mcp::invalid_arguments(
+                "hosted MCP session is pinned to its granted workspace; caller-supplied workspace argument is rejected",
+            ));
+        }
+        let Some(binding) = catalog::caller_persona_binding(name, &map) else {
+            return Ok(arguments);
+        };
+        let field = binding.field();
+        let Some(raw) = map.get(field) else {
+            return Ok(arguments);
+        };
+        if raw.is_null() {
+            return Ok(arguments);
+        }
+        let Some(supplied) = raw.as_str() else {
+            return Err(mcp::invalid_arguments(format!(
+                "hosted MCP {name}.{field} must be a string"
+            )));
+        };
+        let trimmed = supplied.trim();
+        if trimmed.is_empty() {
+            return Err(mcp::invalid_arguments(format!(
+                "hosted MCP {name}.{field} must not be empty"
+            )));
+        }
+        let Some((grant_name, grant_persona)) = self.authority.identity_for(grant) else {
+            bail!("hosted MCP grant is withdrawn");
+        };
+        let canonical_hex = format!("{grant_persona:x}");
+        let pinned_value = match binding {
+            catalog::CallerPersonaBinding::RelationsId(_) => {
+                if let Some(parsed_id) = Id::from_hex(trimmed) {
+                    if parsed_id != grant_persona {
+                        return Err(mcp::invalid_arguments(format!(
+                            "hosted MCP session is bound to {grant_name} ({canonical_hex}); \
+                             {name}.{field} cannot act as {trimmed:?}"
+                        )));
+                    }
+                    if supplied == canonical_hex {
+                        return Ok(arguments);
+                    }
+                    canonical_hex
+                } else {
+                    if !workspace
+                        .routes
+                        .contains_key(&faculties::schemas::relations::DEFAULT_SCOPE_ID)
+                    {
+                        return Err(mcp::invalid_arguments(format!(
+                            "hosted MCP session is bound to {grant_name} ({canonical_hex}); \
+                             cannot verify label {trimmed:?} for {name}.{field} in workspace {:?} \
+                             without a Relations route (pass exact id {canonical_hex})",
+                            workspace.label
+                        )));
+                    }
+                    let owner = self.owner_for(grant, workspace, signer)?;
+                    let resolved = faculties::relations::operations::resolve_writer(
+                        &owner.storage,
+                        trimmed,
+                    )
+                    .map_err(|error| {
+                        mcp::invalid_arguments(format!(
+                            "hosted MCP session is bound to {grant_name} ({canonical_hex}); \
+                             {name}.{field} selector {trimmed:?} could not be verified: {error:#}"
+                        ))
+                    })?;
+                    if resolved != grant_persona {
+                        return Err(mcp::invalid_arguments(format!(
+                            "hosted MCP session is bound to {grant_name} ({canonical_hex}); \
+                             {name}.{field} resolved {trimmed:?} to {resolved:x}, refusing \
+                             cross-persona action"
+                        )));
+                    }
+                    canonical_hex
+                }
+            }
+            catalog::CallerPersonaBinding::LiteralName(_) => {
+                if trimmed == grant_name {
+                    if supplied == grant_name {
+                        return Ok(arguments);
+                    }
+                    grant_name
+                } else if let Some(parsed_id) = Id::from_hex(trimmed) {
+                    if parsed_id != grant_persona {
+                        return Err(mcp::invalid_arguments(format!(
+                            "hosted MCP session is bound to {grant_name} ({canonical_hex}); \
+                             {name}.{field} cannot act as {trimmed:?}"
+                        )));
+                    }
+                    grant_name
+                } else {
+                    if !workspace
+                        .routes
+                        .contains_key(&faculties::schemas::relations::DEFAULT_SCOPE_ID)
+                    {
+                        return Err(mcp::invalid_arguments(format!(
+                            "hosted MCP session is bound to {grant_name} ({canonical_hex}); \
+                             {name}.{field} cannot act as {trimmed:?}"
+                        )));
+                    }
+                    let owner = self.owner_for(grant, workspace, signer)?;
+                    let resolved = faculties::relations::operations::resolve_writer(
+                        &owner.storage,
+                        trimmed,
+                    )
+                    .map_err(|error| {
+                        mcp::invalid_arguments(format!(
+                            "hosted MCP session is bound to {grant_name} ({canonical_hex}); \
+                             {name}.{field} selector {trimmed:?} could not be verified: {error:#}"
+                        ))
+                    })?;
+                    if resolved != grant_persona {
+                        return Err(mcp::invalid_arguments(format!(
+                            "hosted MCP session is bound to {grant_name} ({canonical_hex}); \
+                             {name}.{field} resolved {trimmed:?} to {resolved:x}, refusing \
+                             cross-persona action"
+                        )));
+                    }
+                    grant_name
+                }
+            }
+        };
+        map.insert(field.to_owned(), Value::String(pinned_value));
+        let encoded = serde_json::to_vec(&Value::Object(map))
+            .context("encode pinned hosted MCP arguments")?;
+        Ok(Bytes::from(encoded))
+    }
+
     fn workspace_allows_tool(&self, workspace: &Workspace, name: &str) -> bool {
         self.schema
             .required_roles(name)
@@ -644,8 +802,8 @@ impl ScopedFaculty for HostedDispatch {
         let Some(gate) = &self.tool_gate else {
             return Ok(None);
         };
-        Self::reject_workspace_override(&arguments)?;
-        let (workspace, _) = self.verify_grant(grant)?;
+        let (workspace, signer) = self.verify_grant(grant)?;
+        let arguments = self.prepare_hosted_arguments(grant, &workspace, signer, name, arguments)?;
         let label = self.subject_label(grant, &workspace);
         let Some(pause) = gate.prepare_boundary(grant, &label, name, arguments.as_ref())? else {
             return Ok(None);
@@ -658,8 +816,9 @@ impl ScopedFaculty for HostedDispatch {
     }
 
     fn call(&self, grant: Id, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
-        Self::reject_workspace_override(&arguments)?;
         let (workspace, signer) = self.verify_grant(grant)?;
+        let arguments =
+            self.prepare_hosted_arguments(grant, &workspace, signer.clone(), name, arguments)?;
         if let Some(gate) = &self.tool_gate {
             let label = self.subject_label(grant, &workspace);
             gate.check_boundary(grant, &label, name, arguments.as_ref())?;

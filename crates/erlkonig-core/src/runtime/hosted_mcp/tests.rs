@@ -243,7 +243,10 @@ fn hosted_session_catalog_matches_standalone_and_enforces_workspace_and_signer_b
     let client = h.client();
 
     let run_a = *genid();
-    let cred_path = h.authority.provision("sol-test", run_a, ws_a.clone()).unwrap();
+    let cred_path = h
+        .authority
+        .provision("sol-test", *genid(), run_a, ws_a.clone())
+        .unwrap();
     assert_eq!(
         cred_path,
         h.dir.path().join("hosted-mcp").join(format!("sol-test-{run_a:x}.mcp-token"))
@@ -422,7 +425,10 @@ fn hosted_session_catalog_matches_standalone_and_enforces_workspace_and_signer_b
 
     // 5. Signer change on disk fails closed on BOTH tools/list and tools/call (even on a fresh valid workspace B grant).
     let run_b = *genid();
-    let cred_b = h.authority.provision("sol-b", run_b, ws_b.clone()).unwrap();
+    let cred_b = h
+        .authority
+        .provision("sol-b", *genid(), run_b, ws_b.clone())
+        .unwrap();
     let token_b = fs::read_to_string(&cred_b).unwrap();
     let (status, sess_b, _) = h.init_session(&client, &token_b);
     assert_eq!(status, 200);
@@ -514,7 +520,10 @@ fn shared_storage_serves_delivery_workspace_dispatch_and_hosted_across_workspace
         assert_eq!(st, 200, "{body}");
     }
     let run_a = *genid();
-    let cred_a = h.authority.provision("shared-a", run_a, ws_a.clone()).unwrap();
+    let cred_a = h
+        .authority
+        .provision("shared-a", *genid(), run_a, ws_a.clone())
+        .unwrap();
     let token_a = fs::read_to_string(&cred_a).unwrap();
     let (st, sess_a, _) = h.init_session(&client, &token_a);
     assert_eq!(st, 200);
@@ -570,7 +579,10 @@ fn shared_storage_serves_delivery_workspace_dispatch_and_hosted_across_workspace
 fn hosted_stdio_bridge_uses_per_run_credential_and_fails_closed_on_revocation() {
     let (h, ws_a, _) = Harness::start();
     let run = *genid();
-    let cred = h.authority.provision("bridge-zooid", run, ws_a).unwrap();
+    let cred = h
+        .authority
+        .provision("bridge-zooid", *genid(), run, ws_a)
+        .unwrap();
 
     // Non-loopback URL is refused by stdio_command without touching any network.
     let err = transport::stdio_command(&[
@@ -661,7 +673,9 @@ fn hosted_children_revoke_at_cancel_before_reap_and_on_failed_start_with_retry()
 
     let authority = Arc::new(HostedMcpAuthority::new(dir.path().join("hosted-mcp")));
     let run1 = *genid();
-    let cred1 = authority.provision("cancel-test", run1, ws.clone()).unwrap();
+    let cred1 = authority
+        .provision("cancel-test", *genid(), run1, ws.clone())
+        .unwrap();
     let token1 = fs::read_to_string(&cred1).unwrap();
     assert_eq!(authority.authenticate(&token1), Some(run1));
     assert!(cred1.exists());
@@ -674,7 +688,9 @@ fn hosted_children_revoke_at_cancel_before_reap_and_on_failed_start_with_retry()
     // Retry creates a distinct per-run credential path and fresh token!
     let run2 = *genid();
     assert_ne!(run1, run2);
-    let cred2 = authority.provision("cancel-test", run2, ws).unwrap();
+    let cred2 = authority
+        .provision("cancel-test", *genid(), run2, ws)
+        .unwrap();
     assert_ne!(cred1, cred2);
     let token2 = fs::read_to_string(&cred2).unwrap();
     assert_ne!(token1, token2);
@@ -796,8 +812,18 @@ end HostedCalc
     };
     let run_a = *genid();
     let run_b = *genid();
-    let token_a = fs::read_to_string(h.authority.provision("zooid-a", run_a, ws_a).unwrap()).unwrap();
-    let token_b = fs::read_to_string(h.authority.provision("zooid-b", run_b, ws_b).unwrap()).unwrap();
+    let token_a = fs::read_to_string(
+        h.authority
+            .provision("zooid-a", *genid(), run_a, ws_a)
+            .unwrap(),
+    )
+    .unwrap();
+    let token_b = fs::read_to_string(
+        h.authority
+            .provision("zooid-b", *genid(), run_b, ws_b)
+            .unwrap(),
+    )
+    .unwrap();
 
     let (st_a, sess_a, _) = h.init_session(&client, &token_a);
     assert_eq!(st_a, 200);
@@ -1002,8 +1028,8 @@ fn live_tools_list_changed_sse_and_stdio_bridge_refresh_across_workspaces_and_re
     // 2. Provision two live hosted zooid stdio bridges: Bridge A (Workspace A) and Bridge B (Workspace B).
     let run_a = *genid();
     let run_b = *genid();
-    let cred_a = h.authority.provision("zooid-a", run_a, ws_a).unwrap();
-    let cred_b = h.authority.provision("zooid-b", run_b, ws_b).unwrap();
+    let cred_a = h.authority.provision("zooid-a", *genid(), run_a, ws_a).unwrap();
+    let cred_b = h.authority.provision("zooid-b", *genid(), run_b, ws_b).unwrap();
 
     let lean_v1 = r#"namespace LiveNotify
 def tag : String := "live-notify-v1"
@@ -1375,7 +1401,7 @@ fn project_workspace_grant_hides_and_refuses_personal_tools() {
     let run = *genid();
     let cred = h
         .authority
-        .provision("proj-worker", run, project_ws.clone())
+        .provision("proj-worker", *genid(), run, project_ws.clone())
         .unwrap();
     let token = fs::read_to_string(&cred).unwrap();
     let client = reqwest::blocking::Client::new();
@@ -1483,13 +1509,14 @@ fn multi_grant_run_isolates_private_and_project_connections_and_revokes_both() {
     };
 
     let run = *genid();
+    let multi_persona = *genid();
     let cred_private = h
         .authority
-        .provision("multi-zooid", run, ws_private.clone())
+        .provision("multi-zooid", multi_persona, run, ws_private.clone())
         .unwrap();
     let (grant_project, cred_project) = h
         .authority
-        .provision_server("multi-zooid", run, "work", ws_project.clone())
+        .provision_server("multi-zooid", multi_persona, run, "work", ws_project.clone())
         .unwrap();
     assert_ne!(grant_project, run);
     assert_ne!(cred_private, cred_project);
@@ -1591,5 +1618,421 @@ fn multi_grant_run_isolates_private_and_project_connections_and_revokes_both() {
         )
         .0,
         401
+    );
+}
+
+#[test]
+fn hosted_persona_binding_refuses_cross_persona_writes_and_pins_relations_id() {
+    let (h, ws_a, _ws_b) = Harness::start();
+    let client = reqwest::blocking::Client::new();
+
+    // Seed two active Relations persons (`alice` with alias `ali`, and `bob`)
+    // through the unbound node operator bearer on `ws_a`.
+    let (op_status, op_sess, _) = h.init_session(&client, &h.node_token);
+    assert_eq!(op_status, 200);
+    let op_sess = op_sess.unwrap();
+    let ws_a_hex = format!("{:X}", ws_a.id);
+
+    let alice_id = *genid();
+    let bob_id = *genid();
+    let alice_hex = format!("{alice_id:x}");
+    let bob_hex = format!("{bob_id:x}");
+
+    let (s, body) = h.post(
+        &client,
+        &h.node_token,
+        &op_sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "relations_add",
+                "arguments": {
+                    "workspace": ws_a_hex,
+                    "id": alice_hex,
+                    "label": "alice",
+                    "profile": { "aliases": ["ali"] }
+                }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(!body.contains("\"isError\":true") && !body.contains("\"error\""), "{body}");
+
+    let (s, body) = h.post(
+        &client,
+        &h.node_token,
+        &op_sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "relations_add",
+                "arguments": {
+                    "workspace": ws_a_hex,
+                    "id": bob_hex,
+                    "label": "bob"
+                }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(!body.contains("\"isError\":true") && !body.contains("\"error\""), "{body}");
+
+    // Provision a hosted zooid grant bound to `alice` (`alice_id`) on `ws_a`.
+    let run = *genid();
+    let cred = h
+        .authority
+        .provision("alice", alice_id, run, ws_a.clone())
+        .unwrap();
+    let tok = fs::read_to_string(&cred).unwrap();
+    let (s, sess, _) = h.init_session(&client, &tok);
+    assert_eq!(s, 200);
+    let sess = sess.unwrap();
+
+    // 1. Cross-persona `message_send` by label or hex is refused with -32602.
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "message_send",
+                "arguments": { "from": "bob", "to": "alice", "text": "placeholder" }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(
+        body.contains("-32602") && body.contains("refusing cross-persona"),
+        "expected cross-persona refusal for label mismatch: {body}"
+    );
+
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "message_send",
+                "arguments": { "from": bob_hex, "to": "alice", "text": "placeholder" }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(
+        body.contains("-32602") && body.contains("cannot act as"),
+        "expected cross-persona refusal for hex mismatch: {body}"
+    );
+
+    // 2. Own alias (`ali`) and own uppercase hex succeed and pin to `alice_id`.
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "message_send",
+                "arguments": { "from": "ali", "to": "bob", "text": "hello from alias" }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(!body.contains("\"isError\":true") && !body.contains("\"error\""), "{body}");
+    assert!(body.contains(&alice_hex), "expected sender id {alice_hex}: {body}");
+
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "message_send",
+                "arguments": {
+                    "from": alice_hex.to_uppercase(),
+                    "to": "bob",
+                    "text": "hello from hex"
+                }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(!body.contains("\"isError\":true") && !body.contains("\"error\""), "{body}");
+
+    // 3. Unbound operator bearer (`node_token`) keeps full behaviour and can send as `bob`.
+    let (s, body) = h.post(
+        &client,
+        &h.node_token,
+        &op_sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "message_send",
+                "arguments": {
+                    "workspace": ws_a_hex,
+                    "from": "bob",
+                    "to": "alice",
+                    "text": "hello from bob"
+                }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(!body.contains("\"isError\":true") && !body.contains("\"error\""), "{body}");
+
+    // 4. Read-only `message_list` across personas stays open; cross-persona ack is refused.
+    let (s, bob_inbox) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "message_list",
+                "arguments": { "reader": "bob" }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{bob_inbox}");
+    assert!(bob_inbox.contains("hello from alias"), "{bob_inbox}");
+    assert!(!bob_inbox.contains("placeholder"), "{bob_inbox}");
+
+    // `message_ack_all` with `by: bob` is refused, while `by: alice, from: bob` succeeds
+    // because `from` is a sender filter, not the actor.
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "message_ack_all",
+                "arguments": { "by": "bob", "from": "alice" }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(body.contains("-32602") && body.contains("refusing cross-persona"), "{body}");
+
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": {
+                "name": "message_ack_all",
+                "arguments": { "by": "alice", "from": "bob" }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(!body.contains("\"isError\":true") && !body.contains("\"error\""), "{body}");
+
+    // 5. `goals_add` & `memory_create` refuse cross-persona attribution, allow own & omitted.
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "tools/call",
+            "params": {
+                "name": "goals_add",
+                "arguments": { "title": "Spoofed goal", "persona": "bob" }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(body.contains("-32602") && body.contains("refusing cross-persona"), "{body}");
+
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 19,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_create",
+                "arguments": { "summary": "Spoofed memory", "persona": "bob" }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(body.contains("-32602") && body.contains("refusing cross-persona"), "{body}");
+
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_create",
+                "arguments": { "summary": "Alice memory", "persona": "alice" }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(!body.contains("\"isError\":true") && !body.contains("\"error\""), "{body}");
+
+    // 6. `orient_poll` keeps non-consuming peek=true open across personas, refuses peek=false.
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "orient_poll",
+                "arguments": { "persona": "bob" }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(!body.contains("\"isError\":true") && !body.contains("\"error\""), "{body}");
+
+    let (s, body) = h.post(
+        &client,
+        &tok,
+        &sess,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "orient_poll",
+                "arguments": { "persona": "bob", "peek": false }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(body.contains("-32602") && body.contains("refusing cross-persona"), "{body}");
+
+    // 7. Workspace WITHOUT a Relations route: exact own hex passes direct-ID path
+    //    (`secrets_request_declare`), wrong hex and unverified label are refused.
+    let ws_no_rel = {
+        let mut guard = h.node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let view = store.config().unwrap();
+        let mut ws = Workspace::new("Secrets No Relations");
+        ws.routes = ws_a.routes.clone();
+        ws.routes
+            .remove(&faculties::schemas::relations::DEFAULT_SCOPE_ID);
+        let id = store.put_workspace(&view, &ws).unwrap();
+        let view = store.config().unwrap();
+        view.workspace(id).unwrap().unwrap()
+    };
+    let (_, cred_no_rel) = h
+        .authority
+        .provision_server("alice", alice_id, run, "norel", ws_no_rel)
+        .unwrap();
+    let tok_no_rel = fs::read_to_string(&cred_no_rel).unwrap();
+    let (s, sess_no_rel, _) = h.init_session(&client, &tok_no_rel);
+    assert_eq!(s, 200);
+    let sess_no_rel = sess_no_rel.unwrap();
+
+    // Direct own hex `requester` succeeds without Relations.
+    let (s, body) = h.post(
+        &client,
+        &tok_no_rel,
+        &sess_no_rel,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "secrets_request_declare",
+                "arguments": {
+                    "label": "API Token",
+                    "reason": "test direct hex",
+                    "requester": alice_hex,
+                    "recipient": bob_hex,
+                    "fields": [{ "name": "token", "kind": "custom-secret" }]
+                }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(!body.contains("\"isError\":true") && !body.contains("\"error\""), "{body}");
+
+    // Mismatched hex `requester` is refused.
+    let (s, body) = h.post(
+        &client,
+        &tok_no_rel,
+        &sess_no_rel,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {
+                "name": "secrets_request_declare",
+                "arguments": {
+                    "label": "Spoofed Token",
+                    "reason": "test wrong hex",
+                    "requester": bob_hex,
+                    "recipient": alice_hex,
+                    "fields": [{ "name": "token", "kind": "custom-secret" }]
+                }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(body.contains("-32602") && body.contains("cannot act as"), "{body}");
+
+    // Unverified label `requester: "alice"` in a workspace without Relations is refused.
+    let (s, body) = h.post(
+        &client,
+        &tok_no_rel,
+        &sess_no_rel,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "tools/call",
+            "params": {
+                "name": "secrets_request_declare",
+                "arguments": {
+                    "label": "Unverified Label Token",
+                    "reason": "test label without relations",
+                    "requester": "alice",
+                    "recipient": bob_hex,
+                    "fields": [{ "name": "token", "kind": "custom-secret" }]
+                }
+            }
+        }),
+    );
+    assert_eq!(s, 200, "{body}");
+    assert!(
+        body.contains("-32602") && body.contains("without a Relations route"),
+        "{body}"
     );
 }
