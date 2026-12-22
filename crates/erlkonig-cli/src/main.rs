@@ -33,6 +33,10 @@ fn run() -> Result<bool> {
         erlkonig_core::runtime::run_alarm_command(&argv.collect::<Vec<_>>())?;
         return Ok(true);
     }
+    if argv.peek().is_some_and(|arg| arg == "body") {
+        erlkonig_core::runtime::run_body_command(&argv.collect::<Vec<_>>())?;
+        return Ok(true);
+    }
     if argv.peek().is_some_and(|arg| arg == "discord-live") {
         erlkonig_core::runtime::run_discord_live_command(argv.skip(1))?;
         return Ok(true);

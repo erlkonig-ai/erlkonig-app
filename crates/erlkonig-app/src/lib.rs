@@ -35,6 +35,11 @@ pub fn transport_command(args: &[std::ffi::OsString]) -> Result<bool, String> {
             .map_err(|error| format!("{error:#}"))?;
         return Ok(true);
     }
+    if args.first().is_some_and(|arg| arg == "body") {
+        erlkonig_core::runtime::run_body_command(args)
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
+    }
     if args.first().is_some_and(|arg| arg == "cutover") {
         return erlkonig_core::config_projection::command(&args[1..])
             .map_err(|error| format!("{error:#}"));
@@ -83,6 +88,14 @@ mod tests {
             transport_command(&args(&["alarm", "--pile", "/tmp/unused.pile"])),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn body_dispatches_and_stays_disabled_until_configured() {
+        assert_eq!(transport_command(&args(&["body"])), Ok(true));
+        let err = transport_command(&args(&["body", "pose"])).unwrap_err();
+        assert!(err.contains("disabled until configured"), "{err}");
+        assert!(!err.contains("mcp-stdio"), "{err}");
     }
 }
 
