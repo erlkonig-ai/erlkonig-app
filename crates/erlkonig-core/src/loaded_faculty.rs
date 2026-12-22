@@ -2309,6 +2309,8 @@ impl WorkspaceFacultyRuntime {
 pub mod host_abi;
 
 #[cfg(test)]
+mod rust_alarm_tests;
+#[cfg(test)]
 mod rust_decisions_tests;
 #[cfg(test)]
 mod rust_goals_tests;
