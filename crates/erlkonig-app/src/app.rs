@@ -1528,6 +1528,7 @@ mod tests {
                     mcp_port: 0,
                     maintenance_enabled: false,
                     relays: Some(Default::default()),
+                    mesh_seeds: Default::default(),
                 },
             )
             .unwrap();

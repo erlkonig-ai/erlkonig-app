@@ -3997,3 +3997,72 @@ fn consolidate_workspace_keeps_swarm_health_and_models_separate_and_refuses_shar
     config.node.lock().unwrap().take().unwrap().close().unwrap();
 }
 
+
+#[test]
+fn config_set_settings_sets_preserves_and_clears_mesh_seeds() {
+    let f = Fixture::new();
+    let seed = format!("{}@203.0.113.10:4433", "b4".repeat(32));
+    let upper = format!("{}@203.0.113.10:4433", "B4".repeat(32));
+
+    let first = f.inspect();
+    assert_eq!(first["settings"]["mesh_seeds"], json!([]));
+
+    // Invalid invite refuses without writing.
+    let err = f
+        .call(
+            "config_set_settings",
+            json!({
+                "observation": first["observation"],
+                "mcp_port": 41773,
+                "maintenance_enabled": true,
+                "mesh_seeds": ["bogus-invite"]
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("not a valid invite"), "{err}");
+
+    // Valid invite writes canonical lowercase form.
+    let set = f
+        .call(
+            "config_set_settings",
+            json!({
+                "observation": first["observation"],
+                "mcp_port": 41773,
+                "maintenance_enabled": true,
+                "mesh_seeds": [upper]
+            }),
+        )
+        .unwrap();
+    assert_eq!(set["settings"]["mesh_seeds"], json!([seed]));
+
+    // Omitting mesh_seeds preserves observed seed while changing another field.
+    let second = f.inspect();
+    assert_eq!(second["settings"]["mesh_seeds"], json!([seed]));
+    assert_eq!(second["settings_revisions"][0]["mesh_seeds"], json!([seed]));
+    let kept = f
+        .call(
+            "config_set_settings",
+            json!({
+                "observation": second["observation"],
+                "mcp_port": 41773,
+                "maintenance_enabled": false
+            }),
+        )
+        .unwrap();
+    assert_eq!(kept["settings"]["mesh_seeds"], json!([seed]));
+
+    // Passing [] turns mesh off.
+    let third = f.inspect();
+    let cleared = f
+        .call(
+            "config_set_settings",
+            json!({
+                "observation": third["observation"],
+                "mcp_port": 41773,
+                "maintenance_enabled": false,
+                "mesh_seeds": []
+            }),
+        )
+        .unwrap();
+    assert_eq!(cleared["settings"]["mesh_seeds"], json!([]));
+}

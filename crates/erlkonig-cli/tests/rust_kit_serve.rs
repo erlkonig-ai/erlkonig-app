@@ -78,6 +78,7 @@ fn prepare_node(prefix: &str) -> (Scratch, PathBuf, PathBuf, PathBuf, PathBuf) {
                 mcp_port: port,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();

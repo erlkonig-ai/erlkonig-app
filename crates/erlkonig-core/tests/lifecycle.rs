@@ -40,6 +40,7 @@ fn fixture() -> (tempfile::TempDir, Layout) {
             mcp_port: 0,
             maintenance_enabled: false,
             relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -61,6 +62,7 @@ fn switched_fixture() -> (tempfile::TempDir, Layout) {
             mcp_port: 0,
             maintenance_enabled: false,
             relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -540,6 +542,7 @@ fn maintenance_changes_do_not_change_identity_or_store_and_restart_preserves_set
             mcp_port: 0,
             maintenance_enabled: true,
             relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -551,6 +554,7 @@ fn maintenance_changes_do_not_change_identity_or_store_and_restart_preserves_set
             mcp_port: 0,
             maintenance_enabled: false,
             relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -581,6 +585,7 @@ fn two_app_directories_cannot_start_two_endpoints_for_one_identity() {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -610,6 +615,7 @@ fn unreadable_config_stops_the_owned_session() {
             mcp_port: 0,
             maintenance_enabled: true,
             relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -646,6 +652,7 @@ fn gui_fixture() {
             mcp_port: 0,
             maintenance_enabled: false,
             relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         },
     )
     .unwrap();
@@ -691,6 +698,7 @@ fn force_quit_fixture() {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -839,6 +847,7 @@ mod rules {
                 mcp_port: 0,
                 maintenance_enabled,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();

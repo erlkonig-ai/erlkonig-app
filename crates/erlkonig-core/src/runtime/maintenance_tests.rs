@@ -230,6 +230,7 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
                 mcp_port: 0,
                 maintenance_enabled: true,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
             &identity,
             observed,

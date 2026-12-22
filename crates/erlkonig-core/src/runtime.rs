@@ -1657,6 +1657,7 @@ fn controller(
                         .iter()
                         .map(ToString::to_string)
                         .collect();
+                    s.node.mesh_seeds = next.mesh_seeds.iter().cloned().collect();
                     s.warnings = if next.mcp_port != initial_port {
                         vec!["Restart Erlkonig to use the changed MCP port.".into()]
                     } else {
@@ -2160,7 +2161,7 @@ fn node_session(
                 bind: None,
                 // The node's relay setting, or the app default while unset.
                 relays: settings.effective_relays(),
-                mesh: None,
+                mesh: settings.effective_mesh(),
             },
         )
         .context("cannot start native node endpoint")?;
@@ -2596,6 +2597,7 @@ mod tests {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -2650,6 +2652,7 @@ mod tests {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -2675,6 +2678,47 @@ mod tests {
     }
 
     #[test]
+    fn mesh_seed_change_recycles_the_sync_session_and_status_reports_mesh_seeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+                relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        node.close().unwrap();
+        let mut app = Runtime::start_with_guard(&layout, Arc::new(|| Ok(()))).unwrap();
+        let first = wait_for(&app, |s| s.node.services == ServiceState::Running);
+        assert_eq!(first.node.sessions_started, 1);
+        assert!(first.node.mesh_seeds.is_empty(), "mesh off by default");
+        // A loopback seed invite nobody serves: never leaves the host.
+        let seed = format!("{}@127.0.0.1:9", "a5".repeat(32));
+        with_node(&app.node, |node| {
+            let view = node.config()?;
+            let mut settings = view.settings()?;
+            let parsed = crate::node_store::parse_mesh_seed(&seed)?;
+            settings.mesh_seeds.insert(parsed.to_string());
+            node.put_settings(&view, &settings).map(|_| ())
+        })
+        .unwrap();
+        let recycled = wait_for(&app, |s| {
+            s.node.sessions_started == 2 && s.node.services == ServiceState::Running
+        });
+        assert_eq!(recycled.node.mesh_seeds, vec![seed]);
+        app.finish().unwrap();
+    }
+
+    #[test]
     fn early_startup_failure_is_persisted_before_any_session_is_ready() {
         use triblespace::core::{collection::CollectionSnapshotExt, metadata, repo::BlobStoreGet};
         use triblespace::prelude::*;
@@ -2692,6 +2736,7 @@ mod tests {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -2750,6 +2795,7 @@ mod tests {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -2813,6 +2859,7 @@ mod tests {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -2855,6 +2902,7 @@ mod tests {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -3046,6 +3094,7 @@ mod tests {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -3490,6 +3539,7 @@ mod tests {
                 mcp_port: 0,
                 maintenance_enabled: true,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -3583,6 +3633,7 @@ mod tests {
                 mcp_port: 0,
                 maintenance_enabled: true,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -3795,6 +3846,7 @@ mod tests {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();

@@ -63,6 +63,7 @@ fn prepare_synthetic_node(
                 mcp_port,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();

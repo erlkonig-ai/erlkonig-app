@@ -31,6 +31,7 @@ fn terminal_codex_failure_survives_refresh_and_clears_on_owner_reopen() {
         mcp_port: 0,
         maintenance_enabled: false,
         relays: Some(Default::default()),
+        mesh_seeds: Default::default(),
     };
     let view = node.config().unwrap();
     node.put_settings(&view, &settings).unwrap();

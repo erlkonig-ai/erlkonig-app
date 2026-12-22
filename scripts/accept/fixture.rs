@@ -72,6 +72,7 @@ fn main() {
             maintenance_enabled: false,
             // Isolated acceptance: relays off, never the public relay.
             relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         },
     )
     .unwrap();

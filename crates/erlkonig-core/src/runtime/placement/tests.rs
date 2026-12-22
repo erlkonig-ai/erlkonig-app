@@ -248,6 +248,7 @@ impl Scratch {
                 mcp_port: 0,
                 maintenance_enabled,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )?;
         let mut workspace = crate::workspace::Workspace::new("Placement fixture");

@@ -41,6 +41,10 @@ pub struct NodeStatus {
     /// default while unset); empty means relays off.
     #[serde(default)]
     pub relays: Vec<String>,
+    /// The `iroh-mesh` seed invites configured for this node's sync endpoint;
+    /// empty means the peer-layer mesh is off.
+    #[serde(default)]
+    pub mesh_seeds: Vec<String>,
     pub sync_running: bool,
     pub maintenance_running: bool,
     pub services: ServiceState,

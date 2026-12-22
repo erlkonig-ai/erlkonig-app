@@ -51,6 +51,7 @@ fn scheduled_turns(provider: Provider, name: &str) -> Result<()> {
             mcp_port: 0,
             maintenance_enabled: true,
             relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         },
     )?;
     for role in ["orient-receipts", "compass", "rules"] {
@@ -332,6 +333,7 @@ fn scheduled_occurrence_rule_fires_with_auto_provider_through_real_node_clock() 
             mcp_port: 0,
             maintenance_enabled: true,
             relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         },
     )?;
     for role in ["orient-receipts", "rules", "quota"] {

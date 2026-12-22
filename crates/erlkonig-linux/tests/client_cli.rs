@@ -46,6 +46,7 @@ fn start_synthetic_owner() -> (tempfile::TempDir, PathBuf, Runtime, String) {
                 mcp_port: port,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();

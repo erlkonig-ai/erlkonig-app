@@ -174,7 +174,8 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                     "settings":match view.settings() {Ok(value)=>json!({"port":value.mcp_port,
                         "maintenance":value.maintenance_enabled,
                         "relays":value.effective_relays().iter().map(ToString::to_string).collect::<Vec<_>>(),
-                        "relays_default":value.relays.is_none()}),
+                        "relays_default":value.relays.is_none(),
+                        "mesh_seeds":value.mesh_seeds.iter().cloned().collect::<Vec<_>>()}),
                         Err(error)=>json!({"problem":format!("{error:#}")})},
                     "workspaces":workspaces});
             }
@@ -243,6 +244,7 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                 mcp_port: request.mcp_port,
                 maintenance_enabled: request.maintenance_enabled,
                 relays: None,
+                mesh_seeds: Default::default(),
             };
             let mut plan = crate::migration::MigrationPlan::prepare(
                 &source,

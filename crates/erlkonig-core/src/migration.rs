@@ -99,6 +99,11 @@ impl MigrationPlan {
             .collect();
             let explicit =
                 exists!(pattern!(&facts, [{state @ attrs::relays_explicit: true}])).then_some(true);
+            let mesh_seeds: Vec<Inline<inlineencodings::Handle<blobencodings::UTF8String>>> = find!(
+                invite: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&facts, [{state @ attrs::mesh_seed: ?invite}])
+            )
+            .collect();
             for port in ports {
                 for maintain in &maintain {
                     fragment += entity! {
@@ -106,6 +111,7 @@ impl MigrationPlan {
                         attrs::maintenance_enabled: *maintain,
                         attrs::relays_explicit?: explicit,
                         attrs::relay*: relays.iter().copied(),
+                        attrs::mesh_seed*: mesh_seeds.iter().copied(),
                         metadata::supersedes: state,
                     };
                     plan.settings_successors += 1;

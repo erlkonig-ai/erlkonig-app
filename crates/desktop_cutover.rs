@@ -152,6 +152,7 @@ fn desktop_executable_dispatches_cutover_help_error_refusal_and_projection() -> 
                 mcp_port: 0,
                 maintenance_enabled: true,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )?;
         node.close()?;

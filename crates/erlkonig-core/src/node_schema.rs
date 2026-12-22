@@ -72,4 +72,10 @@ attributes! {
     /// off. Without it (or any `relay` fact) the revision leaves relays unset
     /// and the app default applies. Minted with `trible genid` on 2026-12-21.
     "FEC721F3E2F0FB7442A6CAF316EF9C7C" as relays_explicit: inlineencodings::Boolean;
+    /// On a node settings revision: one `iroh-mesh` seed invite
+    /// (`<64-hex-handle>@<ip:port>[,...]`) this node introduces itself to and
+    /// registers with for zero-forwarding NAT rendezvous, one fact per invite
+    /// (a set, unordered). Absent means mesh off.
+    /// Minted with `trible genid` on 2026-12-22.
+    "BE76C6456ABDE59F422A52E9A7D37C29" as mesh_seed: inlineencodings::Handle<blobencodings::UTF8String>;
 }

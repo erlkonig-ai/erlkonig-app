@@ -721,6 +721,7 @@ fn a_relay_change_needs_a_new_session_and_a_port_change_does_not() {
         mcp_port: 0,
         maintenance_enabled: false,
         relays: Some(BTreeSet::new()),
+        mesh_seeds: Default::default(),
     };
     assert!(base.same_session(&base.clone()));
     assert!(base.same_session(&NodeSettings {
@@ -748,4 +749,53 @@ fn a_relay_change_needs_a_new_session_and_a_port_change_does_not() {
         relays: relays(DEFAULT_RELAYS),
         ..base
     }));
+}
+
+#[test]
+fn mesh_seeds_round_trip_canonicalize_and_trigger_session_recycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = dir.path().join("self.pile");
+    let key = dir.path().join("self.key");
+    crate::init::prepare(&crate::config::Bootstrap {
+        pile: pile.clone(),
+        key: key.clone(),
+    })
+    .unwrap();
+    let mut node = NodeStore::open_node(&pile, &key).unwrap();
+    let view = node.config().unwrap();
+    let default_settings = view.settings().unwrap();
+    assert!(default_settings.mesh_seeds.is_empty());
+    assert!(default_settings.effective_mesh().is_none());
+
+    let raw_upper = format!("{}@127.0.0.1:4433", "A5".repeat(32));
+    let canonical = format!("{}@127.0.0.1:4433", "a5".repeat(32));
+    let parsed = super::parse_mesh_seed(&raw_upper).unwrap();
+    assert_eq!(parsed.to_string(), canonical);
+    assert!(super::parse_mesh_seed("not-an-invite").is_err());
+
+    let mut with_seed = NodeSettings {
+        mcp_port: 0,
+        maintenance_enabled: false,
+        relays: Some(BTreeSet::new()),
+        mesh_seeds: [parsed.to_string()].into(),
+    };
+    node.put_settings(&view, &with_seed).unwrap();
+    let loaded = node.config().unwrap().settings().unwrap();
+    assert_eq!(loaded.mesh_seeds, [canonical.clone()].into());
+    let mesh_cfg = loaded.effective_mesh().expect("non-empty mesh_seeds enables mesh");
+    assert_eq!(mesh_cfg.seeds.len(), 1);
+    assert_eq!(mesh_cfg.seeds[0].to_string(), canonical);
+
+    let off = NodeSettings {
+        mesh_seeds: BTreeSet::new(),
+        ..with_seed.clone()
+    };
+    assert!(!with_seed.same_session(&off));
+    assert!(with_seed.same_session(&NodeSettings {
+        mcp_port: 1234,
+        ..with_seed.clone()
+    }));
+    with_seed.mesh_seeds.clear();
+    assert!(with_seed.same_session(&off));
+    node.close().unwrap();
 }

@@ -109,8 +109,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "config_set_settings",
-        description: "Save the complete typed port, maintenance and relay settings after config_inspect. Explicitly supersedes observed settings forks; never guesses a winner. Native collection selection and participant discovery are independent; no peer bootstrap setting exists. relays are the relay URLs the node's sync endpoint homes on and is reached through: a list of http(s) URLs sets exactly those, an empty list turns relays off (direct paths only), null clears the choice back to the app default (https://bootstrap.erlkonig.ai), and leaving relays out keeps the observed relay setting. An invalid URL refuses the whole edit. Maintenance and relay changes apply while running by restarting the sync session; a changed MCP port takes effect after restarting Erlkonig and refreshing client integration. Port 0 requests an ephemeral local port. No keys, tokens, arbitrary paths or collection capabilities are accepted.",
-        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"mcp_port":{"type":"integer","minimum":0,"maximum":65535},"maintenance_enabled":{"type":"boolean"},"relays":{"type":["array","null"],"items":{"type":"string"}}},"required":["observation","mcp_port","maintenance_enabled"],"additionalProperties":false}"#,
+        description: "Save the complete typed port, maintenance and relay settings after config_inspect. Explicitly supersedes observed settings forks; never guesses a winner. Native collection selection and participant discovery are independent; no peer bootstrap setting exists. relays are the relay URLs the node's sync endpoint homes on and is reached through: a list of http(s) URLs sets exactly those, an empty list turns relays off (direct paths only), null clears the choice back to the app default (https://bootstrap.erlkonig.ai), and leaving relays out keeps the observed relay setting. An invalid URL refuses the whole edit. mesh_seeds is an optional list of iroh-mesh seed invites (<64-hex-handle>@<ip:port>[,...]): a list sets those seeds, [] turns the peer-layer mesh off, and omitting keeps the observed mesh_seeds. Invalid invites refuse the whole edit. Maintenance, relay and mesh_seeds changes apply while running by restarting the sync session; a changed MCP port takes effect after restarting Erlkonig and refreshing client integration. Port 0 requests an ephemeral local port. No keys, tokens, arbitrary paths or collection capabilities are accepted.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"mcp_port":{"type":"integer","minimum":0,"maximum":65535},"maintenance_enabled":{"type":"boolean"},"relays":{"type":["array","null"],"items":{"type":"string"}},"mesh_seeds":{"type":"array","items":{"type":"string"}}},"required":["observation","mcp_port","maintenance_enabled"],"additionalProperties":false}"#,
     },
     Tool {
         name: "config_set_trusted_faculty_collection",
@@ -242,6 +242,10 @@ struct Settings {
     /// default; a list (possibly empty) states them explicitly.
     #[serde(default, deserialize_with = "present")]
     relays: Option<Option<Vec<String>>>,
+    /// Absent keeps the observed `mesh_seeds`; `[]` turns the mesh off;
+    /// a list of `<64-hex-handle>@<ip:port>[,...]` invites enables it.
+    #[serde(default)]
+    mesh_seeds: Option<Vec<String>>,
 }
 
 /// Distinguish a present `null` from an absent field.
@@ -435,7 +439,8 @@ fn settings_json(value: &NodeSettings) -> Value {
         "maintenance_enabled":value.maintenance_enabled,
         // null: unset, the app default applies; []: relays off.
         "relays":value.relays.as_ref().map(|relays| urls(relays.iter().cloned().collect())),
-        "effective_relays":urls(value.effective_relays())})
+        "effective_relays":urls(value.effective_relays()),
+        "mesh_seeds":value.mesh_seeds.iter().cloned().collect::<Vec<_>>()})
 }
 
 impl Faculty for ConfigMcp {
@@ -520,6 +525,10 @@ impl ConfigMcp {
                         .map(|url| view.text(url).unwrap_or_else(|_| "(relay text not resident)".to_owned()))
                         .collect::<Vec<_>>(),
                     "relays_explicit":exists!(pattern!(&facts,[{state @ attrs::relays_explicit: true}])),
+                    "mesh_seeds":find!(invite: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                        pattern!(&facts,[{state @ attrs::mesh_seed: ?invite}]))
+                        .map(|invite| view.text(invite).unwrap_or_else(|_| "(mesh seed text not resident)".to_owned()))
+                        .collect::<Vec<_>>(),
                 })).collect::<Vec<_>>();
                 let health_reporting = match view.health_destination() {
                     Ok(root) => json!({"root":root.map(|root| format!("blake3:{}", hex::encode(root.raw)))}),
@@ -980,10 +989,20 @@ impl ConfigMcp {
                             .collect::<Result<BTreeSet<_>>>()?,
                     ),
                 };
+                let mesh_seeds = match args.mesh_seeds {
+                    None => view.current_mesh_seeds()?,
+                    Some(invites) => invites
+                        .iter()
+                        .map(|invite| {
+                            crate::node_store::parse_mesh_seed(invite).map(|parsed| parsed.to_string())
+                        })
+                        .collect::<Result<BTreeSet<_>>>()?,
+                };
                 let value = NodeSettings {
                     mcp_port: args.mcp_port,
                     maintenance_enabled: args.maintenance_enabled,
                     relays,
+                    mesh_seeds,
                 };
                 let id = node.put_settings(&view, &value)?;
                 json!({"revision":format!("{id:X}"), "settings":settings_json(&value),

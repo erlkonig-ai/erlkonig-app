@@ -58,6 +58,7 @@ fn start_synthetic_owner(prefix: &str) -> (Scratch, PathBuf, Runtime, String) {
                 mcp_port: port,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();

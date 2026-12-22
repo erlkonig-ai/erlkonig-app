@@ -45,6 +45,7 @@ fn settings(maintenance_enabled: bool) -> NodeSettings {
         mcp_port: 0,
         maintenance_enabled,
         relays: Some(Default::default()),
+        mesh_seeds: Default::default(),
     }
 }
 

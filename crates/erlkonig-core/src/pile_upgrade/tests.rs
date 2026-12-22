@@ -65,6 +65,7 @@ impl Fixture {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -143,7 +144,8 @@ fn framing_upgrade_retains_source_identity_config_and_restart_selection() {
         NodeSettings {
             mcp_port: 0,
             maintenance_enabled: false,
-            relays: Some(Default::default())
+            relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         }
     );
     let after = view.workspace(workspace.id).unwrap().unwrap();
@@ -694,6 +696,7 @@ fn historical_writer_config_and_workspace_survive_canonical_startup_and_restart(
             mcp_port: 0,
             maintenance_enabled: false,
             relays: Some(Default::default()),
+            mesh_seeds: Default::default(),
         }
     );
     runtime.finish().unwrap();

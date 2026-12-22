@@ -66,6 +66,9 @@ pub struct NodeSettings {
     /// [`DEFAULT_RELAYS`] applies; `Some` states them explicitly, and an
     /// empty set turns relays off (tests, offline nodes).
     pub relays: Option<BTreeSet<RelayUrl>>,
+    /// Peer-layer `iroh-mesh` seed invites (`<64-hex-handle>@<ip:port>[,...]`).
+    /// Empty (the default) leaves the mesh off.
+    pub mesh_seeds: BTreeSet<String>,
 }
 
 impl Default for NodeSettings {
@@ -74,6 +77,7 @@ impl Default for NodeSettings {
             mcp_port: 41773,
             maintenance_enabled: true,
             relays: None,
+            mesh_seeds: BTreeSet::new(),
         }
     }
 }
@@ -93,9 +97,24 @@ impl NodeSettings {
     /// Whether a running sync session can keep these settings' predecessor:
     /// maintenance and relays shape the session, so a change to either
     /// recycles it. The MCP port applies after restart and is not compared.
+    /// The peer-layer mesh configuration derived from [`Self::mesh_seeds`].
+    /// Empty `mesh_seeds` returns `None` (mesh off).
+    pub fn effective_mesh(&self) -> Option<triblespace_net::peer::MeshPeerConfig> {
+        if self.mesh_seeds.is_empty() {
+            return None;
+        }
+        let seeds = self
+            .mesh_seeds
+            .iter()
+            .map(|invite| parse_mesh_seed(invite).expect("stored mesh seed is a valid invite"))
+            .collect();
+        Some(triblespace_net::peer::MeshPeerConfig::with_seeds(seeds))
+    }
+
     pub fn same_session(&self, next: &NodeSettings) -> bool {
         self.maintenance_enabled == next.maintenance_enabled
             && self.effective_relays() == next.effective_relays()
+            && self.mesh_seeds == next.mesh_seeds
     }
 }
 
@@ -110,6 +129,13 @@ pub(crate) fn relays_label(value: &NodeSettings) -> String {
             .collect::<Vec<_>>()
             .join(" "),
     }
+}
+
+/// Parse one `iroh-mesh` seed invite (`<64-hex-handle>@<ip:port>[,...]`).
+pub fn parse_mesh_seed(text: &str) -> Result<triblespace_net::peer::MeshInvite> {
+    text.trim()
+        .parse()
+        .map_err(|error| anyhow::anyhow!("mesh seed {text:?} is not a valid invite: {error}"))
 }
 
 /// Parse one relay URL as written by an operator: an absolute http(s) URL
@@ -135,12 +161,14 @@ pub(crate) fn settings_entity(value: &NodeSettings, previous: Vec<Id>) -> Fragme
         .flatten()
         .map(ToString::to_string)
         .collect();
+    let mesh_seeds: Vec<String> = value.mesh_seeds.iter().cloned().collect();
     entity! {
         config::anchor: attrs::NODE_SETTINGS,
         attrs::mcp_port: value.mcp_port,
         attrs::maintenance_enabled: value.maintenance_enabled,
         attrs::relays_explicit?: value.relays.as_ref().map(|_| true),
         attrs::relay*: relays,
+        attrs::mesh_seed*: mesh_seeds,
         metadata::supersedes*: previous,
     }
 }
@@ -359,6 +387,7 @@ impl ConfigView {
         for state in states {
             let before = candidates.len();
             let relays = self.relays_in(&facts, state)?;
+            let mesh_seeds = self.mesh_seeds_in(&facts, state)?;
             for (mcp_port, maintenance_enabled) in find!(
                 (port: u16, maintain: bool),
                 pattern!(&facts, [{ state @ attrs::mcp_port: ?port,
@@ -368,6 +397,7 @@ impl ConfigView {
                     mcp_port,
                     maintenance_enabled,
                     relays: relays.clone(),
+                    mesh_seeds: mesh_seeds.clone(),
                 });
             }
             if candidates.len() == before {
@@ -432,6 +462,46 @@ impl ConfigView {
             1 => Ok(seen.pop().unwrap()),
             _ => bail!(
                 "current node settings revisions disagree on relays; pass relays explicitly (null for the app default)"
+            ),
+        }
+    }
+
+    fn mesh_seeds_in(&self, facts: &TribleSet, state: Id) -> Result<BTreeSet<String>> {
+        let mut seeds = BTreeSet::new();
+        for handle in find!(
+            invite: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            pattern!(facts, [{ state @ attrs::mesh_seed: ?invite }])
+        ) {
+            let text = self
+                .text(handle)
+                .with_context(|| format!("settings revision {state:X} mesh_seed text missing"))?;
+            let invite = parse_mesh_seed(&text)
+                .with_context(|| format!("settings revision {state:X} has an invalid mesh_seed"))?;
+            seeds.insert(invite.to_string());
+        }
+        Ok(seeds)
+    }
+
+    /// The `mesh_seeds` setting all current settings revisions agree on, for an
+    /// edit that keeps `mesh_seeds` as observed while reconciling other fields.
+    pub(crate) fn current_mesh_seeds(&self) -> Result<BTreeSet<String>> {
+        let facts = self.facts()?;
+        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
+        let mut seen = Vec::new();
+        for state in find!(state: Id, and!(
+            pattern!(&facts, [{ ?state @ config::anchor: attrs::NODE_SETTINGS }]),
+            maximal(state, &order),
+        )) {
+            let seeds = self.mesh_seeds_in(&facts, state)?;
+            if !seen.contains(&seeds) {
+                seen.push(seeds);
+            }
+        }
+        match seen.len() {
+            0 => Ok(BTreeSet::new()),
+            1 => Ok(seen.pop().unwrap()),
+            _ => bail!(
+                "current node settings revisions disagree on mesh_seeds; pass mesh_seeds explicitly ([] to turn mesh off)"
             ),
         }
     }

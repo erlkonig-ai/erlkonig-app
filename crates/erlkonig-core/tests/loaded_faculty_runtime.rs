@@ -244,6 +244,7 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -544,6 +545,7 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -791,6 +793,7 @@ fn runtime_faculty_mcp_compiles_proves_hotswaps_rolls_back_and_withdraws_live() 
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -1070,6 +1073,7 @@ fn runtime_faculty_mcp_compiles_from_code_collection_and_views_source_without_ch
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -1286,6 +1290,7 @@ fn runtime_controller_notifies_live_stdio_bridge_on_external_faculty_commit_with
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -1459,6 +1464,7 @@ fn runtime_faculty_mcp_compiles_rust_guests_with_kit_code_and_hotswaps_live() {
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
@@ -2080,6 +2086,7 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
                 mcp_port: 0,
                 maintenance_enabled: false,
                 relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
             },
         )
         .unwrap();
