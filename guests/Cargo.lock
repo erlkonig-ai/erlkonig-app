@@ -365,6 +365,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erlkonig-knowledge-guest"
+version = "0.1.2"
+dependencies = [
+ "anybytes",
+ "anyhow",
+ "erlkonig-guest",
+ "triblespace",
+]
+
+[[package]]
 name = "erlkonig-knowledge-health-guest"
 version = "0.1.2"
 dependencies = [

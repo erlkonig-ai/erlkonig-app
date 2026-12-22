@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-knowledge-guest"
+description = "Pure-pile Knowledge faculty tools (knowledge_show, knowledge_list, knowledge_history, knowledge_diff, knowledge_tag_list, knowledge_tag_mint, knowledge_links, knowledge_check) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
