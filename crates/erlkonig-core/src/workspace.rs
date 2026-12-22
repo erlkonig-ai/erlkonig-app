@@ -87,26 +87,33 @@ pub struct Workspace {
     pub routes: BTreeMap<Id, CollectionHandle>,
 }
 
+/// Roles that carry personal history, resident state, credentials, or
+/// device-local receipts and must never be implicitly folded into a shared
+/// single-collection project workspace.
+pub(crate) fn is_protected_role(role: Id) -> bool {
+    use faculties::schemas::{blockdag, cognition, config, headspace, memory, orient, spawn};
+    matches!(
+        role,
+        blockdag::DEFAULT_SCOPE_ID
+            | cognition::DEFAULT_SCOPE_ID
+            | config::DEFAULT_SCOPE_ID
+            | headspace::DEFAULT_SCOPE_ID
+            | memory::DEFAULT_SCOPE_ID
+            | memory::DEFAULT_COMB_SCOPE_ID
+            | orient::RECEIPTS_SCOPE_ID
+            | spawn::DEFAULT_SCOPE_ID
+            | faculties::secrets::DEFAULT_SCOPE_ID
+    )
+}
+
 impl Workspace {
     /// Activating a project never chooses a home for a resident, its
     /// credentials or its private history. Keep those destinations explicit.
     /// This is a creation default, not an access boundary within a root.
     pub(crate) fn use_collection(&mut self, root: CollectionHandle) {
-        use faculties::schemas::{blockdag, cognition, config, headspace, memory, orient, spawn};
-        let personal = [
-            blockdag::DEFAULT_SCOPE_ID,
-            cognition::DEFAULT_SCOPE_ID,
-            config::DEFAULT_SCOPE_ID,
-            headspace::DEFAULT_SCOPE_ID,
-            memory::DEFAULT_SCOPE_ID,
-            memory::DEFAULT_COMB_SCOPE_ID,
-            orient::RECEIPTS_SCOPE_ID,
-            spawn::DEFAULT_SCOPE_ID,
-            faculties::secrets::DEFAULT_SCOPE_ID,
-        ];
         self.routes = faculties::collection_names::table()
             .into_iter()
-            .filter(|(role, _)| !personal.contains(role))
+            .filter(|(role, _)| !is_protected_role(*role))
             .map(|(role, _)| (role, root))
             .collect();
     }

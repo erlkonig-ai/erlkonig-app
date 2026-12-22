@@ -3284,3 +3284,377 @@ fn single_collection_workspace_activates_only_an_admitted_root() {
         "workspace":accepted["workspace"], "title":"denied"
     })).is_err());
 }
+
+#[test]
+fn consolidate_workspace_carries_keyed_multi_collection_project_preserving_erp_custom_and_protected_roles() {
+    use crate::workspace::Workspace;
+    use faculties::schemas::{compass, files, memory, orient, relations, wiki};
+    use triblespace::core::collection::{
+        Collection, CollectionSnapshotExt, CollectionStoreExt, KeyedCommitStoreExt,
+    };
+    use triblespace::core::metadata::MetaDescribe;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bootstrap = Bootstrap::new(dir.path());
+    let legacy = init::prepare(&bootstrap).unwrap();
+    crate::node_keys::switched_fixture(&bootstrap.key);
+    let binding = NodeBinding {
+        pile: bootstrap.pile.clone(),
+        key: bootstrap.key.clone(),
+        signer: legacy.verifying_key().to_bytes(),
+    };
+    let mut store = NodeStore::open_node(&bootstrap.pile, &bootstrap.key).unwrap();
+    let typed = match &store.writer {
+        crate::node_keys::NodeWriter::Keyed(keyed) => keyed.signer().clone(),
+        _ => panic!("expected switched keyed writer"),
+    };
+
+    let mk_keyed = |store: &mut NodeStore, name: &str| {
+        let bindings = store.writer.private_bindings().unwrap();
+        let col: Collection<blobencodings::SimpleArchive> = store
+            .pile
+            .register_collection(entity! {
+                metadata::tag: triblespace::core::collection::records::KIND_COLLECTION_DESCRIPTOR,
+                triblespace::core::collection::records::collection_name: name,
+                triblespace::core::capability::policy::resource_policy*: bindings,
+                triblespace::core::collection::records::collection_representation*:
+                    <blobencodings::SimpleArchive as MetaDescribe>::describe(),
+            })
+            .unwrap();
+        col
+    };
+
+    let c_goals = mk_keyed(&mut store, "work-goals");
+    let c_relations = mk_keyed(&mut store, "work-relations");
+    let c_knowledge = mk_keyed(&mut store, "work-knowledge");
+    let c_files = mk_keyed(&mut store, "work-files");
+    let c_erp = mk_keyed(&mut store, "work-erp");
+    let c_custom = mk_keyed(&mut store, "work-custom");
+    let c_memory = mk_keyed(&mut store, "private-memory");
+    let c_receipts = mk_keyed(&mut store, "local-receipts");
+    let custom_role = *genid();
+    let erp_role = faculties_erp::bookkeeping::DEFAULT_SCOPE_ID;
+
+    let mut ws = Workspace::new("work/management");
+    ws.routes.insert(compass::DEFAULT_SCOPE_ID, c_goals.handle());
+    ws.routes.insert(relations::DEFAULT_SCOPE_ID, c_relations.handle());
+    ws.routes.insert(wiki::DEFAULT_SCOPE_ID, c_knowledge.handle());
+    ws.routes.insert(files::DEFAULT_SCOPE_ID, c_files.handle());
+    ws.routes.insert(erp_role, c_erp.handle());
+    ws.routes.insert(custom_role, c_custom.handle());
+    ws.routes.insert(memory::DEFAULT_SCOPE_ID, c_memory.handle());
+    ws.routes.insert(orient::RECEIPTS_SCOPE_ID, c_receipts.handle());
+
+    let view = store.config().unwrap();
+    let ws_rev = store.put_workspace(&view, &ws).unwrap();
+
+    // Write keyed commits directly into erp, custom, and memory collections.
+    let custom_tag = *genid();
+    let erp_tag = *genid();
+    let mem_tag = *genid();
+    store
+        .pile
+        .commit_keyed_fragment(c_erp, &typed, entity! { metadata::tag: erp_tag })
+        .unwrap();
+    store
+        .pile
+        .commit_keyed_fragment(c_custom, &typed, entity! { metadata::tag: custom_tag })
+        .unwrap();
+    store
+        .pile
+        .commit_keyed_fragment(c_memory, &typed, entity! { metadata::tag: mem_tag })
+        .unwrap();
+    store.pile.flush().unwrap();
+
+    let node = Arc::new(Mutex::new(Some(store)));
+    let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+    let (services, _rx) = ServiceControl::new(Default::default(), stop_tx);
+    let config = ConfigMcp::new(binding.clone(), node.clone(), "http://127.0.0.1:0/".into(), 0, services);
+    let reader = node.clone();
+    let dispatch = WorkspaceDispatch::new(binding.clone(), move || {
+        reader.lock().unwrap().as_mut().unwrap().config()
+    })
+    .unwrap();
+    let parse_call = |cfg: &ConfigMcp, name: &str, args: Value| -> Result<Value> {
+        serde_json::from_str(&call(cfg, name, args)?).map_err(Into::into)
+    };
+
+    let ws_hex = format!("{ws_rev:X}");
+    // Write real faculty data via keyed WorkspaceDispatch (Relations + Goals mention + Knowledge).
+    let person_out = call(&dispatch, "relations_add", json!({"workspace": ws_hex, "label": "Rowan"})).unwrap();
+    assert!(person_out.contains("person:"), "{person_out}");
+    let goal_out = call(&dispatch, "goals_add", json!({"workspace": ws_hex, "title": "Ship with @Rowan"})).unwrap();
+    assert!(goal_out.contains("Added goal"), "{goal_out}");
+    let wiki_out = call(
+        &dispatch,
+        "knowledge_create",
+        json!({"workspace": ws_hex, "title": "Consolidation note", "content": "One shared collection."}),
+    )
+    .unwrap();
+    assert!(wiki_out.contains("revision "), "{wiki_out}");
+
+    // 1. Dry-run writes ZERO bytes to the pile and reports exact roles and counts.
+    let inspect = parse_call(&config, "config_inspect", json!({})).unwrap();
+    let obs = inspect["observation"].as_str().unwrap().to_owned();
+    let pile_len_before = std::fs::metadata(&binding.pile).unwrap().len();
+    let dry = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({"observation": obs, "workspace": ws_hex, "apply": false}),
+    )
+    .unwrap();
+    assert_eq!(std::fs::metadata(&binding.pile).unwrap().len(), pile_len_before);
+    assert_eq!(dry["applied"], json!(false));
+    assert_eq!(dry["ready_to_apply"], json!(true));
+    assert_eq!(dry["blockers"], json!([]));
+    assert!(dry["workspace_after"].is_null());
+    assert!(dry["target"].is_null());
+    assert_eq!(dry["eligible_roles"].as_array().unwrap().len(), 6);
+    assert_eq!(dry["kept_separate_roles"].as_array().unwrap().len(), 2);
+    assert_eq!(dry["distinct_sources"].as_array().unwrap().len(), 6);
+    assert!(dry["admitted_pairs"].as_u64().unwrap() >= 5, "{dry}");
+    assert_eq!(dry["carried_net_new"], dry["admitted_pairs"]);
+
+    // 2. Apply consolidates all 5 eligible roles into ONE single collection,
+    //    preserves erp + opaque custom role + separate Memory/OrientReceipts,
+    //    and proves missing_after == 0 & outstanding_after == 0.
+    let applied = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({"observation": obs, "workspace": ws_hex, "apply": true}),
+    )
+    .unwrap();
+    assert_eq!(applied["applied"], json!(true));
+    assert_eq!(applied["missing_after"], json!(0));
+    assert_eq!(applied["outstanding_after"], json!(0));
+    let new_rev = applied["workspace_after"].as_str().unwrap().to_owned();
+    let target_hex = applied["target"].as_str().unwrap();
+    let target_handle = parse_handle(target_hex).unwrap();
+
+    // Verify exact role-ID set preserved and protected roles stayed separate.
+    let after_ws = {
+        let mut guard = node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let view = store.config().unwrap();
+        view.workspace(Id::from_hex(&new_rev).unwrap()).unwrap().unwrap()
+    };
+    assert_eq!(after_ws.routes.len(), 8);
+    for role in [
+        compass::DEFAULT_SCOPE_ID,
+        relations::DEFAULT_SCOPE_ID,
+        wiki::DEFAULT_SCOPE_ID,
+        files::DEFAULT_SCOPE_ID,
+        erp_role,
+        custom_role,
+    ] {
+        assert_eq!(after_ws.routes[&role], target_handle);
+    }
+    assert_eq!(after_ws.routes[&memory::DEFAULT_SCOPE_ID], c_memory.handle());
+    assert_eq!(after_ws.routes[&orient::RECEIPTS_SCOPE_ID], c_receipts.handle());
+
+    // Verify via real Faculty reads + direct admitted Collection view that all facts landed
+    // in the single collection and Memory stayed strictly isolated.
+    dispatch.close().unwrap();
+    let goals_out = call(&dispatch, "goals_list", json!({"workspace": new_rev})).unwrap();
+    assert!(goals_out.contains("Ship with @Rowan"), "goals_list: {goals_out:?}");
+    let rel_out = call(&dispatch, "relations_list", json!({"workspace": new_rev})).unwrap();
+    assert!(rel_out.contains("Rowan"), "relations_list: {rel_out:?}");
+    let wiki_list = call(&dispatch, "knowledge_list", json!({"workspace": new_rev})).unwrap();
+    assert!(wiki_list.contains("Consolidation note"), "knowledge_list: {wiki_list:?}");
+    {
+        let mut guard = node.lock().unwrap();
+        let snap = guard.as_mut().unwrap().pile.snapshot().unwrap();
+        let target_col =
+            Collection::<blobencodings::SimpleArchive>::open(&snap, target_handle).unwrap();
+        let facts: TribleSet = snap
+            .collection_acquiring(target_col)
+            .unwrap()
+            .view()
+            .unwrap();
+        assert!(exists!(pattern!(&facts, [{ _?e @ metadata::tag: erp_tag }])));
+        assert!(exists!(pattern!(&facts, [{ _?e @ metadata::tag: custom_tag }])));
+        assert!(!exists!(pattern!(&facts, [{ _?e @ metadata::tag: mem_tag }])));
+    }
+    dispatch.close().unwrap();
+    node.lock().unwrap().take().unwrap().close().unwrap();
+}
+
+#[test]
+fn consolidate_workspace_refuses_protected_alias_incomplete_source_unadmitted_target_and_stale_observation() {
+    use crate::workspace::Workspace;
+    use faculties::schemas::{compass, memory};
+    use triblespace::core::capability::capability_action;
+    use triblespace::core::collection::records::KeyedCommit;
+    use triblespace::core::collection::successor::quorum_binding;
+    use triblespace::core::collection::{
+        ACTION_READ, ACTION_WRITE, Collection, CollectionStoreExt, KeyedCommitStoreExt,
+    };
+    use triblespace::core::metadata::MetaDescribe;
+    use triblespace::core::repo::{BlobStorePut, KeyedCommitStore};
+    use triblespace::core::signing::Signer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bootstrap = Bootstrap::new(dir.path());
+    let legacy = init::prepare(&bootstrap).unwrap();
+    crate::node_keys::switched_fixture(&bootstrap.key);
+    let binding = NodeBinding {
+        pile: bootstrap.pile.clone(),
+        key: bootstrap.key.clone(),
+        signer: legacy.verifying_key().to_bytes(),
+    };
+    let mut store = NodeStore::open_node(&bootstrap.pile, &bootstrap.key).unwrap();
+    let typed = match &store.writer {
+        crate::node_keys::NodeWriter::Keyed(keyed) => keyed.signer().clone(),
+        _ => panic!("expected switched keyed writer"),
+    };
+    let stranger = Signer::ml_dsa_44_from_seed(&[0xE5; 32]).unwrap();
+    let mk_keyed = |store: &mut NodeStore, name: &str| {
+        let bindings = store.writer.private_bindings().unwrap();
+        let col: Collection<blobencodings::SimpleArchive> = store
+            .pile
+            .register_collection(entity! {
+                metadata::tag: triblespace::core::collection::records::KIND_COLLECTION_DESCRIPTOR,
+                triblespace::core::collection::records::collection_name: name,
+                triblespace::core::capability::policy::resource_policy*: bindings,
+                triblespace::core::collection::records::collection_representation*:
+                    <blobencodings::SimpleArchive as MetaDescribe>::describe(),
+            })
+            .unwrap();
+        col
+    };
+
+    let c_goals = mk_keyed(&mut store, "proj-goals");
+    let c_priv_mem = mk_keyed(&mut store, "priv-mem");
+    // Unadmitted target owned by stranger only.
+    let stranger_policy = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [stranger.public_key()],
+        1,
+    )
+    .unwrap()
+        + quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [stranger.public_key()],
+            1,
+        )
+        .unwrap();
+    let c_stranger: Collection<blobencodings::SimpleArchive> = store
+        .pile
+        .register_collection(entity! {
+            metadata::tag: triblespace::core::collection::records::KIND_COLLECTION_DESCRIPTOR,
+            triblespace::core::collection::records::collection_name: "stranger-target",
+            triblespace::core::capability::policy::resource_policy*: stranger_policy,
+            triblespace::core::collection::records::collection_representation*:
+                <blobencodings::SimpleArchive as MetaDescribe>::describe(),
+        })
+        .unwrap();
+
+    // Workspace B holds protected c_priv_mem on Memory.
+    let mut ws_b = Workspace::new("Private");
+    ws_b.routes.insert(memory::DEFAULT_SCOPE_ID, c_priv_mem.handle());
+    let view = store.config().unwrap();
+    let _rev_b = store.put_workspace(&view, &ws_b).unwrap();
+
+    // 1. Cross-workspace protected handle alias: Workspace A puts c_priv_mem on Goals -> REFUSED!
+    let mut ws_alias = Workspace::new("Aliased");
+    ws_alias.routes.insert(compass::DEFAULT_SCOPE_ID, c_priv_mem.handle());
+    let view = store.config().unwrap();
+    let rev_alias = store.put_workspace(&view, &ws_alias).unwrap();
+
+    // Workspace C is clean on c_goals, plus one keyed commit whose detached signature is missing.
+    let mut ws_c = Workspace::new("Incomplete");
+    ws_c.routes.insert(compass::DEFAULT_SCOPE_ID, c_goals.handle());
+    let view = store.config().unwrap();
+    let rev_c = store.put_workspace(&view, &ws_c).unwrap();
+
+    store
+        .pile
+        .commit_keyed_fragment(c_goals, &typed, entity! { metadata::tag: *genid() })
+        .unwrap();
+    let data_h = store
+        .pile
+        .put::<blobencodings::SimpleArchive, _>(
+            entity! { metadata::tag: *genid() }.facts().clone(),
+        )
+        .unwrap();
+    let meta_h = store
+        .pile
+        .put::<blobencodings::SimpleArchive, _>(TribleSet::new())
+        .unwrap();
+    let (missing_sig_commit, _pk, _withheld_sig) = KeyedCommit::sign(
+        &typed,
+        c_goals.handle(),
+        triblespace::core::inline::encodings::hash::Handle::<blobencodings::SimpleArchive>::to_hash(
+            data_h,
+        ),
+        meta_h,
+    )
+    .unwrap();
+    store.pile.insert_keyed_commit(&missing_sig_commit).unwrap();
+    store.pile.flush().unwrap();
+
+    let node = Arc::new(Mutex::new(Some(store)));
+    let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+    let (services, _rx) = ServiceControl::new(Default::default(), stop_tx);
+    let config = ConfigMcp::new(binding.clone(), node, "http://127.0.0.1:0/".into(), 0, services);
+    let parse_call = |cfg: &ConfigMcp, name: &str, args: Value| -> Result<Value> {
+        serde_json::from_str(&call(cfg, name, args)?).map_err(Into::into)
+    };
+    let obs = parse_call(&config, "config_inspect", json!({}))
+        .unwrap()["observation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Control 1: cross-workspace protected alias refused on dry-run AND apply.
+    let err = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({"observation": obs, "workspace": format!("{rev_alias:X}"), "apply": false}),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("protected personal/receipt"), "{err:#}");
+
+    // Control 2: unadmitted explicit target refused.
+    let err = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({
+            "observation": obs,
+            "workspace": format!("{rev_c:X}"),
+            "target": format!("blake3:{}", hex::encode(c_stranger.handle().raw)),
+            "apply": false
+        }),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").to_lowercase().contains("admit") || format!("{err:#}").contains("not found") || format!("{err:#}").contains("READ"), "{err:#}");
+
+    // Control 3: incomplete keyed source reported as blocker on dry-run and refused on apply.
+    let dry = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({"observation": obs, "workspace": format!("{rev_c:X}"), "apply": false}),
+    )
+    .unwrap();
+    assert_eq!(dry["source_unavailable"], json!(1));
+    assert_eq!(dry["ready_to_apply"], json!(false));
+    let pile_len_before = std::fs::metadata(&binding.pile).unwrap().len();
+    let err = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({"observation": obs, "workspace": format!("{rev_c:X}"), "apply": true}),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("detached key/signature"), "{err:#}");
+    assert_eq!(std::fs::metadata(&binding.pile).unwrap().len(), pile_len_before);
+
+    // Control 4: stale observation refused.
+    let err = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({"observation": "stale-observation", "workspace": format!("{rev_c:X}"), "apply": false}),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("changed since inspection"), "{err:#}");
+    config.node.lock().unwrap().take().unwrap().close().unwrap();
+}

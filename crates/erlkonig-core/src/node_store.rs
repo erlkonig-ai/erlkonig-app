@@ -30,6 +30,30 @@ use crate::node_keys::NodeWriter;
 use crate::node_schema as attrs;
 use crate::workspace::Workspace;
 
+/// Structured dry-run / apply audit receipt for [`NodeStore::consolidate_workspace`].
+#[derive(Clone, Debug)]
+pub(crate) struct WorkspaceConsolidationReport {
+    pub(crate) applied: bool,
+    pub(crate) workspace_before: Id,
+    pub(crate) workspace_after: Option<Id>,
+    pub(crate) target: Option<CollectionHandle>,
+    pub(crate) target_mode: &'static str,
+    pub(crate) eligible_roles: Vec<(Id, CollectionHandle)>,
+    pub(crate) kept_separate_roles: Vec<(Id, CollectionHandle)>,
+    pub(crate) distinct_sources: Vec<CollectionHandle>,
+    pub(crate) admitted_pairs: usize,
+    pub(crate) carried_net_new: usize,
+    pub(crate) already_in_target: usize,
+    pub(crate) unadmitted_skipped: usize,
+    pub(crate) source_unavailable: usize,
+    pub(crate) source_undecided: usize,
+    pub(crate) target_undecided: usize,
+    pub(crate) unresident_commit_archives: usize,
+    pub(crate) missing_after: Option<usize>,
+    pub(crate) outstanding_after: Option<usize>,
+    pub(crate) blockers: Vec<String>,
+}
+
 /// The relays the shipped app's sync endpoint homes on while a node leaves
 /// its relays unset. An app choice: triblespace-net compiles in no operator.
 pub const DEFAULT_RELAYS: &[&str] = &["https://bootstrap.erlkonig.ai"];
@@ -884,6 +908,444 @@ impl NodeStore {
         };
         workspace.use_collection(root);
         self.publish_workspace(expected, &workspace, staging)
+    }
+
+    /// Consolidate all non-protected project roles of an existing workspace
+    /// into one single collection (`target = None` mints a fresh private
+    /// collection on `apply`; `Some(h)` carries into an already admitted
+    /// writable collection).
+    ///
+    /// Safety invariants:
+    /// - Preserves the exact role-ID set of the workspace (including `erp`,
+    ///   `faculty`, `faculty-selection`, and opaque custom 32-hex roles); only
+    ///   eligible non-protected role destinations change.
+    /// - Keeps protected personal/receipt roles (`Memory`, `Archive`, `Spawn`,
+    ///   `Secrets`, `OrientReceipts`, etc.) untouched on their original handles
+    ///   and refuses if ANY eligible source handle or explicit target handle
+    ///   aliases a protected role in this or any other current workspace.
+    /// - When `apply == false` (dry-run), writes zero bytes to `self.pile`.
+    /// - Checks `config_changed(expected)` before writing any bytes.
+    /// - Refuses `apply == true` on any blocker (incomplete source signatures,
+    ///   undecided source/target claims, unreadable source policy, unresident
+    ///   direct commit archives, unadmitted target writer).
+    /// - After carrying, re-surveys and proves `missing == 0`,
+    ///   `outstanding == 0`, and admitted-reader readability before publishing
+    ///   the updated workspace revision.
+    pub(crate) fn consolidate_workspace(
+        &mut self,
+        expected: &ConfigView,
+        revision: Id,
+        target: Option<CollectionHandle>,
+        apply: bool,
+    ) -> Result<WorkspaceConsolidationReport> {
+        use triblespace::core::capability::policy;
+        use triblespace::core::collection::migration::{self, Scope};
+        use triblespace::core::collection::records;
+
+        if self.config_changed(expected)? {
+            bail!("node configuration changed since inspection; call config_inspect before consolidating");
+        }
+        let workspace = expected
+            .workspace(revision)?
+            .context("workspace is no longer current; call config_inspect")?;
+
+        // Collect all handles assigned to protected personal/receipt roles across
+        // EVERY current workspace on this node so a cross-workspace handle alias
+        // can never leak private history or device-local receipts into a shared
+        // project collection.
+        let mut protected_roots = BTreeSet::new();
+        for current_rev in expected.workspace_ids()? {
+            let current_ws = expected.workspace(current_rev)?.with_context(|| {
+                format!(
+                    "current workspace {current_rev:X} cannot be interpreted; resolve before consolidating"
+                )
+            })?;
+            for (&role, &root) in &current_ws.routes {
+                if crate::workspace::is_protected_role(role) {
+                    protected_roots.insert(root);
+                }
+            }
+        }
+
+        let mut eligible_roles: Vec<(Id, CollectionHandle)> = Vec::new();
+        let mut kept_separate_roles: Vec<(Id, CollectionHandle)> = Vec::new();
+        for (&role, &root) in &workspace.routes {
+            if crate::workspace::is_protected_role(role) {
+                kept_separate_roles.push((role, root));
+            } else {
+                if protected_roots.contains(&root) {
+                    let role_label = crate::workspace::role_name(role)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{role:X}"));
+                    bail!(
+                        "refusing to consolidate workspace {:?}: eligible role {role_label} \
+                         aliases protected personal/receipt collection blake3:{}; separate that \
+                         route first",
+                        workspace.label,
+                        hex::encode(root.raw)
+                    );
+                }
+                eligible_roles.push((role, root));
+            }
+        }
+        if eligible_roles.is_empty() {
+            bail!(
+                "workspace {:?} has no eligible non-protected project roles to consolidate",
+                workspace.label
+            );
+        }
+        if let Some(target_handle) = target
+            && protected_roots.contains(&target_handle)
+        {
+            bail!(
+                "refusing to consolidate workspace {:?} into protected personal/receipt \
+                 collection blake3:{}",
+                workspace.label,
+                hex::encode(target_handle.raw)
+            );
+        }
+
+        let distinct_sources: Vec<CollectionHandle> = eligible_roles
+            .iter()
+            .map(|(_, root)| *root)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let snapshot = self.pile.snapshot()?;
+        if let Some(target_handle) = target {
+            let discovery =
+                crate::workspace::Discovery::from_snapshot(snapshot.clone(), self.writer.id());
+            discovery.select_root(target_handle)?;
+            let target_col =
+                Collection::<blobencodings::SimpleArchive>::open(&snapshot, target_handle)
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "target collection blake3:{} is not an openable SimpleArchive collection: {error:?}",
+                            hex::encode(target_handle.raw)
+                        )
+                    })?;
+            if !self.writer.writes(&snapshot, target_col)? {
+                bail!(
+                    "this node's writer is not admitted to WRITE target collection blake3:{}",
+                    hex::encode(target_handle.raw)
+                );
+            }
+        }
+
+        // Survey against the explicit target or a synthetic empty handle so dry-run
+        // (and preflight validation on apply) writes zero bytes to the pile.
+        let survey_target = target.unwrap_or_else(|| CollectionHandle::new([0; 32]));
+        let survey = match &self.writer {
+            NodeWriter::Keyed(keyed) => migration::survey_keyed(
+                &snapshot,
+                &distinct_sources,
+                survey_target,
+                Some(keyed.handle()),
+            )
+            .map_err(|error| anyhow::anyhow!("survey keyed sources: {error}"))?,
+            NodeWriter::Legacy(signing_key) => migration::survey(
+                &snapshot,
+                &distinct_sources,
+                survey_target,
+                Some(signing_key.verifying_key()),
+            )
+            .map_err(|error| anyhow::anyhow!("survey legacy sources: {error:?}"))?,
+        };
+
+        let admitted_pairs: BTreeSet<migration::CommitPair> = survey
+            .sources()
+            .iter()
+            .flat_map(|s| s.admitted().iter().copied())
+            .collect();
+        let net_new = survey.net_new(Scope::Admitted);
+        let carried_before = survey.carried(Scope::Admitted).len();
+        let unadmitted_skipped = survey.unadmitted().len();
+        let source_unavailable = survey.source_unavailable();
+        let source_undecided = survey.source_undecided().len();
+        let target_undecided = survey.undecided(Scope::Admitted).len();
+        let unreadable_sources: Vec<CollectionHandle> = survey
+            .sources()
+            .iter()
+            .filter(|s| !s.policy_readable())
+            .map(|s| s.handle())
+            .collect();
+        let unresident_commit_archives = migration::unresident(&snapshot, &net_new)
+            .map_err(|error| anyhow::anyhow!("check direct commit archive residency: {error:?}"))?;
+
+        let mut blockers = Vec::new();
+        if !unreadable_sources.is_empty() {
+            blockers.push(format!(
+                "{} source collection(s) have an unreadable WRITE policy",
+                unreadable_sources.len()
+            ));
+        }
+        if source_unavailable > 0 {
+            blockers.push(format!(
+                "{source_unavailable} keyed source commit(s) await detached key/signature blobs"
+            ));
+        }
+        if source_undecided > 0 {
+            blockers.push(format!(
+                "{source_undecided} keyed source pair(s) have undecided writer admission"
+            ));
+        }
+        if target_undecided > 0 {
+            blockers.push(format!(
+                "{target_undecided} target claim(s) by this signer await detached key/signature blobs"
+            ));
+        }
+        if unresident_commit_archives > 0 {
+            blockers.push(format!(
+                "{unresident_commit_archives} direct commit archive blob(s) to carry are not resident locally"
+            ));
+        }
+        drop(snapshot);
+
+        if !apply {
+            return Ok(WorkspaceConsolidationReport {
+                applied: false,
+                workspace_before: revision,
+                workspace_after: None,
+                target,
+                target_mode: if target.is_some() { "existing" } else { "new" },
+                eligible_roles,
+                kept_separate_roles,
+                distinct_sources,
+                admitted_pairs: admitted_pairs.len(),
+                carried_net_new: net_new.len(),
+                already_in_target: carried_before,
+                unadmitted_skipped,
+                source_unavailable,
+                source_undecided,
+                target_undecided,
+                unresident_commit_archives,
+                missing_after: None,
+                outstanding_after: None,
+                blockers,
+            });
+        }
+
+        if !blockers.is_empty() {
+            bail!(
+                "cannot consolidate workspace {:?}: {}",
+                workspace.label,
+                blockers.join("; ")
+            );
+        }
+        if self.config_changed(expected)? {
+            bail!("node configuration changed before carry; call config_inspect and retry");
+        }
+
+        // Mint fresh target collection only after every preflight check passed.
+        let final_target = match target {
+            Some(handle) => handle,
+            None => {
+                let descriptor_id = genid();
+                let created: Collection<blobencodings::SimpleArchive> =
+                    self.pile.register_collection(entity! {
+                        &descriptor_id @
+                        metadata::tag*: [records::KIND_COLLECTION_DESCRIPTOR, workspace.anchor],
+                        records::collection_name: workspace.label.as_str(),
+                        policy::resource_policy*: self.writer.private_bindings()?,
+                        records::collection_representation*: <blobencodings::SimpleArchive as MetaDescribe>::describe(),
+                    })?;
+                created.handle()
+            }
+        };
+
+        let carried_count = match &self.writer {
+            NodeWriter::Keyed(keyed) => {
+                use triblespace::core::collection::records::KeyedCommit;
+                use triblespace::core::repo::{BlobStorePut, KeyedCommitStore};
+                use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+
+                if !net_new.is_empty() {
+                    self.pile
+                        .put::<SigningPublicKey, _>(keyed.signer().public_key())
+                        .map_err(|error| {
+                            anyhow::anyhow!("store keyed carry public key: {error:?}")
+                        })?;
+                    for &(data, metadata) in &net_new {
+                        let (commit, _, signature) =
+                            KeyedCommit::sign(keyed.signer(), final_target, data, metadata)
+                                .map_err(|error| {
+                                    anyhow::anyhow!("sign keyed carry claim: {error}")
+                                })?;
+                        self.pile
+                            .put::<SigningSignature, _>(signature)
+                            .map_err(|error| {
+                                anyhow::anyhow!("store keyed carry signature: {error:?}")
+                            })?;
+                        self.pile
+                            .insert_keyed_commit(&commit)
+                            .map_err(|error| {
+                                anyhow::anyhow!("insert keyed carry claim: {error:?}")
+                            })?;
+                    }
+                }
+                net_new.len()
+            }
+            NodeWriter::Legacy(signing_key) => {
+                migration::carry(&mut self.pile, final_target, signing_key, &net_new)
+                    .map_err(|error| anyhow::anyhow!("carry legacy commits into target: {error:?}"))?
+            }
+        };
+        self.pile.flush()?;
+
+        // Post-carry completeness proof BEFORE touching workspace config:
+        // verify missing(Admitted) == 0, outstanding(Admitted) == 0, AND that
+        // the target reads cleanly through an admitted Collection view.
+        let post_snap = self.pile.snapshot()?;
+        let post_survey = match &self.writer {
+            NodeWriter::Keyed(keyed) => migration::survey_keyed(
+                &post_snap,
+                &distinct_sources,
+                final_target,
+                Some(keyed.handle()),
+            )
+            .map_err(|error| anyhow::anyhow!("post-carry keyed survey failed: {error}"))?,
+            NodeWriter::Legacy(signing_key) => migration::survey(
+                &post_snap,
+                &distinct_sources,
+                final_target,
+                Some(signing_key.verifying_key()),
+            )
+            .map_err(|error| anyhow::anyhow!("post-carry legacy survey failed: {error:?}"))?,
+        };
+        let missing_after = post_survey.missing(Scope::Admitted).len();
+        let outstanding_after = post_survey.outstanding(Scope::Admitted).len();
+        if missing_after != 0 || outstanding_after != 0 {
+            bail!(
+                "post-carry completeness proof failed for target blake3:{}: missing={missing_after}, \
+                 outstanding={outstanding_after}; workspace revision left unchanged",
+                hex::encode(final_target.raw)
+            );
+        }
+        let final_target_col =
+            Collection::<blobencodings::SimpleArchive>::open(&post_snap, final_target)
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "consolidated target blake3:{} could not be opened as SimpleArchive; workspace revision left unchanged: {error:?}",
+                        hex::encode(final_target.raw)
+                    )
+                })?;
+        let _ = post_snap
+            .collection_acquiring(final_target_col)
+            .with_context(|| {
+                format!(
+                    "admitted reader could not open consolidated target blake3:{}; workspace revision left unchanged",
+                    hex::encode(final_target.raw)
+                )
+            })?
+            .view::<TribleSet>()
+            .with_context(|| {
+                format!(
+                    "admitted reader could not materialize consolidated target blake3:{}; workspace revision left unchanged",
+                    hex::encode(final_target.raw)
+                )
+            })?;
+        drop(post_snap);
+
+        // Warm all attached faculty views (Succinct, Rank9, Goals LWW status
+        // register, Knowledge Latest + BM25, etc.) on the consolidated target
+        // BEFORE publishing the new workspace revision so every faculty read
+        // sees 100% of the carried content immediately with zero lag.
+        let mut attached_targets = Vec::new();
+        for &(role, _) in &eligible_roles {
+            attached_targets.extend(faculties::maintenance::workspace::register(
+                &mut self.pile,
+                role,
+                final_target_col,
+            )?);
+        }
+        attached_targets.sort_unstable();
+        attached_targets.dedup();
+        if !attached_targets.is_empty() {
+            let mut driver = crate::runtime::maintenance_driver(
+                attached_targets
+                    .into_iter()
+                    .map(trible::maintenance::Target::Handle),
+            )?;
+            let run_upkeep =
+                move |pile: &mut faculties::storage::SharedPile, writer: &NodeWriter| -> Result<()> {
+                    let mut driver = driver;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("build temporary runtime for consolidation view upkeep")?;
+                runtime.block_on(async {
+                    for _ in 0..32 {
+                        let pass = match writer {
+                            NodeWriter::Keyed(keyed) => {
+                                driver.tick_keyed(pile, keyed.signer(), &mut |_| {}).await?
+                            }
+                            NodeWriter::Legacy(signing_key) => {
+                                driver.tick(pile, signing_key, &mut |_| {}).await?
+                            }
+                        };
+                        match pass {
+                            Some(pass) if pass.failures > 0 => {
+                                bail!(
+                                    "attached view upkeep for consolidated target blake3:{} reported {} failure(s); workspace revision left unchanged",
+                                    hex::encode(final_target.raw),
+                                    pass.failures
+                                );
+                            }
+                            Some(_) => continue,
+                            None => return Ok(()),
+                        }
+                    }
+                    bail!(
+                        "attached view upkeep for consolidated target blake3:{} did not settle; workspace revision left unchanged",
+                        hex::encode(final_target.raw)
+                    );
+                })
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let pile = &mut self.pile;
+                let writer = &self.writer;
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(move || run_upkeep(pile, writer))
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("consolidation view upkeep thread panicked"))?
+                })?;
+            } else {
+                run_upkeep(&mut self.pile, &self.writer)?;
+            }
+            self.pile.flush()?;
+        }
+
+        // Preserve exact role-ID set (including erp, faculty, custom opaque roles)
+        // and keep protected personal/receipt roles on their original handles.
+        let mut updated = workspace.clone();
+        for &(role, _) in &eligible_roles {
+            updated.routes.insert(role, final_target);
+        }
+        let new_revision = self.publish_workspace(expected, &updated, Default::default())?;
+
+        Ok(WorkspaceConsolidationReport {
+            applied: true,
+            workspace_before: revision,
+            workspace_after: Some(new_revision),
+            target: Some(final_target),
+            target_mode: if target.is_some() { "existing" } else { "new" },
+            eligible_roles,
+            kept_separate_roles,
+            distinct_sources,
+            admitted_pairs: admitted_pairs.len(),
+            carried_net_new: carried_count,
+            already_in_target: carried_before,
+            unadmitted_skipped,
+            source_unavailable,
+            source_undecided,
+            target_undecided,
+            unresident_commit_archives,
+            missing_after: Some(missing_after),
+            outstanding_after: Some(outstanding_after),
+            blockers,
+        })
     }
 
     /// Descriptor-only discovery seeds from the current configuration.
