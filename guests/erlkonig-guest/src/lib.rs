@@ -403,6 +403,15 @@ impl Host {
         })
     }
 
+    pub fn number(&self, name: &str) -> Result<Option<f64>, String> {
+        self.argument(name, |tag, reader| match tag {
+            0 => Some(None),
+            4 => reader.i64().map(|v| Some(v as f64)),
+            5 => reader.f64().map(Some),
+            _ => None,
+        })
+    }
+
     pub fn strings(&self, name: &str) -> Result<Vec<String>, String> {
         self.argument(name, |tag, reader| match tag {
             0 => Some(Vec::new()),
@@ -463,6 +472,15 @@ impl Host {
         self.argument_at(path, |tag, reader| match tag {
             0 => Some(None),
             4 => reader.i64().map(Some),
+            _ => None,
+        })
+    }
+
+    pub fn number_at(&self, path: &[&str]) -> Result<Option<f64>, String> {
+        self.argument_at(path, |tag, reader| match tag {
+            0 => Some(None),
+            4 => reader.i64().map(|v| Some(v as f64)),
+            5 => reader.f64().map(Some),
             _ => None,
         })
     }
@@ -549,6 +567,9 @@ impl<'a> Reader<'a> {
     }
     fn i64(&mut self) -> Option<i64> {
         Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn f64(&mut self) -> Option<f64> {
+        Some(f64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
     fn count(&mut self) -> Option<usize> {
         let count = u64::from_le_bytes(self.take(8)?.try_into().ok()?);
