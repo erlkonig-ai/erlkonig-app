@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-habits-guest"
+description = "Pure-pile Habits faculty tools (habit_add, habit_show, habit_done, habit_pause, habit_resume, habit_check) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true

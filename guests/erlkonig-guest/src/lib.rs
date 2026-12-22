@@ -64,6 +64,7 @@ const OP_ARG_GET: u32 = 14;
 const OP_EMIT_NOTE: u32 = 15;
 const OP_PATTERN_SATISFIED: u32 = 16;
 const OP_ARG_KEYS: u32 = 17;
+const OP_ROLE_COLLECTION: u32 = 18;
 const OP_ARG_KEYS_PATH: u32 = 19;
 const OP_ARG_GET_PATH: u32 = 20;
 const OP_REQUIRE_COMPLETE: u32 = 21;
@@ -247,6 +248,19 @@ impl Host {
     pub fn role_present(&self, role: Id) -> Result<bool, String> {
         self.ask(OP_ROLE_PRESENT, &role[..], |reader| Some(reader.u8()? != 0))
             .ok_or_else(|| self.host_error())
+    }
+
+    /// The 32-byte collection descriptor handle filling `role` in this
+    /// invocation's admitted host view, or `None` if `role` is not admitted.
+    pub fn role_collection(&self, role: Id) -> Result<Option<[u8; 32]>, String> {
+        self.ask(OP_ROLE_COLLECTION, &role[..], |reader| {
+            if reader.0.is_empty() {
+                Some(None)
+            } else {
+                reader.value().map(Some)
+            }
+        })
+        .ok_or_else(|| self.host_error())
     }
 
     /// Refuse the call unless `role` is admitted and has zero unread foundations.

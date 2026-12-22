@@ -17,6 +17,7 @@ use triblespace::prelude::*;
 
 struct WriteHost {
     allowed_roles: BTreeSet<Id>,
+    role_collections: BTreeMap<Id, [u8; 32]>,
     allowed_write_roles: BTreeSet<Id>,
     incomplete_roles: BTreeSet<Id>,
     try_blobs: BTreeMap<[u8; 32], Option<Vec<u8>>>,
@@ -40,6 +41,7 @@ impl WriteHost {
         }
         Self {
             allowed_roles,
+            role_collections: BTreeMap::from([(role, [0xAB; 32])]),
             allowed_write_roles,
             incomplete_roles: BTreeSet::new(),
             try_blobs: BTreeMap::new(),
@@ -162,6 +164,14 @@ impl WriteHost {
             13 => {
                 let role = Id::new(req[0..16].try_into().unwrap()).ok_or("zero role")?;
                 Ok(vec![u8::from(self.allowed_roles.contains(&role))])
+            }
+            18 => {
+                let role = Id::new(req[0..16].try_into().unwrap()).ok_or("zero role")?;
+                Ok(self
+                    .role_collections
+                    .get(&role)
+                    .map(|h| h.to_vec())
+                    .unwrap_or_default())
             }
             21 => {
                 let role = Id::new(req[0..16].try_into().unwrap()).ok_or("zero role")?;
@@ -312,6 +322,8 @@ fn clock_fresh_id_role_present_and_typed_args_round_trip() {
         assert_ne!(fresh, role);
         assert!(h.role_present(role)?);
         assert!(!h.role_present(missing_role)?);
+        assert_eq!(h.role_collection(role)?, Some([0xAB; 32]));
+        assert_eq!(h.role_collection(missing_role)?, None);
         Ok("ok".to_owned())
     });
     assert_eq!(outcome, Outcome::Text("ok".to_owned()));
