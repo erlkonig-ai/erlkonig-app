@@ -18,6 +18,7 @@ use triblespace::prelude::*;
 struct WriteHost {
     allowed_roles: BTreeSet<Id>,
     allowed_write_roles: BTreeSet<Id>,
+    incomplete_roles: BTreeSet<Id>,
     now_tai: [u8; 32],
     args: BTreeMap<String, Vec<u8>>,
     staged_role: RefCell<Option<Id>>,
@@ -37,6 +38,7 @@ impl WriteHost {
         Self {
             allowed_roles,
             allowed_write_roles,
+            incomplete_roles: BTreeSet::new(),
             now_tai: [0x80; 32],
             args: BTreeMap::new(),
             staged_role: RefCell::new(None),
@@ -117,6 +119,16 @@ impl WriteHost {
             13 => {
                 let role = Id::new(req[0..16].try_into().unwrap()).ok_or("zero role")?;
                 Ok(vec![u8::from(self.allowed_roles.contains(&role))])
+            }
+            21 => {
+                let role = Id::new(req[0..16].try_into().unwrap()).ok_or("zero role")?;
+                if !self.allowed_roles.contains(&role) {
+                    return Err(format!("role {role:x} not admitted"));
+                }
+                if self.incomplete_roles.contains(&role) {
+                    return Err(format!("cannot read 1 selected foundation(s) of role {role:x}"));
+                }
+                Ok(Vec::new())
             }
             14 => {
                 let key = std::str::from_utf8(req).map_err(|_| "bad utf8")?;
@@ -297,4 +309,42 @@ fn undeclared_write_role_and_multi_role_failures_stop_immediately_and_win() {
         other => panic!("expected Error, got {other:?}"),
     }
     assert_eq!(rw.ops.borrow().as_slice(), &[10, 10]);
+}
+
+#[test]
+fn require_complete_passes_complete_role_and_refuses_incomplete_or_undeclared() {
+    let role = genid().id;
+    let undeclared = genid().id;
+
+    let ok_host = WriteHost::new(role, true);
+    let outcome = ok_host.run(|h| {
+        h.require_complete(role)?;
+        Ok("complete".to_owned())
+    });
+    assert_eq!(outcome, Outcome::Text("complete".to_owned()));
+    assert_eq!(ok_host.ops.borrow().as_slice(), &[21]);
+
+    let mut incomplete_host = WriteHost::new(role, true);
+    incomplete_host.incomplete_roles.insert(role);
+    let outcome = incomplete_host.run(|h| {
+        let err = h.require_complete(role);
+        assert!(err.is_err());
+        let _ = h.fresh_id();
+        Ok("should not succeed".to_owned())
+    });
+    match outcome {
+        Outcome::Error(msg) => assert!(msg.contains("cannot read 1 selected foundation"), "{msg}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+    assert_eq!(incomplete_host.ops.borrow().as_slice(), &[21]);
+
+    let undeclared_host = WriteHost::new(role, true);
+    let outcome = undeclared_host.run(|h| {
+        h.require_complete(undeclared)?;
+        Ok("unreachable".to_owned())
+    });
+    match outcome {
+        Outcome::Error(msg) => assert!(msg.contains("not admitted"), "{msg}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
 }

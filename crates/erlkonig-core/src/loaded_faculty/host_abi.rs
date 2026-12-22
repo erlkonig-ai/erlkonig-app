@@ -27,7 +27,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, anyhow};
 use faculties::mcp::Bytes;
 use faculties::out::Out;
-use faculties::storage::{FactArchive, FacultyStore, stored_facts_read, unread_foundations_note};
+use faculties::storage::{
+    FactArchive, FacultyStore, IncompleteAttachedRead, stored_facts_read,
+    unread_foundations_note, with_unread_notes,
+};
 use triblespace::core::collection::derived::attached_to;
 use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery, LwwRegisterBlob};
 use triblespace::core::collection::{
@@ -64,6 +67,7 @@ pub const OP_ARG_KEYS: u32 = 17;
 pub const OP_ROLE_COLLECTION: u32 = 18;
 pub const OP_ARG_KEYS_PATH: u32 = 19;
 pub const OP_ARG_GET_PATH: u32 = 20;
+pub const OP_REQUIRE_COMPLETE: u32 = 21;
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
@@ -826,21 +830,55 @@ pub(super) fn invoke_host_bytes(
                     Some(map) => encode_mcp_arg(map.get(last)),
                 }
             }
+            OP_REQUIRE_COMPLETE => {
+                if req.len() != 16 {
+                    return Err("OP_REQUIRE_COMPLETE requires 16-byte role".into());
+                }
+                let role = read_id16(req, 0)?;
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                if !view.unread.is_empty() {
+                    return Err(IncompleteAttachedRead {
+                        unread: view.unread.clone(),
+                    }
+                    .to_string());
+                }
+                Ok(Vec::new())
+            }
             other => Err(format!("unknown ABI v2 host op {other}")),
-        })
-        .map_err(|error| anyhow!("{error}"))?;
+        });
+
+    let unread_notes_for = |roles: &BTreeSet<Id>| -> Vec<String> {
+        let mut out_notes = Vec::new();
+        for &role in roles {
+            if let Some(view) = frozen.roles.get(&role)
+                && let Some(note) = unread_foundations_note(&format!("role {role:X}"), &view.unread)
+            {
+                out_notes.push(note);
+            }
+        }
+        out_notes
+    };
+
+    let output_bytes = match output_bytes {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let unread = unread_notes_for(&queried_roles);
+            return Err(with_unread_notes(anyhow!("{error}"), &unread));
+        }
+    };
 
     let rendered = String::from_utf8(output_bytes)
         .context("HostBytes Lean faculty returned non-UTF-8 output")?;
 
-    // Surface unread-foundation lag notes strictly for roles actually queried by this call.
-    for role in queried_roles {
-        if let Some(view) = frozen.roles.get(&role)
-            && let Some(note) = unread_foundations_note(&format!("role {role:X}"), &view.unread)
-        {
-            notes.push(note);
-        }
+    // Surface unread-foundation lag notes strictly for roles queried or written by this call.
+    let mut observed_roles = queried_roles;
+    if let Some(role) = staged_write_role {
+        observed_roles.insert(role);
     }
+    notes.extend(unread_notes_for(&observed_roles));
 
     // 3. Publish staged writes atomically ONLY after Lean returns Ok.
     if let Some(role) = staged_write_role {
