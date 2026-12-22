@@ -2319,6 +2319,8 @@ mod rust_message_tests;
 #[cfg(test)]
 mod rust_patience_reason_tests;
 #[cfg(test)]
+mod rust_quota_tests;
+#[cfg(test)]
 mod rust_knowledge_health_tests;
 #[cfg(test)]
 mod rust_relations_tests;

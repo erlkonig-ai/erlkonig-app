@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-quota-guest"
+description = "Pure-pile Quota faculty tools (quota_record, quota_show, quota_history) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true

@@ -278,13 +278,19 @@ fn encode_mcp_arg(val: Option<&serde_json::Value>) -> Result<Vec<u8>, String> {
             Ok(out)
         }
         Some(serde_json::Value::Number(n)) => {
-            let v = n
-                .as_i64()
-                .ok_or_else(|| format!("unsupported non-integer MCP number arg: {n}"))?;
-            let mut out = Vec::with_capacity(9);
-            out.push(4u8);
-            out.extend_from_slice(&v.to_le_bytes());
-            Ok(out)
+            if let Some(v) = n.as_i64() {
+                let mut out = Vec::with_capacity(9);
+                out.push(4u8);
+                out.extend_from_slice(&v.to_le_bytes());
+                Ok(out)
+            } else if let Some(v) = n.as_f64() {
+                let mut out = Vec::with_capacity(9);
+                out.push(5u8);
+                out.extend_from_slice(&v.to_le_bytes());
+                Ok(out)
+            } else {
+                Err(format!("unsupported MCP number arg: {n}"))
+            }
         }
         Some(other) => Err(format!("unsupported MCP argument type: {other}")),
     }
