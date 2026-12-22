@@ -3457,10 +3457,15 @@ fn consolidate_workspace_carries_keyed_multi_collection_project_preserving_erp_c
     dispatch.close().unwrap();
     let goals_out = call(&dispatch, "goals_list", json!({"workspace": new_rev})).unwrap();
     assert!(goals_out.contains("Ship with @Rowan"), "goals_list: {goals_out:?}");
+    assert!(!goals_out.contains("could not be loaded"), "goals_list unread lag: {goals_out:?}");
     let rel_out = call(&dispatch, "relations_list", json!({"workspace": new_rev})).unwrap();
     assert!(rel_out.contains("Rowan"), "relations_list: {rel_out:?}");
+    assert!(!rel_out.contains("could not be loaded"), "relations_list unread lag: {rel_out:?}");
     let wiki_list = call(&dispatch, "knowledge_list", json!({"workspace": new_rev})).unwrap();
     assert!(wiki_list.contains("Consolidation note"), "knowledge_list: {wiki_list:?}");
+    assert!(!wiki_list.contains("could not be loaded"), "knowledge_list unread lag: {wiki_list:?}");
+    let files_list = call(&dispatch, "files_list", json!({"workspace": new_rev})).unwrap();
+    assert!(!files_list.contains("could not be loaded"), "files_list unread lag: {files_list:?}");
     {
         let mut guard = node.lock().unwrap();
         let snap = guard.as_mut().unwrap().pile.snapshot().unwrap();
@@ -3548,6 +3553,29 @@ fn consolidate_workspace_refuses_protected_alias_incomplete_source_unadmitted_ta
                 <blobencodings::SimpleArchive as MetaDescribe>::describe(),
         })
         .unwrap();
+    // Write-only explicit target: this node can WRITE, only stranger can READ -> refused BEFORE carry.
+    let write_only_policy = quorum_binding(
+        entity! { capability_action: ACTION_READ },
+        [stranger.public_key()],
+        1,
+    )
+    .unwrap()
+        + quorum_binding(
+            entity! { capability_action: ACTION_WRITE },
+            [typed.public_key()],
+            1,
+        )
+        .unwrap();
+    let c_write_only: Collection<blobencodings::SimpleArchive> = store
+        .pile
+        .register_collection(entity! {
+            metadata::tag: triblespace::core::collection::records::KIND_COLLECTION_DESCRIPTOR,
+            triblespace::core::collection::records::collection_name: "write-only-target",
+            triblespace::core::capability::policy::resource_policy*: write_only_policy,
+            triblespace::core::collection::records::collection_representation*:
+                <blobencodings::SimpleArchive as MetaDescribe>::describe(),
+        })
+        .unwrap();
 
     // Workspace B holds protected c_priv_mem on Memory.
     let mut ws_b = Workspace::new("Private");
@@ -3628,6 +3656,22 @@ fn consolidate_workspace_refuses_protected_alias_incomplete_source_unadmitted_ta
     )
     .unwrap_err();
     assert!(format!("{err:#}").to_lowercase().contains("admit") || format!("{err:#}").contains("not found") || format!("{err:#}").contains("READ"), "{err:#}");
+
+    // Control 2b: write-only explicit target (admitted to WRITE, not READ) refused BEFORE carry with 0 bytes written.
+    let pile_len_wo = std::fs::metadata(&binding.pile).unwrap().len();
+    let err = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({
+            "observation": obs,
+            "workspace": format!("{rev_c:X}"),
+            "target": format!("blake3:{}", hex::encode(c_write_only.handle().raw)),
+            "apply": true
+        }),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("not admitted to READ"), "{err:#}");
+    assert_eq!(std::fs::metadata(&binding.pile).unwrap().len(), pile_len_wo);
 
     // Control 3: incomplete keyed source reported as blocker on dry-run and refused on apply.
     let dry = parse_call(

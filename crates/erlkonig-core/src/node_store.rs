@@ -1016,7 +1016,13 @@ impl NodeStore {
         if let Some(target_handle) = target {
             let discovery =
                 crate::workspace::Discovery::from_snapshot(snapshot.clone(), self.writer.id());
-            discovery.select_root(target_handle)?;
+            let choice = discovery.select_root(target_handle)?;
+            if !choice.read {
+                bail!(
+                    "this node is not admitted to READ target collection blake3:{}; refusing before carry",
+                    hex::encode(target_handle.raw)
+                );
+            }
             let target_col =
                 Collection::<blobencodings::SimpleArchive>::open(&snapshot, target_handle)
                     .map_err(|error| {
@@ -1036,6 +1042,7 @@ impl NodeStore {
         // Survey against the explicit target or a synthetic empty handle so dry-run
         // (and preflight validation on apply) writes zero bytes to the pile.
         let survey_target = target.unwrap_or_else(|| CollectionHandle::new([0; 32]));
+        let mut legacy_keyed_sources = 0usize;
         let survey = match &self.writer {
             NodeWriter::Keyed(keyed) => migration::survey_keyed(
                 &snapshot,
@@ -1044,13 +1051,25 @@ impl NodeStore {
                 Some(keyed.handle()),
             )
             .map_err(|error| anyhow::anyhow!("survey keyed sources: {error}"))?,
-            NodeWriter::Legacy(signing_key) => migration::survey(
-                &snapshot,
-                &distinct_sources,
-                survey_target,
-                Some(signing_key.verifying_key()),
-            )
-            .map_err(|error| anyhow::anyhow!("survey legacy sources: {error:?}"))?,
+            NodeWriter::Legacy(signing_key) => {
+                use triblespace::core::repo::KeyedCommitRead;
+                for &src in &distinct_sources {
+                    if !snapshot
+                        .keyed_commits(src)
+                        .map_err(|error| anyhow::anyhow!("inspect keyed source commits: {error:?}"))?
+                        .is_empty()
+                    {
+                        legacy_keyed_sources += 1;
+                    }
+                }
+                migration::survey(
+                    &snapshot,
+                    &distinct_sources,
+                    survey_target,
+                    Some(signing_key.verifying_key()),
+                )
+                .map_err(|error| anyhow::anyhow!("survey legacy sources: {error:?}"))?
+            }
         };
 
         let admitted_pairs: BTreeSet<migration::CommitPair> = survey
@@ -1074,6 +1093,11 @@ impl NodeStore {
             .map_err(|error| anyhow::anyhow!("check direct commit archive residency: {error:?}"))?;
 
         let mut blockers = Vec::new();
+        if legacy_keyed_sources > 0 {
+            blockers.push(format!(
+                "{legacy_keyed_sources} source collection(s) hold keyed ML-DSA-44 commits that an unswitched legacy node cannot carry; switch this node before consolidating"
+            ));
+        }
         if !unreadable_sources.is_empty() {
             blockers.push(format!(
                 "{} source collection(s) have an unreadable WRITE policy",
@@ -1215,34 +1239,34 @@ impl NodeStore {
         };
         let missing_after = post_survey.missing(Scope::Admitted).len();
         let outstanding_after = post_survey.outstanding(Scope::Admitted).len();
+        let target_hex = hex::encode(final_target.raw);
+        let carried_note = format!(
+            "{carried_count} carried commit(s) were already appended to target blake3:{target_hex}; workspace revision left unchanged"
+        );
         if missing_after != 0 || outstanding_after != 0 {
             bail!(
-                "post-carry completeness proof failed for target blake3:{}: missing={missing_after}, \
-                 outstanding={outstanding_after}; workspace revision left unchanged",
-                hex::encode(final_target.raw)
+                "post-carry completeness proof failed for target blake3:{target_hex}: missing={missing_after}, \
+                 outstanding={outstanding_after} ({carried_note})"
             );
         }
         let final_target_col =
             Collection::<blobencodings::SimpleArchive>::open(&post_snap, final_target)
                 .map_err(|error| {
                     anyhow::anyhow!(
-                        "consolidated target blake3:{} could not be opened as SimpleArchive; workspace revision left unchanged: {error:?}",
-                        hex::encode(final_target.raw)
+                        "consolidated target blake3:{target_hex} could not be opened as SimpleArchive ({carried_note}): {error:?}"
                     )
                 })?;
         let _ = post_snap
             .collection_acquiring(final_target_col)
             .with_context(|| {
                 format!(
-                    "admitted reader could not open consolidated target blake3:{}; workspace revision left unchanged",
-                    hex::encode(final_target.raw)
+                    "admitted reader could not open consolidated target blake3:{target_hex} ({carried_note})"
                 )
             })?
             .view::<TribleSet>()
             .with_context(|| {
                 format!(
-                    "admitted reader could not materialize consolidated target blake3:{}; workspace revision left unchanged",
-                    hex::encode(final_target.raw)
+                    "admitted reader could not materialize consolidated target blake3:{target_hex} ({carried_note})"
                 )
             })?;
         drop(post_snap);
@@ -1262,11 +1286,13 @@ impl NodeStore {
         attached_targets.sort_unstable();
         attached_targets.dedup();
         if !attached_targets.is_empty() {
-            let mut driver = crate::runtime::maintenance_driver(
+            let driver = crate::runtime::maintenance_driver(
                 attached_targets
                     .into_iter()
                     .map(trible::maintenance::Target::Handle),
             )?;
+            let upkeep_target_hex = target_hex.clone();
+            let upkeep_note = carried_note.clone();
             let run_upkeep =
                 move |pile: &mut faculties::storage::SharedPile, writer: &NodeWriter| -> Result<()> {
                     let mut driver = driver;
@@ -1287,8 +1313,7 @@ impl NodeStore {
                         match pass {
                             Some(pass) if pass.failures > 0 => {
                                 bail!(
-                                    "attached view upkeep for consolidated target blake3:{} reported {} failure(s); workspace revision left unchanged",
-                                    hex::encode(final_target.raw),
+                                    "attached view upkeep for consolidated target blake3:{upkeep_target_hex} reported {} failure(s) ({upkeep_note})",
                                     pass.failures
                                 );
                             }
@@ -1297,8 +1322,7 @@ impl NodeStore {
                         }
                     }
                     bail!(
-                        "attached view upkeep for consolidated target blake3:{} did not settle; workspace revision left unchanged",
-                        hex::encode(final_target.raw)
+                        "attached view upkeep for consolidated target blake3:{upkeep_target_hex} did not settle ({upkeep_note})"
                     );
                 })
             };
@@ -1323,7 +1347,9 @@ impl NodeStore {
         for &(role, _) in &eligible_roles {
             updated.routes.insert(role, final_target);
         }
-        let new_revision = self.publish_workspace(expected, &updated, Default::default())?;
+        let new_revision = self
+            .publish_workspace(expected, &updated, Default::default())
+            .with_context(|| format!("publish consolidated workspace revision ({carried_note})"))?;
 
         Ok(WorkspaceConsolidationReport {
             applied: true,
