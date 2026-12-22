@@ -2327,6 +2327,8 @@ mod rust_profiles_tests;
 #[cfg(test)]
 mod rust_habits_tests;
 #[cfg(test)]
+mod rust_feed_tests;
+#[cfg(test)]
 mod rust_quota_tests;
 #[cfg(test)]
 mod rust_relations_tests;
