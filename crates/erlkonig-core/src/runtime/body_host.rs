@@ -221,6 +221,7 @@ mod tests {
     struct OwnerHarness {
         _dir: tempfile::TempDir,
         layout: Layout,
+        storage: Storage,
         url: String,
         ws_with_body: String,
         ws_with_body_col: triblespace::core::collection::CollectionHandle,
@@ -328,6 +329,7 @@ mod tests {
             Self {
                 _dir: dir,
                 layout,
+                storage,
                 url,
                 ws_with_body: format!("{ws_with_id:x}"),
                 ws_with_body_col,
@@ -598,19 +600,17 @@ mod tests {
         // Cross-check that the printed 32-hex gaze ID equals the actual persisted
         // KIND_GAZE entity ID in the workspace's Body collection (not just hex format).
         let persisted_id = triblespace::prelude::Id::from_hex(gaze_id).unwrap();
-        let body_facts = {
-            use triblespace::core::collection::{Collection, CollectionSnapshotExt};
-            use triblespace::core::repo::pile::PileFile;
-            use triblespace::core::repo::SnapshotSource;
-            use triblespace::prelude::blobencodings::SimpleArchive;
-            let pile_path = owner.layout.dir.join("node.pile");
-            let mut pile = PileFile::open_read_only(&pile_path).unwrap();
-            let snap = pile.snapshot().unwrap();
-            let col = Collection::<SimpleArchive>::open(&snap, owner.ws_with_body_col).unwrap();
-            let view = snap.collection(col).unwrap().view().unwrap();
-            pile.close().unwrap();
-            view
-        };
+        let body_facts: triblespace::prelude::TribleSet = owner
+            .storage
+            .with_pile(|pile, _| {
+                use triblespace::core::collection::{Collection, CollectionSnapshotExt};
+                use triblespace::core::repo::SnapshotSource;
+                use triblespace::prelude::blobencodings::SimpleArchive;
+                let snap = pile.snapshot()?;
+                let col = Collection::<SimpleArchive>::open(&snap, owner.ws_with_body_col)?;
+                Ok(snap.collection(col)?.view()?)
+            })
+            .unwrap();
         let persisted_gazes: Vec<triblespace::prelude::Id> = triblespace::macros::find!(
             id: triblespace::prelude::Id,
             triblespace::macros::pattern!(&body_facts, [{
