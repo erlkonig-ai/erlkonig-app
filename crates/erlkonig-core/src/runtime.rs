@@ -54,6 +54,14 @@ pub fn run_zooid_command(args: &[std::ffi::OsString]) -> Result<()> {
     faculties::tls::install_default_provider();
     faculties::spawn::cli::run_from(args.iter().cloned())
 }
+
+/// Run the embedded `alarm` subcommand (`erlkonig alarm ...`) using the
+/// exact `faculties` build compiled into this `erlkonig` executable so the
+/// escalation follower works without a standalone `alarm` binary.
+pub fn run_alarm_command(args: &[std::ffi::OsString]) -> Result<()> {
+    faculties::tls::install_default_provider();
+    faculties::alarm::cli::run_from(args.iter().cloned())
+}
 pub use delivery_authority::{DeliveryIdentity, DeliveryCredential, LaunchDeliveryAuthority};
 mod workspace_upkeep;
 mod wemm_upkeep;

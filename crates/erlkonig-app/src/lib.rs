@@ -30,6 +30,11 @@ pub fn transport_command(args: &[std::ffi::OsString]) -> Result<bool, String> {
             .map_err(|error| format!("{error:#}"))?;
         return Ok(true);
     }
+    if args.first().is_some_and(|arg| arg == "alarm") {
+        erlkonig_core::runtime::run_alarm_command(args)
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
+    }
     if args.first().is_some_and(|arg| arg == "cutover") {
         return erlkonig_core::config_projection::command(&args[1..])
             .map_err(|error| format!("{error:#}"));
@@ -70,6 +75,14 @@ mod tests {
         assert_eq!(transport_command(&args(&["cutover", "--help"])), Ok(true));
         let err = transport_command(&args(&["cutover", "bogus"])).unwrap_err();
         assert!(err.contains("unknown cutover command"), "{err}");
+    }
+
+    #[test]
+    fn alarm_dispatches_without_mcp_stdio_fallback() {
+        assert_eq!(
+            transport_command(&args(&["alarm", "--pile", "/tmp/unused.pile"])),
+            Ok(true)
+        );
     }
 }
 
