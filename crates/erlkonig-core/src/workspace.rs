@@ -87,11 +87,13 @@ pub struct Workspace {
     pub routes: BTreeMap<Id, CollectionHandle>,
 }
 
-/// Roles that carry personal history, resident state, credentials, or
-/// device-local receipts and must never be implicitly folded into a shared
-/// single-collection project workspace.
+/// Roles that carry personal history, resident state, credentials, model
+/// weights, or node-level telemetry/receipts and must never be implicitly
+/// folded into a shared single-collection project workspace.
 pub(crate) fn is_protected_role(role: Id) -> bool {
-    use faculties::schemas::{blockdag, cognition, config, headspace, memory, orient, spawn};
+    use faculties::schemas::{
+        blockdag, cognition, config, headspace, memory, models, orient, spawn, swarm_health,
+    };
     matches!(
         role,
         blockdag::DEFAULT_SCOPE_ID
@@ -100,8 +102,10 @@ pub(crate) fn is_protected_role(role: Id) -> bool {
             | headspace::DEFAULT_SCOPE_ID
             | memory::DEFAULT_SCOPE_ID
             | memory::DEFAULT_COMB_SCOPE_ID
+            | models::COLLECTION_SCOPE_ID
             | orient::RECEIPTS_SCOPE_ID
             | spawn::DEFAULT_SCOPE_ID
+            | swarm_health::DEFAULT_SCOPE_ID
             | faculties::secrets::DEFAULT_SCOPE_ID
     )
 }

@@ -3660,7 +3660,7 @@ fn consolidate_workspace_refuses_protected_alias_incomplete_source_unadmitted_ta
         json!({"observation": obs, "workspace": format!("{rev_alias:X}"), "apply": false}),
     )
     .unwrap_err();
-    assert!(format!("{err:#}").contains("protected personal/receipt"), "{err:#}");
+    assert!(format!("{err:#}").contains("aliases protected collection"), "{err:#}");
 
     // Control 2: unadmitted explicit target refused.
     let err = parse_call(
@@ -3721,3 +3721,279 @@ fn consolidate_workspace_refuses_protected_alias_incomplete_source_unadmitted_ta
     assert!(format!("{err:#}").contains("changed since inspection"), "{err:#}");
     config.node.lock().unwrap().take().unwrap().close().unwrap();
 }
+
+#[test]
+fn consolidate_workspace_keeps_swarm_health_and_models_separate_and_refuses_shared_root_aliases() {
+    use crate::workspace::Workspace;
+    use faculties::schemas::{compass, files, models, swarm_health};
+    use triblespace::core::collection::{Collection, CollectionStoreExt, KeyedCommitStoreExt};
+    use triblespace::core::metadata::MetaDescribe;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bootstrap = Bootstrap::new(dir.path());
+    let legacy = init::prepare(&bootstrap).unwrap();
+    crate::node_keys::switched_fixture(&bootstrap.key);
+    let binding = NodeBinding {
+        pile: bootstrap.pile.clone(),
+        key: bootstrap.key.clone(),
+        signer: legacy.verifying_key().to_bytes(),
+    };
+    let mut store = NodeStore::open_node(&bootstrap.pile, &bootstrap.key).unwrap();
+    let typed = match &store.writer {
+        crate::node_keys::NodeWriter::Keyed(keyed) => keyed.signer().clone(),
+        _ => panic!("expected switched keyed writer"),
+    };
+    let mk_keyed = |store: &mut NodeStore, name: &str| {
+        let bindings = store.writer.private_bindings().unwrap();
+        let col: Collection<blobencodings::SimpleArchive> = store
+            .pile
+            .register_collection(entity! {
+                metadata::tag: triblespace::core::collection::records::KIND_COLLECTION_DESCRIPTOR,
+                triblespace::core::collection::records::collection_name: name,
+                triblespace::core::capability::policy::resource_policy*: bindings,
+                triblespace::core::collection::records::collection_representation*:
+                    <blobencodings::SimpleArchive as MetaDescribe>::describe(),
+            })
+            .unwrap();
+        col
+    };
+
+    let c_goals = mk_keyed(&mut store, "proj-goals");
+    let c_files = mk_keyed(&mut store, "proj-files");
+    let c_models = mk_keyed(&mut store, "shared-models");
+    let c_health = mk_keyed(&mut store, "shared-swarm-health");
+    let c_direct_health = mk_keyed(&mut store, "node-direct-health");
+    let c_sync_tel = mk_keyed(&mut store, "node-sync-telemetry");
+    let c_shared_prot = mk_keyed(&mut store, "shared-protected-pair");
+    let c_goals_pair = mk_keyed(&mut store, "pair-goals");
+
+    let goals_tag = *genid();
+    let files_tag = *genid();
+    let models_tag = *genid();
+    let health_tag = *genid();
+    store
+        .pile
+        .commit_keyed_fragment(c_goals, &typed, entity! { metadata::tag: goals_tag })
+        .unwrap();
+    store
+        .pile
+        .commit_keyed_fragment(c_files, &typed, entity! { metadata::tag: files_tag })
+        .unwrap();
+    store
+        .pile
+        .commit_keyed_fragment(c_models, &typed, entity! { metadata::tag: models_tag })
+        .unwrap();
+    store
+        .pile
+        .commit_keyed_fragment(c_health, &typed, entity! { metadata::tag: health_tag })
+        .unwrap();
+    store
+        .pile
+        .commit_keyed_fragment(c_goals_pair, &typed, entity! { metadata::tag: *genid() })
+        .unwrap();
+
+    // Configure node-level health_reporting (NOT routed in any workspace) and sync_telemetry.
+    let v = store.config().unwrap();
+    store
+        .set_health_destination(&v, Some(c_direct_health.handle()))
+        .unwrap();
+    let v = store.config().unwrap();
+    store
+        .set_sync_telemetry(
+            &v,
+            Some(&crate::sync_telemetry::Destination {
+                root: c_sync_tel.handle(),
+                worker: "test-sync".into(),
+            }),
+        )
+        .unwrap();
+
+    // Workspace A: normal consolidation with protected models + swarm-health.
+    let mut ws_main = Workspace::new("Main Project");
+    ws_main.routes.insert(compass::DEFAULT_SCOPE_ID, c_goals.handle());
+    ws_main.routes.insert(files::DEFAULT_SCOPE_ID, c_files.handle());
+    ws_main.routes.insert(models::COLLECTION_SCOPE_ID, c_models.handle());
+    ws_main.routes.insert(swarm_health::DEFAULT_SCOPE_ID, c_health.handle());
+    let v = store.config().unwrap();
+    let rev_main = store.publish_workspace(&v, &ws_main, Default::default()).unwrap();
+
+    // Workspace B: same-workspace eligible role sharing models root.
+    let mut ws_same_models = Workspace::new("Same Models Alias");
+    ws_same_models.routes.insert(models::COLLECTION_SCOPE_ID, c_models.handle());
+    ws_same_models.routes.insert(files::DEFAULT_SCOPE_ID, c_models.handle());
+    let v = store.config().unwrap();
+    let rev_same_models = store.publish_workspace(&v, &ws_same_models, Default::default()).unwrap();
+
+    // Workspace C: same-workspace eligible role sharing swarm-health root.
+    let mut ws_same_health = Workspace::new("Same Health Alias");
+    ws_same_health.routes.insert(swarm_health::DEFAULT_SCOPE_ID, c_health.handle());
+    ws_same_health.routes.insert(compass::DEFAULT_SCOPE_ID, c_health.handle());
+    let v = store.config().unwrap();
+    let rev_same_health = store.publish_workspace(&v, &ws_same_health, Default::default()).unwrap();
+
+    // Workspace D: cross-workspace eligible role aliasing Workspace A's models root (no models role here).
+    let mut ws_cross_models = Workspace::new("Cross Models Alias");
+    ws_cross_models.routes.insert(files::DEFAULT_SCOPE_ID, c_models.handle());
+    let v = store.config().unwrap();
+    let rev_cross_models = store.publish_workspace(&v, &ws_cross_models, Default::default()).unwrap();
+
+    // Workspace E: cross-workspace eligible role aliasing Workspace A's swarm-health root.
+    let mut ws_cross_health = Workspace::new("Cross Health Alias");
+    ws_cross_health.routes.insert(compass::DEFAULT_SCOPE_ID, c_health.handle());
+    let v = store.config().unwrap();
+    let rev_cross_health = store.publish_workspace(&v, &ws_cross_health, Default::default()).unwrap();
+
+    // Workspace F: eligible role aliasing node health_reporting destination (no workspace routes swarm-health there).
+    let mut ws_direct_health = Workspace::new("Direct Health Alias");
+    ws_direct_health.routes.insert(files::DEFAULT_SCOPE_ID, c_direct_health.handle());
+    let v = store.config().unwrap();
+    let rev_direct_health = store.publish_workspace(&v, &ws_direct_health, Default::default()).unwrap();
+
+    // Workspace G: eligible role aliasing node sync_telemetry destination.
+    let mut ws_sync_tel = Workspace::new("Sync Telemetry Alias");
+    ws_sync_tel.routes.insert(files::DEFAULT_SCOPE_ID, c_sync_tel.handle());
+    let v = store.config().unwrap();
+    let rev_sync_tel = store.publish_workspace(&v, &ws_sync_tel, Default::default()).unwrap();
+
+    // Workspace H: two protected roles sharing one root + one clean eligible role -> succeeds, both protected stay separate.
+    let mut ws_prot_pair = Workspace::new("Protected Pair");
+    ws_prot_pair.routes.insert(compass::DEFAULT_SCOPE_ID, c_goals_pair.handle());
+    ws_prot_pair.routes.insert(models::COLLECTION_SCOPE_ID, c_shared_prot.handle());
+    ws_prot_pair.routes.insert(swarm_health::DEFAULT_SCOPE_ID, c_shared_prot.handle());
+    let v = store.config().unwrap();
+    let rev_prot_pair = store.publish_workspace(&v, &ws_prot_pair, Default::default()).unwrap();
+    store.pile.flush().unwrap();
+
+    let node = Arc::new(Mutex::new(Some(store)));
+    let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+    let (services, _rx) = ServiceControl::new(Default::default(), stop_tx);
+    let config = ConfigMcp::new(binding.clone(), node.clone(), "http://127.0.0.1:0/".into(), 0, services);
+    let parse_call = |cfg: &ConfigMcp, name: &str, args: Value| -> Result<Value> {
+        serde_json::from_str(&call(cfg, name, args)?).map_err(Into::into)
+    };
+    let obs = || -> String {
+        parse_call(&config, "config_inspect", json!({}))
+            .unwrap()["observation"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // 1. All 6 alias cases refused on both dry-run and apply, with zero bytes written.
+    let pile_len_0 = std::fs::metadata(&binding.pile).unwrap().len();
+    for (label, rev) in [
+        ("same-models", rev_same_models),
+        ("same-health", rev_same_health),
+        ("cross-models", rev_cross_models),
+        ("cross-health", rev_cross_health),
+        ("direct-health", rev_direct_health),
+        ("sync-telemetry", rev_sync_tel),
+    ] {
+        for apply in [false, true] {
+            let err = parse_call(
+                &config,
+                "config_consolidate_workspace",
+                json!({"observation": obs(), "workspace": format!("{rev:X}"), "apply": apply}),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("aliases protected collection"),
+                "{label} apply={apply}: {err:#}"
+            );
+        }
+    }
+
+    // 2. Explicit target aliasing models, swarm-health, direct health_reporting, or sync_telemetry refused (0 bytes written).
+    for (label, h) in [
+        ("target-models", c_models.handle()),
+        ("target-health", c_health.handle()),
+        ("target-direct-health", c_direct_health.handle()),
+        ("target-sync-tel", c_sync_tel.handle()),
+    ] {
+        for apply in [false, true] {
+            let err = parse_call(
+                &config,
+                "config_consolidate_workspace",
+                json!({
+                    "observation": obs(),
+                    "workspace": format!("{rev_main:X}"),
+                    "target": format!("blake3:{}", hex::encode(h.raw)),
+                    "apply": apply
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("into protected collection"),
+                "{label} apply={apply}: {err:#}"
+            );
+        }
+    }
+    assert_eq!(std::fs::metadata(&binding.pile).unwrap().len(), pile_len_0);
+
+    // 3. Dry-run and apply on Main Project: models & swarm-health stay untouched; their facts never enter target.
+    let dry = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({"observation": obs(), "workspace": format!("{rev_main:X}"), "apply": false}),
+    )
+    .unwrap();
+    assert_eq!(dry["ready_to_apply"], json!(true), "{dry}");
+    assert_eq!(dry["eligible_roles"].as_array().unwrap().len(), 2, "{dry}");
+    assert_eq!(dry["kept_separate_roles"].as_array().unwrap().len(), 2, "{dry}");
+    assert_eq!(dry["distinct_sources"].as_array().unwrap().len(), 2, "{dry}");
+    assert_eq!(dry["admitted_pairs"], json!(2), "{dry}");
+    assert_eq!(std::fs::metadata(&binding.pile).unwrap().len(), pile_len_0);
+
+    let applied = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({"observation": obs(), "workspace": format!("{rev_main:X}"), "apply": true}),
+    )
+    .unwrap();
+    assert_eq!(applied["applied"], json!(true), "{applied}");
+    let new_rev = applied["workspace_after"].as_str().unwrap().to_owned();
+    let target_handle = parse_handle(applied["target"].as_str().unwrap()).unwrap();
+
+    {
+        let mut guard = node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let view = store.config().unwrap();
+        let after_ws = view.workspace(Id::from_hex(&new_rev).unwrap()).unwrap().unwrap();
+        assert_eq!(after_ws.routes[&compass::DEFAULT_SCOPE_ID], target_handle);
+        assert_eq!(after_ws.routes[&files::DEFAULT_SCOPE_ID], target_handle);
+        assert_eq!(after_ws.routes[&models::COLLECTION_SCOPE_ID], c_models.handle());
+        assert_eq!(after_ws.routes[&swarm_health::DEFAULT_SCOPE_ID], c_health.handle());
+
+        let snap = store.pile.snapshot().unwrap();
+        let target_col = Collection::<blobencodings::SimpleArchive>::open(&snap, target_handle).unwrap();
+        let facts: TribleSet = snap.collection_acquiring(target_col).unwrap().view().unwrap();
+        assert!(exists!(pattern!(&facts, [{ _?e @ metadata::tag: goals_tag }])));
+        assert!(exists!(pattern!(&facts, [{ _?e @ metadata::tag: files_tag }])));
+        assert!(!exists!(pattern!(&facts, [{ _?e @ metadata::tag: models_tag }])));
+        assert!(!exists!(pattern!(&facts, [{ _?e @ metadata::tag: health_tag }])));
+    }
+
+    // 4. Two protected roles sharing one root stay separate cleanly while eligible role consolidates.
+    let pair_applied = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({"observation": obs(), "workspace": format!("{rev_prot_pair:X}"), "apply": true}),
+    )
+    .unwrap();
+    assert_eq!(pair_applied["applied"], json!(true), "{pair_applied}");
+    assert_eq!(pair_applied["kept_separate_roles"].as_array().unwrap().len(), 2);
+    let pair_rev = pair_applied["workspace_after"].as_str().unwrap().to_owned();
+    let pair_target = parse_handle(pair_applied["target"].as_str().unwrap()).unwrap();
+    {
+        let mut guard = node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let view = store.config().unwrap();
+        let after_pair = view.workspace(Id::from_hex(&pair_rev).unwrap()).unwrap().unwrap();
+        assert_eq!(after_pair.routes[&compass::DEFAULT_SCOPE_ID], pair_target);
+        assert_eq!(after_pair.routes[&models::COLLECTION_SCOPE_ID], c_shared_prot.handle());
+        assert_eq!(after_pair.routes[&swarm_health::DEFAULT_SCOPE_ID], c_shared_prot.handle());
+    }
+
+    config.node.lock().unwrap().take().unwrap().close().unwrap();
+}
+

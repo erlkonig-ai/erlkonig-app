@@ -950,10 +950,12 @@ impl NodeStore {
     /// - Preserves the exact role-ID set of the workspace (including `erp`,
     ///   `faculty`, `faculty-selection`, and opaque custom 32-hex roles); only
     ///   eligible non-protected role destinations change.
-    /// - Keeps protected personal/receipt roles (`Memory`, `Archive`, `Spawn`,
-    ///   `Secrets`, `OrientReceipts`, etc.) untouched on their original handles
-    ///   and refuses if ANY eligible source handle or explicit target handle
-    ///   aliases a protected role in this or any other current workspace.
+    /// - Keeps protected roles (`Memory`, `Archive`, `Spawn`, `Secrets`,
+    ///   `OrientReceipts`, `Models`, `SwarmHealth`, etc.) untouched on their
+    ///   original handles and refuses if ANY eligible source handle or explicit
+    ///   target handle aliases a protected role in this or any other current
+    ///   workspace, or aliases this node's configured `health_reporting` or
+    ///   `sync_telemetry` destination.
     /// - When `apply == false` (dry-run), writes zero bytes to `self.pile`.
     /// - Checks `config_changed(expected)` before writing any bytes.
     /// - Refuses `apply == true` on any blocker (incomplete source signatures,
@@ -980,10 +982,11 @@ impl NodeStore {
             .workspace(revision)?
             .context("workspace is no longer current; call config_inspect")?;
 
-        // Collect all handles assigned to protected personal/receipt roles across
-        // EVERY current workspace on this node so a cross-workspace handle alias
-        // can never leak private history or device-local receipts into a shared
-        // project collection.
+        // Collect all handles assigned to protected roles across EVERY current
+        // workspace on this node, plus the node's own direct telemetry/health
+        // reporting destinations, so neither a same-workspace nor cross-workspace
+        // handle alias can fold private history, model weights, or node telemetry
+        // into a shared project collection.
         let mut protected_roots = BTreeSet::new();
         for current_rev in expected.workspace_ids()? {
             let current_ws = expected.workspace(current_rev)?.with_context(|| {
@@ -996,6 +999,18 @@ impl NodeStore {
                     protected_roots.insert(root);
                 }
             }
+        }
+        if let Some(health_root) = expected
+            .health_destination()
+            .context("node health reporting destination cannot be interpreted; resolve before consolidating")?
+        {
+            protected_roots.insert(health_root);
+        }
+        if let Some(telemetry) = expected
+            .sync_telemetry()
+            .context("node sync telemetry destination cannot be interpreted; resolve before consolidating")?
+        {
+            protected_roots.insert(telemetry.root);
         }
 
         let mut eligible_roles: Vec<(Id, CollectionHandle)> = Vec::new();
@@ -1010,8 +1025,7 @@ impl NodeStore {
                         .unwrap_or_else(|| format!("{role:X}"));
                     bail!(
                         "refusing to consolidate workspace {:?}: eligible role {role_label} \
-                         aliases protected personal/receipt collection blake3:{}; separate that \
-                         route first",
+                         aliases protected collection blake3:{}; separate that route first",
                         workspace.label,
                         hex::encode(root.raw)
                     );
@@ -1029,8 +1043,7 @@ impl NodeStore {
             && protected_roots.contains(&target_handle)
         {
             bail!(
-                "refusing to consolidate workspace {:?} into protected personal/receipt \
-                 collection blake3:{}",
+                "refusing to consolidate workspace {:?} into protected collection blake3:{}",
                 workspace.label,
                 hex::encode(target_handle.raw)
             );
@@ -1415,7 +1428,7 @@ impl NodeStore {
         }
 
         // Preserve exact role-ID set (including erp, faculty, custom opaque roles)
-        // and keep protected personal/receipt roles on their original handles.
+        // and keep protected roles on their original handles.
         let mut updated = workspace.clone();
         for &(role, _) in &eligible_roles {
             updated.routes.insert(role, final_target);

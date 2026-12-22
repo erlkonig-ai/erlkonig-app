@@ -1597,6 +1597,8 @@ fn single_collection_workspace_reopens_with_one_keyed_selection() {
     assert!(workspace.routes.contains_key(&faculties::schemas::files::DEFAULT_SCOPE_ID));
     assert!(!workspace.routes.contains_key(&faculties::schemas::orient::RECEIPTS_SCOPE_ID));
     assert!(!workspace.routes.contains_key(&faculties::schemas::blockdag::DEFAULT_SCOPE_ID));
+    assert!(!workspace.routes.contains_key(&faculties::schemas::models::COLLECTION_SCOPE_ID));
+    assert!(!workspace.routes.contains_key(&faculties::schemas::swarm_health::DEFAULT_SCOPE_ID));
     assert!(workspace.routes.values().all(|other| *other == root));
     let facts = view.facts().unwrap();
     let routes = find!(route: Id, pattern!(&facts, [
