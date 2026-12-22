@@ -1,0 +1,15 @@
+[package]
+name = "erlkonig-schema-catalog-guest"
+description = "Schema catalog faculty (all 2 MCP tools) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anybytes.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true

@@ -2315,4 +2315,6 @@ mod rust_goals_tests;
 #[cfg(test)]
 mod rust_message_tests;
 #[cfg(test)]
+mod rust_schema_catalog_tests;
+#[cfg(test)]
 mod tests;
