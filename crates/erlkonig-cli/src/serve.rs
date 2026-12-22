@@ -65,12 +65,12 @@ pub fn run(
             &zooids.provider,
         )?
         .with_extra_mcp_workspaces(zooids.extra_mcp_workspaces);
-        #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+        #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
         if let Some(path) = zooids.local_mind {
             control = control.with_local_mind(path);
         }
-        #[cfg(not(all(feature = "embedded-mini", target_os = "linux")))]
-        anyhow::ensure!(zooids.local_mind.is_none(), "this build has no embedded-mini support");
+        #[cfg(not(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux")))]
+        anyhow::ensure!(zooids.local_mind.is_none(), "this build has no embedded local-mind support");
         control = control.with_placement_executor(executor);
     }
     // Install cancellation before startup, including storage inspection.

@@ -22,11 +22,11 @@ use crate::node_store::{ConfigView, NodeSettings};
 use crate::runtime::{ServiceControl, SharedNode};
 use crate::workspace::{self, Discovery, Workspace};
 
-#[cfg(feature = "embedded-mini")]
+#[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
 mod local_turns;
 
 const TOOLS: &[Tool] = &[
-    #[cfg(feature = "embedded-mini")]
+    #[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
     Tool {
         name: "config_local_turns",
         description: "Read this node's recorded Mini timings, optional Drive wall-clock TAI start/end timestamps, and token counts for one exact Spawn run in a current workspace. Per linked session, returns Drive turn and model sample totals, up to 50 newest samples in descending Drive coordinate order (reverse to ascending before passing to drive::telemetry::inkling::measure_paired_interval_over), and explicit wall_coverage over the valid stamped subset of those returned samples (known=true when at least one valid stamped sample exists and valid end times are monotone non-decreasing, with unstamped_sample_count reporting omitted missing/conflicting/1970-sentinel rows and tail_open=true). Missing measurements are unavailable. Model-call time includes waits. No conversation text.",
@@ -452,7 +452,7 @@ impl ConfigMcp {
             .config()
             .context("node configuration is unavailable; native data recovery is required")?;
         let result = match name {
-            #[cfg(feature = "embedded-mini")]
+            #[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
             "config_local_turns" => {
                 let signer = node.writer.id();
                 drop(guard);

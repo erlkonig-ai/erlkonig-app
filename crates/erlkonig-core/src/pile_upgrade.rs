@@ -56,7 +56,7 @@ pub struct StartupControl {
     state: Arc<Mutex<StartupState>>,
     interactive: bool,
     placement_executor: Option<crate::runtime::PlacementExecutor<String>>,
-    #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+    #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
     pub(crate) local_mind: Option<std::path::PathBuf>,
     delivery_authority: Option<Arc<crate::runtime::LaunchDeliveryAuthority>>,
     wemm_upkeep: Option<crate::runtime::WemmUpkeepConfig>,
@@ -78,7 +78,7 @@ impl StartupControl {
             })),
             interactive,
             placement_executor: None,
-            #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+            #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
             local_mind: None,
             delivery_authority: None,
             wemm_upkeep: None,
@@ -89,7 +89,7 @@ impl StartupControl {
         }
     }
 
-    #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+    #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
     pub fn with_local_mind(mut self, path: std::path::PathBuf) -> Self {
         self.local_mind = Some(path);
         self

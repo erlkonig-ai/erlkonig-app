@@ -272,11 +272,11 @@ impl Runtime {
         let manifest_path = control.cutover_manifest();
         if manifest_path.is_some() {
             let has_local_mind = {
-                #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+                #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
                 {
                     control.local_mind.is_some()
                 }
-                #[cfg(not(all(feature = "embedded-mini", target_os = "linux")))]
+                #[cfg(not(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux")))]
                 {
                     false
                 }
@@ -364,7 +364,7 @@ impl Runtime {
         let prepared = (|| -> Result<_> {
             let placement_executor = control.placement_executor()
                 .map(|executor| executor.pin(&node)).transpose()?;
-            #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+            #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
             let placement_executor = match &control.local_mind {
                 Some(path) => Some(placement_executor.context("local mind needs placement")?
                     .with_local_mind(path)?),

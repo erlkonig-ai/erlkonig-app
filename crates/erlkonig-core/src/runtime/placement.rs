@@ -27,8 +27,14 @@ use triblespace::prelude::IntoInline;
 pub(super) mod embedded;
 #[cfg(unix)]
 mod hosted;
+#[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
+mod local_mind;
 #[cfg(all(feature = "embedded-mini", target_os = "linux"))]
 mod mini;
+#[cfg(all(feature = "embedded-nano", target_os = "linux"))]
+mod nano;
+#[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
+mod resource;
 
 /// Non-Linux hosts have no standalone systemd user unit layer: cross-process
 /// exclusion for hosted zooids is enforced by the flock lease in

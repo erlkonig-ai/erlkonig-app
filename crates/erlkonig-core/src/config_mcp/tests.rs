@@ -2497,13 +2497,13 @@ fn newly_enrolled_workspace_cold_indexes_survive_remote_writes_and_reopen() {
     }
 }
 
-#[cfg(feature = "embedded-mini")]
+#[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
 #[test]
 fn local_turns_follow_the_workspace_run_and_only_its_linked_samples() -> Result<()> {
     check_local_turns(&Fixture::new())
 }
 
-#[cfg(feature = "embedded-mini")]
+#[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
 #[test]
 fn local_turns_follow_the_active_node_after_a_switch() -> Result<()> {
     let f = Fixture::new();
@@ -2517,7 +2517,7 @@ fn local_turns_follow_the_active_node_after_a_switch() -> Result<()> {
     check_local_turns(&f)
 }
 
-#[cfg(feature = "embedded-mini")]
+#[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
 fn check_local_turns(f: &Fixture) -> Result<()> {
     use drive::schema::{runtime, session, turn};
     use drive::telemetry::{TURN_COLLECTION_NAME, inkling::ink};
@@ -2607,7 +2607,7 @@ fn check_local_turns(f: &Fixture) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "embedded-mini")]
+#[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
 #[test]
 fn local_turns_marks_unknown_wall_coverage_on_sentinel_or_backwards_clock() -> Result<()> {
     use drive::schema::{runtime, session, turn};

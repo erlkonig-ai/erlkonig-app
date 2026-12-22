@@ -1,7 +1,10 @@
 //! The one locally provisioned Mini behind the node's placement executor.
-mod resource;
 
 use super::embedded::{ResidentModel, ResidentSessions, ResidentStop};
+use super::local_mind::{
+    bind_preflight_and_reclaim, check_initial_token_price, spawn_resource_observer,
+};
+use super::resource;
 use anyhow::{Context, Result, ensure};
 use drive::{
     context::ModelBudget,
@@ -18,7 +21,7 @@ use serde::Deserialize;
 use std::{
     collections::HashSet,
     num::{NonZeroU64, NonZeroUsize},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Condvar, Mutex, atomic::Ordering},
     thread,
     time::Duration,
@@ -53,6 +56,8 @@ impl From<GlobalKvFormat> for KvFormat {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Provision {
+    #[serde(default)]
+    kind: Option<String>,
     workspace: String,
     model_spec: String,
     model_pile: PathBuf,
@@ -92,46 +97,46 @@ struct Mini {
     provision: Arc<Provision>,
 }
 
-impl super::PlacementExecutor {
-    /// Add one operator-selected shared model to this exact workspace.
-    pub fn with_local_mind(self, path: &Path) -> Result<Self> {
-        ensure!(
-            path.is_absolute(),
-            "local mind configuration needs an absolute path"
-        );
-        let p: Provision =
-            serde_json::from_slice(&std::fs::read(path)?).context("read shared Mini provision")?;
-        ensure!(
-            Id::from_hex(&p.workspace) == Some(self.workspace),
-            "local mind belongs to another workspace"
-        );
-        ensure!(
-            p.model_pile.is_absolute() && !p.system_prompt.trim().is_empty(),
-            "local mind needs an absolute model pile and system prompt"
-        );
-        crate::config::parse_handle(&p.model_collection)?;
-        p.resource_policy.validate()?;
-        ensure!(
-            p.max_sessions.get() <= 16,
-            "Mini supports at most 16 resident sessions"
-        );
-        ensure!(
-            usize::try_from(p.context_window_tokens.get())? <= p.total_context_tokens.get(),
-            "one context exceeds total context tokens"
-        );
-        let mini = Mini {
-            spec: Id::from_hex(&p.model_spec).context("invalid model specification ID")?,
-            options: ModelOptions {
-                path: p.model_pile.clone(),
-                root: Id::from_hex(&p.model_root).context("invalid model root")?,
-                collection: p.model_collection.clone(),
-                vision: p.vision,
-                global_kv_format: p.global_kv_format.into(),
-            },
-            provision: Arc::new(p),
-        };
-        self.with_model(Arc::new(mini))
-    }
+pub(super) fn from_provision_bytes(
+    executor: super::PlacementExecutor,
+    bytes: &[u8],
+) -> Result<super::PlacementExecutor> {
+    let p: Provision =
+        serde_json::from_slice(bytes).context("read shared Mini provision")?;
+    ensure!(
+        p.kind.as_deref().unwrap_or("mini") == "mini",
+        "expected local mind kind \"mini\""
+    );
+    ensure!(
+        Id::from_hex(&p.workspace) == Some(executor.workspace()),
+        "local mind belongs to another workspace"
+    );
+    ensure!(
+        p.model_pile.is_absolute() && !p.system_prompt.trim().is_empty(),
+        "local mind needs an absolute model pile and system prompt"
+    );
+    crate::config::parse_handle(&p.model_collection)?;
+    p.resource_policy.validate()?;
+    ensure!(
+        p.max_sessions.get() <= 16,
+        "Mini supports at most 16 resident sessions"
+    );
+    ensure!(
+        usize::try_from(p.context_window_tokens.get())? <= p.total_context_tokens.get(),
+        "one context exceeds total context tokens"
+    );
+    let mini = Mini {
+        spec: Id::from_hex(&p.model_spec).context("invalid model specification ID")?,
+        options: ModelOptions {
+            path: p.model_pile.clone(),
+            root: Id::from_hex(&p.model_root).context("invalid model root")?,
+            collection: p.model_collection.clone(),
+            vision: p.vision,
+            global_kv_format: p.global_kv_format.into(),
+        },
+        provision: Arc::new(p),
+    };
+    executor.with_model(Arc::new(mini))
 }
 
 impl ResidentModel for Mini {
@@ -157,48 +162,12 @@ impl ResidentModel for Mini {
         false
     }
     fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>> {
-        let policy = self.provision.resource_policy.clone();
-        let mut previous = resource::sample()?;
-        policy
-            .check(&previous, false, None)
-            .map_err(|why| anyhow::anyhow!("{why}"))?;
-        let observed = stop.clone();
-        let mut stalls = [false; 2];
-        let monitor = thread::Builder::new()
-            .name("mini-resource-observer".into())
-            .spawn(move || {
-                while !observed.flag().load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(250));
-                    if observed.flag().load(Ordering::Acquire) {
-                        break;
-                    }
-                    let reading = resource::sample().and_then(|now| {
-                        policy
-                            .check(&now, false, Some(&previous))
-                            .map_err(|why| anyhow::anyhow!("{why}"))?;
-                        Ok(now)
-                    });
-                    match reading {
-                        Ok(now) => {
-                            let next = policy.stalls(&now);
-                            if policy.stall_telemetry_only && next != stalls {
-                                eprintln!(
-                                    "Mini PSI telemetry: above thresholds (owner, host)={next:?}, full avg10={:?}/{:?}, available bytes={:?}",
-                                    now.owner_full_avg10, now.host_full_avg10, now.available
-                                );
-                            }
-                            stalls = next;
-                            previous = now;
-                        }
-                        Err(error) => {
-                            eprintln!("Mini resource observer cancelling model: {error:#}");
-                            observed.cancel();
-                            return Err(error);
-                        }
-                    }
-                }
-                Ok(())
-            })?;
+        let monitor = spawn_resource_observer(
+            "Mini",
+            "mini-resource-observer",
+            self.provision.resource_policy.clone(),
+            stop.clone(),
+        )?;
         Ok(Arc::new(Sessions {
             mini: self.clone(),
             stop,
@@ -282,43 +251,13 @@ impl Mini {
         ready: impl FnOnce(LocalSessions) -> Result<()>,
     ) -> Result<()> {
         let p = &self.provision;
-        let before = resource::sample()?;
-        ensure!(
-            before
-                .available
-                .is_some_and(|bytes| bytes >= p.required_available_bytes.get()),
-            "insufficient or unknown available bytes at model bind"
-        );
-        p.resource_policy
-            .check(&before, true, None)
-            .map_err(|why| anyhow::anyhow!("{why}"))?;
-        stop.reads().check()?;
-        if let Some(reclaim_bytes) = p.bind_file_reclaim_bytes {
-            let owner = before
-                .charges
-                .first()
-                .context("missing owner cgroup for bind file reclaim")?;
-            let outcome = resource::reclaim_file_bytes(&owner.path, reclaim_bytes)?;
-            let after = resource::sample()?;
-            let file_before = owner.files.map(|f| f.file);
-            let file_after = after.charges.first().and_then(|c| c.files).map(|f| f.file);
-            eprintln!(
-                "Mini bind file reclaim: requested={reclaim_bytes} outcome={outcome:?} cgroup={} file={file_before:?}->{file_after:?} available={:?}->{:?}",
-                owner.path.display(),
-                before.available,
-                after.available,
-            );
-            ensure!(
-                after
-                    .available
-                    .is_some_and(|bytes| bytes >= p.required_available_bytes.get()),
-                "insufficient or unknown available bytes after bind file reclaim"
-            );
-            p.resource_policy
-                .check(&after, true, Some(&before))
-                .map_err(|why| anyhow::anyhow!("{why}"))?;
-            stop.reads().check()?;
-        }
+        bind_preflight_and_reclaim(
+            "Mini",
+            p.required_available_bytes,
+            &p.resource_policy,
+            p.bind_file_reclaim_bytes,
+            stop,
+        )?;
         host::serve_in_process_with_host_upload_limit(
             self.options.clone(),
             self.slots(),
@@ -329,18 +268,6 @@ impl Mini {
             stop.flag(),
             ready,
         )
-    }
-}
-
-fn check_initial_token_price(prompt: usize, floor: usize, limit: usize) -> Result<()> {
-    match prompt.checked_add(floor) {
-        Some(total) if total <= limit => Ok(()),
-        Some(total) => anyhow::bail!(
-            "initial prompt plus floor exceeds operator price (prompt={prompt}, floor={floor}, total={total}, limit={limit})"
-        ),
-        None => anyhow::bail!(
-            "initial prompt plus floor exceeds operator price (prompt={prompt}, floor={floor}, total=overflow, limit={limit})"
-        ),
     }
 }
 

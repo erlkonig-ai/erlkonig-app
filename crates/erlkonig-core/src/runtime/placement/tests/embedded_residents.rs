@@ -372,6 +372,101 @@ fn local_mind_provisioning_checks_workspace_without_opening_the_model() -> Resul
 }
 
 #[test]
+#[cfg(all(feature = "embedded-nano", target_os = "linux"))]
+fn local_mind_nano_provisioning_checks_workspace_and_options_without_opening_the_model() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (fixture, publisher) = declared(&temp, &Model::new(2), &[])?;
+    let path = temp.path().join("shared-nano.json");
+    let model_file = temp.path().join("nano-not-opened.pile");
+    let spec = genid().id;
+    let root = genid().id;
+    let collection =
+        publisher.storage().selected_workspace().unwrap().routes[&schema::DEFAULT_SCOPE_ID];
+    let mut provision = serde_json::json!({
+        "kind": "nano",
+        "workspace": format!("{:x}", fixture.provision.workspace),
+        "model_spec": format!("{spec:x}"),
+        "model_root": format!("{root:x}"),
+        "model_pile": model_file,
+        "model_collection": hex::encode(collection.raw),
+        "system_prompt": "scratch",
+        "context_window_tokens": 1_048_576,
+        "memory_chars": 256,
+        "initial_token_price_limit": 1_048_576,
+        "required_available_bytes": 1,
+        "resource_policy": {
+            "evidence": "synthetic nano parser fixture",
+            "bind_host_bytes": 1,
+            "bind_charged_bytes": 1,
+            "reserve_host_bytes": 1,
+            "reserve_charged_bytes": 1,
+            "reclaim_credit_cap_bytes": 0,
+            "full_stall_avg10_limit_percent": 10,
+            "host_full_stall_avg10_limit_percent": 10
+        },
+        "max_sessions": 2,
+        "tensor_pool_bytes": 1024
+    });
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    let bound = fixture
+        .provision
+        .clone()
+        .with_local_mind(&path)?
+        .model
+        .unwrap();
+    assert_eq!(bound.spec(), spec);
+    assert_eq!(bound.slots(), 2);
+
+    // Optional upload and reclaim limits accept positive integers and reject zero.
+    provision["host_upload_bytes"] = 4096.into();
+    provision["bind_file_reclaim_bytes"] = 8192.into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    fixture.provision.clone().with_local_mind(&path)?;
+    provision["host_upload_bytes"] = 0.into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    assert!(fixture.provision.clone().with_local_mind(&path).is_err());
+    provision["host_upload_bytes"] = 4096.into();
+    provision["bind_file_reclaim_bytes"] = 0.into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    assert!(fixture.provision.clone().with_local_mind(&path).is_err());
+    provision["bind_file_reclaim_bytes"] = 8192.into();
+
+    // Reasoning effort and sampling options fail closed on invalid values.
+    for effort in ["none", "low", "high", "max"] {
+        provision["reasoning_effort"] = effort.into();
+        std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+        fixture.provision.clone().with_local_mind(&path)?;
+    }
+    provision["reasoning_effort"] = "medium".into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    assert!(fixture.provision.clone().with_local_mind(&path).is_err());
+    provision["reasoning_effort"] = "high".into();
+
+    provision["temperature"] = (-0.1).into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    assert!(fixture.provision.clone().with_local_mind(&path).is_err());
+    provision["temperature"] = 0.6.into();
+
+    provision["context_window_tokens"] = 1_048_577.into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    assert!(fixture.provision.clone().with_local_mind(&path).is_err());
+    provision["context_window_tokens"] = 1_048_576.into();
+
+    // Unknown kind and mismatched workspace fail closed.
+    provision["kind"] = "unknown".into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    assert!(fixture.provision.clone().with_local_mind(&path).is_err());
+    provision["kind"] = "nano".into();
+
+    provision["workspace"] = format!("{:x}", genid().id).into();
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    let refused = fixture.provision.with_local_mind(&path).err().unwrap();
+    assert!(format!("{refused:#}").contains("another workspace"));
+    assert!(!model_file.exists());
+    publisher.storage().close()
+}
+
+#[test]
 fn workspace_wake_uses_its_life_control_and_a_fresh_life_can_retry() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (_fixture, publisher) = declared(&temp, &Model::new(2), &[])?;
@@ -653,7 +748,7 @@ fn occupied_model_slot_is_not_provision_loss_and_edit_drains_embedded_resident()
     assert_eq!(after.runs[0].id, before.runs[0].id);
     assert!(!after.runs[0].finished.is_empty());
     assert!(after.runs[0].result.iter().any(|r| r == "success"));
-    #[cfg(all(feature = "embedded-mini", unix))]
+    #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), unix))]
     {
         // The live owner must still resolve this completed run through the
         // new revision. The scripted mind only emits a name, never timing.
