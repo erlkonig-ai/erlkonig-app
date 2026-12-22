@@ -8,7 +8,9 @@ use triblespace::core::collection::{
     Collection, CollectionHandle, descriptor, registered_targets,
     selection::{self, Selection},
 };
-use triblespace::core::repo::{KeyedProofRead, Store, StoreRead, async_store::AsyncBlobStoreAcquire};
+use triblespace::core::repo::{
+    KeyedProofRead, Store, StoreRead, async_store::AsyncBlobStoreAcquire,
+};
 use triblespace::prelude::*;
 
 pub(crate) fn register_workspace_targets<S>(
@@ -21,8 +23,9 @@ where
     S: Store + AsyncBlobStoreAcquire + Send,
     S::Snapshot: KeyedProofRead,
 {
+    let signer: NodeId = signer.into();
     let snapshot = store.snapshot()?;
-    let routes = discover_workspace_targets(&snapshot, signer, selection, routes)?;
+    let routes = discover_workspace_targets(&snapshot, signer.clone(), selection, routes)?;
     for (role, root) in routes {
         let source = Collection::<blobencodings::SimpleArchive>::open(&snapshot, root)?;
         selection
@@ -31,6 +34,10 @@ where
                 store, role, source,
             )?);
     }
+    // A cold declaration stores only a descriptor; whether this node then
+    // builds it is the node's own choice, read from its configuration.
+    let config = crate::node_keys::config_facts(&signer, &store.snapshot()?)?;
+    retain_maintained(&config, &mut selection.maintenance);
     selection.maintenance.sort_unstable();
     selection.maintenance.dedup();
     Ok(())
@@ -106,9 +113,19 @@ pub(crate) fn discover_workspace_targets<S: StoreRead + KeyedProofRead>(
             selection.maintenance.push(target);
         }
     }
+    retain_maintained(&config, &mut selection.maintenance);
     selection.maintenance.sort_unstable();
     selection.maintenance.dedup();
     Ok(cold)
+}
+
+/// Drop every target this node's configuration declines to maintain
+/// (`selection::declines_maintenance`). An already registered target stays
+/// registered and readable; it is only left out of this node's upkeep.
+pub(crate) fn retain_maintained(config: &TribleSet, targets: &mut Vec<CollectionHandle>) {
+    targets.retain(|target| {
+        !triblespace::core::collection::selection::declines_maintenance(config, *target)
+    });
 }
 
 /// A host-private service root is scoped by its declared READ/WRITE policies,

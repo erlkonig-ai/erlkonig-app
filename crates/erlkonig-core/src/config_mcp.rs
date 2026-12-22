@@ -117,6 +117,11 @@ const TOOLS: &[Tool] = &[
         description: "Explicitly trust or revoke one exact collection root in this node's private config to authorize native loaded-faculty execution on this host. Requires the latest config_inspect observation. When trusted=true, verifies that the exact collection descriptor is locally resident and READ-admitted to this node. When trusted=false, revokes immediately even if the descriptor is absent or conflicted, superseding all maximal trust heads for that root. Loaded handlers check host trust on every call, so granting or revoking takes effect live without restarting Erlkonig. Grants no sharing or collection admission.",
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"root":{"type":"string"},"trusted":{"type":"boolean"}},"required":["observation","root","trusted"],"additionalProperties":false}"#,
     },
+    Tool {
+        name: "config_set_maintenance",
+        description: "Choose whether this node maintains one exact attached collection (an index such as Archive BM25), by its blake3:<64-hex> handle. maintained=false declines: the background maintenance worker and readers that would build or extend the index leave it alone on this node, which saves the disk space the index would take. The target stays registered and whatever is already built stays readable; nothing is deleted. maintained=true resumes upkeep. Every node maintains every target by default; a decline is a per-node deployment choice, for example a laptop with little free disk. Conflicting heads decline until one write settles them. Requires the latest config_inspect observation; config_inspect lists current declines under declined_maintenance.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"target":{"type":"string"},"maintained":{"type":"boolean"}},"required":["observation","target","maintained"],"additionalProperties":false}"#,
+    },
 ];
 
 pub(crate) struct ConfigMcp {
@@ -254,6 +259,14 @@ struct TrustedFacultyCollection {
     observation: String,
     root: String,
     trusted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Maintenance {
+    observation: String,
+    target: String,
+    maintained: bool,
 }
 
 #[derive(Deserialize)]
@@ -536,6 +549,8 @@ impl ConfigMcp {
                     "health_reporting":health_reporting, "sync_telemetry":sync_telemetry,
                     "trusted_faculty_collections":format_roots(&trusted_faculties),
                     "trusted_faculty_collection_conflicts":format_roots(&conflicted_faculties),
+                    "declined_maintenance":format_roots(
+                        &triblespace::core::collection::selection::declined_maintenance(&view.facts()?)),
                     "settings":settings, "settings_problem":problem, "settings_revisions":revisions,
                     "mcp_url":self.mcp_url,
                     // Raw session errors can include paths or capability handles.
@@ -1004,6 +1019,22 @@ impl ConfigMcp {
                     "trusted": args.trusted,
                     "trusted_faculty_collections": format_roots(&trusted),
                     "trusted_faculty_collection_conflicts": format_roots(&conflicted),
+                })
+            }
+            "config_set_maintenance" => {
+                let args: Maintenance = mcp::decode_arguments(arguments)?;
+                current(&view, &args.observation)?;
+                let target = parse_handle(&args.target)?;
+                node.set_maintenance_selection(&view, target, args.maintained)?;
+                let declined =
+                    triblespace::core::collection::selection::declined_maintenance(&node.config()?.facts()?);
+                json!({
+                    "target": format!("blake3:{}", hex::encode(target.raw)),
+                    "maintained": args.maintained,
+                    "declined_maintenance": declined
+                        .iter()
+                        .map(|h| format!("blake3:{}", hex::encode(h.raw)))
+                        .collect::<Vec<_>>(),
                 })
             }
             _ => bail!("unknown node configuration tool {name:?}"),
