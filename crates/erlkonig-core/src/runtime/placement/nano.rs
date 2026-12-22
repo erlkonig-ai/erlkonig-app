@@ -11,6 +11,7 @@ use drive::{
     mind::Mind,
     nano::startup::{
         self, CONTEXT, CudaOwnership, ModelOptions, NanoHost, ProcessCudaGuard, SamplingConfig,
+        ServeExit,
     },
     shell::PreparedShell,
 };
@@ -64,6 +65,11 @@ struct Provision {
     /// on the owner's own cgroup right before CUDA pool install. Zero is invalid.
     #[serde(default)]
     bind_file_reclaim_bytes: Option<NonZeroU64>,
+    /// Optional idle grace period in seconds before unloading `NanoHost` and
+    /// releasing unused CUDA pool pages when zero resident sessions are active.
+    /// Absent keeps weights resident until owner shutdown; zero is invalid.
+    #[serde(default)]
+    idle_unload_secs: Option<NonZeroU64>,
     #[serde(default = "default_reasoning_effort")]
     reasoning_effort: String,
     #[serde(default = "default_temperature")]
@@ -191,73 +197,193 @@ impl ResidentModel for Nano {
         Ok(Arc::new(Sessions {
             nano: self.clone(),
             stop,
-            state: Default::default(),
+            state: Arc::new((Mutex::new(HostSlot::Idle), Condvar::new())),
             worker: Default::default(),
             monitor: Mutex::new(Some(monitor)),
         }))
     }
 }
 
+enum HostSlot<H> {
+    Idle,
+    Binding,
+    Ready(Arc<H>),
+    Unloading,
+    Failed(String),
+}
+
 struct Sessions {
     nano: Nano,
     stop: ResidentStop,
-    state: Arc<(Mutex<Option<Result<Arc<NanoHost>, String>>>, Condvar)>,
+    state: Arc<(Mutex<HostSlot<NanoHost>>, Condvar)>,
     worker: Mutex<Option<thread::JoinHandle<Result<()>>>>,
     monitor: Mutex<Option<thread::JoinHandle<Result<()>>>>,
 }
 
 impl Sessions {
-    /// Start at most once, after a wake has passed logical and physical pricing.
-    /// A withdrawing resident can leave the wait while its peer keeps the owner.
+    /// Start or reuse the shared Nano weight owner after a wake has passed
+    /// logical and physical pricing. If an earlier owner unloaded after idle
+    /// grace, joins it and releases unused device memory before rebinding.
     fn owner(&self, session: &ResidentStop) -> Result<Arc<NanoHost>> {
-        let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
-        self.stop.reads().check()?;
-        session.reads().check()?;
-        if worker.is_none() {
-            let nano = self.nano.clone();
-            let stop = self.stop.clone();
-            let state = self.state.clone();
-            *worker = Some(
-                thread::Builder::new()
-                    .name("nano-model-owner".into())
-                    .spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            nano.serve(&stop, |host| {
-                                *state.0.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(Ok(host));
-                                state.1.notify_all();
-                                Ok(())
-                            })
-                        }))
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Nano owner panicked")));
-                        if let Err(error) = &result {
-                            eprintln!("Nano model owner failed: {error:#}");
-                        }
-                        let reason = result
-                            .as_ref()
-                            .err()
-                            .map(|e| format!("{e:#}"))
-                            .unwrap_or_else(|| "Nano owner stopped".into());
-                        *state.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Err(reason));
-                        state.1.notify_all();
-                        stop.cancel();
-                        result
-                    })?,
-            );
-        }
-        drop(worker);
-        let mut slot = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
         loop {
-            if let Some(result) = slot.as_ref() {
-                return result.clone().map_err(anyhow::Error::msg);
-            }
+            self.stop.reads().check()?;
             session.reads().check()?;
-            slot = self
-                .state
-                .1
-                .wait_timeout(slot, Duration::from_millis(50))
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
+            {
+                let slot = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+                match &*slot {
+                    HostSlot::Ready(host) => return Ok(Arc::clone(host)),
+                    HostSlot::Failed(reason) => return Err(anyhow::Error::msg(reason.clone())),
+                    HostSlot::Idle | HostSlot::Binding | HostSlot::Unloading => {}
+                }
+            }
+
+            let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+            self.stop.reads().check()?;
+            session.reads().check()?;
+
+            let mut needs_spawn = false;
+            {
+                let mut slot = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+                while matches!(*slot, HostSlot::Unloading) {
+                    session.reads().check()?;
+                    self.stop.reads().check()?;
+                    slot = self
+                        .state
+                        .1
+                        .wait_timeout(slot, Duration::from_millis(50))
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0;
+                }
+                match &*slot {
+                    HostSlot::Ready(host) => return Ok(Arc::clone(host)),
+                    HostSlot::Failed(reason) => return Err(anyhow::Error::msg(reason.clone())),
+                    HostSlot::Idle => needs_spawn = true,
+                    HostSlot::Binding => {}
+                    HostSlot::Unloading => unreachable!("handled by loop above"),
+                }
+            }
+
+            if needs_spawn {
+                if let Some(prev) = worker.take() {
+                    match prev.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            eprintln!("Nano previous owner exited with error before rebind: {error:#}");
+                        }
+                        Err(_) => {
+                            eprintln!("Nano previous owner panicked before rebind");
+                        }
+                    }
+                    // Ensure any last Arc<NanoHost> dropped on a racing attach()
+                    // thread has its freed slices returned before rebinding.
+                    NanoHost::release_unused_device_memory();
+                }
+                {
+                    let mut slot = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+                    match &*slot {
+                        HostSlot::Ready(host) => return Ok(Arc::clone(host)),
+                        HostSlot::Failed(reason) => {
+                            return Err(anyhow::Error::msg(reason.clone()));
+                        }
+                        HostSlot::Idle => {
+                            *slot = HostSlot::Binding;
+                        }
+                        HostSlot::Binding | HostSlot::Unloading => {
+                            continue;
+                        }
+                    }
+                }
+                let nano = self.nano.clone();
+                let stop = self.stop.clone();
+                let state = self.state.clone();
+                *worker = Some(
+                    thread::Builder::new()
+                        .name("nano-model-owner".into())
+                        .spawn(move || {
+                            let state_ready = Arc::clone(&state);
+                            let state_unload = Arc::clone(&state);
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || {
+                                    nano.serve(
+                                        &stop,
+                                        move |host| {
+                                            let mut slot = state_ready
+                                                .0
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            if !matches!(*slot, HostSlot::Failed(_)) {
+                                                *slot = HostSlot::Ready(host);
+                                                state_ready.1.notify_all();
+                                            }
+                                            Ok(())
+                                        },
+                                        move |unloading| {
+                                            let mut slot = state_unload
+                                                .0
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            if let HostSlot::Ready(cur) = &*slot
+                                                && Arc::ptr_eq(cur, unloading)
+                                            {
+                                                *slot = HostSlot::Unloading;
+                                                state_unload.1.notify_all();
+                                            }
+                                        },
+                                    )
+                                },
+                            ))
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("Nano owner panicked")));
+                            match result {
+                                Ok(ServeExit::IdleUnloaded) => {
+                                    let mut slot =
+                                        state.0.lock().unwrap_or_else(|p| p.into_inner());
+                                    if !matches!(*slot, HostSlot::Failed(_)) {
+                                        *slot = HostSlot::Idle;
+                                        state.1.notify_all();
+                                    }
+                                    Ok(())
+                                }
+                                Ok(ServeExit::Stopped) => {
+                                    let mut slot =
+                                        state.0.lock().unwrap_or_else(|p| p.into_inner());
+                                    *slot = HostSlot::Failed("Nano owner stopped".into());
+                                    state.1.notify_all();
+                                    stop.cancel();
+                                    Ok(())
+                                }
+                                Err(error) => {
+                                    eprintln!("Nano model owner failed: {error:#}");
+                                    let reason = format!("{error:#}");
+                                    let mut slot =
+                                        state.0.lock().unwrap_or_else(|p| p.into_inner());
+                                    *slot = HostSlot::Failed(reason);
+                                    state.1.notify_all();
+                                    stop.cancel();
+                                    Err(error)
+                                }
+                            }
+                        })?,
+                );
+            }
+            drop(worker);
+
+            let mut slot = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                match &*slot {
+                    HostSlot::Ready(host) => return Ok(Arc::clone(host)),
+                    HostSlot::Failed(reason) => return Err(anyhow::Error::msg(reason.clone())),
+                    HostSlot::Idle => break,
+                    HostSlot::Binding | HostSlot::Unloading => {}
+                }
+                session.reads().check()?;
+                self.stop.reads().check()?;
+                slot = self
+                    .state
+                    .1
+                    .wait_timeout(slot, Duration::from_millis(50))
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+            }
         }
     }
 }
@@ -267,7 +393,8 @@ impl Nano {
         &self,
         stop: &ResidentStop,
         ready: impl FnOnce(Arc<NanoHost>) -> Result<()>,
-    ) -> Result<()> {
+        on_idle_unload: impl FnOnce(&Arc<NanoHost>),
+    ) -> Result<ServeExit> {
         let p = &self.provision;
         bind_preflight_and_reclaim(
             "Nano",
@@ -285,12 +412,17 @@ impl Nano {
                 host_upload_bytes: p.host_upload_bytes,
             },
         };
-        startup::serve_in_process_with_ownership(
+        let idle_unload = p
+            .idle_unload_secs
+            .map(|secs| Duration::from_secs(secs.get()));
+        startup::serve_in_process_with_idle_unload(
             self.options.clone(),
             self.slots(),
             ownership,
+            idle_unload,
             stop.flag(),
             ready,
+            on_idle_unload,
         )
     }
 }
@@ -307,7 +439,7 @@ impl ResidentSessions for Sessions {
             .context("missing admitted workspace")?
             .clone();
         let limit = self.nano.provision.initial_token_price_limit.get();
-        let admitted = startup::prepare_within(
+        let mut admitted = startup::prepare_within(
             self.nano.options.clone(),
             prepared,
             native.catalog(),
@@ -320,16 +452,27 @@ impl ResidentSessions for Sessions {
         let (prompt, floor) = admitted.initial_token_counts();
         check_initial_token_price(prompt, floor, limit)?;
         eprintln!("Nano initial tokens: prompt={prompt} floor={floor} limit={limit}");
-        let host = self.owner(&stop)?;
-        stop.reads().check()?;
-        admitted.attach_in_process(&host, move || stop.flag().load(Ordering::Acquire))
+        loop {
+            let host = self.owner(&stop)?;
+            stop.reads().check()?;
+            let cancel = stop.clone();
+            match admitted.try_attach_in_process(&host, move || cancel.flag().load(Ordering::Acquire))? {
+                Ok(attached) => return Ok(attached),
+                Err(retry) => {
+                    // Host transitioned to Unloaded between owner() and try_open_session().
+                    // Drop our Arc<NanoHost> before retrying so DeviceModel frees cleanly.
+                    drop(host);
+                    admitted = retry;
+                }
+            }
+        }
     }
 
     fn finish(&self) -> Result<()> {
         // Release the shared Arc<NanoHost> before joining the model owner so
         // DeviceModel handles drop before BoundedDevicePool restores the pool.
         *self.state.0.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(Err("Nano owner stopping".into()));
+            HostSlot::Failed("Nano owner stopping".into());
         self.state.1.notify_all();
         self.stop.cancel();
         let mut failures = Vec::new();
@@ -347,5 +490,57 @@ impl ResidentSessions for Sessions {
         }
         ensure!(failures.is_empty(), "{}", failures.join("; "));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_provision(extra: &str) -> String {
+        format!(
+            r#"{{
+              "kind": "nano",
+              "workspace": "11111111111111111111111111111111",
+              "model_spec": "22222222222222222222222222222222",
+              "model_pile": "/tmp/model.pile",
+              "model_collection": "3333333333333333333333333333333333333333333333333333333333333333",
+              "model_root": "44444444444444444444444444444444",
+              "system_prompt": "You exist.",
+              "context_window_tokens": 1048576,
+              "memory_chars": 240000,
+              "initial_token_price_limit": 1048576,
+              "required_available_bytes": 1024,
+              "resource_policy": {{
+                "evidence": "unit test",
+                "bind_host_bytes": 1024,
+                "bind_charged_bytes": 1024,
+                "reserve_host_bytes": 1024,
+                "reserve_charged_bytes": 1024,
+                "reclaim_credit_cap_bytes": 0,
+                "full_stall_avg10_limit_percent": 10,
+                "host_full_stall_avg10_limit_percent": 10,
+                "stall_telemetry_only": true
+              }},
+              "max_sessions": 1,
+              "tensor_pool_bytes": 1024{extra}
+            }}"#
+        )
+    }
+
+    #[test]
+    fn provision_parses_optional_idle_unload_secs_and_rejects_zero() {
+        let (absent, _, _) = parse_provision(sample_provision("").as_bytes()).expect("absent");
+        assert!(absent.idle_unload_secs.is_none());
+
+        let (set, _, _) =
+            parse_provision(sample_provision(r#", "idle_unload_secs": 300"#).as_bytes())
+                .expect("300s");
+        assert_eq!(set.idle_unload_secs.map(NonZeroU64::get), Some(300));
+
+        assert!(
+            parse_provision(sample_provision(r#", "idle_unload_secs": 0"#).as_bytes()).is_err(),
+            "idle_unload_secs = 0 must be rejected"
+        );
     }
 }
