@@ -73,6 +73,11 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"workspace":{"type":"string"}},"required":["observation","workspace"],"additionalProperties":false}"#,
     },
     Tool {
+        name: "config_consolidate_workspace",
+        description: "Consolidate an existing multi-collection workspace's non-protected project roles into one single collection. Dry-run by default (apply=false writes nothing). Preserves the workspace's exact role-ID set (including erp, faculty, and custom opaque roles) while keeping protected personal/receipt roles (Memory, Archive, Spawn, Secrets, OrientReceipts, etc.) separate on their original handles and refusing any handle alias with a protected role across all current workspaces. Pass target as 'new' (default) to mint a fresh owner-private collection on apply, or an exact blake3:<64-hex> admitted writable collection handle (for example a shared audience collection). Surveys keyed and legacy source commits, refuses apply if any source signature is unavailable, admission is undecided, policy is unreadable, or direct commit archive blob is unresident locally, carries admitted pairs only, proves missing=0 and outstanding=0 plus admitted-reader materialization before publishing the updated workspace revision. Requires the latest observation from config_inspect.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"workspace":{"type":"string"},"target":{"type":"string","minLength":1},"apply":{"type":"boolean","default":false}},"required":["observation","workspace"],"additionalProperties":false}"#,
+    },
+    Tool {
         name: "config_remove_workspace",
         description: "Withdraw exactly one current workspace revision, including an unavailable or conflicted revision shown by config_inspect. Other concurrent revisions remain visible; no winner is guessed. Collections, data, sharing authority, native sync selections, identity and services remain unchanged. Requires the latest observation from config_inspect.",
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"workspace":{"type":"string"}},"required":["observation","workspace"],"additionalProperties":false}"#,
@@ -249,6 +254,16 @@ struct TrustedFacultyCollection {
     observation: String,
     root: String,
     trusted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Consolidate {
+    observation: String,
+    workspace: String,
+    target: Option<String>,
+    #[serde(default)]
+    apply: bool,
 }
 
 #[derive(Deserialize)]
@@ -714,6 +729,88 @@ impl ConfigMcp {
                 };
                 json!({"workspace":format!("{id:X}")})
             }
+            "config_consolidate_workspace" => {
+                let args: Consolidate = mcp::decode_arguments(arguments)?;
+                current(&view, &args.observation)?;
+                let target_rev = revision(&args.workspace)?;
+                let ws_preview = view
+                    .workspace(target_rev)?
+                    .context("workspace is no longer current; call config_inspect")?;
+                let target_handle = match args.target.as_deref() {
+                    None | Some("new") => None,
+                    Some(raw) => Some(parse_handle(raw)?),
+                };
+                let drain_target = if args.apply {
+                    match self.services.provisioned_zooid_workspace() {
+                        Some(provisioned)
+                            if view.anchor_supersedes(ws_preview.anchor, provisioned)? =>
+                        {
+                            Some(provisioned)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let report = if let Some(drain_id) = drain_target {
+                    let preflight =
+                        node.consolidate_workspace(&view, target_rev, target_handle, false)?;
+                    if !preflight.blockers.is_empty() {
+                        bail!(
+                            "cannot consolidate workspace {:?}: {}",
+                            ws_preview.label,
+                            preflight.blockers.join("; ")
+                        );
+                    }
+                    drop(view);
+                    drop(guard);
+                    let drain_guard = self.services.drain_placement_for(
+                        drain_id,
+                        crate::runtime::placement::DrainMode::Shutdown,
+                    )?;
+                    guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
+                    let node = guard.as_mut().context("node store is closed")?;
+                    let view = node.config().context(
+                        "node configuration is unavailable; native data recovery is required",
+                    )?;
+                    current(&view, &args.observation)?;
+                    let report = node.consolidate_workspace(
+                        &view,
+                        target_rev,
+                        target_handle,
+                        args.apply,
+                    )?;
+                    if let Some(drain_guard) = drain_guard {
+                        drain_guard.commit();
+                    }
+                    report
+                } else {
+                    node.consolidate_workspace(&view, target_rev, target_handle, args.apply)?
+                };
+                let format_handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+                json!({
+                    "applied": report.applied,
+                    "ready_to_apply": report.blockers.is_empty(),
+                    "blockers": report.blockers,
+                    "workspace_before": format!("{:X}", report.workspace_before),
+                    "workspace_after": report.workspace_after.map(|id| format!("{id:X}")),
+                    "target": report.target.map(format_handle),
+                    "target_mode": report.target_mode,
+                    "eligible_roles": report.eligible_roles.iter().map(|&(r, h)| role_json(r, h)).collect::<Vec<_>>(),
+                    "kept_separate_roles": report.kept_separate_roles.iter().map(|&(r, h)| role_json(r, h)).collect::<Vec<_>>(),
+                    "distinct_sources": report.distinct_sources.iter().copied().map(format_handle).collect::<Vec<_>>(),
+                    "admitted_pairs": report.admitted_pairs,
+                    "carried_net_new": report.carried_net_new,
+                    "already_in_target": report.already_in_target,
+                    "unadmitted_skipped": report.unadmitted_skipped,
+                    "source_unavailable": report.source_unavailable,
+                    "source_undecided": report.source_undecided,
+                    "target_undecided": report.target_undecided,
+                    "unresident_commit_archives": report.unresident_commit_archives,
+                    "missing_after": report.missing_after,
+                    "outstanding_after": report.outstanding_after,
+                })
+            }
             "config_remove_workspace" => {
                 let args: WorkspaceRevision = mcp::decode_arguments(arguments)?;
                 current(&view, &args.observation)?;
@@ -917,12 +1014,17 @@ impl ConfigMcp {
             "config_create_workspace"
                 | "config_edit_workspace"
                 | "config_enable_workspace_erp"
+                | "config_consolidate_workspace"
                 | "config_remove_workspace"
                 | "config_enroll_pending_share"
                 | "config_set_trusted_faculty_collection"
         ) && let Some(changes) = &self.tool_list_changes
         {
-            changes.notify_node();
+            if name != "config_consolidate_workspace"
+                || result.get("applied").and_then(Value::as_bool) == Some(true)
+            {
+                changes.notify_node();
+            }
         }
         Ok(())
     }
