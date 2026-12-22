@@ -178,6 +178,9 @@ impl ResidentModel for Nano {
     fn folds(&self) -> bool {
         false
     }
+    fn tool_presentation(&self) -> drive::tool_index::ToolPresentation {
+        drive::tool_index::ToolPresentation::Full
+    }
     fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>> {
         let monitor = spawn_resource_observer(
             "Nano",

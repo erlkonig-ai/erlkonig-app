@@ -32,6 +32,9 @@ pub trait ResidentModel: Send + Sync {
         None
     }
     fn folds(&self) -> bool;
+    fn tool_presentation(&self) -> drive::tool_index::ToolPresentation {
+        drive::tool_index::ToolPresentation::Indexed
+    }
     fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>>;
 }
 
@@ -419,8 +422,13 @@ fn live(
             eprintln!("Mini visual impression maintainer start failed: {error:#}");
         }
     }
-    let mut prepared =
-        PreparedShell::workspace(native, model.system(&placement.name), memory, model.folds())?;
+    let mut prepared = PreparedShell::workspace_with_presentation(
+        native,
+        model.system(&placement.name),
+        memory,
+        model.folds(),
+        model.tool_presentation(),
+    )?;
     if placement.tip.is_none() {
         let brief = view
             .briefed
