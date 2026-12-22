@@ -1103,13 +1103,11 @@ impl NodeStore {
             }
         };
 
-        let admitted_pairs: BTreeSet<migration::CommitPair> = survey
-            .sources()
-            .iter()
-            .flat_map(|s| s.admitted().iter().copied())
-            .collect();
+        let admitted_pairs = survey.carried(Scope::Admitted);
+        // Existing content counts under any author, even when this signer
+        // would still append a claim for it.
+        let already_in_target = admitted_pairs.iter().filter(|pair| survey.holds(pair)).count();
         let net_new = survey.net_new(Scope::Admitted);
-        let carried_before = survey.carried(Scope::Admitted).len();
         let unadmitted_skipped = survey.unadmitted().len();
         let source_unavailable = survey.source_unavailable();
         let source_undecided = survey.source_undecided().len();
@@ -1169,7 +1167,7 @@ impl NodeStore {
                 distinct_sources,
                 admitted_pairs: admitted_pairs.len(),
                 carried_net_new: net_new.len(),
-                already_in_target: carried_before,
+                already_in_target,
                 unadmitted_skipped,
                 source_unavailable,
                 source_undecided,
@@ -1441,7 +1439,7 @@ impl NodeStore {
             distinct_sources,
             admitted_pairs: admitted_pairs.len(),
             carried_net_new: carried_count,
-            already_in_target: carried_before,
+            already_in_target,
             unadmitted_skipped,
             source_unavailable,
             source_undecided,

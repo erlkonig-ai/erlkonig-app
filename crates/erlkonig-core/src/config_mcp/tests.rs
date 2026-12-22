@@ -3329,6 +3329,7 @@ fn consolidate_workspace_carries_keyed_multi_collection_project_preserving_erp_c
     let c_knowledge = mk_keyed(&mut store, "work-knowledge");
     let c_files = mk_keyed(&mut store, "work-files");
     let c_erp = mk_keyed(&mut store, "work-erp");
+    let c_partial = mk_keyed(&mut store, "partial-target");
     let c_custom = mk_keyed(&mut store, "work-custom");
     let c_memory = mk_keyed(&mut store, "private-memory");
     let c_receipts = mk_keyed(&mut store, "local-receipts");
@@ -3352,9 +3353,13 @@ fn consolidate_workspace_carries_keyed_multi_collection_project_preserving_erp_c
     let custom_tag = *genid();
     let erp_tag = *genid();
     let mem_tag = *genid();
+    let erp = entity! { metadata::tag: erp_tag };
+    store.pile.commit_keyed_fragment(c_partial, &typed, erp.clone()).unwrap();
+    let unrelated = *genid();
+    store.pile.commit_keyed_fragment(c_partial, &typed, entity! { metadata::tag: unrelated }).unwrap();
     store
         .pile
-        .commit_keyed_fragment(c_erp, &typed, entity! { metadata::tag: erp_tag })
+        .commit_keyed_fragment(c_erp, &typed, erp)
         .unwrap();
     store
         .pile
@@ -3414,8 +3419,21 @@ fn consolidate_workspace_carries_keyed_multi_collection_project_preserving_erp_c
     assert_eq!(dry["distinct_sources"].as_array().unwrap().len(), 6);
     assert!(dry["admitted_pairs"].as_u64().unwrap() >= 5, "{dry}");
     assert_eq!(dry["carried_net_new"], dry["admitted_pairs"]);
+    assert_eq!(dry["already_in_target"], json!(0));
 
-    // 2. Apply consolidates all 5 eligible roles into ONE single collection,
+    // Only the ERP entry overlaps. The target also holds an unrelated entry.
+    let partial = parse_call(
+        &config,
+        "config_consolidate_workspace",
+        json!({"observation": obs, "workspace": ws_hex, "apply": false,
+            "target": format!("blake3:{}", hex::encode(c_partial.handle().raw))}),
+    )
+    .unwrap();
+    assert_eq!(partial["admitted_pairs"], dry["admitted_pairs"]);
+    assert_eq!(partial["already_in_target"], json!(1), "{partial}");
+    assert_eq!(std::fs::metadata(&binding.pile).unwrap().len(), pile_len_before);
+
+    // 2. Apply consolidates all 6 eligible roles into ONE single collection,
     //    preserves erp + opaque custom role + separate Memory/OrientReceipts,
     //    and proves missing_after == 0 & outstanding_after == 0.
     let applied = parse_call(
@@ -3425,6 +3443,7 @@ fn consolidate_workspace_carries_keyed_multi_collection_project_preserving_erp_c
     )
     .unwrap();
     assert_eq!(applied["applied"], json!(true));
+    assert_eq!(applied["already_in_target"], json!(0));
     assert_eq!(applied["missing_after"], json!(0));
     assert_eq!(applied["outstanding_after"], json!(0));
     let new_rev = applied["workspace_after"].as_str().unwrap().to_owned();
