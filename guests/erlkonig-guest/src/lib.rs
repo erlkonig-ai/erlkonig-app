@@ -64,6 +64,8 @@ const OP_ARG_GET: u32 = 14;
 const OP_EMIT_NOTE: u32 = 15;
 const OP_PATTERN_SATISFIED: u32 = 16;
 const OP_ARG_KEYS: u32 = 17;
+const OP_ARG_KEYS_PATH: u32 = 19;
+const OP_ARG_GET_PATH: u32 = 20;
 const OP_REQUIRE_COMPLETE: u32 = 21;
 const OP_TRY_GET_BLOB: u32 = 22;
 
@@ -410,6 +412,98 @@ impl Host {
             }
             _ => None,
         })
+    }
+
+    /// Refuse unknown keys on a nested JSON object argument at `path`.
+    /// Returns `Ok(false)` when the object is absent or `null`, `Ok(true)` when
+    /// present with only known keys, or `Err` when the value at `path` is not
+    /// an object or contains an unexpected key.
+    pub fn only_arguments_at(&self, path: &[&str], known: &[&str]) -> Result<bool, String> {
+        let req = encode_arg_path(path)?;
+        let keys = self
+            .ask(OP_ARG_KEYS_PATH, &req, |reader| match reader.u8()? {
+                0 => Some(None),
+                1 => {
+                    let count = reader.u32()?;
+                    (0..count)
+                        .map(|_| reader.string())
+                        .collect::<Option<Vec<_>>>()
+                        .map(Some)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| self.host_error())?;
+        let Some(names) = keys else {
+            return Ok(false);
+        };
+        let prefix = path.join(".");
+        match names.iter().find(|name| !known.contains(&name.as_str())) {
+            Some(name) => Err(format!("unknown argument `{prefix}.{name}`")),
+            None => Ok(true),
+        }
+    }
+
+    pub fn flag_at(&self, path: &[&str]) -> Result<Option<bool>, String> {
+        self.argument_at(path, |tag, reader| match tag {
+            0 => Some(None),
+            1 => Some(Some(reader.u8()? != 0)),
+            _ => None,
+        })
+    }
+
+    pub fn string_at(&self, path: &[&str]) -> Result<Option<String>, String> {
+        self.argument_at(path, |tag, reader| match tag {
+            0 => Some(None),
+            2 => String::from_utf8(reader.rest().to_vec()).ok().map(Some),
+            _ => None,
+        })
+    }
+
+    pub fn integer_at(&self, path: &[&str]) -> Result<Option<i64>, String> {
+        self.argument_at(path, |tag, reader| match tag {
+            0 => Some(None),
+            4 => reader.i64().map(Some),
+            _ => None,
+        })
+    }
+
+    /// Decode an optional string-array argument at `path`, distinguishing
+    /// absent/`null` (`Ok(None)`) from a present array (`Ok(Some(vec))`,
+    /// including `Ok(Some(vec![]))`).
+    pub fn optional_strings_at(&self, path: &[&str]) -> Result<Option<Vec<String>>, String> {
+        self.argument_at(path, |tag, reader| match tag {
+            0 => Some(None),
+            3 => {
+                let count = reader.u32()?;
+                (0..count)
+                    .map(|_| reader.string())
+                    .collect::<Option<Vec<_>>>()
+                    .map(Some)
+            }
+            _ => None,
+        })
+    }
+
+    pub fn strings_at(&self, path: &[&str]) -> Result<Vec<String>, String> {
+        Ok(self.optional_strings_at(path)?.unwrap_or_default())
+    }
+
+    fn argument_at<T>(
+        &self,
+        path: &[&str],
+        decode: impl FnOnce(u8, &mut Reader<'_>) -> Option<T>,
+    ) -> Result<T, String> {
+        let req = encode_arg_path(path)?;
+        let Some(response) = self.call(OP_ARG_GET_PATH, &req) else {
+            return Err(self.host_error());
+        };
+        let mut reader = Reader(&response);
+        let label = path.join(".");
+        reader
+            .u8()
+            .and_then(|tag| decode(tag, &mut reader))
+            .filter(|_| reader.0.is_empty())
+            .ok_or_else(|| format!("argument `{label}` has the wrong type"))
     }
 
     /// A value of the wrong type is the caller's mistake, not a host failure.
@@ -861,4 +955,18 @@ impl BlobStoreGet for HostTexts<'_> {
             .try_from_blob()
             .map_err(HostBlobError::Decode)
     }
+}
+
+fn encode_arg_path(path: &[&str]) -> Result<Vec<u8>, String> {
+    let count = u32::try_from(path.len())
+        .map_err(|_| format!("argument path too long ({})", path.len()))?;
+    let mut out = Vec::with_capacity(4 + path.iter().map(|s| 4 + s.len()).sum::<usize>());
+    out.extend_from_slice(&count.to_le_bytes());
+    for seg in path {
+        let len = u32::try_from(seg.len())
+            .map_err(|_| format!("argument path segment too long ({})", seg.len()))?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(seg.as_bytes());
+    }
+    Ok(out)
 }

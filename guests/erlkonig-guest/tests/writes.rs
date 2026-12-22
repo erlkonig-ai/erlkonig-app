@@ -22,6 +22,8 @@ struct WriteHost {
     try_blobs: BTreeMap<[u8; 32], Option<Vec<u8>>>,
     now_tai: [u8; 32],
     args: BTreeMap<String, Vec<u8>>,
+    nested_keys: BTreeMap<Vec<String>, Result<Option<Vec<String>>, String>>,
+    nested_args: BTreeMap<Vec<String>, Result<Vec<u8>, String>>,
     staged_role: RefCell<Option<Id>>,
     staged: RefCell<Fragment>,
     put_calls: RefCell<Vec<Vec<u8>>>,
@@ -43,6 +45,8 @@ impl WriteHost {
             try_blobs: BTreeMap::new(),
             now_tai: [0x80; 32],
             args: BTreeMap::new(),
+            nested_keys: BTreeMap::new(),
+            nested_args: BTreeMap::new(),
             staged_role: RefCell::new(None),
             staged: RefCell::new(Fragment::empty()),
             put_calls: RefCell::new(Vec::new()),
@@ -112,6 +116,30 @@ impl WriteHost {
                 *self.staged.borrow_mut() += Fragment::rooted(entity, facts);
                 *self.staged_role.borrow_mut() = Some(role);
                 Ok(Vec::new())
+            }
+            19 => {
+                let path = decode_path(req)?;
+                match self.nested_keys.get(&path) {
+                    None | Some(Ok(None)) => Ok(vec![0u8]),
+                    Some(Ok(Some(keys))) => {
+                        let mut out = vec![1u8];
+                        out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+                        for k in keys {
+                            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                            out.extend_from_slice(k.as_bytes());
+                        }
+                        Ok(out)
+                    }
+                    Some(Err(err)) => Err(err.clone()),
+                }
+            }
+            20 => {
+                let path = decode_path(req)?;
+                match self.nested_args.get(&path) {
+                    None => Ok(vec![0u8]),
+                    Some(Ok(bytes)) => Ok(bytes.clone()),
+                    Some(Err(err)) => Err(err.clone()),
+                }
             }
             22 => {
                 let raw: [u8; 32] = req.try_into().map_err(|_| "bad handle len".to_owned())?;
@@ -394,6 +422,80 @@ fn try_get_raw_distinguishes_absent_empty_present_and_unprojected() {
     });
     match outcome {
         Outcome::Error(msg) => assert!(msg.contains("was not projected"), "{msg}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+}
+
+fn decode_path(req: &[u8]) -> Result<Vec<String>, String> {
+    if req.len() < 4 {
+        return Err("path truncated".to_owned());
+    }
+    let count = u32::from_le_bytes(req[0..4].try_into().unwrap()) as usize;
+    let mut off = 4usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = u32::from_le_bytes(req[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        let seg = std::str::from_utf8(&req[off..off + len])
+            .map_err(|_| "bad utf8".to_owned())?
+            .to_owned();
+        off += len;
+        out.push(seg);
+    }
+    assert_eq!(off, req.len());
+    Ok(out)
+}
+
+#[test]
+fn nested_path_arguments_distinguish_absent_empty_present_and_unknown() {
+    let role = genid().id;
+    let mut host = WriteHost::new(role, false);
+    host.nested_keys.insert(
+        vec!["patch".into()],
+        Ok(Some(vec!["aliases".into(), "company".into(), "flag".into(), "count".into()])),
+    );
+    host.nested_keys
+        .insert(vec!["bad".into()], Err("argument 'bad' must be an object".into()));
+    host.nested_args
+        .insert(vec!["patch".into(), "aliases".into()], Ok(vec![3, 0, 0, 0, 0]));
+    let mut company = vec![2u8];
+    company.extend_from_slice(b"Engines");
+    host.nested_args
+        .insert(vec!["patch".into(), "company".into()], Ok(company));
+    host.nested_args
+        .insert(vec!["patch".into(), "flag".into()], Ok(vec![1, 1]));
+    let mut count = vec![4u8];
+    count.extend_from_slice(&42i64.to_le_bytes());
+    host.nested_args
+        .insert(vec!["patch".into(), "count".into()], Ok(count));
+
+    let outcome = host.run(|h| {
+        assert!(!h.only_arguments_at(&["missing"], &["a"])?);
+        assert!(h.only_arguments_at(&["patch"], &["aliases", "company", "flag", "count"])?);
+        assert_eq!(h.optional_strings_at(&["patch", "aliases"])?, Some(Vec::new()));
+        assert_eq!(h.optional_strings_at(&["patch", "omitted"])?, None);
+        assert_eq!(h.string_at(&["patch", "company"])?, Some("Engines".to_owned()));
+        assert_eq!(h.flag_at(&["patch", "flag"])?, Some(true));
+        assert_eq!(h.integer_at(&["patch", "count"])?, Some(42));
+        Ok("ok".to_owned())
+    });
+    assert_eq!(outcome, Outcome::Text("ok".to_owned()));
+
+    let err = host.run(|h| {
+        h.only_arguments_at(&["patch"], &["company"])?;
+        Ok("unreachable".to_owned())
+    });
+    match err {
+        Outcome::Error(msg) => assert!(msg.contains("unknown argument `patch.aliases`"), "{msg}"),
+        other => panic!("expected Error, got {other:?}"),
+    }
+
+    let bad = host.run(|h| {
+        h.only_arguments_at(&["bad"], &["a"])?;
+        Ok("unreachable".to_owned())
+    });
+    match bad {
+        Outcome::Error(msg) => assert!(msg.contains("must be an object"), "{msg}"),
         other => panic!("expected Error, got {other:?}"),
     }
 }

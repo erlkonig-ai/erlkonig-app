@@ -2317,6 +2317,8 @@ mod rust_message_tests;
 #[cfg(test)]
 mod rust_patience_reason_tests;
 #[cfg(test)]
+mod rust_relations_tests;
+#[cfg(test)]
 mod rust_schema_catalog_tests;
 #[cfg(test)]
 mod tests;
