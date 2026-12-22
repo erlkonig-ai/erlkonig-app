@@ -123,6 +123,7 @@ impl Reporter {
         }
         node.writer.commit(&mut node.pile, collection, report)?;
         node.pile.flush()?;
+        recorder.confirm_published();
         self.active = Some((root, recorder));
         Ok(())
     }
