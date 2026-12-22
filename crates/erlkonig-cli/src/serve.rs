@@ -67,7 +67,7 @@ pub fn run(
         .with_extra_mcp_workspaces(zooids.extra_mcp_workspaces);
         #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
         if let Some(path) = zooids.local_mind {
-            control = control.with_local_mind(path);
+            control = control.with_local_mind(path)?;
         }
         #[cfg(not(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux")))]
         anyhow::ensure!(zooids.local_mind.is_none(), "this build has no embedded local-mind support");
@@ -156,6 +156,12 @@ fn serve_until_signal(layout: &Layout, control: StartupControl) -> Result<()> {
 }
 
 fn own(layout: &Layout, control: &StartupControl) -> Result<()> {
+    // Keep any process-wide CUDA device pool guard on this foreground owner
+    // thread across Runtime::start_controlled through runtime.finish() (and any
+    // early error teardown), installed before WeMM, Discord voice/hearing, or
+    // placement constructs the first CUDA client.
+    #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
+    let _cuda_guard = control.install_process_cuda_guard()?;
     let mut runtime = Runtime::start_controlled(layout, control)?;
     let status = runtime.status();
     eprintln!("Erlkonig is running in the foreground. Stop with Ctrl-C or SIGTERM.");

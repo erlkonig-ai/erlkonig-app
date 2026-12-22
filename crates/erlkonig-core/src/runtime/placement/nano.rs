@@ -9,14 +9,19 @@ use anyhow::{Context, Result, ensure};
 use drive::{
     context::ModelBudget,
     mind::Mind,
-    nano::startup::{self, CONTEXT, ModelOptions, NanoHost, SamplingConfig},
+    nano::startup::{
+        self, CONTEXT, CudaOwnership, ModelOptions, NanoHost, ProcessCudaGuard, SamplingConfig,
+    },
     shell::PreparedShell,
 };
 use serde::Deserialize;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -74,19 +79,13 @@ struct Nano {
     spec: Id,
     options: ModelOptions,
     provision: Arc<Provision>,
+    process_cuda_drain: Option<Arc<AtomicBool>>,
 }
 
-pub(super) fn from_provision_bytes(
-    executor: super::PlacementExecutor,
-    bytes: &[u8],
-) -> Result<super::PlacementExecutor> {
+fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
     let p: Provision =
         serde_json::from_slice(bytes).context("read shared Nano provision")?;
     ensure!(p.kind == "nano", "expected local mind kind \"nano\"");
-    ensure!(
-        Id::from_hex(&p.workspace) == Some(executor.workspace()),
-        "local mind belongs to another workspace"
-    );
     ensure!(
         p.model_pile.is_absolute() && !p.system_prompt.trim().is_empty(),
         "local mind needs an absolute model pile and system prompt"
@@ -109,16 +108,53 @@ pub(super) fn from_provision_bytes(
         top_p: p.top_p,
     };
     sampling.validate()?;
+    let spec = Id::from_hex(&p.model_spec).context("invalid model specification ID")?;
+    let root = Id::from_hex(&p.model_root).context("invalid model root")?;
+    let options = ModelOptions {
+        path: p.model_pile.clone(),
+        root,
+        collection: p.model_collection.clone(),
+        reasoning_effort,
+        sampling,
+    };
+    Ok((p, options, spec))
+}
+
+/// Validate the single-read Nano provision and enforce host/cgroup resource
+/// admission BEFORE retaining device zero's CUDA primary context and installing
+/// the process-wide bounded device pool + host-upload limit.
+pub(super) fn install_owner_cuda_guard(
+    bytes: &[u8],
+) -> Result<(ProcessCudaGuard, Arc<AtomicBool>)> {
+    let (p, _, _) = parse_provision(bytes)?;
+    let stop = ResidentStop::default();
+    bind_preflight_and_reclaim(
+        "Nano (owner startup)",
+        p.required_available_bytes,
+        &p.resource_policy,
+        p.bind_file_reclaim_bytes,
+        &stop,
+    )?;
+    let guard = ProcessCudaGuard::install(p.tensor_pool_bytes, p.host_upload_bytes)?;
+    let drain = guard.drain_bounded_uploads_token();
+    Ok((guard, drain))
+}
+
+pub(super) fn from_provision_bytes(
+    executor: super::PlacementExecutor,
+    bytes: &[u8],
+    process_cuda_drain: Option<Arc<AtomicBool>>,
+) -> Result<super::PlacementExecutor> {
+    let (p, options, spec) = parse_provision(bytes)?;
+    ensure!(
+        Id::from_hex(&p.workspace) == Some(executor.workspace()),
+        "local mind belongs to another workspace"
+    );
     let nano = Nano {
-        spec: Id::from_hex(&p.model_spec).context("invalid model specification ID")?,
-        options: ModelOptions {
-            path: p.model_pile.clone(),
-            root: Id::from_hex(&p.model_root).context("invalid model root")?,
-            collection: p.model_collection.clone(),
-            reasoning_effort,
-            sampling,
-        },
+        spec,
+        options,
         provision: Arc::new(p),
+        process_cuda_drain,
     };
     executor.with_model(Arc::new(nano))
 }
@@ -237,11 +273,19 @@ impl Nano {
             p.bind_file_reclaim_bytes,
             stop,
         )?;
-        startup::serve_in_process(
+        let ownership = match &self.process_cuda_drain {
+            Some(drain) => CudaOwnership::ProcessOwned {
+                drain_bounded_uploads: Arc::clone(drain),
+            },
+            None => CudaOwnership::Local {
+                tensor_pool_bytes: Some(p.tensor_pool_bytes),
+                host_upload_bytes: p.host_upload_bytes,
+            },
+        };
+        startup::serve_in_process_with_ownership(
             self.options.clone(),
             self.slots(),
-            Some(p.tensor_pool_bytes),
-            p.host_upload_bytes,
+            ownership,
             stop.flag(),
             ready,
         )

@@ -366,8 +366,18 @@ impl Runtime {
                 .map(|executor| executor.pin(&node)).transpose()?;
             #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
             let placement_executor = match &control.local_mind {
-                Some(path) => Some(placement_executor.context("local mind needs placement")?
-                    .with_local_mind(path)?),
+                Some(provision) => {
+                    let drain = control
+                        .process_cuda_drain
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    Some(
+                        placement_executor
+                            .context("local mind needs placement")?
+                            .with_local_mind_provision(provision, drain)?,
+                    )
+                }
                 None => placement_executor,
             };
             let token = credentials::load_or_create(&layout.dir.join("mcp.token"))

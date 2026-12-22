@@ -467,6 +467,102 @@ fn local_mind_nano_provisioning_checks_workspace_and_options_without_opening_the
 }
 
 #[test]
+#[cfg(all(feature = "embedded-nano", target_os = "linux"))]
+fn owner_cuda_guard_single_read_skips_mini_and_enforces_nano_admission_before_retain() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let mini_path = temp.path().join("mini-single-read.json");
+    let nano_path = temp.path().join("nano-single-read.json");
+    let model_file = temp.path().join("never-opened.pile");
+    let ws = genid().id;
+    let spec = genid().id;
+    let root = genid().id;
+    let collection = "00".repeat(32);
+
+    // 1. Mini provision (omitted kind): read once, file removed, install_process_cuda_guard
+    //    returns Ok(None) so Stars' Mini-only path stays untouched.
+    let mini_json = serde_json::json!({
+        "workspace": format!("{ws:x}"),
+        "model_spec": format!("{spec:x}"),
+        "model_root": format!("{root:x}"),
+        "model_pile": model_file,
+        "model_collection": collection,
+        "system_prompt": "scratch",
+        "context_window_tokens": 1024,
+        "memory_chars": 256,
+        "initial_token_price_limit": 1024,
+        "required_available_bytes": 1,
+        "resource_policy": {
+            "evidence": "mini-noop",
+            "bind_host_bytes": 1,
+            "bind_charged_bytes": 1,
+            "reserve_host_bytes": 1,
+            "reserve_charged_bytes": 1,
+            "reclaim_credit_cap_bytes": 0,
+            "full_stall_avg10_limit_percent": 10,
+            "host_full_stall_avg10_limit_percent": 10
+        },
+        "max_sessions": 2,
+        "total_context_tokens": 2048,
+        "resident_kv_tokens": 256,
+        "tensor_pool_bytes": 1024
+    });
+    std::fs::write(&mini_path, serde_json::to_vec(&mini_json)?)?;
+    let mini_control = crate::pile_upgrade::StartupControl::new(false).with_local_mind(mini_path.clone())?;
+    std::fs::remove_file(&mini_path)?;
+    assert!(mini_control.install_process_cuda_guard()?.is_none());
+    assert!(
+        mini_control
+            .process_cuda_drain
+            .lock()
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Nano provision: read once, file removed, pre-retain admission refuses
+    //    impossible required_available_bytes BEFORE touching CUDA context 0.
+    let nano_json = serde_json::json!({
+        "kind": "nano",
+        "workspace": format!("{ws:x}"),
+        "model_spec": format!("{spec:x}"),
+        "model_root": format!("{root:x}"),
+        "model_pile": model_file,
+        "model_collection": collection,
+        "system_prompt": "scratch",
+        "context_window_tokens": 1_048_576,
+        "memory_chars": 256,
+        "initial_token_price_limit": 1_048_576,
+        "required_available_bytes": u64::MAX,
+        "resource_policy": {
+            "evidence": "nano-pre-retain",
+            "bind_host_bytes": 1,
+            "bind_charged_bytes": 1,
+            "reserve_host_bytes": 1,
+            "reserve_charged_bytes": 1,
+            "reclaim_credit_cap_bytes": 0,
+            "full_stall_avg10_limit_percent": 10,
+            "host_full_stall_avg10_limit_percent": 10
+        },
+        "max_sessions": 1,
+        "tensor_pool_bytes": 1024
+    });
+    std::fs::write(&nano_path, serde_json::to_vec(&nano_json)?)?;
+    let nano_control = crate::pile_upgrade::StartupControl::new(false).with_local_mind(nano_path.clone())?;
+    std::fs::remove_file(&nano_path)?;
+    let refused = nano_control.install_process_cuda_guard().err().unwrap();
+    assert!(format!("{refused:#}").contains("insufficient or unknown available bytes"));
+    assert!(
+        nano_control
+            .process_cuda_drain
+            .lock()
+            .unwrap()
+            .is_none()
+    );
+    assert!(!model_file.exists());
+    Ok(())
+}
+
+#[test]
 fn workspace_wake_uses_its_life_control_and_a_fresh_life_can_retry() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (_fixture, publisher) = declared(&temp, &Model::new(2), &[])?;

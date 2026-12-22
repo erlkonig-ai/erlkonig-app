@@ -1,5 +1,6 @@
-//! Shared local-mind provision dispatch (`mini` / `nano`) and host resource
-//! admission helpers behind the node's placement executor.
+//! Shared local-mind provision dispatch (`mini` / `nano`), single-read
+//! provision storage, owner-thread CUDA guard, and host resource admission
+//! helpers behind the node's placement executor.
 
 use super::embedded::ResidentStop;
 use super::resource;
@@ -8,7 +9,10 @@ use serde::Deserialize;
 use std::{
     num::NonZeroU64,
     path::Path,
-    sync::atomic::Ordering,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -19,10 +23,22 @@ struct KindProbe {
     kind: Option<String>,
 }
 
-impl super::PlacementExecutor {
-    /// Add one operator-selected shared local model (`mini` or `nano`) to this
-    /// exact workspace. Omitting `kind` preserves existing Mini provisions.
-    pub fn with_local_mind(self, path: &Path) -> Result<Self> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocalMindKind {
+    Mini,
+    Nano,
+}
+
+/// Single-read, validated-kind local-mind provision bytes so owner-level CUDA
+/// setup and `Runtime::start_controlled` inspect the exact same snapshot.
+#[derive(Clone, Debug)]
+pub(crate) struct LocalMindProvision {
+    kind: LocalMindKind,
+    bytes: Arc<[u8]>,
+}
+
+impl LocalMindProvision {
+    pub(crate) fn from_path(path: &Path) -> Result<Self> {
         ensure!(
             path.is_absolute(),
             "local mind configuration needs an absolute path"
@@ -30,32 +46,101 @@ impl super::PlacementExecutor {
         let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
         let probe: KindProbe =
             serde_json::from_slice(&bytes).context("read local mind provision kind")?;
-        match probe.kind.as_deref().unwrap_or("mini") {
-            "mini" => {
-                #[cfg(feature = "embedded-mini")]
-                {
-                    super::mini::from_provision_bytes(self, &bytes)
-                }
-                #[cfg(not(feature = "embedded-mini"))]
-                {
-                    let _ = bytes;
-                    anyhow::bail!("local mind kind \"mini\" requires embedded-mini support")
-                }
-            }
-            "nano" => {
-                #[cfg(feature = "embedded-nano")]
-                {
-                    super::nano::from_provision_bytes(self, &bytes)
-                }
-                #[cfg(not(feature = "embedded-nano"))]
-                {
-                    let _ = bytes;
-                    anyhow::bail!("local mind kind \"nano\" requires embedded-nano support")
-                }
-            }
+        let kind = match probe.kind.as_deref().unwrap_or("mini") {
+            "mini" => LocalMindKind::Mini,
+            "nano" => LocalMindKind::Nano,
             other => anyhow::bail!(
                 "unknown local mind kind {other:?} (expected \"mini\" or \"nano\")"
             ),
+        };
+        Ok(Self {
+            kind,
+            bytes: Arc::from(bytes),
+        })
+    }
+
+    pub(crate) fn kind(&self) -> LocalMindKind {
+        self.kind
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Foreground owner-thread guard holding the process-wide CUDA device pool
+/// across `Runtime::start_controlled` through `runtime.finish()` (including
+/// error teardown). `!Send` when `embedded-nano` is enabled so it stays on its
+/// owning thread until every worker (WeMM, Discord voice/hearing, Nano) drops
+/// its last device tensor.
+pub struct OwnerCudaGuard {
+    #[cfg(feature = "embedded-nano")]
+    _nano: drive::nano::startup::ProcessCudaGuard,
+}
+
+/// Install the process-wide CUDA policy guard on the foreground owner thread
+/// BEFORE any CUDA client (WeMM, Discord voice/hearing, or local mind) exists.
+///
+/// - For Mini (`kind` omitted or `"mini"`): returns `(None, None)`, leaving
+///   Stars' existing Mini-only lazy setup untouched.
+/// - For Nano (`kind == "nano"`): validates the single-read provision and runs
+///   pre-retain host/cgroup resource admission before retaining CUDA context 0.
+pub(crate) fn install_owner_cuda_guard(
+    provision: &LocalMindProvision,
+) -> Result<(Option<OwnerCudaGuard>, Option<Arc<AtomicBool>>)> {
+    match provision.kind() {
+        LocalMindKind::Mini => Ok((None, None)),
+        LocalMindKind::Nano => {
+            #[cfg(feature = "embedded-nano")]
+            {
+                let (guard, drain) = super::nano::install_owner_cuda_guard(provision.bytes())?;
+                Ok((Some(OwnerCudaGuard { _nano: guard }), Some(drain)))
+            }
+            #[cfg(not(feature = "embedded-nano"))]
+            {
+                anyhow::bail!("local mind kind \"nano\" requires embedded-nano support")
+            }
+        }
+    }
+}
+
+impl super::PlacementExecutor {
+    /// Add one operator-selected shared local model (`mini` or `nano`) to this
+    /// exact workspace. Omitting `kind` preserves existing Mini provisions.
+    pub fn with_local_mind(self, path: &Path) -> Result<Self> {
+        let provision = LocalMindProvision::from_path(path)?;
+        self.with_local_mind_provision(&provision, None)
+    }
+
+    pub(crate) fn with_local_mind_provision(
+        self,
+        provision: &LocalMindProvision,
+        process_cuda_drain: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        match provision.kind() {
+            LocalMindKind::Mini => {
+                #[cfg(feature = "embedded-mini")]
+                {
+                    let _ = process_cuda_drain;
+                    super::mini::from_provision_bytes(self, provision.bytes())
+                }
+                #[cfg(not(feature = "embedded-mini"))]
+                {
+                    let _ = process_cuda_drain;
+                    anyhow::bail!("local mind kind \"mini\" requires embedded-mini support")
+                }
+            }
+            LocalMindKind::Nano => {
+                #[cfg(feature = "embedded-nano")]
+                {
+                    super::nano::from_provision_bytes(self, provision.bytes(), process_cuda_drain)
+                }
+                #[cfg(not(feature = "embedded-nano"))]
+                {
+                    let _ = process_cuda_drain;
+                    anyhow::bail!("local mind kind \"nano\" requires embedded-nano support")
+                }
+            }
         }
     }
 }

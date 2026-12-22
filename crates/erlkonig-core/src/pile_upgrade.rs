@@ -57,7 +57,9 @@ pub struct StartupControl {
     interactive: bool,
     placement_executor: Option<crate::runtime::PlacementExecutor<String>>,
     #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
-    pub(crate) local_mind: Option<std::path::PathBuf>,
+    pub(crate) local_mind: Option<crate::runtime::placement::local_mind::LocalMindProvision>,
+    #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
+    pub(crate) process_cuda_drain: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     delivery_authority: Option<Arc<crate::runtime::LaunchDeliveryAuthority>>,
     wemm_upkeep: Option<crate::runtime::WemmUpkeepConfig>,
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
@@ -80,6 +82,8 @@ impl StartupControl {
             placement_executor: None,
             #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
             local_mind: None,
+            #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
+            process_cuda_drain: Arc::new(Mutex::new(None)),
             delivery_authority: None,
             wemm_upkeep: None,
             tool_gate: None,
@@ -90,9 +94,34 @@ impl StartupControl {
     }
 
     #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
-    pub fn with_local_mind(mut self, path: std::path::PathBuf) -> Self {
-        self.local_mind = Some(path);
-        self
+    pub fn with_local_mind(mut self, path: std::path::PathBuf) -> Result<Self> {
+        let provision = crate::runtime::placement::local_mind::LocalMindProvision::from_path(&path)?;
+        self.local_mind = Some(provision);
+        Ok(self)
+    }
+
+    /// Install the process-wide CUDA policy guard on the foreground owner thread
+    /// before `Runtime::start_controlled` initializes WeMM, Discord voice, or
+    /// placement. Returns `Ok(None)` when no local mind is configured or when
+    /// the local mind is Mini (preserving Stars' Mini-only path unchanged).
+    #[cfg(all(any(feature = "embedded-mini", feature = "embedded-nano"), target_os = "linux"))]
+    pub fn install_process_cuda_guard(
+        &self,
+    ) -> Result<Option<crate::runtime::placement::local_mind::OwnerCudaGuard>> {
+        let Some(provision) = &self.local_mind else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            self.cutover_manifest.is_none(),
+            "cutover cannot run with placement, local mind, discord live, or wemm upkeep"
+        );
+        let (guard, drain) =
+            crate::runtime::placement::local_mind::install_owner_cuda_guard(provision)?;
+        *self
+            .process_cuda_drain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = drain;
+        Ok(guard)
     }
 
     pub fn with_placement_executor(mut self, executor: impl Into<crate::runtime::PlacementExecutor<String>>) -> Self {
