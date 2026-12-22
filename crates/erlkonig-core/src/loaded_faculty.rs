@@ -2315,13 +2315,15 @@ mod rust_decisions_tests;
 #[cfg(test)]
 mod rust_goals_tests;
 #[cfg(test)]
+mod rust_knowledge_health_tests;
+#[cfg(test)]
 mod rust_message_tests;
 #[cfg(test)]
 mod rust_patience_reason_tests;
 #[cfg(test)]
-mod rust_quota_tests;
+mod rust_profiles_tests;
 #[cfg(test)]
-mod rust_knowledge_health_tests;
+mod rust_quota_tests;
 #[cfg(test)]
 mod rust_relations_tests;
 #[cfg(test)]
