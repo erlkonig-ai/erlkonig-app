@@ -2160,6 +2160,7 @@ fn node_session(
                 bind: None,
                 // The node's relay setting, or the app default while unset.
                 relays: settings.effective_relays(),
+                mesh: None,
             },
         )
         .context("cannot start native node endpoint")?;

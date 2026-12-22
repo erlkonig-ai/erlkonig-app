@@ -326,6 +326,7 @@ fn unswitched_wire39_owner_syncs_legacy_collection_and_grants_with_typed_ed25519
             provider_publication_budget: Some(0),
             bind: Some("127.0.0.1:0".parse().unwrap()),
             relays: Vec::new(),
+            mesh: None,
         },
     )
     .unwrap();

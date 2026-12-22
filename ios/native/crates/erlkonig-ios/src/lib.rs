@@ -404,6 +404,7 @@ fn foreground_pile(mut pile: Pile, current_key: SigningKey, key_path: &Path) -> 
         provider_publication_budget: None,
         bind: None,
         relays: Vec::new(),
+        mesh: None,
     };
     let mut peer = if listening || !roots.is_empty() {
         Peer::new(pile, identity, authority, config).context("start replica endpoint")?
