@@ -275,15 +275,31 @@ pub(crate) fn spawn(
                     "Erlkonig discord-live started in-process (workspace {}).",
                     config.workspace
                 );
+                let media_health = Arc::new(faculties::discord::live::MediaHealth::new());
+                let initial_live = initial_live.with_media_health(Arc::clone(&media_health));
                 super::update(&status, |s| {
                     s.discord_live_running = true;
                     s.discord_live_problem = None;
+                    s.discord_media = media_health.snapshot();
+                });
+
+                let mirror_status = Arc::clone(&status);
+                let mut media_rx = media_health.subscribe();
+                let mirror = rt.spawn(async move {
+                    while media_rx.changed().await.is_ok() {
+                        let snap = media_rx.borrow_and_update().clone();
+                        super::update(&mirror_status, |s| {
+                            s.discord_media = snap;
+                        });
+                    }
                 });
 
                 let outcome = rt.block_on(faculties::discord::live::run_until(
                     initial_live,
                     super::stopping(stop.clone()),
                 ));
+                mirror.abort();
+                let final_media = media_health.snapshot();
 
                 if !*stop.borrow() {
                     let uptime = started_at.elapsed();
@@ -300,6 +316,11 @@ pub(crate) fn spawn(
                         s.discord_live_running = false;
                         s.discord_live_restarts = s.discord_live_restarts.saturating_add(1);
                         s.discord_live_problem = Some(problem);
+                        s.discord_media = final_media.clone();
+                    });
+                } else {
+                    super::update(&status, |s| {
+                        s.discord_media = faculties::discord::live::MediaHealthSnapshot::default();
                     });
                 }
             }
@@ -417,5 +438,46 @@ mod tests {
         assert_eq!(st.discord_live_restarts, 1);
         let problem = st.discord_live_problem.expect("expected fatal problem");
         assert!(problem.contains("not respawning"), "{problem}");
+    }
+
+    #[test]
+    fn media_health_watch_mirrors_speech_and_hearing_faults_into_status() {
+        use faculties::discord::live::{MediaHealth, MediaWorkerState};
+        let status = Arc::new(Mutex::new(Status::default()));
+        let health = Arc::new(MediaHealth::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mirror_status = Arc::clone(&status);
+            let mut rx = health.subscribe();
+            let task = tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let snap = rx.borrow_and_update().clone();
+                    super::super::update(&mirror_status, |s| {
+                        s.discord_media = snap;
+                    });
+                }
+            });
+            health.set_speech(MediaWorkerState::Loading);
+            health.set_hearing(MediaWorkerState::Ready {
+                detail: Some("transcriber loaded in 1.0 s".to_owned()),
+            });
+            health.set_speech(MediaWorkerState::Failed {
+                error: "CUDA_ERROR_OUT_OF_MEMORY".to_owned(),
+            });
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            task.abort();
+        });
+        let snap = status.lock().unwrap().discord_media.clone();
+        assert!(
+            matches!(&snap.speech, MediaWorkerState::Failed { error } if error.contains("CUDA_ERROR_OUT_OF_MEMORY")),
+            "{snap:?}"
+        );
+        assert!(
+            matches!(&snap.hearing, MediaWorkerState::Ready { detail: Some(_) }),
+            "{snap:?}"
+        );
     }
 }

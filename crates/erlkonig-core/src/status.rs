@@ -132,6 +132,10 @@ pub struct Status {
     /// Latest failure/restart diagnostic from the in-process Discord live worker.
     #[serde(default)]
     pub discord_live_problem: Option<String>,
+    /// Live health of the in-process Discord speech and hearing workers,
+    /// independent of text gateway liveness.
+    #[serde(default)]
+    pub discord_media: faculties::discord::live::MediaHealthSnapshot,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +164,8 @@ impl Status {
             || self.rules_problem.is_some()
             || self.node.problem.is_some() || self.zooid_placement_problem.is_some()
             || !self.codex_delivery_problems.is_empty()
+            || self.discord_live_problem.is_some()
+            || self.discord_media.any_failed()
         {
             Some("Attention needed")
         } else {
@@ -220,6 +226,26 @@ impl Status {
         if let Some(problem) = &self.rules_problem {
             text.push_str(&format!(" · rules: {problem}"));
         }
+        if let Some(problem) = &self.discord_live_problem {
+            text.push_str(&format!(" · discord: {problem}"));
+        }
+        for (label, state) in [
+            ("discord speech", &self.discord_media.speech),
+            ("discord hearing", &self.discord_media.hearing),
+        ] {
+            match state {
+                faculties::discord::live::MediaWorkerState::Disabled => {}
+                faculties::discord::live::MediaWorkerState::Loading => {
+                    text.push_str(&format!(" · {label} loading"));
+                }
+                faculties::discord::live::MediaWorkerState::Ready { .. } => {
+                    text.push_str(&format!(" · {label} ready"));
+                }
+                faculties::discord::live::MediaWorkerState::Failed { error } => {
+                    text.push_str(&format!(" · {label} failed: {error}"));
+                }
+            }
+        }
         for problem in &self.codex_delivery_problems {
             text.push_str(&format!(" · {problem}"));
         }
@@ -272,6 +298,31 @@ mod tests {
             "retry guard refused", "endpoint cleanup failed", "bad config", "metrics append failed"] {
             assert!(text.contains(expected), "{text}");
         }
+    }
+
+    #[test]
+    fn discord_media_failures_surface_in_attention_and_summary_while_text_runs() {
+        use faculties::discord::live::MediaWorkerState;
+        let mut status = Status::default();
+        status.running = true;
+        status.node.services = ServiceState::Running;
+        status.discord_live_running = true;
+        status.discord_media.speech = MediaWorkerState::Ready { detail: None };
+        status.discord_media.hearing = MediaWorkerState::Loading;
+        assert_eq!(status.attention_label(), None);
+        let loading_summary = status.summary();
+        assert!(loading_summary.contains("discord speech ready"), "{loading_summary}");
+        assert!(loading_summary.contains("discord hearing loading"), "{loading_summary}");
+
+        status.discord_media.hearing = MediaWorkerState::Failed {
+            error: "CUDA_ERROR_OUT_OF_MEMORY".to_owned(),
+        };
+        assert_eq!(status.attention_label(), Some("Attention needed"));
+        let failed_summary = status.summary();
+        assert!(
+            failed_summary.contains("discord hearing failed: CUDA_ERROR_OUT_OF_MEMORY"),
+            "{failed_summary}"
+        );
     }
 }
 
