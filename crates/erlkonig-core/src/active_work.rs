@@ -72,6 +72,10 @@ impl Faculty for WorkingFaculty<'_> {
         self.inner.dynamic_tools()
     }
 
+    fn required_roles(&self) -> &'static [Id] {
+        self.inner.required_roles()
+    }
+
     fn input_schema<'a>(&'a self, tool: &'a Tool) -> &'a str {
         self.inner.input_schema(tool)
     }
@@ -118,6 +122,10 @@ impl ScopedFaculty for WorkingScopedFaculty<'_> {
 
     fn dynamic_tools(&self, grant: Id) -> Result<Vec<faculties::mcp::DynamicTool>> {
         self.inner.dynamic_tools(grant)
+    }
+
+    fn tool_filter(&self, grant: Id) -> Result<Option<Box<dyn Fn(&str) -> bool + '_>>> {
+        self.inner.tool_filter(grant)
     }
 
     fn notification_scope(&self, grant: Id) -> Option<Id> {

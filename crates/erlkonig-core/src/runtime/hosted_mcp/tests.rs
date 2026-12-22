@@ -1359,3 +1359,232 @@ end LiveNotify
         );
     });
 }
+
+#[test]
+fn project_workspace_grant_hides_and_refuses_personal_tools() {
+    let (h, _ws_a, _ws_b) = Harness::start();
+    let project_ws = {
+        let mut guard = h.node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let view = store.config().unwrap();
+        let id = store.create_project(&view, "Project Alpha", None).unwrap();
+        let view = store.config().unwrap();
+        view.workspace(id).unwrap().unwrap()
+    };
+
+    let run = *genid();
+    let cred = h
+        .authority
+        .provision("proj-worker", run, project_ws.clone())
+        .unwrap();
+    let token = fs::read_to_string(&cred).unwrap();
+    let client = reqwest::blocking::Client::new();
+    let (status, sess, _) = h.init_session(&client, &token);
+    assert_eq!(status, 200);
+    let sess = sess.unwrap();
+
+    // 1. Project workspace tools/list includes project faculties and omits personal/device-local faculties.
+    let (status, body) = h.post(
+        &client,
+        &token,
+        &sess,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    assert_eq!(status, 200);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let listed_names: BTreeSet<String> = parsed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+
+    for expected_present in [
+        "goals_add",
+        "goals_list",
+        "knowledge_create",
+        "knowledge_tag_list",
+        "relations_add",
+        "files_list",
+        "decisions_propose",
+        "message_send",
+        "search",
+    ] {
+        assert!(
+            listed_names.contains(expected_present),
+            "project workspace must advertise {expected_present}"
+        );
+    }
+    for expected_hidden in [
+        "archive_search",
+        "care_add",
+        "cognition_check",
+        "diagnostics_scan",
+        "memory_create",
+        "memory_list",
+        "orient_show",
+        "orient_wake",
+        "patience_extend",
+        "profiles_list",
+        "reason_record",
+        "secrets_list",
+        "zooid_spawn",
+        "zooid_list",
+    ] {
+        assert!(
+            !listed_names.contains(expected_hidden),
+            "project workspace must hide personal/receipt tool {expected_hidden}"
+        );
+    }
+
+    // 2. Direct tools/call against hidden personal tools fails closed (-32602 Unknown tool).
+    for (req_id, hidden_name, args) in [
+        (3, "memory_create", json!({"summary": "should fail"})),
+        (4, "orient_show", json!({})),
+        (5, "zooid_list", json!({})),
+        (6, "secrets_list", json!({})),
+        (7, "archive_search", json!({"query": "anything"})),
+    ] {
+        let (status, body) = h.post(
+            &client,
+            &token,
+            &sess,
+            json!({"jsonrpc":"2.0","id":req_id,"method":"tools/call","params":{"name":hidden_name,"arguments":args}}),
+        );
+        assert_eq!(status, 200);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            parsed["error"]["code"], -32602,
+            "hidden tool {hidden_name} must fail closed: {body}"
+        );
+    }
+
+    // 3. Project tools operate cleanly on the single shared collection.
+    let (status, body) = h.post(
+        &client,
+        &token,
+        &sess,
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"goals_add","arguments":{"title":"Project Alpha task"}}}),
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("Project Alpha task") || !body.contains("\"isError\":true"), "{body}");
+}
+
+#[test]
+fn multi_grant_run_isolates_private_and_project_connections_and_revokes_both() {
+    let (h, ws_private, _ws_b) = Harness::start();
+    let ws_project = {
+        let mut guard = h.node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let view = store.config().unwrap();
+        let id = store.create_project(&view, "Project Beta", None).unwrap();
+        let view = store.config().unwrap();
+        view.workspace(id).unwrap().unwrap()
+    };
+
+    let run = *genid();
+    let cred_private = h
+        .authority
+        .provision("multi-zooid", run, ws_private.clone())
+        .unwrap();
+    let (grant_project, cred_project) = h
+        .authority
+        .provision_additional("multi-zooid", run, ws_project.clone())
+        .unwrap();
+    assert_ne!(grant_project, run);
+    assert_ne!(cred_private, cred_project);
+    assert_eq!(
+        fs::metadata(&cred_project).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(h.authority.grants_for_run(run).len(), 2);
+
+    let tok_private = fs::read_to_string(&cred_private).unwrap();
+    let tok_project = fs::read_to_string(&cred_project).unwrap();
+    assert_ne!(tok_private, tok_project);
+
+    let client = reqwest::blocking::Client::new();
+    let (s1, sess_priv, _) = h.init_session(&client, &tok_private);
+    let (s2, sess_proj, _) = h.init_session(&client, &tok_project);
+    assert_eq!((s1, s2), (200, 200));
+    let sess_priv = sess_priv.unwrap();
+    let sess_proj = sess_proj.unwrap();
+
+    // Private connection sees memory_create; project connection hides it.
+    let (_, list_priv) = h.post(
+        &client,
+        &tok_private,
+        &sess_priv,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    let (_, list_proj) = h.post(
+        &client,
+        &tok_project,
+        &sess_proj,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    assert!(list_priv.contains("\"memory_create\""));
+    assert!(list_priv.contains("\"orient_show\""));
+    assert!(!list_proj.contains("\"memory_create\""));
+    assert!(!list_proj.contains("\"orient_show\""));
+    assert!(list_proj.contains("\"goals_add\""));
+
+    // Writes stay strictly isolated between the two connections of the same run.
+    let (status, _) = h.post(
+        &client,
+        &tok_private,
+        &sess_priv,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"goals_add","arguments":{"title":"Private-only goal"}}}),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = h.post(
+        &client,
+        &tok_project,
+        &sess_proj,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"goals_add","arguments":{"title":"Project-only goal"}}}),
+    );
+    assert_eq!(status, 200);
+
+    let (_, goals_priv) = h.post(
+        &client,
+        &tok_private,
+        &sess_priv,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}),
+    );
+    let (_, goals_proj) = h.post(
+        &client,
+        &tok_project,
+        &sess_proj,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}),
+    );
+    assert!(goals_priv.contains("Private-only goal"), "{goals_priv}");
+    assert!(!goals_priv.contains("Project-only goal"), "{goals_priv}");
+    assert!(goals_proj.contains("Project-only goal"), "{goals_proj}");
+    assert!(!goals_proj.contains("Private-only goal"), "{goals_proj}");
+
+    // Single run-fence revoke withdraws BOTH grants and unlinks BOTH credentials atomically.
+    h.authority.revoke(run);
+    assert!(!cred_private.exists());
+    assert!(!cred_project.exists());
+    assert!(h.authority.grants_for_run(run).is_empty());
+    assert_eq!(
+        h.post(
+            &client,
+            &tok_private,
+            &sess_priv,
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}),
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        h.post(
+            &client,
+            &tok_project,
+            &sess_proj,
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}),
+        )
+        .0,
+        401
+    );
+}

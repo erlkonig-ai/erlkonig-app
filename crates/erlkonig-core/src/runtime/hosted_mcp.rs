@@ -44,6 +44,7 @@ use zeroize::Zeroizing;
 
 #[derive(Clone, Debug)]
 struct GrantRecord {
+    run: Id,
     name: String,
     workspace: Workspace,
     token_hash: blake3::Hash,
@@ -52,8 +53,9 @@ struct GrantRecord {
 
 #[derive(Default)]
 struct GrantState {
-    by_run: HashMap<Id, GrantRecord>,
+    by_grant: HashMap<Id, GrantRecord>,
     by_token: HashMap<blake3::Hash, Id>,
+    grants_by_run: HashMap<Id, Vec<Id>>,
 }
 
 /// Ephemeral per-run hosted MCP grant registry shared between placement and HTTP.
@@ -95,6 +97,57 @@ impl HostedMcpAuthority {
         self.credential_dir.join(format!("{name}-{run:x}.mcp-token"))
     }
 
+    pub(super) fn grant_credential_path(&self, name: &str, run: Id, grant: Id) -> PathBuf {
+        if grant == run {
+            self.credential_path(name, run)
+        } else {
+            self.credential_dir
+                .join(format!("{name}-{run:x}-{grant:x}.mcp-token"))
+        }
+    }
+
+    fn provision_grant(
+        &self,
+        name: &str,
+        run: Id,
+        grant: Id,
+        workspace: Workspace,
+    ) -> Result<PathBuf> {
+        ensure_private_dir(&self.credential_dir).with_context(|| {
+            format!(
+                "create hosted MCP credential directory {}",
+                self.credential_dir.display()
+            )
+        })?;
+        let mut raw = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(&mut *raw).context("generate hosted MCP bearer credential")?;
+        let token = Zeroizing::new(hex::encode(&*raw));
+        let token_hash = blake3::hash(token.as_bytes());
+        let path = self.grant_credential_path(name, run, grant);
+        write_atomic(&path, token.as_bytes())
+            .with_context(|| format!("write hosted MCP credential {}", path.display()))?;
+        let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = state.by_grant.remove(&grant) {
+            state.by_token.remove(&old.token_hash);
+        }
+        state.by_token.insert(token_hash, grant);
+        state.by_grant.insert(
+            grant,
+            GrantRecord {
+                run,
+                name: name.to_owned(),
+                workspace,
+                token_hash,
+                credential_path: path.clone(),
+            },
+        );
+        let run_grants = state.grants_by_run.entry(run).or_default();
+        if !run_grants.contains(&grant) {
+            run_grants.push(grant);
+        }
+        Ok(path)
+    }
+
     /// Issue a fresh ephemeral per-run bearer credential bound to `workspace`
     /// and publish it atomically (mode 0600) to `<name>-<run:x>.mcp-token`.
     /// Fails closed without registering a grant if directory/file setup fails.
@@ -104,72 +157,101 @@ impl HostedMcpAuthority {
         run: Id,
         workspace: Workspace,
     ) -> Result<PathBuf> {
-        ensure_private_dir(&self.credential_dir)
-            .with_context(|| format!("create hosted MCP credential directory {}", self.credential_dir.display()))?;
-        let mut raw = Zeroizing::new([0_u8; 32]);
-        getrandom::fill(&mut *raw).context("generate hosted MCP bearer credential")?;
-        let token = Zeroizing::new(hex::encode(&*raw));
-        let token_hash = blake3::hash(token.as_bytes());
-        let path = self.credential_path(name, run);
-        write_atomic(&path, token.as_bytes())
-            .with_context(|| format!("write hosted MCP credential {}", path.display()))?;
-        let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = state.by_run.remove(&run) {
-            state.by_token.remove(&old.token_hash);
-        }
-        state.by_token.insert(token_hash, run);
-        state.by_run.insert(
-            run,
-            GrantRecord {
-                name: name.to_owned(),
-                workspace,
-                token_hash,
-                credential_path: path.clone(),
-            },
-        );
-        Ok(path)
+        self.provision_grant(name, run, run, workspace)
     }
 
-    /// Immediately withdraw `run`'s grant and remove its credential file.
+    /// Issue an additional workspace-scoped bearer credential for the same
+    /// running zooid (`<name>-<run:x>-<grant:x>.mcp-token`), so one run can
+    /// hold distinct named MCP connections per workspace (e.g. `private` and
+    /// `work`) that all revoke atomically when `run` ends.
+    #[allow(dead_code)]
+    pub(super) fn provision_additional(
+        &self,
+        name: &str,
+        run: Id,
+        workspace: Workspace,
+    ) -> Result<(Id, PathBuf)> {
+        let grant = *triblespace::core::id::genid();
+        let path = self.provision_grant(name, run, grant, workspace)?;
+        Ok((grant, path))
+    }
+
+    fn clear_grant_side_effects(&self, grant: Id, credential_path: &Path) {
+        if let Some(gate) = &self.tool_gate {
+            gate.clear_subject(grant);
+        }
+        if let Some(changes) = &self.tool_list_changes {
+            changes.revoke_scoped(grant);
+        }
+        let _ = fs::remove_file(credential_path);
+    }
+
+    /// Immediately withdraw every grant owned by `run` (both its primary grant
+    /// and any additional workspace grants) and remove their credential files.
     /// Idempotent so every run fence (cancel, shutdown, exit, start failure, Drop)
     /// can revoke without waiting for reap or settlement.
     pub(super) fn revoke(&self, run: Id) {
+        let removed: Vec<(Id, PathBuf)> = {
+            let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+            let mut grant_ids = state.grants_by_run.remove(&run).unwrap_or_default();
+            if grant_ids.is_empty() && state.by_grant.contains_key(&run) {
+                grant_ids.push(run);
+            }
+            let mut out = Vec::with_capacity(grant_ids.len());
+            for grant in grant_ids {
+                if let Some(record) = state.by_grant.remove(&grant) {
+                    state.by_token.remove(&record.token_hash);
+                    out.push((grant, record.credential_path));
+                }
+            }
+            out
+        };
+        for (grant, path) in removed {
+            self.clear_grant_side_effects(grant, &path);
+        }
+    }
+
+    /// Withdraw one specific workspace grant without touching sibling grants
+    /// held by the same run.
+    #[allow(dead_code)]
+    pub(super) fn revoke_grant(&self, grant: Id) {
         let removed = {
             let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
-            let record = state.by_run.remove(&run);
+            let record = state.by_grant.remove(&grant);
             if let Some(record) = &record {
                 state.by_token.remove(&record.token_hash);
+                if let Some(list) = state.grants_by_run.get_mut(&record.run) {
+                    list.retain(|id| *id != grant);
+                    if list.is_empty() {
+                        state.grants_by_run.remove(&record.run);
+                    }
+                }
             }
             record
         };
-        if let Some(gate) = &self.tool_gate {
-            gate.clear_subject(run);
-        }
-        if let Some(changes) = &self.tool_list_changes {
-            changes.revoke_scoped(run);
-        }
         if let Some(record) = removed {
-            let _ = fs::remove_file(&record.credential_path);
+            self.clear_grant_side_effects(grant, &record.credential_path);
         }
     }
 
     /// Withdraw every active hosted grant and remove its credential file.
     pub(super) fn revoke_all(&self) {
-        let (runs, paths): (Vec<Id>, Vec<PathBuf>) = {
+        let (grants, paths): (Vec<Id>, Vec<PathBuf>) = {
             let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
             state.by_token.clear();
+            state.grants_by_run.clear();
             state
-                .by_run
+                .by_grant
                 .drain()
-                .map(|(run, record)| (run, record.credential_path))
+                .map(|(grant, record)| (grant, record.credential_path))
                 .unzip()
         };
         if let Some(gate) = &self.tool_gate {
             gate.close();
         }
         if let Some(changes) = &self.tool_list_changes {
-            for run in runs {
-                changes.revoke_scoped(run);
+            for grant in grants {
+                changes.revoke_scoped(grant);
             }
         }
         for path in paths {
@@ -182,22 +264,42 @@ impl HostedMcpAuthority {
         let _ = fs::remove_file(self.credential_path(name, run));
     }
 
-    pub(super) fn grant_for(&self, run: Id) -> Option<(String, Workspace)> {
+    pub(super) fn grant_for(&self, grant: Id) -> Option<(String, Workspace)> {
         let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
         state
-            .by_run
-            .get(&run)
+            .by_grant
+            .get(&grant)
             .map(|record| (record.name.clone(), record.workspace.clone()))
     }
 
-    pub(super) fn workspace_for(&self, run: Id) -> Option<Workspace> {
+    #[allow(dead_code)]
+    pub(super) fn grants_for_run(&self, run: Id) -> Vec<(Id, Workspace)> {
         let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
-        state.by_run.get(&run).map(|record| record.workspace.clone())
+        state
+            .grants_by_run
+            .get(&run)
+            .into_iter()
+            .flatten()
+            .filter_map(|grant| {
+                state
+                    .by_grant
+                    .get(grant)
+                    .map(|record| (*grant, record.workspace.clone()))
+            })
+            .collect()
     }
 
-    pub(super) fn is_active(&self, run: Id) -> bool {
+    pub(super) fn workspace_for(&self, grant: Id) -> Option<Workspace> {
         let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
-        state.by_run.contains_key(&run)
+        state
+            .by_grant
+            .get(&grant)
+            .map(|record| record.workspace.clone())
+    }
+
+    pub(super) fn is_active(&self, grant: Id) -> bool {
+        let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        state.by_grant.contains_key(&grant)
     }
 }
 
@@ -222,6 +324,7 @@ impl ScopedAuth for HostedMcpAuthority {
 struct SchemaOnlyCatalog {
     tools: Vec<Tool>,
     schemas: BTreeMap<&'static str, String>,
+    required_roles: BTreeMap<&'static str, &'static [Id]>,
 }
 
 impl SchemaOnlyCatalog {
@@ -233,7 +336,9 @@ impl SchemaOnlyCatalog {
         );
         let mut tools = Vec::new();
         let mut schemas = BTreeMap::new();
+        let mut required_roles = BTreeMap::new();
         for faculty in catalog.registrations() {
+            let roles = faculty.required_roles();
             for tool in faculty.tools() {
                 tools.push(Tool {
                     name: tool.name,
@@ -241,9 +346,18 @@ impl SchemaOnlyCatalog {
                     input_schema: tool.input_schema,
                 });
                 schemas.insert(tool.name, faculty.input_schema(tool).to_owned());
+                required_roles.insert(tool.name, roles);
             }
         }
-        Self { tools, schemas }
+        Self {
+            tools,
+            schemas,
+            required_roles,
+        }
+    }
+
+    fn required_roles(&self, name: &str) -> &'static [Id] {
+        self.required_roles.get(name).copied().unwrap_or(&[])
     }
 }
 
@@ -369,6 +483,13 @@ impl HostedDispatch {
         Ok(())
     }
 
+    fn workspace_allows_tool(&self, workspace: &Workspace, name: &str) -> bool {
+        self.schema
+            .required_roles(name)
+            .iter()
+            .all(|role| workspace.routes.contains_key(role))
+    }
+
     fn owner_for(
         &self,
         grant: Id,
@@ -416,6 +537,13 @@ impl ScopedFaculty for HostedDispatch {
 
     fn notification_scope(&self, grant: Id) -> Option<Id> {
         self.authority.workspace_for(grant).map(|ws| ws.id)
+    }
+
+    fn tool_filter(&self, grant: Id) -> Result<Option<Box<dyn Fn(&str) -> bool + '_>>> {
+        let (workspace, _) = self.verify_grant(grant)?;
+        Ok(Some(Box::new(move |name: &str| {
+            self.workspace_allows_tool(&workspace, name)
+        })))
     }
 
     fn dynamic_tools(&self, grant: Id) -> Result<Vec<mcp::DynamicTool>> {
@@ -542,6 +670,12 @@ impl ScopedFaculty for HostedDispatch {
                 let handler = runtime.load(revision, &workspace_storage)?;
                 return handler.invoke(&scoped_host, arguments, out);
             }
+        }
+        if !self.workspace_allows_tool(&workspace, name) {
+            return Err(mcp::invalid_arguments(format!(
+                "tool {name:?} is not available in hosted workspace {:?}",
+                workspace.label
+            )));
         }
         let owner = self.owner_for(grant, &workspace, signer)?;
         let faculty = owner
