@@ -1,0 +1,16 @@
+[package]
+name = "erlkonig-knowledge-health-guest"
+description = "Knowledge Health faculty (all 6 MCP tools) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
