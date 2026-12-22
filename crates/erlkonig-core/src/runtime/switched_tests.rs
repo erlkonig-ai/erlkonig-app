@@ -1456,6 +1456,127 @@ fn switched_faculty_route_observer_tracks_keyed_foundations_and_ignores_keyed_me
     node.close().unwrap();
 }
 
+/// On a switched ML-DSA-44 node with a shared single-collection workspace
+/// (`goals`, `faculty`, and `faculty-selection` on the exact same root),
+/// `FacultyRouteObserver` stays silent on ordinary non-faculty commits, defers
+/// keyed faculty commits while detached signature blobs are not yet resident,
+/// and wakes automatically via `StoreDependencies::blobs` the moment the
+/// missing signature blob lands.
+#[test]
+fn switched_faculty_route_observer_filters_shared_root_and_defers_unhydrated_keyed_blobs() {
+    use crate::loaded_faculty::{FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, TOOL_REVISION_TAG};
+    use triblespace::core::collection::successor::keyed_private_descriptor;
+    use triblespace::core::collection::{
+        CollectionStoreExt, KeyedCommit, KeyedCommitStoreExt,
+    };
+    use triblespace::core::metadata;
+    use triblespace::core::repo::{KeyedCommitStore, SnapshotSource, StorageFlush};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (layout, _, typed) = switched_node(dir.path());
+    let pk = typed.public_key();
+    let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+
+    let shared = node
+        .pile
+        .register_collection::<blobencodings::SimpleArchive>(
+            keyed_private_descriptor("shared-project-keyed", &pk).unwrap(),
+        )
+        .unwrap();
+    let mut ws_def = crate::workspace::Workspace::new("Shared Keyed WS");
+    ws_def
+        .routes
+        .insert(faculties::schemas::compass::DEFAULT_SCOPE_ID, shared.handle());
+    ws_def.routes.insert(FACULTY_SCOPE_ID, shared.handle());
+    ws_def
+        .routes
+        .insert(FACULTY_SELECTION_SCOPE_ID, shared.handle());
+    let view0 = node.config().unwrap();
+    let ws = node.put_workspace(&view0, &ws_def).unwrap();
+    node.pile.flush().unwrap();
+
+    let changes = faculties::mcp::notifications::ToolListChanges::new();
+    let mut obs: FacultyRouteObserver<PileSnapshot> = FacultyRouteObserver::default();
+    let view = node.config().unwrap();
+    assert!(obs.refresh_routes(&view, &changes).unwrap().is_empty());
+    let snap0 = node.pile.snapshot().unwrap();
+    assert!(obs.check(&snap0, &changes).is_empty());
+
+    // 1. Ordinary non-faculty commit (e.g. a goal) on the shared root stays silent.
+    node.pile
+        .commit_keyed_fragment(
+            shared,
+            &typed,
+            entity! { metadata::name: "ordinary-goal-commit" },
+        )
+        .unwrap();
+    node.pile.flush().unwrap();
+    let snap1 = node.pile.snapshot().unwrap();
+    assert!(
+        obs.check(&snap1, &changes).is_empty(),
+        "ordinary non-faculty commit on shared root must NOT emit tools/list_changed"
+    );
+
+    // 2. Keyed faculty commit arriving BEFORE its detached signature blob is resident
+    //    must wait quietly (no premature notification), then wake automatically once
+    //    the signature blob arrives!
+    let fac_frag: Fragment = entity! {
+        metadata::tag: TOOL_REVISION_TAG,
+        crate::loaded_faculty::schema::tool_name: "synced_tool",
+        crate::loaded_faculty::schema::enabled: true,
+    };
+    let data_blob: Blob<blobencodings::SimpleArchive> = fac_frag.facts().to_blob();
+    let data_h = node.pile.put::<blobencodings::SimpleArchive, _>(data_blob).unwrap();
+    let meta_blob: Blob<blobencodings::SimpleArchive> = TribleSet::new().to_blob();
+    let meta_h = node.pile.put::<blobencodings::SimpleArchive, _>(meta_blob).unwrap();
+    let (kc, pk_blob, sig_blob) =
+        KeyedCommit::sign(&typed, shared.handle(), data_h.transmute(), meta_h).unwrap();
+    // Put public key and commit record, deliberately withholding `sig_blob`!
+    node.pile
+        .put::<triblespace::core::signing::SigningPublicKey, _>(pk_blob)
+        .unwrap();
+    node.pile.insert_keyed_commit(&kc).unwrap();
+    node.pile.flush().unwrap();
+    let snap2 = node.pile.snapshot().unwrap();
+    assert!(
+        obs.check(&snap2, &changes).is_empty(),
+        "keyed faculty commit with unresident signature blob must wait before notifying"
+    );
+
+    // Unrelated commit while `sig_blob` is still missing must remain silent too.
+    node.pile
+        .commit_keyed_fragment(
+            shared,
+            &typed,
+            entity! { metadata::name: "another-ordinary-commit" },
+        )
+        .unwrap();
+    node.pile.flush().unwrap();
+    let snap3 = node.pile.snapshot().unwrap();
+    assert!(
+        obs.check(&snap3, &changes).is_empty(),
+        "unrelated commit while faculty signature is still pending must remain silent"
+    );
+
+    // Now the detached signature blob lands -> observer wakes immediately via `deps.blobs`!
+    node.pile
+        .put::<triblespace::core::signing::SigningSignature, _>(sig_blob)
+        .unwrap();
+    node.pile.flush().unwrap();
+    let snap4 = node.pile.snapshot().unwrap();
+    assert_eq!(
+        obs.check(&snap4, &changes),
+        vec![ws],
+        "observer must wake strictly once the withheld faculty signature blob lands"
+    );
+    assert!(
+        obs.check(&snap4, &changes).is_empty(),
+        "subsequent check with no new changes must stay quiet"
+    );
+
+    node.close().unwrap();
+}
+
 #[test]
 fn single_collection_workspace_reopens_with_one_keyed_selection() {
     use crate::node_schema as attrs;

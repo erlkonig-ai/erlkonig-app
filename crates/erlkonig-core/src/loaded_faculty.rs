@@ -112,6 +112,39 @@ pub mod schema {
     }
 }
 
+/// Whether a committed fact fragment contains any loaded-faculty revision or
+/// selection observation. Used by `FacultyRouteObserver` to keep shared
+/// single-collection workspaces quiet on unrelated domain commits (e.g. Goals,
+/// Relations, Knowledge) without maintaining a shadow tool catalog.
+pub(crate) fn is_faculty_fragment(facts: &TribleSet) -> bool {
+    if exists!(pattern!(facts, [{ _?e @ metadata::tag: TOOL_REVISION_TAG }]))
+        || exists!(pattern!(facts, [{ _?e @ metadata::tag: TOOL_SELECTION_TAG }]))
+    {
+        return true;
+    }
+    let faculty_attrs: [Id; 18] = [
+        schema::tool_name.id(),
+        schema::description.id(),
+        schema::input_schema.id(),
+        schema::required_role.id(),
+        schema::optional_role.id(),
+        schema::write_role.id(),
+        schema::entry_symbol.id(),
+        schema::source_blob.id(),
+        schema::source_bundle_blob.id(),
+        schema::source_module_blob.id(),
+        schema::source_digest.id(),
+        schema::artifact_target.id(),
+        schema::artifact_toolchain.id(),
+        schema::artifact_blob.id(),
+        schema::build_input_digest.id(),
+        schema::artifact_digest.id(),
+        schema::selects_revision.id(),
+        schema::enabled.id(),
+    ];
+    facts.iter().any(|t| faculty_attrs.contains(t.a()))
+}
+
 /// Content-addressed blob handle (BLAKE3 digest).
 pub type BlobDigest = [u8; 32];
 

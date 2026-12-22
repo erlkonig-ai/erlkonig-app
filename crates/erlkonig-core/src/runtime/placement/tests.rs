@@ -1375,3 +1375,835 @@ fn hosted_placement_mounts_extra_project_workspace_and_isolates_tools_live() -> 
     runtime.finish()?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn hosted_placement_hotswaps_rust_goals_guest_live_on_shared_project_grant_with_persona_binding()
+-> Result<()> {
+    use crate::loaded_faculty::{FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID};
+    use crate::rust_faculty::{RustDepKit, RustToolchain};
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _tc = RustToolchain::discover()
+        .context("Rust toolchain must be installed for live Rust guest hot-swap test")?;
+
+    let directory = tempfile::tempdir()?;
+    let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let mut fixture = Scratch::configure_switched(
+        layout,
+        signer,
+        policy,
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+
+    // Configure primary ("private") with dedicated collections (distinct from the
+    // single-collection project workspace) and create "work/management" as a single-
+    // collection project workspace routing compass, relations, faculty, and
+    // faculty-selection to the exact same shared root.
+    let (project_id, shared_root) = {
+        let mut node = fixture.node()?;
+        let keys = [fixture.typed_key()?];
+        let goals = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(successor_descriptor(
+                "private-goals",
+                &keys,
+            )?)?;
+        let memory = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(successor_descriptor(
+                "private-memory",
+                &keys,
+            )?)?;
+        let fac = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(successor_descriptor(
+                "private-faculty",
+                &keys,
+            )?)?;
+        let fac_sel = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(successor_descriptor(
+                "private-faculty-selection",
+                &keys,
+            )?)?;
+        let view = node.config()?;
+        let mut primary = view
+            .workspace(fixture.provision.workspace)?
+            .context("missing primary workspace")?;
+        primary
+            .routes
+            .insert(faculties::schemas::compass::DEFAULT_SCOPE_ID, goals.handle());
+        primary
+            .routes
+            .insert(faculties::schemas::memory::DEFAULT_SCOPE_ID, memory.handle());
+        primary.routes.insert(FACULTY_SCOPE_ID, fac.handle());
+        primary
+            .routes
+            .insert(FACULTY_SELECTION_SCOPE_ID, fac_sel.handle());
+        let new_primary_id = node.put_workspace(&view, &primary)?;
+        fixture.provision.workspace = new_primary_id;
+
+        let view = node.config()?;
+        let proj_id0 = node.create_project(&view, "work/management", None)?;
+        let view = node.config()?;
+        let mut proj = view.workspace(proj_id0)?.context("missing project workspace")?;
+        let goals_root = *proj
+            .routes
+            .get(&faculties::schemas::compass::DEFAULT_SCOPE_ID)
+            .context("project missing compass route")?;
+        // Explicitly route `faculty` (67F69E3D) and `faculty-selection` (7E9DF8B8)
+        // to the exact same single shared root as Goals and Relations (non-vacuous
+        // shared-root wire check).
+        proj.routes.insert(FACULTY_SCOPE_ID, goals_root);
+        proj.routes.insert(FACULTY_SELECTION_SCOPE_ID, goals_root);
+        let proj_id = node.put_workspace(&view, &proj)?;
+        let view = node.config()?;
+        let proj = view.workspace(proj_id)?.context("missing updated project workspace")?;
+        let rel_root = *proj
+            .routes
+            .get(&relations::DEFAULT_SCOPE_ID)
+            .context("project missing relations route")?;
+        let fac_root = *proj
+            .routes
+            .get(&FACULTY_SCOPE_ID)
+            .context("project missing faculty route 67F69E3D")?;
+        let sel_root = *proj
+            .routes
+            .get(&FACULTY_SELECTION_SCOPE_ID)
+            .context("project missing faculty-selection route 7E9DF8B8")?;
+        assert_eq!(goals_root, rel_root, "single-collection project must share goals+relations");
+        assert_eq!(goals_root, fac_root, "single-collection project must share goals+faculty");
+        assert_eq!(
+            goals_root, sel_root,
+            "single-collection project must share goals+faculty-selection"
+        );
+        assert_ne!(goals.handle(), goals_root, "primary and project must use distinct roots");
+        node.close()?;
+        (proj_id, goals_root)
+    };
+
+    let release_file = directory.path().join("release-zooid");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "drop\n");
+        }
+    }
+    let fake_claude = directory.path().join("fake-claude");
+    std::fs::write(
+        &fake_claude,
+        format!(
+            "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\"}}\\n'\n",
+            release_file.display()
+        ),
+    )?;
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755))?;
+    let fake_zooid = directory.path().join("fake-zooid");
+    std::fs::write(&fake_zooid, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&fake_zooid, std::fs::Permissions::from_mode(0o755))?;
+    fixture.provision.provider = Provider::Claude;
+    fixture.provision.launch.claude = fake_claude;
+    fixture.provision.launch.spawn = fake_zooid.display().to_string();
+    fixture.provision.launch.claude_projects = Some(directory.path().join("claude-projects"));
+    fixture.provision.extra_mcp_workspaces = vec![project_id];
+
+    let name = "multi-ws-zooid";
+    {
+        let spawn = fixture.fixture_spawn()?;
+        publish(&spawn, name, PlaceWish::Here)?;
+        spawn.storage().close()?;
+    }
+    let other_id = *genid();
+    let other_hex = format!("{other_id:x}");
+
+    let mut runtime = fixture.start()?;
+    // Declared AFTER `runtime` so on panic unwind it releases `fake-claude` BEFORE `runtime` drops.
+    let _release_guard = ReleaseOnDrop(release_file.clone());
+
+    // Register the host-owned RustDepKit for `guests/goals`.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let guests_dir = manifest_dir.join("../../guests");
+    let kit_target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+        .map_or_else(|| guests_dir.join("target"), PathBuf::from);
+    let kit = RustDepKit::from_cargo_build(
+        &guests_dir,
+        "erlkonig-goals-guest",
+        &["anybytes", "anyhow", "erlkonig_guest", "triblespace"],
+        &kit_target,
+    )
+    .context("build pinned erlkonig-guest RustDepKit")?;
+    runtime.register_rust_dep_kit("erlkonig-guest", kit)?;
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mcp_url = loop {
+        let status = runtime.status();
+        if let Some(url) = status.mcp_url {
+            break url;
+        }
+        assert!(Instant::now() < deadline, "runtime MCP URL timed out: {status:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let started = wait_for_start(&runtime);
+    assert_eq!(started.name, name);
+    let run = Id::from_hex(&started.run).context("parse run id")?;
+    let primary_hex = format!("{:X}", fixture.provision.workspace);
+
+    let cred_dir = fixture.layout.dir.join("hosted-mcp");
+    let primary_cred = cred_dir.join(format!("{name}-{run:x}.mcp-token"));
+    let work_cred = cred_dir.join(format!("{name}-{run:x}-work-management.mcp-token"));
+    assert!(primary_cred.exists());
+    assert!(work_cred.exists());
+
+    // Prepare operator HTTP session (unbound node bearer) to trust `shared_root`,
+    // seed active Relations persons in `work/management`, and hot-swap guests.
+    let node_token = std::fs::read_to_string(fixture.layout.dir.join("mcp.token"))?;
+    let op_client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let op_init = op_client
+        .post(&mcp_url)
+        .bearer_auth(&node_token)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "op-client", "version": "0.1"}
+            }
+        }))
+        .send()?;
+    assert_eq!(op_init.status().as_u16(), 200);
+    let op_sess = op_init
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .context("missing op mcp-session-id")?
+        .to_owned();
+    let _ = op_init.text()?;
+    let op_inited = op_client
+        .post(&mcp_url)
+        .bearer_auth(&node_token)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("mcp-session-id", &op_sess)
+        .header("MCP-Protocol-Version", "2025-06-18")
+        .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .send()?;
+    assert_eq!(op_inited.status().as_u16(), 202);
+
+    let op_call = |id: u64, tool: &str, args: Value| -> Result<Value> {
+        let resp = op_client
+            .post(&mcp_url)
+            .bearer_auth(&node_token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("mcp-session-id", &op_sess)
+            .header("MCP-Protocol-Version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": args}
+            }))
+            .send()?;
+        let status = resp.status().as_u16();
+        let body = resp.text()?;
+        ensure!(status == 200, "op {tool} HTTP {status}: {body}");
+        let parsed: Value = serde_json::from_str(&body)?;
+        ensure!(
+            parsed["result"]["isError"] == Value::Bool(false),
+            "op {tool} returned error: {parsed}"
+        );
+        Ok(parsed)
+    };
+    let op_text = |v: &Value| -> String {
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    let proj_hex = format!("{project_id:X}");
+    let shared_root_str = format!("blake3:{}", hex::encode(shared_root.raw));
+    let inspect0: Value = serde_json::from_str(&op_text(&op_call(2, "config_inspect", json!({}))?))?;
+    op_call(
+        3,
+        "config_set_trusted_faculty_collection",
+        json!({
+            "observation": inspect0["observation"],
+            "root": shared_root_str,
+            "trusted": true
+        }),
+    )?;
+
+    // Read the exact launched persona ID from the live started run on `primary`.
+    let zooid_text = op_text(&op_call(
+        4,
+        "zooid_show",
+        json!({"workspace": primary_hex, "name": name}),
+    )?);
+    let bound_hex = zooid_text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("persona: "))
+        .context(format!("missing persona line in zooid_show: {zooid_text}"))?
+        .trim()
+        .to_lowercase();
+    assert_eq!(bound_hex.len(), 32, "expected 32-hex persona id: {bound_hex}");
+
+    // Seed bound persona (`multi-ws-zooid` with alias `mws`) and another persona (`other-zooid`)
+    // in `work/management`'s shared collection so caller persona binding exercises Relations resolution.
+    op_call(
+        5,
+        "relations_add",
+        json!({
+            "workspace": proj_hex,
+            "id": bound_hex,
+            "label": name,
+            "profile": { "aliases": ["mws"] }
+        }),
+    )?;
+    op_call(
+        6,
+        "relations_add",
+        json!({
+            "workspace": proj_hex,
+            "id": other_hex,
+            "label": "other-zooid"
+        }),
+    )?;
+
+    // Prepare Rust `guests/goals` v1 (observable markers on BOTH `goals_list` and `goals_add`)
+    // and v2 (`[rust-work-v2]` marker on `goals_list`).
+    let raw_lib = std::fs::read_to_string(guests_dir.join("goals/src/lib.rs"))?;
+    let base_lib = raw_lib
+        .replace(
+            "#[path = \"../../../../faculties/src/schemas/compass.rs\"]\n",
+            "",
+        )
+        .replace(
+            "#[path = \"../../../../faculties/src/goals/read.rs\"]\n",
+            "",
+        );
+    assert_ne!(base_lib, raw_lib);
+    let compass_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/schemas/compass.rs"))?;
+    let read_src =
+        std::fs::read_to_string(manifest_dir.join("../../../faculties/src/goals/read.rs"))?;
+
+    let lib_v1 = base_lib
+        .replace(
+            "Ok(board.text)",
+            "Ok(format!(\"[rust-work-v1]\\n{}\", board.text))",
+        )
+        .replace(
+            "writeln!(out, \"Added goal {goal_id:x}\")",
+            "writeln!(out, \"[rust-add-v1] Added goal {goal_id:x}\")",
+        );
+    assert_ne!(lib_v1, base_lib);
+    let lib_v2 = lib_v1.replace("[rust-work-v1]", "[rust-work-v2]");
+    assert_ne!(lib_v2, lib_v1);
+
+    let goals_list_schema = r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"statuses":{"type":"array","items":{"type":"string"},"default":[]},"tags":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#;
+    let goals_add_schema = r#"{"type":"object","properties":{"title":{"type":"string","minLength":1},"status":{"type":"string","default":"todo"},"parent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
+
+    // Open BOTH live stdio bridges simultaneously for the SAME run (`bridge_priv` + `bridge_work`).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (mut priv_in, b_priv_in) = tokio::io::duplex(64 * 1024);
+        let (b_priv_out, priv_out) = tokio::io::duplex(64 * 1024);
+        let (mut work_in, b_work_in) = tokio::io::duplex(64 * 1024);
+        let (b_work_out, work_out) = tokio::io::duplex(64 * 1024);
+
+        let url_p = mcp_url.clone();
+        let cred_p = primary_cred.clone();
+        let bridge_priv = tokio::spawn(async move {
+            crate::transport::forward_with_credential(&cred_p, &url_p, b_priv_in, b_priv_out).await
+        });
+        let url_w = mcp_url.clone();
+        let cred_w = work_cred.clone();
+        let bridge_work = tokio::spawn(async move {
+            crate::transport::forward_with_credential(&cred_w, &url_w, b_work_in, b_work_out).await
+        });
+
+        let mut lines_priv = BufReader::new(priv_out).lines();
+        let mut lines_work = BufReader::new(work_out).lines();
+
+        let init_frames = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"live-hotswap-bridge","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+"#;
+        priv_in.write_all(init_frames).await.unwrap();
+        work_in.write_all(init_frames).await.unwrap();
+
+        for (label, reader) in [
+            ("bridge_priv", &mut lines_priv),
+            ("bridge_work", &mut lines_work),
+        ] {
+            let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                v["result"]["capabilities"]["tools"]["listChanged"],
+                Value::Bool(true),
+                "{label} must advertise tools.listChanged=true: {v}"
+            );
+        }
+
+        // Give both companion GET SSE notification streams a moment to register.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        // Baseline: both open connections run built-in hosted `goals_list`.
+        let req_list = |id: u64| {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"goals_list\",\"arguments\":{{}}}}}}\n"
+            )
+        };
+        priv_in.write_all(req_list(2).as_bytes()).await.unwrap();
+        work_in.write_all(req_list(2).as_bytes()).await.unwrap();
+        let priv_base = tokio::time::timeout(Duration::from_secs(5), lines_priv.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let work_base = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!priv_base.contains("[rust-work-v1]"), "{priv_base}");
+        assert!(!work_base.contains("[rust-work-v1]"), "{work_base}");
+
+        let op_call_async = {
+            let url = mcp_url.clone();
+            let tok = node_token.clone();
+            let sess = op_sess.clone();
+            move |id: u64, tool: &'static str, args: Value| {
+                let url = url.clone();
+                let tok = tok.clone();
+                let sess = sess.clone();
+                tokio::task::spawn_blocking(move || {
+                    let c = reqwest::blocking::Client::builder()
+                        .timeout(Duration::from_secs(120))
+                        .build()
+                        .unwrap();
+                    let resp = c
+                        .post(&url)
+                        .bearer_auth(&tok)
+                        .header("Accept", "application/json, text/event-stream")
+                        .header("Content-Type", "application/json")
+                        .header("mcp-session-id", &sess)
+                        .header("MCP-Protocol-Version", "2025-06-18")
+                        .json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "tools/call",
+                            "params": {"name": tool, "arguments": args}
+                        }))
+                        .send()
+                        .unwrap();
+                    let st = resp.status().as_u16();
+                    let body = resp.text().unwrap();
+                    assert_eq!(st, 200, "op {tool} HTTP {st}: {body}");
+                    let parsed: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(
+                        parsed["result"]["isError"],
+                        Value::Bool(false),
+                        "op {tool} error: {parsed}"
+                    );
+                    serde_json::from_str::<Value>(
+                        parsed["result"]["content"][0]["text"].as_str().unwrap(),
+                    )
+                    .unwrap()
+                })
+            }
+        };
+
+        // 1. Compile & publish Rust `goals_list` + `goals_add` v1 onto `work/management` ONLY,
+        //    then pin `goals_add` with explicit write consent (`allowed_write_roles: ["compass"]`).
+        let pub_v1 = op_call_async(
+            10,
+            "faculty_compile_publish",
+            json!({
+                "workspace": proj_hex,
+                "language": "rust",
+                "kit": "erlkonig-guest",
+                "crate_root": "lib.rs",
+                "files": [
+                    {"path": "lib.rs", "source": lib_v1},
+                    {"path": "compass.rs", "source": compass_src},
+                    {"path": "read.rs", "source": read_src}
+                ],
+                "activate": true,
+                "tools": [
+                    {
+                        "name": "goals_list",
+                        "description": "Rust goals_list v1",
+                        "input_schema": goals_list_schema,
+                        "entry_symbol": "erlkonig_goals_list",
+                        "required_roles": ["compass"]
+                    },
+                    {
+                        "name": "goals_add",
+                        "description": "Rust goals_add v1",
+                        "input_schema": goals_add_schema,
+                        "entry_symbol": "erlkonig_goals_add",
+                        "required_roles": ["compass"],
+                        "optional_roles": ["relations"],
+                        "write_roles": ["compass"]
+                    }
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        let rev_list_v1 = pub_v1["published"][0]["revision"].as_str().unwrap().to_owned();
+        let rev_add_v1 = pub_v1["published"][1]["revision"].as_str().unwrap().to_owned();
+
+        op_call_async(
+            11,
+            "faculty_select",
+            json!({
+                "workspace": proj_hex,
+                "tool": "goals_add",
+                "active": true,
+                "revision": rev_add_v1,
+                "allowed_optional_roles": ["relations"],
+                "allowed_write_roles": ["compass"]
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Bridge work MUST receive a live `notifications/tools/list_changed` on its open stream.
+        let notif_w1 = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .expect("work bridge must receive list_changed on v1 activation")
+            .unwrap()
+            .unwrap();
+        let notif_w1_json: Value = serde_json::from_str(&notif_w1).unwrap();
+        assert_eq!(
+            notif_w1_json["method"], "notifications/tools/list_changed",
+            "{notif_w1}"
+        );
+
+        // Drain any coalesced follow-up notification from the 200ms controller tick
+        // before running the unrelated-write control.
+        while let Ok(Ok(Some(extra))) =
+            tokio::time::timeout(Duration::from_millis(350), lines_work.next_line()).await
+        {
+            let v: Value = serde_json::from_str(&extra).unwrap();
+            assert_eq!(v["method"], "notifications/tools/list_changed", "{extra}");
+        }
+
+        // Primary bridge MUST stay completely silent and STILL run built-in hosted `goals_list`.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), lines_priv.next_line())
+                .await
+                .is_err(),
+            "primary bridge must NOT receive work/management list_changed notifications"
+        );
+        priv_in.write_all(req_list(3).as_bytes()).await.unwrap();
+        let priv_after_v1 = tokio::time::timeout(Duration::from_secs(5), lines_priv.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            !priv_after_v1.contains("[rust-work-v1]"),
+            "primary grant must remain on built-in hosted goals_list: {priv_after_v1}"
+        );
+
+        // Same open `work` bridge calls `goals_list` (no reconnect!) and runs Rust v1!
+        work_in.write_all(req_list(3).as_bytes()).await.unwrap();
+        let work_v1 = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            work_v1.contains("[rust-work-v1]"),
+            "same open work grant must serve hot-swapped Rust goals_list v1: {work_v1}"
+        );
+
+        // 2. Launched persona binding MUST hold on writes through the loaded Rust `goals_add` guest!
+        let spoof_label = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "goals_add",
+                "arguments": {"title": "Spoofed by label", "persona": "other-zooid"}
+            }
+        });
+        work_in
+            .write_all(format!("{spoof_label}\n").as_bytes())
+            .await
+            .unwrap();
+        let spoof_label_resp = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            spoof_label_resp.contains("-32602") && spoof_label_resp.contains("refusing cross-persona"),
+            "loaded Rust goals_add must refuse cross-persona label write: {spoof_label_resp}"
+        );
+
+        let spoof_hex = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "goals_add",
+                "arguments": {"title": "Spoofed by hex", "persona": other_hex}
+            }
+        });
+        work_in
+            .write_all(format!("{spoof_hex}\n").as_bytes())
+            .await
+            .unwrap();
+        let spoof_hex_resp = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            spoof_hex_resp.contains("-32602") && spoof_hex_resp.contains("cannot act as"),
+            "loaded Rust goals_add must refuse cross-persona hex write: {spoof_hex_resp}"
+        );
+
+        // Writing via own alias ("mws") succeeds through the loaded Rust `goals_add` guest
+        // and records attribution for `spawned_persona` + resolves `@other-zooid` in the shared root.
+        let own_add = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "goals_add",
+                "arguments": {
+                    "title": "Bound guest goal for @other-zooid",
+                    "persona": "mws"
+                }
+            }
+        });
+        work_in
+            .write_all(format!("{own_add}\n").as_bytes())
+            .await
+            .unwrap();
+        let own_add_resp = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            own_add_resp.contains("[rust-add-v1] Added goal "),
+            "own persona alias write must run through loaded Rust goals_add guest: {own_add_resp}"
+        );
+        let added_text: Value = serde_json::from_str(&own_add_resp).unwrap();
+        let added_goal_id = added_text["result"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["text"].as_str())
+            .flat_map(|text| text.lines())
+            .find_map(|line| line.trim().strip_prefix("[rust-add-v1] Added goal "))
+            .unwrap_or_else(|| panic!("expected added goal id prefix in: {own_add_resp}"))
+            .trim()
+            .to_owned();
+
+        // 3. WIRE CHECK (`runtime.rs:1283-1360`): after draining v1's real notification,
+        //    does an ordinary same-root `goals_add` write on a configured shared root emit
+        //    a spurious `notifications/tools/list_changed` on the wire across >3 controller ticks?
+        let spurious_check =
+            tokio::time::timeout(Duration::from_millis(700), lines_work.next_line()).await;
+        assert!(
+            spurious_check.is_err(),
+            "SPURIOUS WIRE NOTIFICATION OBSERVED after ordinary same-root goals_add write: {:?}",
+            spurious_check
+        );
+
+        // Verify the goal exists ONLY in work/management (not private) and carries bound_hex attribution.
+        let show_req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "goals_show", "arguments": {"id": added_goal_id}}
+        });
+        work_in
+            .write_all(format!("{show_req}\n").as_bytes())
+            .await
+            .unwrap();
+        let show_resp = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            show_resp.contains(&bound_hex) && show_resp.contains("Bound guest goal for @other-zooid"),
+            "guest-added goal must persist bound persona attribution {bound_hex}: {show_resp}"
+        );
+
+        work_in.write_all(req_list(8).as_bytes()).await.unwrap();
+        let work_list_after_add =
+            tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert!(
+            work_list_after_add.contains("[rust-work-v1]")
+                && work_list_after_add.contains("Bound guest goal for @other-zooid")
+                && !work_list_after_add.contains("Spoofed by"),
+            "{work_list_after_add}"
+        );
+
+        priv_in.write_all(req_list(4).as_bytes()).await.unwrap();
+        let priv_list_after_add =
+            tokio::time::timeout(Duration::from_secs(5), lines_priv.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert!(
+            !priv_list_after_add.contains("Bound guest goal"),
+            "project guest write must not leak into private workspace: {priv_list_after_add}"
+        );
+
+        // 4. Hot-swap `goals_list` to v2 on the SAME open `bridge_work`, verify notification + v2 output,
+        //    then roll back to v1 via `faculty_select` without reconnecting.
+        op_call_async(
+            12,
+            "faculty_compile_publish",
+            json!({
+                "workspace": proj_hex,
+                "language": "rust",
+                "kit": "erlkonig-guest",
+                "crate_root": "lib.rs",
+                "files": [
+                    {"path": "lib.rs", "source": lib_v2},
+                    {"path": "compass.rs", "source": compass_src},
+                    {"path": "read.rs", "source": read_src}
+                ],
+                "activate": true,
+                "tools": [{
+                    "name": "goals_list",
+                    "description": "Rust goals_list v2",
+                    "input_schema": goals_list_schema,
+                    "entry_symbol": "erlkonig_goals_list",
+                    "required_roles": ["compass"]
+                }]
+            }),
+        )
+        .await
+        .unwrap();
+
+        let notif_w2 = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .expect("work bridge must receive list_changed on v2 hot-swap")
+            .unwrap()
+            .unwrap();
+        assert!(
+            notif_w2.contains("notifications/tools/list_changed"),
+            "{notif_w2}"
+        );
+        while tokio::time::timeout(Duration::from_millis(350), lines_work.next_line())
+            .await
+            .is_ok()
+        {}
+
+        work_in.write_all(req_list(9).as_bytes()).await.unwrap();
+        let work_v2 = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            work_v2.contains("[rust-work-v2]")
+                && work_v2.contains("Bound guest goal for @other-zooid"),
+            "same open work grant must serve v2 immediately: {work_v2}"
+        );
+
+        // Roll back to v1 via faculty_select.
+        op_call_async(
+            13,
+            "faculty_select",
+            json!({
+                "workspace": proj_hex,
+                "tool": "goals_list",
+                "active": true,
+                "revision": rev_list_v1
+            }),
+        )
+        .await
+        .unwrap();
+
+        let notif_w3 = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .expect("work bridge must receive list_changed on rollback to v1")
+            .unwrap()
+            .unwrap();
+        assert!(
+            notif_w3.contains("notifications/tools/list_changed"),
+            "{notif_w3}"
+        );
+        while tokio::time::timeout(Duration::from_millis(350), lines_work.next_line())
+            .await
+            .is_ok()
+        {}
+
+        work_in.write_all(req_list(10).as_bytes()).await.unwrap();
+        let work_rb = tokio::time::timeout(Duration::from_secs(5), lines_work.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            work_rb.contains("[rust-work-v1]")
+                && work_rb.contains("Bound guest goal for @other-zooid"),
+            "same open work grant must roll back to v1 cleanly: {work_rb}"
+        );
+
+        // Primary bridge stayed completely silent and unchanged throughout v1, v2, and rollback!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), lines_priv.next_line())
+                .await
+                .is_err(),
+            "primary bridge must stay completely isolated across all work guest changes"
+        );
+
+        drop(priv_in);
+        drop(work_in);
+        let _ = tokio::time::timeout(Duration::from_secs(5), bridge_priv).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), bridge_work).await;
+    });
+
+    // Release the zooid; once it exits, BOTH credentials unlink cleanly.
+    std::fs::write(&release_file, "go\n")?;
+    let exit_deadline = Instant::now() + Duration::from_secs(30);
+    while primary_cred.exists() || work_cred.exists() {
+        assert!(
+            Instant::now() < exit_deadline,
+            "credentials still present after zooid exit"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    runtime.finish()?;
+    Ok(())
+}

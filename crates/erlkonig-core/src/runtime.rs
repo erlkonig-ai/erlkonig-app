@@ -1251,16 +1251,56 @@ fn join_task(task: Task, status: &Arc<Mutex<Status>>, node: &SharedNode) -> bool
 /// `FACULTY_SELECTION_SCOPE_ID` foundation sets (`b246c8b1`).
 ///
 /// Uses TribleSpace's native `StoreDependencies` + `CollectionRecordSelector::Foundations`
-/// PATCH diffing (zero blob reads, zero shadow catalog, ignores maintenance
-/// `MERGE`/`ATTACH` churn) so remote-synced or external faculty commits wake
-/// live `notifications/tools/list_changed` streams strictly for the affected
+/// PATCH diffing (zero shadow catalog, ignores maintenance `MERGE`/`ATTACH` churn)
+/// so remote-synced or external faculty commits wake live
+/// `notifications/tools/list_changed` streams strictly for the affected
 /// workspace(s).
+///
+/// Dedicated faculty/selection roots notify directly from `Foundations` with
+/// zero blob reads. When a workspace shares a single collection root across
+/// faculty and non-faculty roles (`d2078513`), only the newly arrived
+/// foundation delta is inspected against `loaded_faculty::is_faculty_fragment`
+/// so ordinary domain writes (e.g. `goals_add`, `relations_add`) stay quiet on
+/// the wire; commits whose data or detached keyed signature blobs have not yet
+/// synced are tracked via `StoreDependencies::blobs` and re-evaluated
+/// automatically when those exact blobs land.
+struct WatchedFacultyWorkspace {
+    /// Watched faculty/selection roots mapped to `is_shared` (whether any
+    /// non-faculty role in the same workspace also routes to that root).
+    roots: std::collections::BTreeMap<CollectionHandle, bool>,
+    /// Combined `Foundations(root)` selectors plus exact unresident blobs for
+    /// any pending shared-root commits awaiting sync hydration.
+    deps: triblespace::core::repo::StoreDependencies,
+    /// Shared-root commits awaiting blob arrival: `(data_handle, missing_blobs)`.
+    pending_shared_commits: Vec<(
+        triblespace::core::collection::CollectionData,
+        Vec<triblespace::core::collection::CollectionData>,
+    )>,
+}
+
+impl WatchedFacultyWorkspace {
+    fn new(roots: std::collections::BTreeMap<CollectionHandle, bool>) -> Self {
+        use triblespace::core::collection::CollectionRecordSelector;
+        use triblespace::core::repo::StoreDependencies;
+        let mut deps = StoreDependencies::default();
+        for &root in roots.keys() {
+            deps.records
+                .insert(CollectionRecordSelector::Foundations(root));
+        }
+        Self {
+            roots,
+            deps,
+            pending_shared_commits: Vec::new(),
+        }
+    }
+}
+
 pub(crate) struct FacultyRouteObserver<R> {
     previous: Option<R>,
     /// `None` before the first `refresh_routes` call (startup baseline).
     /// `Some(map)` once initialized; empty means initialized with zero watched
     /// workspaces, independent of `previous` or GUI viewer presence.
-    watched: Option<std::collections::BTreeMap<Id, triblespace::core::repo::StoreDependencies>>,
+    watched: Option<std::collections::BTreeMap<Id, WatchedFacultyWorkspace>>,
 }
 
 impl<R> Default for FacultyRouteObserver<R> {
@@ -1280,7 +1320,9 @@ impl<R> FacultyRouteObserver<R> {
     }
 }
 
-impl<R: triblespace::core::repo::StoreRead + Clone> FacultyRouteObserver<R> {
+impl<R: triblespace::core::repo::StoreRead + triblespace::core::repo::KeyedCommitRead + Clone>
+    FacultyRouteObserver<R>
+{
     /// Update watched workspace faculty routes from `view`. After the initial
     /// baseline call, notifies any workspace whose faculty or faculty-selection
     /// route mapping was added, changed, or removed — identically on headless
@@ -1290,44 +1332,54 @@ impl<R: triblespace::core::repo::StoreRead + Clone> FacultyRouteObserver<R> {
         view: &ConfigView,
         changes: &faculties::mcp::notifications::ToolListChanges,
     ) -> Result<Vec<Id>> {
-        use triblespace::core::collection::CollectionRecordSelector;
-        use triblespace::core::repo::StoreDependencies;
-        let mut next: std::collections::BTreeMap<Id, StoreDependencies> =
+        let mut next: std::collections::BTreeMap<Id, WatchedFacultyWorkspace> =
             std::collections::BTreeMap::new();
+        let prev_watched = self.watched.take();
+        let mut prev_map = prev_watched;
+        let had_baseline = prev_map.is_some();
+
+        let mut notified = Vec::new();
         for ws_id in view.workspace_ids()? {
             let Ok(Some(ws)) = view.workspace(ws_id) else {
                 continue;
             };
-            let mut deps = StoreDependencies::default();
+            let mut roots = std::collections::BTreeMap::new();
             for scope in [
                 crate::loaded_faculty::FACULTY_SCOPE_ID,
                 crate::loaded_faculty::FACULTY_SELECTION_SCOPE_ID,
             ] {
                 if let Some(&root) = ws.routes.get(&scope) {
-                    deps.records
-                        .insert(CollectionRecordSelector::Foundations(root));
+                    let is_shared = ws.routes.iter().any(|(&other_scope, &other_root)| {
+                        other_root == root
+                            && other_scope != crate::loaded_faculty::FACULTY_SCOPE_ID
+                            && other_scope != crate::loaded_faculty::FACULTY_SELECTION_SCOPE_ID
+                    });
+                    roots.insert(root, is_shared);
                 }
             }
-            if !deps.records.is_empty() {
-                next.insert(ws_id, deps);
+            if roots.is_empty() {
+                continue;
+            }
+            if let Some(prev_entry) = prev_map.as_mut().and_then(|m| m.remove(&ws_id)) {
+                if prev_entry.roots == roots {
+                    next.insert(ws_id, prev_entry);
+                } else {
+                    changes.notify_scope(ws_id);
+                    notified.push(ws_id);
+                    next.insert(ws_id, WatchedFacultyWorkspace::new(roots));
+                }
+            } else {
+                if had_baseline {
+                    changes.notify_scope(ws_id);
+                    notified.push(ws_id);
+                }
+                next.insert(ws_id, WatchedFacultyWorkspace::new(roots));
             }
         }
-        let mut notified = Vec::new();
-        if let Some(prev_watched) = &self.watched {
-            for (&ws_id, deps) in &next {
-                let changed = prev_watched
-                    .get(&ws_id)
-                    .is_none_or(|prev| prev.records != deps.records);
-                if changed {
-                    changes.notify_scope(ws_id);
-                    notified.push(ws_id);
-                }
-            }
-            for &ws_id in prev_watched.keys() {
-                if !next.contains_key(&ws_id) {
-                    changes.notify_scope(ws_id);
-                    notified.push(ws_id);
-                }
+        if let Some(removed) = prev_map {
+            for ws_id in removed.into_keys() {
+                changes.notify_scope(ws_id);
+                notified.push(ws_id);
             }
         }
         self.watched = Some(next);
@@ -1346,10 +1398,134 @@ impl<R: triblespace::core::repo::StoreRead + Clone> FacultyRouteObserver<R> {
         snapshot: &R,
         changes: &faculties::mcp::notifications::ToolListChanges,
     ) -> Vec<Id> {
+        use std::collections::BTreeSet;
+        use triblespace::core::collection::{
+            CollectionData, CollectionRecord, CollectionRecordSelector,
+        };
+        use triblespace::core::repo::{StoreChanges, StoreDependencies};
+
         let mut notified = Vec::new();
-        if let (Some(prev), Some(watched)) = (&self.previous, &self.watched) {
-            for (&ws_id, deps) in watched {
-                if snapshot.changes_for(prev, deps) != StoreChanges::NONE {
+        if let (Some(prev), Some(watched)) = (&self.previous, &mut self.watched) {
+            for (&ws_id, entry) in watched.iter_mut() {
+                let delta = snapshot.changes_for(prev, &entry.deps);
+                if delta == StoreChanges::NONE {
+                    continue;
+                }
+
+                let mut should_notify = false;
+                let mut candidates: Vec<(CollectionData, Vec<CollectionData>)> = Vec::new();
+
+                if delta.contains(StoreChanges::COLLECTION_RECORDS) {
+                    for (&root, &is_shared) in &entry.roots {
+                        let mut one = StoreDependencies::default();
+                        one.records
+                            .insert(CollectionRecordSelector::Foundations(root));
+                        if snapshot.changes_for(prev, &one) == StoreChanges::NONE {
+                            continue;
+                        }
+                        if !is_shared {
+                            should_notify = true;
+                            continue;
+                        }
+
+                        // Shared root: collect only newly arrived foundation commits.
+                        let selector = [CollectionRecordSelector::Foundations(root)].into();
+                        match (
+                            prev.select_records(&selector),
+                            snapshot.select_records(&selector),
+                        ) {
+                            (Ok(prev_recs), Ok(curr_recs)) => {
+                                let prev_fps: BTreeSet<_> =
+                                    prev_recs.into_iter().map(|r| r.fingerprint()).collect();
+                                for rec in curr_recs {
+                                    if prev_fps.contains(&rec.fingerprint()) {
+                                        continue;
+                                    }
+                                    match rec {
+                                        CollectionRecord::Commit(c) => {
+                                            let data = c.data();
+                                            candidates.push((data, vec![data]));
+                                        }
+                                        _ => should_notify = true,
+                                    }
+                                }
+                            }
+                            _ => should_notify = true,
+                        }
+
+                        match (prev.keyed_commits(root), snapshot.keyed_commits(root)) {
+                            (Ok(prev_kc), Ok(curr_kc)) => {
+                                let prev_fps: BTreeSet<_> =
+                                    prev_kc.into_iter().map(|c| c.fingerprint()).collect();
+                                for kc in curr_kc {
+                                    if prev_fps.contains(&kc.fingerprint()) {
+                                        continue;
+                                    }
+                                    let data = kc.data();
+                                    candidates.push((
+                                        data,
+                                        vec![
+                                            data,
+                                            kc.public_key().transmute(),
+                                            kc.signature().transmute(),
+                                        ],
+                                    ));
+                                }
+                            }
+                            _ => should_notify = true,
+                        }
+                    }
+                }
+
+                // Re-check any pending shared commits alongside newly arrived ones,
+                // rebuilding `entry.deps.blobs` strictly from still-unresident blobs.
+                let mut combined = std::mem::take(&mut entry.pending_shared_commits);
+                combined.append(&mut candidates);
+                entry.deps.blobs = Default::default();
+                for (data, required) in combined {
+                    let mut missing = Vec::new();
+                    let mut meta_error = false;
+                    for blob in required {
+                        let blob_handle: triblespace::prelude::Inline<
+                            triblespace::prelude::inlineencodings::Handle<
+                                triblespace::prelude::blobencodings::UnknownBlob,
+                            >,
+                        > = blob.transmute();
+                        match snapshot.metadata(blob_handle) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => missing.push(blob),
+                            Err(_) => {
+                                meta_error = true;
+                                break;
+                            }
+                        }
+                    }
+                    if meta_error {
+                        should_notify = true;
+                        continue;
+                    }
+                    if !missing.is_empty() {
+                        for &blob in &missing {
+                            entry.deps.blobs.insert(blob);
+                        }
+                        entry.pending_shared_commits.push((data, missing));
+                        continue;
+                    }
+                    match snapshot.get::<
+                        triblespace::prelude::TribleSet,
+                        triblespace::prelude::blobencodings::SimpleArchive,
+                    >(data.transmute())
+                    {
+                        Ok(facts) => {
+                            if crate::loaded_faculty::is_faculty_fragment(&facts) {
+                                should_notify = true;
+                            }
+                        }
+                        Err(_) => should_notify = true,
+                    }
+                }
+
+                if should_notify {
                     changes.notify_scope(ws_id);
                     notified.push(ws_id);
                 }
