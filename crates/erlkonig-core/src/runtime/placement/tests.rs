@@ -434,6 +434,10 @@ pub(super) fn seed_named_zooid(spawn: &Spawn, name: &str, brief: &str) -> Result
 }
 
 fn publish(spawn: &Spawn, name: &str, place: PlaceWish) -> Result<faculties::spawn::Spawned> {
+    publish_with_rights(spawn, name, place, None)
+}
+
+fn publish_with_rights(spawn: &Spawn, name: &str, place: PlaceWish, rights: Option<schema::Rights>) -> Result<faculties::spawn::Spawned> {
     let brief = format!("Non-model fixture {name}");
     seed_named_zooid(spawn, name, &brief)?;
     spawn.spawn(&SpawnRequest {
@@ -441,9 +445,26 @@ fn publish(spawn: &Spawn, name: &str, place: PlaceWish) -> Result<faculties::spa
         brief: Some(brief),
         spawner: PUBLISHER.into(),
         place,
-        declare: DeclareWish::default(),
+        declare: DeclareWish {
+            launch: faculties::spawn::LaunchWish { rights, ..Default::default() },
+            ..Default::default()
+        },
         occurrence: None,
     })
+}
+
+fn publish_with_project(fixture: &Scratch, spawn: &Spawn, name: &str, project_id: Id) -> Result<()> {
+    let mut rights = schema::Rights::primary(spawn.storage())?;
+    let mut node = fixture.node()?;
+    let extra = node.config()?.workspace(project_id)?.context("missing project")?;
+    node.close()?;
+    for handle in extra.routes.values() {
+        rights.read.insert(*handle);
+        rights.write.insert(*handle);
+        rights.delegate.insert(*handle);
+    }
+    publish_with_rights(spawn, name, PlaceWish::Here, Some(rights))?;
+    Ok(())
 }
 
 fn wait_for_start(runtime: &Runtime) -> crate::status::ZooidStart {
@@ -456,6 +477,38 @@ fn wait_for_start(runtime: &Runtime) -> crate::status::ZooidStart {
         assert!(Instant::now() < deadline, "placement timed out: {status:?}");
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn standalone_local_cannot_run_a_narrowed_declaration() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (layout, signer) = scratch_identity(&dir.path().join("node"))?;
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let fixture = Scratch::configure_switched(
+        layout, signer, policy, genid().id, &Fragment::empty(), false,
+    )?;
+    let spawn = fixture.fixture_spawn()?;
+    let rights = schema::Rights::requested(spawn.storage(), &["read".into()])?;
+    let declared = publish_with_rights(&spawn, "fixture-narrow", PlaceWish::Here, Some(rights))?;
+    let result = spawn.realise(&RealiseRequest {
+        name: declared.name.clone(),
+        workdir: Some(dir.path().into()),
+        effort: None,
+        provider: Some(Provider::Local),
+        cover: CoverWish::default(),
+        resident: false,
+        spawner: None,
+        declaration: Some(declared.declaring.declaration),
+        first_only: true,
+        occurrence: None,
+        workdir_root: None,
+    });
+    let error = result.err().context("local command accepted narrowed access")?;
+    assert!(format!("{error:#}").contains("full primary rights"), "{error:#}");
+    assert!(fixture.launcher.starts.lock().unwrap().is_empty());
+    assert!(spawn.show(&declared.name)?.runs.is_empty());
+    spawn.storage().close()?;
+    Ok(())
 }
 
 #[test]
@@ -488,7 +541,8 @@ fn exact_workspace_with_read_only_archive_starts_nothing() -> Result<()> {
     node.close()?;
 
     let publisher = fixture.fixture_spawn()?;
-    let intent = publish(&publisher, "fixture-read-only", PlaceWish::Here)?;
+    let rights = schema::Rights::requested(publisher.storage(), &["read".into()])?;
+    let intent = publish_with_rights(&publisher, "fixture-read-only", PlaceWish::Here, Some(rights))?;
     let mut runtime = fixture.start()?;
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
@@ -1190,10 +1244,10 @@ fn hosted_placement_mounts_extra_project_workspace_and_isolates_tools_live() -> 
     fixture.provision.extra_mcp_workspaces = vec![project_id];
 
     // Publish one non-standing hosted zooid onto this host before starting Runtime.
-    let name = "multi-ws-zooid";
+    let name = "multi-ws-isolation";
     {
         let spawn = fixture.fixture_spawn()?;
-        publish(&spawn, name, PlaceWish::Here)?;
+        publish_with_project(&fixture, &spawn, name, project_id)?;
         spawn.storage().close()?;
     }
 
@@ -1516,7 +1570,7 @@ fn hosted_placement_hotswaps_rust_goals_guest_live_on_shared_project_grant_with_
     let name = "multi-ws-zooid";
     {
         let spawn = fixture.fixture_spawn()?;
-        publish(&spawn, name, PlaceWish::Here)?;
+        publish_with_project(&fixture, &spawn, name, project_id)?;
         spawn.storage().close()?;
     }
     let other_id = *genid();
