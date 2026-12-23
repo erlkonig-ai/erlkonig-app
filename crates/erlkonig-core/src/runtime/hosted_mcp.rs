@@ -763,6 +763,15 @@ impl HostedDispatch {
     }
 }
 
+fn is_reserved_hosted_tool(name: &str) -> bool {
+    name == "list_workspaces"
+        || name.starts_with("config_")
+        || name == "secrets_enter_local"
+        || name == "secrets_fulfil_request_local"
+        || name == "secrets_import_1password_local"
+        || faculty_mcp::is_reserved_faculty_tool(name)
+}
+
 impl ScopedFaculty for HostedDispatch {
     fn catalog(&self) -> &dyn Faculty {
         &self.schema
@@ -804,13 +813,7 @@ impl ScopedFaculty for HostedDispatch {
             if !revision.write_roles.is_empty() && (!access.writable || !access.delegate) {
                 continue;
             }
-            if name == "list_workspaces"
-                || name.starts_with("config_")
-                || name == "secrets_enter_local"
-                || name == "secrets_fulfil_request_local"
-                || name == "secrets_import_1password_local"
-                || faculty_mcp::is_reserved_faculty_tool(&name)
-            {
+            if is_reserved_hosted_tool(&name) {
                 bail!(
                     "loaded hosted workspace faculty tool {name:?} collides with reserved host tool"
                 );
@@ -911,6 +914,11 @@ impl ScopedFaculty for HostedDispatch {
             };
             let active = loaded_faculty::active_workspace_tools(&workspace_storage)?;
             if let Some(revision) = active.get(name) {
+                if is_reserved_hosted_tool(name) {
+                    bail!(
+                        "loaded hosted workspace faculty tool {name:?} collides with reserved host tool"
+                    );
+                }
                 // A guest can emit arbitrary facts, including declarations
                 // in a unified workspace. Only a delegator can use that API.
                 if !revision.write_roles.is_empty() && (!access.writable || !access.delegate) {
@@ -922,7 +930,13 @@ impl ScopedFaculty for HostedDispatch {
                     revision,
                 )?;
                 let handler = runtime.load(revision, &workspace_storage)?;
-                return handler.invoke(&scoped_host, arguments, out);
+                return ToolBoundaryGate::run_watching_untrusted(
+                    self.tool_gate.as_ref(),
+                    grant,
+                    name,
+                    out,
+                    |tee| handler.invoke(&scoped_host, arguments, tee),
+                );
             }
         }
         if !allows_tool(access.writable, access.delegate, name) {
@@ -934,52 +948,22 @@ impl ScopedFaculty for HostedDispatch {
                 workspace.label
             )));
         }
-        let owner = self.owner_for(grant, &workspace, signer)?;
-        let faculty = owner
-            .catalog
-            .registrations()
-            .into_iter()
-            .find(|faculty| faculty.tools().iter().any(|tool| tool.name == name))
-            .with_context(|| format!("unknown hosted MCP tool {name:?}"))?;
-        let watch_output = self
-            .tool_gate
-            .as_ref()
-            .is_some_and(|gate| gate.has_watcher())
-            && crate::tool_gate::is_untrusted_content_tool(name);
-        if watch_output {
-            let mut captured = String::new();
-            let call_res = {
-                let mut emit = |part: faculties::out::Part| -> Result<()> {
-                    if let faculties::out::Part::Text { text } = &part {
-                        let remaining = crate::tool_gate::MAX_UNTRUSTED_INSPECT_BYTES
-                            .saturating_sub(captured.len());
-                        if remaining > 0 {
-                            if text.len() <= remaining {
-                                captured.push_str(text);
-                            } else {
-                                let mut end = remaining;
-                                while end > 0 && !text.is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                                captured.push_str(&text[..end]);
-                            }
-                        }
-                    }
-                    out.emit(part)
-                };
-                let mut tee = Out::new(&mut emit);
-                faculty.call(name, arguments, &mut tee)
-            };
-            drop(owner);
-            if call_res.is_ok() {
-                if let Some(gate) = &self.tool_gate {
-                    gate.inspect_untrusted_output(grant, name, &captured);
-                }
-            }
-            call_res
-        } else {
-            faculty.call(name, arguments, out)
-        }
+        ToolBoundaryGate::run_watching_untrusted(
+            self.tool_gate.as_ref(),
+            grant,
+            name,
+            out,
+            |tee| {
+                let owner = self.owner_for(grant, &workspace, signer)?;
+                let faculty = owner
+                    .catalog
+                    .registrations()
+                    .into_iter()
+                    .find(|faculty| faculty.tools().iter().any(|tool| tool.name == name))
+                    .with_context(|| format!("unknown hosted MCP tool {name:?}"))?;
+                faculty.call(name, arguments, tee)
+            },
+        )
     }
 }
 

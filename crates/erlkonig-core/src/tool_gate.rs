@@ -566,6 +566,51 @@ impl ToolBoundaryGate {
         self.watcher.is_some()
     }
 
+    /// Invoke `invoke` while teeing up to [`MAX_UNTRUSTED_INSPECT_BYTES`] of
+    /// UTF-8 text output for Tier-1 inspection whenever `gate` carries a
+    /// watcher and `name` is classified by [`is_untrusted_content_tool`].
+    ///
+    /// Runs [`Self::inspect_untrusted_output`] only after `invoke` returns
+    /// `Ok(())` (and after any borrows captured by `invoke` have dropped), so
+    /// built-in and pile-loaded faculty paths share one identical watcher seam.
+    pub fn run_watching_untrusted(
+        gate: Option<&Self>,
+        subject: Id,
+        name: &str,
+        out: &mut faculties::out::Out<'_>,
+        invoke: impl FnOnce(&mut faculties::out::Out<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let Some(gate) = gate.filter(|g| g.has_watcher() && is_untrusted_content_tool(name)) else {
+            return invoke(out);
+        };
+        let mut captured = String::new();
+        let call_res = {
+            let mut emit = |part: faculties::out::Part| -> Result<()> {
+                if let faculties::out::Part::Text { text } = &part {
+                    let remaining = MAX_UNTRUSTED_INSPECT_BYTES.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        if text.len() <= remaining {
+                            captured.push_str(text);
+                        } else {
+                            let mut end = remaining;
+                            while end > 0 && !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            captured.push_str(&text[..end]);
+                        }
+                    }
+                }
+                out.emit(part)
+            };
+            let mut tee = faculties::out::Out::new(&mut emit);
+            invoke(&mut tee)
+        };
+        if call_res.is_ok() {
+            gate.inspect_untrusted_output(subject, name, &captured);
+        }
+        call_res
+    }
+
     /// Run the attached Tier-1 watcher (outside any gate/store lock) on text
     /// returned by an untrusted read tool, arming a hold if flagged.
     ///
