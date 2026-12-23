@@ -368,12 +368,6 @@ impl Scratch {
                 )
             })?;
         node.close()?;
-        let workspace = faculties::workspace::Workspace {
-            id: workspace.id,
-            anchor: workspace.anchor,
-            label: workspace.label,
-            routes: workspace.routes,
-        };
         let storage = if self.typed {
             // A switched node's Storage runs as its typed self.key; the
             // retained key's public half is its placement name only.

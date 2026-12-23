@@ -3720,15 +3720,7 @@ mod tests {
         // Exercise direct in-process Discord intake + SayQueue on the owner's shared_storage.
         let signer_pk = app.binding.node_id().unwrap();
         let owner_discord = faculties::discord::Discord::with_storage(
-            app.shared_storage.clone().with_workspace(
-                faculties::workspace::Workspace {
-                    id: workspace.id,
-                    anchor: workspace.anchor,
-                    label: workspace.label,
-                    routes: workspace.routes,
-                },
-                signer_pk,
-            ),
+            app.shared_storage.clone().with_workspace(workspace, signer_pk),
         );
         owner_discord.preflight_write().unwrap();
         let account = owner_discord

@@ -354,12 +354,6 @@ impl PlacementExecutor {
         })?;
         let pile = binding.pile.clone();
         let key = binding.storage_key()?;
-        let workspace = faculties::workspace::Workspace {
-            id: workspace.id,
-            anchor: workspace.anchor,
-            label: workspace.label,
-            routes: workspace.routes,
-        };
         // Pin once. Each call borrows the same open pile with its own session mutex.
         Ok(move || {
             Storage::shared_local_from_pile(

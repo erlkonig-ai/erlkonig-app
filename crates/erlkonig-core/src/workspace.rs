@@ -4,7 +4,7 @@
 //! It never opens a faculty, materializes collection contents, asks a peer,
 //! registers descriptors, changes a pile, or starts maintenance/replication.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
 use triblespace::core::collection::{
@@ -77,15 +77,7 @@ pub(crate) fn role_name(role: Id) -> Option<&'static str> {
     }
 }
 
-/// One edit request / native-fact projection, not a catalog of the store.
-/// `id` is the only request-facing ID. `anchor` exists for explicit UI edits.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Workspace {
-    pub id: Id,
-    pub anchor: Id,
-    pub label: String,
-    pub routes: BTreeMap<Id, CollectionHandle>,
-}
+pub use faculties::workspace::Workspace;
 
 /// Roles that carry personal history, resident state, credentials, model
 /// weights, or node-level telemetry/receipts and must never be implicitly
@@ -108,29 +100,6 @@ pub(crate) fn is_protected_role(role: Id) -> bool {
             | swarm_health::DEFAULT_SCOPE_ID
             | faculties::secrets::DEFAULT_SCOPE_ID
     )
-}
-
-impl Workspace {
-    /// Activating a project never chooses a home for a resident, its
-    /// credentials or its private history. Keep those destinations explicit.
-    /// This is a creation default, not an access boundary within a root.
-    pub(crate) fn use_collection(&mut self, root: CollectionHandle) {
-        self.routes = faculties::collection_names::table()
-            .into_iter()
-            .filter(|(role, _)| !is_protected_role(*role))
-            .map(|(role, _)| (role, root))
-            .collect();
-    }
-
-    pub fn new(label: impl Into<String>) -> Self {
-        let anchor = genid().id;
-        Self {
-            id: anchor,
-            anchor,
-            label: label.into(),
-            routes: BTreeMap::new(),
-        }
-    }
 }
 
 /// Display row from one explicit discovery/probe, not persisted configuration.

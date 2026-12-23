@@ -736,15 +736,7 @@ impl HostedDispatch {
         if let std::collections::btree_map::Entry::Vacant(entry) = owners.entry(grant) {
             // Pin the exact resolved workspace and signer; deliberately attach
             // NO protected_access desktop unlock prompt and NO owner env creds.
-            let storage = self.storage.clone().with_workspace(
-                faculties::workspace::Workspace {
-                    id: workspace.id,
-                    anchor: workspace.anchor,
-                    label: workspace.label.clone(),
-                    routes: workspace.routes.clone(),
-                },
-                signer,
-            );
+            let storage = self.storage.clone().with_workspace(workspace.clone(), signer);
             let (persona, run, access) = self.authority.scope(grant)?;
             let storage = storage.with_run_scope(persona, run, access.writable);
             let mut config = catalog::Config::new(&self.node.pile);

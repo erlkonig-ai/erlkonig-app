@@ -559,17 +559,7 @@ impl ConfigView {
     /// Resolving each ID remains fallible: unknown/conflicting settings are
     /// visible as unavailable rather than falling back to another workspace.
     pub fn workspace_ids(&self) -> Result<Vec<Id>> {
-        let facts = self.facts()?;
-        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
-        let mut ids: Vec<Id> = find!(state: Id, and!(
-            pattern!(&facts, [{ ?state @ metadata::tag: attrs::WORKSPACE,
-                attrs::enrolled: true }]),
-            maximal(state, &order),
-        ))
-        .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        Ok(ids)
+        Ok(faculties::workspace::revision_ids(&self.facts()?))
     }
 
     /// Resolve once on a frozen Config observation. Downstream requests keep
@@ -629,69 +619,10 @@ impl ConfigView {
         self.workspace_revision(revision)
     }
 
-    /// Current revision as saved, including a binding whose enrollment moved
-    /// or was withdrawn. For UI inspection/removal only; request dispatch
-    /// must use `workspace`, which also checks the enrolled binding.
+    /// The app and its pinned faculty sessions resolve the same revision.
+    /// Keep label reads on this observation so dependency tracking sees them.
     pub fn workspace_revision(&self, revision: Id) -> Result<Option<Workspace>> {
-        let facts = self.facts()?;
-        let order = ObservationOrder::new(&facts, metadata::supersedes.id());
-        let current = find!(state: Id, and!(
-            pattern!(&facts, [{ ?state @ metadata::tag: attrs::WORKSPACE,
-                attrs::enrolled: true }]),
-            state.is(revision.to_inline()), maximal(state, &order),
-        ))
-        .next()
-        .is_some();
-        if !current {
-            return Ok(None);
-        }
-        // Ignoring old path bindings would silently retarget out-of-store data.
-        if exists!(pattern!(&facts, [{ revision @ attrs::managed_pile: _?old }])) {
-            bail!("legacy workspace {revision:X} requires explicit single-store migration");
-        }
-        let mut routes = std::collections::BTreeMap::new();
-        for (role, root) in find!((role: Id, root: CollectionHandle),
-            pattern!(&facts, [
-                { revision @ attrs::workspace_route: _?route },
-                { _?route @ config::anchor: ?role, config::selects: ?root },
-            ])
-        ) {
-            if routes.insert(role, root).is_some_and(|old| old != root) {
-                bail!("workspace {revision:X} has conflicting exact roots for role {role:X}");
-            }
-        }
-        let mut candidates = Vec::new();
-        for (anchor, label) in find!(
-            (anchor: Id, label: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
-            pattern!(&facts, [{ revision @ config::anchor: ?anchor, metadata::name: ?label }])
-        ) {
-            let heads: Vec<Id> = find!(state: Id, and!(
-                pattern!(&facts, [{ ?state @ metadata::tag: attrs::WORKSPACE,
-                    config::anchor: anchor }]), maximal(state, &order),
-            ))
-            .collect();
-            if heads.iter().any(|head| *head != revision)
-                || exists!(pattern!(&facts, [{ revision @ attrs::enrolled: false }]))
-            {
-                bail!(
-                    "workspace {revision:X} has concurrent revisions; explicitly reconcile before use"
-                );
-            }
-            let value = Workspace {
-                id: revision,
-                anchor,
-                label: self.text(label)?,
-                routes: routes.clone(),
-            };
-
-            if !candidates.contains(&value) {
-                candidates.push(value);
-            }
-        }
-        if candidates.len() != 1 {
-            bail!("workspace {revision:X} has no unambiguous understood binding");
-        }
-        Ok(candidates.pop())
+        faculties::workspace::resolve_revision(&self.facts()?, revision, |label| self.text(label))
     }
 }
 
@@ -1007,7 +938,11 @@ impl NodeStore {
             })?;
             source.handle()
         };
-        workspace.use_collection(root);
+        workspace.routes = faculties::collection_names::table()
+            .into_iter()
+            .filter(|(role, _)| !crate::workspace::is_protected_role(*role))
+            .map(|(role, _)| (role, root))
+            .collect();
         self.publish_workspace(expected, &workspace, staging)
     }
 

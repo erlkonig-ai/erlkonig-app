@@ -269,15 +269,7 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
                 );
             }
         }
-        let storage = self.storage.clone().with_workspace(
-            faculties::workspace::Workspace {
-                id: workspace.id,
-                anchor: workspace.anchor,
-                label: workspace.label,
-                routes: workspace.routes,
-            },
-            self.signer.clone(),
-        );
+        let storage = self.storage.clone().with_workspace(workspace, self.signer.clone());
         Ok(faculties::orient::Orient::with_storage(storage))
     }
 }

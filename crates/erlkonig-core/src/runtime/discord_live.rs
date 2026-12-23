@@ -233,15 +233,7 @@ pub(crate) fn prepare_session(
         node.config()?.select_workspace(&config.workspace)
             .context("select discord-live workspace")
     })?;
-    let pinned = shared_storage.clone().with_workspace(
-        faculties::workspace::Workspace {
-            id: workspace.id,
-            anchor: workspace.anchor,
-            label: workspace.label,
-            routes: workspace.routes,
-        },
-        signer,
-    );
+    let pinned = shared_storage.clone().with_workspace(workspace, signer);
     faculties::discord::live::prepare(Some(pinned), None, config.to_live_options())
 }
 

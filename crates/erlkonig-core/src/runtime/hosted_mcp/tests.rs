@@ -2147,15 +2147,7 @@ fn one_declaration_selects_writable_primary_and_read_only_second_workspace() -> 
         json!({"brief":"mixed access","spawner":"origin","rights":["read","write"],"additional_rights":{(format!("{:X}",b.id)):["read"]}}),
     );
     let node = h.storage.node_key()?.id();
-    let storage = h.storage.clone().with_workspace(
-        faculties::workspace::Workspace {
-            id: a.id,
-            anchor: a.anchor,
-            label: a.label.clone(),
-            routes: a.routes.clone(),
-        },
-        node,
-    );
+    let storage = h.storage.clone().with_workspace(a.clone(), node);
     let spawn = Spawn::new(storage.clone(), LaunchConfig::under_home(h.dir.path()));
     let placed = spawn.placed(spawn.local_host()?)?;
     let placement = placed.here().next().context("missing declared placement")?;
@@ -2265,15 +2257,7 @@ fn loaded_guest_untrusted_output_arms_tier1_hold_and_reserved_names_are_refused(
     let node_store = Arc::new(Mutex::new(Some(store)));
     let storage = Storage::shared(pile, Some(binding.content_key()?));
     let node_id = storage.node_key()?.id();
-    let ws_storage = storage.clone().with_workspace(
-        faculties::workspace::Workspace {
-            id: ws.id,
-            anchor: ws.anchor,
-            label: ws.label.clone(),
-            routes: ws.routes.clone(),
-        },
-        node_id,
-    );
+    let ws_storage = storage.clone().with_workspace(ws.clone(), node_id);
 
     let (fac_col, sel_col) = ws_storage.with_authored(|writer, runtime| {
         let node = writer.key().id();
