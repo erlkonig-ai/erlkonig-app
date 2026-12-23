@@ -667,6 +667,19 @@ impl Runtime {
         let lean_cache_dir = layout.dir.join("lean-faculty-cache");
         let mcp_tool_changes = tool_list_changes.clone();
         let controller_tool_changes = tool_list_changes;
+        let node_trust = node.clone();
+        let faculty_runtime = Arc::new(
+            crate::loaded_faculty::WorkspaceFacultyRuntime::with_dynamic_host_trusted(
+                Arc::new(move || {
+                    with_node(&node_trust, NodeStore::config)?
+                        .trusted_faculty_collections()
+                }),
+            )
+            .with_local_cache_dir(lean_cache_dir)
+            .with_rust_dep_kits(rust_dep_kits.clone()),
+        );
+        #[cfg(feature = "embedded-drive")]
+        let resident_faculties = faculty_runtime.clone();
         app.workers.push(
             thread::Builder::new()
                 .name("erlkonig-faculties".into())
@@ -675,17 +688,6 @@ impl Runtime {
                         let config = ConfigMcp::new(binding.clone(), node.clone(), mcp_url, port, services)
                             .with_tool_list_changes(mcp_tool_changes.clone());
                         let node_dispatch = node.clone();
-                        let node_trust = node.clone();
-                        let lean_runtime = Arc::new(
-                            crate::loaded_faculty::WorkspaceFacultyRuntime::with_dynamic_host_trusted(
-                                Arc::new(move || {
-                                    with_node(&node_trust, NodeStore::config)?
-                                        .trusted_faculty_collections()
-                                }),
-                            )
-                            .with_local_cache_dir(lean_cache_dir)
-                            .with_rust_dep_kits(rust_dep_kits.clone()),
-                        );
                         let mut dispatch = WorkspaceDispatch::with_shared_storage(
                             binding.clone(),
                             hosted_storage.clone(),
@@ -694,7 +696,7 @@ impl Runtime {
                         .with_secret_entry(secret_entry)
                         .with_protected_access(protected_access)
                         .with_local_import(local_import)
-                        .with_loaded_faculty_runtime(lean_runtime.clone())
+                        .with_loaded_faculty_runtime(faculty_runtime.clone())
                         .with_rust_dep_kits(rust_dep_kits)
                         .with_tool_list_changes(mcp_tool_changes);
                         let mut hosted = hosted_mcp::HostedDispatch::new(
@@ -703,7 +705,7 @@ impl Runtime {
                             hosted_authority,
                             move || with_node(&node, NodeStore::config),
                         )
-                        .with_loaded_faculty_runtime(lean_runtime);
+                        .with_loaded_faculty_runtime(faculty_runtime);
                         let immune = tool_gate.as_ref().map(|gate| ImmuneMcp::new(gate.clone()));
                         if let Some(gate) = tool_gate {
                             dispatch = dispatch.with_tool_gate(gate.clone());
@@ -780,6 +782,7 @@ impl Runtime {
                         delivery,
                         placement_hosted_mcp,
                         #[cfg(feature = "embedded-drive")] resident_stops,
+                        #[cfg(feature = "embedded-drive")] resident_faculties,
                     ))?,
             );
             Some(refresh)

@@ -17,6 +17,8 @@ fn model_identity() -> Fragment {
 #[derive(Default)]
 struct Measurements {
     binds: AtomicUsize,
+    goals: bool,
+    replies: Mutex<Vec<(String, bool, String)>>,
     permits: [AtomicUsize; 2],
     queries: [AtomicUsize; 2],
     resumed: Mutex<Vec<(usize, Id, Vec<String>)>>,
@@ -82,6 +84,17 @@ impl ResidentSessions for Model {
             .iter()
             .position(|name| *name == native.persona())
             .unwrap();
+        if self.0.goals {
+            let tools = native
+                .catalog()
+                .tools()
+                .filter(|(t, _)| t.name.starts_with("goals_"))
+                .map(|(t, _)| t.name)
+                .collect::<Vec<_>>();
+            assert_eq!(tools.len(), 11, "ten tools plus the guest-only alias");
+            assert!(tools.contains(&"goals_guest_list"));
+            assert_eq!(tools.iter().filter(|t| **t == "goals_add").count(), 1);
+        }
         let tail = native.resumes();
         let wake_events = prepared.wake_events(0);
         let visual_impressions: Vec<Vec<u8>> = wake_events
@@ -207,6 +220,24 @@ impl Mind for Script {
         entity! { metadata::name: NAMES[self.index] }
     }
     fn observe(&mut self, view: MergedView<'_>) -> Turn {
+        if self.model.0.goals {
+            for event in view.events {
+                if let drive::world::Payload::Result {
+                    decision_id: Some(_),
+                    command,
+                    content,
+                    is_error,
+                    ..
+                } = &event.payload
+                {
+                    self.model.0.replies.lock().unwrap().push((
+                        command.name().to_owned(),
+                        *is_error,
+                        content.text_projection().into_owned(),
+                    ));
+                }
+            }
+        }
         let n = self.model.0.queries[self.index].fetch_add(1, Ordering::SeqCst) + 1;
         while self.model.0.permits[self.index].load(Ordering::Acquire) < n
             && !self.stop.flag().load(Ordering::Acquire)
@@ -220,11 +251,24 @@ impl Mind for Script {
                 Decision::no_action(0, self.position, view.watermark, "stop"),
             );
         }
-        let call = ToolInvocation::host(
-            "tool_schema",
-            serde_json::from_value(serde_json::json!({"name":"knowledge_show"})).unwrap(),
-        )
-        .unwrap();
+        let (name, args) = if self.model.0.goals {
+            match n {
+                1 => (
+                    "goals_add",
+                    serde_json::json!({"title":"local guest write"}),
+                ),
+                2 => ("goals_guest_list", serde_json::json!({})),
+                3 => (
+                    "goals_add",
+                    serde_json::json!({"title":"must not fall through"}),
+                ),
+                4 => ("goals_add", serde_json::json!({"title":"after withdrawal"})),
+                _ => unreachable!(),
+            }
+        } else {
+            ("tool_schema", serde_json::json!({"name":"knowledge_show"}))
+        };
+        let call = ToolInvocation::host(name, serde_json::from_value(args).unwrap()).unwrap();
         let span = format!("\n{}\n", call.label());
         let start = self.position + text.len() as u64;
         self.position = start + span.len() as u64;
@@ -964,10 +1008,19 @@ fn placement_and_two_residents_borrow_independently_on_one_node() -> Result<()> 
         assert_eq!(first.selected_workspace(), second.selected_workspace());
         placement.with_store(|_, _, _| {
             // The old clone cannot borrow while placement holds the session.
-            assert!(placement.clone().try_with_store(|_, _, _| Ok(()))?.is_none());
-            first.try_with_store(|_, _, _| {
-                second.try_with_store(|_, _, _| Ok(()))?.context("second resident blocked")
-            })?.context("first resident blocked")
+            assert!(
+                placement
+                    .clone()
+                    .try_with_store(|_, _, _| Ok(()))?
+                    .is_none()
+            );
+            first
+                .try_with_store(|_, _, _| {
+                    second
+                        .try_with_store(|_, _, _| Ok(()))?
+                        .context("second resident blocked")
+                })?
+                .context("first resident blocked")
         })?;
         first.close()?;
         second.with_store(|_, _, _| Ok(()))?;
@@ -975,4 +1028,156 @@ fn placement_and_two_residents_borrow_independently_on_one_node() -> Result<()> 
         placement.close()?;
     }
     runtime.finish()
+}
+
+/// Use the real Rust guest with a scripted resident. A guest-only name
+/// proves discovery without a built-in. A write after trust revocation
+/// must fail even when a built-in of the same name is present.
+#[test]
+fn resident_goals_guest_tracks_selection_and_live_trust() -> Result<()> {
+    use crate::loaded_faculty::{
+        ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID,
+        guest_manifest::parse_cargo_toml_manifest, publish_tool_revision_with_roles,
+        rust_goals_tests::IMAGE, select_workspace_tool, select_workspace_tool_pinned_with_roles,
+    };
+    use triblespace::core::capability::CapabilityResource;
+
+    let temp = tempfile::tempdir()?;
+    let mut model = Model::new(1);
+    Arc::get_mut(&mut model.0).unwrap().goals = true;
+    let (mut fixture, original) = declared(&temp, &model, &[])?;
+    original.storage().close()?;
+    let mut node = fixture.node()?;
+    let definitions = node
+        .writer
+        .private_collection(&mut node.pile, "guest-definitions")?;
+    let selection = node
+        .writer
+        .private_collection(&mut node.pile, "guest-selection")?;
+    let view = node.config()?;
+    let mut workspace = view.workspace(fixture.provision.workspace)?.unwrap();
+    workspace
+        .routes
+        .insert(FACULTY_SCOPE_ID, definitions.handle());
+    workspace
+        .routes
+        .insert(FACULTY_SELECTION_SCOPE_ID, selection.handle());
+    // A real asynchronous guest call can park the shell while it runs.
+    // Its host-side Orient wait needs the ordinary news sources too.
+    for (role, name) in [
+        (
+            faculties::schemas::swarm_health::DEFAULT_SCOPE_ID,
+            "swarm-health",
+        ),
+        (
+            faculties::schemas::orient::RECEIPTS_SCOPE_ID,
+            "orient-receipts",
+        ),
+        (faculties::schemas::discord::DEFAULT_SCOPE_ID, "discord"),
+        (faculties::schemas::mail::DEFAULT_SCOPE_ID, "mail"),
+        (faculties::schemas::teams::DEFAULT_SCOPE_ID, "teams"),
+        (faculties::schemas::habit::DEFAULT_SCOPE_ID, "habit"),
+    ] {
+        let collection = node.writer.private_collection(&mut node.pile, name)?;
+        workspace.routes.insert(role, collection.handle());
+    }
+    fixture.provision.workspace = node.put_workspace(&view, &workspace)?;
+    let view = node.config()?;
+    node.set_trusted_faculty_collection(&view, selection.handle(), true)?;
+    node.close()?;
+
+    let publisher = fixture.fixture_spawn()?;
+    let storage = publisher.storage();
+    let inputs = CapabilityResource::new(*blake3::hash(b"resident Goals fixture").as_bytes());
+    let artifact = crate::faculty_artifact::artifact_resource(inputs, &IMAGE);
+    let inputs = hex::encode(inputs.as_bytes());
+    let digest = hex::encode(artifact.as_bytes());
+    let mut manifest = parse_cargo_toml_manifest(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../guests/goals/Cargo.toml"
+    )))?;
+    assert_eq!(manifest.tools.len(), 10);
+    let mut alias = manifest
+        .tools
+        .iter()
+        .find(|t| t.name == "goals_list")
+        .unwrap()
+        .clone();
+    alias.name = "goals_guest_list".into();
+    manifest.tools.push(alias);
+    let roles = |names: &[String]| -> Result<Vec<Id>> {
+        names
+            .iter()
+            .map(|name| crate::workspace::parse_role(name).map(|p| p.0))
+            .collect()
+    };
+    let mut add = None;
+    for tool in manifest.tools {
+        let optional = roles(&tool.optional_roles)?;
+        let writes = roles(&tool.write_roles)?;
+        let revision = publish_tool_revision_with_roles(
+            storage,
+            definitions,
+            &tool.name,
+            tool.description
+                .as_deref()
+                .context("missing guest description")?,
+            tool.input_schema
+                .as_deref()
+                .context("missing guest schema")?,
+            &roles(&tool.required_roles)?,
+            &optional,
+            &writes,
+            &tool.entry_symbol,
+            None,
+            Some(&ArtifactPublish {
+                bytes: &IMAGE,
+                build_input_digest: &inputs,
+                artifact_digest: &digest,
+                target: crate::HOST_TARGET,
+                toolchain: None,
+            }),
+            &[],
+        )?;
+        let pin = select_workspace_tool_pinned_with_roles(
+            storage,
+            selection,
+            &tool.name,
+            revision,
+            &inputs,
+            &digest,
+            &optional,
+            &writes,
+            &[],
+        )?;
+        if tool.name == "goals_add" {
+            add = Some(pin);
+        }
+    }
+    let add = add.context("missing Goals writer")?;
+    declare_named(&publisher, &model, NAMES[0])?;
+    let mut runtime = fixture.start()?;
+    let step = |n| {
+        model.0.permits[0].store(n, Ordering::Release);
+        wait(&runtime, || model.0.replies.lock().unwrap().len() >= n);
+        model.0.replies.lock().unwrap()[n - 1].clone()
+    };
+    let (name, error, text) = step(1);
+    assert_eq!(name, "goals_add");
+    assert!(!error && text.contains("Added goal"), "{text}");
+    let (name, error, text) = step(2);
+    assert_eq!(name, "goals_guest_list");
+    assert!(!error && text.contains("local guest write"), "{text}");
+    with_node(&runtime.node, |node| {
+        let view = node.config()?;
+        node.set_trusted_faculty_collection(&view, selection.handle(), false)?;
+        Ok(())
+    })?;
+    let (_, error, text) = step(3);
+    assert!(error && text.contains("not consented"), "{text}");
+    select_workspace_tool(storage, selection, "goals_add", None, &[add])?;
+    let (_, error, text) = step(4);
+    assert!(!error && text.contains("Added goal"), "{text}");
+    runtime.finish()?;
+    storage.close()
 }

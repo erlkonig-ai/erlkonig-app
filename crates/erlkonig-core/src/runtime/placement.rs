@@ -638,6 +638,7 @@ pub(super) fn run(
     delivery: Option<(PathBuf, Arc<super::parented_runs::ParentedRuns>)>,
     hosted_mcp: Option<(String, Arc<super::hosted_mcp::HostedMcpAuthority>)>,
     #[cfg(feature = "embedded-drive")] resident_stops: embedded::Stops,
+    #[cfg(feature = "embedded-drive")] resident_faculties: Arc<dyn crate::loaded_faculty::LoadedFacultyRuntime>,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let result = (|| {
@@ -669,7 +670,7 @@ pub(super) fn run(
             .map(|_| faculties::rules::schedule::Observer::default());
         let mut last_problem = None;
         #[cfg(feature = "embedded-drive")]
-        let mut residents = embedded::Residents::new(resident_stops);
+        let mut residents = embedded::Residents::new(resident_stops, resident_faculties);
         #[cfg(unix)]
         let hosted_mcp_session = hosted_mcp.map(|(url, authority)| {
             let (node_primary, primary_ws) = (node.clone(), provision.workspace);

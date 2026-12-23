@@ -2337,7 +2337,7 @@ mod rust_diagnostics_tests;
 #[cfg(test)]
 mod rust_discord_tests;
 #[cfg(test)]
-mod rust_goals_tests;
+pub(crate) mod rust_goals_tests;
 #[cfg(test)]
 mod rust_knowledge_health_tests;
 #[cfg(test)]

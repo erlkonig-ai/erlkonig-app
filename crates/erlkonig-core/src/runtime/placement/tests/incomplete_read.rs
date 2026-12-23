@@ -122,7 +122,10 @@ fn one_pass(
     let (_stop_sender, stop) = watch::channel(false);
     let state = Arc::new(Mutex::new(Status::default()));
     #[cfg(feature = "embedded-drive")]
-    let mut residents = embedded::Residents::new(Default::default());
+    let mut residents = embedded::Residents::new(
+        Default::default(),
+        Arc::new(crate::loaded_faculty::MigratedGoalsListRuntime::new()),
+    );
     let mut lost_runs = None;
     let mut placement_watch = PlacementWatch::default();
     observe(

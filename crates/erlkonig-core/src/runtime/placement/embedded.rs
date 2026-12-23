@@ -1,11 +1,13 @@
 //! Model-bound declarations in the provisioned workspace. The placement
 //! observer owns the workers; the model owner never chooses a storage route.
 use super::super::{Status, update};
+use crate::loaded_faculty::{self, LoadedFacultyRuntime};
 use anyhow::{Context, Result, ensure};
 use drive::context::{MemoryConfig, ModelBudget};
 use drive::mind::Mind;
 use drive::native_faculties::NativeFaculties;
 use drive::shell::{Extent, PreparedShell, Shell};
+use faculties::mcp::{self, catalog::NativeTools};
 use faculties::relations::{ProfileInput, Relations};
 use faculties::schemas::{blockdag, spawn as schema};
 use faculties::spawn::{
@@ -123,6 +125,7 @@ type Bound = Arc<OnceLock<Result<Arc<dyn ResidentSessions>, String>>>;
 pub(super) struct Residents {
     workers: Vec<Worker>,
     stops: Stops,
+    faculties: Arc<dyn LoadedFacultyRuntime>,
     bound: Bound,
     visual_started: Arc<AtomicBool>,
 }
@@ -133,10 +136,11 @@ pub(super) enum StartOutcome {
 }
 
 impl Residents {
-    pub fn new(stops: Stops) -> Self {
+    pub fn new(stops: Stops, faculties: Arc<dyn LoadedFacultyRuntime>) -> Self {
         Self {
             workers: Vec::new(),
             stops,
+            faculties,
             bound: Default::default(),
             visual_started: Arc::new(AtomicBool::new(false)),
         }
@@ -219,6 +223,7 @@ impl Residents {
         // placement's session. Each mind borrows independently for its tools.
         let spawn = spawn.clone();
         let tools = session();
+        let faculties = self.faculties.clone();
         let mut visual_storage = if model.visual_impression_model_root().is_some()
             && !visual_started.swap(true, Ordering::AcqRel)
         {
@@ -232,6 +237,7 @@ impl Residents {
                 let result = live(
                     &spawn,
                     &tools,
+                    faculties,
                     &named,
                     model.as_ref(),
                     &bound,
@@ -336,9 +342,93 @@ fn joining_a_stopped_life_accepts_only_its_wrapped_cancellation() {
     assert!(join(std::io::Error::other("storage read failed").into(), true).is_err());
 }
 
+/// Keep the prompt stable for one resident life. The node still resolves
+/// selection, host trust and role admission afresh for each call.
+struct ResidentGuests {
+    runtime: Arc<dyn LoadedFacultyRuntime>,
+    definitions: Vec<(mcp::DynamicTool, bool)>,
+    access: faculties::spawn::declaration::Access,
+}
+
+impl ResidentGuests {
+    // Roll out Goals first. In particular, never route the host's Orient
+    // wait, its deferred acknowledgement or lifecycle calls through a guest.
+    fn enabled(name: &str) -> bool {
+        name.starts_with("goals_")
+    }
+
+    fn prepare(
+        storage: &Storage,
+        access: faculties::spawn::declaration::Access,
+        runtime: Arc<dyn LoadedFacultyRuntime>,
+    ) -> Result<Option<Arc<dyn NativeTools>>> {
+        if !storage
+            .collection_routes()
+            .is_some_and(|routes| routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID))
+        {
+            return Ok(None);
+        }
+        let definitions = loaded_faculty::active_workspace_tools(storage)?
+            .into_iter()
+            .filter(|(name, _)| Self::enabled(name))
+            .map(|(name, rev)| {
+                let allowed = rev.write_roles.is_empty() || (access.writable && access.delegate);
+                let tool = mcp::DynamicTool {
+                    name,
+                    description: rev.description,
+                    input_schema: rev.input_schema,
+                };
+                (tool, allowed)
+            })
+            .collect();
+        Ok(Some(Arc::new(Self {
+            runtime,
+            definitions,
+            access,
+        })))
+    }
+}
+
+impl NativeTools for ResidentGuests {
+    fn definitions(&self) -> &[(mcp::DynamicTool, bool)] {
+        &self.definitions
+    }
+
+    fn try_call(
+        &self,
+        storage: &Storage,
+        name: &str,
+        arguments: &mcp::Bytes,
+        out: &mut faculties::out::Out<'_>,
+    ) -> Result<Option<()>> {
+        if !Self::enabled(name) {
+            return Ok(None);
+        }
+        let workspace = storage
+            .selected_workspace()
+            .context("missing resident workspace")?;
+        let (_, _, writable) = storage.run_scope().context("unbound resident call")?;
+        let active = loaded_faculty::active_workspace_tools(storage)?;
+        let Some(revision) = active.get(name) else {
+            return Ok(None);
+        };
+        // Same ceiling as hosted MCP: a loaded writer can emit arbitrary
+        // facts into a shared collection, so ordinary write alone is insufficient.
+        ensure!(
+            revision.write_roles.is_empty() || (writable && self.access.delegate),
+            "run lacks permission for loaded writer {name}"
+        );
+        let host = loaded_faculty::prepare_scoped_host(workspace.id, storage, revision)?;
+        let handler = self.runtime.load(revision, storage)?;
+        handler.invoke(&host, arguments.clone(), out)?;
+        Ok(Some(()))
+    }
+}
+
 fn live(
     spawn: &Spawn,
     tools: &Storage,
+    faculties: Arc<dyn LoadedFacultyRuntime>,
     placement: &Placement,
     model: &dyn ResidentModel,
     bound: &Bound,
@@ -361,9 +451,10 @@ fn live(
         .access(tools.collection_routes().context("missing tool routes")?)
         .context("no declared access to embedded tools")?;
     let binding = Arc::new(OnceLock::new());
+    let guests = ResidentGuests::prepare(tools, access, faculties)?;
     let mut native =
         NativeFaculties::with_storage(tools.clone(), placement.name.clone(), destination)?
-            .with_tool_scope(binding.clone(), access.writable, access.delegate)
+            .with_workspace_tools(binding.clone(), access.writable, access.delegate, guests)
             .with_read_control(stop.reads().clone());
     if let Some(tail) = placement.tip {
         native = native.resuming(tail);

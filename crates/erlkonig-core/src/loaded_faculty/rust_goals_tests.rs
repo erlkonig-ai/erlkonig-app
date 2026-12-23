@@ -38,7 +38,7 @@ const SYMBOL_PRIORITIZE: &str = "erlkonig_goals_prioritize";
 const SYMBOL_DEPRIORITIZE: &str = "erlkonig_goals_deprioritize";
 
 /// The guest image, built once by cargo from this checkout.
-static IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+pub(crate) static IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
     let target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
         .map_or_else(|| guests.join("target"), PathBuf::from);
