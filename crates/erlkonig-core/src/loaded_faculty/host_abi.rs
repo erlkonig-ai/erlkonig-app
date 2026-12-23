@@ -28,8 +28,8 @@ use anyhow::{Context, Result, anyhow};
 use faculties::mcp::Bytes;
 use faculties::out::Out;
 use faculties::storage::{
-    FactArchive, FacultyStore, IncompleteAttachedRead, stored_facts_read,
-    unread_foundations_note, with_unread_notes,
+    FactArchive, FacultyStore, IncompleteAttachedRead, stored_facts_read, unread_foundations_note,
+    with_unread_notes,
 };
 use triblespace::core::collection::derived::attached_to;
 use triblespace::core::collection::lww_register::{LwwIndex, LwwQuery, LwwRegisterBlob};
@@ -76,7 +76,31 @@ struct FrozenRoleView {
     collection_handle: [u8; 32],
     facts: FactArchive,
     unread: Support<blobencodings::SimpleArchive>,
-    lww_registers: BTreeMap<(Id, Id), LwwQuery>,
+    lww_registers: BTreeMap<(Id, Id), FrozenRegister>,
+}
+
+// Older Body writers attached a register over every tag and timestamp. A
+// perfectly ordinary multi-tag record conflicts under that interpretation.
+// Only a consumer of that exact register should compute its winners or see
+// its conflict. All queries still observe the same frozen index.
+struct FrozenRegister {
+    index: LwwIndex,
+    winners: std::cell::OnceCell<Result<LwwQuery, String>>,
+}
+
+impl FrozenRoleView {
+    fn register(&self, id: Id, order: Id) -> Result<Option<&LwwQuery>, String> {
+        self.lww_registers
+            .get(&(id, order))
+            .map(|register| {
+                register
+                    .winners
+                    .get_or_init(|| register.index.query().map_err(|e| e.to_string()))
+                    .as_ref()
+                    .map_err(Clone::clone)
+            })
+            .transpose()
+    }
 }
 
 struct FrozenHostInvocation {
@@ -89,9 +113,12 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
         let node = writer.key().id();
         let mut opened: Vec<(Id, Collection<blobencodings::SimpleArchive>)> = Vec::new();
         for &role in host.allowed_roles() {
-            let collection =
-                host.scoped_storage
-                    .open_collection_read_as(writer.store(), role, &node, runtime)?;
+            let collection = host.scoped_storage.open_collection_read_as(
+                writer.store(),
+                role,
+                &node,
+                runtime,
+            )?;
             opened.push((role, collection));
         }
 
@@ -137,10 +164,13 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
                     let index = attached_snap
                         .view::<LwwIndex>()
                         .context("decode attached LWW index for HostBytes Lean faculty")?;
-                    let query = index
-                        .query()
-                        .context("open LWW query for HostBytes Lean faculty")?;
-                    lww_registers.insert((identity_attr, orders_attr), query);
+                    lww_registers.insert(
+                        (identity_attr, orders_attr),
+                        FrozenRegister {
+                            index,
+                            winners: Default::default(),
+                        },
+                    );
                 }
             }
 
@@ -378,7 +408,7 @@ pub(super) fn invoke_host_bytes(
     args_map: &serde_json::Map<String, serde_json::Value>,
     out: &mut Out<'_>,
 ) -> Result<()> {
-    // 1. Freeze one consistent snapshot + FactArchive + LwwQuery set and release
+    // 1. Freeze one consistent snapshot + FactArchive + LwwIndex set and release
     //    `Storage::with_store` BEFORE invoking Lean (Astra 63f39647).
     let frozen = freeze_invocation(host)?;
     let now_tai =
@@ -582,7 +612,7 @@ pub(super) fn invoke_host_bytes(
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
                 queried_roles.insert(role);
-                let est = match view.lww_registers.get(&(id_attr, ord_attr)) {
+                let est = match view.register(id_attr, ord_attr)? {
                     Some(lww) => {
                         let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
                         c.estimate(0, &Binding::default()).unwrap_or(0) as u64
@@ -611,7 +641,7 @@ pub(super) fn invoke_host_bytes(
                     .get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
                 queried_roles.insert(role);
-                let vals: Vec<[u8; 32]> = match view.lww_registers.get(&(id_attr, ord_attr)) {
+                let vals: Vec<[u8; 32]> = match view.register(id_attr, ord_attr)? {
                     Some(lww) => {
                         let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
                         let mut buf = ProposalBuffer::new();
@@ -652,7 +682,7 @@ pub(super) fn invoke_host_bytes(
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
                 queried_roles.insert(role);
                 let mut resp = Vec::with_capacity(n);
-                match view.lww_registers.get(&(id_attr, ord_attr)) {
+                match view.register(id_attr, ord_attr)? {
                     Some(lww) => {
                         let c = lww.has(Variable::<inlineencodings::GenId>::new(0));
                         let mut buf = ProposalBuffer::new();
@@ -1185,7 +1215,9 @@ mod tests {
             store.flush().map_err(|e| anyhow!("{e:?}"))?;
             Ok((source, lww_col, succinct, rank9))
         })?;
-        let scoped = storage.clone().with_collections(BTreeMap::from([(role, source.into())]));
+        let scoped = storage
+            .clone()
+            .with_collections(BTreeMap::from([(role, source.into())]));
         let host = ScopedWorkspaceHost {
             workspace_id: triblespace::prelude::genid().id,
             allowed_roles: BTreeSet::from([role]),
@@ -1197,12 +1229,11 @@ mod tests {
         let frozen_fresh = freeze_invocation(&host)?;
         let view_fresh = frozen_fresh.roles.get(&role).expect("role frozen");
         assert!(view_fresh.unread.is_empty());
-        assert!(
-            view_fresh
-                .lww_registers
-                .contains_key(&(metadata::tag.id(), metadata::created_at.id())),
-            "up-to-date attached LWW register must be cached"
-        );
+        let cached = view_fresh
+            .register(metadata::tag.id(), metadata::created_at.id())
+            .map_err(|e| anyhow!("{e}"))?
+            .expect("fresh register");
+        assert_eq!(cached.winner(reg_id), Some(old_winner));
 
         // 2. Commit a newer winner and advance ONLY Succinct + Rank9 (NOT lww_col),
         //    so lww_col stays registered in attached_to() with 1 unread foundation.
@@ -1242,20 +1273,50 @@ mod tests {
             "witness: lww_col must lag by exactly 1 foundation"
         );
         let view_stale = frozen_stale.roles.get(&role).expect("role frozen");
-        assert!(view_stale.unread.is_empty(), "Rank9 covers both foundations");
+        assert!(
+            view_stale.unread.is_empty(),
+            "Rank9 covers both foundations"
+        );
         assert!(
             !view_stale
                 .lww_registers
                 .contains_key(&(metadata::tag.id(), metadata::created_at.id())),
             "stale attached LWW register must not be cached in FrozenRoleView"
         );
-        let fallback =
-            resolve_lww_from_facts(&view_stale.facts, metadata::tag.id(), metadata::created_at.id())
-                .map_err(|e| anyhow!("{e}"))?;
+        let fallback = resolve_lww_from_facts(
+            &view_stale.facts,
+            metadata::tag.id(),
+            metadata::created_at.id(),
+        )
+        .map_err(|e| anyhow!("{e}"))?;
         let new_inline: Inline<inlineencodings::GenId> = new_winner.to_inline();
         let old_inline: Inline<inlineencodings::GenId> = old_winner.to_inline();
-        assert!(fallback.contains(&new_inline.raw), "fallback must return newer winner");
-        assert!(!fallback.contains(&old_inline.raw), "fallback must not return superseded winner");
+        assert!(
+            fallback.contains(&new_inline.raw),
+            "fallback must return newer winner"
+        );
+        assert!(
+            !fallback.contains(&old_inline.raw),
+            "fallback must not return superseded winner"
+        );
+
+        // A complete, conflicting legacy register must fail only when requested.
+        let conflict = triblespace::macros::entity! {
+            metadata::tag*: [reg_id, *triblespace::prelude::genid()],
+            metadata::created_at: p2,
+        };
+        scoped.with_authored(|writer, _| {
+            writer.commit(source, conflict)?;
+            writer.ensure_downstream(source)?;
+            Ok(())
+        })?;
+        let frozen = freeze_invocation(&host)?;
+        let view = &frozen.roles[&role];
+        assert!(view.unread.is_empty());
+        let err = view
+            .register(metadata::tag.id(), metadata::created_at.id())
+            .unwrap_err();
+        assert!(err.contains("distinct LWW register identities"), "{err}");
         Ok(())
     }
 }

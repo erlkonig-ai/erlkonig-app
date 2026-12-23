@@ -19,31 +19,27 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, LazyLock};
 
-use anyhow::{anyhow, Result};
-use faculties::body::{
-    capture_record, intent_record, mcp as hosted_mcp, CaptureRow, IntentRow,
-};
+use anyhow::{Result, anyhow};
+use faculties::body::{CaptureRow, IntentRow, capture_record, intent_record, mcp as hosted_mcp};
 use faculties::mcp::{Bytes, Faculty};
 use faculties::out::{Out, Part};
-use faculties::schemas::body::{
-    DEFAULT_SCOPE_ID as BODY, KIND_CAPTURE, KIND_INTENT,
-};
+use faculties::schemas::body::{DEFAULT_SCOPE_ID as BODY, KIND_CAPTURE, KIND_INTENT};
 use faculties::storage::Storage;
 use hifitime::{Duration, Epoch};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use triblespace::core::capability::CapabilityResource;
-use triblespace::core::collection::{private_policy, Collection, CollectionStoreExt};
+use triblespace::core::collection::{Collection, CollectionStoreExt, private_policy};
 use triblespace::core::repo::StorageFlush;
 use triblespace::prelude::blobencodings::{RawBytes, SimpleArchive, UTF8String};
 use triblespace::prelude::inlineencodings::{Handle, NsTAIInterval};
-use triblespace::prelude::{genid, Fragment, Id, Inline, IntoInline, TryToInline};
+use triblespace::prelude::{Fragment, Id, Inline, IntoInline, TryToInline, genid};
 
 use super::*;
-use crate::faculty_artifact::{artifact_resource, FacultyExportSpec, LoadedFaculty};
+use crate::faculty_artifact::{FacultyExportSpec, LoadedFaculty, artifact_resource};
 use crate::rust_faculty::{
-    build_input_resource as rust_build_input_resource, compile_verified_sources, RustBuildSpec,
-    RustDepKit, RustSourceFile, RustToolchain, DEFAULT_RUST_GUEST_DIRECT_CRATES,
-    DEFAULT_RUST_GUEST_PACKAGE,
+    DEFAULT_RUST_GUEST_DIRECT_CRATES, DEFAULT_RUST_GUEST_PACKAGE, RustBuildSpec, RustDepKit,
+    RustSourceFile, RustToolchain, build_input_resource as rust_build_input_resource,
+    compile_verified_sources,
 };
 
 const SYM_LIST: &str = "erlkonig_body_list";
@@ -311,15 +307,25 @@ fn body_guest_all_3_tools_match_hosted_byte_for_byte() {
     });
     fx.commit_body(tie_a);
     fx.commit_body(tie_b);
-    // Guest resolves equal-time intrinsic-ID ties even before an LWW register is seeded.
+    // The guest uses the same event-ID tiebreaker as the hosted reader.
     let tie_g = fx.call_guest(SYM_INTENT_GET, false, &json!({})).unwrap();
-    assert!(tie_g.text == "alpha intent\n" || tie_g.text == "beta intent\n", "{}", tie_g.text);
-    // An ordinary hosted intent write seeds the attached LWW register into snapshot.collections()
-    // so ensure_downstream advances it on all subsequent guest writes too.
+    assert!(
+        tie_g.text == "alpha intent\n" || tie_g.text == "beta intent\n",
+        "{}",
+        tie_g.text
+    );
+    // Alternate hosted and guest writes against the same facts.
     let seeded_h = fx
-        .call_hosted("body_intent_set", &json!({"text": "hosted baseline intent"}))
+        .call_hosted(
+            "body_intent_set",
+            &json!({"text": "hosted baseline intent"}),
+        )
         .unwrap();
-    assert!(seeded_h.text.ends_with(" set: hosted baseline intent\n"), "{}", seeded_h.text);
+    assert!(
+        seeded_h.text.ends_with(" set: hosted baseline intent\n"),
+        "{}",
+        seeded_h.text
+    );
     assert_eq!(
         fx.call_guest(SYM_INTENT_GET, false, &json!({})).unwrap(),
         fx.call_hosted("body_intent_get", &json!({})).unwrap()
@@ -327,7 +333,11 @@ fn body_guest_all_3_tools_match_hosted_byte_for_byte() {
 
     // Append a newer literal intent through the guest (including literal "@file" text!).
     let set_g = fx
-        .call_guest(SYM_INTENT_SET, true, &json!({"text": "look toward @window"}))
+        .call_guest(
+            SYM_INTENT_SET,
+            true,
+            &json!({"text": "look toward @window"}),
+        )
         .unwrap();
     assert!(
         set_g.text.starts_with("  intent ") && set_g.text.ends_with(" set: look toward @window\n"),
@@ -338,6 +348,51 @@ fn body_guest_all_3_tools_match_hosted_byte_for_byte() {
     let got_h = fx.call_hosted("body_intent_get", &json!({})).unwrap();
     assert_eq!(got_g, got_h);
     assert_eq!(got_g.text, "look toward @window\n");
+}
+
+#[test]
+fn shared_body_ignores_multi_tag_records_even_with_an_old_register() {
+    use triblespace::core::collection::lww_register::register_coordinates;
+    use triblespace::core::metadata;
+    use triblespace::macros::entity;
+
+    let fx = BodyFixture::new();
+    fx.call_hosted("body_intent_set", &json!({"text":"garden"}))
+        .unwrap();
+    // A tagged journal entry has two tags, like a recovered health report.
+    let other = entity! {
+        metadata::tag*: [*genid(), *genid()],
+        metadata::created_at: tai_point_ns(4_100_000_000_000_000_000),
+    };
+    fx.commit_body(other);
+    let read = || {
+        let guest = fx.call_guest(SYM_INTENT_GET, false, &json!({})).unwrap();
+        assert_eq!(
+            guest,
+            fx.call_hosted("body_intent_get", &json!({})).unwrap()
+        );
+        guest.text
+    };
+    assert_eq!(read(), "garden\n");
+
+    // Recreate the legacy attachment. The conflicting register is still
+    // invalid for callers that ask for it, but Body no longer needs it.
+    fx.storage
+        .with_store(|store, signer, runtime| {
+            let register = store
+                .attach(
+                    fx.body_source,
+                    register_coordinates(metadata::tag.id(), metadata::created_at.id()),
+                )
+                .map_err(|e| anyhow!("{e:?}"))?;
+            runtime.block_on(faculties::storage::seed_attached(store, register, signer))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read(), "garden\n");
+    fx.call_guest(SYM_INTENT_SET, true, &json!({"text":"window"}))
+        .unwrap();
+    assert_eq!(read(), "window\n");
 }
 
 #[test]
@@ -372,18 +427,19 @@ fn body_guest_partial_cover_strict_intent_tolerant_list_and_guards() {
     );
 
     // Read-only pin enforcement and invalid argument refusals.
-    assert!(fx
-        .call_guest(SYM_INTENT_SET, false, &json!({"text": "blocked"}))
-        .is_err());
-    assert!(fx
-        .call_guest(SYM_INTENT_SET, true, &json!({}))
-        .is_err());
-    assert!(fx
-        .call_guest(SYM_LIST, false, &json!({"extra": 1}))
-        .is_err());
-    assert!(fx
-        .call_guest(SYM_INTENT_GET, false, &json!({"extra": 1}))
-        .is_err());
+    assert!(
+        fx.call_guest(SYM_INTENT_SET, false, &json!({"text": "blocked"}))
+            .is_err()
+    );
+    assert!(fx.call_guest(SYM_INTENT_SET, true, &json!({})).is_err());
+    assert!(
+        fx.call_guest(SYM_LIST, false, &json!({"extra": 1}))
+            .is_err()
+    );
+    assert!(
+        fx.call_guest(SYM_INTENT_GET, false, &json!({"extra": 1}))
+            .is_err()
+    );
 }
 
 #[test]
@@ -464,8 +520,7 @@ fn body_guest_compiles_with_default_rust_dep_kit_and_runs() {
         fx.call_guest(SYM_LIST, false, &json!({})).unwrap(),
         fx.call_hosted("body_list", &json!({})).unwrap()
     );
-    // Seed the Body intent register once via hosted, then verify kit-compiled guest
-    // body_intent_set keeps it current for both guest and hosted body_intent_get.
+    // Both readers must see the kit-compiled write after a hosted write.
     fx.call_hosted("body_intent_set", &json!({"text": "hosted seed"}))
         .unwrap();
     let set = fx

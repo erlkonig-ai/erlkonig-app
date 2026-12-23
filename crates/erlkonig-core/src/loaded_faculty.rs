@@ -2363,4 +2363,6 @@ mod rust_teams_tests;
 #[cfg(test)]
 mod rust_voice_tests;
 #[cfg(test)]
+mod rust_zooid_tests;
+#[cfg(test)]
 mod tests;
