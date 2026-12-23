@@ -14,3 +14,42 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/knowledge_health/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/knowledge_health/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/knowledge_health/src/lib.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_health"
+entry_symbol = "erlkonig_knowledge_health"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_tag_counts"
+entry_symbol = "erlkonig_knowledge_tag_counts"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_quality"
+entry_symbol = "erlkonig_knowledge_quality"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_hubs"
+entry_symbol = "erlkonig_knowledge_hubs"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_risk"
+entry_symbol = "erlkonig_knowledge_risk"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_orphans"
+entry_symbol = "erlkonig_knowledge_orphans"
+required_roles = ["wiki"]

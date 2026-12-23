@@ -14,3 +14,28 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/patience/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/patience/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/patience/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/cognition.rs"
+repo = "faculties"
+source_path = "src/schemas/cognition.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/patience.rs"
+repo = "faculties"
+source_path = "src/schemas/patience.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "patience_extend"
+entry_symbol = "erlkonig_patience_extend"
+required_roles = ["cognition"]
+write_roles = ["cognition"]

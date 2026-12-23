@@ -15,3 +15,28 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/linkedin/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/linkedin/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/linkedin/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/relations.rs"
+repo = "faculties"
+source_path = "src/schemas/relations.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "linkedin_review"
+entry_symbol = "erlkonig_linkedin_review"
+required_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "linkedin_resolve"
+entry_symbol = "erlkonig_linkedin_resolve"
+required_roles = ["relations"]
+write_roles = ["relations"]

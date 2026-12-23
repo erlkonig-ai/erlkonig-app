@@ -15,3 +15,85 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/memory/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/memory/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/memory/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/relations.rs"
+repo = "faculties"
+source_path = "src/schemas/relations.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/blockdag.rs"
+repo = "faculties"
+source_path = "src/schemas/blockdag.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_raw"
+entry_symbol = "erlkonig_memory_raw"
+required_roles = ["memory-journal"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_meta"
+entry_symbol = "erlkonig_memory_meta"
+required_roles = ["memory-journal"]
+optional_roles = ["relations", "archive"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_create"
+entry_symbol = "erlkonig_memory_create"
+required_roles = ["memory-journal"]
+optional_roles = ["relations", "files"]
+write_roles = ["memory-journal"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_correct"
+entry_symbol = "erlkonig_memory_correct"
+required_roles = ["memory-journal"]
+optional_roles = ["relations"]
+write_roles = ["memory-journal"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_respan"
+entry_symbol = "erlkonig_memory_respan"
+required_roles = ["memory-journal"]
+write_roles = ["memory-journal"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_respan_instants"
+entry_symbol = "erlkonig_memory_respan_instants"
+required_roles = ["memory-journal"]
+write_roles = ["memory-journal"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_respan_seams"
+entry_symbol = "erlkonig_memory_respan_seams"
+required_roles = ["memory-journal"]
+write_roles = ["memory-journal"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_tag"
+entry_symbol = "erlkonig_memory_tag"
+required_roles = ["memory-journal"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_list"
+entry_symbol = "erlkonig_memory_list"
+required_roles = ["memory-journal"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_check"
+entry_symbol = "erlkonig_memory_check"
+required_roles = ["memory-journal"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_density"
+entry_symbol = "erlkonig_memory_density"
+required_roles = ["memory-journal"]

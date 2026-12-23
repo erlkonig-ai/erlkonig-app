@@ -14,3 +14,56 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/decisions/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/decisions/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/decisions/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/decide.rs"
+repo = "faculties"
+source_path = "src/schemas/decide.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "decisions_propose"
+entry_symbol = "erlkonig_decisions_propose"
+required_roles = ["decide"]
+write_roles = ["decide"]
+
+[[package.metadata.erlkonig.tools]]
+name = "decisions_factor"
+entry_symbol = "erlkonig_decisions_factor"
+required_roles = ["decide"]
+write_roles = ["decide"]
+
+[[package.metadata.erlkonig.tools]]
+name = "decisions_resolve"
+entry_symbol = "erlkonig_decisions_resolve"
+required_roles = ["decide"]
+write_roles = ["decide"]
+
+[[package.metadata.erlkonig.tools]]
+name = "decisions_reconcile"
+entry_symbol = "erlkonig_decisions_reconcile"
+required_roles = ["decide"]
+write_roles = ["decide"]
+
+[[package.metadata.erlkonig.tools]]
+name = "decisions_list"
+entry_symbol = "erlkonig_decisions_list"
+required_roles = ["decide"]
+
+[[package.metadata.erlkonig.tools]]
+name = "decisions_show"
+entry_symbol = "erlkonig_decisions_show"
+required_roles = ["decide"]
+
+[[package.metadata.erlkonig.tools]]
+name = "decisions_resolve_id"
+entry_symbol = "erlkonig_decisions_resolve_id"
+required_roles = ["decide"]

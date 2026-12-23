@@ -2317,6 +2317,7 @@ impl WorkspaceFacultyRuntime {
     }
 }
 
+pub mod guest_manifest;
 pub mod host_abi;
 
 #[cfg(test)]

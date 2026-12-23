@@ -13,3 +13,27 @@ crate-type = ["cdylib"]
 anybytes.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/schema_catalog/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/schema_catalog/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/schema_catalog/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/atlas.rs"
+repo = "faculties"
+source_path = "src/schemas/atlas.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "schemas_list"
+entry_symbol = "erlkonig_schemas_list"
+required_roles = ["atlas"]
+
+[[package.metadata.erlkonig.tools]]
+name = "schemas_show"
+entry_symbol = "erlkonig_schemas_show"
+required_roles = ["atlas"]

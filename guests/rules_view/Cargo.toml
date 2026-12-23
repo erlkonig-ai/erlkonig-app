@@ -15,3 +15,60 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/rules_view/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/rules_view/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/rules_view/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/rules.rs"
+repo = "faculties"
+source_path = "src/schemas/rules.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/decide.rs"
+repo = "faculties"
+source_path = "src/schemas/decide.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/habit.rs"
+repo = "faculties"
+source_path = "src/schemas/habit.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/quota.rs"
+repo = "faculties"
+source_path = "src/schemas/quota.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "rules_view_seed"
+entry_symbol = "erlkonig_rules_view_seed"
+required_roles = ["rules"]
+write_roles = ["rules"]
+
+[[package.metadata.erlkonig.tools]]
+name = "rules_view_list"
+entry_symbol = "erlkonig_rules_view_list"
+required_roles = ["rules"]
+
+[[package.metadata.erlkonig.tools]]
+name = "rules_view_show"
+entry_symbol = "erlkonig_rules_view_show"
+required_roles = ["rules"]
+
+[[package.metadata.erlkonig.tools]]
+name = "rules_view_publish"
+entry_symbol = "erlkonig_rules_view_publish"
+required_roles = ["rules"]
+write_roles = ["rules"]
+
+[[package.metadata.erlkonig.tools]]
+name = "rules_view_run"
+entry_symbol = "erlkonig_rules_view_run"
+required_roles = ["rules"]
+optional_roles = ["compass", "wiki", "decide", "habit", "quota", "code"]

@@ -15,3 +15,33 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/quota/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/quota/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/quota/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/quota.rs"
+repo = "faculties"
+source_path = "src/schemas/quota.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "quota_record"
+entry_symbol = "erlkonig_quota_record"
+required_roles = ["quota"]
+write_roles = ["quota"]
+
+[[package.metadata.erlkonig.tools]]
+name = "quota_show"
+entry_symbol = "erlkonig_quota_show"
+required_roles = ["quota"]
+
+[[package.metadata.erlkonig.tools]]
+name = "quota_history"
+entry_symbol = "erlkonig_quota_history"
+required_roles = ["quota"]

@@ -15,3 +15,42 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/diagnostics/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/diagnostics/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/diagnostics/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/cognition.rs"
+repo = "faculties"
+source_path = "src/schemas/cognition.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/triage.rs"
+repo = "faculties"
+source_path = "src/schemas/triage.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "diagnostics_loops"
+entry_symbol = "erlkonig_diagnostics_loops"
+required_roles = ["cognition"]
+
+[[package.metadata.erlkonig.tools]]
+name = "diagnostics_timeline"
+entry_symbol = "erlkonig_diagnostics_timeline"
+required_roles = ["cognition"]
+
+[[package.metadata.erlkonig.tools]]
+name = "diagnostics_turn"
+entry_symbol = "erlkonig_diagnostics_turn"
+required_roles = ["cognition"]
+
+[[package.metadata.erlkonig.tools]]
+name = "diagnostics_chunk"
+entry_symbol = "erlkonig_diagnostics_chunk"
+required_roles = ["memory-journal"]

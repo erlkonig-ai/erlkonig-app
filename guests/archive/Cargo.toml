@@ -15,3 +15,32 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/archive/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/archive/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/archive/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/blockdag.rs"
+repo = "faculties"
+source_path = "src/schemas/blockdag.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/archive_v3.rs"
+repo = "faculties"
+source_path = "src/schemas/archive_v3.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "archive_show"
+entry_symbol = "erlkonig_archive_show"
+required_roles = ["archive"]
+
+[[package.metadata.erlkonig.tools]]
+name = "archive_thread"
+entry_symbol = "erlkonig_archive_thread"
+required_roles = ["archive"]

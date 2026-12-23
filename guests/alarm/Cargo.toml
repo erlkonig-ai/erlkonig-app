@@ -15,3 +15,56 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/alarm/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/alarm/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/alarm/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/alarm.rs"
+repo = "faculties"
+source_path = "src/schemas/alarm.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/message.rs"
+repo = "faculties"
+source_path = "src/schemas/message.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/quota.rs"
+repo = "faculties"
+source_path = "src/schemas/quota.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/relations.rs"
+repo = "faculties"
+source_path = "src/schemas/relations.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "alarm_show"
+entry_symbol = "erlkonig_alarm_show"
+required_roles = ["alarm"]
+optional_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "alarm_ack"
+entry_symbol = "erlkonig_alarm_ack"
+required_roles = ["alarm", "relations"]
+write_roles = ["alarm"]
+
+[[package.metadata.erlkonig.tools]]
+name = "alarm_resolve"
+entry_symbol = "erlkonig_alarm_resolve"
+required_roles = ["alarm", "relations"]
+write_roles = ["alarm"]
+
+[[package.metadata.erlkonig.tools]]
+name = "alarm_note"
+entry_symbol = "erlkonig_alarm_note"
+required_roles = ["alarm", "relations"]
+write_roles = ["alarm"]

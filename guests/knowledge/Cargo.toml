@@ -15,3 +15,64 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/knowledge/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/knowledge/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/knowledge/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/relations.rs"
+repo = "faculties"
+source_path = "src/schemas/relations.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_show"
+entry_symbol = "erlkonig_knowledge_show"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_list"
+entry_symbol = "erlkonig_knowledge_list"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_history"
+entry_symbol = "erlkonig_knowledge_history"
+required_roles = ["wiki"]
+optional_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_diff"
+entry_symbol = "erlkonig_knowledge_diff"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_tag_list"
+entry_symbol = "erlkonig_knowledge_tag_list"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_tag_mint"
+entry_symbol = "erlkonig_knowledge_tag_mint"
+required_roles = ["wiki"]
+write_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_links"
+entry_symbol = "erlkonig_knowledge_links"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_check"
+entry_symbol = "erlkonig_knowledge_check"
+required_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_fix_truncated"
+entry_symbol = "erlkonig_knowledge_fix_truncated"
+required_roles = ["wiki", "files"]
