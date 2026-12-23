@@ -2323,6 +2323,8 @@ mod rust_knowledge_health_tests;
 #[cfg(test)]
 mod rust_knowledge_tests;
 #[cfg(test)]
+mod rust_linkedin_tests;
+#[cfg(test)]
 mod rust_events_tests;
 #[cfg(test)]
 mod rust_message_tests;
