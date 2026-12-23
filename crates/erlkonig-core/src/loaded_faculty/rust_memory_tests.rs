@@ -1,5 +1,6 @@
 //! Core pure-pile Memory journal tools (`memory_raw`, `memory_meta`,
-//! `memory_create`, `memory_correct`, `memory_respan`, `memory_tag`,
+//! `memory_create`, `memory_correct`, `memory_respan`,
+//! `memory_respan_instants`, `memory_respan_seams`, `memory_tag`,
 //! `memory_list`, `memory_check`, `memory_density`) as a native Rust guest
 //! (`guests/memory`), verified byte-for-byte against hosted
 //! `faculties::memory::mcp::Memory`, including:
@@ -40,7 +41,7 @@ use faculties::schemas::blockdag::{
 use faculties::schemas::cognition::DEFAULT_SCOPE_ID as COGNITION;
 use faculties::schemas::files::{file as file_attrs, DEFAULT_SCOPE_ID as FILES, KIND_FILE, KIND_IMPORT};
 use faculties::schemas::memory::{
-    correction, DEFAULT_SCOPE_ID as MEMORY, KIND_CORRECTION,
+    correction, ctx, DEFAULT_SCOPE_ID as MEMORY, KIND_CHUNK_ID, KIND_CORRECTION,
 };
 use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS;
 use faculties::storage::Storage;
@@ -67,17 +68,21 @@ const SYM_META: &str = "erlkonig_memory_meta";
 const SYM_CREATE: &str = "erlkonig_memory_create";
 const SYM_CORRECT: &str = "erlkonig_memory_correct";
 const SYM_RESPAN: &str = "erlkonig_memory_respan";
+const SYM_RESPAN_INSTANTS: &str = "erlkonig_memory_respan_instants";
+const SYM_RESPAN_SEAMS: &str = "erlkonig_memory_respan_seams";
 const SYM_TAG: &str = "erlkonig_memory_tag";
 const SYM_LIST: &str = "erlkonig_memory_list";
 const SYM_CHECK: &str = "erlkonig_memory_check";
 const SYM_DENSITY: &str = "erlkonig_memory_density";
 
-const ALL_SYMBOLS: [&str; 9] = [
+const ALL_SYMBOLS: [&str; 11] = [
     SYM_RAW,
     SYM_META,
     SYM_CREATE,
     SYM_CORRECT,
     SYM_RESPAN,
+    SYM_RESPAN_INSTANTS,
+    SYM_RESPAN_SEAMS,
     SYM_TAG,
     SYM_LIST,
     SYM_CHECK,
@@ -742,7 +747,8 @@ fn memory_guest_partial_cover_and_refusals() {
     assert_eq!(list_guest.text, list_hosted.text);
     assert!(!list_guest.notes.is_empty());
 
-    // Strict `memory_respan` and `memory_correct` refuse while the cover is incomplete.
+    // Strict `memory_respan`, `memory_correct`, `memory_respan_instants`, and
+    // `memory_respan_seams` refuse while the cover is incomplete (even dry_run).
     assert!(fx
         .call_guest(
             SYM_RESPAN,
@@ -752,6 +758,18 @@ fn memory_guest_partial_cover_and_refusals() {
         .is_err());
     assert!(fx
         .call_guest(SYM_CORRECT, true, &json!({"id": id1, "withdraw": true}))
+        .is_err());
+    assert!(fx
+        .call_guest(SYM_RESPAN_INSTANTS, true, &json!({"dry_run": true}))
+        .is_err());
+    assert!(fx
+        .call_guest(SYM_RESPAN_SEAMS, true, &json!({"dry_run": true}))
+        .is_err());
+    assert!(fx
+        .call_hosted("memory_respan_instants", &json!({"dry_run": true}))
+        .is_err());
+    assert!(fx
+        .call_hosted("memory_respan_seams", &json!({"dry_run": true}))
         .is_err());
 
     // Link-free `memory_create` still succeeds under partial cover (reads nothing, then commits & maintains).
@@ -790,6 +808,18 @@ fn memory_guest_partial_cover_and_refusals() {
         .is_err());
     assert!(fx
         .call_guest(SYM_CHECK, false, &json!({"grain": "0h"}))
+        .is_err());
+    assert!(fx
+        .call_guest(SYM_RESPAN_INSTANTS, false, &json!({"bogus": true}))
+        .is_err());
+    assert!(fx
+        .call_guest(SYM_RESPAN_SEAMS, false, &json!({"bogus": true}))
+        .is_err());
+    assert!(fx
+        .call_guest_roles(SYM_RESPAN_INSTANTS, BTreeSet::new(), false, &json!({}))
+        .is_err());
+    assert!(fx
+        .call_guest_roles(SYM_RESPAN_SEAMS, BTreeSet::new(), false, &json!({}))
         .is_err());
     assert!(fx
         .call_guest_roles(SYM_LIST, BTreeSet::new(), false, &json!({}))
@@ -907,4 +937,419 @@ fn memory_guest_compiles_via_default_rust_dep_kit_and_runs() {
     fx.assert_parity("memory_list", SYM_LIST, &json!({}));
     fx.assert_parity("memory_check", SYM_CHECK, &json!({"grain": "1h"}));
     fx.assert_parity("memory_density", SYM_DENSITY, &json!({}));
+    fx.assert_parity(
+        "memory_respan_instants",
+        SYM_RESPAN_INSTANTS,
+        &json!({"dry_run": true}),
+    );
+    fx.assert_parity(
+        "memory_respan_seams",
+        SYM_RESPAN_SEAMS,
+        &json!({"dry_run": true}),
+    );
+}
+
+#[test]
+fn memory_guest_respan_instants_matches_hosted_across_all_categories() {
+    let seed = |fx: &MemoryFixture| {
+        let add_chunk = |content: ChunkDraftContent,
+                             start: Inline<NsTAIInterval>,
+                             end: Inline<NsTAIInterval>| {
+            let (frag, id) = memory::chunk_fragment(ChunkDraft {
+                content,
+                start_at: start,
+                end_at: end,
+                tags: BTreeSet::new(),
+                references: BTreeSet::new(),
+                about_exec_result: None,
+                about_archive_message: None,
+                observed_at: BTreeSet::from([end]),
+                aliases: BTreeSet::new(),
+                corrects: None,
+            })
+            .unwrap();
+            fx.commit_to(fx.memory_source, frag);
+            id
+        };
+
+        // 1. Explicit DATE..DATE near stamp (`range in its own text`).
+        add_chunk(
+            ChunkDraftContent::Text(
+                "2026-12-20T09:00:00..2026-12-20T09:15:00 Morning note".to_owned(),
+            ),
+            tai_point(2026, 12, 20, 9, 15, 0),
+            tai_point(2026, 12, 20, 9, 15, 0),
+        );
+        // 2. Explicit DATE TIME/DATE TIME with offset near stamp.
+        add_chunk(
+            ChunkDraftContent::Text(
+                "2026-12-20 10:00+01:00/2026-12-20 10:30+01:00 Slash offset note".to_owned(),
+            ),
+            tai_point(2026, 12, 20, 9, 30, 0),
+            tai_point(2026, 12, 20, 9, 30, 0),
+        );
+        // 3. Duration prefix (`10m ...`) near stamp.
+        add_chunk(
+            ChunkDraftContent::Text("10m Quick debugging pass".to_owned()),
+            tai_point(2026, 12, 20, 10, 0, 0),
+            tai_point(2026, 12, 20, 10, 0, 0),
+        );
+        // 4. Far-off range (>2 days from stamp) -> moment + review category.
+        add_chunk(
+            ChunkDraftContent::Text(
+                "2025-01-01T00:00:00..2025-01-01T01:00:00 Quoted old range".to_owned(),
+            ),
+            tai_point(2026, 12, 20, 11, 0, 0),
+            tai_point(2026, 12, 20, 11, 0, 0),
+        );
+        // 5. Four plain zero-length entries (>3 exercises the 3-example cap).
+        for minute in [10u8, 11, 12, 13] {
+            add_chunk(
+                ChunkDraftContent::Text(format!("Plain instant entry at 12:{minute:02}")),
+                tai_point(2026, 12, 20, 12, minute, 0),
+                tai_point(2026, 12, 20, 12, minute, 0),
+            );
+        }
+        // 6. Historical inverted range (`start > end`) committed directly -> turned forward.
+        {
+            let inv_id = Id::from_hex("A1B2C3D4E5F60718293A4B5C6D7E8F90").unwrap();
+            let mut inv_frag = Fragment::empty();
+            let summary_h = inv_frag.put::<UTF8String, _>("Inverted span text".to_owned());
+            let inv_start = tai_point(2026, 12, 20, 13, 30, 0);
+            let inv_end = tai_point(2026, 12, 20, 13, 0, 0);
+            inv_frag += entity! { triblespace::prelude::ExclusiveId::force_ref(&inv_id) @
+                metadata::tag: KIND_CHUNK_ID,
+                ctx::summary: summary_h,
+                ctx::start_at: inv_start,
+                ctx::end_at: inv_end,
+                metadata::created_at: inv_end,
+            };
+            fx.commit_to(fx.memory_source, inv_frag);
+        }
+        // 7. Zero-length image chunk -> `image (skipped)`.
+        add_chunk(
+            ChunkDraftContent::Image(vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]),
+            tai_point(2026, 12, 20, 14, 0, 0),
+            tai_point(2026, 12, 20, 14, 0, 0),
+        );
+        // 8. Already-respanned zero-length text chunk -> `already respanned`.
+        let already_old = add_chunk(
+            ChunkDraftContent::Text("Already moved instant".to_owned()),
+            tai_point(2026, 12, 20, 15, 0, 0),
+            tai_point(2026, 12, 20, 15, 0, 0),
+        );
+        let (moved_frag, moved_id) = memory::chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::Text("Already moved instant".to_owned()),
+            start_at: tai_point(2026, 12, 20, 14, 59, 57),
+            end_at: tai_point(2026, 12, 20, 15, 0, 0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([tai_point(2026, 12, 20, 15, 0, 0)]),
+            aliases: BTreeSet::new(),
+            corrects: None,
+        })
+        .unwrap();
+        let mut combined = moved_frag;
+        combined += memory::respan_edge(moved_id, already_old);
+        fx.commit_to(fx.memory_source, combined);
+    };
+
+    let fx_h = MemoryFixture::new();
+    let fx_g = MemoryFixture::new();
+    seed(&fx_h);
+    seed(&fx_g);
+
+    // dry_run: true on read-only pin matches hosted byte-for-byte with zero writes.
+    let h_dry = fx_h
+        .call_hosted("memory_respan_instants", &json!({"dry_run": true}))
+        .unwrap();
+    let g_dry = fx_g
+        .call_guest(SYM_RESPAN_INSTANTS, false, &json!({"dry_run": true}))
+        .unwrap();
+    assert_eq!(g_dry, h_dry);
+    assert!(g_dry.text.contains("range in its own text"));
+    assert!(g_dry.text.contains("far-off range in text (given a moment; review)"));
+    assert!(g_dry.text.contains("a moment ending at the stamp"));
+    assert!(g_dry.text.contains("inverted, turned forward"));
+    assert!(g_dry.text.contains("image (skipped)"));
+    assert!(g_dry.text.contains("already respanned"));
+    assert!(g_dry.text.contains("dry run: 9 respan(s) would be written as one commit"));
+
+    // Read-only pin refuses mutating dry_run=false.
+    assert!(fx_g
+        .call_guest(SYM_RESPAN_INSTANTS, false, &json!({"dry_run": false}))
+        .is_err());
+
+    // Apply in one commit on both hosted and guest.
+    let h_apply = fx_h
+        .call_hosted("memory_respan_instants", &json!({"dry_run": false}))
+        .unwrap();
+    let g_apply = fx_g
+        .call_guest(SYM_RESPAN_INSTANTS, true, &json!({"dry_run": false}))
+        .unwrap();
+    assert_eq!(g_apply, h_apply);
+    assert!(g_apply.text.contains("9 respan(s) written as one commit"));
+
+    // Post-commit state matches byte-for-byte via list & check.
+    assert_eq!(
+        fx_g.call_guest(SYM_LIST, false, &json!({})).unwrap(),
+        fx_h.call_hosted("memory_list", &json!({})).unwrap()
+    );
+    assert_eq!(
+        fx_g.call_guest(SYM_CHECK, false, &json!({"grain": "1h"})).unwrap(),
+        fx_h.call_hosted("memory_check", &json!({"grain": "1h"})).unwrap()
+    );
+
+    // Repeat apply finds nothing to do (all 10 text instants now `already respanned`).
+    let h_repeat = fx_h
+        .call_hosted("memory_respan_instants", &json!({}))
+        .unwrap();
+    let g_repeat = fx_g
+        .call_guest(SYM_RESPAN_INSTANTS, true, &json!({}))
+        .unwrap();
+    assert_eq!(g_repeat, h_repeat);
+    assert!(g_repeat.text.contains("nothing to do"));
+}
+
+#[test]
+fn memory_guest_respan_seams_matches_hosted_and_preserves_image_atomicity() {
+    let seed = |fx: &MemoryFixture| {
+        let add = |text: String, start: Inline<NsTAIInterval>, end: Inline<NsTAIInterval>| {
+            let (frag, _) = memory::chunk_fragment(ChunkDraft {
+                content: ChunkDraftContent::Text(text),
+                start_at: start,
+                end_at: end,
+                tags: BTreeSet::new(),
+                references: BTreeSet::new(),
+                about_exec_result: None,
+                about_archive_message: None,
+                observed_at: BTreeSet::from([end]),
+                aliases: BTreeSet::new(),
+                corrects: None,
+            })
+            .unwrap();
+            fx.commit_to(fx.memory_source, frag);
+        };
+
+        // 1. Exact 1h arc ending 60s before next chunk (exact boundaries -> closed).
+        add(
+            "Exact 1h arc with 60s gap".to_owned(),
+            tai_point(2026, 12, 10, 0, 0, 0),
+            tai_point(2026, 12, 10, 1, 0, 0),
+        );
+        add(
+            "Follower at +60s".to_owned(),
+            tai_point(2026, 12, 10, 1, 1, 0),
+            tai_point(2026, 12, 10, 1, 5, 0),
+        );
+
+        // 2. 1h arc ending 61s before next chunk (outside minute -> NOT closed).
+        add(
+            "1h arc with 61s gap".to_owned(),
+            tai_point(2026, 12, 10, 3, 0, 0),
+            tai_point(2026, 12, 10, 4, 0, 0),
+        );
+        add(
+            "Follower at +61s".to_owned(),
+            tai_point(2026, 12, 10, 4, 1, 1),
+            tai_point(2026, 12, 10, 4, 5, 0),
+        );
+
+        // 3. Narrow (<1h) chunk ending 1s before next chunk (NOT closed).
+        add(
+            "59m59s chunk".to_owned(),
+            tai_point(2026, 12, 10, 6, 0, 1),
+            tai_point(2026, 12, 10, 7, 0, 0),
+        );
+        add(
+            "Follower at +1s".to_owned(),
+            tai_point(2026, 12, 10, 7, 0, 1),
+            tai_point(2026, 12, 10, 7, 5, 0),
+        );
+
+        // 4. Pisib's two-step seam case (`c87a0c6d`): 1h arc ending 12:00:00 with
+        //    an exact-end chunk at 12:00:00 plus entries at 12:00:20 and 12:00:40.
+        //    First run extends to :20; second run extends again to :40.
+        add(
+            "Noon arc".to_owned(),
+            tai_point(2026, 12, 10, 11, 0, 0),
+            tai_point(2026, 12, 10, 12, 0, 0),
+        );
+        add(
+            "Exact-end entry at 12:00:00".to_owned(),
+            tai_point(2026, 12, 10, 12, 0, 0),
+            tai_point(2026, 12, 10, 12, 0, 10),
+        );
+        add(
+            "Entry at 12:00:20".to_owned(),
+            tai_point(2026, 12, 10, 12, 0, 20),
+            tai_point(2026, 12, 10, 12, 0, 30),
+        );
+        add(
+            "Entry at 12:00:40".to_owned(),
+            tai_point(2026, 12, 10, 12, 0, 40),
+            tai_point(2026, 12, 10, 12, 1, 0),
+        );
+
+        // 5. Twelve more 1h arcs on Dec 11..12 so total seams > 12 (exercises `... N more`).
+        for idx in 0u8..12 {
+            let day = 11 + (idx / 6);
+            let h = (idx % 6) * 4;
+            add(
+                format!("Bulk seam arc #{idx}"),
+                tai_point(2026, 12, day, h, 0, 0),
+                tai_point(2026, 12, day, h + 1, 0, 0),
+            );
+            add(
+                format!("Bulk seam follower #{idx}"),
+                tai_point(2026, 12, day, h + 1, 0, 5),
+                tai_point(2026, 12, day, h + 1, 2, 0),
+            );
+        }
+    };
+
+    let fx_h = MemoryFixture::new();
+    let fx_g = MemoryFixture::new();
+    seed(&fx_h);
+    seed(&fx_g);
+
+    // dry_run: true on read-only pin matches hosted byte-for-byte including `... N more`.
+    let h_dry = fx_h
+        .call_hosted("memory_respan_seams", &json!({"dry_run": true}))
+        .unwrap();
+    let g_dry = fx_g
+        .call_guest(SYM_RESPAN_SEAMS, false, &json!({"dry_run": true}))
+        .unwrap();
+    assert_eq!(g_dry, h_dry);
+    assert!(g_dry.text.contains("... 2 more"));
+    assert!(g_dry.text.contains("dry run: 14 seam(s) would be closed as one commit"));
+
+    // Run 1: closes 14 seams (including Noon arc -> 12:00:20).
+    let h_run1 = fx_h.call_hosted("memory_respan_seams", &json!({})).unwrap();
+    let g_run1 = fx_g
+        .call_guest(SYM_RESPAN_SEAMS, true, &json!({}))
+        .unwrap();
+    assert_eq!(g_run1, h_run1);
+    assert!(g_run1.text.contains("14 seam(s) closed as one commit"));
+
+    // Run 2: Pisib's second step extends Noon arc from 12:00:20 -> 12:00:40.
+    let h_run2 = fx_h.call_hosted("memory_respan_seams", &json!({})).unwrap();
+    let g_run2 = fx_g
+        .call_guest(SYM_RESPAN_SEAMS, true, &json!({}))
+        .unwrap();
+    assert_eq!(g_run2, h_run2);
+    assert!(g_run2.text.contains("1 seam(s) closed as one commit"));
+    assert!(g_run2.text.contains("2026-12-10T11:00:00..2026-12-10T12:00:40"));
+
+    // Run 3: settled -> `nothing to do`.
+    let h_run3 = fx_h.call_hosted("memory_respan_seams", &json!({})).unwrap();
+    let g_run3 = fx_g
+        .call_guest(SYM_RESPAN_SEAMS, true, &json!({}))
+        .unwrap();
+    assert_eq!(g_run3, h_run3);
+    assert_eq!(g_run3.text, "nothing to do
+");
+
+    assert_eq!(
+        fx_g.call_guest(SYM_LIST, false, &json!({})).unwrap(),
+        fx_h.call_hosted("memory_list", &json!({})).unwrap()
+    );
+
+    // Astra's wide-image atomicity control (`74591687`): one qualifying text seam
+    // followed by one qualifying 1h image-only seam. dry_run plans both; apply
+    // fails on the image seam and commits ZERO earlier text repairs.
+    let seed_img = |fx: &MemoryFixture| {
+        let (text_arc, _) = memory::chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::Text("Earlier text seam".to_owned()),
+            start_at: tai_point(2026, 12, 15, 0, 0, 0),
+            end_at: tai_point(2026, 12, 15, 1, 0, 0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([tai_point(2026, 12, 15, 1, 0, 0)]),
+            aliases: BTreeSet::new(),
+            corrects: None,
+        })
+        .unwrap();
+        let (text_next, _) = memory::chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::Text("Follower 1".to_owned()),
+            start_at: tai_point(2026, 12, 15, 1, 0, 10),
+            end_at: tai_point(2026, 12, 15, 1, 2, 0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([tai_point(2026, 12, 15, 1, 2, 0)]),
+            aliases: BTreeSet::new(),
+            corrects: None,
+        })
+        .unwrap();
+        let (img_arc, _) = memory::chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::Image(vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 5, 6, 7, 8]),
+            start_at: tai_point(2026, 12, 15, 3, 0, 0),
+            end_at: tai_point(2026, 12, 15, 4, 0, 0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([tai_point(2026, 12, 15, 4, 0, 0)]),
+            aliases: BTreeSet::new(),
+            corrects: None,
+        })
+        .unwrap();
+        let (img_next, _) = memory::chunk_fragment(ChunkDraft {
+            content: ChunkDraftContent::Text("Follower 2".to_owned()),
+            start_at: tai_point(2026, 12, 15, 4, 0, 10),
+            end_at: tai_point(2026, 12, 15, 4, 2, 0),
+            tags: BTreeSet::new(),
+            references: BTreeSet::new(),
+            about_exec_result: None,
+            about_archive_message: None,
+            observed_at: BTreeSet::from([tai_point(2026, 12, 15, 4, 2, 0)]),
+            aliases: BTreeSet::new(),
+            corrects: None,
+        })
+        .unwrap();
+        fx.commit_to(fx.memory_source, text_arc + text_next + img_arc + img_next);
+    };
+
+    let fx_ih = MemoryFixture::new();
+    let fx_ig = MemoryFixture::new();
+    seed_img(&fx_ih);
+    seed_img(&fx_ig);
+
+    let before_list = fx_ig.call_guest(SYM_LIST, false, &json!({})).unwrap();
+    let ih_dry = fx_ih
+        .call_hosted("memory_respan_seams", &json!({"dry_run": true}))
+        .unwrap();
+    let ig_dry = fx_ig
+        .call_guest(SYM_RESPAN_SEAMS, false, &json!({"dry_run": true}))
+        .unwrap();
+    assert_eq!(ig_dry, ih_dry);
+    assert!(ig_dry.text.contains("dry run: 2 seam(s) would be closed as one commit"));
+
+    let ih_err = fx_ih
+        .call_hosted("memory_respan_seams", &json!({}))
+        .unwrap_err();
+    let ig_err = fx_ig
+        .call_guest(SYM_RESPAN_SEAMS, true, &json!({}))
+        .unwrap_err();
+    assert!(
+        ih_err.to_string().contains("respanning an image memory is not supported yet")
+            && ig_err.to_string().contains("respanning an image memory is not supported yet"),
+        "hosted={ih_err:?}, guest={ig_err:?}"
+    );
+
+    // Atomic: earlier text seam was NOT committed on either host or guest.
+    assert_eq!(
+        fx_ig.call_guest(SYM_LIST, false, &json!({})).unwrap(),
+        before_list
+    );
+    assert_eq!(
+        fx_ih.call_hosted("memory_list", &json!({})).unwrap(),
+        before_list
+    );
 }
