@@ -1,10 +1,10 @@
-//! Pure-pile Code catalogue query tools (`code_find`, `code_uses`, `code_show`,
-//! `code_dup`, `code_stats`) as a native Rust guest.
+//! Pure-pile Code catalogue query and upward-structure tools (`code_find`,
+//! `code_uses`, `code_show`, `code_dup`, `code_stats`, `code_structure`) as a
+//! native Rust guest.
 //!
 //! Leaves host-git `code_ingest`/`code_blame`, WeMM/BM25 `code_index`/
-//! `code_search`/`code_candidates`, Discord-coupled `code_share`, Avalanche
-//! `code_structure`, and Rust-resolver `code_definition`/`code_references` on
-//! built-in Rust.
+//! `code_search`/`code_candidates`, Discord-coupled `code_share`, and
+//! Rust-resolver `code_definition`/`code_references` on built-in Rust.
 //!
 //! Compiles `faculties/src/schemas/code.rs` directly via `#[path]` (zero
 //! mirrored `code::*` pins, zero new `RustDepKit` crates) and preserves exact
@@ -14,22 +14,26 @@
 //! content blobs via `OP_TRY_GET_BLOB`, and byte-for-byte presentation parity
 //! with hosted `faculties::code::mcp::Code`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use anybytes::View;
 use erlkonig_guest::{Host, HostTexts};
 use triblespace::core::blob::{Blob, IntoBlob};
-use triblespace::core::id::Id;
+use triblespace::core::id::{ufoid, Id};
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
+use triblespace::core::reactive::analysis::{analyze, TerminationVerdict};
+use triblespace::core::reactive::schema as r;
+use triblespace::core::reactive::{text, Environment, Progress};
 use triblespace::core::repo::BlobStoreGet;
-use triblespace::macros::{find, pattern};
+use triblespace::core::trible::{Trible, TribleSet};
+use triblespace::macros::{exists, find, pattern};
 use triblespace::prelude::{
     attributes,
-    blobencodings::{RawBytes, UTF8String},
+    blobencodings::{self, RawBytes, UTF8String},
     inlineencodings::{self, Handle, LineLocation, NsTAIInterval},
-    Inline, TryFromInline,
+    Inline, IntoInline,
 };
 
 #[allow(dead_code)]
@@ -37,8 +41,9 @@ use triblespace::prelude::{
 mod code_schema;
 
 use code_schema::{
-    attrs, ItemKind, Visibility, DEFAULT_SCOPE_ID as CODE_SCOPE_ID, EXTRACTOR_RUST_SYN_V2_NAME,
-    KIND_ITEM, KIND_REF_MARK, KIND_SCAN,
+    attrs, ItemKind, Visibility, DEFAULT_SCOPE_ID as CODE_SCOPE_ID, EXTRACTOR_RUST_SYN_V2,
+    EXTRACTOR_RUST_SYN_V2_NAME, KIND_BINDING, KIND_DECLARATION, KIND_ITEM, KIND_OCCURRENCE,
+    KIND_PLACEMENT, KIND_REF_MARK, KIND_RESOLUTION, KIND_SCAN, RESOLVER_RUST_NAV_V1,
 };
 
 mod file_attr {
@@ -61,6 +66,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_code_show" => code_show,
     "erlkonig_code_dup" => code_dup,
     "erlkonig_code_stats" => code_stats,
+    "erlkonig_code_structure" => code_structure,
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +435,16 @@ impl<'a> Texts<'a> {
         let text = value.to_string();
         self.seen.insert(handle.raw, text.clone());
         Ok(text)
+    }
+
+    fn try_get(&mut self, handle: TextHandle) -> Option<String> {
+        if let Some(text) = self.seen.get(&handle.raw) {
+            return Some(text.clone());
+        }
+        let bytes = self.reader.try_get_raw(handle.raw).ok()??;
+        let text = std::str::from_utf8(&bytes).ok()?.to_owned();
+        self.seen.insert(handle.raw, text.clone());
+        Some(text)
     }
 
     fn first(&mut self, handles: Vec<TextHandle>) -> Result<Option<String>, String> {
@@ -1364,5 +1380,1102 @@ fn code_stats(host: &Host) -> Result<String, String> {
     };
     out.push('\n');
     write_provenance(&provenance, &mut out);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Upward Avalanche structure compiler (mirroring `faculties/src/code/upward.rs`)
+// ---------------------------------------------------------------------------
+
+mod upward_attrs {
+    use super::*;
+
+    attributes! {
+        /// Scopes a scan to one upward-compilation run (`?scan @selected ?scope`).
+        "7D532D316CFA7C958127F6061822C48D" as pub selected: inlineencodings::GenId;
+        /// Target type name requested for containment analysis (`?scope @target_type ?type_text`).
+        "A6A84A5D973F0F1C01DB8547D6C47E08" as pub target_type:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+        /// A unit belonging to the selected scan (`?unit @unit_in_scope ?scope`).
+        "89C5B11DF04831D589D1E47B84337E67" as pub unit_in_scope: inlineencodings::GenId;
+        /// Geometric bridge: innermost placement enclosing an occurrence (`?pl @encloses_occ ?occ`).
+        "4B6C3639874575C703C528D320399D06" as pub encloses_occ: inlineencodings::GenId;
+        /// Geometric bridge: placement defining a declaration (`?pl @defines_decl ?decl`).
+        "849EFB422322269A074A19CD7D9F91B6" as pub defines_decl: inlineencodings::GenId;
+        /// Snapshot-verified binding validity in a specific scan (`?bind @binding_valid_in ?scan`).
+        "06F98FD67E0548B99C5356B16B4D0C24" as pub binding_valid_in: inlineencodings::GenId;
+        /// Resolved structural type edge (`?src_item @structural_type_edge ?dst_item`).
+        "3766A79E831DB7B70FC220DF7C962169" as pub structural_type_edge: inlineencodings::GenId;
+        /// Direct target type in a `struct`/`enum`/`union` field (`?item @holds_target_direct ?type_text`).
+        "ADE8723D139E8B03AEF0C8CA0772DA73" as pub holds_target_direct:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Direct target type on a `type` alias RHS (`?item @aliases_target_direct ?type_text`).
+        "B209A3B7736A5C9A5BBB88C57973739A" as pub aliases_target_direct:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Transitive target type containment through fields and/or type aliases (`?item @holds_target ?type_text`).
+        "832C711135FA54EE8145CA34EB634E3E" as pub holds_target:
+            inlineencodings::Handle<blobencodings::UTF8String>;
+        /// UML composition edge (`?src_item @uml_composes ?dst_item`, field of struct/enum/union -> type).
+        "A8545D8F224EB423F2220E2D5F266070" as pub uml_composes: inlineencodings::GenId;
+        /// General non-field UML dependency (`?src_item @uml_uses ?dst_item`, e.g. impl/fn referencing a type).
+        "E8B91F48F114E182BDF61E42BA572A97" as pub uml_uses: inlineencodings::GenId;
+        /// Staged intermediate: placement in selected scan (`?pl @pl_in_scope ?scope`).
+        "11538BB3E49F112F3D457B53573F11E5" as pub pl_in_scope: inlineencodings::GenId;
+        /// Staged intermediate: resolved type occurrence -> declaration (`?occ @resolved_binds ?decl`).
+        "EF7E04E17B30ECA1E318FF1B7D11E293" as pub resolved_binds: inlineencodings::GenId;
+        /// Staged intermediate: declaration -> item in selected scan (`?decl @decl_item ?dst`).
+        "6D7B236E7A93B2AD086ECDE433D655F5" as pub decl_item: inlineencodings::GenId;
+        /// Staged intermediate: item -> referenced item (`?src @item_type_ref ?dst`).
+        "9F46BB07137D43DCBB14EA5C0E75E103" as pub item_type_ref: inlineencodings::GenId;
+    }
+}
+
+const UPWARD_BOUNDARY: &str = "syntactic rust-syn-v2 + rust-nav-v1 only; forgets macro expansion, cfg, trait/method dispatch, and cross-crate definitions; retained vs ephemeral lifetime stays a human/review judgement";
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct ContainmentHit {
+    path: String,
+    item: String,
+    kind: String,
+    target_type: String,
+    witness: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct UmlEdge {
+    src_path: String,
+    src_name: String,
+    src_kind: String,
+    dst_path: String,
+    dst_name: String,
+    dst_kind: String,
+}
+
+struct CompiledScan {
+    derived: TribleSet,
+    verdict: TerminationVerdict,
+    strata: usize,
+    total_firings: usize,
+    total_units: usize,
+    v2_units: usize,
+    nav_covered: bool,
+}
+
+fn contains_span(outer: (u64, u64, u64, u64), inner: (u64, u64, u64, u64)) -> bool {
+    (outer.0, outer.1) <= (inner.0, inner.1) && (inner.2, inner.3) <= (outer.2, outer.3)
+}
+
+fn span_size(span: (u64, u64, u64, u64)) -> (u64, u64) {
+    (
+        span.2.saturating_sub(span.0),
+        if span.2 == span.0 {
+            span.3.saturating_sub(span.1)
+        } else {
+            u64::MAX
+        },
+    )
+}
+
+fn insert_edge(out: &mut TribleSet, s: Id, a: Id, o: Id) {
+    let v: Inline<inlineencodings::GenId> = o.to_inline();
+    out.insert(&Trible::force(&s, &a, &v));
+}
+
+fn insert_text_edge(out: &mut TribleSet, s: Id, a: Id, o: TextHandle) {
+    out.insert(&Trible::force(&s, &a, &o));
+}
+
+fn project_scan_inputs<P: TriblePattern + ?Sized>(
+    facts: &P,
+    scan: Id,
+) -> (TribleSet, usize, usize, bool) {
+    let mut out = TribleSet::new();
+
+    let units: BTreeSet<Id> =
+        find!(u: Id, pattern!(facts, [{ scan @ attrs::holds: ?u }])).collect();
+    let total_units = units.len();
+    let mut v2_units = 0usize;
+
+    let nav_covered = find!(
+        mark: Id,
+        pattern!(facts, [{ ?mark @
+            metadata::tag: &KIND_RESOLUTION,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUST_NAV_V1,
+        }])
+    )
+    .next()
+    .is_some();
+
+    let mut scan_paths: BTreeSet<TextHandle> = BTreeSet::new();
+    let mut all_declared: BTreeSet<Id> = BTreeSet::new();
+    let mut placements_by_unit: HashMap<Id, Vec<(Id, (u64, u64, u64, u64))>> = HashMap::new();
+    let mut items_in_scan: BTreeSet<Id> = BTreeSet::new();
+
+    for &unit in &units {
+        insert_edge(&mut out, scan, attrs::holds.id(), unit);
+        for (ext,) in find!((ext: Id), pattern!(facts, [{ unit @ attrs::extractor: ?ext }])) {
+            insert_edge(&mut out, unit, attrs::extractor.id(), ext);
+            if ext == EXTRACTOR_RUST_SYN_V2 {
+                v2_units += 1;
+            }
+        }
+        for (path_h,) in
+            find!((path_h: TextHandle), pattern!(facts, [{ unit @ attrs::path: ?path_h }]))
+        {
+            scan_paths.insert(path_h);
+        }
+        for (nf,) in find!((nf: Id), pattern!(facts, [{ unit @ attrs::declares: ?nf }])) {
+            all_declared.insert(nf);
+        }
+
+        let mut pls = Vec::new();
+        for (pl, it, range) in find!(
+            (pl: Id, it: Id, range: SpanValue),
+            pattern!(facts, [{ ?pl @
+                metadata::tag: &KIND_PLACEMENT,
+                attrs::unit: unit,
+                attrs::item: ?it,
+                attrs::source_range: ?range,
+            }])
+        ) {
+            insert_edge(&mut out, pl, attrs::unit.id(), unit);
+            insert_edge(&mut out, pl, attrs::item.id(), it);
+            items_in_scan.insert(it);
+            pls.push((pl, span_parts(range)));
+        }
+        placements_by_unit.insert(unit, pls);
+    }
+
+    for &it in &items_in_scan {
+        for (k,) in find!((k: TextHandle), pattern!(facts, [{ it @ attrs::kind: ?k }])) {
+            insert_text_edge(&mut out, it, attrs::kind.id(), k);
+        }
+        for (ft,) in
+            find!((ft: TextHandle), pattern!(facts, [{ it @ attrs::field_type: ?ft }]))
+        {
+            insert_text_edge(&mut out, it, attrs::field_type.id(), ft);
+        }
+        for (at,) in
+            find!((at: TextHandle), pattern!(facts, [{ it @ attrs::alias_type: ?at }]))
+        {
+            insert_text_edge(&mut out, it, attrs::alias_type.id(), at);
+        }
+    }
+
+    let role_def = text_handle("definition");
+    let role_type = text_handle("type");
+    let mut seen_decls: BTreeSet<Id> = BTreeSet::new();
+
+    for (&unit, pls) in &placements_by_unit {
+        for (occ, range, role) in find!(
+            (occ: Id, range: SpanValue, role: TextHandle),
+            pattern!(facts, [{ ?occ @
+                metadata::tag: &KIND_OCCURRENCE,
+                attrs::unit: unit,
+                attrs::source_range: ?range,
+                attrs::role: ?role,
+            }])
+        ) {
+            if role != role_def && role != role_type {
+                continue;
+            }
+            insert_text_edge(&mut out, occ, attrs::role.id(), role);
+            let occ_span = span_parts(range);
+            let enclosing_pl = pls
+                .iter()
+                .filter(|(_, pspan)| contains_span(*pspan, occ_span))
+                .min_by_key(|(_, pspan)| span_size(*pspan))
+                .map(|(pl, _)| *pl);
+
+            if let Some(pl) = enclosing_pl {
+                insert_edge(&mut out, pl, upward_attrs::encloses_occ.id(), occ);
+                for (decl,) in
+                    find!((decl: Id), pattern!(facts, [{ occ @ attrs::binds: ?decl }]))
+                {
+                    insert_edge(&mut out, occ, attrs::binds.id(), decl);
+                    seen_decls.insert(decl);
+                    if role == role_def {
+                        insert_edge(&mut out, pl, upward_attrs::defines_decl.id(), decl);
+                    }
+                }
+            }
+
+            for (bind,) in find!(
+                (bind: Id),
+                pattern!(facts, [{ ?bind @ metadata::tag: &KIND_BINDING, attrs::occurrence: occ }])
+            ) {
+                let relies_ok =
+                    find!(nf: Id, pattern!(facts, [{ bind @ attrs::relies: ?nf }]))
+                        .all(|nf| all_declared.contains(&nf));
+                let present_ok = find!(
+                    p: TextHandle,
+                    pattern!(facts, [{ bind @ attrs::present: ?p }])
+                )
+                .all(|p| scan_paths.contains(&p));
+                let absent_ok = find!(
+                    p: TextHandle,
+                    pattern!(facts, [{ bind @ attrs::absent: ?p }])
+                )
+                .all(|p| !scan_paths.contains(&p));
+                if relies_ok && present_ok && absent_ok {
+                    insert_edge(&mut out, bind, upward_attrs::binding_valid_in.id(), scan);
+                    insert_edge(&mut out, bind, attrs::occurrence.id(), occ);
+                    for (decl,) in
+                        find!((decl: Id), pattern!(facts, [{ bind @ attrs::binds: ?decl }]))
+                    {
+                        insert_edge(&mut out, bind, attrs::binds.id(), decl);
+                        seen_decls.insert(decl);
+                        if role == role_def {
+                            if let Some(pl) = enclosing_pl {
+                                insert_edge(&mut out, pl, upward_attrs::defines_decl.id(), decl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for &decl in &seen_decls {
+        if exists!(
+            (),
+            pattern!(facts, [{ decl @ metadata::tag: &KIND_DECLARATION }])
+        ) {
+            insert_edge(&mut out, decl, metadata::tag.id(), KIND_DECLARATION);
+        }
+    }
+
+    (out, total_units, v2_units, nav_covered)
+}
+
+fn parse_upward_rules() -> (TribleSet, Vec<Id>) {
+    let mut aliases: Vec<(&str, Id)> = vec![
+        ("holds", attrs::holds.id()),
+        ("extractor", attrs::extractor.id()),
+        ("unit", attrs::unit.id()),
+        ("item", attrs::item.id()),
+        ("kind", attrs::kind.id()),
+        ("field_type", attrs::field_type.id()),
+        ("alias_type", attrs::alias_type.id()),
+        ("role", attrs::role.id()),
+        ("binds", attrs::binds.id()),
+        ("occurrence", attrs::occurrence.id()),
+        ("tag", metadata::tag.id()),
+        ("selected", upward_attrs::selected.id()),
+        ("target_type", upward_attrs::target_type.id()),
+        ("unit_in_scope", upward_attrs::unit_in_scope.id()),
+        ("pl_in_scope", upward_attrs::pl_in_scope.id()),
+        ("encloses_occ", upward_attrs::encloses_occ.id()),
+        ("defines_decl", upward_attrs::defines_decl.id()),
+        ("binding_valid_in", upward_attrs::binding_valid_in.id()),
+        ("resolved_binds", upward_attrs::resolved_binds.id()),
+        ("decl_item", upward_attrs::decl_item.id()),
+        ("item_type_ref", upward_attrs::item_type_ref.id()),
+        ("structural_type_edge", upward_attrs::structural_type_edge.id()),
+        ("holds_target_direct", upward_attrs::holds_target_direct.id()),
+        ("aliases_target_direct", upward_attrs::aliases_target_direct.id()),
+        ("holds_target", upward_attrs::holds_target.id()),
+        ("uml_composes", upward_attrs::uml_composes.id()),
+        ("uml_uses", upward_attrs::uml_uses.id()),
+    ];
+    for var_name in [
+        "scan",
+        "scope",
+        "u",
+        "pl",
+        "it",
+        "k_field",
+        "k_type",
+        "k_use",
+        "target",
+        "v2",
+        "rt",
+        "kind_decl",
+        "src",
+        "dst",
+        "occ",
+        "decl",
+        "bind",
+        "outer",
+        "inner",
+    ] {
+        aliases.push((var_name, *ufoid()));
+    }
+
+    let mut rule_src = String::new();
+    let mut emit_rule = |literals: &[&str], matches: &[&str], emits: &[&str]| {
+        let rid = *ufoid();
+        rule_src.push_str(&format!("rule id\"{rid:x}\" {{\n  operation POSITIVE;\n"));
+        for lit in literals {
+            rule_src.push_str(&format!("  literal {lit};\n"));
+        }
+        for m in matches {
+            let cid = *ufoid();
+            rule_src.push_str(&format!("  matches id\"{cid:x}\" {m};\n"));
+        }
+        for e in emits {
+            let cid = *ufoid();
+            rule_src.push_str(&format!("  emits id\"{cid:x}\" {e};\n"));
+        }
+        rule_src.push_str("}\n");
+    };
+
+    let v2_lit = format!("?v2 genid(id\"{:x}\")", EXTRACTOR_RUST_SYN_V2);
+    let kind_decl_lit = format!("?kind_decl genid(id\"{:x}\")", KIND_DECLARATION);
+
+    emit_rule(
+        &[&v2_lit],
+        &[
+            "(?scan @selected ?scope)",
+            "(?scan @holds ?u)",
+            "(?u @extractor ?v2)",
+        ],
+        &["(?u @unit_in_scope ?scope)"],
+    );
+
+    emit_rule(
+        &[],
+        &["(?u @unit_in_scope ?scope)", "(?pl @unit ?u)"],
+        &["(?pl @pl_in_scope ?scope)"],
+    );
+
+    emit_rule(
+        &["?rt utf8(\"type\")"],
+        &[
+            "(?pl @pl_in_scope ?scope)",
+            "(?pl @encloses_occ ?occ)",
+            "(?occ @role ?rt)",
+            "(?occ @binds ?decl)",
+        ],
+        &["(?occ @resolved_binds ?decl)"],
+    );
+    emit_rule(
+        &["?rt utf8(\"type\")"],
+        &[
+            "(?scan @selected ?scope)",
+            "(?bind @binding_valid_in ?scan)",
+            "(?bind @occurrence ?occ)",
+            "(?occ @role ?rt)",
+            "(?bind @binds ?decl)",
+        ],
+        &["(?occ @resolved_binds ?decl)"],
+    );
+
+    emit_rule(
+        &[&kind_decl_lit],
+        &[
+            "(?pl @pl_in_scope ?scope)",
+            "(?pl @defines_decl ?decl)",
+            "(?decl @tag ?kind_decl)",
+            "(?pl @item ?dst)",
+        ],
+        &["(?decl @decl_item ?dst)"],
+    );
+
+    emit_rule(
+        &[],
+        &[
+            "(?pl @pl_in_scope ?scope)",
+            "(?pl @item ?src)",
+            "(?pl @encloses_occ ?occ)",
+            "(?occ @resolved_binds ?decl)",
+            "(?decl @decl_item ?dst)",
+        ],
+        &["(?src @item_type_ref ?dst)"],
+    );
+
+    emit_rule(
+        &[
+            "?k_field utf8(\"struct\")",
+            "?k_field utf8(\"enum\")",
+            "?k_field utf8(\"union\")",
+        ],
+        &["(?src @item_type_ref ?dst)", "(?src @kind ?k_field)"],
+        &[
+            "(?src @structural_type_edge ?dst)",
+            "(?src @uml_composes ?dst)",
+        ],
+    );
+    emit_rule(
+        &["?k_type utf8(\"type\")"],
+        &["(?src @item_type_ref ?dst)", "(?src @kind ?k_type)"],
+        &["(?src @structural_type_edge ?dst)"],
+    );
+    emit_rule(
+        &["?k_use utf8(\"fn\")", "?k_use utf8(\"impl\")"],
+        &["(?src @item_type_ref ?dst)", "(?src @kind ?k_use)"],
+        &["(?src @uml_uses ?dst)"],
+    );
+
+    emit_rule(
+        &[
+            "?k_field utf8(\"struct\")",
+            "?k_field utf8(\"enum\")",
+            "?k_field utf8(\"union\")",
+        ],
+        &[
+            "(?pl @pl_in_scope ?scope)",
+            "(?scope @target_type ?target)",
+            "(?pl @item ?it)",
+            "(?it @kind ?k_field)",
+            "(?it @field_type ?target)",
+        ],
+        &["(?it @holds_target_direct ?target)"],
+    );
+
+    emit_rule(
+        &["?k_type utf8(\"type\")"],
+        &[
+            "(?pl @pl_in_scope ?scope)",
+            "(?scope @target_type ?target)",
+            "(?pl @item ?it)",
+            "(?it @kind ?k_type)",
+            "(?it @alias_type ?target)",
+        ],
+        &["(?it @aliases_target_direct ?target)"],
+    );
+
+    emit_rule(
+        &[],
+        &["(?it @holds_target_direct ?target)"],
+        &["(?it @holds_target ?target)"],
+    );
+    emit_rule(
+        &[],
+        &["(?it @aliases_target_direct ?target)"],
+        &["(?it @holds_target ?target)"],
+    );
+    emit_rule(
+        &[],
+        &[
+            "(?outer @structural_type_edge ?inner)",
+            "(?inner @holds_target ?target)",
+        ],
+        &["(?outer @holds_target ?target)"],
+    );
+
+    let mut header = String::new();
+    for (name, id) in &aliases {
+        header.push_str(&format!("alias {name} = id\"{id:x}\";\n"));
+    }
+    let source = format!("{header}{rule_src}");
+    let fragment = text::parse(source.into_bytes().into()).expect("parse static upward rules");
+    let (_, facts, _, _) = fragment.into_parts();
+    let revisions: Vec<Id> = find!(
+        rev: Id,
+        pattern!(&facts, [{ ?rev @ r::operation: r::POSITIVE }])
+    )
+    .collect();
+    (facts, revisions)
+}
+
+fn compile_scan<P: TriblePattern + ?Sized>(
+    facts: &P,
+    scan: Id,
+    target_types: &[String],
+) -> Result<CompiledScan, String> {
+    let (scan_inputs, total_units, v2_units, nav_covered) = project_scan_inputs(facts, scan);
+    let (rule_facts, rule_revs) = parse_upward_rules();
+    let report = analyze(&rule_facts, rule_revs.iter().copied())
+        .map_err(|err| format!("static analysis of upward rules failed: {err:?}"))?;
+    let verdict = report.termination.clone();
+
+    let scope = *ufoid();
+    let mut scope_facts = TribleSet::new();
+    insert_edge(&mut scope_facts, scan, upward_attrs::selected.id(), scope);
+    for target in target_types {
+        if !target.is_empty() {
+            insert_text_edge(
+                &mut scope_facts,
+                scope,
+                upward_attrs::target_type.id(),
+                text_handle(target),
+            );
+        }
+    }
+
+    let mut env = Environment::new();
+    env.extend(&scan_inputs);
+    env.extend(&rule_facts);
+    env.extend(&scope_facts);
+
+    env.select(rule_revs.iter().copied());
+    let advance = env
+        .advance(10_000_000)
+        .map_err(|err| format!("upward compiler failed: {err:?}"))?;
+    if advance.progress != Progress::Quiescent {
+        return Err("upward compiler did not reach quiescence within firing budget".to_owned());
+    }
+    let total_firings = advance.firings.len();
+
+    Ok(CompiledScan {
+        derived: env.facts().clone(),
+        verdict,
+        strata: report.strata.len(),
+        total_firings,
+        total_units,
+        v2_units,
+        nav_covered,
+    })
+}
+
+fn one_scan<P: TriblePattern + ?Sized>(
+    facts: &P,
+    texts: &mut Texts<'_>,
+    filter: &Filter,
+) -> Result<ScanSummary, String> {
+    let mut scans = select_scans(facts, texts, filter)?;
+    match scans.len() {
+        1 => Ok(scans.remove(0)),
+        0 => Err("no catalogued revision matches; `code stats` lists what is catalogued".to_owned()),
+        _ => Err(format!(
+            "{} revisions match ({}); name one with --repo and --at <repo>@<commit prefix>|worktree|ref:<name>",
+            scans.len(),
+            scans
+                .iter()
+                .map(ScanSummary::label)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn matches_prefix(path: &str, prefix: Option<&str>) -> bool {
+    match prefix {
+        Some(p) if !p.is_empty() => path.starts_with(p),
+        _ => true,
+    }
+}
+
+fn describe_items<P: TriblePattern + ?Sized>(
+    facts: &P,
+    texts: &mut Texts<'_>,
+    scan: Id,
+    items: &BTreeSet<Id>,
+) -> BTreeMap<Id, (String, String, String)> {
+    let mut out = BTreeMap::new();
+    if items.is_empty() {
+        return out;
+    }
+    let units: BTreeSet<Id> =
+        find!(u: Id, pattern!(facts, [{ scan @ attrs::holds: ?u }])).collect();
+    let mut unit_paths: HashMap<Id, String> = HashMap::new();
+    for &u in &units {
+        if let Some((path_h,)) =
+            find!((path_h: TextHandle), pattern!(facts, [{ u @ attrs::path: ?path_h }])).next()
+        {
+            unit_paths.insert(u, texts.try_get(path_h).unwrap_or_else(|| "?".to_owned()));
+        }
+    }
+    for &it in items {
+        let name = find!(
+            h: TextHandle,
+            pattern!(facts, [{ it @ metadata::name: ?h }])
+        )
+        .next()
+        .and_then(|h| texts.try_get(h))
+        .unwrap_or_else(|| "<anon>".to_owned());
+        let kind = find!(
+            h: TextHandle,
+            pattern!(facts, [{ it @ attrs::kind: ?h }])
+        )
+        .next()
+        .and_then(|h| texts.try_get(h))
+        .unwrap_or_else(|| "?".to_owned());
+        let path = find!(
+            u: Id,
+            pattern!(facts, [{ _?pl @ metadata::tag: &KIND_PLACEMENT, attrs::item: it, attrs::unit: ?u }])
+        )
+        .filter_map(|u| unit_paths.get(&u).cloned())
+        .min()
+        .unwrap_or_else(|| "?".to_owned());
+        out.insert(it, (path, name, kind));
+    }
+    out
+}
+
+fn mermaid_node_id(path: &str, name: &str) -> String {
+    let mut out = String::from("n_");
+    for ch in path.chars().chain("::".chars()).chain(name.chars()) {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn shortest_witness(
+    start: Id,
+    target: TextHandle,
+    adj: &HashMap<Id, Vec<Id>>,
+    direct_fields: &BTreeSet<(Id, TextHandle)>,
+    direct_aliases: &BTreeSet<(Id, TextHandle)>,
+    info: &BTreeMap<Id, (String, String, String)>,
+) -> Vec<String> {
+    let mut visited: BTreeSet<Id> = BTreeSet::new();
+    let mut parent: HashMap<Id, Id> = HashMap::new();
+    let mut queue: VecDeque<Id> = VecDeque::new();
+    visited.insert(start);
+    queue.push_back(start);
+
+    let mut found = None;
+    'bfs: while let Some(node) = queue.pop_front() {
+        let Some(neighbors) = adj.get(&node) else {
+            continue;
+        };
+        for &next in neighbors {
+            if !visited.insert(next) {
+                continue;
+            }
+            parent.insert(next, node);
+            if direct_fields.contains(&(next, target)) || direct_aliases.contains(&(next, target)) {
+                found = Some(next);
+                break 'bfs;
+            }
+            queue.push_back(next);
+        }
+    }
+
+    let Some(mut cur) = found else {
+        return Vec::new();
+    };
+    let mut chain_ids = Vec::new();
+    while cur != start {
+        chain_ids.push(cur);
+        cur = parent[&cur];
+    }
+    chain_ids.reverse();
+
+    let mut prev_path = info.get(&start).map(|(p, _, _)| p.as_str()).unwrap_or("");
+    let mut labels = Vec::with_capacity(chain_ids.len());
+    for id in chain_ids {
+        if let Some((path, name, _)) = info.get(&id) {
+            if path.as_str() == prev_path {
+                labels.push(name.clone());
+            } else {
+                labels.push(format!("{path}::{name}"));
+                prev_path = path.as_str();
+            }
+        }
+    }
+    labels
+}
+
+fn code_structure(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["holds", "path_prefix", "uml", "limit", "repo", "at"])?;
+    let raw_holds = host.strings("holds")?;
+    let path_prefix = host.string("path_prefix")?;
+    let include_uml = host.flag("uml")?.unwrap_or(false);
+    let uml_limit = optional_u64(host, "limit", 200)? as usize;
+    let filter = Filter {
+        kind: None,
+        repo: host.string("repo")?,
+        revision: Revision::parse(host.string("at")?.as_deref()),
+    };
+
+    if !host.role_present(CODE_SCOPE_ID)? {
+        return Err("workspace collection role code is unconfigured".to_owned());
+    }
+    let facts = host.facts(CODE_SCOPE_ID);
+    let mut texts = Texts::new(host.texts());
+    let scan = one_scan(&facts, &mut texts, &filter)?;
+
+    let holds: Vec<String> = raw_holds
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let compiled = compile_scan(&facts, scan.id, &holds)?;
+    if !holds.is_empty() && compiled.v2_units == 0 {
+        return Err(format!(
+            "scan {} has 0/{} rust-syn-v2 units; re-ingest with `code ingest` before running structural `--holds` containment",
+            scan.label(),
+            compiled.total_units
+        ));
+    }
+
+    let target_text_by_handle: HashMap<TextHandle, String> = holds
+        .iter()
+        .map(|t| (text_handle(t), t.clone()))
+        .collect();
+
+    let raw_direct_fields: Vec<(Id, TextHandle)> = find!(
+        (it: Id, t: TextHandle),
+        pattern!(&compiled.derived, [{ ?it @ upward_attrs::holds_target_direct: ?t }])
+    )
+    .collect();
+    let raw_direct_aliases: Vec<(Id, TextHandle)> = find!(
+        (it: Id, t: TextHandle),
+        pattern!(&compiled.derived, [{ ?it @ upward_attrs::aliases_target_direct: ?t }])
+    )
+    .collect();
+    let raw_all_holds: Vec<(Id, TextHandle)> = find!(
+        (it: Id, t: TextHandle),
+        pattern!(&compiled.derived, [{ ?it @ upward_attrs::holds_target: ?t }])
+    )
+    .collect();
+    let raw_structural_edges: Vec<(Id, Id)> = find!(
+        (src: Id, dst: Id),
+        pattern!(&compiled.derived, [{ ?src @ upward_attrs::structural_type_edge: ?dst }])
+    )
+    .collect();
+    let raw_composes: Vec<(Id, Id)> = find!(
+        (src: Id, dst: Id),
+        pattern!(&compiled.derived, [{ ?src @ upward_attrs::uml_composes: ?dst }])
+    )
+    .collect();
+    let raw_uses: Vec<(Id, Id)> = find!(
+        (src: Id, dst: Id),
+        pattern!(&compiled.derived, [{ ?src @ upward_attrs::uml_uses: ?dst }])
+    )
+    .collect();
+
+    let mut raw_lexical: Vec<(Id, TextHandle)> = Vec::new();
+    if !holds.is_empty() {
+        let kind_handles = [
+            text_handle("struct"),
+            text_handle("enum"),
+            text_handle("union"),
+            text_handle("type"),
+        ];
+        let units_in_scan: Vec<Id> =
+            find!(u: Id, pattern!(&facts, [{ scan.id @ attrs::holds: ?u }])).collect();
+        let mut scan_items: BTreeSet<Id> = BTreeSet::new();
+        for u in units_in_scan {
+            for it in find!(
+                it: Id,
+                pattern!(&facts, [{ _?pl @ metadata::tag: &KIND_PLACEMENT, attrs::unit: u, attrs::item: ?it }])
+            ) {
+                scan_items.insert(it);
+            }
+        }
+        for &target_h in target_text_by_handle.keys() {
+            for &kh in &kind_handles {
+                for it in find!(
+                    it: Id,
+                    pattern!(&facts, [{ ?it @ metadata::tag: &KIND_ITEM, attrs::kind: kh, attrs::mentions: target_h }])
+                ) {
+                    if scan_items.contains(&it) {
+                        raw_lexical.push((it, target_h));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut needed_items: BTreeSet<Id> = BTreeSet::new();
+    for &(it, _) in raw_direct_fields
+        .iter()
+        .chain(&raw_direct_aliases)
+        .chain(&raw_all_holds)
+        .chain(&raw_lexical)
+    {
+        needed_items.insert(it);
+    }
+    if include_uml {
+        for &(s, d) in raw_composes.iter().chain(&raw_uses) {
+            needed_items.insert(s);
+            needed_items.insert(d);
+        }
+    }
+    let info = describe_items(&facts, &mut texts, scan.id, &needed_items);
+    let prefix = path_prefix.as_deref();
+
+    let direct_field_set: BTreeSet<(Id, TextHandle)> = raw_direct_fields.iter().copied().collect();
+    let direct_alias_set: BTreeSet<(Id, TextHandle)> = raw_direct_aliases.iter().copied().collect();
+    let structural_set: BTreeSet<(Id, TextHandle)> = raw_all_holds.iter().copied().collect();
+
+    let mut structural_adj: HashMap<Id, Vec<Id>> = HashMap::new();
+    for &(src, dst) in &raw_structural_edges {
+        structural_adj.entry(src).or_default().push(dst);
+    }
+    for neighbors in structural_adj.values_mut() {
+        neighbors.sort_by(|a, b| {
+            let ka = info
+                .get(a)
+                .map(|(p, n, _)| (p.as_str(), n.as_str()))
+                .unwrap_or(("", ""));
+            let kb = info
+                .get(b)
+                .map(|(p, n, _)| (p.as_str(), n.as_str()))
+                .unwrap_or(("", ""));
+            ka.cmp(&kb).then_with(|| a.cmp(b))
+        });
+        neighbors.dedup();
+    }
+
+    let to_hit = |(it, th): (Id, TextHandle), witness: Vec<String>| -> Option<ContainmentHit> {
+        let (path, item, kind) = info.get(&it)?;
+        if !matches_prefix(path, prefix) {
+            return None;
+        }
+        let target_type = target_text_by_handle
+            .get(&th)
+            .cloned()
+            .unwrap_or_else(|| "?".to_owned());
+        Some(ContainmentHit {
+            path: path.clone(),
+            item: item.clone(),
+            kind: kind.clone(),
+            target_type,
+            witness,
+        })
+    };
+
+    let mut direct_fields: Vec<ContainmentHit> = direct_field_set
+        .iter()
+        .copied()
+        .filter_map(|pair| to_hit(pair, Vec::new()))
+        .collect();
+    direct_fields.sort();
+    direct_fields.dedup();
+
+    let mut direct_aliases: Vec<ContainmentHit> = direct_alias_set
+        .iter()
+        .copied()
+        .filter_map(|pair| to_hit(pair, Vec::new()))
+        .collect();
+    direct_aliases.sort();
+    direct_aliases.dedup();
+
+    let mut transitive_only: Vec<ContainmentHit> = structural_set
+        .iter()
+        .copied()
+        .filter(|pair| !direct_field_set.contains(pair) && !direct_alias_set.contains(pair))
+        .filter_map(|pair| {
+            let witness = shortest_witness(
+                pair.0,
+                pair.1,
+                &structural_adj,
+                &direct_field_set,
+                &direct_alias_set,
+                &info,
+            );
+            to_hit(pair, witness)
+        })
+        .collect();
+    transitive_only.sort();
+    transitive_only.dedup();
+
+    let mut lexical_only_eliminated: Vec<(String, String, String)> = raw_lexical
+        .into_iter()
+        .filter(|pair| !structural_set.contains(pair))
+        .filter_map(|(it, th)| {
+            let (path, item, _) = info.get(&it)?;
+            if !matches_prefix(path, prefix) {
+                return None;
+            }
+            let target_type = target_text_by_handle
+                .get(&th)
+                .cloned()
+                .unwrap_or_else(|| "?".to_owned());
+            Some((path.clone(), item.clone(), target_type))
+        })
+        .collect();
+    lexical_only_eliminated.sort();
+    lexical_only_eliminated.dedup();
+
+    let (total_uml_composes, uml_composes, total_uml_uses, uml_uses) = if include_uml {
+        let to_edge = |(s, d): (Id, Id)| -> Option<UmlEdge> {
+            let (sp, sn, sk) = info.get(&s)?;
+            let (dp, dn, dk) = info.get(&d)?;
+            if !matches_prefix(sp, prefix) && !matches_prefix(dp, prefix) {
+                return None;
+            }
+            Some(UmlEdge {
+                src_path: sp.clone(),
+                src_name: sn.clone(),
+                src_kind: sk.clone(),
+                dst_path: dp.clone(),
+                dst_name: dn.clone(),
+                dst_kind: dk.clone(),
+            })
+        };
+        let mut composes: Vec<UmlEdge> = raw_composes.into_iter().filter_map(&to_edge).collect();
+        composes.sort();
+        composes.dedup();
+        let total_c = composes.len();
+        if uml_limit > 0 && composes.len() > uml_limit {
+            composes.truncate(uml_limit);
+        }
+
+        let mut uses: Vec<UmlEdge> = raw_uses.into_iter().filter_map(&to_edge).collect();
+        uses.sort();
+        uses.dedup();
+        let total_u = uses.len();
+        if uml_limit > 0 && uses.len() > uml_limit {
+            uses.truncate(uml_limit);
+        }
+        (total_c, composes, total_u, uses)
+    } else {
+        (raw_composes.len(), Vec::new(), raw_uses.len(), Vec::new())
+    };
+
+    let verdict_summary = match &compiled.verdict {
+        TerminationVerdict::WeaklyAcyclic {
+            max_construct_rank, ..
+        } => format!("weakly-acyclic (rank {max_construct_rank})"),
+        TerminationVerdict::PotentialAvalanche { .. } => "potential-avalanche".to_owned(),
+        TerminationVerdict::DynamicProgram { .. } => "dynamic-program".to_owned(),
+    };
+
+    let mut out = String::new();
+    writeln!(
+        out,
+        "structure {} ({}/{} rust-syn-v2 units · rust-nav-v1 {} · Avalanche {} strata / {} firings · {})",
+        scan.label(),
+        compiled.v2_units,
+        compiled.total_units,
+        if compiled.nav_covered { "covered" } else { "absent" },
+        compiled.strata,
+        compiled.total_firings,
+        verdict_summary,
+    )
+    .unwrap();
+    if let Some(prefix) = &path_prefix {
+        writeln!(out, "  path filter: {prefix}").unwrap();
+    }
+    if compiled.v2_units < compiled.total_units {
+        writeln!(
+            out,
+            "  warning: only {}/{} units carry rust-syn-v2; remaining units lack field_type/alias_type facts",
+            compiled.v2_units, compiled.total_units
+        )
+        .unwrap();
+    }
+    if !compiled.nav_covered {
+        writeln!(
+            out,
+            "  note: scan lacks rust-nav-v1 coverage mark; transitive and UML edges are unavailable"
+        )
+        .unwrap();
+    }
+
+    if !holds.is_empty() {
+        writeln!(out, "  targets: {}", holds.join(", ")).unwrap();
+        writeln!(
+            out,
+            "  direct field_type: {} · direct alias_type: {} · transitive-only: {} · lexical-only eliminated: {}",
+            direct_fields.len(),
+            direct_aliases.len(),
+            transitive_only.len(),
+            lexical_only_eliminated.len(),
+        )
+        .unwrap();
+        if !direct_fields.is_empty() {
+            writeln!(out, "direct field_type:").unwrap();
+            for h in &direct_fields {
+                writeln!(
+                    out,
+                    "  {} :: {} ({}) -> {}",
+                    h.path, h.item, h.kind, h.target_type
+                )
+                .unwrap();
+            }
+        }
+        if !direct_aliases.is_empty() {
+            writeln!(out, "direct alias_type:").unwrap();
+            for h in &direct_aliases {
+                writeln!(
+                    out,
+                    "  {} :: {} ({}) -> {}",
+                    h.path, h.item, h.kind, h.target_type
+                )
+                .unwrap();
+            }
+        }
+        if !transitive_only.is_empty() {
+            writeln!(out, "transitive-only:").unwrap();
+            for h in &transitive_only {
+                if h.witness.is_empty() {
+                    writeln!(
+                        out,
+                        "  {} :: {} ({}) -> {}",
+                        h.path, h.item, h.kind, h.target_type
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "  {} :: {} ({}) -> {}  [via {}]",
+                        h.path,
+                        h.item,
+                        h.kind,
+                        h.target_type,
+                        h.witness.join(" -> ")
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        if !lexical_only_eliminated.is_empty() {
+            writeln!(out, "lexical-only mentions eliminated:").unwrap();
+            for (path, item, target) in &lexical_only_eliminated {
+                writeln!(out, "  {path} :: {item} (mentions {target})").unwrap();
+            }
+        }
+    }
+
+    writeln!(
+        out,
+        "uml edges: {} composes (*--) · {} uses (..>)",
+        total_uml_composes, total_uml_uses
+    )
+    .unwrap();
+
+    if include_uml {
+        if uml_composes.len() < total_uml_composes || uml_uses.len() < total_uml_uses {
+            writeln!(
+                out,
+                "  showing {}/{} composes and {}/{} uses (narrow with --path or raise --limit)",
+                uml_composes.len(),
+                total_uml_composes,
+                uml_uses.len(),
+                total_uml_uses,
+            )
+            .unwrap();
+        }
+        writeln!(out, "```mermaid").unwrap();
+        writeln!(out, "classDiagram").unwrap();
+        let mut nodes: BTreeMap<String, String> = BTreeMap::new();
+        for e in uml_composes.iter().chain(&uml_uses) {
+            nodes
+                .entry(mermaid_node_id(&e.src_path, &e.src_name))
+                .or_insert_with(|| format!("{} :: {}", e.src_path, e.src_name));
+            nodes
+                .entry(mermaid_node_id(&e.dst_path, &e.dst_name))
+                .or_insert_with(|| format!("{} :: {}", e.dst_path, e.dst_name));
+        }
+        for (id, label) in &nodes {
+            writeln!(out, "  class {id}[\"{label}\"]").unwrap();
+        }
+        for e in &uml_composes {
+            writeln!(
+                out,
+                "  {} *-- {}",
+                mermaid_node_id(&e.src_path, &e.src_name),
+                mermaid_node_id(&e.dst_path, &e.dst_name),
+            )
+            .unwrap();
+        }
+        for e in &uml_uses {
+            writeln!(
+                out,
+                "  {} ..> {}",
+                mermaid_node_id(&e.src_path, &e.src_name),
+                mermaid_node_id(&e.dst_path, &e.dst_name),
+            )
+            .unwrap();
+        }
+        writeln!(out, "```").unwrap();
+    }
+
+    writeln!(out, "boundary: {UPWARD_BOUNDARY}").unwrap();
     Ok(out)
 }

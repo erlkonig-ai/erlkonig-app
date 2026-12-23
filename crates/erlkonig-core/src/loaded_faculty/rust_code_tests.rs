@@ -1,5 +1,6 @@
-//! Pure-pile Code catalogue query tools (`code_find`, `code_uses`, `code_show`,
-//! `code_dup`, `code_stats`) as a native Rust guest (`guests/code`), verified
+//! Pure-pile Code catalogue query and upward-structure tools (`code_find`,
+//! `code_uses`, `code_show`, `code_dup`, `code_stats`, `code_structure`) as a
+//! native Rust guest (`guests/code`), verified
 //! byte-for-byte against hosted `faculties::code::mcp::Code`, including:
 //! - empty-pile provenance footer ("searched NOTHING"),
 //! - multi-repo and multi-revision selection (`main` ref-mark recency,
@@ -20,18 +21,20 @@
 //!   validation and missing-role refusals, and default `RustDepKit`
 //!   compilation with zero mirrored `code::*` pins.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{anyhow, Result};
 use faculties::code::{
-    self, extract, mcp as hosted_mcp, IntervalValue,
+    self, extract, mcp as hosted_mcp, navigate::store as nav_store, IntervalValue,
 };
 use faculties::mcp::{Bytes, Faculty};
 use faculties::out::{Out, Part};
-use faculties::schemas::code::{Language, DEFAULT_SCOPE_ID as CODE};
+use faculties::schemas::code::{
+    attrs as code_attrs, Language, DEFAULT_SCOPE_ID as CODE, EXTRACTOR_RUST_SYN_V1, KIND_UNIT,
+};
 use faculties::storage::Storage;
 use serde_json::{json, Value};
 use triblespace::core::capability::CapabilityResource;
@@ -54,8 +57,16 @@ const SYM_USES: &str = "erlkonig_code_uses";
 const SYM_SHOW: &str = "erlkonig_code_show";
 const SYM_DUP: &str = "erlkonig_code_dup";
 const SYM_STATS: &str = "erlkonig_code_stats";
+const SYM_STRUCTURE: &str = "erlkonig_code_structure";
 
-const ALL_SYMBOLS: [&str; 5] = [SYM_FIND, SYM_USES, SYM_SHOW, SYM_DUP, SYM_STATS];
+const ALL_SYMBOLS: [&str; 6] = [
+    SYM_FIND,
+    SYM_USES,
+    SYM_SHOW,
+    SYM_DUP,
+    SYM_STATS,
+    SYM_STRUCTURE,
+];
 
 /// Build the `erlkonig-code-guest` cdylib once per test binary.
 static CODE_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -195,6 +206,103 @@ impl CodeFixture {
         }
 
         for (path, source) in files {
+            let lang = Language::of_path(path).expect("supported language");
+            let extracted = extract::extract(source, lang);
+            let (unit_frag, unit) =
+                code::unit_fragment(repo, path, lang, source.as_bytes(), &extracted);
+            frag += unit_frag;
+            frag += code::scan_holds(scan, unit);
+        }
+
+        self.commit_code(frag);
+        scan
+    }
+
+    fn add_resolved_scan(
+        &self,
+        repo: &str,
+        commit: &str,
+        observed_secs: i128,
+        mode: &str,
+        refs: &[(&str, i128)],
+        files: &[(&str, &str)],
+    ) -> Id {
+        let mut frag = code::law_fragment();
+        let repo_h = frag.put::<UTF8String, _>(repo.to_owned());
+        let commit_h = frag.put::<UTF8String, _>(commit.to_owned());
+        let scan_core = code::scan_core(repo_h, commit_h);
+        let scan = scan_core.root().expect("scan root");
+        frag += scan_core;
+        frag += code::scan_annotation(scan, tai_point(observed_secs), mode);
+
+        for (ref_name, seen_secs) in refs {
+            let ref_h = frag.put::<UTF8String, _>((*ref_name).to_owned());
+            let mark_core = code::ref_mark_core(scan, ref_h);
+            let mark = mark_core.root().expect("mark root");
+            frag += mark_core;
+            frag += code::ref_mark_seen(mark, tai_point(*seen_secs));
+        }
+
+        let mut sources = Vec::new();
+        let mut units = HashMap::new();
+        for (path, source) in files {
+            let lang = Language::of_path(path).expect("supported language");
+            let extracted = extract::extract(source, lang);
+            let (unit_frag, unit) =
+                code::unit_fragment(repo, path, lang, source.as_bytes(), &extracted);
+            frag += unit_frag;
+            frag += code::scan_holds(scan, unit);
+            sources.push(((*path).to_owned(), source.as_bytes().to_vec()));
+            units.insert((*path).to_owned(), unit);
+        }
+
+        nav_store::stage_scan(scan, &sources, &units, &nav_store::Fresh, |nav_frag| {
+            frag += nav_frag;
+            Ok(())
+        })
+        .expect("stage rust-nav-v1 bindings for test scan");
+
+        self.commit_code(frag);
+        scan
+    }
+
+    fn add_v1_scan(
+        &self,
+        repo: &str,
+        commit: &str,
+        observed_secs: i128,
+        refs: &[(&str, i128)],
+        v1_paths: &[&str],
+        v2_files: &[(&str, &str)],
+    ) -> Id {
+        let mut frag = code::law_fragment();
+        let repo_h = frag.put::<UTF8String, _>(repo.to_owned());
+        let commit_h = frag.put::<UTF8String, _>(commit.to_owned());
+        let scan_core = code::scan_core(repo_h, commit_h);
+        let scan = scan_core.root().expect("scan root");
+        frag += scan_core;
+        frag += code::scan_annotation(scan, tai_point(observed_secs), "commit");
+
+        for (ref_name, seen_secs) in refs {
+            let ref_h = frag.put::<UTF8String, _>((*ref_name).to_owned());
+            let mark_core = code::ref_mark_core(scan, ref_h);
+            let mark = mark_core.root().expect("mark root");
+            frag += mark_core;
+            frag += code::ref_mark_seen(mark, tai_point(*seen_secs));
+        }
+
+        for path in v1_paths {
+            let path_h = frag.put::<UTF8String, _>((*path).to_owned());
+            let unit = genid();
+            frag += triblespace::macros::entity! { &unit @
+                triblespace::core::metadata::tag: KIND_UNIT,
+                code_attrs::path: path_h,
+                code_attrs::extractor: EXTRACTOR_RUST_SYN_V1,
+            };
+            frag += code::scan_holds(scan, unit.id);
+        }
+
+        for (path, source) in v2_files {
             let lang = Language::of_path(path).expect("supported language");
             let extracted = extract::extract(source, lang);
             let (unit_frag, unit) =
@@ -593,10 +701,25 @@ fn code_guest_refuses_unknown_arguments_and_missing_role() {
         .call_guest(SYM_DUP, &json!({"min_lines": -1}))
         .is_err());
 
+    // Unknown arg and negative limit on code_structure refused.
+    assert!(fx
+        .call_guest(SYM_STRUCTURE, &json!({"bogus": true}))
+        .is_err());
+    assert!(fx
+        .call_guest(SYM_STRUCTURE, &json!({"limit": -1}))
+        .is_err());
+
     // Missing code role refused.
     let missing_role = fx
         .call_guest_roles(SYM_STATS, BTreeSet::new(), &json!({}))
         .unwrap_err();
+    let missing_struct_role = fx
+        .call_guest_roles(SYM_STRUCTURE, BTreeSet::new(), &json!({}))
+        .unwrap_err();
+    assert!(
+        missing_struct_role.to_string().contains("unconfigured"),
+        "unexpected error: {missing_struct_role}"
+    );
     assert!(
         missing_role.to_string().contains("unconfigured"),
         "unexpected error: {missing_role}"
@@ -699,4 +822,297 @@ fn code_guest_compiles_via_default_rust_dep_kit_and_runs() {
     );
     fx.assert_parity("code_dup", SYM_DUP, &json!({"cross_repo": true}));
     fx.assert_parity("code_stats", SYM_STATS, &json!({}));
+    fx.assert_parity(
+        "code_structure",
+        SYM_STRUCTURE,
+        &json!({"repo": "alpha", "holds": ["u64"], "uml": true}),
+    );
+}
+
+#[test]
+fn code_structure_guest_matches_hosted_across_containment_uml_and_revisions() {
+    let fx = CodeFixture::new();
+
+    // 0 matching scans refused on both hosted and guest.
+    let h_empty = fx.call_hosted("code_structure", &json!({})).unwrap_err();
+    let g_empty = fx.call_guest(SYM_STRUCTURE, &json!({})).unwrap_err();
+    assert!(
+        h_empty.to_string().contains("no catalogued revision matches")
+            && g_empty.to_string().contains("no catalogued revision matches"),
+        "hosted={h_empty:?}, guest={g_empty:?}"
+    );
+
+    const OLD_LIB: &str = r#"pub mod leaf;
+pub mod mid;
+pub mod top;
+"#;
+    const OLD_LEAF: &str = r#"use std::collections::{BTreeMap, BTreeSet};
+
+pub struct LeafMap {
+    pub inner: BTreeMap<String, u64>,
+}
+
+pub type SetAlias = BTreeSet<u32>;
+
+pub struct OldOnly {
+    pub marker: OldTarget,
+}
+
+pub struct OldTarget {
+    pub id: u64,
+}
+
+/// Lexical-only mention of BTreeMap inside a where bound without holding a BTreeMap field.
+pub struct LexicalOnly<T>
+where
+    T: From<BTreeMap<u8, u8>>,
+{
+    pub raw: T,
+}
+"#;
+    const OLD_MID: &str = r#"use crate::leaf::{LeafMap, SetAlias};
+
+pub struct BetaMid {
+    pub leaf: LeafMap,
+}
+
+pub struct AlphaMid {
+    pub leaf: LeafMap,
+}
+
+pub struct LongHopB {
+    pub leaf: LeafMap,
+}
+
+pub struct LongHopA {
+    pub b: LongHopB,
+}
+
+pub struct AliasHolder {
+    pub s: SetAlias,
+}
+"#;
+    const OLD_TOP: &str = r#"use crate::leaf::LeafMap;
+use crate::mid::{AliasHolder, AlphaMid, BetaMid, LongHopA};
+
+pub struct ShortestTest {
+    pub long: LongHopA,
+    pub beta: BetaMid,
+    pub alpha: AlphaMid,
+}
+
+pub struct AliasOuter {
+    pub h: AliasHolder,
+}
+
+pub fn inspect(t: &ShortestTest) -> &LeafMap {
+    &t.alpha.leaf
+}
+"#;
+
+    // Older scan of `omega` reaches BTreeMap/BTreeSet/OldTarget with two equal-length
+    // short routes (AlphaMid vs BetaMid) and one longer 3-hop route (LongHopA -> LongHopB).
+    fx.add_resolved_scan(
+        "omega",
+        "1111aaaa00001111",
+        1_700_000_100,
+        "commit",
+        &[("old-scan", 1_700_000_100)],
+        &[
+            ("src/lib.rs", OLD_LIB),
+            ("src/leaf.rs", OLD_LEAF),
+            ("src/mid.rs", OLD_MID),
+            ("src/top.rs", OLD_TOP),
+        ],
+    );
+
+    // Newer `main` scan of `omega` removes BTreeMap, BTreeSet, and OldOnly/OldTarget.
+    const NEW_LIB: &str = r#"pub mod leaf;
+pub mod top;
+"#;
+    const NEW_LEAF: &str = r#"pub struct LeafMap {
+    pub count: u64,
+}
+"#;
+    const NEW_TOP: &str = r#"use crate::leaf::LeafMap;
+
+pub struct ShortestTest {
+    pub leaf: LeafMap,
+}
+
+pub fn inspect(t: &ShortestTest) -> &LeafMap {
+    &t.leaf
+}
+"#;
+    fx.add_resolved_scan(
+        "omega",
+        "2222bbbb00002222",
+        1_700_000_200,
+        "commit",
+        &[("main", 1_700_000_200)],
+        &[
+            ("src/lib.rs", NEW_LIB),
+            ("src/leaf.rs", NEW_LEAF),
+            ("src/top.rs", NEW_TOP),
+        ],
+    );
+
+    // 1. Newer `main` scan must NOT inherit older scan's BTreeMap / OldTarget containment.
+    let new_main = fx.assert_parity(
+        "code_structure",
+        SYM_STRUCTURE,
+        &json!({
+            "repo": "omega",
+            "holds": [" BTreeMap ", "", "OldTarget", "BTreeMap"],
+            "uml": true
+        }),
+    );
+    assert!(new_main.text.contains("rust-nav-v1 covered"));
+    assert!(new_main.text.contains("direct field_type: 0 · direct alias_type: 0 · transitive-only: 0"));
+
+    // 2. Older scan (`at: "omega@1111aaaa"` and `at: "omega@ref:old-scan"`) reaches targets,
+    //    picks shortest deterministic witness (`src/mid.rs::AlphaMid -> src/leaf.rs::LeafMap`),
+    //    traces through type alias (`AliasOuter -> src/mid.rs::AliasHolder -> src/leaf.rs::SetAlias`),
+    //    eliminates lexical-only `LexicalOnly`, and emits Mermaid composes + uses edges.
+    let old_full = fx.assert_parity(
+        "code_structure",
+        SYM_STRUCTURE,
+        &json!({
+            "at": "omega@1111aaaa",
+            "holds": [" BTreeSet ", "", "BTreeMap", "OldTarget", "BTreeMap"],
+            "uml": true
+        }),
+    );
+    assert!(old_full.text.contains("direct field_type:"));
+    assert!(old_full.text.contains("direct alias_type:"));
+    assert!(old_full.text.contains("src/leaf.rs :: SetAlias (type) -> BTreeSet"));
+    assert!(
+        old_full.text.contains(
+            "src/top.rs :: ShortestTest (struct) -> BTreeMap  [via src/mid.rs::AlphaMid -> src/leaf.rs::LeafMap]"
+        ),
+        "expected shortest deterministic witness via AlphaMid, got:
+{}",
+        old_full.text
+    );
+    assert!(
+        old_full.text.contains("src/top.rs :: AliasOuter (struct) -> BTreeSet"),
+        "expected transitive hit through type alias, got:
+{}",
+        old_full.text
+    );
+    assert!(
+        old_full.text.contains("lexical-only mentions eliminated:")
+            && old_full.text.contains("src/leaf.rs :: LexicalOnly (mentions BTreeMap)"),
+        "expected lexical-only elimination for LexicalOnly, got:
+{}",
+        old_full.text
+    );
+    assert!(old_full.text.contains("```mermaid"));
+    assert!(old_full.text.contains("*--"));
+    assert!(old_full.text.contains("..>"));
+
+    // 3. Same older scan via `ref:old-scan` + `path_prefix` + `limit: 1` truncation + `limit: 0` unlimited + `uml: false` + `path_prefix: ""`.
+    let limited = fx.assert_parity(
+        "code_structure",
+        SYM_STRUCTURE,
+        &json!({
+            "at": "omega@ref:old-scan",
+            "holds": ["BTreeMap"],
+            "path_prefix": "src/top",
+            "uml": true,
+            "limit": 1
+        }),
+    );
+    assert!(limited.text.contains("  path filter: src/top"));
+    assert!(limited.text.contains("showing 1/"));
+
+    fx.assert_parity(
+        "code_structure",
+        SYM_STRUCTURE,
+        &json!({
+            "at": "omega@ref:old-scan",
+            "holds": ["BTreeMap"],
+            "path_prefix": "",
+            "uml": true,
+            "limit": 0
+        }),
+    );
+    fx.assert_parity(
+        "code_structure",
+        SYM_STRUCTURE,
+        &json!({
+            "at": "omega@ref:old-scan",
+            "holds": ["BTreeMap"],
+            "path_prefix": "src/top",
+            "uml": false
+        }),
+    );
+
+    // 4. Scan without rust-nav-v1 coverage mark reports `rust-nav-v1 absent` note.
+    fx.add_scan(
+        "nonav",
+        "3333cccc00003333",
+        1_700_000_300,
+        "commit",
+        &[("main", 1_700_000_300)],
+        &[("src/lib.rs", "pub struct Boxed { pub m: BTreeMap<u8, u8> }")],
+    );
+    let nonav = fx.assert_parity(
+        "code_structure",
+        SYM_STRUCTURE,
+        &json!({"repo": "nonav", "holds": ["BTreeMap"]}),
+    );
+    assert!(nonav.text.contains("rust-nav-v1 absent"));
+    assert!(nonav.text.contains("note: scan lacks rust-nav-v1 coverage mark"));
+
+    // 5. Multiple matching revisions refused on both hosted and guest.
+    let h_multi = fx.call_hosted("code_structure", &json!({})).unwrap_err();
+    let g_multi = fx.call_guest(SYM_STRUCTURE, &json!({})).unwrap_err();
+    assert!(
+        h_multi.to_string().contains("revisions match")
+            && g_multi.to_string().contains("revisions match"),
+        "hosted={h_multi:?}, guest={g_multi:?}"
+    );
+
+    // 6. Partial v2 scan (1/2) emits v2 coverage warning; v1-only scan (0/1) refuses `holds`
+    //    while still succeeding when `holds` is empty.
+    fx.add_v1_scan(
+        "mixed",
+        "4444dddd00004444",
+        1_700_000_400,
+        &[("main", 1_700_000_400)],
+        &["src/old.rs"],
+        &[("src/new.rs", "pub struct Fresh { pub m: BTreeMap<u8, u8> }")],
+    );
+    let mixed = fx.assert_parity(
+        "code_structure",
+        SYM_STRUCTURE,
+        &json!({"repo": "mixed", "holds": ["BTreeMap"]}),
+    );
+    assert!(mixed.text.contains("warning: only 1/2 units carry rust-syn-v2"));
+
+    fx.add_v1_scan(
+        "legacy",
+        "5555eeee00005555",
+        1_700_000_500,
+        &[("main", 1_700_000_500)],
+        &["src/v1.rs"],
+        &[],
+    );
+    let h_v1 = fx
+        .call_hosted("code_structure", &json!({"repo": "legacy", "holds": ["BTreeMap"]}))
+        .unwrap_err();
+    let g_v1 = fx
+        .call_guest(SYM_STRUCTURE, &json!({"repo": "legacy", "holds": ["BTreeMap"]}))
+        .unwrap_err();
+    assert!(
+        h_v1.to_string().contains("has 0/1 rust-syn-v2 units")
+            && g_v1.to_string().contains("has 0/1 rust-syn-v2 units"),
+        "hosted={h_v1:?}, guest={g_v1:?}"
+    );
+    fx.assert_parity(
+        "code_structure",
+        SYM_STRUCTURE,
+        &json!({"repo": "legacy"}),
+    );
 }
