@@ -455,6 +455,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erlkonig-memory-guest"
+version = "0.1.2"
+dependencies = [
+ "anybytes",
+ "anyhow",
+ "erlkonig-guest",
+ "triblespace",
+]
+
+[[package]]
 name = "erlkonig-message-guest"
 version = "0.1.2"
 dependencies = [

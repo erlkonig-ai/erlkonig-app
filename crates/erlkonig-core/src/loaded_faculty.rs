@@ -2341,6 +2341,8 @@ mod rust_files_tests;
 #[cfg(test)]
 mod rust_mail_tests;
 #[cfg(test)]
+mod rust_memory_tests;
+#[cfg(test)]
 mod rust_posture_tests;
 #[cfg(test)]
 mod rust_rules_view_tests;

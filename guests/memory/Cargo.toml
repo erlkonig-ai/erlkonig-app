@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-memory-guest"
+description = "Core pure-pile Memory journal tools (memory_raw, memory_meta, memory_create, memory_correct, memory_respan, memory_tag, memory_list, memory_check, memory_density) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true

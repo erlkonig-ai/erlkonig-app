@@ -1,0 +1,910 @@
+//! Core pure-pile Memory journal tools (`memory_raw`, `memory_meta`,
+//! `memory_create`, `memory_correct`, `memory_respan`, `memory_tag`,
+//! `memory_list`, `memory_check`, `memory_density`) as a native Rust guest
+//! (`guests/memory`), verified byte-for-byte against hosted
+//! `faculties::memory::mcp::Memory`, including:
+//! - empty journal diagnostics (`memory_tag`, `memory_list`, `memory_check`, `memory_density`),
+//! - `memory_create` with explicit TAI/offset/short ranges, built-in (`finding`)
+//!   and custom tags, active Relations `persona` attribution (`archive::author`),
+//!   hard `[...](memory:<hex>)` references, and optional `image_file_id` from
+//!   both Files entity and single-file import IDs,
+//! - `memory_raw` exact UTF-8 bytes including trailing whitespace/newlines,
+//! - `memory_meta` by prefix and `from..to` range with Relations `written_by`
+//!   (and graceful hex fallback when Relations is absent), `references`/
+//!   `referenced_by`, `supersedes`/`superseded_by`, and optional Archive
+//!   projection metadata (`projects_to`, `raw_author`, `source_locator`),
+//! - `memory_respan` preserving tags, `written_at`, and references while
+//!   standing the old coordinates aside in temporal diagnostics,
+//! - `memory_correct` replace (with `persona`), withdraw, restore, correcting
+//!   through a replacement to its original, and settling concurrent conflicts,
+//! - `memory_tag` counts + filtered entries + non-fatal missing tag blob,
+//! - `memory_list` containment outline & grain layer, `memory_check` gap sweep,
+//!   and `memory_density` BUSHY/coarse/balanced classification,
+//! - tolerant partial-cover reads and link-free writes vs strict complete-view
+//!   refusals on `memory_respan`/`memory_correct`, read-only pin enforcement,
+//!   argument/role refusals, and default `RustDepKit` compilation.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, LazyLock};
+
+use anyhow::{anyhow, Result};
+use faculties::mcp::{Bytes, Faculty};
+use faculties::memory::{self, mcp as hosted_mcp, ChunkDraft, ChunkDraftContent};
+use faculties::out::{Out, Part};
+use faculties::relations::{operations::Relations as RelationsOps, ProfileInput};
+use faculties::schemas::blockdag::{
+    source_projection, DEFAULT_SCOPE_ID as ARCHIVE,
+};
+use faculties::schemas::cognition::DEFAULT_SCOPE_ID as COGNITION;
+use faculties::schemas::files::{file as file_attrs, DEFAULT_SCOPE_ID as FILES, KIND_FILE, KIND_IMPORT};
+use faculties::schemas::memory::{
+    correction, DEFAULT_SCOPE_ID as MEMORY, KIND_CORRECTION,
+};
+use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS;
+use faculties::storage::Storage;
+use serde_json::{json, Value};
+use triblespace::core::capability::CapabilityResource;
+use triblespace::core::collection::{private_policy, Collection, CollectionStoreExt};
+use triblespace::core::metadata;
+use triblespace::core::repo::StorageFlush;
+use triblespace::macros::entity;
+use triblespace::prelude::blobencodings::{RawBytes, SimpleArchive, UTF8String};
+use triblespace::prelude::inlineencodings::{Handle, NsTAIInterval};
+use triblespace::prelude::{genid, Fragment, Id, Inline, TryToInline};
+
+use super::*;
+use crate::faculty_artifact::{artifact_resource, FacultyExportSpec, LoadedFaculty};
+use crate::rust_faculty::{
+    build_input_resource as rust_build_input_resource, compile_verified_sources, RustBuildSpec,
+    RustDepKit, RustSourceFile, RustToolchain, DEFAULT_RUST_GUEST_DIRECT_CRATES,
+    DEFAULT_RUST_GUEST_PACKAGE,
+};
+
+const SYM_RAW: &str = "erlkonig_memory_raw";
+const SYM_META: &str = "erlkonig_memory_meta";
+const SYM_CREATE: &str = "erlkonig_memory_create";
+const SYM_CORRECT: &str = "erlkonig_memory_correct";
+const SYM_RESPAN: &str = "erlkonig_memory_respan";
+const SYM_TAG: &str = "erlkonig_memory_tag";
+const SYM_LIST: &str = "erlkonig_memory_list";
+const SYM_CHECK: &str = "erlkonig_memory_check";
+const SYM_DENSITY: &str = "erlkonig_memory_density";
+
+const ALL_SYMBOLS: [&str; 9] = [
+    SYM_RAW,
+    SYM_META,
+    SYM_CREATE,
+    SYM_CORRECT,
+    SYM_RESPAN,
+    SYM_TAG,
+    SYM_LIST,
+    SYM_CHECK,
+    SYM_DENSITY,
+];
+
+/// Build the `erlkonig-memory-guest` cdylib once per test binary.
+static MEMORY_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
+    let target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+        .map_or_else(|| guests.join("target"), PathBuf::from);
+    let built = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "erlkonig-memory-guest",
+        ])
+        .arg("--target-dir")
+        .arg(&target)
+        .current_dir(&guests)
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "build erlkonig-memory-guest failed:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let name = if cfg!(target_os = "macos") {
+        "liberlkonig_memory_guest.dylib"
+    } else {
+        "liberlkonig_memory_guest.so"
+    };
+    std::fs::read(target.join("release").join(name)).unwrap()
+});
+
+#[derive(Debug, Eq, PartialEq)]
+struct Rendered {
+    text: String,
+    notes: Vec<String>,
+}
+
+fn tai_point(y: i32, m: u8, d: u8, hh: u8, mm: u8, ss: u8) -> Inline<NsTAIInterval> {
+    let epoch = hifitime::Epoch::maybe_from_gregorian_tai(y, m, d, hh, mm, ss, 0).unwrap();
+    let ns = epoch.to_tai_duration().total_nanoseconds();
+    (ns, ns).try_to_inline().unwrap()
+}
+
+struct MemoryFixture {
+    _dir: tempfile::TempDir,
+    storage: Storage,
+    memory_source: Collection<SimpleArchive>,
+    relations_source: Collection<SimpleArchive>,
+    files_source: Collection<SimpleArchive>,
+    archive_source: Collection<SimpleArchive>,
+    hosted: hosted_mcp::Memory,
+    relations: RelationsOps,
+    workspace_id: Id,
+    guest: Arc<LoadedFaculty>,
+}
+
+impl MemoryFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::paths::Layout::new(dir.path().join("data"));
+        std::fs::create_dir_all(&layout.dir).unwrap();
+        crate::init::prepare(&layout.bootstrap()).unwrap();
+        let pile_path = layout.default_pile();
+        let storage = Storage::shared_local(pile_path, Some(layout.default_key()));
+        let (memory_source, relations_source, files_source, archive_source, cognition_source) = storage
+            .with_store(|store, signer, _| {
+                let policy = private_policy(signer.verifying_key());
+                let memory_source: Collection<SimpleArchive> = store
+                    .collection("memory", policy.clone())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let relations_source: Collection<SimpleArchive> = store
+                    .collection("relations", policy.clone())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let files_source: Collection<SimpleArchive> = store
+                    .collection("files", policy.clone())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let archive_source: Collection<SimpleArchive> = store
+                    .collection("archive", policy.clone())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let cognition_source: Collection<SimpleArchive> = store
+                    .collection("cognition", policy)
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok((
+                    memory_source,
+                    relations_source,
+                    files_source,
+                    archive_source,
+                    cognition_source,
+                ))
+            })
+            .unwrap();
+
+        let scoped = storage.with_collections(BTreeMap::from([
+            (MEMORY, memory_source.into()),
+            (RELATIONS, relations_source.into()),
+            (FILES, files_source.into()),
+            (ARCHIVE, archive_source.into()),
+            (COGNITION, cognition_source.into()),
+        ]));
+        let hosted = hosted_mcp::Memory::with_storage(scoped.clone());
+        let relations = RelationsOps::with_storage(scoped.clone());
+        let inputs = CapabilityResource::new([0xB5; 32]);
+        let guest = LoadedFaculty::load_verified_bytes(
+            inputs,
+            artifact_resource(inputs, &MEMORY_IMAGE),
+            &MEMORY_IMAGE,
+        )
+        .unwrap();
+
+        Self {
+            _dir: dir,
+            storage: scoped,
+            memory_source,
+            relations_source,
+            files_source,
+            archive_source,
+            hosted,
+            relations,
+            workspace_id: genid().id,
+            guest,
+        }
+    }
+
+    fn commit_to(&self, col: Collection<SimpleArchive>, fragment: Fragment) {
+        self.storage
+            .with_authored(|writer, _| {
+                writer.commit(col, fragment)?;
+                writer.ensure_downstream(col)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn raw_commit_memory(&self, fragment: Fragment) {
+        self.storage
+            .with_store(|store, signer, _| {
+                store
+                    .commit(self.memory_source, signer, fragment)
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn add_person(&self, label: &str) -> Id {
+        self.relations
+            .add(
+                ProfileInput {
+                    label: label.to_owned(),
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )
+            .unwrap()
+            .person
+    }
+
+    fn add_file_and_import(&self, bytes: &[u8]) -> (Id, Id) {
+        let mut frag = Fragment::empty();
+        let content_h = frag.put::<RawBytes, _>(bytes.to_vec());
+        let name_h = frag.put::<UTF8String, _>("still.png".to_owned());
+        let file_core = entity! { _ @
+            metadata::tag: &KIND_FILE,
+            file_attrs::name: name_h,
+            file_attrs::content: content_h,
+        };
+        let file_id = file_core.root().unwrap();
+        frag += file_core;
+        let import_core = entity! { _ @
+            metadata::tag: &KIND_IMPORT,
+            file_attrs::root: &file_id,
+        };
+        let import_id = import_core.root().unwrap();
+        frag += import_core;
+        self.commit_to(self.files_source, frag);
+        (file_id, import_id)
+    }
+
+    fn call_guest_roles(
+        &self,
+        symbol: &str,
+        read_roles: BTreeSet<Id>,
+        writable: bool,
+        args: &Value,
+    ) -> Result<Rendered> {
+        let mut routes = BTreeMap::new();
+        if read_roles.contains(&MEMORY) {
+            routes.insert(MEMORY, self.memory_source.into());
+        }
+        if read_roles.contains(&RELATIONS) {
+            routes.insert(RELATIONS, self.relations_source.into());
+        }
+        if read_roles.contains(&FILES) {
+            routes.insert(FILES, self.files_source.into());
+        }
+        if read_roles.contains(&ARCHIVE) {
+            routes.insert(ARCHIVE, self.archive_source.into());
+        }
+        let host = ScopedWorkspaceHost {
+            workspace_id: self.workspace_id,
+            allowed_roles: read_roles,
+            allowed_write_roles: if writable {
+                BTreeSet::from([MEMORY])
+            } else {
+                BTreeSet::new()
+            },
+            scoped_storage: self.storage.clone().with_collections(routes),
+        };
+        let mut rendered = Rendered {
+            text: String::new(),
+            notes: Vec::new(),
+        };
+        let mut emit = |part| {
+            match part {
+                Part::Text { text } => rendered.text.push_str(&text),
+                Part::Note { text } => rendered.notes.push(text),
+                other => panic!("unexpected part: {other:?}"),
+            }
+            Ok(())
+        };
+        host_abi::invoke_host_bytes(
+            &self.guest,
+            symbol,
+            &host,
+            args.as_object().unwrap(),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(rendered)
+    }
+
+    fn call_guest(&self, symbol: &str, writable: bool, args: &Value) -> Result<Rendered> {
+        self.call_guest_roles(
+            symbol,
+            BTreeSet::from([MEMORY, RELATIONS, FILES, ARCHIVE]),
+            writable,
+            args,
+        )
+    }
+
+    fn call_hosted(&self, tool: &str, args: &Value) -> Result<Rendered> {
+        let mut rendered = Rendered {
+            text: String::new(),
+            notes: Vec::new(),
+        };
+        let mut emit = |part| {
+            match part {
+                Part::Text { text } => rendered.text.push_str(&text),
+                Part::Note { text } => rendered.notes.push(text),
+                other => panic!("unexpected part: {other:?}"),
+            }
+            Ok(())
+        };
+        self.hosted.call(
+            tool,
+            Bytes::from(serde_json::to_vec(args)?),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(rendered)
+    }
+
+    fn assert_parity(&self, tool: &str, symbol: &str, args: &Value) -> Rendered {
+        let hosted = self
+            .call_hosted(tool, args)
+            .unwrap_or_else(|e| panic!("hosted {tool}({args}) failed: {e:?}"));
+        let guest = self
+            .call_guest(symbol, false, args)
+            .unwrap_or_else(|e| panic!("guest {symbol}({args}) failed: {e:?}"));
+        assert_eq!(
+            guest.text, hosted.text,
+            "byte-for-byte mismatch for {tool}({args})"
+        );
+        assert_eq!(
+            guest.notes, hosted.notes,
+            "notes mismatch for {tool}({args})"
+        );
+        guest
+    }
+}
+
+fn parse_created_id(output: &str) -> String {
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix("id: "))
+        .expect("id: <hex>")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn memory_guest_matches_hosted_across_all_nine_pure_pile_tools() {
+    let fx = MemoryFixture::new();
+    let _fern = fx.add_person("Fern");
+    let moss = fx.add_person("Moss");
+    fx.relations.retire(&format!("{moss:x}")).unwrap();
+    let (file_id, import_id) = fx.add_file_and_import(b"\x89PNG\r\n\x1a\ntest-bytes");
+
+    // Empty journal parity.
+    fx.assert_parity("memory_tag", SYM_TAG, &json!({}));
+    fx.assert_parity("memory_tag", SYM_TAG, &json!({"tag": "missing"}));
+    fx.assert_parity("memory_list", SYM_LIST, &json!({}));
+    fx.assert_parity("memory_check", SYM_CHECK, &json!({"grain": "1h"}));
+    fx.assert_parity("memory_density", SYM_DENSITY, &json!({}));
+
+    // Retired persona refused on write (include_retired = false).
+    assert!(fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({"summary": "By retired persona", "persona": "Moss"})
+        )
+        .is_err());
+
+    // Create base chunk via guest (with built-in `finding` + custom `journal` tags + persona + exact whitespace).
+    let created1 = fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({
+                "summary": "First morning note with trailing space  \nsecond line",
+                "range": "2026-12-20T08:00:00..2026-12-20T09:00:00",
+                "tags": ["finding", "Journal"],
+                "persona": "Fern"
+            }),
+        )
+        .unwrap();
+    let id1 = parse_created_id(&created1.text);
+    assert!(created1
+        .text
+        .starts_with("range: 2026-12-20T08:00:00..2026-12-20T09:00:00\n"));
+
+    // Verify `memory_raw` preserves exact trailing spaces and newlines byte-for-byte.
+    let raw1 = fx.assert_parity("memory_raw", SYM_RAW, &json!({"id": id1}));
+    assert_eq!(
+        raw1.text,
+        "First morning note with trailing space  \nsecond line"
+    );
+
+    // Create second chunk via guest with hard reference + written-stamp offset + Files image_file_id.
+    let created2 = fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({
+                "summary": format!("Following up on [morning](memory:{}) with picture.", &id1[..10]),
+                "range": "2026-12-20 11:00+01:00..2026-12-20 12:00+01:00",
+                "tags": ["journal"],
+                "persona": "Fern",
+                "image_file_id": format!("{file_id:x}")
+            }),
+        )
+        .unwrap();
+    let id2 = parse_created_id(&created2.text);
+    assert!(created2
+        .text
+        .starts_with("range: 2026-12-20T10:00:00..2026-12-20T11:00:00\n"));
+
+    // Also verify single-file import ID works identically for image_file_id.
+    let created_imp = fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({
+                "summary": "Via import id",
+                "range": "2026-12-20T11:00:00Z..2026-12-20T11:30:00Z",
+                "image_file_id": format!("{import_id:x}")
+            }),
+        )
+        .unwrap();
+    let _id_imp = parse_created_id(&created_imp.text);
+
+    // Add a coarse parent arc + 5 more short leaves under it to exercise BUSHY density + containment outline + gap check.
+    let _arc = fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({
+                "summary": "Whole morning arc covering everything",
+                "range": "2026-12-20T08:00:00..2026-12-20T18:00:00",
+                "tags": ["arc"]
+            }),
+        )
+        .unwrap();
+    for idx in 0..5 {
+        let h = 12 + idx;
+        fx.call_guest(
+            SYM_CREATE,
+            true,
+            &json!({
+                "summary": format!("Leaf {idx}"),
+                "range": format!("2026-12-20T{h:02}:00:00..2026-12-20T{h:02}:10:00")
+            }),
+        )
+        .unwrap();
+    }
+
+    // Add an archive-linked chunk to test `memory_meta`'s Archive projection lines.
+    let mut arch_frag = Fragment::empty();
+    let block_id = genid().id;
+    let ns_id = genid().id;
+    let raw_author_h = arch_frag.put::<UTF8String, _>("rowan".to_owned());
+    let loc_h = arch_frag.put::<UTF8String, _>("session/test-archive-loc".to_owned());
+    let proj_core = entity! { _ @
+        source_projection::projects_to: &block_id,
+        source_projection::raw_author: raw_author_h,
+        source_projection::source_namespace: &ns_id,
+        source_projection::source_locator: loc_h,
+    };
+    let arch_msg_id = proj_core.root().unwrap();
+    arch_frag += proj_core;
+    fx.commit_to(fx.archive_source, arch_frag);
+
+    let (arch_chunk_frag, arch_chunk_id) = memory::chunk_fragment(ChunkDraft {
+        content: ChunkDraftContent::Text("Linked archive memory".to_owned()),
+        start_at: tai_point(2026, 12, 20, 17, 0, 0),
+        end_at: tai_point(2026, 12, 20, 17, 5, 0),
+        tags: BTreeSet::new(),
+        references: BTreeSet::new(),
+        about_exec_result: None,
+        about_archive_message: Some(arch_msg_id),
+        observed_at: BTreeSet::from([tai_point(2026, 12, 20, 17, 5, 0)]),
+        aliases: BTreeSet::new(),
+        corrects: None,
+    })
+    .unwrap();
+    fx.commit_to(fx.memory_source, arch_chunk_frag);
+
+    // Byte-for-byte parity across meta (prefix, range, archive-linked), tag, list, check, density.
+    fx.assert_parity("memory_meta", SYM_META, &json!({"selector": &id1[..10]}));
+    fx.assert_parity("memory_meta", SYM_META, &json!({"selector": &id2[..10]}));
+    fx.assert_parity(
+        "memory_meta",
+        SYM_META,
+        &json!({"selector": "2026-12-20T08:00:00..2026-12-20T09:00:00"}),
+    );
+    let arch_meta = fx.assert_parity(
+        "memory_meta",
+        SYM_META,
+        &json!({"selector": format!("{arch_chunk_id:x}")}),
+    );
+    assert!(arch_meta.text.contains("raw_author: rowan"));
+    assert!(arch_meta
+        .text
+        .contains("source_locator: session/test-archive-loc"));
+
+    // Graceful Relations-absent fallback on `memory_meta` (shows hex writer id instead of label).
+    let no_rel_meta = fx
+        .call_guest_roles(
+            SYM_META,
+            BTreeSet::from([MEMORY]),
+            false,
+            &json!({"selector": &id1[..10]}),
+        )
+        .unwrap();
+    assert!(no_rel_meta.text.contains("written_by: "));
+    assert!(!no_rel_meta.text.contains("written_by: Fern"));
+
+    fx.assert_parity("memory_tag", SYM_TAG, &json!({}));
+    fx.assert_parity("memory_tag", SYM_TAG, &json!({"tag": "JOURNAL"}));
+    fx.assert_parity("memory_tag", SYM_TAG, &json!({"tag": "finding"}));
+    fx.assert_parity("memory_list", SYM_LIST, &json!({}));
+    fx.assert_parity("memory_list", SYM_LIST, &json!({"grain": "2h"}));
+    fx.assert_parity("memory_check", SYM_CHECK, &json!({"grain": "30m"}));
+    fx.assert_parity("memory_check", SYM_CHECK, &json!({"grain": "12h"}));
+    fx.assert_parity("memory_density", SYM_DENSITY, &json!({}));
+    fx.assert_parity("memory_density", SYM_DENSITY, &json!({"grain": "12h"}));
+
+    // Respan id1 via guest, verify parity on meta, list, check, density.
+    let respanned = fx
+        .call_guest(
+            SYM_RESPAN,
+            true,
+            &json!({
+                "id": &id1[..10],
+                "range": "2026-12-20T08:15:00..2026-12-20T09:15:00"
+            }),
+        )
+        .unwrap();
+    let id1_moved = parse_created_id(&respanned.text);
+    assert!(respanned.text.contains("which stands aside"));
+    fx.assert_parity("memory_meta", SYM_META, &json!({"selector": &id1_moved}));
+    fx.assert_parity("memory_meta", SYM_META, &json!({"selector": &id1}));
+    fx.assert_parity("memory_list", SYM_LIST, &json!({}));
+
+    // Correct id1_moved (replace -> withdraw -> restore) alongside an independent identical-text
+    // sibling at the exact same span (f0b97dfa / Pisib b059aaf3): `correction::of` keeps the
+    // replacement distinct from the independent sibling, which remains visible throughout.
+    let indep_sibling = fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({
+                "summary": "Corrected morning note",
+                "range": "2026-12-20T08:15:00..2026-12-20T09:15:00"
+            }),
+        )
+        .unwrap();
+    let indep_id = parse_created_id(&indep_sibling.text);
+
+    let replaced = fx
+        .call_guest(
+            SYM_CORRECT,
+            true,
+            &json!({
+                "id": &id1_moved[..10],
+                "text": "Corrected morning note",
+                "persona": "Fern"
+            }),
+        )
+        .unwrap();
+    let repl_id = parse_created_id(&replaced.text);
+    assert_ne!(
+        repl_id, indep_id,
+        "correction::of must keep replacement ID distinct from independent identical-text sibling"
+    );
+    assert!(replaced
+        .text
+        .contains(&format!("stands in the place of {id1} in recall")));
+    fx.assert_parity("memory_raw", SYM_RAW, &json!({"id": repl_id}));
+    let list_after_replace = fx.assert_parity("memory_list", SYM_LIST, &json!({}));
+    assert!(list_after_replace.text.contains(&repl_id));
+    assert!(list_after_replace.text.contains(&indep_id));
+
+    // Naming the replacement corrects its original (`id1`); independent sibling stays visible.
+    let withdrawn = fx
+        .call_guest(SYM_CORRECT, true, &json!({"id": &repl_id, "withdraw": true}))
+        .unwrap();
+    assert!(withdrawn.text.contains(&format!("withdrew {id1} from recall")));
+    let list_after_withdraw = fx.assert_parity("memory_list", SYM_LIST, &json!({}));
+    assert!(!list_after_withdraw.text.contains(&repl_id));
+    assert!(!list_after_withdraw.text.contains(&id1_moved));
+    assert!(list_after_withdraw.text.contains(&indep_id));
+
+    // Restore through the original (`id1`); both the respanned original and independent sibling are visible.
+    let restored = fx
+        .call_guest(SYM_CORRECT, true, &json!({"id": &id1, "restore": true}))
+        .unwrap();
+    assert!(restored.text.contains(&format!("restored {id1} to recall")));
+    let list_after_restore = fx.assert_parity("memory_list", SYM_LIST, &json!({}));
+    assert!(list_after_restore.text.contains(&id1_moved));
+    assert!(list_after_restore.text.contains(&indep_id));
+}
+
+#[test]
+fn memory_guest_settles_concurrent_correction_conflict() {
+    let fx = MemoryFixture::new();
+    let created = fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({
+                "summary": "Original memory",
+                "range": "2026-12-21T01:00:00..2026-12-21T01:05:00"
+            }),
+        )
+        .unwrap();
+    let orig_id = Id::from_hex(&parse_created_id(&created.text)).unwrap();
+
+    // Commit two concurrent correction heads directly.
+    let (c1_frag, c1_id) = memory::chunk_fragment(ChunkDraft {
+        content: ChunkDraftContent::Text("Branch A".to_owned()),
+        start_at: tai_point(2026, 12, 21, 1, 0, 0),
+        end_at: tai_point(2026, 12, 21, 1, 5, 0),
+        tags: BTreeSet::new(),
+        references: BTreeSet::new(),
+        about_exec_result: None,
+        about_archive_message: None,
+        observed_at: BTreeSet::from([tai_point(2026, 12, 21, 1, 6, 0)]),
+        aliases: BTreeSet::new(),
+        corrects: Some(orig_id),
+    })
+    .unwrap();
+    let (c2_frag, c2_id) = memory::chunk_fragment(ChunkDraft {
+        content: ChunkDraftContent::Text("Branch B".to_owned()),
+        start_at: tai_point(2026, 12, 21, 1, 0, 0),
+        end_at: tai_point(2026, 12, 21, 1, 5, 0),
+        tags: BTreeSet::new(),
+        references: BTreeSet::new(),
+        about_exec_result: None,
+        about_archive_message: None,
+        observed_at: BTreeSet::from([tai_point(2026, 12, 21, 1, 7, 0)]),
+        aliases: BTreeSet::new(),
+        corrects: Some(orig_id),
+    })
+    .unwrap();
+    let rec_a = entity! { _ @
+        metadata::tag: &KIND_CORRECTION,
+        correction::of: orig_id,
+        correction::presents: c1_id,
+    };
+    let rec_b = entity! { _ @
+        metadata::tag: &KIND_CORRECTION,
+        correction::of: orig_id,
+        correction::presents: c2_id,
+    };
+    let mut frag = Fragment::empty();
+    frag += c1_frag;
+    frag += c2_frag;
+    frag += rec_a;
+    frag += rec_b;
+    fx.commit_to(fx.memory_source, frag);
+
+    // Settling via `memory_correct(restore: true)` names both conflicting heads.
+    let settled = fx
+        .call_guest(
+            SYM_CORRECT,
+            true,
+            &json!({"id": format!("{orig_id:x}"), "restore": true}),
+        )
+        .unwrap();
+    assert!(
+        settled.text.contains("settles a conflict of 2 corrections:"),
+        "unexpected output:\n{}",
+        settled.text
+    );
+    fx.assert_parity("memory_list", SYM_LIST, &json!({}));
+}
+
+#[test]
+fn memory_guest_partial_cover_and_refusals() {
+    let fx = MemoryFixture::new();
+    let created = fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({
+                "summary": "Maintained memory",
+                "range": "2026-12-21T02:00:00..2026-12-21T02:10:00"
+            }),
+        )
+        .unwrap();
+    let id1 = parse_created_id(&created.text);
+
+    // Commit one unmaintained raw foundation so the maintained Rank9 index has partial cover.
+    let (extra_frag, _extra_id) = memory::chunk_fragment(ChunkDraft {
+        content: ChunkDraftContent::Text("Unmaintained memory".to_owned()),
+        start_at: tai_point(2026, 12, 21, 3, 0, 0),
+        end_at: tai_point(2026, 12, 21, 3, 10, 0),
+        tags: BTreeSet::new(),
+        references: BTreeSet::new(),
+        about_exec_result: None,
+        about_archive_message: None,
+        observed_at: BTreeSet::from([tai_point(2026, 12, 21, 3, 10, 0)]),
+        aliases: BTreeSet::new(),
+        corrects: None,
+    })
+    .unwrap();
+    fx.raw_commit_memory(extra_frag);
+
+    // Tolerant reads succeed and emit unread-foundation notes.
+    let list_guest = fx.call_guest(SYM_LIST, false, &json!({})).unwrap();
+    let list_hosted = fx.call_hosted("memory_list", &json!({})).unwrap();
+    assert_eq!(list_guest.text, list_hosted.text);
+    assert!(!list_guest.notes.is_empty());
+
+    // Strict `memory_respan` and `memory_correct` refuse while the cover is incomplete.
+    assert!(fx
+        .call_guest(
+            SYM_RESPAN,
+            true,
+            &json!({"id": id1, "range": "2026-12-21T02:05:00..2026-12-21T02:15:00"})
+        )
+        .is_err());
+    assert!(fx
+        .call_guest(SYM_CORRECT, true, &json!({"id": id1, "withdraw": true}))
+        .is_err());
+
+    // Link-free `memory_create` still succeeds under partial cover (reads nothing, then commits & maintains).
+    let created_partial = fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({"summary": "Written during partial cover"}),
+        )
+        .unwrap();
+    assert!(created_partial.text.contains("id: "));
+
+    // Read-only pin enforcement: writable=false rejects `memory_create`.
+    assert!(fx
+        .call_guest(SYM_CREATE, false, &json!({"summary": "Denied"}))
+        .is_err());
+
+    // Invalid argument refusals.
+    assert!(fx.call_guest(SYM_RAW, false, &json!({"id": "short"})).is_err());
+    assert!(fx
+        .call_guest(SYM_CREATE, true, &json!({"summary": ""}))
+        .is_err());
+    assert!(fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({"summary": "Instant", "range": "2026-12-21T04:00:00..2026-12-21T04:00:00"})
+        )
+        .is_err());
+    assert!(fx
+        .call_guest(
+            SYM_CORRECT,
+            true,
+            &json!({"id": id1, "withdraw": true, "restore": true})
+        )
+        .is_err());
+    assert!(fx
+        .call_guest(SYM_CHECK, false, &json!({"grain": "0h"}))
+        .is_err());
+    assert!(fx
+        .call_guest_roles(SYM_LIST, BTreeSet::new(), false, &json!({}))
+        .is_err());
+}
+
+#[test]
+fn memory_guest_compiles_via_default_rust_dep_kit_and_runs() {
+    let mut fx = MemoryFixture::new();
+    let _fern = fx.add_person("Fern");
+
+    let guests_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
+    let target_dir = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+        .map_or_else(|| guests_dir.join("target"), PathBuf::from)
+        .join("memory-kit");
+    let rust_tc = RustToolchain::discover().expect("discover rustc toolchain");
+    let kit = RustDepKit::from_cargo_build(
+        &guests_dir,
+        DEFAULT_RUST_GUEST_PACKAGE,
+        DEFAULT_RUST_GUEST_DIRECT_CRATES,
+        &target_dir,
+    )
+    .expect("build default erlkonig-guest RustDepKit");
+
+    let memory_src_dir = guests_dir.join("memory/src");
+    let schemas_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../faculties/src/schemas");
+    let lib_src = std::fs::read_to_string(memory_src_dir.join("lib.rs"))
+        .unwrap()
+        .replace(
+            r#"#[path = "../../../../faculties/src/schemas/relations.rs"]"#,
+            r#"#[path = "relations_schema.rs"]"#,
+        )
+        .replace(
+            r#"#[path = "../../../../faculties/src/schemas/blockdag.rs"]"#,
+            r#"#[path = "blockdag_schema.rs"]"#,
+        );
+    let relations_schema_src = std::fs::read_to_string(schemas_dir.join("relations.rs")).unwrap();
+    let blockdag_schema_src = std::fs::read_to_string(schemas_dir.join("blockdag.rs")).unwrap();
+
+    let (h_lib, h_rel, h_bd) = fx
+        .storage
+        .with_store(|store, _, _| {
+            let h_lib: Inline<Handle<UTF8String>> =
+                store.put(lib_src.clone()).map_err(|e| anyhow!("{e:?}"))?;
+            let h_rel: Inline<Handle<UTF8String>> = store
+                .put(relations_schema_src.clone())
+                .map_err(|e| anyhow!("{e:?}"))?;
+            let h_bd: Inline<Handle<UTF8String>> = store
+                .put(blockdag_schema_src.clone())
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok((h_lib, h_rel, h_bd))
+        })
+        .unwrap();
+
+    let spec = RustBuildSpec {
+        crate_root: "lib.rs",
+        files: vec![
+            RustSourceFile {
+                path: "lib.rs",
+                blob_handle: h_lib,
+            },
+            RustSourceFile {
+                path: "relations_schema.rs",
+                blob_handle: h_rel,
+            },
+            RustSourceFile {
+                path: "blockdag_schema.rs",
+                blob_handle: h_bd,
+            },
+        ],
+        exports: ALL_SYMBOLS
+            .iter()
+            .map(|sym| FacultyExportSpec::host_bytes(*sym))
+            .collect(),
+        kit: Some(&kit),
+    };
+    let inputs =
+        rust_build_input_resource(&rust_tc.version, &rust_tc.target_triple, &spec).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let compiled = compile_verified_sources(
+        &rust_tc,
+        inputs,
+        &spec,
+        &[
+            ("lib.rs", lib_src),
+            ("relations_schema.rs", relations_schema_src),
+            ("blockdag_schema.rs", blockdag_schema_src),
+        ],
+        scratch.path(),
+    )
+    .expect("compile memory guest via default erlkonig-guest RustDepKit");
+
+    fx.guest =
+        LoadedFaculty::load_verified_bytes(inputs, compiled.artifact_resource, &compiled.bytes)
+            .unwrap();
+
+    let created = fx
+        .call_guest(
+            SYM_CREATE,
+            true,
+            &json!({
+                "summary": "Kit-compiled memory entry",
+                "range": "2026-12-22T01:00:00..2026-12-22T01:05:00",
+                "tags": ["journal"],
+                "persona": "Fern"
+            }),
+        )
+        .unwrap();
+    let id = parse_created_id(&created.text);
+    fx.assert_parity("memory_raw", SYM_RAW, &json!({"id": id}));
+    fx.assert_parity("memory_meta", SYM_META, &json!({"selector": id}));
+    fx.assert_parity("memory_tag", SYM_TAG, &json!({}));
+    fx.assert_parity("memory_list", SYM_LIST, &json!({}));
+    fx.assert_parity("memory_check", SYM_CHECK, &json!({"grain": "1h"}));
+    fx.assert_parity("memory_density", SYM_DENSITY, &json!({}));
+}
