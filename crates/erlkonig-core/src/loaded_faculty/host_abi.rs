@@ -125,9 +125,15 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
                     let Ok(col) = Collection::<LwwRegisterBlob>::open(&snapshot, att.handle) else {
                         continue;
                     };
+                    if !unread.is_empty() {
+                        continue;
+                    }
                     let attached_snap = snapshot
                         .attached(col)
                         .context("read attached LWW register for HostBytes Lean faculty")?;
+                    if !attached_snap.residual().is_empty() {
+                        continue;
+                    }
                     let index = attached_snap
                         .view::<LwwIndex>()
                         .context("decode attached LWW index for HostBytes Lean faculty")?;
@@ -1132,5 +1138,124 @@ mod tests {
         let bad_facts = FactArchive::new(vec![SuccinctArchive::from(&set)]);
         let err = resolve_lww_from_facts(&bad_facts, id_attr, ord_attr).unwrap_err();
         assert!(err.contains("distinct LWW order values"), "{err}");
+    }
+
+    #[test]
+    fn freeze_invocation_skips_stale_attached_lww_register_for_facts_fallback() -> Result<()> {
+        use triblespace::core::metadata;
+        use triblespace::prelude::{IntoInline, TryToInline};
+        let dir = tempfile::tempdir()?;
+        let layout = crate::paths::Layout::new(dir.path().join("data"));
+        std::fs::create_dir_all(&layout.dir)?;
+        crate::init::prepare(&layout.bootstrap()).map_err(|e| anyhow!("{e}"))?;
+        let storage = faculties::storage::Storage::shared_local(
+            layout.default_pile(),
+            Some(layout.default_key()),
+        );
+        let role = triblespace::prelude::genid().id;
+        let reg_id = triblespace::prelude::genid().id;
+        let ep1 = hifitime::Epoch::from_tai_seconds(4_000_000_000.0);
+        let p1: Inline<inlineencodings::NsTAIInterval> = (ep1, ep1).try_to_inline().unwrap();
+        let frag1 = triblespace::macros::entity! {
+            metadata::tag: &reg_id,
+            metadata::created_at: p1,
+        };
+        let old_winner = frag1.root().unwrap();
+
+        let (source, lww_col, succinct, rank9) = storage.with_store(|store, signer, runtime| {
+            let source: Collection<blobencodings::SimpleArchive> = store
+                .collection("lww-stale-test", private_policy(signer.verifying_key()))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store
+                .commit(source, signer, frag1)
+                .map_err(|e| anyhow!("{e:?}"))?;
+            let (succinct, rank9) = faculties::storage::attach_fact_indexes(store, source)?;
+            let lww_col = store
+                .attach(
+                    source,
+                    triblespace::core::collection::lww_register::register_coordinates(
+                        metadata::tag.id(),
+                        metadata::created_at.id(),
+                    ),
+                )
+                .map_err(|e| anyhow!("{e:?}"))?;
+            runtime.block_on(faculties::storage::seed_attached(store, succinct, signer))?;
+            runtime.block_on(faculties::storage::seed_attached(store, rank9, signer))?;
+            runtime.block_on(faculties::storage::seed_attached(store, lww_col, signer))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok((source, lww_col, succinct, rank9))
+        })?;
+        let scoped = storage.clone().with_collections(BTreeMap::from([(role, source.into())]));
+        let host = ScopedWorkspaceHost {
+            workspace_id: triblespace::prelude::genid().id,
+            allowed_roles: BTreeSet::from([role]),
+            allowed_write_roles: BTreeSet::new(),
+            scoped_storage: scoped.clone(),
+        };
+
+        // 1. Positive control: when LWW register covers source completely, it IS cached.
+        let frozen_fresh = freeze_invocation(&host)?;
+        let view_fresh = frozen_fresh.roles.get(&role).expect("role frozen");
+        assert!(view_fresh.unread.is_empty());
+        assert!(
+            view_fresh
+                .lww_registers
+                .contains_key(&(metadata::tag.id(), metadata::created_at.id())),
+            "up-to-date attached LWW register must be cached"
+        );
+
+        // 2. Commit a newer winner and advance ONLY Succinct + Rank9 (NOT lww_col),
+        //    so lww_col stays registered in attached_to() with 1 unread foundation.
+        let ep2 = hifitime::Epoch::from_tai_seconds(4_000_000_010.0);
+        let p2: Inline<inlineencodings::NsTAIInterval> = (ep2, ep2).try_to_inline().unwrap();
+        let frag2 = triblespace::macros::entity! {
+            metadata::tag: &reg_id,
+            metadata::created_at: p2,
+        };
+        let new_winner = frag2.root().unwrap();
+        storage.with_store(|store, signer, runtime| {
+            store
+                .commit(source, signer, frag2)
+                .map_err(|e| anyhow!("{e:?}"))?;
+            runtime
+                .block_on(store.maintain_attached(succinct, signer))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            runtime
+                .block_on(store.maintain_attached(rank9, signer))
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok(())
+        })?;
+
+        // 3. Non-vacuous check: lww_col is still discovered in attached_to() with residual == 1,
+        //    yet freeze_invocation refuses to cache it and facts fallback recovers new_winner!
+        let frozen_stale = freeze_invocation(&host)?;
+        assert!(
+            attached_to(&frozen_stale.snapshot, source.handle())?
+                .iter()
+                .any(|att| att.handle == lww_col.handle()),
+            "witness: lww_col must still be discovered by attached_to()"
+        );
+        assert_eq!(
+            frozen_stale.snapshot.attached(lww_col)?.residual().len(),
+            1,
+            "witness: lww_col must lag by exactly 1 foundation"
+        );
+        let view_stale = frozen_stale.roles.get(&role).expect("role frozen");
+        assert!(view_stale.unread.is_empty(), "Rank9 covers both foundations");
+        assert!(
+            !view_stale
+                .lww_registers
+                .contains_key(&(metadata::tag.id(), metadata::created_at.id())),
+            "stale attached LWW register must not be cached in FrozenRoleView"
+        );
+        let fallback =
+            resolve_lww_from_facts(&view_stale.facts, metadata::tag.id(), metadata::created_at.id())
+                .map_err(|e| anyhow!("{e}"))?;
+        let new_inline: Inline<inlineencodings::GenId> = new_winner.to_inline();
+        let old_inline: Inline<inlineencodings::GenId> = old_winner.to_inline();
+        assert!(fallback.contains(&new_inline.raw), "fallback must return newer winner");
+        assert!(!fallback.contains(&old_inline.raw), "fallback must not return superseded winner");
+        Ok(())
     }
 }
