@@ -49,7 +49,7 @@ struct GrantRecord {
     run: Id,
     name: String,
     persona: Id,
-    workspace: Workspace,
+    workspace: Arc<Workspace>,
     token_hash: blake3::Hash,
     credential_path: PathBuf,
 }
@@ -140,7 +140,7 @@ impl HostedMcpAuthority {
                 run,
                 name: name.to_owned(),
                 persona,
-                workspace,
+                workspace: Arc::new(workspace),
                 token_hash,
                 credential_path: path.clone(),
             },
@@ -329,16 +329,8 @@ impl HostedMcpAuthority {
         }
     }
 
-    pub(super) fn grant_for(&self, grant: Id) -> Option<(String, Workspace)> {
-        let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .by_grant
-            .get(&grant)
-            .map(|record| (record.name.clone(), record.workspace.clone()))
-    }
-
     #[allow(dead_code)]
-    pub(super) fn grants_for_run(&self, run: Id) -> Vec<(Id, Workspace)> {
+    pub(super) fn grants_for_run(&self, run: Id) -> Vec<(Id, Arc<Workspace>)> {
         let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
         state
             .grants_by_run
@@ -362,7 +354,7 @@ impl HostedMcpAuthority {
             .map(|record| (record.name.clone(), record.persona))
     }
 
-    pub(super) fn workspace_for(&self, grant: Id) -> Option<Workspace> {
+    pub(super) fn workspace_for(&self, grant: Id) -> Option<Arc<Workspace>> {
         let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
         state
             .by_grant
@@ -467,7 +459,6 @@ impl Faculty for SchemaOnlyCatalog {
 }
 
 struct HostedOwner {
-    binding: Workspace,
     catalog: catalog::Catalog,
     storage: Storage,
 }
@@ -518,7 +509,7 @@ impl HostedDispatch {
     }
 
     fn subject_label(&self, grant: Id, workspace: &Workspace) -> String {
-        match self.authority.grant_for(grant) {
+        match self.authority.identity_for(grant) {
             Some((name, _)) if !name.is_empty() => format!("{name} ({})", workspace.label),
             _ => workspace.label.clone(),
         }
@@ -538,7 +529,7 @@ impl HostedDispatch {
     fn verify_grant(
         &self,
         grant: Id,
-    ) -> std::result::Result<(Workspace, faculties::storage::NodeId, Access), ScopedGrantError> {
+    ) -> std::result::Result<(Arc<Workspace>, faculties::storage::NodeId, Access), ScopedGrantError> {
         let Some(expected) = self.authority.workspace_for(grant) else {
             self.owners.borrow_mut().remove(&grant);
             return Err(ScopedGrantError::Denied("grant_withdrawn"));
@@ -548,9 +539,10 @@ impl HostedDispatch {
         let view = (self.config)()
             .map_err(|_| ScopedGrantError::Unavailable("config_unavailable"))?;
         let current = view
-            .workspace(expected.id)
+            .facts()
+            .and_then(|facts| expected.matches_revision(&facts))
             .map_err(|_| ScopedGrantError::Unavailable("workspace_read_failed"))?;
-        if current.as_ref() != Some(&expected) {
+        if !current {
             self.owners.borrow_mut().remove(&grant);
             return Err(ScopedGrantError::Denied("workspace_binding_changed"));
         }
@@ -578,7 +570,7 @@ impl HostedDispatch {
     fn prepare_hosted_arguments(
         &self,
         grant: Id,
-        workspace: &Workspace,
+        workspace: &Arc<Workspace>,
         signer: faculties::storage::NodeId,
         name: &str,
         arguments: Bytes,
@@ -726,12 +718,13 @@ impl HostedDispatch {
     fn owner_for(
         &self,
         grant: Id,
-        workspace: &Workspace,
+        workspace: &Arc<Workspace>,
         signer: faculties::storage::NodeId,
     ) -> Result<Ref<'_, HostedOwner>> {
         let mut owners = self.owners.borrow_mut();
         owners.retain(|id, owner| {
-            self.authority.is_active(*id) && (*id != grant || owner.binding == *workspace)
+            self.authority.is_active(*id)
+                && (*id != grant || owner.storage.selected_workspace() == Some(workspace.as_ref()))
         });
         if let std::collections::btree_map::Entry::Vacant(entry) = owners.entry(grant) {
             // Pin the exact resolved workspace and signer; deliberately attach
@@ -743,7 +736,6 @@ impl HostedDispatch {
             config.key = Some(self.node.key.clone());
             let catalog = catalog::Catalog::with_storage(config, storage.clone());
             entry.insert(HostedOwner {
-                binding: workspace.clone(),
                 catalog,
                 storage,
             });
