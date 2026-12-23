@@ -1118,6 +1118,7 @@ fn knowledge_fix_truncated_guest_matches_hosted_across_all_edge_cases() {
         allowed_write_roles: BTreeSet::new(),
         scoped_storage: fx
             .storage
+            .clone()
             .with_collections(BTreeMap::from([(WIKI, fx.wiki_source.into())])),
     };
     let mut no_files_out = String::new();
