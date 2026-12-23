@@ -6,6 +6,24 @@ use super::worker_stop::WorkerStop;
 use super::*;
 use tokio::sync::oneshot;
 use triblespace::core::collection::CollectionRead as _;
+use triblespace::core::debug::thread_usage::{
+    ThreadUsageDelta, ThreadUsageSample, ThreadUsageTotals,
+};
+
+fn log_maintenance_phase(phase: &str, detail: &str, usage: &ThreadUsageDelta) {
+    if !usage.is_heavy() {
+        return;
+    }
+    eprintln!(
+        "phase-io: {phase} {detail} tid={:?} elapsed_ms={} majflt={:?} read_bytes={:?} user_ms={:?} sys_ms={:?}",
+        usage.tid,
+        usage.elapsed.as_millis() as u64,
+        usage.majflt,
+        usage.read_bytes(),
+        usage.user_ns.map(|ns| ns / 1_000_000),
+        usage.sys_ns.map(|ns| ns / 1_000_000),
+    );
+}
 
 /// Latest-value selection handed from `node_session` to the worker thread.
 #[derive(Clone)]
@@ -131,6 +149,9 @@ pub(super) fn run(
                     biased;
                     _ = stop.cancelled() => break,
                     result = async {
+                        let iter_start = ThreadUsageSample::now();
+                        let mut accounted = ThreadUsageTotals::default();
+                        let mut hop_start: Option<ThreadUsageSample> = None;
                         if demand_dirty || targets.has_changed().unwrap_or(true) {
                             let demand = targets.borrow_and_update().clone();
                             driver.retarget(demand.maintenance.iter().copied().map(Target::Handle));
@@ -192,10 +213,73 @@ pub(super) fn run(
                             rule_roots_watch = Some((snapshot.clone(), observed.dependencies()));
                         }
                         drop(snapshot);
+                        let mut on_event = |event: Event| {
+                            match &event {
+                                Event::PendingChecked {
+                                    collection,
+                                    algorithm,
+                                    pending,
+                                    usage,
+                                } => {
+                                    accounted.add(usage);
+                                    if usage.is_heavy() {
+                                        let detail = format!(
+                                            "collection={} alg={algorithm:X} pending={pending:?}",
+                                            hex::encode(&collection.raw[..8]),
+                                        );
+                                        log_maintenance_phase("maintenance_pending", &detail, usage);
+                                    }
+                                }
+                                Event::HopStarted { .. } => {
+                                    hop_start = Some(ThreadUsageSample::now());
+                                }
+                                Event::HopFinished {
+                                    collection,
+                                    publications,
+                                    error,
+                                    ..
+                                } => {
+                                    if let Some(start) = hop_start.take() {
+                                        let usage = start.elapsed();
+                                        accounted.add(&usage);
+                                        if usage.is_heavy() {
+                                            let detail = format!(
+                                                "collection={} ok={} merges={} derives={} attaches={}",
+                                                hex::encode(&collection.raw[..8]),
+                                                error.is_none(),
+                                                publications.merges,
+                                                publications.derives,
+                                                publications.attaches,
+                                            );
+                                            log_maintenance_phase("maintenance_hop", &detail, &usage);
+                                        }
+                                    }
+                                }
+                                Event::HopCancelled { collection, .. } => {
+                                    if let Some(start) = hop_start.take() {
+                                        let usage = start.elapsed();
+                                        accounted.add(&usage);
+                                        if usage.is_heavy() {
+                                            let detail = format!(
+                                                "collection={}",
+                                                hex::encode(&collection.raw[..8]),
+                                            );
+                                            log_maintenance_phase(
+                                                "maintenance_hop_cancelled",
+                                                &detail,
+                                                &usage,
+                                            );
+                                        }
+                                    }
+                                }
+                                Event::Failure { .. } | Event::PassFinished { .. } => {}
+                            }
+                            observer(event, family);
+                        };
                         match writer {
                             crate::node_keys::NodeWriter::Legacy(signer) => {
                                 driver
-                                    .tick(&mut store, signer, &mut |event| observer(event, family))
+                                    .tick(&mut store, signer, &mut on_event)
                                     .await?;
                             }
                             crate::node_keys::NodeWriter::Keyed(keyed) => {
@@ -203,7 +287,7 @@ pub(super) fn run(
                                     .tick_keyed(
                                         &mut store,
                                         keyed.signer(),
-                                        &mut |event| observer(event, family),
+                                        &mut on_event,
                                     )
                                     .await?;
                             }
@@ -213,8 +297,23 @@ pub(super) fn run(
                         let started = tokio::time::Instant::now();
                         let now = crate::node_metrics::now_tai_ns()?;
                         if !stop_check.is_stopping() {
+                            let rules_start = ThreadUsageSample::now();
                             let round = rules.poll_at(&mut store, now);
+                            let rules_usage = rules_start.elapsed();
+                            accounted.add(&rules_usage);
+                            if rules_usage.is_heavy() {
+                                let detail = format!(
+                                    "firings={} publications={}",
+                                    round.firings, round.publications,
+                                );
+                                log_maintenance_phase("maintenance_rules", &detail, &rules_usage);
+                            }
                             report_rules(&rules, round, status);
+                        }
+                        let iter_usage = iter_start.elapsed();
+                        let remainder = accounted.remainder_of(&iter_usage);
+                        if remainder.is_heavy() {
+                            log_maintenance_phase("maintenance_remainder", "outside_hops_and_rules", &remainder);
                         }
                         // A changed target set or incoming sync bytes wake an idle worker immediately.
                         tokio::select! {
