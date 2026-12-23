@@ -108,7 +108,12 @@ pub(super) fn inspect(
                     "position": row.position,
                     "first_token_seconds": row.first_token_seconds,
                     "turn_seconds": row.turn_seconds,
+                    "prefill_tokens_per_second": row.prefill_tokens_per_second(),
                     "continuation_tokens_per_second": row.continuation_tokens_per_second(),
+                    "speculative_steps": row.speculative_steps,
+                    "draft_proposed_tokens": row.draft_proposed_tokens,
+                    "draft_accepted_tokens": row.draft_accepted_tokens,
+                    "draft_acceptance_rate": row.draft_acceptance_rate(),
                 })
             })
             .collect::<Vec<_>>();
