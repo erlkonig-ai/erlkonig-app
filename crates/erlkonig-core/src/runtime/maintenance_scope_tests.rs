@@ -136,16 +136,17 @@ fn cold_workspace_covers_every_stored_role_after_remote_appends() {
                         .unwrap()
                         .handle(),
                 );
-            } else if *role == schemas::body::DEFAULT_SCOPE_ID {
-                extras.push(
-                    store
-                        .attach(
-                            *source,
-                            register_coordinates(metadata::tag.id(), metadata::created_at.id()),
-                        )
-                        .unwrap()
-                        .handle(),
-                );
+            } else if *role == schemas::body::DEFAULT_SCOPE_ID && round == 1 {
+                // Body reads tagged intent facts from the index checked above.
+                // A register over every tag would also consume unrelated records.
+                // Construct its descriptor only after the final maintenance pass.
+                let obsolete = store
+                    .attach(
+                        *source,
+                        register_coordinates(metadata::tag.id(), metadata::created_at.id()),
+                    )
+                    .unwrap();
+                assert!(!selected.maintenance.contains(&obsolete.handle()));
             } else if *role == schemas::swarm_health::DEFAULT_SCOPE_ID {
                 extras.push(
                     store
