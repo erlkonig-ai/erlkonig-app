@@ -45,7 +45,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "config_workspace_history",
-        description: "Read this node's workspace revisions, including superseded and withdrawn states. Follow supersedes within each config and match anchors across the retained legacy projection. A head can be withdrawn or conflicted. Use config_inspect for usable workspace IDs. No keys, grants or edits.",
+        description: "Read this node's workspace revisions, including superseded and withdrawn states. Direct destinations show collection handles recorded on that revision, including conflicting choices. Follow supersedes within each config and match anchors across the retained legacy projection. A head can be withdrawn or conflicted. Use config_inspect for usable workspace IDs. No keys, grants or edits.",
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
     },
     Tool {
@@ -414,10 +414,17 @@ pub(crate) fn workspace_history(view: &ConfigView, legacy: CollectionHandle) -> 
                 { state @ attrs::workspace_route: _?route },
                 { _?route @ config::anchor: ?role, config::selects: ?root },
             ])).collect::<BTreeSet<_>>();
+            // History includes old and conflicting destinations. The current
+            // revision resolver would hide exactly those observations.
+            let destinations = find!(root: CollectionHandle, pattern!(facts, [
+                { state @ attrs::workspace_route: _?route },
+                { _?route @ metadata::tag: faculties::schemas::workspace::PROJECT_DESTINATION,
+                    config::selects: ?root },
+            ])).map(|root| format!("blake3:{}", hex::encode(root.raw))).collect::<BTreeSet<_>>();
             json!({
                 "revision": format!("{state:X}"), "anchor": format!("{anchor:X}"),
                 "head": heads.contains(&state),
-                "supersedes": parents, "labels": labels,
+                "supersedes": parents, "labels": labels, "destinations": destinations,
                 "enrolled": exists!(pattern!(facts, [{ state @ attrs::enrolled: true }])),
                 "withdrawn": exists!(pattern!(facts, [{ state @ attrs::enrolled: false }])),
                 "roles": roles.into_iter().map(|(role, root)| role_json(role, root)).collect::<Vec<_>>(),

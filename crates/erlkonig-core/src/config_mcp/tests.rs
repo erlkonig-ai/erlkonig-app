@@ -4724,3 +4724,106 @@ fn collection_audience_legacy_separates_open_quorum_delegation_and_undefined() {
             .any(|m| m["kind"] == "definition" && m["handle"] == missing_hex)
     );
 }
+
+#[test]
+fn workspace_history_keeps_direct_destinations_separate_from_current_selection() {
+    use faculties::schemas::workspace::PROJECT_DESTINATION;
+    use faculties::workspace::project_destination;
+
+    let f = Fixture::new();
+    let anchor = genid().id;
+    let first = genid();
+    let second = genid();
+    let a = CollectionHandle::new([41; 32]);
+    let b = CollectionHandle::new([42; 32]);
+    let route = |root: CollectionHandle| entity! {
+        metadata::tag: PROJECT_DESTINATION, config::selects: root,
+    };
+    f.annotate(entity! { &first @ metadata::tag: attrs::WORKSPACE,
+        config::anchor: anchor, attrs::enrolled: true, metadata::name: "Workshop",
+        attrs::workspace_route*: route(a),
+    });
+    let config = || f.config.node.lock().unwrap().as_mut().unwrap().config().unwrap();
+    let before = config();
+    f.annotate(entity! { &second @ metadata::tag: attrs::WORKSPACE,
+        config::anchor: anchor, attrs::enrolled: true, metadata::name: "Workshop",
+        metadata::supersedes: first.id, attrs::workspace_route*: route(b),
+    });
+    let after = config();
+    assert_eq!(project_destination(&before.facts().unwrap(), first.id).unwrap(), Some(a));
+    assert_eq!(project_destination(&after.facts().unwrap(), first.id).unwrap(), None);
+    assert_eq!(project_destination(&after.facts().unwrap(), second.id).unwrap(), Some(b));
+
+    // An ambiguous revision remains inspectable without choosing a winner.
+    f.annotate(entity! { &second @ attrs::workspace_route*: route(a) });
+    assert!(project_destination(&config().facts().unwrap(), second.id).is_err());
+    let history = f.call("config_workspace_history", json!({})).unwrap();
+    let states = history["active_config"].as_array().unwrap();
+    let entry = |id: Id| states.iter().find(|r| r["revision"] == format!("{id:X}")).unwrap();
+    let ha = format!("blake3:{}", hex::encode(a.raw));
+    let hb = format!("blake3:{}", hex::encode(b.raw));
+    assert_eq!(entry(first.id)["destinations"], json!([ha]));
+    assert_eq!(entry(second.id)["destinations"], json!([ha, hb]));
+    assert_eq!(entry(first.id)["roles"], json!([]));
+    assert_eq!(entry(second.id)["supersedes"], json!([format!("{:X}", first.id)]));
+}
+
+#[test]
+fn direct_workspace_selection_keeps_a_mention_in_one_of_two_same_label_collections() {
+    use faculties::goals::mcp::Goals;
+    use faculties::relations::mcp::Relations;
+    use faculties::schemas::{compass, relations, workspace::PROJECT_DESTINATION};
+    use faculties::storage::Storage;
+    use faculties::workspace::project_destination;
+    use triblespace::core::collection::CollectionSnapshotExt;
+
+    let f = Fixture::new();
+    let make = |name: &str| {
+        let collection = {
+            let mut guard = f.config.node.lock().unwrap();
+            let node = guard.as_mut().unwrap();
+            let policy = faculties::collection_names::private_policy(node.writer.place());
+            node.pile.collection(name, policy).unwrap()
+        };
+        let route = entity! { metadata::tag: PROJECT_DESTINATION, config::selects: collection.handle() };
+        let revision = entity! {
+            metadata::tag: attrs::WORKSPACE, config::anchor: genid().id,
+            attrs::enrolled: true, metadata::name: "Workshop", attrs::workspace_route*: route,
+        };
+        let id = revision.root().unwrap();
+        f.annotate(revision);
+        (id, collection)
+    };
+    let (a, first) = make("one");
+    let (b, second) = make("two");
+    assert_ne!(first.handle(), second.handle());
+    let facts = f.config.node.lock().unwrap().as_mut().unwrap().config().unwrap().facts().unwrap();
+    // Adapt only the two calls under test to their current native role interface.
+    // No roles are published on either workspace.
+    let open = |id| {
+        let root = project_destination(&facts, id).unwrap().unwrap();
+        Storage::new(f.config.binding.pile.clone(), Some(f.config.binding.storage_key().unwrap()))
+            .with_collections(BTreeMap::from([
+                (compass::DEFAULT_SCOPE_ID, root),
+                (relations::DEFAULT_SCOPE_ID, root),
+            ]))
+    };
+    let one = open(a);
+    let two = open(b);
+    let added = call(&Relations::with_storage(one.clone()), "relations_add", json!({"label":"Juniper"})).unwrap();
+    let person = Id::from_hex(added.lines().find_map(|s| s.strip_prefix("person: ")).unwrap()).unwrap();
+    let added = call(&Goals::with_storage(one.clone()), "goals_add", json!({"title":"Read with @Juniper"})).unwrap();
+    let goal = Id::from_hex(added.lines().find_map(|s| s.strip_prefix("Added goal ")).unwrap()).unwrap();
+    for (storage, expected) in [(one, true), (two, false)] {
+        let people = call(&Relations::with_storage(storage.clone()), "relations_list", json!({})).unwrap();
+        let goals = call(&Goals::with_storage(storage), "goals_list", json!({})).unwrap();
+        assert_eq!(people.contains("Juniper"), expected);
+        assert_eq!(goals.contains("Read with @Juniper"), expected);
+    }
+    let mut guard = f.config.node.lock().unwrap();
+    let snapshot = guard.as_mut().unwrap().pile.snapshot().unwrap();
+    for (collection, expected) in [(first, true), (second, false)] {
+        let data: TribleSet = snapshot.collection(collection).unwrap().view().unwrap();
+        assert_eq!(exists!(pattern!(&data, [{ goal @ compass::board::mention: person }])), expected);
+    }
+}
