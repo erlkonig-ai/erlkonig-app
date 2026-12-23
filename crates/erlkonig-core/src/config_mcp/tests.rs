@@ -4110,3 +4110,617 @@ fn runtime_inspection_exposes_redacted_discord_media_states_without_error_detail
         "raw media error details must stay redacted from config_inspect: {rendered}"
     );
 }
+
+#[test]
+fn collection_audience_keyed_separates_invocation_delegation_open_unresolved_and_privacy() {
+    use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+    use triblespace::core::capability::keyed::KeyedCapabilityProof;
+    use triblespace::core::capability::policy::{
+        KIND_ADMISSION_POLICY_OPEN, admission_invoke_threshold, capability_handle,
+    };
+    use triblespace::core::capability::{capability_action, capability_delegate_action};
+    use triblespace::core::collection::successor::{
+        KIND_ML_DSA_44_QUORUM, admission_key_root, keyed_private_descriptor, quorum_binding,
+    };
+    use triblespace::core::collection::{ACTION_READ, ACTION_WRITE, descriptor, read_capability, write_capability};
+    use triblespace::core::metadata;
+    use triblespace::core::repo::{KeyedProofStore, BlobStorePut};
+    use triblespace::core::signing::{Signer, SigningPublicKey, SigningSignature};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bootstrap = Bootstrap::new(dir.path());
+    let _legacy = init::prepare(&bootstrap).unwrap();
+    crate::node_keys::switched_fixture(&bootstrap.key);
+    let writer = crate::node_keys::NodeWriter::load(&bootstrap.key).unwrap();
+    let self_pq = match &writer {
+        crate::node_keys::NodeWriter::Keyed(keyed) => keyed.signer().clone(),
+        _ => panic!("expected switched keyed writer"),
+    };
+    let binding = NodeBinding {
+        pile: bootstrap.pile.clone(),
+        key: bootstrap.key.clone(),
+        signer: writer.place().to_bytes(),
+    };
+    let node = Arc::new(Mutex::new(Some(
+        NodeStore::open(&bootstrap.pile, writer).unwrap(),
+    )));
+    let (stop, _) = tokio::sync::watch::channel(false);
+    let (services, _) = ServiceControl::new(Default::default(), stop);
+    let config = ConfigMcp::new(
+        binding,
+        node.clone(),
+        "http://127.0.0.1:41773/".into(),
+        41773,
+        services,
+    );
+
+    let pq = |seed: u8| Signer::ml_dsa_44_from_seed(&[seed; 32]).unwrap();
+    let (r1, r2, r3, r4, r5, r6) = (pq(61), pq(62), pq(63), pq(64), pq(65), pq(66));
+    let (split_del, mid, leaf, undef_del, stranger) = (pq(67), pq(68), pq(69), pq(70), pq(71));
+
+    let read_def = entity! { capability_action: ACTION_READ };
+    let write_def = entity! { capability_action: ACTION_WRITE };
+    let unstored_def_frag = entity! {
+        capability_action: ACTION_READ,
+        metadata::name: "missing-definition-blob",
+    };
+    let unstored_def_handle =
+        triblespace::core::blob::IntoBlob::<SimpleArchive>::to_blob(unstored_def_frag.facts().clone())
+            .get_handle();
+    let missing_proof_def_frag = entity! {
+        capability_action: ACTION_READ,
+        capability_delegate_action: ACTION_READ,
+        metadata::name: "missing-proof-definition-blob",
+    };
+    let missing_proof_def_handle = triblespace::core::blob::IntoBlob::<SimpleArchive>::to_blob(
+        missing_proof_def_frag.facts().clone(),
+    )
+    .get_handle();
+
+    let (col_a, col_missing_def, col_denied, col_undecided, missing_proof_def_hex) = {
+        let mut guard = node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        for s in [&self_pq, &r1, &r2, &r3, &r4, &r5, &r6, &split_del, &mid, &leaf, &undef_del, &stranger] {
+            store.pile.put::<SigningPublicKey, _>(s.public_key()).unwrap();
+        }
+        store
+            .pile
+            .put::<SimpleArchive, _>(read_def.facts().clone())
+            .unwrap();
+        store
+            .pile
+            .put::<SimpleArchive, _>(write_def.facts().clone())
+            .unwrap();
+
+        // Collection A: self 1-of-1 READ + self 1-of-1 keyed WRITE + two disjoint
+        // 2-of-3 READ alternatives + OPEN WRITE + invalid threshold binding.
+        let self_read = quorum_binding(read_def.clone(), [self_pq.public_key()], 1).unwrap();
+        let self_write = quorum_binding(write_def.clone(), [self_pq.public_key()], 1).unwrap();
+        let alt_a = quorum_binding(
+            read_def.clone(),
+            [r1.public_key(), r2.public_key(), r3.public_key()],
+            2,
+        )
+        .unwrap();
+        let alt_b = quorum_binding(
+            read_def.clone(),
+            [r4.public_key(), r5.public_key(), r6.public_key()],
+            2,
+        )
+        .unwrap();
+        let open_write = entity! {
+            capability_handle: write_capability(),
+            metadata::tag: KIND_ADMISSION_POLICY_OPEN,
+        };
+        let invalid_thresh = entity! {
+            capability_handle: read_capability(),
+            metadata::tag: KIND_ML_DSA_44_QUORUM,
+            admission_key_root: r1.public_key().get_handle(),
+            admission_invoke_threshold: 3u32,
+        };
+        let desc_a = descriptor::named_with_policies::<SimpleArchive>(
+            "keyed-census-a",
+            self_read.clone() + self_write + alt_a + alt_b + open_write + invalid_thresh,
+        );
+        let col_a = store
+            .pile
+            .register_collection::<SimpleArchive>(desc_a)
+            .unwrap()
+            .handle();
+
+        // Collection E: observer has 1-of-1 READ plus a second binding whose
+        // definition blob is unavailable -> unresolved_bindings lists it and
+        // non-met actions for its root stay Undefined rather than Unmet.
+        let missing_def_binding = entity! {
+            capability_handle: unstored_def_handle,
+            metadata::tag: KIND_ML_DSA_44_QUORUM,
+            admission_key_root: r1.public_key().get_handle(),
+            admission_invoke_threshold: 1u32,
+        };
+        let desc_missing_def = descriptor::named_with_policies::<SimpleArchive>(
+            "keyed-census-missing-def",
+            self_read + missing_def_binding,
+        );
+        let col_missing_def = store
+            .pile
+            .register_collection::<SimpleArchive>(desc_missing_def)
+            .unwrap()
+            .handle();
+
+        // Definitions for proofs.
+        let del_only_def = store
+            .pile
+            .put::<SimpleArchive, _>(entity! { capability_delegate_action: ACTION_READ }.facts().clone())
+            .unwrap();
+        let inv_del_def = store
+            .pile
+            .put::<SimpleArchive, _>(
+                entity! {
+                    capability_action: ACTION_READ,
+                    capability_delegate_action: ACTION_READ,
+                }
+                .facts()
+                .clone(),
+            )
+            .unwrap();
+
+        // Disjoint 2-of-3 control: 1 delegable READ share in alt_a (r1) and 1 in alt_b (r4).
+        let (p_r1_split, sig1) =
+            KeyedCapabilityProof::new(col_a.into(), &r1, del_only_def, split_del.public_key().get_handle())
+                .unwrap();
+        let (p_r4_split, sig4) =
+            KeyedCapabilityProof::new(col_a.into(), &r4, del_only_def, split_del.public_key().get_handle())
+                .unwrap();
+        store.pile.put::<SigningSignature, _>(sig1).unwrap();
+        store.pile.put::<SigningSignature, _>(sig4).unwrap();
+        store.pile.insert_keyed_proof(&p_r1_split).unwrap();
+        store.pile.insert_keyed_proof(&p_r4_split).unwrap();
+
+        // 2-hop chain self_pq -> mid (invoke+delegate READ) -> leaf (invoke-only READ).
+        let (p_self_mid, sig_mid) =
+            KeyedCapabilityProof::new(col_a.into(), &self_pq, inv_del_def, mid.public_key().get_handle())
+                .unwrap();
+        store.pile.put::<SigningSignature, _>(sig_mid).unwrap();
+        let snap = store.pile.snapshot().unwrap();
+        let (p_mid_leaf, sig_leaf) = p_self_mid
+            .delegate(&snap, &mid, read_capability(), leaf.public_key().get_handle())
+            .unwrap();
+        drop(snap);
+        store.pile.put::<SigningSignature, _>(sig_leaf).unwrap();
+        // Store only the full 2-hop proof so `mid` is strictly an intermediate delegate!
+        store.pile.insert_keyed_proof(&p_mid_leaf).unwrap();
+
+        // Undefined proof: r1 valid + r2 missing capability definition blob -> undef_del has
+        // Undefined READ & delegation naming `missing_proof_def_handle`.
+        let (p_r1_u, sig_u1) =
+            KeyedCapabilityProof::new(col_a.into(), &r1, inv_del_def, undef_del.public_key().get_handle())
+                .unwrap();
+        let (p_r2_u, sig_u2) = KeyedCapabilityProof::new(
+            col_a.into(),
+            &r2,
+            missing_proof_def_handle,
+            undef_del.public_key().get_handle(),
+        )
+        .unwrap();
+        store.pile.put::<SigningSignature, _>(sig_u1).unwrap();
+        store.pile.put::<SigningSignature, _>(sig_u2).unwrap();
+        store.pile.insert_keyed_proof(&p_r1_u).unwrap();
+        store.pile.insert_keyed_proof(&p_r2_u).unwrap();
+
+        // Collection B: stranger-only keyed collection (observer lacks READ).
+        let desc_b = keyed_private_descriptor("stranger-private", &stranger.public_key()).unwrap();
+        let col_denied = store
+            .pile
+            .register_collection::<SimpleArchive>(desc_b)
+            .unwrap()
+            .handle();
+
+        // Collection D: observer is root, but sole binding definition blob is missing -> read_undecided.
+        let desc_d = descriptor::named_with_policies::<SimpleArchive>(
+            "undecided-private",
+            entity! {
+                capability_handle: unstored_def_handle,
+                metadata::tag: KIND_ML_DSA_44_QUORUM,
+                admission_key_root: self_pq.public_key().get_handle(),
+                admission_invoke_threshold: 1u32,
+            },
+        );
+        let col_undecided = store
+            .pile
+            .register_collection::<SimpleArchive>(desc_d)
+            .unwrap()
+            .handle();
+
+        store.pile.flush().unwrap();
+        (
+            col_a,
+            col_missing_def,
+            col_denied,
+            col_undecided,
+            format!("blake3:{}", hex::encode(missing_proof_def_handle.raw)),
+        )
+    };
+
+    let missing_handle = CollectionHandle::new([0xAB; 32]);
+    let fmt = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+    let before: Value = serde_json::from_str(&call(&config, "config_inspect", json!({})).unwrap()).unwrap();
+
+    let out: Value = serde_json::from_str(
+        &call(
+            &config,
+            "config_collection_audience",
+            json!({
+                "roots": [
+                    fmt(col_a),
+                    fmt(col_missing_def),
+                    fmt(col_denied),
+                    fmt(col_undecided),
+                    fmt(missing_handle),
+                ]
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(out["observing_node_id"], before["node_id"]);
+    assert_eq!(out["scope"], json!("local_snapshot_only"));
+    assert_eq!(out["exhaustive"], json!(false));
+
+    // Read-only: observation did not change.
+    let after: Value = serde_json::from_str(&call(&config, "config_inspect", json!({})).unwrap()).unwrap();
+    assert_eq!(after["observation"], before["observation"]);
+
+    // Privacy + availability boundaries.
+    let denied = &out["collections"][&fmt(col_denied)];
+    assert_eq!(denied["status"], json!("read_denied"));
+    assert_eq!(denied["descriptor_resident"], json!(true));
+    assert!(denied.get("policy").is_none());
+    assert!(denied.get("observed_subjects").is_none());
+
+    let undecided = &out["collections"][&fmt(col_undecided)];
+    assert_eq!(undecided["status"], json!("read_undecided"));
+    assert_eq!(undecided["descriptor_resident"], json!(true));
+    assert!(undecided.get("policy").is_none());
+
+    let unavail = &out["collections"][&fmt(missing_handle)];
+    assert_eq!(unavail["status"], json!("descriptor_unavailable"));
+    assert_eq!(unavail["descriptor_resident"], json!(false));
+
+    // Collection A full check.
+    let a = &out["collections"][&fmt(col_a)];
+    assert_eq!(a["status"], json!("ok"));
+    assert_eq!(a["kind"], json!("keyed"));
+    assert_eq!(a["name"], json!("keyed-census-a"));
+    assert_eq!(a["proof_count"], json!(5));
+    assert_eq!(
+        a["policy"]["open"],
+        json!({"read": false, "transport_write": true, "keyed_write": false})
+    );
+    let unresolved = a["policy"]["unresolved_bindings"].as_array().unwrap();
+    assert!(
+        unresolved.iter().any(|u| u["reason"] == "invalid_threshold" && u["roots"].is_null()),
+        "expected invalid_threshold in unresolved_bindings: {unresolved:?}"
+    );
+
+    // Collection E: unavailable binding definition stays explicit and keeps
+    // non-met admission on its root `undefined` rather than falsely `unmet`.
+    let e = &out["collections"][&fmt(col_missing_def)];
+    assert_eq!(e["status"], json!("ok"));
+    assert_eq!(e["kind"], json!("keyed"));
+    let e_unresolved = e["policy"]["unresolved_bindings"].as_array().unwrap();
+    let unstored_def_hex = format!("blake3:{}", hex::encode(unstored_def_handle.raw));
+    assert!(
+        e_unresolved.iter().any(|u| {
+            u["reason"] == "unavailable_definition" && u["definition"] == unstored_def_hex
+        }),
+        "expected unavailable_definition in unresolved_bindings: {e_unresolved:?}"
+    );
+    let r1_e = &e["observed_subjects"][&hex::encode(r1.public_key().get_handle().raw)];
+    assert_eq!(r1_e["invocation"]["keyed_write"]["outcome"], json!("undefined"));
+    assert!(
+        r1_e["invocation"]["keyed_write"]["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["kind"] == "definition" && m["handle"] == unstored_def_hex)
+    );
+
+    let subjects = a["observed_subjects"].as_object().unwrap();
+
+    // Intermediate delegate `mid`: READ met, delegation READ met, transport_write met (OPEN),
+    // keyed_write UNMET (OPEN never licenses keyed COMMITs!).
+    let mid_id = hex::encode(mid.public_key().get_handle().raw);
+    let mid_row = &subjects[&mid_id];
+    assert_eq!(mid_row["observed_as"]["proof_delegate"], json!(true));
+    assert_eq!(mid_row["observed_as"]["policy_root"], json!(false));
+    assert_eq!(mid_row["invocation"]["read"]["outcome"], json!("met"));
+    assert_eq!(mid_row["invocation"]["transport_write"]["outcome"], json!("met"));
+    assert_eq!(mid_row["invocation"]["keyed_write"]["outcome"], json!("unmet"));
+    assert_eq!(mid_row["delegation"]["read"]["outcome"], json!("met"));
+
+    // Leaf delegate `leaf`: invoke-only READ -> invocation met, delegation strictly unmet.
+    let leaf_id = hex::encode(leaf.public_key().get_handle().raw);
+    let leaf_row = &subjects[&leaf_id];
+    assert_eq!(leaf_row["invocation"]["read"]["outcome"], json!("met"));
+    assert_eq!(leaf_row["delegation"]["read"]["outcome"], json!("unmet"));
+    assert!(
+        leaf_row["delegation"]["read"]["alternatives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|alt| alt["contributing_roots"].as_array().unwrap().is_empty()),
+        "invoke-only leaf must have zero delegation contributing_roots: {leaf_row}"
+    );
+
+    // Disjoint 2-of-3 control: `split_del` has 1 share in alt_a (r1) and 1 in alt_b (r4);
+    // both contributions visible per binding, neither 2-of-3 quorum met!
+    let split_id = hex::encode(split_del.public_key().get_handle().raw);
+    let split_row = &subjects[&split_id];
+    let r1_hex = hex::encode(r1.public_key().get_handle().raw);
+    let r4_hex = hex::encode(r4.public_key().get_handle().raw);
+    let split_alts = split_row["delegation"]["read"]["alternatives"].as_array().unwrap();
+    let alt_with_r1 = split_alts
+        .iter()
+        .find(|alt| alt["threshold"] == 2 && alt["contributing_roots"] == json!([r1_hex]))
+        .expect("alt_a contributing r1");
+    let alt_with_r4 = split_alts
+        .iter()
+        .find(|alt| alt["threshold"] == 2 && alt["contributing_roots"] == json!([r4_hex]))
+        .expect("alt_b contributing r4");
+    assert_eq!(alt_with_r1["outcome"], json!("unmet"));
+    assert_eq!(alt_with_r4["outcome"], json!("unmet"));
+
+    // Missing proof definition blob: `undef_del` reports missing definition handle explicitly.
+    let undef_id = hex::encode(undef_del.public_key().get_handle().raw);
+    let undef_row = &subjects[&undef_id];
+    assert_eq!(undef_row["invocation"]["read"]["outcome"], json!("undefined"));
+    assert_eq!(undef_row["delegation"]["read"]["outcome"], json!("undefined"));
+    assert!(
+        undef_row["invocation"]["read"]["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["kind"] == "definition" && m["handle"] == missing_proof_def_hex),
+        "expected missing proof definition in missing: {undef_row}"
+    );
+    assert!(
+        undef_row["delegation"]["read"]["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["kind"] == "definition" && m["handle"] == missing_proof_def_hex),
+        "expected missing proof definition in delegation missing: {undef_row}"
+    );
+}
+
+#[test]
+fn collection_audience_legacy_separates_open_quorum_delegation_and_undefined() {
+    use ed25519_dalek::SigningKey;
+    use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+    use triblespace::core::capability::policy::{
+        KIND_ADMISSION_POLICY_OPEN, KIND_ADMISSION_POLICY_QUORUM, admission_invoke_threshold,
+        admission_policy_root, capability_handle,
+    };
+    use triblespace::core::capability::{
+        CapabilityProof, capability_action, capability_delegate_action,
+    };
+    use triblespace::core::collection::{
+        ACTION_READ, ACTION_WRITE, AdmissionPolicy, CollectionPolicy, descriptor, read_capability,
+        write_capability,
+    };
+    use triblespace::core::metadata;
+    use triblespace::core::repo::CapabilityProofStore;
+
+    let f = Fixture::new();
+    let sk = |seed: u8| SigningKey::from_bytes(&[seed; 32]);
+    let (k1, k2, k3, k4, k5, k6) = (sk(11), sk(12), sk(13), sk(14), sk(15), sk(16));
+    let (split_del, mid, leaf, undef_del, stranger) = (sk(17), sk(18), sk(19), sk(20), sk(21));
+
+    let missing_cap_frag = entity! {
+        capability_action: ACTION_READ,
+        capability_delegate_action: ACTION_READ,
+        metadata::name: "missing-legacy-proof-cap",
+    };
+    let missing_cap_handle =
+        triblespace::core::blob::IntoBlob::<SimpleArchive>::to_blob(missing_cap_frag.facts().clone())
+            .get_handle();
+
+    let (col_legacy, col_denied) = {
+        let mut guard = f.config.node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let self_sk = store.writer.compat_signer().unwrap();
+        let self_vk = self_sk.verifying_key();
+
+        let read_def = entity! { capability_action: ACTION_READ };
+        let write_def = entity! { capability_action: ACTION_WRITE };
+        store
+            .pile
+            .put::<SimpleArchive, _>(read_def.facts().clone())
+            .unwrap();
+        store
+            .pile
+            .put::<SimpleArchive, _>(write_def.facts().clone())
+            .unwrap();
+
+        let alt_a = AdmissionPolicy::quorum(
+            [k1.verifying_key(), k2.verifying_key(), k3.verifying_key()],
+            2,
+            None,
+        )
+        .unwrap()
+        .binding(read_capability());
+        let alt_b = AdmissionPolicy::quorum(
+            [k4.verifying_key(), k5.verifying_key(), k6.verifying_key()],
+            2,
+            None,
+        )
+        .unwrap()
+        .binding(read_capability());
+        let self_read = AdmissionPolicy::direct(self_vk).binding(read_capability());
+        let open_write = entity! {
+            capability_handle: write_capability(),
+            metadata::tag: KIND_ADMISSION_POLICY_OPEN,
+        };
+        let invalid_thresh = entity! {
+            capability_handle: read_capability(),
+            metadata::tag: KIND_ADMISSION_POLICY_QUORUM,
+            admission_policy_root: k1.verifying_key(),
+            admission_invoke_threshold: 4u32,
+        };
+        let desc = descriptor::named_with_policies::<SimpleArchive>(
+            "legacy-census",
+            self_read + alt_a + alt_b + open_write + invalid_thresh,
+        );
+        let col_legacy = store
+            .pile
+            .register_collection::<SimpleArchive>(desc)
+            .unwrap()
+            .handle();
+
+        let del_only_def = store
+            .pile
+            .put::<SimpleArchive, _>(entity! { capability_delegate_action: ACTION_READ }.facts().clone())
+            .unwrap();
+        let inv_del_def = store
+            .pile
+            .put::<SimpleArchive, _>(
+                entity! {
+                    capability_action: ACTION_READ,
+                    capability_delegate_action: ACTION_READ,
+                }
+                .facts()
+                .clone(),
+            )
+            .unwrap();
+
+        // Disjoint 2-of-3 control: 1 delegable READ share from k1 (alt_a) and 1 from k4 (alt_b).
+        store
+            .pile
+            .insert_proof(CapabilityProof::new(
+                col_legacy.into(),
+                &k1,
+                del_only_def,
+                split_del.verifying_key(),
+            ))
+            .unwrap();
+        store
+            .pile
+            .insert_proof(CapabilityProof::new(
+                col_legacy.into(),
+                &k4,
+                del_only_def,
+                split_del.verifying_key(),
+            ))
+            .unwrap();
+
+        // 2-hop chain self -> mid (invoke+delegate READ) -> leaf (invoke-only READ).
+        let p_mid = CapabilityProof::new(col_legacy.into(), &self_sk, inv_del_def, mid.verifying_key());
+        let p_leaf = p_mid
+            .delegate(&mid, read_capability(), leaf.verifying_key())
+            .unwrap();
+        store.pile.insert_proof(p_leaf).unwrap();
+
+        // Undefined proof for undef_del: k1 valid + k2 missing definition blob.
+        store
+            .pile
+            .insert_proof(CapabilityProof::new(
+                col_legacy.into(),
+                &k1,
+                inv_del_def,
+                undef_del.verifying_key(),
+            ))
+            .unwrap();
+        store
+            .pile
+            .insert_proof(CapabilityProof::new(
+                col_legacy.into(),
+                &k2,
+                missing_cap_handle,
+                undef_del.verifying_key(),
+            ))
+            .unwrap();
+
+        // Stranger-only legacy collection (denied to observer).
+        let desc_denied = descriptor::named_with_policies::<SimpleArchive>(
+            "stranger-legacy",
+            CollectionPolicy::new(
+                AdmissionPolicy::direct(stranger.verifying_key()),
+                AdmissionPolicy::direct(stranger.verifying_key()),
+            )
+            .fragment(),
+        );
+        let col_denied = store
+            .pile
+            .register_collection::<SimpleArchive>(desc_denied)
+            .unwrap()
+            .handle();
+
+        store.pile.flush().unwrap();
+        (col_legacy, col_denied)
+    };
+
+    // Empty roots list is refused as invalid arguments.
+    assert!(
+        f.call("config_collection_audience", json!({"roots": []}))
+            .is_err()
+    );
+
+    let fmt = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+    let out = f
+        .call(
+            "config_collection_audience",
+            json!({"roots": [fmt(col_legacy), fmt(col_denied)]}),
+        )
+        .unwrap();
+
+    assert_eq!(out["observing_node_id"], f.inspect()["node_id"]);
+    assert_eq!(out["collections"][&fmt(col_denied)]["status"], json!("read_denied"));
+    assert!(out["collections"][&fmt(col_denied)].get("policy").is_none());
+
+    let c = &out["collections"][&fmt(col_legacy)];
+    assert_eq!(c["status"], json!("ok"));
+    assert_eq!(c["kind"], json!("legacy"));
+    assert_eq!(c["policy"]["open"], json!({"read": false, "write": true}));
+    assert!(
+        c["policy"]["unresolved_bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["reason"] == "invalid_threshold" && u["roots"].is_null())
+    );
+
+    let subjects = c["observed_subjects"].as_object().unwrap();
+
+    // Disjoint 2-of-3 control: both contributions visible per binding, neither met.
+    let split_row = &subjects[&hex::encode(split_del.verifying_key().to_bytes())];
+    assert_eq!(split_row["delegation"]["read"]["outcome"], json!("unmet"));
+    let k1_hex = hex::encode(k1.verifying_key().to_bytes());
+    let k4_hex = hex::encode(k4.verifying_key().to_bytes());
+    let alts = split_row["delegation"]["read"]["alternatives"].as_array().unwrap();
+    assert!(alts.iter().any(|a| a["threshold"] == 2 && a["contributing_roots"] == json!([k1_hex]) && a["outcome"] == "unmet"));
+    assert!(alts.iter().any(|a| a["threshold"] == 2 && a["contributing_roots"] == json!([k4_hex]) && a["outcome"] == "unmet"));
+
+    // Intermediate `mid` vs invoke-only `leaf`.
+    let mid_row = &subjects[&hex::encode(mid.verifying_key().to_bytes())];
+    assert_eq!(mid_row["invocation"]["read"]["outcome"], json!("met"));
+    assert_eq!(mid_row["invocation"]["write"]["outcome"], json!("met"));
+    assert_eq!(mid_row["delegation"]["read"]["outcome"], json!("met"));
+
+    let leaf_row = &subjects[&hex::encode(leaf.verifying_key().to_bytes())];
+    assert_eq!(leaf_row["invocation"]["read"]["outcome"], json!("met"));
+    assert_eq!(leaf_row["delegation"]["read"]["outcome"], json!("unmet"));
+
+    // Missing definition blob keeps Undefined explicit.
+    let undef_row = &subjects[&hex::encode(undef_del.verifying_key().to_bytes())];
+    assert_eq!(undef_row["invocation"]["read"]["outcome"], json!("undefined"));
+    assert_eq!(undef_row["delegation"]["read"]["outcome"], json!("undefined"));
+    let missing_hex = format!("blake3:{}", hex::encode(missing_cap_handle.raw));
+    assert!(
+        undef_row["delegation"]["read"]["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["kind"] == "definition" && m["handle"] == missing_hex)
+    );
+}

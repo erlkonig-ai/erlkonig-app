@@ -22,6 +22,7 @@ use crate::node_store::{ConfigView, NodeSettings};
 use crate::runtime::{ServiceControl, SharedNode};
 use crate::workspace::{self, Discovery, Workspace};
 
+mod audience;
 #[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
 mod local_turns;
 
@@ -56,6 +57,11 @@ const TOOLS: &[Tool] = &[
         name: "config_list_collections",
         description: "Discover existing local collection roots, names and independent READ/WRITE admission, READ-admitted derived collections (with backing record-backed vs proof-only, optional model metadata, and raw unverified local record_claims), unavailable breakdown, plus known faculty role names and existing Config mappings. No workspace required. This neither fetches remote data nor grants permission, and never exposes private descriptor fields beyond this node's READ authority. Use exact roots returned here for a requested bundle; do not infer authority from a name or handle.",
         input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "config_collection_audience",
+        description: "Read-only local-snapshot policy and observed-subject census for one or more exact collection handles (blake3:<64-hex>), keyed by handle and tagged with observing_node_id. Uses the running owner's frozen snapshot and canonical admission paths (keyed ML-DSA-44 successor bindings and proofs, or legacy quorum bindings and proofs) with no separate pile open, network fetch, or writes. Gated on this node's own READ admission per handle so private descriptor fields are never exposed beyond local READ authority; unavailable, invalid, denied, and undecided descriptors stay explicit. Reports policy open scope, resolved quorum bindings, unresolved/malformed bindings, and observed_subjects (policy roots plus all resident proof delegates including intermediate hops) with separate invocation (read, keyed_write, transport_write on keyed; read, write on legacy) and per-binding delegation support (contributing_roots grouped per binding with aggregate verdict across alternatives, keeping met/unmet/undefined and missing dependency handles explicit). Local snapshot only (exhaustive=false): never claims a global audience across peers.",
+        input_schema: r#"{"type":"object","properties":{"roots":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}},"required":["roots"],"additionalProperties":false}"#,
     },
     Tool {
         name: "config_create_workspace",
@@ -506,6 +512,13 @@ impl ConfigMcp {
                 drop(guard);
                 workspace_history(&view, faculties::config::handle(place))
                     .context("cannot read workspace history")?
+            }
+            "config_collection_audience" => {
+                let args: audience::AudienceRequest = mcp::decode_arguments(arguments)?;
+                let signer = node.writer.id();
+                let observing_node_id = node.writer.node_id();
+                drop(guard);
+                audience::inspect_collections(&view, signer, observing_node_id, args)?
             }
             "config_inspect" => {
                 let _: Empty = mcp::decode_arguments(arguments)?;
