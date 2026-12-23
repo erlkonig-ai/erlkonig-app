@@ -1,15 +1,14 @@
 //! Pure-pile Knowledge faculty tools (`knowledge_show`, `knowledge_list`,
 //! `knowledge_history`, `knowledge_diff`, `knowledge_tag_list`,
-//! `knowledge_tag_mint`, `knowledge_links`, `knowledge_check`) as a native
-//! Rust guest, complementing `guests/knowledge_health`'s 6 tools (14/14
-//! pure-pile Knowledge tools total).
+//! `knowledge_tag_mint`, `knowledge_links`, `knowledge_check`,
+//! `knowledge_fix_truncated`) as a native Rust guest, complementing
+//! `guests/knowledge_health`'s 6 tools (15/15 pure-pile Knowledge tools total).
 //!
 //! Leaves Typst/signer-authored writes (`knowledge_create`, `knowledge_edit`,
 //! `knowledge_archive`, `knowledge_restore`, `knowledge_revert`,
 //! `knowledge_tag_add`, `knowledge_tag_remove`, `knowledge_lint`,
-//! `knowledge_import`), binary blob export (`knowledge_export`), Files-linked
-//! expansion (`knowledge_fix_truncated`), BM25 (`knowledge_search`), and WeMM
-//! (`knowledge_similar`) on built-in Rust.
+//! `knowledge_import`), binary blob export (`knowledge_export`), BM25
+//! (`knowledge_search`), and WeMM (`knowledge_similar`) on built-in Rust.
 //!
 //! Preserves exact open-world TribleSpace revision-DAG semantics: native +
 //! legacy `KIND_VERSION_ID` revisions, fork banners vs `--exact`, supersedes
@@ -32,7 +31,7 @@ use triblespace::macros::{entity, exists, find, id_hex, pattern};
 use triblespace::prelude::{
     attributes,
     blobencodings::{RawBytes, UTF8String},
-    inlineencodings::{self, GenId, Handle, NsTAIInterval},
+    inlineencodings::{self, Blake3, GenId, Handle, Hash, NsTAIInterval},
     Attribute, ExclusiveId, Fragment, Inline,
 };
 
@@ -59,6 +58,10 @@ mod schemas {
 mod relations_schema;
 
 const DEFAULT_SCOPE_ID: Id = id_hex!("5E2E291C8CD660400D807E916EDEAF1D");
+const FILES_SCOPE_ID: Id = id_hex!("56002AB0A2A7D56753EE20C61900BFB0");
+const KIND_FILE: Id = id_hex!("1F9C9DCA69504452F318BA11E81D47D1");
+const KIND_DIRECTORY: Id = id_hex!("58CDFCBA4E4B91979766D50FB18777B5");
+const KIND_IMPORT: Id = id_hex!("89655D039A90634F09207BFEB5BE65AD");
 const KIND_VERSION_ID: Id = id_hex!("1AA0310347EDFED7874E8BFECC6438CF");
 const TAG_ARCHIVED_ID: Id = id_hex!("480CB6A663C709478A26A8B49F366C3F");
 const KIND_REVISION: Id = id_hex!("F2442F00FB816AE01EC450AA5FFE806F");
@@ -96,6 +99,15 @@ mod attrs {
     pub use crate::schemas::archive::archive::author;
 }
 
+mod file_attrs {
+    use super::*;
+    attributes! {
+        /// Exact mirror of `faculties/src/schemas/files.rs` `file::content`
+        /// used by `knowledge_fix_truncated` to resolve short `files:` prefixes.
+        "C1E3A12230595280F22ABEB8733D082C" unsafe as pub content: inlineencodings::Handle<RawBytes>;
+    }
+}
+
 erlkonig_guest::export_faculty! {
     "erlkonig_knowledge_show" => tool_show,
     "erlkonig_knowledge_list" => tool_list,
@@ -105,6 +117,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_knowledge_tag_mint" => tool_tag_mint,
     "erlkonig_knowledge_links" => tool_links,
     "erlkonig_knowledge_check" => tool_check,
+    "erlkonig_knowledge_fix_truncated" => tool_fix_truncated,
 }
 
 // ── Text, hex, and link helpers ─────────────────────────────────────────────
@@ -1877,6 +1890,170 @@ fn tool_check(host: &Host) -> Result<String, String> {
              knowledge show prints each reading",
             several.len()
         ));
+    }
+    Ok(out)
+}
+
+// ── Truncated-reference resolution (`knowledge_fix_truncated`) ──────────────
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum FileReference {
+    Entity(Id),
+    Content(ContentHandle),
+}
+
+impl FileReference {
+    fn hex(self) -> String {
+        match self {
+            Self::Entity(entity) => format!("{entity:x}"),
+            Self::Content(content) => hex_32(content.raw),
+        }
+    }
+}
+
+fn normalize_file_selector(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    let raw = trimmed.strip_prefix("files:").unwrap_or(trimmed);
+    let selector = raw.to_ascii_lowercase();
+    if selector.is_empty()
+        || selector.len() > 64
+        || !selector.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "invalid file selector '{selector}': expected 1 to 64 hexadecimal characters, optionally prefixed by 'files:'"
+        ));
+    }
+    Ok(selector)
+}
+
+fn resolve_file_reference<P: TriblePattern>(space: &P, input: &str) -> Result<FileReference, String> {
+    let selector = normalize_file_selector(input)?;
+
+    if selector.len() == 32 {
+        return Id::from_hex(&selector)
+            .map(FileReference::Entity)
+            .ok_or_else(|| format!("invalid entity id '{selector}'"));
+    }
+
+    if selector.len() == 64 {
+        let hash = Hash::<Blake3>::from_hex(&selector)
+            .map_err(|_| format!("invalid content hash '{selector}'"))?;
+        return Ok(FileReference::Content(Handle::from_hash(hash)));
+    }
+
+    let mut references = BTreeSet::new();
+    for (entity, content) in find!(
+        (entity: Id, content: ContentHandle),
+        pattern!(space, [{
+            ?entity @ metadata::tag: &KIND_FILE,
+            file_attrs::content: ?content,
+        }])
+    ) {
+        if format!("{entity:x}").starts_with(&selector) {
+            references.insert(FileReference::Entity(entity));
+        }
+        if hex_32(content.raw).starts_with(&selector) {
+            references.insert(FileReference::Content(content));
+        }
+    }
+    for entity in find!(
+        entity: Id,
+        pattern!(space, [{ ?entity @ metadata::tag: &KIND_DIRECTORY }])
+    )
+    .chain(find!(
+        entity: Id,
+        pattern!(space, [{ ?entity @ metadata::tag: &KIND_IMPORT }])
+    )) {
+        if format!("{entity:x}").starts_with(&selector) {
+            references.insert(FileReference::Entity(entity));
+        }
+    }
+
+    match references.len() {
+        0 => Err(format!("no file reference matches selector '{selector}'")),
+        1 => Ok(*references.first().expect("one selector match")),
+        _ => {
+            let candidates = references
+                .into_iter()
+                .map(|reference| format!("files:{}", reference.hex()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "file reference selector '{selector}' is ambiguous; candidates: {candidates}"
+            ))
+        }
+    }
+}
+
+fn split_typed(rest: &str) -> (String, &str) {
+    if let Some((kind, hex)) = rest.split_once(':') {
+        if !kind.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return (format!("{kind}:"), hex);
+        }
+    }
+    (String::new(), rest)
+}
+
+enum ReferenceLineResolution {
+    AlreadyFull,
+    Expanded(String),
+}
+
+fn resolve_reference_line<KP: TriblePattern, FP: TriblePattern>(
+    line: &str,
+    knowledge: &KP,
+    files: &FP,
+) -> Result<ReferenceLineResolution, String> {
+    let (scheme, rest) = line
+        .split_once(':')
+        .ok_or_else(|| "no scheme:selector format".to_owned())?;
+    let expanded = match scheme {
+        "wiki" | "knowledge" => {
+            let (kind, hex) = split_typed(rest);
+            format!("{kind}{:x}", resolve_prefix(knowledge, hex)?)
+        }
+        "files" => {
+            if rest.contains(':') {
+                return Err("files references do not have typed targets".to_owned());
+            }
+            let clean = rest.trim().to_ascii_lowercase();
+            resolve_file_reference(files, &clean)?.hex()
+        }
+        _ => return Err(format!("unknown reference scheme '{scheme}'")),
+    };
+    let canonical = format!("{scheme}:{expanded}");
+    if canonical == line {
+        Ok(ReferenceLineResolution::AlreadyFull)
+    } else {
+        Ok(ReferenceLineResolution::Expanded(canonical))
+    }
+}
+
+fn tool_fix_truncated(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["input"])?;
+    let input = require_string(host, "input")?;
+    if !host.role_present(DEFAULT_SCOPE_ID)? {
+        return Err("workspace collection role Knowledge is unconfigured".to_owned());
+    }
+    if !host.role_present(FILES_SCOPE_ID)? {
+        return Err("workspace collection role Files is unconfigured".to_owned());
+    }
+    host.require_complete(DEFAULT_SCOPE_ID)?;
+    host.require_complete(FILES_SCOPE_ID)?;
+
+    let knowledge = host.facts(DEFAULT_SCOPE_ID);
+    let files = host.facts(FILES_SCOPE_ID);
+    let mut out = String::new();
+    for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        match resolve_reference_line(line, &knowledge, &files) {
+            Ok(ReferenceLineResolution::AlreadyFull) => {}
+            Ok(ReferenceLineResolution::Expanded(value)) => {
+                writeln!(out, "{line}	{value}").unwrap();
+            }
+            Err(error) => {
+                writeln!(out, "FAILED: {line} — {error}").unwrap();
+            }
+        }
     }
     Ok(out)
 }
