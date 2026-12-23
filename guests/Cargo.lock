@@ -435,6 +435,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erlkonig-linkedin-guest"
+version = "0.1.2"
+dependencies = [
+ "anybytes",
+ "anyhow",
+ "erlkonig-guest",
+ "triblespace",
+]
+
+[[package]]
 name = "erlkonig-mail-guest"
 version = "0.1.2"
 dependencies = [
