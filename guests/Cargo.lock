@@ -346,6 +346,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erlkonig-comb-guest"
+version = "0.1.2"
+dependencies = [
+ "anybytes",
+ "anyhow",
+ "erlkonig-guest",
+ "triblespace",
+]
+
+[[package]]
 name = "erlkonig-decisions-guest"
 version = "0.1.2"
 dependencies = [
