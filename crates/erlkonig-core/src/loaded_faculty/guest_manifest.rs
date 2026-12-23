@@ -99,6 +99,40 @@ pub struct BuiltCompilePublishRequest {
     pub manifest_code_ref: Option<(String, String, String)>,
 }
 
+/// One resolved `Code` source file from a `[package.metadata.erlkonig]` manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedManifestFile {
+    pub path: String,
+    pub code_repo: String,
+    pub revision: String,
+    pub source_path: String,
+}
+
+/// One resolved exported MCP tool from a `[package.metadata.erlkonig]` manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedManifestTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: String,
+    pub entry_symbol: String,
+    pub required_roles: Vec<String>,
+    pub optional_roles: Vec<String>,
+    pub write_roles: Vec<String>,
+}
+
+/// Validated, `Code`-resolved guest manifest ready for `faculty_compile_publish`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedManifestPublish {
+    pub crate_root: String,
+    pub kit: String,
+    pub files: Vec<ResolvedManifestFile>,
+    pub tools: Vec<ResolvedManifestTool>,
+    /// `(code_repo, revision, path)` from which the manifest TOML was loaded.
+    pub manifest_code_ref: (String, String, String),
+    /// Provenance of the tool descriptions and JSON schemas.
+    pub schema_source: String,
+}
+
 #[derive(Deserialize)]
 struct CargoTomlRoot {
     package: Option<CargoPackage>,
@@ -253,6 +287,29 @@ pub fn builtin_tool_schemas() -> Result<BTreeMap<String, BuiltinToolSchema>> {
     Ok(out)
 }
 
+/// Read and parse an explicit `Cargo.toml` path from the workspace's `Code`
+/// collection using the exact shared `faculty_mcp` Code resolver.
+pub fn load_from_code_path(
+    storage: &Storage,
+    code_repo: &str,
+    rev: &str,
+    manifest_path: &str,
+) -> Result<GuestManifest> {
+    if code_repo.trim().is_empty() {
+        bail!("manifest Code repo must be non-empty");
+    }
+    if rev.trim().is_empty() {
+        bail!("manifest Code revision must be non-empty");
+    }
+    if manifest_path.trim().is_empty() {
+        bail!("manifest Code path must be non-empty");
+    }
+    let toml_text =
+        faculty_mcp::read_code_unit_source_by_parts(storage, code_repo, rev, manifest_path)?;
+    parse_cargo_toml_manifest(&toml_text)
+        .with_context(|| format!("parse {manifest_path} at {code_repo}@{rev}"))
+}
+
 /// Read and parse `guests/<guest_dir>/Cargo.toml` from the workspace's `Code`
 /// collection using the exact shared `faculty_mcp` Code resolver.
 pub fn load_from_code(
@@ -262,11 +319,153 @@ pub fn load_from_code(
     guest_dir: &str,
 ) -> Result<(GuestManifest, String)> {
     let manifest_path = format!("guests/{guest_dir}/Cargo.toml");
-    let toml_text =
-        faculty_mcp::read_code_unit_source_by_parts(storage, app_repo, app_rev, &manifest_path)?;
-    let manifest = parse_cargo_toml_manifest(&toml_text)
-        .with_context(|| format!("parse {manifest_path} at {app_repo}@{app_rev}"))?;
+    let manifest = load_from_code_path(storage, app_repo, app_rev, &manifest_path)?;
     Ok((manifest, manifest_path))
+}
+
+/// Resolve a `[package.metadata.erlkonig]` manifest directly from `Code` for
+/// live `faculty_compile_publish` execution.
+///
+/// `manifest_repo` is the logical repo key (matching `revisions`, `repo_names`,
+/// and the manifest's `crate_root` file `repo`), guaranteeing by construction
+/// that the manifest TOML and its crate root come from the exact same `Code`
+/// repository and revision.
+pub fn resolve_manifest_publish_from_code(
+    storage: &Storage,
+    manifest_repo: &str,
+    manifest_path: &str,
+    revisions: &BTreeMap<String, String>,
+    repo_names: &BTreeMap<String, String>,
+) -> Result<ResolvedManifestPublish> {
+    if manifest_repo.trim().is_empty() {
+        bail!("manifest.repo must be non-empty");
+    }
+    if manifest_path.trim().is_empty() {
+        bail!("manifest.path must be non-empty");
+    }
+    for (logical, actual) in repo_names {
+        if logical.trim().is_empty() || actual.trim().is_empty() {
+            bail!(
+                "repo_names entries must have non-empty keys and values (got {logical:?} => {actual:?})"
+            );
+        }
+    }
+    let manifest_rev = revisions.get(manifest_repo).ok_or_else(|| {
+        anyhow::anyhow!("missing Code revision pin for manifest.repo {manifest_repo:?}")
+    })?;
+    if manifest_rev.trim().is_empty() {
+        bail!("empty Code revision pin for manifest.repo {manifest_repo:?}");
+    }
+    let manifest_code_repo = repo_names
+        .get(manifest_repo)
+        .map(String::as_str)
+        .unwrap_or(manifest_repo);
+
+    let manifest =
+        load_from_code_path(storage, manifest_code_repo, manifest_rev, manifest_path)?;
+
+    let root_file = manifest
+        .files
+        .iter()
+        .find(|f| f.path == manifest.crate_root)
+        .expect("validated above");
+    if root_file.repo != manifest_repo {
+        bail!(
+            "manifest.repo {:?} does not match crate_root {:?} repo {:?} (pass the logical repo key in manifest.repo and map renamed Code repos via repo_names)",
+            manifest_repo,
+            manifest.crate_root,
+            root_file.repo
+        );
+    }
+
+    let mut files = Vec::with_capacity(manifest.files.len());
+    for file in &manifest.files {
+        let rev = revisions.get(&file.repo).ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing Code revision pin for repo {:?} required by {:?}",
+                file.repo,
+                file.path
+            )
+        })?;
+        if rev.trim().is_empty() {
+            bail!("empty Code revision pin for repo {:?}", file.repo);
+        }
+        let code_repo = repo_names
+            .get(&file.repo)
+            .map(String::as_str)
+            .unwrap_or(&file.repo);
+        files.push(ResolvedManifestFile {
+            path: file.path.clone(),
+            code_repo: code_repo.to_owned(),
+            revision: rev.clone(),
+            source_path: file.source_path.clone(),
+        });
+    }
+
+    let needs_host_schemas = manifest
+        .tools
+        .iter()
+        .any(|t| t.description.is_none() || t.input_schema.is_none());
+    let host_schemas = if needs_host_schemas {
+        Some(builtin_tool_schemas()?)
+    } else {
+        None
+    };
+
+    let mut used_host_schemas = false;
+    let mut used_explicit_schemas = false;
+    let mut tools = Vec::with_capacity(manifest.tools.len());
+    for tool in &manifest.tools {
+        let (description, input_schema) = match (&tool.description, &tool.input_schema) {
+            (Some(desc), Some(schema)) => {
+                used_explicit_schemas = true;
+                (desc.clone(), schema.clone())
+            }
+            (None, None) => {
+                let builtin = host_schemas
+                    .as_ref()
+                    .and_then(|s| s.get(&tool.name))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "tool {:?} has no explicit schema in manifest and is not present in running host NativeFaculties",
+                            tool.name
+                        )
+                    })?;
+                used_host_schemas = true;
+                (builtin.description.clone(), builtin.input_schema.clone())
+            }
+            _ => unreachable!("validated above"),
+        };
+        tools.push(ResolvedManifestTool {
+            name: tool.name.clone(),
+            description,
+            input_schema,
+            entry_symbol: tool.entry_symbol.clone(),
+            required_roles: tool.required_roles.clone(),
+            optional_roles: tool.optional_roles.clone(),
+            write_roles: tool.write_roles.clone(),
+        });
+    }
+
+    let schema_source = match (used_host_schemas, used_explicit_schemas) {
+        (true, false) => RUNNING_HOST_SCHEMA_SOURCE.to_owned(),
+        (false, true) => "explicit manifest descriptions and schemas".to_owned(),
+        (true, true) => format!("{RUNNING_HOST_SCHEMA_SOURCE} + explicit manifest overrides"),
+        (false, false) => unreachable!("manifest has at least one tool"),
+    };
+
+    Ok(ResolvedManifestPublish {
+        crate_root: manifest.crate_root,
+        kit: manifest.kit,
+        files,
+        tools,
+        manifest_code_ref: (
+            manifest_code_repo.to_owned(),
+            manifest_rev.clone(),
+            manifest_path.to_owned(),
+        ),
+        schema_source,
+    })
 }
 
 /// Build an exact `faculty_compile_publish` JSON payload from a validated
@@ -1029,6 +1228,523 @@ required_roles = ["not-a-real-role"]
         assert!(
             turn_out.contains("echo manifest-turn-witness"),
             "unexpected diagnostics_turn output:\n{turn_out}"
+        );
+    }
+
+    #[test]
+    fn advertised_faculty_compile_publish_schema_supports_manifest_without_default_activate() {
+        let schema: Value = serde_json::from_str(faculty_mcp::FACULTY_COMPILE_PUBLISH.input_schema)
+            .expect("FACULTY_COMPILE_PUBLISH.input_schema must be valid JSON");
+        let obj = schema.as_object().expect("schema must be an object");
+        if let Some(req) = obj.get("required").and_then(Value::as_array) {
+            assert!(
+                !req.iter().any(|v| v.as_str() == Some("tools")),
+                "advertised schema must not unconditionally require tools now that manifest mode omits tools"
+            );
+        }
+        let props = obj
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("schema must have properties");
+        let activate = props
+            .get("activate")
+            .and_then(Value::as_object)
+            .expect("activate property must exist");
+        assert!(
+            !activate.contains_key("default"),
+            "activate property must not advertise default:true so schema-filling clients cannot silently activate manifest mode"
+        );
+        for key in ["manifest", "revisions", "repo_names", "supersedes"] {
+            assert!(
+                props.contains_key(key),
+                "advertised schema missing manifest-mode property {key:?}"
+            );
+        }
+        let manifest_props = props["manifest"]["properties"]
+            .as_object()
+            .expect("manifest must define properties");
+        assert!(manifest_props.contains_key("repo"));
+        assert!(manifest_props.contains_key("path"));
+    }
+
+    #[test]
+    fn faculty_compile_publish_manifest_rejects_mixed_inputs_untrusted_readonly_and_conflicting_repo() {
+        let app_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let guests_dir = app_root.join("guests");
+        let faculties_root = app_root.parent().unwrap().join("faculties");
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::paths::Layout::new(dir.path().join("data"));
+        std::fs::create_dir_all(&layout.dir).unwrap();
+        crate::init::prepare(&layout.bootstrap()).unwrap();
+        let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+
+        let (code_col, faculty_col, selection_col, ro_faculty_col) = storage
+            .with_store(|store, signer, _| {
+                let policy = private_policy(signer.verifying_key());
+                let other_signer = ed25519_dalek::SigningKey::from_bytes(&[77u8; 32]);
+                let ro_policy = private_policy(other_signer.verifying_key());
+                let c: Collection<SimpleArchive> = store.collection("code", policy.clone())?;
+                let f: Collection<SimpleArchive> = store.collection("faculty", policy.clone())?;
+                let s: Collection<SimpleArchive> =
+                    store.collection("faculty-selection", policy)?;
+                let ro: Collection<SimpleArchive> = store.collection("ro-faculty", ro_policy)?;
+                store.flush()?;
+                Ok((c, f, s, ro))
+            })
+            .unwrap();
+
+        let admin_storage = storage.clone().with_collections(BTreeMap::from([
+            (CODE, code_col.into()),
+            (FACULTY_SCOPE_ID, faculty_col.into()),
+            (FACULTY_SELECTION_SCOPE_ID, selection_col.into()),
+        ]));
+        let ro_storage = storage.clone().with_collections(BTreeMap::from([
+            (CODE, code_col.into()),
+            (FACULTY_SCOPE_ID, ro_faculty_col.into()),
+            (FACULTY_SELECTION_SCOPE_ID, selection_col.into()),
+        ]));
+
+        let ingest_bytes = |repo: &str, commit: &str, files: &[(&str, Vec<u8>)]| {
+            let mut frag = code::law_fragment();
+            let repo_h = frag.put::<UTF8String, _>(repo.to_owned());
+            let commit_h = frag.put::<UTF8String, _>(commit.to_owned());
+            let scan_core = code::scan_core(repo_h, commit_h);
+            let scan = scan_core.root().unwrap();
+            frag += scan_core;
+            frag += code::scan_annotation(scan, tai_point(1_700_000_100), "commit");
+            for (rel, bytes) in files {
+                let lang = Language::of_path(rel).expect("supported language");
+                let text = std::str::from_utf8(bytes).unwrap();
+                let extracted = extract::extract(text, lang);
+                let (unit_frag, unit) = code::unit_fragment(repo, rel, lang, bytes, &extracted);
+                frag += unit_frag;
+                frag += code::scan_holds(scan, unit);
+            }
+            admin_storage
+                .with_authored(|writer, _| {
+                    writer.commit(code_col, frag)?;
+                    writer.ensure_downstream(code_col)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        let diag_toml = std::fs::read(guests_dir.join("diagnostics/Cargo.toml")).unwrap();
+        let diag_lib = std::fs::read(guests_dir.join("diagnostics/src/lib.rs")).unwrap();
+        let cog_src = std::fs::read(faculties_root.join("src/schemas/cognition.rs")).unwrap();
+        let triage_src = std::fs::read(faculties_root.join("src/schemas/triage.rs")).unwrap();
+
+        ingest_bytes(
+            "desktop",
+            "rev_a",
+            &[
+                ("guests/diagnostics/Cargo.toml", diag_toml.clone()),
+                ("guests/diagnostics/src/lib.rs", diag_lib.clone()),
+            ],
+        );
+        ingest_bytes(
+            "other",
+            "rev_stale",
+            &[
+                ("guests/diagnostics/Cargo.toml", diag_toml),
+                ("guests/diagnostics/src/lib.rs", diag_lib),
+            ],
+        );
+        ingest_bytes(
+            "faculties",
+            "fac_rev",
+            &[
+                ("src/schemas/cognition.rs", cog_src),
+                ("src/schemas/triage.rs", triage_src),
+            ],
+        );
+
+        let trusted_all = BTreeSet::from([
+            faculty_col.into(),
+            selection_col.into(),
+            ro_faculty_col.into(),
+        ]);
+        let empty_trusted = BTreeSet::new();
+        let reserved = BTreeSet::new();
+        let kits = BTreeMap::new();
+
+        let run = |st: &Storage, trusted: &BTreeSet<_>, payload: &Value| {
+            let mut out_text = String::new();
+            let mut emit = |part| {
+                if let Part::Text { text } = part {
+                    out_text.push_str(&text);
+                }
+                Ok(())
+            };
+            faculty_mcp::call_faculty_tool(
+                "faculty_compile_publish",
+                Bytes::from(serde_json::to_vec(payload).unwrap()),
+                st,
+                trusted,
+                &reserved,
+                &kits,
+                &mut Out::new(&mut emit),
+            )
+        };
+
+        // 1. Mixed inline/manifest inputs and missing revisions are refused immediately.
+        let bad_payloads = vec![
+            json!({
+                "manifest": {"repo": "erlkonig-app", "path": "guests/diagnostics/Cargo.toml"},
+                "revisions": {"erlkonig-app": "rev_a"},
+                "tools": [{"name": "x", "description": "d", "input_schema": "{}", "entry_symbol": "s"}]
+            }),
+            json!({
+                "manifest": {"repo": "erlkonig-app", "path": "guests/diagnostics/Cargo.toml"},
+                "revisions": {"erlkonig-app": "rev_a"},
+                "files": [{"path": "lib.rs", "source": "fn main(){}"}]
+            }),
+            json!({
+                "manifest": {"repo": "erlkonig-app", "path": "guests/diagnostics/Cargo.toml"},
+                "revisions": {"erlkonig-app": "rev_a"},
+                "language": "lean"
+            }),
+            json!({
+                "manifest": {"repo": "erlkonig-app", "path": "guests/diagnostics/Cargo.toml"}
+            }),
+            json!({
+                "language": "rust",
+                "crate_root": "lib.rs",
+                "files": [{"path": "lib.rs", "source": "fn main(){}"}],
+                "revisions": {"erlkonig-app": "rev_a"},
+                "tools": [{"name": "x", "description": "d", "input_schema": "{}", "entry_symbol": "s"}]
+            }),
+        ];
+        for bad in &bad_payloads {
+            assert!(
+                run(&admin_storage, &trusted_all, bad).is_err(),
+                "expected invalid_arguments for mixed/incomplete payload: {bad}"
+            );
+        }
+
+        // 2. Host trust consent runs BEFORE reading Code (even with nonexistent Code unit).
+        let nonexistent_manifest = json!({
+            "manifest": {"repo": "erlkonig-app", "path": "guests/nonexistent/Cargo.toml"},
+            "revisions": {"erlkonig-app": "deadbeef"}
+        });
+        let untrusted_err = run(&admin_storage, &empty_trusted, &nonexistent_manifest)
+            .expect_err("untrusted collection must fail before reading Code");
+        assert!(
+            untrusted_err.to_string().contains("has not consented"),
+            "unexpected untrusted error: {untrusted_err:#}"
+        );
+
+        // 3. Non-WRITE caller on trusted read-only faculty collection fails BEFORE reading Code.
+        let ro_err = run(&ro_storage, &trusted_all, &nonexistent_manifest)
+            .expect_err("read-only faculty collection must fail WRITE gate before reading Code");
+        assert!(
+            !ro_err.to_string().contains("nonexistent"),
+            "WRITE gate must fail before Code lookup, got: {ro_err:#}"
+        );
+
+        // 4. Conflicting renamed repo: manifest.repo="desktop" while Cargo.toml crate_root declares
+        //    repo="erlkonig-app" with a stale logical revision & conflicting repo_names["erlkonig-app"]="other".
+        let conflicting = json!({
+            "manifest": {"repo": "desktop", "path": "guests/diagnostics/Cargo.toml"},
+            "revisions": {"desktop": "rev_a", "erlkonig-app": "rev_stale", "faculties": "fac_rev"},
+            "repo_names": {"erlkonig-app": "other"}
+        });
+        let conflict_err = run(&admin_storage, &trusted_all, &conflicting)
+            .expect_err("conflicting manifest.repo vs crate_root.repo must be refused");
+        assert!(
+            conflict_err.to_string().contains("does not match crate_root"),
+            "unexpected conflicting-repo error: {conflict_err:#}"
+        );
+    }
+
+    #[test]
+    fn faculty_compile_publish_manifest_e2e_renamed_repo_omitted_activate_supersedes_and_explicit_activate() {
+        let app_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let guests_dir = app_root.join("guests");
+        let faculties_root = app_root.parent().unwrap().join("faculties");
+
+        let target_dir = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+            .map_or_else(|| guests_dir.join("target"), PathBuf::from)
+            .join("guest-manifest-kit");
+        let kit = RustDepKit::from_cargo_build(
+            &guests_dir,
+            DEFAULT_RUST_GUEST_PACKAGE,
+            DEFAULT_RUST_GUEST_DIRECT_CRATES,
+            &target_dir,
+        )
+        .expect("build default RustDepKit");
+        let kits = BTreeMap::from([("erlkonig-guest".to_owned(), kit)]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::paths::Layout::new(dir.path().join("data"));
+        std::fs::create_dir_all(&layout.dir).unwrap();
+        crate::init::prepare(&layout.bootstrap()).unwrap();
+        let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+
+        let (code_col, faculty_col, selection_col) = storage
+            .with_store(|store, signer, _| {
+                let policy = private_policy(signer.verifying_key());
+                let c: Collection<SimpleArchive> = store.collection("code", policy.clone())?;
+                let f: Collection<SimpleArchive> = store.collection("faculty", policy.clone())?;
+                let s: Collection<SimpleArchive> =
+                    store.collection("faculty-selection", policy)?;
+                store.flush()?;
+                Ok((c, f, s))
+            })
+            .unwrap();
+
+        let admin_storage = storage.clone().with_collections(BTreeMap::from([
+            (CODE, code_col.into()),
+            (FACULTY_SCOPE_ID, faculty_col.into()),
+            (FACULTY_SELECTION_SCOPE_ID, selection_col.into()),
+        ]));
+
+        let ingest_bytes = |repo: &str, commit: &str, files: &[(&str, Vec<u8>)]| {
+            let mut frag = code::law_fragment();
+            let repo_h = frag.put::<UTF8String, _>(repo.to_owned());
+            let commit_h = frag.put::<UTF8String, _>(commit.to_owned());
+            let scan_core = code::scan_core(repo_h, commit_h);
+            let scan = scan_core.root().unwrap();
+            frag += scan_core;
+            frag += code::scan_annotation(scan, tai_point(1_700_000_100), "commit");
+            for (rel, bytes) in files {
+                let lang = Language::of_path(rel).expect("supported language");
+                let text = std::str::from_utf8(bytes).unwrap();
+                let extracted = extract::extract(text, lang);
+                let (unit_frag, unit) = code::unit_fragment(repo, rel, lang, bytes, &extracted);
+                frag += unit_frag;
+                frag += code::scan_holds(scan, unit);
+            }
+            admin_storage
+                .with_authored(|writer, _| {
+                    writer.commit(code_col, frag)?;
+                    writer.ensure_downstream(code_col)?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        let diag_toml_a = std::fs::read_to_string(guests_dir.join("diagnostics/Cargo.toml")).unwrap();
+        let diag_lib_a = std::fs::read_to_string(guests_dir.join("diagnostics/src/lib.rs")).unwrap();
+        let diag_toml_b = format!("{diag_toml_a}
+# distinct manifest revision B
+");
+        let diag_lib_b = format!("// distinct source revision B
+{diag_lib_a}");
+        let cog_src = std::fs::read(faculties_root.join("src/schemas/cognition.rs")).unwrap();
+        let triage_src = std::fs::read(faculties_root.join("src/schemas/triage.rs")).unwrap();
+
+        // Renamed Code repo "desktop" holds two distinct revisions (rev_a and rev_b),
+        // while sibling "faculties" stays pinned separately at fac_rev.
+        ingest_bytes(
+            "desktop",
+            "desktoprev000001",
+            &[
+                ("guests/diagnostics/Cargo.toml", diag_toml_a.into_bytes()),
+                ("guests/diagnostics/src/lib.rs", diag_lib_a.as_bytes().to_vec()),
+            ],
+        );
+        ingest_bytes(
+            "desktop",
+            "desktoprev000002",
+            &[
+                ("guests/diagnostics/Cargo.toml", diag_toml_b.into_bytes()),
+                ("guests/diagnostics/src/lib.rs", diag_lib_b.as_bytes().to_vec()),
+            ],
+        );
+        ingest_bytes(
+            "faculties",
+            "facrevdiag000002",
+            &[
+                ("src/schemas/cognition.rs", cog_src),
+                ("src/schemas/triage.rs", triage_src),
+            ],
+        );
+
+        let trusted = BTreeSet::from([faculty_col.into(), selection_col.into()]);
+        let reserved = BTreeSet::new();
+        let call_tool = |name: &str, payload: &Value| -> Result<(bool, Value)> {
+            let mut out_text = String::new();
+            let mut emit = |part| {
+                if let Part::Text { text } = part {
+                    out_text.push_str(&text);
+                }
+                Ok(())
+            };
+            let changed = faculty_mcp::call_faculty_tool(
+                name,
+                Bytes::from(serde_json::to_vec(payload).unwrap()),
+                &admin_storage,
+                &trusted,
+                &reserved,
+                &kits,
+                &mut Out::new(&mut emit),
+            )?;
+            Ok((changed, serde_json::from_str(&out_text).unwrap()))
+        };
+
+        // 1. Live manifest-mode publish with OMITTED `activate` and renamed repo "desktop" @ rev 1.
+        let (changed_v1, pub_v1) = call_tool(
+            "faculty_compile_publish",
+            &json!({
+                "manifest": {"repo": "erlkonig-app", "path": "guests/diagnostics/Cargo.toml"},
+                "revisions": {
+                    "erlkonig-app": "desktoprev000001",
+                    "faculties": "facrevdiag000002"
+                },
+                "repo_names": {
+                    "erlkonig-app": "desktop"
+                }
+            }),
+        )
+        .expect("manifest-mode compile_publish v1");
+        assert!(!changed_v1, "omitted activate in manifest mode must not signal tools_changed");
+        assert_eq!(pub_v1["activated"], Value::Bool(false));
+        assert_eq!(
+            pub_v1["manifest_code_ref"],
+            json!({
+                "repo": "desktop",
+                "revision": "desktoprev000001",
+                "path": "guests/diagnostics/Cargo.toml"
+            })
+        );
+        assert_eq!(
+            pub_v1["schema_source"].as_str(),
+            Some(RUNNING_HOST_SCHEMA_SOURCE)
+        );
+        let pub_v1_list = pub_v1["published"].as_array().unwrap();
+        assert_eq!(pub_v1_list.len(), 4);
+        for entry in pub_v1_list {
+            assert!(
+                entry["selection"].is_null(),
+                "omitted activate must publish without writing selections: {entry}"
+            );
+        }
+        let turn_v1 = pub_v1_list
+            .iter()
+            .find(|e| e["tool"] == "diagnostics_turn")
+            .unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let chunk_v1 = pub_v1_list
+            .iter()
+            .find(|e| e["tool"] == "diagnostics_chunk")
+            .unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (_, list_after_v1) = call_tool("faculty_list", &json!({})).unwrap();
+        assert!(
+            list_after_v1["active_tools"].as_array().unwrap().is_empty(),
+            "omitted activate must leave active_tools empty"
+        );
+        assert!(
+            active_workspace_tools(&admin_storage).unwrap().is_empty(),
+            "omitted activate must leave active_workspace_tools empty"
+        );
+        let rev_count_after_v1 = list_after_v1["revisions"].as_array().unwrap().len();
+        let (_, inspect_v1) = call_tool("faculty_list", &json!({"revision": turn_v1})).unwrap();
+        assert_eq!(
+            inspect_v1["source"].as_str(),
+            Some(diag_lib_a.as_str()),
+            "v1 root file must come from desktop@desktoprev000001"
+        );
+
+        // 2. Typo in `supersedes` tool name fails BEFORE compiling or publishing anything.
+        let typo_err = call_tool(
+            "faculty_compile_publish",
+            &json!({
+                "manifest": {"repo": "erlkonig-app", "path": "guests/diagnostics/Cargo.toml"},
+                "revisions": {
+                    "erlkonig-app": "desktoprev000002",
+                    "faculties": "facrevdiag000002"
+                },
+                "repo_names": {"erlkonig-app": "desktop"},
+                "supersedes": {"diagnostics_trun": []}
+            }),
+        )
+        .expect_err("typo in supersedes tool name must fail before publish");
+        assert!(
+            typo_err.to_string().contains("diagnostics_trun"),
+            "unexpected supersedes typo error: {typo_err:#}"
+        );
+        let (_, list_after_typo) = call_tool("faculty_list", &json!({})).unwrap();
+        assert_eq!(
+            list_after_typo["revisions"].as_array().unwrap().len(),
+            rev_count_after_v1,
+            "failed supersedes typo must publish zero revisions"
+        );
+
+        // 3. Per-tool `supersedes` distinction at rev 2: explicit [] for diagnostics_turn
+        //    vs omitted for diagnostics_chunk, plus explicit activate=true.
+        let (changed_v2, pub_v2) = call_tool(
+            "faculty_compile_publish",
+            &json!({
+                "manifest": {"repo": "erlkonig-app", "path": "guests/diagnostics/Cargo.toml"},
+                "revisions": {
+                    "erlkonig-app": "desktoprev000002",
+                    "faculties": "facrevdiag000002"
+                },
+                "repo_names": {"erlkonig-app": "desktop"},
+                "supersedes": {"diagnostics_turn": []},
+                "activate": true
+            }),
+        )
+        .expect("manifest-mode compile_publish v2");
+        assert!(changed_v2, "explicit activate=true must set tools_changed");
+        assert_eq!(pub_v2["activated"], Value::Bool(true));
+        assert_eq!(
+            pub_v2["manifest_code_ref"],
+            json!({
+                "repo": "desktop",
+                "revision": "desktoprev000002",
+                "path": "guests/diagnostics/Cargo.toml"
+            })
+        );
+        let pub_v2_list = pub_v2["published"].as_array().unwrap();
+        let turn_v2_entry = pub_v2_list
+            .iter()
+            .find(|e| e["tool"] == "diagnostics_turn")
+            .unwrap();
+        let chunk_v2_entry = pub_v2_list
+            .iter()
+            .find(|e| e["tool"] == "diagnostics_chunk")
+            .unwrap();
+        assert!(
+            turn_v2_entry["superseded"].as_array().unwrap().is_empty(),
+            "explicit supersedes: [] must NOT supersede v1: {turn_v2_entry}"
+        );
+        assert_eq!(
+            chunk_v2_entry["superseded"],
+            json!([chunk_v1]),
+            "omitted supersedes must auto-supersede v1: {chunk_v2_entry}"
+        );
+        assert!(turn_v2_entry["selection"].is_string());
+        assert!(chunk_v2_entry["selection"].is_string());
+
+        let turn_v2 = turn_v2_entry["revision"].as_str().unwrap();
+        let (_, inspect_v2) = call_tool("faculty_list", &json!({"revision": turn_v2})).unwrap();
+        assert_eq!(
+            inspect_v2["source"].as_str(),
+            Some(diag_lib_b.as_str()),
+            "v2 root file must come from desktop@desktoprev000002"
+        );
+        let (_, list_after_v2) = call_tool("faculty_list", &json!({})).unwrap();
+        assert_eq!(
+            list_after_v2["active_tools"].as_array().unwrap().len(),
+            4,
+            "explicit activate=true must activate all 4 diagnostics tools"
         );
     }
 }

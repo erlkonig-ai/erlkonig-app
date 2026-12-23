@@ -48,8 +48,8 @@ pub(crate) const FACULTY_LIST: Tool = Tool {
 
 pub(crate) const FACULTY_COMPILE_PUBLISH: Tool = Tool {
     name: "faculty_compile_publish",
-    description: "Compile one or more Lean 4 modules (language='lean', default when modules/entry_module are given) OR a native Rust guest crate (language='rust', or when crate_root/files are given, with optional host-registered dependency kit name) and publish the resulting content-addressed native faculty tool revision(s) into this workspace's faculty collection. Each module/file supplies either inline source OR code={repo,revision,path} read directly from the workspace's routed Code collection (no git checkout on disk). Requires the workspace's faculty collection to be BOTH host-trusted (via config_set_trusted_faculty_collection) AND WRITE-admitted before invoking Lean, rustc, or the C compiler. Failed proofs or compilation errors publish nothing and leave active revisions serving undisturbed. When activate=true (default) and the workspace also routes a host-trusted writable faculty-selection collection, updates the workspace selection pin atomically after publication.",
-    input_schema: r#"{"type":"object","properties":{"language":{"type":"string","enum":["lean","rust"]},"entry_module":{"type":"string","minLength":1},"modules":{"type":"array","minItems":1,"items":{"type":"object","properties":{"module_name":{"type":"string","minLength":1},"source":{"type":"string","minLength":1},"code":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"revision":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","revision","path"],"additionalProperties":false}},"required":["module_name"],"additionalProperties":false}},"crate_root":{"type":"string","minLength":1},"files":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"source":{"type":"string","minLength":1},"code":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"revision":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","revision","path"],"additionalProperties":false}},"required":["path"],"additionalProperties":false}},"kit":{"type":"string","minLength":1},"tools":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"description":{"type":"string","minLength":1},"input_schema":{"type":"string","minLength":1},"entry_symbol":{"type":"string","minLength":1},"required_roles":{"type":"array","items":{"type":"string"},"default":[]},"optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"write_roles":{"type":"array","items":{"type":"string"},"default":[]},"supersedes":{"type":"array","items":{"type":"string"}}},"required":["name","description","input_schema","entry_symbol"],"additionalProperties":false}},"activate":{"type":"boolean","default":true}},"required":["tools"],"additionalProperties":false}"#,
+    description: "Compile one or more Lean 4 modules (language='lean', default when modules/entry_module are given) OR a native Rust guest crate (either inline/Code crate_root+files+tools, OR manifest={repo,path}+revisions reading [package.metadata.erlkonig] from Code and resolving standard tool schemas from the running host's NativeFaculties) and publish the resulting content-addressed native faculty tool revision(s) into this workspace's faculty collection. Requires the workspace's faculty collection to be BOTH host-trusted (via config_set_trusted_faculty_collection) AND WRITE-admitted before reading Code or invoking Lean, rustc, or the C compiler. Failed proofs or compilation errors publish nothing and leave active revisions serving undisturbed. Omitted activate defaults to false in manifest mode (so optional/write roles are never silently pinned) and true in inline Lean/Rust mode; when activate=true and the workspace also routes a host-trusted writable faculty-selection collection, updates the workspace selection pin atomically after publication.",
+    input_schema: r#"{"type":"object","properties":{"language":{"type":"string","enum":["lean","rust"]},"entry_module":{"type":"string","minLength":1},"modules":{"type":"array","minItems":1,"items":{"type":"object","properties":{"module_name":{"type":"string","minLength":1},"source":{"type":"string","minLength":1},"code":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"revision":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","revision","path"],"additionalProperties":false}},"required":["module_name"],"additionalProperties":false}},"crate_root":{"type":"string","minLength":1},"files":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"source":{"type":"string","minLength":1},"code":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"revision":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","revision","path"],"additionalProperties":false}},"required":["path"],"additionalProperties":false}},"kit":{"type":"string","minLength":1},"manifest":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","path"],"additionalProperties":false},"revisions":{"type":"object","minProperties":1,"additionalProperties":{"type":"string","minLength":1}},"repo_names":{"type":"object","additionalProperties":{"type":"string","minLength":1}},"supersedes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}},"tools":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"description":{"type":"string","minLength":1},"input_schema":{"type":"string","minLength":1},"entry_symbol":{"type":"string","minLength":1},"required_roles":{"type":"array","items":{"type":"string"},"default":[]},"optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"write_roles":{"type":"array","items":{"type":"string"},"default":[]},"supersedes":{"type":"array","items":{"type":"string"}}},"required":["name","description","input_schema","entry_symbol"],"additionalProperties":false}},"activate":{"type":"boolean"}},"additionalProperties":false}"#,
 };
 
 pub(crate) const FACULTY_SELECT: Tool = Tool {
@@ -110,6 +110,13 @@ struct ToolArg {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ManifestArg {
+    repo: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CompilePublishArgs {
     language: Option<String>,
     entry_module: Option<String>,
@@ -117,9 +124,12 @@ struct CompilePublishArgs {
     crate_root: Option<String>,
     files: Option<Vec<RustFileArg>>,
     kit: Option<String>,
-    tools: Vec<ToolArg>,
-    #[serde(default = "default_true")]
-    activate: bool,
+    manifest: Option<ManifestArg>,
+    revisions: Option<BTreeMap<String, String>>,
+    repo_names: Option<BTreeMap<String, String>>,
+    supersedes: Option<BTreeMap<String, Vec<String>>>,
+    tools: Option<Vec<ToolArg>>,
+    activate: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,7 +140,59 @@ enum CompileLanguage {
 
 fn select_compile_language(args: &CompilePublishArgs) -> Result<CompileLanguage> {
     let has_lean = args.entry_module.is_some() || args.modules.is_some();
-    let has_rust = args.crate_root.is_some() || args.files.is_some() || args.kit.is_some();
+    let has_rust_inline = args.crate_root.is_some() || args.files.is_some() || args.kit.is_some();
+    let has_manifest = args.manifest.is_some();
+    let has_manifest_only =
+        args.revisions.is_some() || args.repo_names.is_some() || args.supersedes.is_some();
+
+    if has_manifest {
+        if let Some(lang) = args.language.as_deref()
+            && lang != "rust"
+        {
+            return Err(mcp::invalid_arguments(format!(
+                "manifest compile request requires language \"rust\" (got {lang:?})"
+            )));
+        }
+        if has_lean || has_rust_inline || args.tools.is_some() {
+            return Err(mcp::invalid_arguments(
+                "manifest compile request cannot be combined with inline Lean/Rust fields (entry_module, modules, crate_root, files, kit, tools)",
+            ));
+        }
+        if args.revisions.as_ref().is_none_or(BTreeMap::is_empty) {
+            return Err(mcp::invalid_arguments(
+                "manifest compile request requires non-empty revisions map",
+            ));
+        }
+        let m = args.manifest.as_ref().expect("checked above");
+        if m.repo.trim().is_empty() || m.path.trim().is_empty() {
+            return Err(mcp::invalid_arguments(
+                "manifest.repo and manifest.path must be non-empty",
+            ));
+        }
+        if !args
+            .revisions
+            .as_ref()
+            .is_some_and(|r| r.get(&m.repo).is_some_and(|v| !v.trim().is_empty()))
+        {
+            return Err(mcp::invalid_arguments(format!(
+                "manifest compile request requires a non-empty revisions entry for manifest.repo {:?}",
+                m.repo
+            )));
+        }
+        return Ok(CompileLanguage::Rust);
+    }
+
+    if has_manifest_only {
+        return Err(mcp::invalid_arguments(
+            "revisions, repo_names, and supersedes are only valid with manifest",
+        ));
+    }
+    if args.tools.as_ref().is_none_or(Vec::is_empty) {
+        return Err(mcp::invalid_arguments(
+            "inline compile request requires a non-empty tools list",
+        ));
+    }
+
     let lang = match args.language.as_deref() {
         Some("lean") => CompileLanguage::Lean,
         Some("rust") => CompileLanguage::Rust,
@@ -140,7 +202,7 @@ fn select_compile_language(args: &CompilePublishArgs) -> Result<CompileLanguage>
             )));
         }
         None => {
-            if has_rust && !has_lean {
+            if has_rust_inline && !has_lean {
                 CompileLanguage::Rust
             } else {
                 CompileLanguage::Lean
@@ -149,7 +211,7 @@ fn select_compile_language(args: &CompilePublishArgs) -> Result<CompileLanguage>
     };
     match lang {
         CompileLanguage::Lean => {
-            if has_rust {
+            if has_rust_inline {
                 return Err(mcp::invalid_arguments(
                     "Lean compile request cannot include Rust fields (crate_root, files, kit)",
                 ));
@@ -216,10 +278,6 @@ impl Drop for ScratchBuildDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Deserialize)]
@@ -814,6 +872,7 @@ pub(crate) fn call_faculty_tool(
         "faculty_compile_publish" => {
             let args: CompilePublishArgs = mcp::decode_arguments(arguments)?;
             let language = select_compile_language(&args)?;
+            let activate = args.activate.unwrap_or(args.manifest.is_none());
             let faculty_handle = storage
                 .collection_routes()
                 .and_then(|routes| routes.get(&FACULTY_SCOPE_ID).copied())
@@ -823,7 +882,7 @@ pub(crate) fn call_faculty_tool(
                     )
                 })?;
 
-            // Host consent gate BEFORE invoking Lean, rustc, or C compiler (`c4bffb47`).
+            // Host consent gate BEFORE reading Code or invoking Lean, rustc, or C compiler (`c4bffb47`).
             if !trusted_collections.contains(&faculty_handle) {
                 bail!(
                     "host has not consented to compile or publish native faculties into untrusted collection {}; trust it first via config_set_trusted_faculty_collection",
@@ -832,7 +891,7 @@ pub(crate) fn call_faculty_tool(
             }
 
             // Verify WRITE admission on `faculty` (and on `faculty-selection` if activating there)
-            // BEFORE touching the toolchain or filesystem.
+            // BEFORE reading Code or touching the toolchain or filesystem.
             let selection_handle = storage
                 .collection_routes()
                 .and_then(|routes| routes.get(&FACULTY_SELECTION_SCOPE_ID).copied());
@@ -844,7 +903,7 @@ pub(crate) fn call_faculty_tool(
                     &node,
                     runtime,
                 )?;
-                let sel = if args.activate && selection_handle.is_some() {
+                let sel = if activate && selection_handle.is_some() {
                     let sel_h = selection_handle.unwrap();
                     if !trusted_collections.contains(&sel_h) {
                         bail!(
@@ -864,6 +923,80 @@ pub(crate) fn call_faculty_tool(
                 Ok((fac, sel))
             })?;
 
+            let (effective_crate_root, effective_files, effective_kit, effective_tools, manifest_meta) =
+                if let Some(manifest_arg) = &args.manifest {
+                    let revisions = args.revisions.as_ref().expect("validated above");
+                    let empty_repo_names = BTreeMap::new();
+                    let repo_names = args.repo_names.as_ref().unwrap_or(&empty_repo_names);
+                    let resolved = loaded_faculty::guest_manifest::resolve_manifest_publish_from_code(
+                        storage,
+                        &manifest_arg.repo,
+                        &manifest_arg.path,
+                        revisions,
+                        repo_names,
+                    )?;
+                    if let Some(sup_map) = &args.supersedes {
+                        let known_tools: BTreeSet<&str> =
+                            resolved.tools.iter().map(|t| t.name.as_str()).collect();
+                        for key in sup_map.keys() {
+                            if !known_tools.contains(key.as_str()) {
+                                return Err(mcp::invalid_arguments(format!(
+                                    "supersedes names unknown tool {key:?} not declared in manifest {:?}",
+                                    manifest_arg.path
+                                )));
+                            }
+                        }
+                    }
+                    let files = resolved
+                        .files
+                        .into_iter()
+                        .map(|f| RustFileArg {
+                            path: f.path,
+                            source: None,
+                            code: Some(CodeSourceRef {
+                                repo: f.code_repo,
+                                revision: f.revision,
+                                path: f.source_path,
+                            }),
+                        })
+                        .collect::<Vec<_>>();
+                    let tools = resolved
+                        .tools
+                        .into_iter()
+                        .map(|t| {
+                            let supersedes = args
+                                .supersedes
+                                .as_ref()
+                                .and_then(|m| m.get(&t.name).cloned());
+                            ToolArg {
+                                name: t.name,
+                                description: t.description,
+                                input_schema: t.input_schema,
+                                entry_symbol: t.entry_symbol,
+                                required_roles: t.required_roles,
+                                optional_roles: t.optional_roles,
+                                write_roles: t.write_roles,
+                                supersedes,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    (
+                        Some(resolved.crate_root),
+                        Some(files),
+                        Some(resolved.kit),
+                        tools,
+                        Some((resolved.manifest_code_ref, resolved.schema_source)),
+                    )
+                } else {
+                    (
+                        args.crate_root,
+                        args.files,
+                        args.kit,
+                        args.tools.expect("validated above"),
+                        None,
+                    )
+                };
+
             // Validate tool definitions, JSON schemas, roles, and unique names/exports.
             let mut seen_tools = BTreeSet::new();
             let mut seen_exports: BTreeSet<String> = BTreeSet::new();
@@ -877,8 +1010,8 @@ pub(crate) fn call_faculty_tool(
                 write_roles: Vec<Id>,
                 explicit_supersedes: Option<Vec<Id>>,
             }
-            let mut prepared_tools = Vec::with_capacity(args.tools.len());
-            for tool in &args.tools {
+            let mut prepared_tools = Vec::with_capacity(effective_tools.len());
+            for tool in &effective_tools {
                 if reserved_names.contains(tool.name.as_str()) {
                     return Err(mcp::invalid_arguments(format!(
                         "loaded faculty tool {:?} cannot collide with reserved host tool",
@@ -1056,7 +1189,7 @@ pub(crate) fn call_faculty_tool(
                         }));
                     }
 
-                    tools_changed = args.activate && !published.is_empty();
+                    tools_changed = activate && !published.is_empty();
                     json!({
                         "language": "lean",
                         "toolchain": tc.version,
@@ -1066,14 +1199,14 @@ pub(crate) fn call_faculty_tool(
                         "build_input_digest": build_input_hex,
                         "artifact_digest": artifact_hex,
                         "artifact_bytes": compiled.bytes.len(),
-                        "activated": args.activate,
+                        "activated": activate,
                         "published": published,
                     })
                 }
                 CompileLanguage::Rust => {
-                    let crate_root = args.crate_root.as_deref().expect("validated above");
-                    let files = args.files.as_deref().expect("validated above");
-                    let selected_kit = match args.kit.as_deref() {
+                    let crate_root = effective_crate_root.as_deref().expect("validated above");
+                    let files = effective_files.as_deref().expect("validated above");
+                    let selected_kit = match effective_kit.as_deref() {
                         Some(kit_name) => {
                             let kit = rust_dep_kits.get(kit_name).ok_or_else(|| {
                                 anyhow!(
@@ -1219,8 +1352,8 @@ pub(crate) fn call_faculty_tool(
                         }));
                     }
 
-                    tools_changed = args.activate && !published.is_empty();
-                    json!({
+                    tools_changed = activate && !published.is_empty();
+                    let mut resp = json!({
                         "language": "rust",
                         "toolchain": tc.version,
                         "target_triple": tc.target_triple,
@@ -1234,9 +1367,18 @@ pub(crate) fn call_faculty_tool(
                         "build_input_digest": build_input_hex,
                         "artifact_digest": artifact_hex,
                         "artifact_bytes": compiled.bytes.len(),
-                        "activated": args.activate,
+                        "activated": activate,
                         "published": published,
-                    })
+                    });
+                    if let Some(((m_repo, m_rev, m_path), schema_source)) = manifest_meta {
+                        resp["manifest_code_ref"] = json!({
+                            "repo": m_repo,
+                            "revision": m_rev,
+                            "path": m_path,
+                        });
+                        resp["schema_source"] = Value::String(schema_source);
+                    }
+                    resp
                 }
             }
         }
