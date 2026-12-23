@@ -2333,6 +2333,8 @@ mod rust_feed_tests;
 #[cfg(test)]
 mod rust_files_tests;
 #[cfg(test)]
+mod rust_mail_tests;
+#[cfg(test)]
 mod rust_quota_tests;
 #[cfg(test)]
 mod rust_relations_tests;

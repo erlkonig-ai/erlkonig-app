@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-mail-guest"
+description = "Pure-pile Mail faculty tools (mail_account_list, mail_outbox, mail_list, mail_read, mail_show, mail_attachments) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
