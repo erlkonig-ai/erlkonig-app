@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-comb-guest"
+description = "Pure-pile Comb cursor lifecycle tools (memory_consolidate_start/stop, memory_replay_start/stop, archive_replay_start/stop) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
