@@ -1,6 +1,6 @@
 [package]
 name = "erlkonig-diagnostics-guest"
-description = "Pure-pile Cognition Diagnostics read tools (diagnostics_loops, diagnostics_timeline) as a native Rust guest"
+description = "Pure-pile Diagnostics read tools (diagnostics_loops, diagnostics_timeline, diagnostics_turn, diagnostics_chunk) as a native Rust guest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
