@@ -2212,6 +2212,14 @@ fn loaded_guest_untrusted_output_arms_tier1_hold_and_reserved_names_are_refused(
     let view = store.config()?;
     let ws_id = store.create_workspace(&view, "Watched Workspace")?;
     let view = store.config()?;
+    let mut ws = view.workspace(ws_id)?.unwrap();
+    let staging_fac = store.add_private_role(&mut ws, "faculty")?;
+    let ws_id = store.publish_workspace(&view, &ws, staging_fac)?;
+    let view = store.config()?;
+    let mut ws = view.workspace(ws_id)?.unwrap();
+    let staging_sel = store.add_private_role(&mut ws, "faculty-selection")?;
+    let ws_id = store.publish_workspace(&view, &ws, staging_sel)?;
+    let view = store.config()?;
     let ws = view.workspace(ws_id)?.unwrap();
     let node_store = Arc::new(Mutex::new(Some(store)));
     let storage = Storage::shared(pile, Some(binding.content_key()?));
