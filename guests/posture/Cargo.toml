@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-posture-guest"
+description = "Pure-pile Posture faculty tools (posture_list, posture_coverage, posture_scans, posture_vocab_list, posture_vocab_add, posture_vocab_release) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true

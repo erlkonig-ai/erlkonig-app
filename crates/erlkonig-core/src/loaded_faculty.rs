@@ -2335,6 +2335,8 @@ mod rust_files_tests;
 #[cfg(test)]
 mod rust_mail_tests;
 #[cfg(test)]
+mod rust_posture_tests;
+#[cfg(test)]
 mod rust_quota_tests;
 #[cfg(test)]
 mod rust_relations_tests;

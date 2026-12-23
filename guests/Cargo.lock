@@ -445,6 +445,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erlkonig-posture-guest"
+version = "0.1.2"
+dependencies = [
+ "anybytes",
+ "anyhow",
+ "erlkonig-guest",
+ "triblespace",
+]
+
+[[package]]
 name = "erlkonig-profiles-guest"
 version = "0.1.2"
 dependencies = [
