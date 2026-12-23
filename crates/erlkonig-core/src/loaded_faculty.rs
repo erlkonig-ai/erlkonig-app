@@ -2315,6 +2315,8 @@ mod rust_code_tests;
 #[cfg(test)]
 mod rust_decisions_tests;
 #[cfg(test)]
+mod rust_diagnostics_tests;
+#[cfg(test)]
 mod rust_discord_tests;
 #[cfg(test)]
 mod rust_goals_tests;
