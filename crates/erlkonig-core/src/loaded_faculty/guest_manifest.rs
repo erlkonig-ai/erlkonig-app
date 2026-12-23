@@ -7,13 +7,10 @@
 //!   per-tool narrowed `(required_roles, optional_roles, write_roles)` right
 //!   inside its `Cargo.toml` (which `code_ingest` already catalogs as
 //!   `Language::Toml`).
-//! - Standard tools omit `description` and `input_schema` and inherit them by
-//!   exact tool name from the running host's I/O-free `NativeFaculties`
-//!   registry (zero duplicated JSON schemas). Custom tools not in built-in
-//!   `Faculty::tools()` may supply explicit `description` + `input_schema`.
-//!   Because standard schemas come from the running host rather than a pinned
-//!   `Code` revision, [`BuiltCompilePublishRequest::schema_source`] states that
-//!   provenance explicitly.
+//! - A self-contained manifest pins its descriptions and argument schemas in
+//!   Code. During migration, tools omitting both fields inherit the running
+//!   host's definitions by exact name. Both publication paths report which
+//!   source they used.
 //! - The TOML manifest never decides activation (`#[serde(deny_unknown_fields)]`
 //!   rejects `activate`). Callers pass `activate: bool` explicitly, and
 //!   [`build_compile_publish_request`] always emits `"activate": <bool>` so
@@ -71,10 +68,10 @@ pub struct GuestToolSpec {
     pub optional_roles: Vec<String>,
     #[serde(default)]
     pub write_roles: Vec<String>,
-    /// Optional explicit description for custom tools absent from built-in `Faculty::tools()`.
+    /// Pinned description. Omit only with the schema to inherit both from the host.
     #[serde(default)]
     pub description: Option<String>,
-    /// Optional explicit JSON schema for custom tools absent from built-in `Faculty::tools()`.
+    /// Pinned JSON input schema for this revision.
     #[serde(default)]
     pub input_schema: Option<String>,
 }
@@ -109,14 +106,17 @@ pub struct ResolvedManifestFile {
 }
 
 /// One resolved exported MCP tool from a `[package.metadata.erlkonig]` manifest.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct ResolvedManifestTool {
     pub name: String,
     pub description: String,
     pub input_schema: String,
     pub entry_symbol: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub required_roles: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub optional_roles: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub write_roles: Vec<String>,
 }
 
@@ -323,6 +323,67 @@ pub fn load_from_code(
     Ok((manifest, manifest_path))
 }
 
+/// Fully pinned guests can publish after their built-ins have been retired.
+fn inherited_schemas(manifest: &GuestManifest) -> Result<BTreeMap<String, BuiltinToolSchema>> {
+    if manifest
+        .tools
+        .iter()
+        .any(|tool| tool.input_schema.is_none())
+    {
+        builtin_tool_schemas()
+    } else {
+        Ok(BTreeMap::new())
+    }
+}
+
+/// Keep the live publisher and the request builder on the same definitions.
+fn resolve_tools(
+    manifest: &GuestManifest,
+    schemas: &BTreeMap<String, BuiltinToolSchema>,
+) -> Result<(Vec<ResolvedManifestTool>, String)> {
+    let mut used_host_schemas = false;
+    let mut used_explicit_schemas = false;
+    let mut tools = Vec::with_capacity(manifest.tools.len());
+    for tool in &manifest.tools {
+        let (description, input_schema) = match (&tool.description, &tool.input_schema) {
+            (Some(desc), Some(schema)) => {
+                used_explicit_schemas = true;
+                (desc.clone(), schema.clone())
+            }
+            (None, None) => {
+                let builtin = schemas
+                    .get(&tool.name)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "tool {:?} has no explicit schema in manifest and is not present in running host NativeFaculties",
+                            tool.name
+                        )
+                    })?;
+                used_host_schemas = true;
+                (builtin.description.clone(), builtin.input_schema.clone())
+            }
+            _ => unreachable!("validated above"),
+        };
+        tools.push(ResolvedManifestTool {
+            name: tool.name.clone(),
+            description,
+            input_schema,
+            entry_symbol: tool.entry_symbol.clone(),
+            required_roles: tool.required_roles.clone(),
+            optional_roles: tool.optional_roles.clone(),
+            write_roles: tool.write_roles.clone(),
+        });
+    }
+
+    let schema_source = match (used_host_schemas, used_explicit_schemas) {
+        (true, false) => RUNNING_HOST_SCHEMA_SOURCE.to_owned(),
+        (false, true) => "explicit manifest descriptions and schemas".to_owned(),
+        (true, true) => format!("{RUNNING_HOST_SCHEMA_SOURCE} + explicit manifest overrides"),
+        (false, false) => unreachable!("manifest has at least one tool"),
+    };
+    Ok((tools, schema_source))
+}
+
 /// Resolve a `[package.metadata.erlkonig]` manifest directly from `Code` for
 /// live `faculty_compile_publish` execution.
 ///
@@ -402,57 +463,7 @@ pub fn resolve_manifest_publish_from_code(
         });
     }
 
-    let needs_host_schemas = manifest
-        .tools
-        .iter()
-        .any(|t| t.description.is_none() || t.input_schema.is_none());
-    let host_schemas = if needs_host_schemas {
-        Some(builtin_tool_schemas()?)
-    } else {
-        None
-    };
-
-    let mut used_host_schemas = false;
-    let mut used_explicit_schemas = false;
-    let mut tools = Vec::with_capacity(manifest.tools.len());
-    for tool in &manifest.tools {
-        let (description, input_schema) = match (&tool.description, &tool.input_schema) {
-            (Some(desc), Some(schema)) => {
-                used_explicit_schemas = true;
-                (desc.clone(), schema.clone())
-            }
-            (None, None) => {
-                let builtin = host_schemas
-                    .as_ref()
-                    .and_then(|s| s.get(&tool.name))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "tool {:?} has no explicit schema in manifest and is not present in running host NativeFaculties",
-                            tool.name
-                        )
-                    })?;
-                used_host_schemas = true;
-                (builtin.description.clone(), builtin.input_schema.clone())
-            }
-            _ => unreachable!("validated above"),
-        };
-        tools.push(ResolvedManifestTool {
-            name: tool.name.clone(),
-            description,
-            input_schema,
-            entry_symbol: tool.entry_symbol.clone(),
-            required_roles: tool.required_roles.clone(),
-            optional_roles: tool.optional_roles.clone(),
-            write_roles: tool.write_roles.clone(),
-        });
-    }
-
-    let schema_source = match (used_host_schemas, used_explicit_schemas) {
-        (true, false) => RUNNING_HOST_SCHEMA_SOURCE.to_owned(),
-        (false, true) => "explicit manifest descriptions and schemas".to_owned(),
-        (true, true) => format!("{RUNNING_HOST_SCHEMA_SOURCE} + explicit manifest overrides"),
-        (false, false) => unreachable!("manifest has at least one tool"),
-    };
+    let (tools, schema_source) = resolve_tools(&manifest, &inherited_schemas(&manifest)?)?;
 
     Ok(ResolvedManifestPublish {
         crate_root: manifest.crate_root,
@@ -510,54 +521,7 @@ pub fn build_compile_publish_request(
         }));
     }
 
-    let mut used_host_schemas = false;
-    let mut used_explicit_schemas = false;
-    let mut tools_json = Vec::with_capacity(manifest.tools.len());
-    for tool in &manifest.tools {
-        let (description, input_schema) = match (&tool.description, &tool.input_schema) {
-            (Some(desc), Some(schema)) => {
-                used_explicit_schemas = true;
-                (desc.as_str(), schema.as_str())
-            }
-            (None, None) => {
-                let builtin = schemas.get(&tool.name).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "tool {:?} has no explicit schema in manifest and is not present in running host NativeFaculties",
-                        tool.name
-                    )
-                })?;
-                used_host_schemas = true;
-                (builtin.description.as_str(), builtin.input_schema.as_str())
-            }
-            _ => unreachable!("validated above"),
-        };
-
-        let mut obj = serde_json::Map::new();
-        obj.insert("name".into(), Value::String(tool.name.clone()));
-        obj.insert("description".into(), Value::String(description.to_owned()));
-        obj.insert("input_schema".into(), Value::String(input_schema.to_owned()));
-        obj.insert(
-            "entry_symbol".into(),
-            Value::String(tool.entry_symbol.clone()),
-        );
-        if !tool.required_roles.is_empty() {
-            obj.insert("required_roles".into(), json!(tool.required_roles));
-        }
-        if !tool.optional_roles.is_empty() {
-            obj.insert("optional_roles".into(), json!(tool.optional_roles));
-        }
-        if !tool.write_roles.is_empty() {
-            obj.insert("write_roles".into(), json!(tool.write_roles));
-        }
-        tools_json.push(Value::Object(obj));
-    }
-
-    let schema_source = match (used_host_schemas, used_explicit_schemas) {
-        (true, false) => RUNNING_HOST_SCHEMA_SOURCE.to_owned(),
-        (false, true) => "explicit manifest descriptions and schemas".to_owned(),
-        (true, true) => format!("{RUNNING_HOST_SCHEMA_SOURCE} + explicit manifest overrides"),
-        (false, false) => unreachable!("manifest has at least one tool"),
-    };
+    let (tools, schema_source) = resolve_tools(manifest, schemas)?;
 
     Ok(BuiltCompilePublishRequest {
         payload: json!({
@@ -565,7 +529,7 @@ pub fn build_compile_publish_request(
             "kit": manifest.kit,
             "crate_root": manifest.crate_root,
             "files": files_json,
-            "tools": tools_json,
+            "tools": tools,
             "activate": activate,
         }),
         schema_source,
@@ -576,7 +540,7 @@ pub fn build_compile_publish_request(
 /// Load `guests/<guest_dir>/Cargo.toml` from `Code` at `(app_repo, app_rev)`,
 /// bind all `erlkonig-app` source entries to that exact same `(app_repo, app_rev)`,
 /// bind any sibling repos via `extra_revisions` / `extra_repo_names`, and build
-/// the `faculty_compile_publish` request using the running host's schemas.
+/// the `faculty_compile_publish` request, inheriting only omitted schemas.
 pub fn build_compile_publish_from_code(
     storage: &Storage,
     app_repo: &str,
@@ -591,7 +555,7 @@ pub fn build_compile_publish_from_code(
     revisions.insert("erlkonig-app".to_owned(), app_rev.to_owned());
     let mut repo_names = extra_repo_names.clone();
     repo_names.insert("erlkonig-app".to_owned(), app_repo.to_owned());
-    let schemas = builtin_tool_schemas()?;
+    let schemas = inherited_schemas(&manifest)?;
     let mut built = build_compile_publish_request(
         &manifest,
         &revisions,
@@ -678,7 +642,67 @@ mod tests {
     }
 
     #[test]
-    fn all_thirty_guests_manifests_match_source_exports_paths_and_builtin_schemas() {
+    fn goals_manifest_matches_builtin() {
+        // Transitional projection. Remove this comparison when the built-in
+        // Goals registration goes away. Only the pinned TOML ships to Code.
+        let manifest =
+            parse_cargo_toml_manifest(include_str!("../../../../guests/goals/Cargo.toml")).unwrap();
+        let schemas = builtin_tool_schemas().unwrap();
+        let mut stale = String::new();
+        for tool in &manifest.tools {
+            let builtin = &schemas[&tool.name];
+            if tool.description.as_ref() != Some(&builtin.description)
+                || tool.input_schema.as_ref() != Some(&builtin.input_schema)
+            {
+                stale.push_str(&format!(
+                    "name = {}\ndescription = {}\ninput_schema = {}\n",
+                    json!(tool.name),
+                    json!(builtin.description),
+                    json!(builtin.input_schema)
+                ));
+            }
+        }
+        assert!(
+            stale.is_empty(),
+            "refresh Goals manifest fields from the built-in definitions:\n{stale}"
+        );
+    }
+
+    #[test]
+    fn goals_publish_without_host_schemas() {
+        let mut manifest =
+            parse_cargo_toml_manifest(include_str!("../../../../guests/goals/Cargo.toml")).unwrap();
+        let pins = BTreeMap::from([
+            ("erlkonig-app".to_owned(), "app-rev-test".to_owned()),
+            ("faculties".to_owned(), "fac-rev-test".to_owned()),
+        ]);
+        let build = |m: &GuestManifest| {
+            build_compile_publish_request(m, &pins, &BTreeMap::new(), &BTreeMap::new(), false)
+        };
+        assert!(inherited_schemas(&manifest).unwrap().is_empty());
+        let built = build(&manifest).unwrap();
+        assert_eq!(
+            built.schema_source,
+            "explicit manifest descriptions and schemas"
+        );
+        let tools = built.payload["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 10);
+        for (spec, tool) in manifest.tools.iter().zip(tools) {
+            assert_eq!(tool["name"], spec.name);
+            assert_eq!(tool["description"].as_str(), spec.description.as_deref());
+            assert_eq!(tool["input_schema"].as_str(), spec.input_schema.as_deref());
+        }
+
+        // A missing pair would need the host even when the other nine are pinned.
+        let first = &mut manifest.tools[0];
+        first.description = None;
+        first.input_schema = None;
+        let error = build(&manifest).unwrap_err().to_string();
+        assert!(error.contains(&manifest.tools[0].name) && error.contains("no explicit schema"));
+    }
+
+    #[test]
+    fn all_thirty_guests_manifests_match_source_exports_paths_and_schemas() {
         let app_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let guests_dir = app_root.join("guests");
         let faculties_root = app_root.join("../faculties");
@@ -777,7 +801,9 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("build publish request for {guest}: {e:#}"));
             assert_eq!(built.payload["activate"], json!(false));
-            assert_eq!(built.schema_source, RUNNING_HOST_SCHEMA_SOURCE);
+            if manifest.tools.iter().all(|tool| tool.description.is_none()) {
+                assert_eq!(built.schema_source, RUNNING_HOST_SCHEMA_SOURCE);
+            }
             let tools_arr = built.payload["tools"].as_array().unwrap();
             assert_eq!(tools_arr.len(), manifest.tools.len());
             for (spec, rendered) in manifest.tools.iter().zip(tools_arr) {
