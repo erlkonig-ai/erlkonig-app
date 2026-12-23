@@ -167,7 +167,7 @@ impl ArchiveFixture {
             guest,
         };
         // Seed modality & direction display names as importers do.
-        fx.commit(faculties::blockdag::vocabulary());
+        fx.commit(faculties::blockdag::vocabulary_fragment());
         fx
     }
 
