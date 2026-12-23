@@ -2353,4 +2353,6 @@ mod rust_schema_catalog_tests;
 #[cfg(test)]
 mod rust_teams_tests;
 #[cfg(test)]
+mod rust_voice_tests;
+#[cfg(test)]
 mod tests;
