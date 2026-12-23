@@ -27,7 +27,7 @@ use faculties::spawn::declaration::{Access, allows_tool};
 use faculties::{
     mcp::{
         self, Bytes, Faculty, Tool, catalog,
-        http::{ScopedAuth, ScopedFaculty},
+        http::{ScopedAuth, ScopedFaculty, ScopedGrantError},
     },
     out::Out,
     storage::Storage,
@@ -374,15 +374,14 @@ impl HostedMcpAuthority {
         self.grants.lock().unwrap_or_else(|e| e.into_inner()).placement_incomplete = incomplete;
     }
 
-    fn scope(&self, grant: Id) -> Result<(Id, Id, Access)> {
+    fn scope(&self, grant: Id) -> std::result::Result<(Id, Id, Access), ScopedGrantError> {
         let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(record) = state.by_grant.get(&grant) else {
+            return Err(ScopedGrantError::Denied("grant_withdrawn"));
+        };
         if state.placement_incomplete {
-            bail!("run authority unavailable while placement is incomplete");
+            return Err(ScopedGrantError::Unavailable("placement_incomplete"));
         }
-        let record = state
-            .by_grant
-            .get(&grant)
-            .context("hosted MCP grant is withdrawn")?;
         Ok((record.persona, record.run, record.access))
     }
 
@@ -527,36 +526,35 @@ impl HostedDispatch {
 
     /// The node identity the grant's storage is pinned to: the legacy key,
     /// or a switched node's typed key with its retained placement name.
-    fn verify_signer(&self) -> Result<faculties::storage::NodeId> {
+    fn verify_signer(&self) -> std::result::Result<faculties::storage::NodeId, ScopedGrantError> {
         let writer = crate::node_keys::NodeWriter::load(&self.node.key)
-            .context("load hosted MCP workspace signing identity")?;
+            .map_err(|_| ScopedGrantError::Unavailable("signer_load_failed"))?;
         if writer.place().to_bytes() != self.node.signer {
-            bail!("workspace signing identity changed; hosted MCP grant refused");
+            return Err(ScopedGrantError::Denied("signer_changed"));
         }
         Ok(writer.id())
     }
 
-    fn verify_grant(&self, grant: Id) -> Result<(Workspace, faculties::storage::NodeId)> {
+    fn verify_grant(
+        &self,
+        grant: Id,
+    ) -> std::result::Result<(Workspace, faculties::storage::NodeId, Access), ScopedGrantError> {
         let Some(expected) = self.authority.workspace_for(grant) else {
             self.owners.borrow_mut().remove(&grant);
-            bail!("hosted MCP grant is withdrawn");
+            return Err(ScopedGrantError::Denied("grant_withdrawn"));
         };
-        self.authority.scope(grant)?;
+        let (_, _, access) = self.authority.scope(grant)?;
         let signer = self.verify_signer()?;
-        let view = (self.config)().map_err(|_| {
-            anyhow::anyhow!("node configuration is unavailable; hosted MCP grant refused")
-        })?;
+        let view = (self.config)()
+            .map_err(|_| ScopedGrantError::Unavailable("config_unavailable"))?;
         let current = view
             .workspace(expected.id)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            .map_err(|_| ScopedGrantError::Unavailable("workspace_read_failed"))?;
         if current.as_ref() != Some(&expected) {
             self.owners.borrow_mut().remove(&grant);
-            bail!(
-                "hosted MCP workspace {:X} changed or was removed; grant refused",
-                expected.id
-            );
+            return Err(ScopedGrantError::Denied("workspace_binding_changed"));
         }
-        Ok((expected, signer))
+        Ok((expected, signer, access))
     }
 
     fn reject_workspace_override(arguments: &Bytes) -> Result<()> {
@@ -777,7 +775,7 @@ impl ScopedFaculty for HostedDispatch {
         &self.schema
     }
 
-    fn check(&self, grant: Id) -> Result<()> {
+    fn check(&self, grant: Id) -> std::result::Result<(), ScopedGrantError> {
         self.verify_grant(grant).map(|_| ())
     }
 
@@ -785,9 +783,11 @@ impl ScopedFaculty for HostedDispatch {
         self.authority.workspace_for(grant).map(|ws| ws.id)
     }
 
-    fn tool_filter(&self, grant: Id) -> Result<Option<Box<dyn Fn(&str) -> bool + '_>>> {
-        let (workspace, _) = self.verify_grant(grant)?;
-        let (_, _, access) = self.authority.scope(grant)?;
+    fn tool_filter(
+        &self,
+        grant: Id,
+    ) -> std::result::Result<Option<Box<dyn Fn(&str) -> bool + '_>>, ScopedGrantError> {
+        let (workspace, _, access) = self.verify_grant(grant)?;
         Ok(Some(Box::new(move |name: &str| {
             allows_tool(access.writable, access.delegate, name)
                 && self.workspace_allows_tool(&workspace, name)
@@ -798,7 +798,7 @@ impl ScopedFaculty for HostedDispatch {
         let Some(_) = &self.loaded_faculty else {
             return Ok(Vec::new());
         };
-        let (workspace, signer) = self.verify_grant(grant)?;
+        let (workspace, signer, access) = self.verify_grant(grant)?;
         if !workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID) {
             return Ok(Vec::new());
         }
@@ -808,7 +808,6 @@ impl ScopedFaculty for HostedDispatch {
         };
         let active = loaded_faculty::active_workspace_tools(&storage)?;
         let mut tools = Vec::new();
-        let (_, _, access) = self.authority.scope(grant)?;
         for (name, revision) in active {
             if !revision.write_roles.is_empty() && (!access.writable || !access.delegate) {
                 continue;
@@ -847,7 +846,7 @@ impl ScopedFaculty for HostedDispatch {
         let Some(add) = faculties::habits::mcp::ScriptPath::from_arguments(arguments.clone())? else {
             return Ok(None);
         };
-        let (workspace, _) = self.verify_grant(grant)?;
+        let (workspace, _, _) = self.verify_grant(grant)?;
         if let Some(gate) = &self.tool_gate {
             let label = self.subject_label(grant, &workspace);
             gate.check_boundary(grant, &label, name, arguments.as_ref())?;
@@ -863,7 +862,7 @@ impl ScopedFaculty for HostedDispatch {
         Ok(Some(mcp::HostInput {
             path: add.path().to_owned(),
             finish: Box::new(move |bytes, out| {
-                let (current, signer) = self.verify_grant(grant)?;
+                let (current, signer, _) = self.verify_grant(grant)?;
                 if current != workspace {
                     bail!("hosted workspace changed while awaiting host input; Habit was not added");
                 }
@@ -883,7 +882,7 @@ impl ScopedFaculty for HostedDispatch {
         let Some(gate) = &self.tool_gate else {
             return Ok(None);
         };
-        let (workspace, signer) = self.verify_grant(grant)?;
+        let (workspace, signer, _) = self.verify_grant(grant)?;
         let arguments = self.prepare_hosted_arguments(grant, &workspace, signer, name, arguments)?;
         let label = self.subject_label(grant, &workspace);
         let Some(pause) = gate.prepare_boundary(grant, &label, name, arguments.as_ref())? else {
@@ -897,14 +896,13 @@ impl ScopedFaculty for HostedDispatch {
     }
 
     fn call(&self, grant: Id, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
-        let (workspace, signer) = self.verify_grant(grant)?;
+        let (workspace, signer, access) = self.verify_grant(grant)?;
         let arguments =
             self.prepare_hosted_arguments(grant, &workspace, signer.clone(), name, arguments)?;
         if let Some(gate) = &self.tool_gate {
             let label = self.subject_label(grant, &workspace);
             gate.check_boundary(grant, &label, name, arguments.as_ref())?;
         }
-        let (_, _, access) = self.authority.scope(grant)?;
         if let Some(runtime) = &self.loaded_faculty
             && workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID)
         {

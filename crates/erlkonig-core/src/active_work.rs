@@ -1,7 +1,10 @@
 //! Ephemeral work owned by this app, not telemetry or network throughput.
 
 use anyhow::Result;
-use faculties::mcp::{Bytes, Faculty, Tool, http::ScopedFaculty};
+use faculties::mcp::{
+    Bytes, Faculty, Tool,
+    http::{ScopedFaculty, ScopedGrantError},
+};
 use faculties::out::Out;
 use triblespace::core::id::Id;
 use std::future::Future;
@@ -116,7 +119,7 @@ impl ScopedFaculty for WorkingScopedFaculty<'_> {
         self.inner.catalog()
     }
 
-    fn check(&self, grant: Id) -> Result<()> {
+    fn check(&self, grant: Id) -> std::result::Result<(), ScopedGrantError> {
         self.inner.check(grant)
     }
 
@@ -124,7 +127,10 @@ impl ScopedFaculty for WorkingScopedFaculty<'_> {
         self.inner.dynamic_tools(grant)
     }
 
-    fn tool_filter(&self, grant: Id) -> Result<Option<Box<dyn Fn(&str) -> bool + '_>>> {
+    fn tool_filter(
+        &self,
+        grant: Id,
+    ) -> std::result::Result<Option<Box<dyn Fn(&str) -> bool + '_>>, ScopedGrantError> {
         self.inner.tool_filter(grant)
     }
 

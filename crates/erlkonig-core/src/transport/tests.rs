@@ -1001,3 +1001,358 @@ async fn sse_stream_reconnects_after_unexpected_eof_on_live_session_and_stops_on
     .await
     .expect("SSE reconnect test timed out");
 }
+
+#[tokio::test]
+async fn stdio_bridge_handles_503_across_handshake_requests_notifications_and_renewal_while_401_stays_terminal()
+{
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_dir, layout) = scratch();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let sse_connects = Arc::new(AtomicUsize::new(0));
+        let sse_connects_s = Arc::clone(&sse_connects);
+        let init_list_changed_resp = r#"{"jsonrpc":"2.0","id":"init\nquoted","result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fixture","version":"1"}}}"#;
+
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut rpc = BufReader::new(socket);
+
+            // 1. Initial initialize -> 503 (bridge stays alive, rejects to client).
+            let p1 = post(&mut rpc).await;
+            assert!(p1.body.contains("\"initialize\""), "{}", p1.body);
+            reply(
+                &mut rpc,
+                "503 Service Unavailable",
+                "Content-Type: text/plain\r\n",
+                "temporarily unavailable",
+            )
+            .await;
+
+            // 2. Retry initialize from client -> 200 OK with sess-1 + listChanged: true.
+            let p2 = post(&mut rpc).await;
+            assert!(p2.body.contains("\"initialize\""), "{}", p2.body);
+            reply(
+                &mut rpc,
+                "200 OK",
+                "Content-Type: application/json\r\nMcp-Session-Id: sess-1\r\n",
+                init_list_changed_resp,
+            )
+            .await;
+
+            // 3. notifications/initialized -> 503 (must NOT open SSE yet, must NOT emit id:null reply).
+            let p3 = post(&mut rpc).await;
+            assert!(
+                p3.body.contains("\"notifications/initialized\""),
+                "{}",
+                p3.body
+            );
+            assert_eq!(p3.headers["mcp-session-id"], "sess-1");
+            reply(
+                &mut rpc,
+                "503 Service Unavailable",
+                "Content-Type: text/plain\r\n",
+                "temporarily unavailable",
+            )
+            .await;
+
+            // 4. Next client request (large integer ID) triggers bridge to finish notifications/initialized first.
+            let p4 = post(&mut rpc).await;
+            assert!(
+                p4.body.contains("\"notifications/initialized\""),
+                "bridge must finish rejected notifications/initialized before next request: {}",
+                p4.body
+            );
+            assert_eq!(p4.headers["mcp-session-id"], "sess-1");
+            reply(&mut rpc, "202 Accepted", "", "").await;
+
+            // Companion GET SSE opens now (and only now) on sess-1; return 503 once then keep open briefly.
+            let sse_task = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.unwrap();
+                let mut s1 = BufReader::new(s1);
+                let g1 = post(&mut s1).await;
+                assert_eq!(g1.method, "GET");
+                assert_eq!(g1.headers["mcp-session-id"], "sess-1");
+                sse_connects_s.fetch_add(1, Ordering::SeqCst);
+                reply(
+                    &mut s1,
+                    "503 Service Unavailable",
+                    "Content-Type: text/plain\r\n",
+                    "retryable",
+                )
+                .await;
+                // Keep listener alive for optional reconnects until server task finishes.
+                let _ = tokio::time::timeout(Duration::from_secs(4), async {
+                    loop {
+                        let Ok((s, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let mut s = BufReader::new(s);
+                        let _ = post(&mut s).await;
+                        sse_connects_s.fetch_add(1, Ordering::SeqCst);
+                        reply(
+                            &mut s,
+                            "200 OK",
+                            "Content-Type: text/event-stream\r\n",
+                            "",
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                    }
+                })
+                .await;
+            });
+
+            // 5. Large-ID request executes cleanly on sess-1.
+            let p5 = post(&mut rpc).await;
+            assert!(p5.body.contains("9007199254740993"), "{}", p5.body);
+            assert_eq!(p5.headers["mcp-session-id"], "sess-1");
+            reply(
+                &mut rpc,
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                r#"{"jsonrpc":"2.0","id":9007199254740993,"result":{"ok":1}}"#,
+            )
+            .await;
+
+            // 6. Normal request (large ID) -> 503 (single-shot, never replayed).
+            let p6 = post(&mut rpc).await;
+            assert!(p6.body.contains("9007199254740995"), "{}", p6.body);
+            assert_eq!(p6.headers["mcp-session-id"], "sess-1");
+            reply(
+                &mut rpc,
+                "503 Service Unavailable",
+                "Content-Type: text/plain\r\n",
+                "temporarily unavailable",
+            )
+            .await;
+
+            // 7. Normal notification -> 503 (no synthetic reply!).
+            let p7 = post(&mut rpc).await;
+            assert!(p7.body.contains("notifications/cancelled"), "{}", p7.body);
+            assert_eq!(p7.headers["mcp-session-id"], "sess-1");
+            reply(
+                &mut rpc,
+                "503 Service Unavailable",
+                "Content-Type: text/plain\r\n",
+                "temporarily unavailable",
+            )
+            .await;
+
+            // 8. Fresh request on the exact same session succeeds immediately after 503s.
+            let p8 = post(&mut rpc).await;
+            assert!(p8.body.contains("\"id\":4"), "{}", p8.body);
+            assert_eq!(p8.headers["mcp-session-id"], "sess-1");
+            reply(
+                &mut rpc,
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                r#"{"jsonrpc":"2.0","id":4,"result":{"ok":4}}"#,
+            )
+            .await;
+
+            // 9. Session expires (404) on id:5, renewal initialize gets 503 -> bridge stays alive!
+            let p9 = post(&mut rpc).await;
+            assert!(p9.body.contains("\"id\":5"), "{}", p9.body);
+            reply(&mut rpc, "404 Not Found", "", "expired").await;
+            let p9_init = post(&mut rpc).await;
+            assert!(p9_init.body.contains("\"initialize\""), "{}", p9_init.body);
+            reply(
+                &mut rpc,
+                "503 Service Unavailable",
+                "Content-Type: text/plain\r\n",
+                "temporarily unavailable",
+            )
+            .await;
+
+            // 10. Next request id:6 retries renewal initialize -> 200 (sess-2), then notifications/initialized -> 503.
+            let p10_init = post(&mut rpc).await;
+            assert!(p10_init.body.contains("\"initialize\""), "{}", p10_init.body);
+            reply(
+                &mut rpc,
+                "200 OK",
+                "Content-Type: application/json\r\nMcp-Session-Id: sess-2\r\n",
+                init_list_changed_resp,
+            )
+            .await;
+            let p10_ready = post(&mut rpc).await;
+            assert!(
+                p10_ready.body.contains("\"notifications/initialized\""),
+                "{}",
+                p10_ready.body
+            );
+            assert_eq!(p10_ready.headers["mcp-session-id"], "sess-2");
+            reply(
+                &mut rpc,
+                "503 Service Unavailable",
+                "Content-Type: text/plain\r\n",
+                "temporarily unavailable",
+            )
+            .await;
+
+            // 11. Next request id:7 finishes notifications/initialized -> 202 on sess-2, then executes id:7 -> 200!
+            let p11_ready = post(&mut rpc).await;
+            assert!(
+                p11_ready.body.contains("\"notifications/initialized\""),
+                "{}",
+                p11_ready.body
+            );
+            assert_eq!(p11_ready.headers["mcp-session-id"], "sess-2");
+            reply(&mut rpc, "202 Accepted", "", "").await;
+            let p11_req = post(&mut rpc).await;
+            assert!(p11_req.body.contains("\"id\":7"), "{}", p11_req.body);
+            assert_eq!(p11_req.headers["mcp-session-id"], "sess-2");
+            reply(
+                &mut rpc,
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                r#"{"jsonrpc":"2.0","id":7,"result":{"ok":7}}"#,
+            )
+            .await;
+
+            // 12. Terminal 401 on id:8 must stop the bridge immediately.
+            let p12 = post(&mut rpc).await;
+            assert!(p12.body.contains("\"id\":8"), "{}", p12.body);
+            reply(&mut rpc, "401 Unauthorized", "", "revoked").await;
+            let _ = done_rx.await;
+
+            sse_task.abort();
+        });
+
+        let (mut client, mut output, task) = bridge(layout, url);
+
+        // 1. Initial initialize -> 503 yields -32000 error with exact id.
+        send(&mut client, INITIALIZE).await;
+        let r1 = line(&mut output).await;
+        assert_eq!(r1["id"], "init\nquoted");
+        assert_eq!(r1["error"]["code"], -32000);
+        assert!(
+            r1["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("outcome may be unknown and nothing was retried")
+                && !r1["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not admitted"),
+            "{r1}"
+        );
+
+        // 2. Client retries initialize -> 200, then sends notifications/initialized (gets 503, NO reply).
+        send(&mut client, INITIALIZE).await;
+        let r2 = line(&mut output).await;
+        assert_eq!(r2["id"], "init\nquoted");
+        assert!(r2["result"].is_object(), "{r2}");
+        send(&mut client, INITIALIZED).await;
+
+        // 3. Large integer ID request triggers deferred notifications/initialized -> 202 and executes.
+        send(
+            &mut client,
+            r#"{"jsonrpc":"2.0","id":9007199254740993,"method":"ping","params":{}}"#,
+        )
+        .await;
+        let mut raw_r3 = String::new();
+        tokio::time::timeout(Duration::from_secs(2), output.read_line(&mut raw_r3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            raw_r3.contains(r#""id":9007199254740993"#) && raw_r3.contains(r#""ok":1"#),
+            "expected exact large-int id reply (no synthetic id:null from rejected initialized), got: {raw_r3}"
+        );
+
+        // 4. Large-ID request -> 503 preserves exact raw ID; notification -> 503 emits NO reply; id:4 succeeds.
+        send(
+            &mut client,
+            r#"{"jsonrpc":"2.0","id":9007199254740995,"method":"ping","params":{}}"#,
+        )
+        .await;
+        let mut raw_r4 = String::new();
+        tokio::time::timeout(Duration::from_secs(2), output.read_line(&mut raw_r4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            raw_r4.contains(r#""id":9007199254740995"#) && raw_r4.contains("-32000"),
+            "503 error must preserve exact large raw ID: {raw_r4}"
+        );
+        send(&mut client, CANCELLED).await;
+        send(
+            &mut client,
+            r#"{"jsonrpc":"2.0","id":4,"method":"ping","params":{}}"#,
+        )
+        .await;
+        let r4_ok = line(&mut output).await;
+        assert_eq!(
+            r4_ok["id"], 4,
+            "notification 503 must emit no synthetic reply before id:4: {r4_ok}"
+        );
+        assert_eq!(r4_ok["result"]["ok"], 4);
+
+        // 5. 404 with 503 renewal initialize -> id:5 gets expired -32000; id:6 gets unavailable -32000; id:7 succeeds on sess-2.
+        send(
+            &mut client,
+            r#"{"jsonrpc":"2.0","id":5,"method":"ping","params":{}}"#,
+        )
+        .await;
+        let r5 = line(&mut output).await;
+        assert_eq!(r5["id"], 5);
+        assert_eq!(r5["error"]["code"], -32000);
+        let r5_msg = r5["error"]["message"].as_str().unwrap();
+        assert!(
+            r5_msg.contains("expired")
+                && r5_msg.contains("temporarily unavailable")
+                && !r5_msg.contains("has been renewed"),
+            "404 followed by 503 renewal must not claim session has been renewed: {r5}"
+        );
+
+        send(
+            &mut client,
+            r#"{"jsonrpc":"2.0","id":6,"method":"ping","params":{}}"#,
+        )
+        .await;
+        let r6 = line(&mut output).await;
+        assert_eq!(r6["id"], 6);
+        assert_eq!(r6["error"]["code"], -32000);
+        assert!(
+            r6["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("temporarily unavailable"),
+            "{r6}"
+        );
+
+        send(
+            &mut client,
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{}}"#,
+        )
+        .await;
+        let r7 = line(&mut output).await;
+        assert_eq!(r7["id"], 7);
+        assert_eq!(r7["result"]["ok"], 7);
+
+        // 6. Terminal 401 on id:8 stops the bridge immediately.
+        send(
+            &mut client,
+            r#"{"jsonrpc":"2.0","id":8,"method":"ping","params":{}}"#,
+        )
+        .await;
+        let err = finished(task).await.unwrap_err();
+        let _ = done_tx.send(());
+        assert!(
+            err.to_string().contains("HTTP 401"),
+            "401 must remain immediately terminal, got: {err:#}"
+        );
+        assert!(
+            sse_connects.load(Ordering::SeqCst) >= 1,
+            "SSE should open once notifications/initialized succeeds"
+        );
+        server.await.unwrap();
+    })
+    .await
+    .expect("503 bridge test timed out");
+}

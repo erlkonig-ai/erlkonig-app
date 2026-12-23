@@ -262,7 +262,13 @@ struct Session {
     version: HeaderValue,
     initialize: Vec<u8>,
     initialized: bool,
+    pending_initialized: bool,
     tools_list_changed: bool,
+}
+
+struct PendingRenewal {
+    initialize: Vec<u8>,
+    needs_initialized: bool,
 }
 
 impl Session {
@@ -311,6 +317,7 @@ impl Session {
             version: HeaderValue::from_static(PROTOCOL_VERSION),
             initialize,
             initialized: false,
+            pending_initialized: false,
             tools_list_changed: initialization.result.capabilities.tools.list_changed,
         })
     }
@@ -351,9 +358,20 @@ impl Message<'_> {
     }
 }
 
-fn expired_response(frame: &[u8]) -> Result<Option<Vec<u8>>> {
+const EXPIRED_ERROR_MESSAGE: &str =
+    "MCP session expired; this request was not executed. The session has been renewed for future requests.";
+const EXPIRED_RENEWAL_DEFERRED_MESSAGE: &str =
+    "MCP session expired; this request was not executed. Session renewal is temporarily unavailable and will be attempted on the next request.";
+const UNAVAILABLE_ERROR_MESSAGE: &str =
+    "Local MCP is temporarily unavailable; operation outcome may be unknown and nothing was retried.";
+
+fn is_initialized_notification(frame: &[u8]) -> bool {
+    serde_json::from_slice::<Message<'_>>(frame).is_ok_and(|message| message.initialized())
+}
+
+fn rejected_response(frame: &[u8], error_message: &str) -> Result<Option<Vec<u8>>> {
     let message: Message<'_> = serde_json::from_slice(frame)
-        .map_err(|_| anyhow!("expired session received an invalid MCP envelope"))?;
+        .map_err(|_| anyhow!("rejected MCP session received an invalid MCP envelope"))?;
     // No responses to notifications or to unsolicited responses. The native
     // backend cannot dispatch an operation for either of those message kinds.
     if message.method.is_none() || message.id.is_none() {
@@ -365,10 +383,33 @@ fn expired_response(frame: &[u8]) -> Result<Option<Vec<u8>>> {
         || message.error.is_some()
         || !(id.starts_with('"') || id.starts_with('-') || id.as_bytes()[0].is_ascii_digit())
     {
-        bail!("expired session received an invalid MCP request");
+        bail!("rejected MCP session received an invalid MCP request");
     }
     // RawValue preserves request IDs, including large integers, exactly.
-    response_line(format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"MCP session expired; this request was not executed. The session has been renewed for future requests."}}}}"#).as_bytes()).map(Some)
+    response_line(
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":{:?}}}}}"#,
+            error_message
+        )
+        .as_bytes(),
+    )
+    .map(Some)
+}
+
+fn expired_response(frame: &[u8]) -> Result<Option<Vec<u8>>> {
+    rejected_response(frame, EXPIRED_ERROR_MESSAGE)
+}
+
+fn expired_response_for(frame: &[u8], renewed: bool) -> Result<Option<Vec<u8>>> {
+    if renewed {
+        expired_response(frame)
+    } else {
+        rejected_response(frame, EXPIRED_RENEWAL_DEFERRED_MESSAGE)
+    }
+}
+
+fn unavailable_response(frame: &[u8]) -> Result<Option<Vec<u8>>> {
+    rejected_response(frame, UNAVAILABLE_ERROR_MESSAGE)
 }
 
 fn request(
@@ -421,6 +462,67 @@ async fn exchange(
     exchange_inner(sender, incoming, output, notify, address, authorization).await
 }
 
+enum RenewalOutcome {
+    Active(Session),
+    DeferredRenewal(PendingRenewal),
+}
+
+async fn attempt_renewal(
+    sender: &mut SendRequest<Full<Bytes>>,
+    address: SocketAddr,
+    authorization: &HeaderValue,
+    renewal: PendingRenewal,
+    notify: &watch::Sender<Option<Session>>,
+) -> Result<RenewalOutcome> {
+    let (parts, body) = post(
+        sender,
+        renewal.initialize.clone(),
+        address,
+        authorization,
+        None,
+    )
+    .await?;
+    if parts.status == StatusCode::SERVICE_UNAVAILABLE {
+        let _ = notify.send(None);
+        return Ok(RenewalOutcome::DeferredRenewal(renewal));
+    }
+    let mut renewed = Session::from_initialize(&parts, &body, renewal.initialize)?;
+    if renewal.needs_initialized {
+        let (parts, _) = post(
+            sender,
+            br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec(),
+            address,
+            authorization,
+            Some(&renewed),
+        )
+        .await?;
+        match parts.status {
+            StatusCode::ACCEPTED => {
+                renewed.initialized = true;
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                renewed.pending_initialized = true;
+                let _ = notify.send(None);
+                return Ok(RenewalOutcome::Active(renewed));
+            }
+            StatusCode::NOT_FOUND => {
+                let _ = notify.send(None);
+                return Ok(RenewalOutcome::DeferredRenewal(PendingRenewal {
+                    initialize: renewed.initialize,
+                    needs_initialized: true,
+                }));
+            }
+            _ => bail!("local MCP session renewal was not acknowledged"),
+        }
+    }
+    if renewed.initialized && renewed.tools_list_changed {
+        let _ = notify.send(Some(renewed.clone()));
+    } else {
+        let _ = notify.send(None);
+    }
+    Ok(RenewalOutcome::Active(renewed))
+}
+
 async fn exchange_inner(
     mut sender: SendRequest<Full<Bytes>>,
     mut incoming: mpsc::Receiver<Vec<u8>>,
@@ -430,7 +532,109 @@ async fn exchange_inner(
     authorization: HeaderValue,
 ) -> Result<()> {
     let mut session: Option<Session> = None;
+    let mut pending_renewal: Option<PendingRenewal> = None;
     while let Some(frame) = incoming.recv().await {
+        let frame_is_initialized = is_initialized_notification(&frame);
+
+        if let Some(mut renewal) = pending_renewal.take() {
+            if frame_is_initialized {
+                renewal.needs_initialized = true;
+            }
+            match attempt_renewal(&mut sender, address, &authorization, renewal, &notify).await? {
+                RenewalOutcome::DeferredRenewal(still_pending) => {
+                    pending_renewal = Some(still_pending);
+                    if let Some(line) = unavailable_response(&frame)? {
+                        output
+                            .send(line)
+                            .await
+                            .map_err(|_| anyhow!("MCP stdout writer stopped"))?;
+                    }
+                    continue;
+                }
+                RenewalOutcome::Active(renewed) => {
+                    let still_uninitialized = renewed.pending_initialized;
+                    session = Some(renewed);
+                    if frame_is_initialized {
+                        continue;
+                    }
+                    if still_uninitialized {
+                        if let Some(line) = unavailable_response(&frame)? {
+                            output
+                                .send(line)
+                                .await
+                                .map_err(|_| anyhow!("MCP stdout writer stopped"))?;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let Some(active) = session.as_mut()
+            && active.pending_initialized
+            && !frame_is_initialized
+        {
+            let (parts, _) = post(
+                &mut sender,
+                br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec(),
+                address,
+                &authorization,
+                Some(active),
+            )
+            .await?;
+            match parts.status {
+                StatusCode::ACCEPTED => {
+                    active.initialized = true;
+                    active.pending_initialized = false;
+                    if active.tools_list_changed {
+                        let _ = notify.send(Some(active.clone()));
+                    }
+                }
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    if let Some(line) = unavailable_response(&frame)? {
+                        output
+                            .send(line)
+                            .await
+                            .map_err(|_| anyhow!("MCP stdout writer stopped"))?;
+                    }
+                    continue;
+                }
+                StatusCode::NOT_FOUND => {
+                    let old = session.take().expect("active session present");
+                    let renewed = match attempt_renewal(
+                        &mut sender,
+                        address,
+                        &authorization,
+                        PendingRenewal {
+                            initialize: old.initialize,
+                            needs_initialized: true,
+                        },
+                        &notify,
+                    )
+                    .await?
+                    {
+                        RenewalOutcome::Active(renewed) => {
+                            let ready = !renewed.pending_initialized;
+                            session = Some(renewed);
+                            ready
+                        }
+                        RenewalOutcome::DeferredRenewal(deferred) => {
+                            pending_renewal = Some(deferred);
+                            false
+                        }
+                    };
+                    if let Some(line) = expired_response_for(&frame, renewed)? {
+                        output
+                            .send(line)
+                            .await
+                            .map_err(|_| anyhow!("MCP stdout writer stopped"))?;
+                    }
+                    continue;
+                }
+                _ => bail!("local MCP session initialization was not acknowledged"),
+            }
+        }
+
         let (parts, body) = post(
             &mut sender,
             frame.clone(),
@@ -439,46 +643,56 @@ async fn exchange_inner(
             session.as_ref(),
         )
         .await?;
+        if parts.status == StatusCode::SERVICE_UNAVAILABLE {
+            // Keep handshake state truthful: a 503 on notifications/initialized
+            // never marks the session ready or opens tools/list_changed, and a
+            // 503 on any user frame never replays it.
+            if frame_is_initialized
+                && let Some(active) = session.as_mut()
+                && !active.initialized
+            {
+                active.pending_initialized = true;
+            }
+            if let Some(line) = unavailable_response(&frame)? {
+                output
+                    .send(line)
+                    .await
+                    .map_err(|_| anyhow!("MCP stdout writer stopped"))?;
+            }
+            continue;
+        }
         if parts.status == StatusCode::NOT_FOUND {
             // This exact backend rejects a missing/expired session before RPC
             // dispatch. Consume that bounded response, renew on the SAME socket,
             // and reject the request to our client. Never resubmit the frame.
-            let rejected = expired_response(&frame)?;
             let old = session
                 .take()
                 .expect("post accepts 404 only with a session");
-            let (parts, body) = post(
+            let needs_initialized =
+                old.initialized || old.pending_initialized || frame_is_initialized;
+            let renewed = match attempt_renewal(
                 &mut sender,
-                old.initialize.clone(),
                 address,
                 &authorization,
-                None,
+                PendingRenewal {
+                    initialize: old.initialize,
+                    needs_initialized,
+                },
+                &notify,
             )
-            .await?;
-            let mut renewed = Session::from_initialize(&parts, &body, old.initialize)?;
-            let initialized = old.initialized
-                || serde_json::from_slice::<Message<'_>>(&frame).is_ok_and(|m| m.initialized());
-            if initialized {
-                let (parts, _) = post(
-                    &mut sender,
-                    br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec(),
-                    address,
-                    &authorization,
-                    Some(&renewed),
-                )
-                .await?;
-                if parts.status != StatusCode::ACCEPTED {
-                    bail!("local MCP session renewal was not acknowledged");
+            .await?
+            {
+                RenewalOutcome::Active(renewed) => {
+                    let ready = !renewed.pending_initialized;
+                    session = Some(renewed);
+                    ready
                 }
-                renewed.initialized = true;
-            }
-            if renewed.initialized && renewed.tools_list_changed {
-                let _ = notify.send(Some(renewed.clone()));
-            } else {
-                let _ = notify.send(None);
-            }
-            session = Some(renewed);
-            if let Some(line) = rejected {
+                RenewalOutcome::DeferredRenewal(deferred) => {
+                    pending_renewal = Some(deferred);
+                    false
+                }
+            };
+            if let Some(line) = expired_response_for(&frame, renewed)? {
                 output
                     .send(line)
                     .await
@@ -488,11 +702,10 @@ async fn exchange_inner(
         }
         if parts.status == StatusCode::ACCEPTED {
             if let Some(session) = session.as_mut() {
-                let became_initialized = !session.initialized
-                    && serde_json::from_slice::<Message<'_>>(&frame)
-                        .is_ok_and(|message| message.initialized());
+                let became_initialized = !session.initialized && frame_is_initialized;
                 if became_initialized {
                     session.initialized = true;
+                    session.pending_initialized = false;
                     if session.tools_list_changed {
                         let _ = notify.send(Some(session.clone()));
                     }
@@ -840,8 +1053,10 @@ fn validate_tools_list_changed(payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 // A 404 is meaningful only for a session already established with this pinned
-// backend. Other HTTP errors, all I/O failures, and malformed responses remain
-// terminal. No credential, header, or error body is written to stdout/stderr.
+// backend, and a 503 reports temporary unavailability without retiring the
+// bridge. Other HTTP errors (including 401/403), all I/O failures, and
+// malformed responses remain terminal. No credential, header, or error body is
+// written to stdout/stderr.
 async fn post(
     sender: &mut SendRequest<Full<Bytes>>,
     frame: Vec<u8>,
@@ -857,8 +1072,10 @@ async fn post(
         .await
         .map_err(|_| anyhow!("application connection failed; operation outcome may be unknown; nothing was retried"))?;
     let (parts, body) = response.into_parts();
-    if !matches!(parts.status, StatusCode::OK | StatusCode::ACCEPTED)
-        && !(parts.status == StatusCode::NOT_FOUND && session.is_some())
+    if !matches!(
+        parts.status,
+        StatusCode::OK | StatusCode::ACCEPTED | StatusCode::SERVICE_UNAVAILABLE
+    ) && !(parts.status == StatusCode::NOT_FOUND && session.is_some())
     {
         bail!(
             "local MCP returned HTTP {}; transport stopped without retry",

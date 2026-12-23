@@ -2496,3 +2496,81 @@ fn loaded_guest_untrusted_output_arms_tier1_hold_and_reserved_names_are_refused(
     );
     Ok(())
 }
+
+#[test]
+fn placement_incomplete_returns_503_and_recovers_on_same_session_while_withdrawn_stays_401() {
+    let (h, ws_a, _ws_b) = Harness::start();
+    let client = reqwest::blocking::Client::new();
+
+    let run_a = *genid();
+    let run_b = *genid();
+    let cred_a = h
+        .authority
+        .provision("zooid-a", *genid(), run_a, ws_a.clone())
+        .unwrap();
+    let cred_b = h
+        .authority
+        .provision("zooid-b", *genid(), run_b, ws_a.clone())
+        .unwrap();
+    let tok_a = fs::read_to_string(&cred_a).unwrap();
+    let tok_b = fs::read_to_string(&cred_b).unwrap();
+
+    let (sa, sess_a, _) = h.init_session(&client, &tok_a);
+    let (sb, sess_b, _) = h.init_session(&client, &tok_b);
+    assert_eq!((sa, sb), (200, 200));
+    let sess_a = sess_a.unwrap();
+    let sess_b = sess_b.unwrap();
+
+    // Baseline: active grant works.
+    let (status, body) = h.post(
+        &client,
+        &tok_a,
+        &sess_a,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // Flip placement_incomplete on: active grant fails closed with 503 (never 401),
+    // and writes are not admitted; meanwhile revoking run_b still returns 401 even
+    // while placement_incomplete is true.
+    h.authority.set_incomplete(true);
+    let (status, body) = h.post(
+        &client,
+        &tok_a,
+        &sess_a,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}),
+    );
+    assert_eq!(status, 503, "{body}");
+
+    let (status, body) = h.post(
+        &client,
+        &tok_a,
+        &sess_a,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"goals_add","arguments":{"title":"Must not land while incomplete"}}}),
+    );
+    assert_eq!(status, 503, "{body}");
+
+    h.authority.revoke(run_b);
+    let (status, body) = h.post(
+        &client,
+        &tok_b,
+        &sess_b,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}),
+    );
+    assert_eq!(status, 401, "withdrawn grant must stay 401 even while placement_incomplete: {body}");
+
+    // Clear placement_incomplete: the exact same session on active grant tok_a
+    // recovers immediately without re-initializing, and the refused goal never landed.
+    h.authority.set_incomplete(false);
+    let (status, body) = h.post(
+        &client,
+        &tok_a,
+        &sess_a,
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"goals_list","arguments":{}}}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains("Must not land while incomplete"),
+        "refused 503 write must not execute: {body}"
+    );
+}
