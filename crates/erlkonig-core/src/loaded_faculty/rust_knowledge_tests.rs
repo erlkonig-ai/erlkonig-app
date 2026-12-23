@@ -1137,20 +1137,37 @@ fn knowledge_fix_truncated_guest_matches_hosted_across_all_edge_cases() {
     )
     .is_err());
 
-    // Partial cover on Files stays tolerant and surfaces unread-foundation notes.
+    // Hosted `fix_truncated` uses strict `self.storage()` on both Knowledge and Files
+    // so an unread foundation cannot turn an ambiguous prefix into a false unique match.
     let raw_ent = Id::from_hex("f3f3f3f3000000000000000000000003").unwrap();
     let raw_frag = entity! { ExclusiveId::force_ref(&raw_ent) @
         metadata::tag: KIND_DIRECTORY,
     };
     fx.raw_commit_files(raw_frag);
-    let partial = fx.assert_parity(
-        SYM_FIX_TRUNCATED,
-        "knowledge_fix_truncated",
-        false,
-        &json!({"input": "files:d1d1d1d1"}),
-    );
-    assert!(
-        !partial.notes.is_empty(),
-        "expected unread Files foundation note under partial cover"
-    );
+    assert!(fx
+        .call_hosted("knowledge_fix_truncated", &json!({"input": "files:d1d1d1d1"}))
+        .is_err());
+    assert!(fx
+        .call_guest(SYM_FIX_TRUNCATED, false, &json!({"input": "files:d1d1d1d1"}))
+        .is_err());
+
+    // Likewise, partial cover on Knowledge alone must also fail closed on both hosted and guest.
+    let fx_k = KnowledgeFixture::new();
+    let (raw_k_frag, _) = knowledge_model::revision_record(RevisionDraft {
+        title: "Unmaintained".into(),
+        content: "raw
+".into(),
+        tags: BTreeSet::new(),
+        predecessors: BTreeSet::new(),
+        author: signer_author,
+        authored_at: tai_point(1_700_000_520),
+    })
+    .unwrap();
+    fx_k.raw_commit_wiki(raw_k_frag);
+    assert!(fx_k
+        .call_hosted("knowledge_fix_truncated", &json!({"input": "wiki:deadbeef"}))
+        .is_err());
+    assert!(fx_k
+        .call_guest(SYM_FIX_TRUNCATED, false, &json!({"input": "wiki:deadbeef"}))
+        .is_err());
 }

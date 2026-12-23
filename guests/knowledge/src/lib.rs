@@ -2038,6 +2038,8 @@ fn tool_fix_truncated(host: &Host) -> Result<String, String> {
     if !host.role_present(FILES_SCOPE_ID)? {
         return Err("workspace collection role Files is unconfigured".to_owned());
     }
+    host.require_complete(DEFAULT_SCOPE_ID)?;
+    host.require_complete(FILES_SCOPE_ID)?;
 
     let knowledge = host.facts(DEFAULT_SCOPE_ID);
     let files = host.facts(FILES_SCOPE_ID);
