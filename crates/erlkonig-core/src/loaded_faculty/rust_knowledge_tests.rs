@@ -1,6 +1,7 @@
 //! Pure-pile Knowledge faculty tools (`knowledge_show`, `knowledge_list`,
 //! `knowledge_history`, `knowledge_diff`, `knowledge_tag_list`,
-//! `knowledge_tag_mint`, `knowledge_links`, `knowledge_check`) as a native
+//! `knowledge_tag_mint`, `knowledge_links`, `knowledge_check`,
+//! `knowledge_fix_truncated`) as a native
 //! Rust guest (`guests/knowledge`), verified byte-for-byte against hosted
 //! `faculties::knowledge::mcp::Knowledge`.
 //!
@@ -32,6 +33,9 @@ use faculties::knowledge::{self as knowledge_model, RevisionDraft, mcp as hosted
 use faculties::mcp::{Bytes, Faculty};
 use faculties::out::{Out, Part};
 use faculties::relations::{self as relations_model, ProfileInput};
+use faculties::schemas::files::{
+    file as file_attrs, DEFAULT_SCOPE_ID as FILES, KIND_DIRECTORY, KIND_FILE, KIND_IMPORT,
+};
 use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS;
 use faculties::schemas::wiki::{
     DEFAULT_SCOPE_ID as WIKI, KIND_SOURCE_PROVENANCE, KIND_VERSION_ID, TAG_ARCHIVED_ID,
@@ -65,8 +69,9 @@ const SYM_TAG_LIST: &str = "erlkonig_knowledge_tag_list";
 const SYM_TAG_MINT: &str = "erlkonig_knowledge_tag_mint";
 const SYM_LINKS: &str = "erlkonig_knowledge_links";
 const SYM_CHECK: &str = "erlkonig_knowledge_check";
+const SYM_FIX_TRUNCATED: &str = "erlkonig_knowledge_fix_truncated";
 
-const ALL_SYMBOLS: [&str; 8] = [
+const ALL_SYMBOLS: [&str; 9] = [
     SYM_SHOW,
     SYM_LIST,
     SYM_HISTORY,
@@ -75,6 +80,7 @@ const ALL_SYMBOLS: [&str; 8] = [
     SYM_TAG_MINT,
     SYM_LINKS,
     SYM_CHECK,
+    SYM_FIX_TRUNCATED,
 ];
 
 static KNOWLEDGE_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -129,6 +135,7 @@ struct KnowledgeFixture {
     storage: Storage,
     wiki_source: Collection<SimpleArchive>,
     relations_source: Collection<SimpleArchive>,
+    files_source: Collection<SimpleArchive>,
     hosted: hosted_mcp::Knowledge,
     guest_host: ScopedWorkspaceHost,
     guest: Arc<LoadedFaculty>,
@@ -142,7 +149,7 @@ impl KnowledgeFixture {
         crate::init::prepare(&layout.bootstrap()).unwrap();
         let pile_path = layout.default_pile();
         let storage = Storage::shared_local(pile_path.clone(), Some(layout.default_key()));
-        let (wiki_source, relations_source) = storage
+        let (wiki_source, relations_source, files_source) = storage
             .with_store(|store, signer, _| {
                 let w: Collection<SimpleArchive> = store
                     .collection("knowledge-guest", private_policy(signer.verifying_key()))
@@ -154,14 +161,21 @@ impl KnowledgeFixture {
                         private_policy(signer.verifying_key()),
                     )
                     .map_err(|e| anyhow!("{e:?}"))?;
+                let f: Collection<SimpleArchive> = store
+                    .collection(
+                        "knowledge-files",
+                        private_policy(signer.verifying_key()),
+                    )
+                    .map_err(|e| anyhow!("{e:?}"))?;
                 store.flush().map_err(|e| anyhow!("{e:?}"))?;
-                Ok((w, r))
+                Ok((w, r, f))
             })
             .unwrap();
 
         let scoped = storage.with_collections(BTreeMap::from([
             (WIKI, wiki_source.into()),
             (RELATIONS, relations_source.into()),
+            (FILES, files_source.into()),
         ]));
         let hosted = hosted_mcp::Knowledge::with_storage(scoped.clone());
         let inputs = CapabilityResource::new([0xAA; 32]);
@@ -178,10 +192,11 @@ impl KnowledgeFixture {
             storage: scoped.clone(),
             wiki_source,
             relations_source,
+            files_source,
             hosted,
             guest_host: ScopedWorkspaceHost {
                 workspace_id: genid().id,
-                allowed_roles: BTreeSet::from([WIKI, RELATIONS]),
+                allowed_roles: BTreeSet::from([WIKI, RELATIONS, FILES]),
                 allowed_write_roles: BTreeSet::new(),
                 scoped_storage: scoped,
             },
@@ -221,6 +236,28 @@ impl KnowledgeFixture {
             .with_authored(|writer, _| {
                 writer.commit(self.relations_source, fragment)?;
                 writer.ensure_downstream(self.relations_source)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn commit_files(&self, fragment: Fragment) {
+        self.storage
+            .with_authored(|writer, _| {
+                writer.commit(self.files_source, fragment)?;
+                writer.ensure_downstream(self.files_source)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn raw_commit_files(&self, fragment: Fragment) {
+        self.storage
+            .with_store(|store, signer, _| {
+                store
+                    .commit(self.files_source, signer, fragment)
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
                 Ok(())
             })
             .unwrap();
@@ -915,4 +952,204 @@ fn knowledge_guest_compiles_with_default_rust_dep_kit_and_runs() {
             .unwrap()
     );
     fx.assert_parity(SYM_TAG_LIST, "knowledge_tag_list", false, &json!({}));
+    fx.assert_parity(
+        SYM_FIX_TRUNCATED,
+        "knowledge_fix_truncated",
+        false,
+        &json!({"input": format!("wiki:{r1_prefix}\nknowledge:{r1_prefix}")}),
+    );
+}
+
+#[test]
+fn knowledge_fix_truncated_guest_matches_hosted_across_all_edge_cases() {
+    let fx = KnowledgeFixture::new();
+
+    // Seed two Knowledge revisions.
+    let signer_author = Id::new([0x41; 16]).unwrap();
+    let (r1_frag, r1) = knowledge_model::revision_record(RevisionDraft {
+        title: "Alpha".into(),
+        content: "Body alpha
+".into(),
+        tags: BTreeSet::new(),
+        predecessors: BTreeSet::new(),
+        author: signer_author,
+        authored_at: tai_point(1_700_000_500),
+    })
+    .unwrap();
+    let (r2_frag, r2) = knowledge_model::revision_record(RevisionDraft {
+        title: "Beta".into(),
+        content: "Body beta
+".into(),
+        tags: BTreeSet::new(),
+        predecessors: BTreeSet::new(),
+        author: signer_author,
+        authored_at: tai_point(1_700_000_510),
+    })
+    .unwrap();
+    fx.commit_wiki(r1_frag);
+    fx.commit_wiki(r2_frag);
+
+    let hex32 = |raw: [u8; 32]| -> String {
+        raw.iter().map(|b| format!("{b:02x}")).collect()
+    };
+
+    // Seed Files cases covering Pisib's `08fa12ba` / `c515b182` distinctions:
+    // (A) Two distinct file entities naming the SAME content digest, neither entity ID
+    //     matching the digest's prefix -> short digest prefix resolves to ONE reference.
+    let mut f_frag = Fragment::empty();
+    let shared_handle: Inline<Handle<RawBytes>> =
+        f_frag.put::<RawBytes, _>(b"shared payload for fix_truncated".to_vec());
+    let shared_hex = hex32(shared_handle.raw);
+    let shared_prefix = &shared_hex[..8];
+    let other_nibble = if shared_hex.starts_with("a") { "b" } else { "a" };
+    let ent_a = Id::from_hex(&format!("{other_nibble}0000000000000000000000000000001")).unwrap();
+    let ent_b = Id::from_hex(&format!("{other_nibble}0000000000000000000000000000002")).unwrap();
+    f_frag += entity! { ExclusiveId::force_ref(&ent_a) @
+        metadata::tag: KIND_FILE,
+        file_attrs::content: shared_handle,
+    };
+    f_frag += entity! { ExclusiveId::force_ref(&ent_b) @
+        metadata::tag: KIND_FILE,
+        file_attrs::content: shared_handle,
+    };
+
+    // (B) ONE file entity whose entity ID AND its own content digest share the same
+    //     8-hex prefix -> ambiguous (two distinct FileReference tokens: Entity + Content).
+    let collide_handle: Inline<Handle<RawBytes>> =
+        f_frag.put::<RawBytes, _>(b"self-colliding file payload".to_vec());
+    let collide_hex = hex32(collide_handle.raw);
+    let collide_prefix = &collide_hex[..8];
+    let collide_ent = Id::from_hex(&format!("{collide_prefix}000000000000000000000099")).unwrap();
+    f_frag += entity! { ExclusiveId::force_ref(&collide_ent) @
+        metadata::tag: KIND_FILE,
+        file_attrs::content: collide_handle,
+    };
+
+    // (C) Directory and import entities are also resolvable by short prefix.
+    let dir_ent = Id::from_hex("d1d1d1d1000000000000000000000001").unwrap();
+    let imp_ent = Id::from_hex("e2e2e2e2000000000000000000000002").unwrap();
+    f_frag += entity! { ExclusiveId::force_ref(&dir_ent) @
+        metadata::tag: KIND_DIRECTORY,
+    };
+    f_frag += entity! { ExclusiveId::force_ref(&imp_ent) @
+        metadata::tag: KIND_IMPORT,
+    };
+    fx.commit_files(f_frag);
+
+    let r1_hex = format!("{r1:x}");
+    let r1_upper = r1_hex.to_ascii_uppercase();
+    let r1_short = &r1_hex[..8];
+    let r2_short = &format!("{r2:x}")[..8];
+    let digest_first_half = &shared_hex[..32];
+    let unknown_32 = "deadbeefdeadbeefdeadbeefdeadbeef";
+    let unknown_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let input = [
+        "",
+        "   ",
+        &format!("wiki:{r1_short}"),
+        &format!("knowledge:{r1_short}"),
+        &format!("wiki:rev:{r2_short}"),
+        &format!("knowledge:rev:{r2_short}"),
+        &format!("wiki:{r1_short}"),
+        &format!("knowledge:{r1_hex}"),
+        &format!("wiki:{r1_upper}"),
+        &format!("wiki:abc:{r1_short}"),
+        &format!("knowledge:{unknown_32}"),
+        &format!("files:{shared_prefix}"),
+        &format!("files:{collide_prefix}"),
+        &format!("files:{digest_first_half}"),
+        &format!("files:{unknown_32}"),
+        &format!("files:{unknown_64}"),
+        &format!("files:{}", shared_hex.to_ascii_uppercase()),
+        "files:d1d1d1d1",
+        "files:e2e2e2e2",
+        "files:blob:d1d1d1d1",
+        "memory:abcd1234",
+        "no_colon_here",
+    ]
+    .join("\n");
+
+    let rendered = fx.assert_parity(
+        SYM_FIX_TRUNCATED,
+        "knowledge_fix_truncated",
+        false,
+        &json!({"input": input}),
+    );
+    assert!(rendered.text.contains(&format!("wiki:{r1_short}\twiki:{r1_hex}")));
+    assert!(rendered.text.contains(&format!("knowledge:{r1_short}\tknowledge:{r1_hex}")));
+    assert!(rendered.text.contains(&format!("wiki:rev:{r2_short}\twiki:rev:{r2:x}")));
+    assert!(rendered.text.contains(&format!("files:{shared_prefix}\tfiles:{shared_hex}")));
+    assert!(rendered.text.contains(&format!(
+        "FAILED: files:{collide_prefix} — file reference selector '{collide_prefix}' is ambiguous"
+    )));
+    assert!(rendered.text.contains(&format!(
+        "FAILED: knowledge:{unknown_32} — no Knowledge id matches '{unknown_32}'"
+    )));
+    assert!(!rendered.text.contains(&format!("files:{digest_first_half}\t")));
+    assert!(!rendered.text.contains(&format!("FAILED: files:{digest_first_half}")));
+    assert!(rendered
+        .text
+        .contains("FAILED: files:blob:d1d1d1d1 — files references do not have typed targets"));
+    assert!(rendered
+        .text
+        .contains("FAILED: memory:abcd1234 — unknown reference scheme 'memory'"));
+    assert!(rendered
+        .text
+        .contains("FAILED: no_colon_here — no scheme:selector format"));
+
+    let empty = fx.assert_parity(
+        SYM_FIX_TRUNCATED,
+        "knowledge_fix_truncated",
+        false,
+        &json!({"input": "   \n\n  "}),
+    );
+    assert_eq!(empty.text, "");
+
+    assert!(fx
+        .call_guest(SYM_FIX_TRUNCATED, false, &json!({"input": "", "bogus": 1}))
+        .is_err());
+    assert!(fx.call_guest(SYM_FIX_TRUNCATED, false, &json!({})).is_err());
+
+    // Missing Files role refused.
+    let no_files_host = ScopedWorkspaceHost {
+        workspace_id: fx.guest_host.workspace_id,
+        allowed_roles: BTreeSet::from([WIKI]),
+        allowed_write_roles: BTreeSet::new(),
+        scoped_storage: fx
+            .storage
+            .with_collections(BTreeMap::from([(WIKI, fx.wiki_source.into())])),
+    };
+    let mut no_files_out = String::new();
+    let mut emit = |part| {
+        if let Part::Text { text } = part {
+            no_files_out.push_str(&text);
+        }
+        Ok(())
+    };
+    assert!(host_abi::invoke_host_bytes(
+        &fx.guest,
+        SYM_FIX_TRUNCATED,
+        &no_files_host,
+        json!({"input": "files:d1d1d1d1"}).as_object().unwrap(),
+        &mut Out::new(&mut emit),
+    )
+    .is_err());
+
+    // Partial cover on Files stays tolerant and surfaces unread-foundation notes.
+    let raw_ent = Id::from_hex("f3f3f3f3000000000000000000000003").unwrap();
+    let raw_frag = entity! { ExclusiveId::force_ref(&raw_ent) @
+        metadata::tag: KIND_DIRECTORY,
+    };
+    fx.raw_commit_files(raw_frag);
+    let partial = fx.assert_parity(
+        SYM_FIX_TRUNCATED,
+        "knowledge_fix_truncated",
+        false,
+        &json!({"input": "files:d1d1d1d1"}),
+    );
+    assert!(
+        !partial.notes.is_empty(),
+        "expected unread Files foundation note under partial cover"
+    );
 }
