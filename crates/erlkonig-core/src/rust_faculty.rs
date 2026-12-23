@@ -2442,9 +2442,12 @@ pub fn compile_verified_sources(
 
     // The digest must describe everything the build read. rustc's dep-info
     // lists every file it opened (include_str!, #[path], mod files) and every
+    // The digest must describe everything the build read. rustc's dep-info
+    // lists every file it opened (include_str!, #[path], mod files) and every
     // env! / option_env! lookup; anything outside the spec (and staged kit) is refused.
+    // This post-compile check protects artifact provenance, not rustc sandboxing.
     let dep_info = fs::read_to_string(out_dir.join(format!("{RUST_FACULTY_CRATE_NAME}.d")))?;
-    check_dep_info(&dep_info, &src_dir, spec, &staged_kit_paths)?;
+    check_dep_info(&dep_info, &scratch, &src_dir, spec, &staged_kit_paths)?;
 
     let bytes = fs::read(out_dir.join(artifact_file_name()))?;
     let artifact_blake3 = *blake3::hash(&bytes).as_bytes();
@@ -2458,8 +2461,18 @@ pub fn compile_verified_sources(
 
 /// Refuse a build whose dep-info names a file outside the spec or an
 /// environment lookup, because neither is bound into `build_inputs`.
+///
+/// `allowed` keeps the exact pre-compile canonical paths as staged (`src_dir`
+/// and `staged_kit_paths` live under canonical `scratch` with fresh ordinary
+/// files) and is never re-canonicalized after compilation, so redirecting a
+/// declared leaf via a symlink cannot bless both sides. Only reported dep
+/// paths are resolved relative to `scratch` (rustc's cwd) and canonicalized
+/// before exact membership testing, so parent-relative `#[path = "../..."]`
+/// links between declared files work verbatim while escapes, undeclared
+/// siblings, and missing paths all fail closed.
 fn check_dep_info(
     dep_info: &str,
+    scratch: &Path,
     src_dir: &Path,
     spec: &RustBuildSpec<'_>,
     staged_kit_paths: &HashSet<PathBuf>,
@@ -2501,7 +2514,18 @@ fn check_dep_info(
             paths.push(current);
         }
         for p in paths {
-            if !allowed.contains(Path::new(&p)) {
+            let raw = Path::new(&p);
+            let candidate = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                scratch.join(raw)
+            };
+            let Ok(canonical) = fs::canonicalize(&candidate) else {
+                return Err(RustFacultyError::InvalidSpec(format!(
+                    "guest reads {p:?}, which is not one of the spec's source files"
+                )));
+            };
+            if !allowed.contains(&canonical) {
                 return Err(RustFacultyError::InvalidSpec(format!(
                     "guest reads {p:?}, which is not one of the spec's source files"
                 )));
@@ -4031,6 +4055,243 @@ fn probe(_host: &erlkonig_guest::Host) -> Result<String, String> {
         assert!(
             matches!(err, RustFacultyError::KitDigestMismatch { .. }),
             "expected KitDigestMismatch after post-sign dylib mutation, got: {err}"
+        );
+    }
+
+    #[test]
+    fn check_dep_info_canonicalizes_relative_deps_and_rejects_escapes_and_undeclared_files() {
+        let base = tempfile::tempdir().unwrap();
+        let scratch_raw = base.path().join("scratch with space");
+        fs::create_dir_all(&scratch_raw).unwrap();
+        let scratch = fs::canonicalize(&scratch_raw).unwrap();
+        let src_dir = scratch.join("src");
+        let deps_dir = scratch.join("deps");
+        fs::create_dir_all(src_dir.join("erlkonig_app/guests/voice/src")).unwrap();
+        fs::create_dir_all(src_dir.join("faculties/src/schemas")).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let root_file = src_dir.join("erlkonig_app/guests/voice/src/lib.rs");
+        let schema_file = src_dir.join("faculties/src/schemas/voice.rs");
+        let undeclared_sibling = src_dir.join("faculties/src/schemas/undeclared.rs");
+        let kit_file = deps_dir.join("liberlkonig_guest.rlib");
+        let outside_file = base.path().join("outside.rs");
+        fs::write(&root_file, "// root").unwrap();
+        fs::write(&schema_file, "// schema").unwrap();
+        fs::write(&undeclared_sibling, "// undeclared").unwrap();
+        fs::write(&kit_file, b"rlib").unwrap();
+        fs::write(&outside_file, "// outside").unwrap();
+
+        let spec = RustBuildSpec {
+            crate_root: "erlkonig_app/guests/voice/src/lib.rs",
+            files: vec![
+                RustSourceFile {
+                    path: "erlkonig_app/guests/voice/src/lib.rs",
+                    blob_handle: h(1),
+                },
+                RustSourceFile {
+                    path: "faculties/src/schemas/voice.rs",
+                    blob_handle: h(2),
+                },
+            ],
+            exports: vec![FacultyExportSpec::host_bytes("erlkonig_probe")],
+            kit: None,
+        };
+        let staged_kit_paths = HashSet::from([kit_file.clone()]);
+        let esc = |p: &Path| p.to_str().unwrap().replace(' ', "\\ ");
+
+        // 1. Accepts exact staged paths, un-normalized `../../../../` within
+        //    declared `src_dir`, scratch-relative paths, and declared kit files
+        //    inside a spaced scratch directory.
+        let unnormalized_schema = src_dir
+            .join("erlkonig_app/guests/voice/src")
+            .join("../../../../faculties/src/schemas/voice.rs");
+        let ok_dep = format!(
+            "out/liberlkonig_faculty.so: {} {} {} src/faculties/src/schemas/voice.rs\n",
+            esc(&root_file),
+            esc(&unnormalized_schema),
+            esc(&kit_file),
+        );
+        check_dep_info(&ok_dep, &scratch, &src_dir, &spec, &staged_kit_paths)
+            .expect("declared parent-relative, scratch-relative, and kit deps must pass");
+
+        // 2. Rejects an existing undeclared regular sibling inside `src/` (exact
+        //    membership, never a prefix check).
+        let undeclared_dep = format!("out/lib: {}\n", esc(&undeclared_sibling));
+        assert!(matches!(
+            check_dep_info(
+                &undeclared_dep,
+                &scratch,
+                &src_dir,
+                &spec,
+                &staged_kit_paths
+            ),
+            Err(RustFacultyError::InvalidSpec(_))
+        ));
+
+        // 3. Rejects a missing/nonexistent dep path (fail closed).
+        let missing_dep = format!(
+            "out/lib: {}\n",
+            esc(&src_dir.join("faculties/src/schemas/does_not_exist.rs"))
+        );
+        assert!(matches!(
+            check_dep_info(&missing_dep, &scratch, &src_dir, &spec, &staged_kit_paths),
+            Err(RustFacultyError::InvalidSpec(_))
+        ));
+
+        // 4. Rejects `# env-dep:` lookups.
+        assert!(matches!(
+            check_dep_info(
+                "# env-dep:SECRET_TOKEN=1\n",
+                &scratch,
+                &src_dir,
+                &spec,
+                &staged_kit_paths
+            ),
+            Err(RustFacultyError::InvalidSpec(_))
+        ));
+
+        // 5. Rejects an outside symlink inside `src/` AND a declared leaf
+        //    replaced by a symlink pointing to an outside fixture (proving
+        //    `allowed` stays fixed as staged rather than re-canonicalized).
+        #[cfg(unix)]
+        {
+            let link_in_src = src_dir.join("faculties/src/schemas/link_outside.rs");
+            std::os::unix::fs::symlink(&outside_file, &link_in_src).unwrap();
+            let link_dep = format!("out/lib: {}\n", esc(&link_in_src));
+            assert!(matches!(
+                check_dep_info(&link_dep, &scratch, &src_dir, &spec, &staged_kit_paths),
+                Err(RustFacultyError::InvalidSpec(_))
+            ));
+
+            fs::remove_file(&schema_file).unwrap();
+            std::os::unix::fs::symlink(&outside_file, &schema_file).unwrap();
+            let replaced_leaf_dep = format!("out/lib: {}\n", esc(&schema_file));
+            assert!(matches!(
+                check_dep_info(
+                    &replaced_leaf_dep,
+                    &scratch,
+                    &src_dir,
+                    &spec,
+                    &staged_kit_paths
+                ),
+                Err(RustFacultyError::InvalidSpec(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn compile_verbatim_guest_with_parent_relative_path_and_spaced_scratch() {
+        let Some(tc) = toolchain_or_skip("compile_verbatim_guest_with_parent_relative_path") else {
+            return;
+        };
+        let guests_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
+        let schemas_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../faculties/src/schemas");
+        let target_dir = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+            .map_or_else(|| guests_dir.join("target"), PathBuf::from)
+            .join("depinfo-verbatim-kit");
+        let kit = RustDepKit::from_cargo_build(
+            &guests_dir,
+            DEFAULT_RUST_GUEST_PACKAGE,
+            DEFAULT_RUST_GUEST_DIRECT_CRATES,
+            &target_dir,
+        )
+        .expect("build default erlkonig-guest RustDepKit");
+
+        // Verbatim unmodified `guests/voice/src/lib.rs` (keeping its real
+        // `#[path = "../../../../faculties/src/schemas/voice.rs"]` line!) plus
+        // `faculties/src/schemas/voice.rs` inside a spaced scratch directory.
+        let lib_src = fs::read_to_string(guests_dir.join("voice/src/lib.rs")).unwrap();
+        assert!(
+            lib_src.contains(r#"#[path = "../../../../faculties/src/schemas/voice.rs"]"#),
+            "expected verbatim parent-relative #[path] in guests/voice/src/lib.rs"
+        );
+        let voice_schema_src = fs::read_to_string(schemas_dir.join("voice.rs")).unwrap();
+
+        let spec = RustBuildSpec {
+            crate_root: "erlkonig_app/guests/voice/src/lib.rs",
+            files: vec![
+                RustSourceFile {
+                    path: "erlkonig_app/guests/voice/src/lib.rs",
+                    blob_handle: source_handle(&lib_src),
+                },
+                RustSourceFile {
+                    path: "faculties/src/schemas/voice.rs",
+                    blob_handle: source_handle(&voice_schema_src),
+                },
+            ],
+            exports: vec![
+                FacultyExportSpec::host_bytes("erlkonig_voice_route"),
+                FacultyExportSpec::host_bytes("erlkonig_voice_route_set"),
+            ],
+            kit: Some(&kit),
+        };
+        let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let spaced_scratch = parent.path().join("scratch with space");
+        let compiled = compile_verified_sources(
+            &tc,
+            inputs,
+            &spec,
+            &[
+                ("erlkonig_app/guests/voice/src/lib.rs", lib_src),
+                ("faculties/src/schemas/voice.rs", voice_schema_src),
+            ],
+            &spaced_scratch,
+        )
+        .expect("compile verbatim guests/voice via parent-relative #[path] in spaced scratch");
+        let loaded = crate::faculty_artifact::LoadedFaculty::load_verified_bytes(
+            inputs,
+            compiled.artifact_resource,
+            &compiled.bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.export_kind("erlkonig_voice_route"),
+            Some(crate::faculty_artifact::FacultyExportKind::HostBytes)
+        );
+        assert_eq!(
+            loaded.export_kind("erlkonig_voice_route_set"),
+            Some(crate::faculty_artifact::FacultyExportKind::HostBytes)
+        );
+
+        // Negative control: a nested crate attempting `#[path = "../../../../../outside.rs"]`
+        // to read a real file outside `<scratch>/src/` must be refused by `check_dep_info`.
+        let outside_parent = tempfile::tempdir().unwrap();
+        let nested_scratch = outside_parent.path().join("nested scratch");
+        fs::create_dir_all(&nested_scratch).unwrap();
+        let outside_rs = outside_parent.path().join("outside.rs");
+        fs::write(&outside_rs, "pub const SECRET: u32 = 7;\n").unwrap();
+        let escape_src = concat!(
+            "#[path = \"../../../../../../outside.rs\"]\n",
+            "mod outside;\n",
+            "#[no_mangle] pub extern \"C\" fn erlkonig_faculty_abi_version() -> u32 { outside::SECRET }\n",
+        )
+        .to_owned();
+        let escape_spec = RustBuildSpec {
+            crate_root: "erlkonig_app/guests/voice/src/lib.rs",
+            files: vec![RustSourceFile {
+                path: "erlkonig_app/guests/voice/src/lib.rs",
+                blob_handle: source_handle(&escape_src),
+            }],
+            exports: vec![FacultyExportSpec::host_bytes(
+                "erlkonig_faculty_abi_version",
+            )],
+            kit: None,
+        };
+        let escape_inputs =
+            build_input_resource(&tc.version, &tc.target_triple, &escape_spec).unwrap();
+        let err = compile_verified_sources(
+            &tc,
+            escape_inputs,
+            &escape_spec,
+            &[("erlkonig_app/guests/voice/src/lib.rs", escape_src)],
+            &nested_scratch,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RustFacultyError::InvalidSpec(ref msg) if msg.contains("not one of")),
+            "expected InvalidSpec refusing outside #[path], got: {err:?}"
         );
     }
 }
