@@ -45,13 +45,15 @@ use triblespace::prelude::{
     ContainsConstraint, Fragment, Inline, IntoBlob,
 };
 
+#[allow(dead_code, unused_imports)]
+#[path = "../../../../faculties/src/schemas/blockdag.rs"]
+pub mod archive_schema;
+
 /// Minimal schema bindings at `crate::schemas::{archive, blockdag, files}`
 /// so `blockdag.rs` and `archive_v3.rs` compiled via `#[path]` resolve
 /// cleanly without pulling `triblespace_search`.
 mod schemas {
-    #[allow(dead_code, unused_imports)]
-    #[path = "../../../../faculties/src/schemas/blockdag.rs"]
-    pub mod blockdag;
+    pub use crate::archive_schema as blockdag;
 
     pub mod archive {
         pub mod archive {
@@ -71,8 +73,6 @@ mod schemas {
         pub const KIND_MEDIA_TYPE: Id = id_hex!("C0DA01871FCB60E8D7F0B5AC5CF4F960");
     }
 }
-
-use schemas::blockdag as archive_schema;
 
 #[allow(dead_code, unused_imports)]
 #[path = "../../../../faculties/src/schemas/archive_v3.rs"]

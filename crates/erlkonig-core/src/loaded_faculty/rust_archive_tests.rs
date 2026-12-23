@@ -811,16 +811,7 @@ fn archive_guest_compiles_via_default_rust_dep_kit_and_runs() {
     let archive_src_dir = guests_dir.join("archive/src");
     let schemas_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../faculties/src/schemas");
-    let lib_src = std::fs::read_to_string(archive_src_dir.join("lib.rs"))
-        .unwrap()
-        .replace(
-            r#"#[path = "../../../../faculties/src/schemas/blockdag.rs"]"#,
-            r#"#[path = "blockdag_schema.rs"]"#,
-        )
-        .replace(
-            r#"#[path = "../../../../faculties/src/schemas/archive_v3.rs"]"#,
-            r#"#[path = "archive_v3_schema.rs"]"#,
-        );
+    let lib_src = std::fs::read_to_string(archive_src_dir.join("lib.rs")).unwrap();
     let blockdag_src = std::fs::read_to_string(schemas_dir.join("blockdag.rs")).unwrap();
     let v3_src = std::fs::read_to_string(schemas_dir.join("archive_v3.rs")).unwrap();
 
@@ -840,18 +831,18 @@ fn archive_guest_compiles_via_default_rust_dep_kit_and_runs() {
         .unwrap();
 
     let spec = RustBuildSpec {
-        crate_root: "lib.rs",
+        crate_root: "erlkonig_app/guests/archive/src/lib.rs",
         files: vec![
             RustSourceFile {
-                path: "lib.rs",
+                path: "erlkonig_app/guests/archive/src/lib.rs",
                 blob_handle: h_lib,
             },
             RustSourceFile {
-                path: "blockdag_schema.rs",
+                path: "faculties/src/schemas/blockdag.rs",
                 blob_handle: h_bd,
             },
             RustSourceFile {
-                path: "archive_v3_schema.rs",
+                path: "faculties/src/schemas/archive_v3.rs",
                 blob_handle: h_v3,
             },
         ],
@@ -869,9 +860,9 @@ fn archive_guest_compiles_via_default_rust_dep_kit_and_runs() {
         inputs,
         &spec,
         &[
-            ("lib.rs", lib_src),
-            ("blockdag_schema.rs", blockdag_src),
-            ("archive_v3_schema.rs", v3_src),
+            ("erlkonig_app/guests/archive/src/lib.rs", lib_src),
+            ("faculties/src/schemas/blockdag.rs", blockdag_src),
+            ("faculties/src/schemas/archive_v3.rs", v3_src),
         ],
         scratch.path(),
     )
