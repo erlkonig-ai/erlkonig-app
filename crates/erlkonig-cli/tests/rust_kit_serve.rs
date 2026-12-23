@@ -341,11 +341,13 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
     );
     assert_eq!(kit_entry["digest"].as_str(), Some(expected_digest.as_str()));
 
-    // 4. Ingest verbatim unmodified `guests/goals/src/lib.rs` (from a literal
-    //    `erlkonig-app` repo) plus `faculties` schema/read sources into `Code`,
-    //    delete both repos from disk, and compile/publish `goals_list` +
-    //    `goals_add` + `goals_move` + `goals_tag` against the startup-loaded
-    //    `erlkonig-guest` kit with zero source rewriting!
+    // 4. Ingest verbatim unmodified `guests/goals/Cargo.toml` + `src/lib.rs`
+    //    (from a literal `erlkonig-app` repo) plus `faculties` schema/read
+    //    sources into `Code`, delete both repos from disk, and compile/publish
+    //    all 10 Goals tools via live `faculty_compile_publish` manifest mode
+    //    against the startup-loaded `erlkonig-guest` kit with zero hand-written
+    //    JSON schemas or source rewriting!
+    let raw_toml = fs::read_to_string(guests_dir.join("goals/Cargo.toml")).unwrap();
     let raw_lib = fs::read_to_string(guests_dir.join("goals/src/lib.rs")).unwrap();
     assert!(
         raw_lib.contains(r#"#[path = "../../../../faculties/src/schemas/compass.rs"]"#)
@@ -378,10 +380,14 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
 
     let app_repo = scratch.0.join("erlkonig-app");
     fs::create_dir_all(app_repo.join("guests/goals/src")).unwrap();
+    fs::write(app_repo.join("guests/goals/Cargo.toml"), &raw_toml).unwrap();
     fs::write(app_repo.join("guests/goals/src/lib.rs"), &raw_lib).unwrap();
     run_git(&app_repo, &["init", "-b", "main"]);
-    run_git(&app_repo, &["add", "guests/goals/src/lib.rs"]);
-    run_git(&app_repo, &["commit", "-m", "verbatim goals guest"]);
+    run_git(
+        &app_repo,
+        &["add", "guests/goals/Cargo.toml", "guests/goals/src/lib.rs"],
+    );
+    run_git(&app_repo, &["commit", "-m", "verbatim goals guest + manifest"]);
     let app_sha = run_git(&app_repo, &["rev-parse", "HEAD"]);
 
     let fac_repo = scratch.0.join("faculties");
@@ -411,11 +417,7 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
     fs::remove_dir_all(&app_repo).unwrap();
     fs::remove_dir_all(&fac_repo).unwrap();
 
-    let list_schema = r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"tags":{"type":"array","items":{"type":"string"},"default":[]},"statuses":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#;
-    let add_schema = r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","default":"todo"},"parent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
-    let move_schema = r#"{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"persona":{"type":"string"}},"required":["id","status"],"additionalProperties":false}"#;
-    let tag_schema = r#"{"type":"object","properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["id","tags"],"additionalProperties":false}"#;
-
+    // Omitted `activate` in manifest mode publishes all 10 tools inactive by default.
     let publish_out: Value = serde_json::from_str(&call_text(&cli_call(
         &staged_bin,
         &data,
@@ -423,26 +425,98 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
         "faculty_compile_publish",
         &json!({
             "workspace": ws,
-            "language": "rust",
-            "kit": "erlkonig-guest",
-            "crate_root": "erlkonig_app/guests/goals/src/lib.rs",
-            "files": [
-                {"path": "erlkonig_app/guests/goals/src/lib.rs", "code": {"repo": "erlkonig-app", "revision": app_sha, "path": "guests/goals/src/lib.rs"}},
-                {"path": "faculties/src/schemas/compass.rs", "code": {"repo": "faculties", "revision": fac_sha, "path": "src/schemas/compass.rs"}},
-                {"path": "faculties/src/goals/read.rs", "code": {"repo": "faculties", "revision": fac_sha, "path": "src/goals/read.rs"}}
-            ],
-            "tools": [
-                {"name": "goals_list", "description": "Serve Rust goals_list", "input_schema": list_schema, "entry_symbol": "erlkonig_goals_list", "required_roles": ["compass"]},
-                {"name": "goals_add", "description": "Serve Rust goals_add", "input_schema": add_schema, "entry_symbol": "erlkonig_goals_add", "required_roles": ["compass"], "write_roles": ["compass"]},
-                {"name": "goals_move", "description": "Serve Rust goals_move", "input_schema": move_schema, "entry_symbol": "erlkonig_goals_move", "required_roles": ["compass"], "write_roles": ["compass"]},
-                {"name": "goals_tag", "description": "Serve Rust goals_tag", "input_schema": tag_schema, "entry_symbol": "erlkonig_goals_tag", "required_roles": ["compass"], "write_roles": ["compass"]}
-            ]
+            "manifest": {"repo": "erlkonig-app", "path": "guests/goals/Cargo.toml"},
+            "revisions": {
+                "erlkonig-app": app_sha,
+                "faculties": fac_sha,
+            }
         }),
     )))
     .unwrap();
-    let published_rev = publish_out["published"][0]["revision"]
+    assert_eq!(
+        publish_out["activated"],
+        Value::Bool(false),
+        "omitted activate in manifest mode must publish inactive: {publish_out}"
+    );
+    assert_eq!(
+        publish_out["manifest_code_ref"],
+        json!({
+            "repo": "erlkonig-app",
+            "revision": app_sha,
+            "path": "guests/goals/Cargo.toml"
+        })
+    );
+    assert!(
+        publish_out["schema_source"]
+            .as_str()
+            .is_some_and(|s| s.contains("NativeFaculties")),
+        "missing schema_source provenance: {publish_out}"
+    );
+    let published_entries = publish_out["published"]
+        .as_array()
+        .expect("published array");
+    assert_eq!(
+        published_entries.len(),
+        10,
+        "expected all 10 Goals tools from manifest: {publish_out}"
+    );
+    let listed_before_select: Value = serde_json::from_str(&call_text(&cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "faculty_list",
+        &json!({"workspace": ws}),
+    )))
+    .unwrap();
+    assert!(
+        listed_before_select["active_tools"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "omitted manifest activate must leave active_tools empty: {listed_before_select}"
+    );
+
+    let build_input_digest = publish_out["build_input_digest"]
         .as_str()
-        .expect("published goals_list revision");
+        .expect("build_input_digest");
+    let artifact_digest = publish_out["artifact_digest"]
+        .as_str()
+        .expect("artifact_digest");
+    let rev_of = |tool: &str| -> String {
+        published_entries
+            .iter()
+            .find(|e| e["tool"].as_str() == Some(tool))
+            .unwrap_or_else(|| panic!("tool {tool:?} missing from published: {publish_out}"))
+            ["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let published_rev = rev_of("goals_list");
+
+    // Explicitly activate the 4 Goals tools exercised below with narrowed write roles.
+    for (tool, writes) in [
+        ("goals_list", vec![]),
+        ("goals_add", vec!["compass"]),
+        ("goals_move", vec!["compass"]),
+        ("goals_tag", vec!["compass"]),
+    ] {
+        call_text(&cli_call(
+            &staged_bin,
+            &data,
+            &url,
+            "faculty_select",
+            &json!({
+                "workspace": ws,
+                "tool": tool,
+                "active": true,
+                "revision": rev_of(tool),
+                "build_input_digest": build_input_digest,
+                "artifact_digest": artifact_digest,
+                "allowed_write_roles": writes,
+            }),
+        ));
+    }
     let inspected: Value = serde_json::from_str(&call_text(&cli_call(
         &staged_bin,
         &data,
