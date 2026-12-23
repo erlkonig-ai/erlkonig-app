@@ -494,10 +494,13 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
     };
     let published_rev = rev_of("goals_list");
 
-    // Explicitly activate the 4 Goals tools exercised below with narrowed write roles.
+    // Explicitly activate the 4 Goals tools exercised below. Start `goals_add`
+    // read-only (`allowed_write_roles: []`) first to prove live HTTP dispatch
+    // actually runs the compiled Rust guest (built-in fallback could never fail
+    // with "undeclared write_role").
     for (tool, writes) in [
         ("goals_list", vec![]),
-        ("goals_add", vec!["compass"]),
+        ("goals_add", vec![]),
         ("goals_move", vec!["compass"]),
         ("goals_tag", vec!["compass"]),
     ] {
@@ -517,6 +520,33 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
             }),
         ));
     }
+    let listed_active: Value = serde_json::from_str(&call_text(&cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "faculty_list",
+        &json!({"workspace": ws}),
+    )))
+    .unwrap();
+    let active_map: std::collections::BTreeMap<&str, &str> = listed_active["active_tools"]
+        .as_array()
+        .expect("active_tools array")
+        .iter()
+        .map(|entry| {
+            (
+                entry["tool"].as_str().expect("tool name"),
+                entry["revision"].as_str().expect("revision id"),
+            )
+        })
+        .collect();
+    for tool in ["goals_list", "goals_add", "goals_move", "goals_tag"] {
+        assert_eq!(
+            active_map.get(tool).copied(),
+            Some(rev_of(tool).as_str()),
+            "expected {tool} active at selected revision: {listed_active}"
+        );
+    }
+
     let inspected: Value = serde_json::from_str(&call_text(&cli_call(
         &staged_bin,
         &data,
@@ -525,13 +555,70 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
         &json!({"workspace": ws, "revision": published_rev}),
     )))
     .unwrap();
+    assert_eq!(inspected["active"], Value::Bool(true), "{inspected}");
+    assert_eq!(inspected["consented"], Value::Bool(true), "{inspected}");
     assert_eq!(
         inspected["source"].as_str(),
         Some(raw_lib.as_str()),
         "published source must match verbatim guests/goals/src/lib.rs byte-for-byte"
     );
 
-    // Exercise live Rust guest writes + reads through the real `erlkonig serve` owner.
+    // Live guest dispatch witness: with `allowed_write_roles: []`, `goals_add`
+    // must fail specifically with "undeclared write_role" and leave the board
+    // untouched.
+    let ro_add_reply = cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "goals_add",
+        &json!({"workspace": ws, "title": "Blocked read-only guest goal", "status": "todo"}),
+    );
+    assert_eq!(
+        ro_add_reply["isError"],
+        Value::Bool(true),
+        "read-only goals_add guest must fail: {ro_add_reply}"
+    );
+    let ro_add_err = ro_add_reply["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        ro_add_err.contains("undeclared write_role"),
+        "expected guest host-ABI refusal 'undeclared write_role', got: {ro_add_err}"
+    );
+    let board_after_ro_add = call_text(&cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "goals_list",
+        &json!({"workspace": ws}),
+    ));
+    assert!(
+        board_after_ro_add.contains("Serve baseline goal")
+            && !board_after_ro_add.contains("Blocked read-only guest goal"),
+        "refused read-only goals_add must leave board unchanged:\n{board_after_ro_add}"
+    );
+
+    // Re-select the exact same `goals_add` revision with `compass` write authority,
+    // then exercise live Rust guest writes + reads through the real `erlkonig serve` owner.
+    call_text(&cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "faculty_select",
+        &json!({
+            "workspace": ws,
+            "tool": "goals_add",
+            "active": true,
+            "revision": rev_of("goals_add"),
+            "build_input_digest": build_input_digest,
+            "artifact_digest": artifact_digest,
+            "allowed_write_roles": ["compass"],
+        }),
+    ));
     let add_out = call_text(&cli_call(
         &staged_bin,
         &data,
@@ -579,7 +666,8 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
         "{guest_board}"
     );
 
-    // Withdraw Rust `goals_list` and compare byte-for-byte against built-in `goals_list`.
+    // Withdraw Rust `goals_list`, verify selection state drops it while keeping
+    // consent intact, and compare byte-for-byte against built-in `goals_list`.
     call_text(&cli_call(
         &staged_bin,
         &data,
@@ -587,6 +675,37 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
         "faculty_select",
         &json!({"workspace": ws, "tool": "goals_list", "active": false}),
     ));
+    let inspected_after: Value = serde_json::from_str(&call_text(&cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "faculty_list",
+        &json!({"workspace": ws, "revision": published_rev}),
+    )))
+    .unwrap();
+    assert_eq!(inspected_after["active"], Value::Bool(false), "{inspected_after}");
+    assert_eq!(inspected_after["consented"], Value::Bool(false), "{inspected_after}");
+    assert_eq!(
+        inspected_after["faculty_collection_trusted"],
+        Value::Bool(true),
+        "{inspected_after}"
+    );
+    let listed_after_withdraw: Value = serde_json::from_str(&call_text(&cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "faculty_list",
+        &json!({"workspace": ws}),
+    )))
+    .unwrap();
+    assert!(
+        !listed_after_withdraw["active_tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["tool"].as_str() == Some("goals_list")),
+        "withdrawn goals_list must leave active_tools: {listed_after_withdraw}"
+    );
     let hosted_board = call_text(&cli_call(
         &staged_bin,
         &data,
