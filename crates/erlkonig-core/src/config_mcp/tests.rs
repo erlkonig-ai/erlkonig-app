@@ -2541,10 +2541,20 @@ fn check_local_turns(f: &Fixture) -> Result<()> {
             let session = if coord == 52 { genid().id } else { session_id };
             let end_epoch = base_epoch + hifitime::Duration::from_seconds((coord + 1) as f64 * 2.0);
             let at: Inline<NsTAIInterval> = (end_epoch, end_epoch).try_to_inline().unwrap();
-            let sample = entity! {
-                metadata::tag: ink::kind_turn_end, ink::generated_tokens: 4u64,
-                ink::first_token_seconds: 0.5f64, ink::turn_seconds: 1.25f64,
-                ink::stop_reason: "do not return this text",
+            let sample = if coord == 51 {
+                entity! {
+                    metadata::tag: ink::kind_turn_end, ink::generated_tokens: 4u64,
+                    ink::first_token_seconds: 0.5f64, ink::turn_seconds: 1.25f64,
+                    ink::speculative_steps: 2u64, ink::draft_proposed_tokens: 6u64,
+                    ink::draft_accepted_tokens: 3u64,
+                    ink::stop_reason: "do not return this text",
+                }
+            } else {
+                entity! {
+                    metadata::tag: ink::kind_turn_end, ink::generated_tokens: 4u64,
+                    ink::first_token_seconds: 0.5f64, ink::turn_seconds: 1.25f64,
+                    ink::stop_reason: "do not return this text",
+                }
             };
             turns += entity! {
                 metadata::tag: turn::kind_turn, metadata::created_at: at,
@@ -2597,7 +2607,14 @@ fn check_local_turns(f: &Fixture) -> Result<()> {
     assert_eq!(row["wall_coverage"]["first_started_at_tai_ns"], expected_start_2);
     assert_eq!(row["wall_coverage"]["last_ended_at_tai_ns"], expected_end_51);
     assert_eq!(row["samples"][0]["continuation_tokens_per_second"], 4.0);
+    assert_eq!(row["samples"][0]["speculative_steps"], 2);
+    assert_eq!(row["samples"][0]["draft_proposed_tokens"], 6);
+    assert_eq!(row["samples"][0]["draft_accepted_tokens"], 3);
+    assert_eq!(row["samples"][0]["draft_acceptance_rate"], 0.5);
+    assert!(row["samples"][1]["speculative_steps"].is_null());
+    assert!(row["samples"][1]["draft_acceptance_rate"].is_null());
     assert!(row["samples"][0]["input_tokens"].is_null());
+    assert!(row["samples"][0]["prefill_tokens_per_second"].is_null());
     assert!(!result.to_string().contains("do not return"));
     let wrong = read(f.create("another workspace")).unwrap_err();
     assert_eq!(
