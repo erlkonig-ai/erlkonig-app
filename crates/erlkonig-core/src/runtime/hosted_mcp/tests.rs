@@ -993,16 +993,37 @@ fn live_tools_list_changed_sse_and_stdio_bridge_refresh_across_workspaces_and_re
         .unwrap()
         .to_owned();
     let inspect1 = node_call(12, "config_inspect", json!({}));
-    let faculty_root = inspect1["workspaces"]
+    let ws_a_id_str = node_call(
+        121,
+        "config_edit_workspace",
+        json!({
+            "observation": inspect1["observation"],
+            "workspace": ws_a_id_str,
+            "add_private_role": "faculty-selection",
+        }),
+    )["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inspect2 = node_call(122, "config_inspect", json!({}));
+    let ws_a_roles = inspect2["workspaces"]
         .as_array()
         .unwrap()
         .iter()
         .find(|w| w["workspace"].as_str() == Some(ws_a_id_str.as_str()))
         .unwrap()["roles"]
         .as_array()
-        .unwrap()
+        .unwrap();
+    let faculty_root = ws_a_roles
         .iter()
         .find(|r| r["role"].as_str() == Some("faculty"))
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let selection_root = ws_a_roles
+        .iter()
+        .find(|r| r["role"].as_str() == Some("faculty-selection"))
         .unwrap()["root"]
         .as_str()
         .unwrap()
@@ -1010,7 +1031,13 @@ fn live_tools_list_changed_sse_and_stdio_bridge_refresh_across_workspaces_and_re
     node_call(
         13,
         "config_set_trusted_faculty_collection",
-        json!({"observation": inspect1["observation"], "root": faculty_root, "trusted": true}),
+        json!({"observation": inspect2["observation"], "root": faculty_root, "trusted": true}),
+    );
+    let inspect3 = node_call(131, "config_inspect", json!({}));
+    node_call(
+        132,
+        "config_set_trusted_faculty_collection",
+        json!({"observation": inspect3["observation"], "root": selection_root, "trusted": true}),
     );
 
     let ws_a = h
@@ -1185,6 +1212,20 @@ end LiveNotify
                 .await
                 .is_err(),
             "activate=false must not notify Node bridge"
+        );
+        // Non-vacuous proof: Bridge A tools/list genuinely does NOT see the inactive draft.
+        a_in.write_all(br#"{"jsonrpc":"2.0","id":100,"method":"tools/list","params":{}}
+"#)
+            .await
+            .unwrap();
+        let list_a0 = tokio::time::timeout(Duration::from_secs(5), lines_a.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            !list_a0.contains("live_notify_tool"),
+            "activate=false must leave live_notify_tool absent from tools/list: {list_a0}"
         );
 
         // 4. Activate v1 on Workspace A -> Node + Bridge A receive live notification; Bridge B stays silent!

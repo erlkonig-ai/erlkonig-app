@@ -1460,6 +1460,39 @@ required_roles = ["not-a-real-role"]
             conflict_err.to_string().contains("does not match crate_root"),
             "unexpected conflicting-repo error: {conflict_err:#}"
         );
+
+        // 5. Workspace routing `faculty` WITHOUT `faculty-selection` must refuse activate=false
+        //    (both omitted manifest activate and explicit inline activate=false) BEFORE reading
+        //    Code or invoking the toolchain, so `faculty_compile_publish` never reports
+        //    activated:false while making a maximal revision live in `active_workspace_tools`.
+        let faculty_only_storage = storage.clone().with_collections(BTreeMap::from([
+            (CODE, code_col.into()),
+            (FACULTY_SCOPE_ID, faculty_col.into()),
+        ]));
+        let manifest_no_sel_err = run(&faculty_only_storage, &trusted_all, &nonexistent_manifest)
+            .expect_err("omitted manifest activate=false without faculty-selection must fail");
+        assert!(
+            manifest_no_sel_err.to_string().contains("faculty-selection")
+                && !manifest_no_sel_err.to_string().contains("nonexistent"),
+            "missing faculty-selection refusal must run before Code lookup, got: {manifest_no_sel_err:#}"
+        );
+        let inline_inactive = json!({
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "files": [{"path": "lib.rs", "source": "this is invalid rust"}],
+            "activate": false,
+            "tools": [{"name": "x", "description": "d", "input_schema": "{}", "entry_symbol": "s"}]
+        });
+        let inline_no_sel_err = run(&faculty_only_storage, &trusted_all, &inline_inactive)
+            .expect_err("explicit inline activate=false without faculty-selection must fail");
+        assert!(
+            inline_no_sel_err.to_string().contains("faculty-selection"),
+            "unexpected inline missing faculty-selection error: {inline_no_sel_err:#}"
+        );
+        assert!(
+            active_workspace_tools(&faculty_only_storage).unwrap().is_empty(),
+            "refused activate=false publishes must leave active_workspace_tools empty"
+        );
     }
 
     #[test]
@@ -1745,6 +1778,77 @@ required_roles = ["not-a-real-role"]
             list_after_v2["active_tools"].as_array().unwrap().len(),
             4,
             "explicit activate=true must activate all 4 diagnostics tools"
+        );
+
+        // 4. Faculty-only workspace (no `faculty-selection` role): explicit activate=true
+        //    makes all 4 tools immediately active, and `faculty_select(active: false)` exercises
+        //    the no-selection tombstone path so withdrawing `diagnostics_turn` removes only it.
+        let faculty_only_col = storage
+            .with_store(|store, signer, _| {
+                let policy = private_policy(signer.verifying_key());
+                let f: Collection<SimpleArchive> = store.collection("faculty-only", policy)?;
+                store.flush()?;
+                Ok(f)
+            })
+            .unwrap();
+        let faculty_only_storage = storage.clone().with_collections(BTreeMap::from([
+            (CODE, code_col.into()),
+            (FACULTY_SCOPE_ID, faculty_only_col.into()),
+        ]));
+        let trusted_only = BTreeSet::from([faculty_only_col.into()]);
+        let call_only = |name: &str, payload: &Value| -> Result<(bool, Value)> {
+            let mut out_text = String::new();
+            let mut emit = |part| {
+                if let Part::Text { text } = part {
+                    out_text.push_str(&text);
+                }
+                Ok(())
+            };
+            let changed = faculty_mcp::call_faculty_tool(
+                name,
+                Bytes::from(serde_json::to_vec(payload).unwrap()),
+                &faculty_only_storage,
+                &trusted_only,
+                &reserved,
+                &kits,
+                &mut Out::new(&mut emit),
+            )?;
+            Ok((changed, serde_json::from_str(&out_text).unwrap()))
+        };
+        let (changed_only, pub_only) = call_only(
+            "faculty_compile_publish",
+            &json!({
+                "manifest": {"repo": "erlkonig-app", "path": "guests/diagnostics/Cargo.toml"},
+                "revisions": {
+                    "erlkonig-app": "desktoprev000001",
+                    "faculties": "facrevdiag000002"
+                },
+                "repo_names": {"erlkonig-app": "desktop"},
+                "activate": true
+            }),
+        )
+        .expect("explicit activate=true on faculty-only workspace");
+        assert!(changed_only);
+        assert_eq!(pub_only["activated"], Value::Bool(true));
+        let active_before = active_workspace_tools(&faculty_only_storage).unwrap();
+        assert_eq!(active_before.len(), 4);
+        assert!(active_before.contains_key("diagnostics_turn"));
+        assert!(active_before.contains_key("diagnostics_chunk"));
+
+        let (withdraw_changed, _) = call_only(
+            "faculty_select",
+            &json!({"tool": "diagnostics_turn", "active": false}),
+        )
+        .expect("no-selection tombstone withdrawal on faculty-only workspace");
+        assert!(withdraw_changed);
+        let active_after = active_workspace_tools(&faculty_only_storage).unwrap();
+        assert!(
+            !active_after.contains_key("diagnostics_turn"),
+            "withdrawn tool must disappear from active_workspace_tools via no-selection tombstone"
+        );
+        assert!(
+            active_after.contains_key("diagnostics_chunk"),
+            "non-withdrawn sibling tool must stay active"
         );
     }
 }
