@@ -9,9 +9,12 @@ use anyhow::{Context, Result, ensure};
 use drive::{
     context::ModelBudget,
     mind::Mind,
-    nano::startup::{
-        self, CONTEXT, CudaOwnership, ModelOptions, NanoHost, ProcessCudaGuard, SamplingConfig,
-        ServeExit,
+    nano::{
+        SessionLease,
+        startup::{
+            self, CONTEXT, CudaOwnership, ModelOptions, NanoHost, ProcessCudaGuard, SamplingConfig,
+            ServeExit,
+        },
     },
     shell::PreparedShell,
 };
@@ -196,11 +199,32 @@ impl ResidentModel for Nano {
         )?;
         Ok(Arc::new(Sessions {
             nano: self.clone(),
-            stop,
-            state: Arc::new((Mutex::new(HostSlot::Idle), Condvar::new())),
-            worker: Default::default(),
+            coordinator: HostCoordinator::new(stop),
             monitor: Mutex::new(Some(monitor)),
         }))
+    }
+}
+
+trait LeasedHost: Send + Sync + 'static {
+    fn try_acquire_lease(&self) -> Option<SessionLease>;
+}
+
+impl LeasedHost for NanoHost {
+    fn try_acquire_lease(&self) -> Option<SessionLease> {
+        NanoHost::try_acquire_lease(self)
+    }
+}
+
+/// Holds a strong host handle alongside its active [`SessionLease`].
+/// Field order guarantees `host` drops BEFORE `lease` on every early return.
+struct LeasedHostGuard<H> {
+    host: Arc<H>,
+    lease: SessionLease,
+}
+
+impl<H> LeasedHostGuard<H> {
+    fn into_parts(self) -> (Arc<H>, SessionLease) {
+        (self.host, self.lease)
     }
 }
 
@@ -212,26 +236,56 @@ enum HostSlot<H> {
     Failed(String),
 }
 
-struct Sessions {
-    nano: Nano,
+struct HostCoordinator<H: LeasedHost> {
     stop: ResidentStop,
-    state: Arc<(Mutex<HostSlot<NanoHost>>, Condvar)>,
+    state: Arc<(Mutex<HostSlot<H>>, Condvar)>,
     worker: Mutex<Option<thread::JoinHandle<Result<()>>>>,
-    monitor: Mutex<Option<thread::JoinHandle<Result<()>>>>,
 }
 
-impl Sessions {
-    /// Start or reuse the shared Nano weight owner after a wake has passed
-    /// logical and physical pricing. If an earlier owner unloaded after idle
-    /// grace, joins it and releases unused device memory before rebinding.
-    fn owner(&self, session: &ResidentStop) -> Result<Arc<NanoHost>> {
+impl<H: LeasedHost> HostCoordinator<H> {
+    fn new(stop: ResidentStop) -> Self {
+        Self {
+            stop,
+            state: Arc::new((Mutex::new(HostSlot::Idle), Condvar::new())),
+            worker: Mutex::new(None),
+        }
+    }
+
+    /// Acquire `(Arc<H>, SessionLease)` atomically while holding the `Ready`
+    /// slot lock so NO unleased strong `Arc<H>` can ever escape `HostSlot`
+    /// and pin weights across an idle unload + rebind.
+    fn acquire_leased<F, S>(
+        &self,
+        session: &ResidentStop,
+        mut spawn_owner: S,
+        serve: F,
+    ) -> Result<LeasedHostGuard<H>>
+    where
+        F: Fn(
+                ResidentStop,
+                Box<dyn FnOnce(Arc<H>) -> Result<()> + Send>,
+                Box<dyn FnOnce(&Arc<H>) + Send>,
+            ) -> Result<ServeExit>
+            + Send
+            + Clone
+            + 'static,
+        S: FnMut(Box<dyn FnOnce() -> Result<()> + Send + 'static>) -> Result<thread::JoinHandle<Result<()>>>,
+    {
         loop {
             self.stop.reads().check()?;
             session.reads().check()?;
             {
                 let slot = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
                 match &*slot {
-                    HostSlot::Ready(host) => return Ok(Arc::clone(host)),
+                    HostSlot::Ready(host) => {
+                        if let Some(lease) = host.try_acquire_lease() {
+                            return Ok(LeasedHostGuard {
+                                host: Arc::clone(host),
+                                lease,
+                            });
+                        }
+                        // Host already flipped to Unloaded; do NOT clone its Arc.
+                    }
                     HostSlot::Failed(reason) => return Err(anyhow::Error::msg(reason.clone())),
                     HostSlot::Idle | HostSlot::Binding | HostSlot::Unloading => {}
                 }
@@ -255,7 +309,23 @@ impl Sessions {
                         .0;
                 }
                 match &*slot {
-                    HostSlot::Ready(host) => return Ok(Arc::clone(host)),
+                    HostSlot::Ready(host) => {
+                        if let Some(lease) = host.try_acquire_lease() {
+                            return Ok(LeasedHostGuard {
+                                host: Arc::clone(host),
+                                lease,
+                            });
+                        }
+                        // Wait for on_idle_unload to move Ready -> Unloading -> Idle.
+                        slot = self
+                            .state
+                            .1
+                            .wait_timeout(slot, Duration::from_millis(10))
+                            .unwrap_or_else(|p| p.into_inner())
+                            .0;
+                        drop(slot);
+                        continue;
+                    }
                     HostSlot::Failed(reason) => return Err(anyhow::Error::msg(reason.clone())),
                     HostSlot::Idle => needs_spawn = true,
                     HostSlot::Binding => {}
@@ -268,20 +338,27 @@ impl Sessions {
                     match prev.join() {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
-                            eprintln!("Nano previous owner exited with error before rebind: {error:#}");
+                            eprintln!(
+                                "Nano previous owner exited with error before rebind: {error:#}"
+                            );
                         }
                         Err(_) => {
                             eprintln!("Nano previous owner panicked before rebind");
                         }
                     }
-                    // Ensure any last Arc<NanoHost> dropped on a racing attach()
-                    // thread has its freed slices returned before rebinding.
-                    NanoHost::release_unused_device_memory();
                 }
                 {
                     let mut slot = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
                     match &*slot {
-                        HostSlot::Ready(host) => return Ok(Arc::clone(host)),
+                        HostSlot::Ready(host) => {
+                            if let Some(lease) = host.try_acquire_lease() {
+                                return Ok(LeasedHostGuard {
+                                    host: Arc::clone(host),
+                                    lease,
+                                });
+                            }
+                            continue;
+                        }
                         HostSlot::Failed(reason) => {
                             return Err(anyhow::Error::msg(reason.clone()));
                         }
@@ -293,84 +370,92 @@ impl Sessions {
                         }
                     }
                 }
-                let nano = self.nano.clone();
                 let stop = self.stop.clone();
-                let state = self.state.clone();
-                *worker = Some(
-                    thread::Builder::new()
-                        .name("nano-model-owner".into())
-                        .spawn(move || {
-                            let state_ready = Arc::clone(&state);
-                            let state_unload = Arc::clone(&state);
-                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                || {
-                                    nano.serve(
-                                        &stop,
-                                        move |host| {
-                                            let mut slot = state_ready
-                                                .0
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner());
-                                            if !matches!(*slot, HostSlot::Failed(_)) {
-                                                *slot = HostSlot::Ready(host);
-                                                state_ready.1.notify_all();
-                                            }
-                                            Ok(())
-                                        },
-                                        move |unloading| {
-                                            let mut slot = state_unload
-                                                .0
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner());
-                                            if let HostSlot::Ready(cur) = &*slot
-                                                && Arc::ptr_eq(cur, unloading)
-                                            {
-                                                *slot = HostSlot::Unloading;
-                                                state_unload.1.notify_all();
-                                            }
-                                        },
-                                    )
-                                },
-                            ))
-                            .unwrap_or_else(|_| Err(anyhow::anyhow!("Nano owner panicked")));
-                            match result {
-                                Ok(ServeExit::IdleUnloaded) => {
-                                    let mut slot =
-                                        state.0.lock().unwrap_or_else(|p| p.into_inner());
-                                    if !matches!(*slot, HostSlot::Failed(_)) {
-                                        *slot = HostSlot::Idle;
-                                        state.1.notify_all();
-                                    }
-                                    Ok(())
+                let state = Arc::clone(&self.state);
+                let serve_fn = serve.clone();
+                let task: Box<dyn FnOnce() -> Result<()> + Send + 'static> = Box::new(move || {
+                    let state_ready = Arc::clone(&state);
+                    let state_unload = Arc::clone(&state);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        serve_fn(
+                            stop.clone(),
+                            Box::new(move |host| {
+                                let mut slot =
+                                    state_ready.0.lock().unwrap_or_else(|p| p.into_inner());
+                                if !matches!(*slot, HostSlot::Failed(_)) {
+                                    *slot = HostSlot::Ready(host);
+                                    state_ready.1.notify_all();
                                 }
-                                Ok(ServeExit::Stopped) => {
-                                    let mut slot =
-                                        state.0.lock().unwrap_or_else(|p| p.into_inner());
-                                    *slot = HostSlot::Failed("Nano owner stopped".into());
-                                    state.1.notify_all();
-                                    stop.cancel();
-                                    Ok(())
+                                Ok(())
+                            }),
+                            Box::new(move |unloading| {
+                                let mut slot =
+                                    state_unload.0.lock().unwrap_or_else(|p| p.into_inner());
+                                if let HostSlot::Ready(cur) = &*slot
+                                    && Arc::ptr_eq(cur, unloading)
+                                {
+                                    *slot = HostSlot::Unloading;
+                                    state_unload.1.notify_all();
                                 }
-                                Err(error) => {
-                                    eprintln!("Nano model owner failed: {error:#}");
-                                    let reason = format!("{error:#}");
-                                    let mut slot =
-                                        state.0.lock().unwrap_or_else(|p| p.into_inner());
-                                    *slot = HostSlot::Failed(reason);
-                                    state.1.notify_all();
-                                    stop.cancel();
-                                    Err(error)
-                                }
+                            }),
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Nano owner panicked")));
+                    match result {
+                        Ok(ServeExit::IdleUnloaded) => {
+                            let mut slot = state.0.lock().unwrap_or_else(|p| p.into_inner());
+                            if !matches!(*slot, HostSlot::Failed(_)) {
+                                *slot = HostSlot::Idle;
+                                state.1.notify_all();
                             }
-                        })?,
-                );
+                            Ok(())
+                        }
+                        Ok(ServeExit::Stopped) => {
+                            let mut slot = state.0.lock().unwrap_or_else(|p| p.into_inner());
+                            *slot = HostSlot::Failed("Nano owner stopped".into());
+                            state.1.notify_all();
+                            stop.cancel();
+                            Ok(())
+                        }
+                        Err(error) => {
+                            eprintln!("Nano model owner failed: {error:#}");
+                            let reason = format!("{error:#}");
+                            let mut slot = state.0.lock().unwrap_or_else(|p| p.into_inner());
+                            *slot = HostSlot::Failed(reason);
+                            state.1.notify_all();
+                            stop.cancel();
+                            Err(error)
+                        }
+                    }
+                });
+                match spawn_owner(task) {
+                    Ok(handle) => {
+                        *worker = Some(handle);
+                    }
+                    Err(error) => {
+                        let mut slot = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
+                        if matches!(*slot, HostSlot::Binding) {
+                            *slot = HostSlot::Idle;
+                            self.state.1.notify_all();
+                        }
+                        return Err(error);
+                    }
+                }
             }
             drop(worker);
 
             let mut slot = self.state.0.lock().unwrap_or_else(|p| p.into_inner());
             loop {
                 match &*slot {
-                    HostSlot::Ready(host) => return Ok(Arc::clone(host)),
+                    HostSlot::Ready(host) => {
+                        if let Some(lease) = host.try_acquire_lease() {
+                            return Ok(LeasedHostGuard {
+                                host: Arc::clone(host),
+                                lease,
+                            });
+                        }
+                        // Host flipped to Unloaded before we woke; wait for Idle/Unloading.
+                    }
                     HostSlot::Failed(reason) => return Err(anyhow::Error::msg(reason.clone())),
                     HostSlot::Idle => break,
                     HostSlot::Binding | HostSlot::Unloading => {}
@@ -385,6 +470,43 @@ impl Sessions {
                     .0;
             }
         }
+    }
+
+    fn finish(&self) -> Result<()> {
+        *self.state.0.lock().unwrap_or_else(|p| p.into_inner()) =
+            HostSlot::Failed("Nano owner stopping".into());
+        self.state.1.notify_all();
+        self.stop.cancel();
+        if let Some(join) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            match join.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => anyhow::bail!("model owner panicked"),
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Sessions {
+    nano: Nano,
+    coordinator: HostCoordinator<NanoHost>,
+    monitor: Mutex<Option<thread::JoinHandle<Result<()>>>>,
+}
+
+impl Sessions {
+    fn acquire_owner(&self, session: &ResidentStop) -> Result<LeasedHostGuard<NanoHost>> {
+        let nano = self.nano.clone();
+        self.coordinator.acquire_leased(
+            session,
+            |task| {
+                thread::Builder::new()
+                    .name("nano-model-owner".into())
+                    .spawn(task)
+                    .context("spawn nano-model-owner thread")
+            },
+            move |stop, ready, on_idle_unload| nano.serve(&stop, ready, on_idle_unload),
+        )
     }
 }
 
@@ -439,7 +561,7 @@ impl ResidentSessions for Sessions {
             .context("missing admitted workspace")?
             .clone();
         let limit = self.nano.provision.initial_token_price_limit.get();
-        let mut admitted = startup::prepare_within(
+        let admitted = startup::prepare_within(
             self.nano.options.clone(),
             prepared,
             native.catalog(),
@@ -452,40 +574,27 @@ impl ResidentSessions for Sessions {
         let (prompt, floor) = admitted.initial_token_counts();
         check_initial_token_price(prompt, floor, limit)?;
         eprintln!("Nano initial tokens: prompt={prompt} floor={floor} limit={limit}");
-        loop {
-            let host = self.owner(&stop)?;
-            stop.reads().check()?;
-            let cancel = stop.clone();
-            match admitted.try_attach_in_process(&host, move || cancel.flag().load(Ordering::Acquire))? {
-                Ok(attached) => return Ok(attached),
-                Err(retry) => {
-                    // Host transitioned to Unloaded between owner() and try_open_session().
-                    // Drop our Arc<NanoHost> before retrying so DeviceModel frees cleanly.
-                    drop(host);
-                    admitted = retry;
-                }
-            }
-        }
+        let guard = self.acquire_owner(&stop)?;
+        stop.reads().check()?;
+        let (host, lease) = guard.into_parts();
+        admitted.attach_with_lease(host, lease, move || stop.flag().load(Ordering::Acquire))
     }
 
     fn finish(&self) -> Result<()> {
-        // Release the shared Arc<NanoHost> before joining the model owner so
-        // DeviceModel handles drop before BoundedDevicePool restores the pool.
-        *self.state.0.lock().unwrap_or_else(|p| p.into_inner()) =
-            HostSlot::Failed("Nano owner stopping".into());
-        self.state.1.notify_all();
-        self.stop.cancel();
         let mut failures = Vec::new();
-        for (name, worker) in [
-            ("model owner", &self.worker),
-            ("resource observer", &self.monitor),
-        ] {
-            if let Some(join) = worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                match join.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => failures.push(format!("{name}: {error:#}")),
-                    Err(_) => failures.push(format!("{name} panicked")),
-                }
+        if let Err(error) = self.coordinator.finish() {
+            failures.push(format!("model owner: {error:#}"));
+        }
+        if let Some(join) = self
+            .monitor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            match join.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failures.push(format!("resource observer: {error:#}")),
+                Err(_) => failures.push("resource observer panicked".into()),
             }
         }
         ensure!(failures.is_empty(), "{}", failures.join("; "));
@@ -542,5 +651,252 @@ mod tests {
             parse_provision(sample_provision(r#", "idle_unload_secs": 0"#).as_bytes()).is_err(),
             "idle_unload_secs = 0 must be rejected"
         );
+    }
+
+    struct MockHost {
+        id: usize,
+        lifecycle: Arc<drive::nano::HostLifecycle>,
+        live_models: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for MockHost {
+        fn drop(&mut self) {
+            self.live_models.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    impl LeasedHost for MockHost {
+        fn try_acquire_lease(&self) -> Option<SessionLease> {
+            self.lifecycle.try_acquire()
+        }
+    }
+
+    #[test]
+    fn leased_owner_drops_old_model_before_rebind_under_concurrent_attachers() {
+        use std::sync::atomic::AtomicUsize;
+
+        let live_models = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_models = Arc::new(AtomicUsize::new(0));
+        let binds = Arc::new(AtomicUsize::new(0));
+        let unloads = Arc::new(AtomicUsize::new(0));
+        let stop = ResidentStop::default();
+        let coordinator = Arc::new(HostCoordinator::<MockHost>::new(stop.clone()));
+
+        let make_serve = {
+            let live_models = Arc::clone(&live_models);
+            let max_concurrent_models = Arc::clone(&max_concurrent_models);
+            let binds = Arc::clone(&binds);
+            let unloads = Arc::clone(&unloads);
+            move |owner_stop: ResidentStop,
+                  ready: Box<dyn FnOnce(Arc<MockHost>) -> Result<()> + Send>,
+                  on_idle_unload: Box<dyn FnOnce(&Arc<MockHost>) + Send>|
+                  -> Result<ServeExit> {
+                let prev_live = live_models.fetch_add(1, Ordering::AcqRel);
+                let cur_live = prev_live + 1;
+                max_concurrent_models.fetch_max(cur_live, Ordering::AcqRel);
+                assert_eq!(
+                    prev_live, 0,
+                    "rebind started while previous MockHost weights were still live!"
+                );
+                let id = binds.fetch_add(1, Ordering::AcqRel) + 1;
+                let lifecycle = drive::nano::HostLifecycle::new();
+                let host = Arc::new(MockHost {
+                    id,
+                    lifecycle: Arc::clone(&lifecycle),
+                    live_models: Arc::clone(&live_models),
+                });
+                ready(Arc::clone(&host))?;
+                if lifecycle.wait_idle_unload(Duration::from_millis(50), owner_stop.flag()) {
+                    on_idle_unload(&host);
+                    let weak = Arc::downgrade(&host);
+                    drop(host);
+                    assert!(
+                        weak.upgrade().is_none(),
+                        "old MockHost still pinned by an unleased strong Arc at unload!"
+                    );
+                    unloads.fetch_add(1, Ordering::AcqRel);
+                    Ok(ServeExit::IdleUnloaded)
+                } else {
+                    Ok(ServeExit::Stopped)
+                }
+            }
+        };
+
+        let spawn_real = |task: Box<dyn FnOnce() -> Result<()> + Send + 'static>| {
+            thread::Builder::new()
+                .name("mock-nano-owner".into())
+                .spawn(task)
+                .map_err(anyhow::Error::from)
+        };
+
+        // 1. Two concurrent attachers share Bind #1; holding a lease prevents unload.
+        let session_stop = ResidentStop::default();
+        let (host_a, lease_a) = coordinator
+            .acquire_leased(&session_stop, spawn_real, make_serve.clone())
+            .expect("bind 1 attacher A")
+            .into_parts();
+        let (host_b, lease_b) = coordinator
+            .acquire_leased(&session_stop, spawn_real, make_serve.clone())
+            .expect("bind 1 attacher B")
+            .into_parts();
+        assert_eq!(host_a.id, 1);
+        assert_eq!(host_b.id, 1);
+        let weak_first = Arc::downgrade(&host_a);
+        drop(host_a);
+        drop(host_b);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(unloads.load(Ordering::Acquire), 0);
+        assert_eq!(live_models.load(Ordering::Acquire), 1);
+
+        // 2. Release both leases -> idle unload drops MockHost #1 completely before Bind #2.
+        drop(lease_a);
+        drop(lease_b);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while unloads.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(unloads.load(Ordering::Acquire), 1);
+        assert!(weak_first.upgrade().is_none());
+        assert_eq!(live_models.load(Ordering::Acquire), 0);
+
+        // 3. Re-acquire spawns Bind #2 cleanly with zero overlap against Bind #1.
+        let (host_c, lease_c) = coordinator
+            .acquire_leased(&session_stop, spawn_real, make_serve)
+            .expect("bind 2")
+            .into_parts();
+        assert_eq!(host_c.id, 2);
+        assert_eq!(binds.load(Ordering::Acquire), 2);
+        assert_eq!(max_concurrent_models.load(Ordering::Acquire), 1);
+        drop(host_c);
+        drop(lease_c);
+        coordinator.finish().expect("finish");
+        assert_eq!(live_models.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn spawn_failure_restores_idle_slot_so_next_attacher_succeeds() {
+        use std::sync::atomic::AtomicUsize;
+
+        let live_models = Arc::new(AtomicUsize::new(0));
+        let stop = ResidentStop::default();
+        let coordinator = HostCoordinator::<MockHost>::new(stop);
+        let session_stop = ResidentStop::default();
+
+        let make_serve = {
+            let live_models = Arc::clone(&live_models);
+            move |owner_stop: ResidentStop,
+                  ready: Box<dyn FnOnce(Arc<MockHost>) -> Result<()> + Send>,
+                  _on_idle_unload: Box<dyn FnOnce(&Arc<MockHost>) + Send>|
+                  -> Result<ServeExit> {
+                live_models.fetch_add(1, Ordering::AcqRel);
+                let host = Arc::new(MockHost {
+                    id: 1,
+                    lifecycle: drive::nano::HostLifecycle::new(),
+                    live_models: Arc::clone(&live_models),
+                });
+                ready(host)?;
+                while !owner_stop.flag().load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(ServeExit::Stopped)
+            }
+        };
+
+        let err = coordinator
+            .acquire_leased(
+                &session_stop,
+                |_| anyhow::bail!("simulated OS thread spawn failure"),
+                make_serve.clone(),
+            )
+            .err()
+            .expect("first attach must fail on spawn error");
+        assert!(format!("{err:#}").contains("simulated OS thread spawn failure"));
+
+        // Slot must be back in Idle, NOT wedged in Binding.
+        let (host, lease) = coordinator
+            .acquire_leased(
+                &session_stop,
+                |task| {
+                    thread::Builder::new()
+                        .name("mock-nano-owner-retry".into())
+                        .spawn(task)
+                        .map_err(anyhow::Error::from)
+                },
+                make_serve,
+            )
+            .expect("retry after spawn failure must succeed")
+            .into_parts();
+        assert_eq!(host.id, 1);
+        drop(host);
+        drop(lease);
+        coordinator.finish().expect("finish");
+        assert_eq!(live_models.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn guard_drops_strong_host_arc_before_releasing_lease_on_early_cancel() {
+        use std::sync::atomic::AtomicUsize;
+
+        let live_models = Arc::new(AtomicUsize::new(0));
+        let unloads = Arc::new(AtomicUsize::new(0));
+        let stop = ResidentStop::default();
+        let coordinator = HostCoordinator::<MockHost>::new(stop);
+
+        let make_serve = {
+            let live_models = Arc::clone(&live_models);
+            let unloads = Arc::clone(&unloads);
+            move |owner_stop: ResidentStop,
+                  ready: Box<dyn FnOnce(Arc<MockHost>) -> Result<()> + Send>,
+                  on_idle_unload: Box<dyn FnOnce(&Arc<MockHost>) + Send>|
+                  -> Result<ServeExit> {
+                live_models.fetch_add(1, Ordering::AcqRel);
+                let lifecycle = drive::nano::HostLifecycle::new();
+                let host = Arc::new(MockHost {
+                    id: 1,
+                    lifecycle: Arc::clone(&lifecycle),
+                    live_models: Arc::clone(&live_models),
+                });
+                ready(Arc::clone(&host))?;
+                if lifecycle.wait_idle_unload(Duration::from_millis(20), owner_stop.flag()) {
+                    on_idle_unload(&host);
+                    let weak = Arc::downgrade(&host);
+                    drop(host);
+                    assert!(
+                        weak.upgrade().is_none(),
+                        "host Arc still alive when lease hit zero after early cancel!"
+                    );
+                    unloads.fetch_add(1, Ordering::AcqRel);
+                    Ok(ServeExit::IdleUnloaded)
+                } else {
+                    Ok(ServeExit::Stopped)
+                }
+            }
+        };
+
+        let spawn_real = |task: Box<dyn FnOnce() -> Result<()> + Send + 'static>| {
+            thread::Builder::new()
+                .name("mock-nano-cancel-drop".into())
+                .spawn(task)
+                .map_err(anyhow::Error::from)
+        };
+
+        let session_stop = ResidentStop::default();
+        let early_exit = || -> Result<()> {
+            let guard = coordinator.acquire_leased(&session_stop, spawn_real, make_serve)?;
+            assert_eq!(guard.host.id, 1);
+            // Simulate cancellation right after acquire_owner(), before attach_with_lease().
+            session_stop.cancel();
+            session_stop.reads().check()?;
+            unreachable!();
+        };
+        assert!(early_exit().is_err());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while unloads.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(unloads.load(Ordering::Acquire), 1);
+        assert_eq!(live_models.load(Ordering::Acquire), 0);
+        coordinator.finish().expect("finish");
     }
 }
