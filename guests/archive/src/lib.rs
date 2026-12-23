@@ -42,12 +42,15 @@ use triblespace::prelude::{
     and,
     blobencodings::{RawBytes, UTF8String},
     inlineencodings::{GenId, Handle, NsTAIInterval, U256BE},
-    Fragment, Inline, IntoBlob,
+    ContainsConstraint, Fragment, Inline, IntoBlob,
 };
 
-/// Minimal legacy Archive `author` pin at `crate::schemas::archive::archive`
-/// so `blockdag.rs` compiled via `#[path]` resolves it.
+/// Minimal schema bindings at `crate::schemas::{archive, blockdag, files}`
+/// so `blockdag.rs` and `archive_v3.rs` compiled via `#[path]` resolve
+/// cleanly without pulling `triblespace_search`.
 mod schemas {
+    pub use crate::archive_schema as blockdag;
+
     pub mod archive {
         pub mod archive {
             use triblespace::prelude::inlineencodings::GenId;
@@ -56,6 +59,12 @@ mod schemas {
                 "838CC157FFDD37C6AC7CC5A472E43ADB" unsafe as pub author: GenId;
             }
         }
+    }
+
+    pub mod files {
+        use triblespace::macros::id_hex;
+        use triblespace::prelude::Id;
+        pub const KIND_MEDIA_TYPE: Id = id_hex!("C0DA01871FCB60E8D7F0B5AC5CF4F960");
     }
 }
 
