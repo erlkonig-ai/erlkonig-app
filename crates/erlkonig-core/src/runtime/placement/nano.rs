@@ -81,6 +81,8 @@ struct Provision {
     top_p: f32,
     #[serde(default)]
     top_k: usize,
+    #[serde(default)]
+    min_p: f32,
 }
 
 #[derive(Clone)]
@@ -115,6 +117,7 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
         temperature: p.temperature,
         top_k: p.top_k,
         top_p: p.top_p,
+        min_p: p.min_p,
     };
     sampling.validate()?;
     let spec = Id::from_hex(&p.model_spec).context("invalid model specification ID")?;
@@ -650,6 +653,35 @@ mod tests {
         assert!(
             parse_provision(sample_provision(r#", "idle_unload_secs": 0"#).as_bytes()).is_err(),
             "idle_unload_secs = 0 must be rejected"
+        );
+    }
+
+    #[test]
+    fn provision_parses_optional_min_p_and_validates_bounds() {
+        let (_, default_opts, _) =
+            parse_provision(sample_provision("").as_bytes()).expect("default sampling");
+        assert_eq!(default_opts.sampling.temperature, 0.6);
+        assert_eq!(default_opts.sampling.top_p, 0.95);
+        assert_eq!(default_opts.sampling.top_k, 0);
+        assert_eq!(default_opts.sampling.min_p, 0.0);
+
+        let (_, card_opts, _) = parse_provision(
+            sample_provision(r#", "temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005"#)
+                .as_bytes(),
+        )
+        .expect("Mistral recommended sampling");
+        assert_eq!(card_opts.sampling.temperature, 1.0);
+        assert_eq!(card_opts.sampling.top_p, 1.0);
+        assert_eq!(card_opts.sampling.top_k, 0);
+        assert_eq!(card_opts.sampling.min_p, 0.005);
+
+        assert!(
+            parse_provision(sample_provision(r#", "min_p": -0.01"#).as_bytes()).is_err(),
+            "negative min_p must be rejected"
+        );
+        assert!(
+            parse_provision(sample_provision(r#", "min_p": 1.01"#).as_bytes()).is_err(),
+            "min_p > 1 must be rejected"
         );
     }
 
