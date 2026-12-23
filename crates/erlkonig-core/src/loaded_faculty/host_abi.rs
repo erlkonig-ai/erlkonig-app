@@ -966,9 +966,8 @@ pub(super) fn invoke_host_bytes(
                     vals.sort_unstable();
                     vals.dedup();
                 }
-                for &raw in &vals {
-                    projected_blobs.insert(raw);
-                }
+                // Domain proposals span E/A/V and never widen `projected_blobs`:
+                // blob authorization remains strictly V-projected via pattern ops.
                 let mut resp = Vec::with_capacity(4 + vals.len() * 32);
                 resp.extend_from_slice(&(vals.len() as u32).to_le_bytes());
                 for raw in vals {

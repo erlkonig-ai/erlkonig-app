@@ -10,10 +10,11 @@
 //!
 //! Compiles `faculties/src/schemas/blockdag.rs` and
 //! `faculties/src/schemas/archive_v3.rs` directly via `#[path]` (zero new
-//! `RustDepKit` crates, zero host-ABI changes, zero writes) and preserves exact
-//! byte-for-byte parity with hosted `faculties::archive::mcp::Archive`:
+//! `RustDepKit` crates, zero writes, backward-compatible `OP_DOMAIN_IN_RANGE`
+//! proposing range constraint) and preserves exact byte-for-byte parity with
+//! hosted `faculties::archive::mcp::Archive`:
 //! - `ARCHIVE`-only read scoping with tolerant partial-cover notes,
-//! - O(log N) prefix resolution via `value_range` (`GenId::encode` bounds)
+//! - O(log N) prefix resolution via `HostFacts::domain_in_range` (`GenId::encode` bounds)
 //!   across source projections, canonical blocks, and exact-ID library files,
 //! - full `archive_show` rendering (projection metadata, `generated_by` labels,
 //!   block timestamps/predecessors/turns/receipts, `preferred_resolution` with
@@ -31,6 +32,7 @@ use std::fmt::Write as _;
 use anybytes::{Bytes, View};
 use erlkonig_guest::{Host, HostFacts, HostTexts};
 use triblespace::core::id::{Id, RawId};
+use triblespace::core::inline::Encodes;
 use triblespace::core::metadata;
 use triblespace::core::query::sortedsliceconstraint::SortedSlice;
 use triblespace::core::query::{temp, TriblePattern};
@@ -1082,7 +1084,7 @@ fn render_block<P: TriblePattern>(
 }
 
 // ---------------------------------------------------------------------------
-// Prefix resolution via `value_range` (`GenId::encode` bounds)
+// Prefix resolution via `HostFacts::domain_in_range` (`GenId::encode` bounds)
 // ---------------------------------------------------------------------------
 
 fn normalize_prefix(prefix: &str) -> Result<String, String> {
@@ -1126,8 +1128,8 @@ fn resolve_in(facts: &HostFacts<'_>, prefix: &str) -> Result<Named, String> {
             .ok_or_else(|| format!("no Archive source projection or block matches {prefix}"));
     }
     let (min, max) = prefix_range(&prefix);
-    let min_val = Inline::<GenId>::new(GenId::encode(min));
-    let max_val = Inline::<GenId>::new(GenId::encode(max));
+    let min_val = GenId::encode(min);
+    let max_val = GenId::encode(max);
     let projections: BTreeSet<Id> = find!(
         projection: Id,
         and!(

@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use erlkonig_guest::Host;
 use triblespace::core::id::{Id, RawId};
+use triblespace::core::inline::encodings::UnknownInline;
+use triblespace::core::inline::Encodes;
 use triblespace::core::metadata;
-use triblespace::core::query::TriblePattern;
-use triblespace::macros::{and, entity, find, id_hex, pattern};
+use triblespace::macros::{entity, find, id_hex, pattern};
 use triblespace::prelude::inlineencodings::GenId;
-use triblespace::prelude::{ExclusiveId, Inline, TribleSet};
+use triblespace::prelude::{and, ExclusiveId, Inline, TribleSet};
 
 const OP_PATTERN_ESTIMATE: u32 = 1;
 const OP_PATTERN_PROPOSE: u32 = 2;
@@ -80,13 +81,13 @@ unsafe extern "C" fn dispatch(
                 for t in host.facts.iter() {
                     match slot {
                         0 => {
-                            vals.insert(GenId::encode(t.e().into()));
+                            vals.insert(GenId::encode(t.e()).raw);
                         }
                         1 => {
-                            vals.insert(GenId::encode(t.a().into()));
+                            vals.insert(GenId::encode(t.a()).raw);
                         }
                         _ => {
-                            vals.insert(t.v_raw());
+                            vals.insert(t.v::<UnknownInline>().raw);
                         }
                     }
                 }
@@ -107,9 +108,9 @@ unsafe extern "C" fn dispatch(
                 let v = (req[off + 66] != 0).then(|| -> [u8; 32] { req[off + 67..off + 99].try_into().unwrap() });
                 off += 99;
                 let matched = host.facts.iter().any(|t| {
-                    e.is_none_or(|want| GenId::encode(t.e().into()) == want)
-                        && a.is_none_or(|want| GenId::encode(t.a().into()) == want)
-                        && v.is_none_or(|want| t.v_raw() == want)
+                    e.is_none_or(|want| GenId::encode(t.e()).raw == want)
+                        && a.is_none_or(|want| GenId::encode(t.a()).raw == want)
+                        && v.is_none_or(|want| t.v::<UnknownInline>().raw == want)
                 });
                 resp.push(u8::from(matched));
             }
@@ -120,9 +121,9 @@ unsafe extern "C" fn dispatch(
             let a = (req[49] != 0).then(|| -> [u8; 32] { req[50..82].try_into().unwrap() });
             let v = (req[82] != 0).then(|| -> [u8; 32] { req[83..115].try_into().unwrap() });
             let matched = host.facts.iter().any(|t| {
-                e.is_none_or(|want| GenId::encode(t.e().into()) == want)
-                    && a.is_none_or(|want| GenId::encode(t.a().into()) == want)
-                    && v.is_none_or(|want| t.v_raw() == want)
+                e.is_none_or(|want| GenId::encode(t.e()).raw == want)
+                    && a.is_none_or(|want| GenId::encode(t.a()).raw == want)
+                    && v.is_none_or(|want| t.v::<UnknownInline>().raw == want)
             });
             alloc_out(&[u8::from(matched)], out_ptr, out_len)
         }
@@ -134,9 +135,9 @@ unsafe extern "C" fn dispatch(
             if min <= max {
                 for t in host.facts.iter() {
                     for raw in [
-                        GenId::encode(t.e().into()),
-                        GenId::encode(t.a().into()),
-                        t.v_raw(),
+                        GenId::encode(t.e()).raw,
+                        GenId::encode(t.a()).raw,
+                        t.v::<UnknownInline>().raw,
                     ] {
                         if raw >= min && raw <= max {
                             vals.insert(raw);
@@ -164,15 +165,22 @@ fn prefix_bounds(prefix: &str) -> (Inline<GenId>, Inline<GenId>) {
     };
     let min = pad(format!("{prefix:0<32}"));
     let max = pad(format!("{prefix:F<32}"));
-    (Inline::new(GenId::encode(min)), Inline::new(GenId::encode(max)))
+    (GenId::encode(min), GenId::encode(max))
 }
 
 #[test]
 fn domain_in_range_proposes_only_bounded_candidates_across_abi() {
     let mut facts = TribleSet::new();
-    let target_odd = id_hex!("A5F123456789ABCDEF0123456789ABCD");
+    // Odd-length prefix "A5F" endpoints (lower padded with 0, upper padded with F),
+    // plus a third ID matching "A5F" only in V (as metadata::tag value).
+    let target_lo = id_hex!("A5F00000000000000000000000000000");
+    let target_hi = id_hex!("A5FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+    let target_v_only = id_hex!("A5F77777777777777777777777777777");
+    let v_holder = id_hex!("66000000000000000000000000000001");
     let target_zero = id_hex!("0000123456789ABCDEF0123456789ABC");
-    facts += entity! { ExclusiveId::force_ref(&target_odd) @ metadata::tag: &KIND_ITEM };
+    facts += entity! { ExclusiveId::force_ref(&target_lo) @ metadata::tag: &KIND_ITEM };
+    facts += entity! { ExclusiveId::force_ref(&target_hi) @ metadata::tag: &KIND_ITEM };
+    facts += entity! { ExclusiveId::force_ref(&v_holder) @ metadata::tag: &target_v_only };
     facts += entity! { ExclusiveId::force_ref(&target_zero) @ metadata::tag: &KIND_ITEM };
     // Seed 120 unrelated IDs outside both prefixes (`55..` range).
     for i in 1u16..=120 {
@@ -192,9 +200,10 @@ fn domain_in_range_proposes_only_bounded_candidates_across_abi() {
     let host = unsafe { Host::new(dispatch, free_buf, (&state as *const CountingHost) as *mut c_void) };
     let hf = host.facts(role);
 
-    // 1. Odd-nibble prefix ("A5F1") finds only `target_odd` without ever calling OP_PATTERN_PROPOSE!
-    let (min_odd, max_odd) = prefix_bounds("A5F1");
-    let got_odd: Vec<Id> = find!(
+    // 1. Odd-nibble prefix ("A5F") proposes all 3 domain values (lo, hi, v_only)
+    // once without ever calling OP_PATTERN_PROPOSE, and pattern confirms only lo + hi.
+    let (min_odd, max_odd) = prefix_bounds("A5F");
+    let got_odd: BTreeSet<Id> = find!(
         id: Id,
         and!(
             pattern!(&hf, [{ ?id @ metadata::tag: &KIND_ITEM }]),
@@ -202,13 +211,13 @@ fn domain_in_range_proposes_only_bounded_candidates_across_abi() {
         )
     )
     .collect();
-    assert_eq!(got_odd, vec![target_odd]);
+    assert_eq!(got_odd, BTreeSet::from([target_lo, target_hi]));
     assert_eq!(
         state.pattern_propose_calls.load(Ordering::SeqCst),
         0,
         "OP_PATTERN_PROPOSE must not fire when domain_in_range proposes"
     );
-    assert_eq!(state.domain_range_values.load(Ordering::SeqCst), 1);
+    assert_eq!(state.domain_range_values.load(Ordering::SeqCst), 3);
 
     // 2. Zero lower-bound prefix ("0000") finds only `target_zero` with 1 candidate across ABI!
     let (min_zero, max_zero) = prefix_bounds("0000");
@@ -222,7 +231,7 @@ fn domain_in_range_proposes_only_bounded_candidates_across_abi() {
     .collect();
     assert_eq!(got_zero, vec![target_zero]);
     assert_eq!(state.pattern_propose_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(state.domain_range_values.load(Ordering::SeqCst), 2);
+    assert_eq!(state.domain_range_values.load(Ordering::SeqCst), 4);
 
     // 3. Inverted range (min > max) returns empty with 0 proposals.
     let got_empty: Vec<Id> = find!(

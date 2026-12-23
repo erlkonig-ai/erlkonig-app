@@ -388,8 +388,41 @@ fn archive_show_parity_projections_blocks_prefixes_resolutions_exif_and_library(
     };
     fx.commit(frag);
 
+    // 2b. Odd-length prefix boundary check (Pisib 17bbb379):
+    // projection at padded lower endpoint `B3E000...000`, block at upper endpoint
+    // `B3EFFF...FFF`, and a third matching ID `B3E555...555` appearing only in V.
+    // `show` must prefer the projection over the block, ignore the V-only ID,
+    // and match the upper-endpoint block when addressed directly by its own prefix!
+    let proj_lo = id_hex!("B3E00000000000000000000000000000");
+    let block_hi = id_hex!("B3EFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+    let v_only_mid = id_hex!("B3E55555555555555555555555555555");
+    {
+        let mut bf = Fragment::empty();
+        let hi_txt = bf.put::<UTF8String, _>("Upper endpoint block text".to_owned());
+        let hi_fact = entity! { _ @
+            archive_schema::content_fact::modality: archive_schema::content_fact::modality::TEXT,
+            archive_schema::content_fact::direction: archive_schema::content_fact::direction::IN,
+            archive_schema::content_fact::payload: hi_txt,
+        };
+        let hi_fact_id = hi_fact.root().unwrap();
+        bf += hi_fact;
+        bf += entity! { ExclusiveId::force_ref(&block_hi) @
+            archive_schema::block::timestamp: utc_point(2026, 12, 22, 15, 0, 0),
+            archive_schema::block::holds: hi_fact_id,
+        };
+        bf += entity! { ExclusiveId::force_ref(&proj_lo) @
+            metadata::tag: &archive_schema::source_projection::KIND,
+            archive_schema::source_projection::source_namespace: v_only_mid,
+            archive_schema::source_projection::projects_to: block_hi,
+        };
+        fx.commit(bf);
+    }
+
     // Verify exact byte-for-byte parity across odd-nibble prefix, zero-lower-bound prefix,
-    // exact 32-hex IDs, library file, and ambiguous prefix (`5555`).
+    // lower/upper odd-prefix endpoints + V-only ID, exact 32-hex IDs, library file, and ambiguous prefix.
+    fx.assert_parity("archive_show", SYM_SHOW, &json!({"id": "b3e"}));
+    fx.assert_parity("archive_show", SYM_SHOW, &json!({"id": "b3ef"}));
+    fx.assert_parity("archive_show", SYM_SHOW, &json!({"id": "b3e5"}));
     fx.assert_parity("archive_show", SYM_SHOW, &json!({"id": "a5f"}));
     fx.assert_parity("archive_show", SYM_SHOW, &json!({"id": format!("{proj_odd:x}")}));
     fx.assert_parity("archive_show", SYM_SHOW, &json!({"id": "0000111"}));
