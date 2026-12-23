@@ -15,3 +15,54 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/posture/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/posture/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/posture/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/posture.rs"
+repo = "faculties"
+source_path = "src/schemas/posture.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/decide.rs"
+repo = "faculties"
+source_path = "src/schemas/decide.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "posture_list"
+entry_symbol = "erlkonig_posture_list"
+required_roles = ["posture-scan", "decide"]
+
+[[package.metadata.erlkonig.tools]]
+name = "posture_coverage"
+entry_symbol = "erlkonig_posture_coverage"
+required_roles = ["posture-scan"]
+
+[[package.metadata.erlkonig.tools]]
+name = "posture_scans"
+entry_symbol = "erlkonig_posture_scans"
+required_roles = ["posture-scan"]
+
+[[package.metadata.erlkonig.tools]]
+name = "posture_vocab_list"
+entry_symbol = "erlkonig_posture_vocab_list"
+required_roles = ["posture-policy"]
+
+[[package.metadata.erlkonig.tools]]
+name = "posture_vocab_add"
+entry_symbol = "erlkonig_posture_vocab_add"
+required_roles = ["posture-policy"]
+write_roles = ["posture-policy"]
+
+[[package.metadata.erlkonig.tools]]
+name = "posture_vocab_release"
+entry_symbol = "erlkonig_posture_vocab_release"
+required_roles = ["posture-policy"]
+write_roles = ["posture-policy"]

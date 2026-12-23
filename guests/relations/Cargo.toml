@@ -15,3 +15,168 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/relations/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/relations/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/relations/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/relations/src/time.rs"
+repo = "erlkonig-app"
+source_path = "guests/relations/src/time.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/relations.rs"
+repo = "faculties"
+source_path = "src/schemas/relations.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_add"
+entry_symbol = "erlkonig_relations_add"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_set"
+entry_symbol = "erlkonig_relations_set"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_reconcile"
+entry_symbol = "erlkonig_relations_reconcile"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_list"
+entry_symbol = "erlkonig_relations_list"
+required_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_show"
+entry_symbol = "erlkonig_relations_show"
+required_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_retire"
+entry_symbol = "erlkonig_relations_retire"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_unretire"
+entry_symbol = "erlkonig_relations_unretire"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_group_create"
+entry_symbol = "erlkonig_relations_group_create"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_group_add"
+entry_symbol = "erlkonig_relations_group_add"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_group_remove"
+entry_symbol = "erlkonig_relations_group_remove"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_group_rename"
+entry_symbol = "erlkonig_relations_group_rename"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_group_colony"
+entry_symbol = "erlkonig_relations_group_colony"
+required_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_group_reconcile"
+entry_symbol = "erlkonig_relations_group_reconcile"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_group_list"
+entry_symbol = "erlkonig_relations_group_list"
+required_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_group_show"
+entry_symbol = "erlkonig_relations_group_show"
+required_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_identity_resolve"
+entry_symbol = "erlkonig_relations_identity_resolve"
+required_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_identity_list"
+entry_symbol = "erlkonig_relations_identity_list"
+required_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_org_add"
+entry_symbol = "erlkonig_relations_org_add"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_org_set"
+entry_symbol = "erlkonig_relations_org_set"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_org_list"
+entry_symbol = "erlkonig_relations_org_list"
+required_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_org_show"
+entry_symbol = "erlkonig_relations_org_show"
+required_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_org_retire"
+entry_symbol = "erlkonig_relations_org_retire"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_org_unretire"
+entry_symbol = "erlkonig_relations_org_unretire"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_tie_add"
+entry_symbol = "erlkonig_relations_tie_add"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_tie_end"
+entry_symbol = "erlkonig_relations_tie_end"
+required_roles = ["relations"]
+write_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "relations_ties"
+entry_symbol = "erlkonig_relations_ties"
+required_roles = ["relations"]

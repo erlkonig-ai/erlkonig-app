@@ -15,3 +15,47 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/code/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/code/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/code/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/code.rs"
+repo = "faculties"
+source_path = "src/schemas/code.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "code_find"
+entry_symbol = "erlkonig_code_find"
+required_roles = ["code"]
+
+[[package.metadata.erlkonig.tools]]
+name = "code_uses"
+entry_symbol = "erlkonig_code_uses"
+required_roles = ["code"]
+
+[[package.metadata.erlkonig.tools]]
+name = "code_show"
+entry_symbol = "erlkonig_code_show"
+required_roles = ["code"]
+
+[[package.metadata.erlkonig.tools]]
+name = "code_dup"
+entry_symbol = "erlkonig_code_dup"
+required_roles = ["code"]
+
+[[package.metadata.erlkonig.tools]]
+name = "code_stats"
+entry_symbol = "erlkonig_code_stats"
+required_roles = ["code"]
+
+[[package.metadata.erlkonig.tools]]
+name = "code_structure"
+entry_symbol = "erlkonig_code_structure"
+required_roles = ["code"]

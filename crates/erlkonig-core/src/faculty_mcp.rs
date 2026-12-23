@@ -540,6 +540,22 @@ fn maximal_selection_heads_for_tool(storage: &Storage, tool_name: &str) -> Resul
     })
 }
 
+pub(crate) fn read_code_unit_source_by_parts(
+    storage: &Storage,
+    repo: &str,
+    revision: &str,
+    path: &str,
+) -> Result<String> {
+    read_code_unit_source(
+        storage,
+        &CodeSourceRef {
+            repo: repo.to_owned(),
+            revision: revision.to_owned(),
+            path: path.to_owned(),
+        },
+    )
+}
+
 fn read_code_unit_source(storage: &Storage, code_ref: &CodeSourceRef) -> Result<String> {
     use faculties::schemas::code::{
         DEFAULT_SCOPE_ID as CODE_SCOPE, KIND_SCAN, KIND_UNIT, attrs as code_attrs,

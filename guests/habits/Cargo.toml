@@ -15,3 +15,57 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/habits/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/habits/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/habits/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/habit.rs"
+repo = "faculties"
+source_path = "src/schemas/habit.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/relations.rs"
+repo = "faculties"
+source_path = "src/schemas/relations.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "habit_add"
+entry_symbol = "erlkonig_habit_add"
+required_roles = ["habit"]
+optional_roles = ["relations", "files"]
+write_roles = ["habit"]
+
+[[package.metadata.erlkonig.tools]]
+name = "habit_show"
+entry_symbol = "erlkonig_habit_show"
+required_roles = ["habit"]
+
+[[package.metadata.erlkonig.tools]]
+name = "habit_done"
+entry_symbol = "erlkonig_habit_done"
+required_roles = ["habit"]
+write_roles = ["habit"]
+
+[[package.metadata.erlkonig.tools]]
+name = "habit_pause"
+entry_symbol = "erlkonig_habit_pause"
+required_roles = ["habit"]
+write_roles = ["habit"]
+
+[[package.metadata.erlkonig.tools]]
+name = "habit_resume"
+entry_symbol = "erlkonig_habit_resume"
+required_roles = ["habit"]
+write_roles = ["habit"]
+
+[[package.metadata.erlkonig.tools]]
+name = "habit_check"
+entry_symbol = "erlkonig_habit_check"
+required_roles = ["habit"]

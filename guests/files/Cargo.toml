@@ -15,3 +15,53 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/files/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/files/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/files/src/lib.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "files_list"
+entry_symbol = "erlkonig_files_list"
+required_roles = ["files"]
+
+[[package.metadata.erlkonig.tools]]
+name = "files_show"
+entry_symbol = "erlkonig_files_show"
+required_roles = ["files"]
+
+[[package.metadata.erlkonig.tools]]
+name = "files_tag"
+entry_symbol = "erlkonig_files_tag"
+required_roles = ["files"]
+write_roles = ["files"]
+
+[[package.metadata.erlkonig.tools]]
+name = "files_search"
+entry_symbol = "erlkonig_files_search"
+required_roles = ["files"]
+
+[[package.metadata.erlkonig.tools]]
+name = "files_imports"
+entry_symbol = "erlkonig_files_imports"
+required_roles = ["files"]
+
+[[package.metadata.erlkonig.tools]]
+name = "files_tree"
+entry_symbol = "erlkonig_files_tree"
+required_roles = ["files"]
+
+[[package.metadata.erlkonig.tools]]
+name = "files_resolve"
+entry_symbol = "erlkonig_files_resolve"
+required_roles = ["files"]
+
+[[package.metadata.erlkonig.tools]]
+name = "files_diff"
+entry_symbol = "erlkonig_files_diff"
+required_roles = ["files"]

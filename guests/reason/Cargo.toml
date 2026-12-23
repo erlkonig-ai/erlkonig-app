@@ -14,3 +14,28 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/reason/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/reason/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/reason/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/cognition.rs"
+repo = "faculties"
+source_path = "src/schemas/cognition.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/reason.rs"
+repo = "faculties"
+source_path = "src/schemas/reason.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "reason_record"
+entry_symbol = "erlkonig_reason_record"
+required_roles = ["cognition"]
+write_roles = ["cognition"]

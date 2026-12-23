@@ -14,3 +14,40 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/message/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/message/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/message/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/message.rs"
+repo = "faculties"
+source_path = "src/schemas/message.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "message_send"
+entry_symbol = "erlkonig_message_send"
+required_roles = ["message", "relations"]
+write_roles = ["message"]
+
+[[package.metadata.erlkonig.tools]]
+name = "message_list"
+entry_symbol = "erlkonig_message_list"
+required_roles = ["message", "relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "message_ack"
+entry_symbol = "erlkonig_message_ack"
+required_roles = ["message", "relations"]
+write_roles = ["message"]
+
+[[package.metadata.erlkonig.tools]]
+name = "message_ack_all"
+entry_symbol = "erlkonig_message_ack_all"
+required_roles = ["message", "relations"]
+write_roles = ["message"]

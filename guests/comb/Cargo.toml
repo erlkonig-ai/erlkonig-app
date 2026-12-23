@@ -15,3 +15,48 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/comb/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/comb/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/comb/src/lib.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_consolidate_start"
+entry_symbol = "erlkonig_memory_consolidate_start"
+required_roles = ["memory-comb"]
+write_roles = ["memory-comb"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_consolidate_stop"
+entry_symbol = "erlkonig_memory_consolidate_stop"
+required_roles = ["memory-comb"]
+write_roles = ["memory-comb"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_replay_start"
+entry_symbol = "erlkonig_memory_replay_start"
+required_roles = ["memory-comb"]
+write_roles = ["memory-comb"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_replay_stop"
+entry_symbol = "erlkonig_memory_replay_stop"
+required_roles = ["memory-comb"]
+write_roles = ["memory-comb"]
+
+[[package.metadata.erlkonig.tools]]
+name = "archive_replay_start"
+entry_symbol = "erlkonig_archive_replay_start"
+required_roles = ["memory-comb"]
+write_roles = ["memory-comb"]
+
+[[package.metadata.erlkonig.tools]]
+name = "archive_replay_stop"
+entry_symbol = "erlkonig_archive_replay_stop"
+required_roles = ["memory-comb"]
+write_roles = ["memory-comb"]

@@ -15,3 +15,54 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/discord/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/discord/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/discord/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/discord.rs"
+repo = "faculties"
+source_path = "src/schemas/discord.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/blockdag.rs"
+repo = "faculties"
+source_path = "src/schemas/blockdag.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/relations.rs"
+repo = "faculties"
+source_path = "src/schemas/relations.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "discord_auth_status"
+entry_symbol = "erlkonig_discord_auth_status"
+required_roles = ["discord"]
+
+[[package.metadata.erlkonig.tools]]
+name = "discord_read"
+entry_symbol = "erlkonig_discord_read"
+required_roles = ["discord"]
+
+[[package.metadata.erlkonig.tools]]
+name = "discord_say"
+entry_symbol = "erlkonig_discord_say"
+required_roles = ["discord"]
+write_roles = ["discord"]
+
+[[package.metadata.erlkonig.tools]]
+name = "discord_exclusive_status"
+entry_symbol = "erlkonig_discord_exclusive_status"
+required_roles = ["discord", "relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "discord_exclusive_end"
+entry_symbol = "erlkonig_discord_exclusive_end"
+required_roles = ["discord", "relations"]
+write_roles = ["discord"]

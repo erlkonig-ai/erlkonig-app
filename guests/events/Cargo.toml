@@ -15,3 +15,46 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/events/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/events/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/events/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/planner.rs"
+repo = "faculties"
+source_path = "src/schemas/planner.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "events_add"
+entry_symbol = "erlkonig_events_add"
+required_roles = ["planner"]
+write_roles = ["planner"]
+
+[[package.metadata.erlkonig.tools]]
+name = "events_show"
+entry_symbol = "erlkonig_events_show"
+required_roles = ["planner"]
+
+[[package.metadata.erlkonig.tools]]
+name = "events_note"
+entry_symbol = "erlkonig_events_note"
+required_roles = ["planner"]
+write_roles = ["planner"]
+
+[[package.metadata.erlkonig.tools]]
+name = "events_cancel"
+entry_symbol = "erlkonig_events_cancel"
+required_roles = ["planner"]
+write_roles = ["planner"]
+
+[[package.metadata.erlkonig.tools]]
+name = "events_resolve"
+entry_symbol = "erlkonig_events_resolve"
+required_roles = ["planner"]
+write_roles = ["planner"]

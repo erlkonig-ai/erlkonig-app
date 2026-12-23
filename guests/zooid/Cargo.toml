@@ -15,3 +15,54 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/zooid/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/zooid/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/zooid/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/spawn.rs"
+repo = "faculties"
+source_path = "src/schemas/spawn.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/relations.rs"
+repo = "faculties"
+source_path = "src/schemas/relations.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/blockdag.rs"
+repo = "faculties"
+source_path = "src/schemas/blockdag.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/quota.rs"
+repo = "faculties"
+source_path = "src/schemas/quota.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "zooid_list"
+entry_symbol = "erlkonig_zooid_list"
+required_roles = ["spawn"]
+
+[[package.metadata.erlkonig.tools]]
+name = "zooid_show"
+entry_symbol = "erlkonig_zooid_show"
+required_roles = ["spawn"]
+
+[[package.metadata.erlkonig.tools]]
+name = "zooid_brief"
+entry_symbol = "erlkonig_zooid_brief"
+required_roles = ["spawn", "relations"]
+write_roles = ["spawn"]
+
+[[package.metadata.erlkonig.tools]]
+name = "zooid_despawn"
+entry_symbol = "erlkonig_zooid_despawn"
+required_roles = ["spawn", "relations"]
+write_roles = ["spawn"]

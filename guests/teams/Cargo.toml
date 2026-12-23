@@ -15,3 +15,38 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/teams/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/teams/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/teams/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/teams.rs"
+repo = "faculties"
+source_path = "src/schemas/teams.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "teams_attachments_list"
+entry_symbol = "erlkonig_teams_attachments_list"
+required_roles = ["teams"]
+
+[[package.metadata.erlkonig.tools]]
+name = "teams_context_show"
+entry_symbol = "erlkonig_teams_context_show"
+required_roles = ["teams"]
+
+[[package.metadata.erlkonig.tools]]
+name = "teams_context_set"
+entry_symbol = "erlkonig_teams_context_set"
+required_roles = ["teams"]
+write_roles = ["teams"]
+
+[[package.metadata.erlkonig.tools]]
+name = "teams_auth_status"
+entry_symbol = "erlkonig_teams_auth_status"
+required_roles = ["teams"]

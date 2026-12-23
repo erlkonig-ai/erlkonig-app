@@ -14,3 +14,83 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/goals/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/goals/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/goals/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/compass.rs"
+repo = "faculties"
+source_path = "src/schemas/compass.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/goals/read.rs"
+repo = "faculties"
+source_path = "src/goals/read.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "goals_list"
+entry_symbol = "erlkonig_goals_list"
+required_roles = ["compass"]
+
+[[package.metadata.erlkonig.tools]]
+name = "goals_resolve"
+entry_symbol = "erlkonig_goals_resolve"
+required_roles = ["compass"]
+
+[[package.metadata.erlkonig.tools]]
+name = "goals_priorities"
+entry_symbol = "erlkonig_goals_priorities"
+required_roles = ["compass"]
+
+[[package.metadata.erlkonig.tools]]
+name = "goals_show"
+entry_symbol = "erlkonig_goals_show"
+required_roles = ["compass"]
+
+[[package.metadata.erlkonig.tools]]
+name = "goals_add"
+entry_symbol = "erlkonig_goals_add"
+required_roles = ["compass"]
+optional_roles = ["relations"]
+write_roles = ["compass"]
+
+[[package.metadata.erlkonig.tools]]
+name = "goals_move"
+entry_symbol = "erlkonig_goals_move"
+required_roles = ["compass"]
+optional_roles = ["relations"]
+write_roles = ["compass"]
+
+[[package.metadata.erlkonig.tools]]
+name = "goals_tag"
+entry_symbol = "erlkonig_goals_tag"
+required_roles = ["compass"]
+write_roles = ["compass"]
+
+[[package.metadata.erlkonig.tools]]
+name = "goals_note"
+entry_symbol = "erlkonig_goals_note"
+required_roles = ["compass"]
+optional_roles = ["relations"]
+write_roles = ["compass"]
+
+[[package.metadata.erlkonig.tools]]
+name = "goals_prioritize"
+entry_symbol = "erlkonig_goals_prioritize"
+required_roles = ["compass"]
+optional_roles = ["relations"]
+write_roles = ["compass"]
+
+[[package.metadata.erlkonig.tools]]
+name = "goals_deprioritize"
+entry_symbol = "erlkonig_goals_deprioritize"
+required_roles = ["compass"]
+optional_roles = ["relations"]
+write_roles = ["compass"]

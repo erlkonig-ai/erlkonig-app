@@ -15,3 +15,53 @@ anybytes.workspace = true
 anyhow.workspace = true
 erlkonig-guest = { path = "../erlkonig-guest" }
 triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/mail/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/mail/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/mail/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/mail.rs"
+repo = "faculties"
+source_path = "src/schemas/mail.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/relations.rs"
+repo = "faculties"
+source_path = "src/schemas/relations.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "mail_account_list"
+entry_symbol = "erlkonig_mail_account_list"
+required_roles = ["mail"]
+
+[[package.metadata.erlkonig.tools]]
+name = "mail_outbox"
+entry_symbol = "erlkonig_mail_outbox"
+required_roles = ["mail"]
+
+[[package.metadata.erlkonig.tools]]
+name = "mail_list"
+entry_symbol = "erlkonig_mail_list"
+required_roles = ["mail", "relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "mail_read"
+entry_symbol = "erlkonig_mail_read"
+required_roles = ["mail", "relations"]
+write_roles = ["mail"]
+
+[[package.metadata.erlkonig.tools]]
+name = "mail_show"
+entry_symbol = "erlkonig_mail_show"
+required_roles = ["mail"]
+
+[[package.metadata.erlkonig.tools]]
+name = "mail_attachments"
+entry_symbol = "erlkonig_mail_attachments"
+required_roles = ["mail", "files"]
