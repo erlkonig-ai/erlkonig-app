@@ -49,13 +49,17 @@ use triblespace::prelude::{
 /// so `blockdag.rs` and `archive_v3.rs` compiled via `#[path]` resolve
 /// cleanly without pulling `triblespace_search`.
 mod schemas {
-    pub use crate::archive_schema as blockdag;
+    #[allow(dead_code, unused_imports)]
+    #[path = "../../../../faculties/src/schemas/blockdag.rs"]
+    pub mod blockdag;
 
     pub mod archive {
         pub mod archive {
             use triblespace::prelude::inlineencodings::GenId;
             use triblespace::prelude::*;
             attributes! {
+                // Legacy Archive author pin matching `faculties/src/schemas/archive.rs`
+                // so `blockdag.rs` compiles unmodified via `#[path]`.
                 "838CC157FFDD37C6AC7CC5A472E43ADB" unsafe as pub author: GenId;
             }
         }
@@ -68,9 +72,7 @@ mod schemas {
     }
 }
 
-#[allow(dead_code, unused_imports)]
-#[path = "../../../../faculties/src/schemas/blockdag.rs"]
-mod archive_schema;
+use schemas::blockdag as archive_schema;
 
 #[allow(dead_code, unused_imports)]
 #[path = "../../../../faculties/src/schemas/archive_v3.rs"]
