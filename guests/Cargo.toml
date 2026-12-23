@@ -3,7 +3,7 @@
 # from the thread that entered it.
 [workspace]
 resolver = "3"
-members = ["erlkonig-guest", "goals", "decisions", "message", "schema_catalog", "patience", "reason", "relations", "knowledge_health", "alarm", "quota", "profiles", "habits", "feed", "knowledge", "events", "files", "posture", "mail", "discord", "code", "teams", "linkedin", "rules_view", "voice", "memory", "diagnostics"]
+members = ["erlkonig-guest", "goals", "decisions", "message", "schema_catalog", "patience", "reason", "relations", "knowledge_health", "alarm", "quota", "profiles", "habits", "feed", "knowledge", "events", "files", "posture", "mail", "discord", "code", "teams", "linkedin", "rules_view", "voice", "memory", "diagnostics", "body"]
 
 [workspace.package]
 version = "0.1.2"

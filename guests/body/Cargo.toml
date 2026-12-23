@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-body-guest"
+description = "Pure-pile Body faculty tools (body_list, body_intent_get, body_intent_set) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
