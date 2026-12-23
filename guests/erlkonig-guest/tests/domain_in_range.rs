@@ -22,7 +22,7 @@ const OP_PATTERN_CONFIRM: u32 = 3;
 const OP_PATTERN_SATISFIED: u32 = 16;
 const OP_DOMAIN_IN_RANGE: u32 = 23;
 
-const KIND_ITEM: Id = id_hex!("A5F0123456789ABCDE0123456789ABCD");
+const KIND_ITEM: Id = id_hex!("77F0123456789ABCDE0123456789ABCD");
 
 struct CountingHost {
     facts: TribleSet,
