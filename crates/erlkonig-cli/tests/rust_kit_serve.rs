@@ -566,12 +566,14 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
     // Live guest dispatch witness: with `allowed_write_roles: []`, `goals_add`
     // must fail specifically with "undeclared write_role" and leave the board
     // untouched.
+    let withdrawal_args =
+        json!({"workspace": ws, "title": "Blocked read-only guest goal", "status": "todo"});
     let ro_add_reply = cli_call(
         &staged_bin,
         &data,
         &url,
         "goals_add",
-        &json!({"workspace": ws, "title": "Blocked read-only guest goal", "status": "todo"}),
+        &withdrawal_args,
     );
     assert_eq!(
         ro_add_reply["isError"],
@@ -600,6 +602,40 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
         board_after_ro_add.contains("Serve baseline goal")
             && !board_after_ro_add.contains("Blocked read-only guest goal"),
         "refused read-only goals_add must leave board unchanged:\n{board_after_ro_add}"
+    );
+
+    // Withdraw the override without changing the workspace or granting guest writes.
+    // The identical call must now reach the built-in and create the previously
+    // refused goal. Equal list output alone cannot distinguish the two paths.
+    call_text(&cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "faculty_select",
+        &json!({"workspace": ws, "tool": "goals_add", "active": false}),
+    ));
+    let builtin_add = call_text(&cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "goals_add",
+        &withdrawal_args,
+    ));
+    let builtin_goal = builtin_add
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("Added goal "))
+        .expect("built-in must accept the same write after guest withdrawal");
+    let builtin_readback = call_text(&cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "goals_show",
+        &json!({"workspace": ws, "id": builtin_goal}),
+    ));
+    assert!(
+        builtin_readback.contains("Blocked read-only guest goal"),
+        "withdrawal must restore a real built-in write: {builtin_readback}"
     );
 
     // Re-select the exact same `goals_add` revision with `compass` write authority,
@@ -667,7 +703,7 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
     );
 
     // Withdraw Rust `goals_list`, verify selection state drops it while keeping
-    // consent intact, and compare byte-for-byte against built-in `goals_list`.
+    // collection trust intact, and compare byte-for-byte against built-in `goals_list`.
     call_text(&cli_call(
         &staged_bin,
         &data,
