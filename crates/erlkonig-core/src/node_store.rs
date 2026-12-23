@@ -976,10 +976,6 @@ impl NodeStore {
         target: Option<CollectionHandle>,
         apply: bool,
     ) -> Result<WorkspaceConsolidationReport> {
-        use triblespace::core::capability::policy;
-        use triblespace::core::collection::migration::{self, Scope};
-        use triblespace::core::collection::records;
-
         if self.config_changed(expected)? {
             bail!("node configuration changed since inspection; call config_inspect before consolidating");
         }
@@ -1054,6 +1050,40 @@ impl NodeStore {
             );
         }
 
+        let mut report = self.carry_workspace_sources(
+            expected, &workspace, eligible_roles, kept_separate_roles, target, apply,
+        )?;
+        if apply {
+            let root = report.target.context("applied carry has no destination")?;
+            let mut updated = workspace;
+            for &(role, _) in &report.eligible_roles {
+                updated.routes.insert(role, root);
+            }
+            report.workspace_after = Some(self.publish_workspace(expected, &updated, Default::default())
+                .with_context(|| format!(
+                    "publish consolidated workspace revision ({} carried commit(s) were already appended to target blake3:{}; reinspect before retrying)",
+                    report.carried_net_new, hex::encode(root.raw)
+                ))?);
+        }
+        Ok(report)
+    }
+
+    /// Carry from a previously selected source set. Keep publication separate:
+    /// the last pass after switching writers still needs the old sources.
+    pub(crate) fn carry_workspace_sources(
+        &mut self,
+        expected: &ConfigView,
+        workspace: &Workspace,
+        eligible_roles: Vec<(Id, CollectionHandle)>,
+        kept_separate_roles: Vec<(Id, CollectionHandle)>,
+        target: Option<CollectionHandle>,
+        apply: bool,
+    ) -> Result<WorkspaceConsolidationReport> {
+        use triblespace::core::capability::policy;
+        use triblespace::core::collection::migration::{self, Scope};
+        use triblespace::core::collection::records;
+
+        let revision = workspace.id;
         let distinct_sources: Vec<CollectionHandle> = eligible_roles
             .iter()
             .map(|(_, root)| *root)
@@ -1298,6 +1328,14 @@ impl NodeStore {
                 anyhow::anyhow!("post-carry legacy survey failed ({pre_publish_note}): {error:?}")
             })?,
         };
+        // A newly arrived claim can still be waiting for its evidence. Such
+        // a claim would be invisible in the admitted-pair difference alone.
+        if post_survey.source_unavailable() != 0
+            || !post_survey.source_undecided().is_empty()
+            || post_survey.sources().iter().any(|source| !source.policy_readable())
+        {
+            bail!("source evidence incomplete after carry ({pre_publish_note})");
+        }
         let missing_after = post_survey.missing(Scope::Admitted).len();
         let outstanding_after = post_survey.outstanding(Scope::Admitted).len();
         if missing_after != 0 || outstanding_after != 0 {
@@ -1432,24 +1470,10 @@ impl NodeStore {
                 .with_context(|| format!("flush consolidated attached views ({pre_publish_note})"))?;
         }
 
-        // Preserve exact role-ID set (including erp, faculty, custom opaque roles)
-        // and keep protected roles on their original handles.
-        let mut updated = workspace.clone();
-        for &(role, _) in &eligible_roles {
-            updated.routes.insert(role, final_target);
-        }
-        let new_revision = self
-            .publish_workspace(expected, &updated, Default::default())
-            .with_context(|| {
-                format!(
-                    "publish consolidated workspace revision ({carried_prefix}; reinspect before retrying)"
-                )
-            })?;
-
         Ok(WorkspaceConsolidationReport {
             applied: true,
             workspace_before: revision,
-            workspace_after: Some(new_revision),
+            workspace_after: None,
             target: Some(final_target),
             target_mode: if target.is_some() { "existing" } else { "new" },
             eligible_roles,

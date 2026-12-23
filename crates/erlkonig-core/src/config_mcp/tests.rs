@@ -4770,11 +4770,7 @@ fn workspace_history_keeps_direct_destinations_separate_from_current_selection()
 
 #[test]
 fn direct_workspace_selection_keeps_a_mention_in_one_of_two_same_label_collections() {
-    use faculties::goals::mcp::Goals;
-    use faculties::relations::mcp::Relations;
-    use faculties::schemas::{compass, relations, workspace::PROJECT_DESTINATION};
-    use faculties::storage::Storage;
-    use faculties::workspace::project_destination;
+    use faculties::schemas::{compass, workspace::PROJECT_DESTINATION};
     use triblespace::core::collection::CollectionSnapshotExt;
 
     let f = Fixture::new();
@@ -4797,26 +4793,16 @@ fn direct_workspace_selection_keeps_a_mention_in_one_of_two_same_label_collectio
     let (a, first) = make("one");
     let (b, second) = make("two");
     assert_ne!(first.handle(), second.handle());
-    let facts = f.config.node.lock().unwrap().as_mut().unwrap().config().unwrap().facts().unwrap();
-    // Adapt only the two calls under test to their current native role interface.
-    // No roles are published on either workspace.
-    let open = |id| {
-        let root = project_destination(&facts, id).unwrap().unwrap();
-        Storage::new(f.config.binding.pile.clone(), Some(f.config.binding.storage_key().unwrap()))
-            .with_collections(BTreeMap::from([
-                (compass::DEFAULT_SCOPE_ID, root),
-                (relations::DEFAULT_SCOPE_ID, root),
-            ]))
-    };
-    let one = open(a);
-    let two = open(b);
-    let added = call(&Relations::with_storage(one.clone()), "relations_add", json!({"label":"Juniper"})).unwrap();
+    let a = format!("{a:X}");
+    let b = format!("{b:X}");
+    assert!(call(&f.dispatch, "list_workspaces", json!({"selector":"Workshop"})).is_err());
+    let added = call(&f.dispatch, "relations_add", json!({"workspace":a,"label":"Juniper"})).unwrap();
     let person = Id::from_hex(added.lines().find_map(|s| s.strip_prefix("person: ")).unwrap()).unwrap();
-    let added = call(&Goals::with_storage(one.clone()), "goals_add", json!({"title":"Read with @Juniper"})).unwrap();
+    let added = call(&f.dispatch, "goals_add", json!({"workspace":a,"title":"Read with @Juniper"})).unwrap();
     let goal = Id::from_hex(added.lines().find_map(|s| s.strip_prefix("Added goal ")).unwrap()).unwrap();
-    for (storage, expected) in [(one, true), (two, false)] {
-        let people = call(&Relations::with_storage(storage.clone()), "relations_list", json!({})).unwrap();
-        let goals = call(&Goals::with_storage(storage), "goals_list", json!({})).unwrap();
+    for (id, expected) in [(a, true), (b, false)] {
+        let people = call(&f.dispatch, "relations_list", json!({"workspace":id})).unwrap();
+        let goals = call(&f.dispatch, "goals_list", json!({"workspace":id})).unwrap();
         assert_eq!(people.contains("Juniper"), expected);
         assert_eq!(goals.contains("Read with @Juniper"), expected);
     }
@@ -4826,4 +4812,174 @@ fn direct_workspace_selection_keeps_a_mention_in_one_of_two_same_label_collectio
         let data: TribleSet = snapshot.collection(collection).unwrap().view().unwrap();
         assert_eq!(exists!(pattern!(&data, [{ goal @ compass::board::mention: person }])), expected);
     }
+}
+
+#[test]
+fn direct_workspace_adopts_its_own_history_then_catches_a_late_old_write() -> Result<()> {
+    use faculties::schemas::{blockdag, orient, swarm_health, workspace::PROJECT_DESTINATION};
+    use faculties::secrets::Secrets;
+    use faculties::storage::Storage;
+    use triblespace::core::collection::{Collection, CollectionSnapshotExt};
+
+    let dir = tempfile::tempdir()?;
+    let bootstrap = Bootstrap::new(dir.path());
+    let legacy = init::prepare(&bootstrap).unwrap();
+    crate::node_keys::switched_fixture(&bootstrap.key);
+    let binding = NodeBinding {
+        pile: bootstrap.pile.clone(),
+        key: bootstrap.key.clone(),
+        signer: legacy.verifying_key().to_bytes(),
+    };
+    let mut store = NodeStore::open_node(&binding.pile, &binding.key)?;
+    let mut original = Vec::new();
+    for label in ["private", "work", "work/management"] {
+        let view = store.config()?;
+        let id = store.create_workspace(&view, label)?;
+        original.push(store.config()?.workspace(id)?.unwrap());
+    }
+    let telemetry = crate::sync_telemetry::Destination {
+        root: store.metrics.handle(),
+        worker: "scratch".into(),
+    };
+    let view = store.config()?;
+    store.set_sync_telemetry(&view, Some(&telemetry))?;
+    let old_health = original[0].routes[&swarm_health::DEFAULT_SCOPE_ID];
+    let view = store.config()?;
+    store.set_health_destination(&view, Some(old_health))?;
+    let mut reporter = crate::swarm_health::Reporter::default();
+    reporter.publish(&mut store, None)?;
+    let node = Arc::new(Mutex::new(Some(store)));
+    let open = || {
+        let reader = node.clone();
+        WorkspaceDispatch::new(binding.clone(), move || reader.lock().unwrap().as_mut().unwrap().config())
+    };
+    let dispatch = open()?;
+    let storage = |ws: &Workspace| -> Result<Storage> {
+        Ok(Storage::new(binding.pile.clone(), Some(binding.storage_key()?))
+            .with_collections(ws.routes.clone()))
+    };
+    let read = |store: &mut NodeStore, root: CollectionHandle| -> Result<TribleSet> {
+        let snap = store.pile.snapshot()?;
+        let col = Collection::<blobencodings::SimpleArchive>::open(&snap, root)?;
+        Ok(snap.collection_acquiring(col)?.view()?)
+    };
+    let mut evidence = Vec::new();
+    for ws in &original {
+        let id = format!("{:X}", ws.id);
+        let note = format!("note for {}", ws.label);
+        let memory = call(&dispatch, "memory_create", json!({"workspace":id,"summary":note}))?;
+        let memory = memory.lines().find_map(|s| s.strip_prefix("id: ")).unwrap().to_string();
+        let secret = Secrets::with_storage(storage(ws)?);
+        secret.bind_encryption_key()?;
+        let key = secret.add(&format!("fixture {}", ws.label), ws.label.as_bytes())?;
+        let content = json!({"type":"user","sessionId":ws.label,"uuid":"first",
+            "timestamp":"2026-03-01T15:34:01Z","message":{"role":"user","content":note}});
+        call(&dispatch, "archive_import", json!({"workspace":id,"source":"claude-code",
+            "source_name":"scratch.jsonl","content":content.to_string()}))?;
+        let mut guard = node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let facts = read(store, ws.routes[&blockdag::DEFAULT_SCOPE_ID])?;
+        let projection = find!(p: Id, pattern!(&facts, [{ ?p @ metadata::tag: blockdag::source_projection::KIND }]))
+            .next().context("missing archive projection")?;
+        let receipt = genid().id;
+        let receipts = Collection::open(&store.pile.snapshot()?, ws.routes[&orient::RECEIPTS_SCOPE_ID])?;
+        store.writer.commit(&mut store.pile, receipts, entity! { metadata::tag: receipt })?;
+        store.pile.flush()?;
+        evidence.push((memory, key, projection, receipt));
+    }
+    let carry = |store: &mut NodeStore, ws: &Workspace, target| {
+        let view = store.config()?;
+        store.carry_workspace_sources(&view, ws, ws.routes.iter().map(|(&r,&h)| (r,h)).collect(),
+            vec![], target, true)
+    };
+    let mut destinations = Vec::new();
+    for ws in &original {
+        let mut guard = node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        let report = carry(store, ws, None)?;
+        assert_eq!(report.distinct_sources.len(), ws.routes.len());
+        assert_eq!((report.missing_after, report.outstanding_after), (Some(0), Some(0)));
+        let target = report.target.unwrap();
+        assert_ne!(target, telemetry.root);
+        assert!(!report.distinct_sources.contains(&telemetry.root));
+        let route = entity! { metadata::tag: PROJECT_DESTINATION, config::selects: target };
+        let mut edit = entity! { metadata::tag: attrs::WORKSPACE, config::anchor: ws.anchor,
+            metadata::name: ws.label.as_str(), attrs::enrolled: true,
+            metadata::supersedes: ws.id, attrs::workspace_route*: route };
+        let next = edit.root().unwrap();
+        let view = store.config()?;
+        if view.health_destination()? == Some(ws.routes[&swarm_health::DEFAULT_SCOPE_ID]) {
+            let previous = crate::node_store::reporting_revisions(&view.facts()?, attrs::HEALTH_REPORTING);
+            edit += entity! { config::anchor: attrs::HEALTH_REPORTING, config::selects: target,
+                metadata::supersedes*: previous };
+        }
+        store.writer.commit(&mut store.pile, store.config, edit)?;
+        store.pile.flush()?;
+        destinations.push((next, target));
+    }
+    assert_eq!(destinations.iter().map(|(_,root)| root).collect::<BTreeSet<_>>().len(), 3);
+    for ws in &original {
+        assert!(call(&dispatch, "goals_list", json!({"workspace":format!("{:X}",ws.id)})).is_err());
+    }
+    {
+        let mut guard = node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        assert_eq!(store.config()?.health_destination()?, Some(destinations[0].1));
+        let before = read(store, old_health)?;
+        let current = read(store, destinations[0].1)?;
+        reporter.publish(store, None)?;
+        assert_eq!(read(store, old_health)?, before);
+        assert!(read(store, destinations[0].1)?.len() > current.len());
+        assert_eq!(carry(store, &original[1], Some(destinations[1].1))?.carried_net_new, 0);
+    }
+    // A disconnected writer still has the old selection. The first empty
+    // local pass could not have proved this writer was finished.
+    let old = faculties::goals::mcp::Goals::with_storage(storage(&original[1])?);
+    call(&old, "goals_add", json!({"title":"late delivery"}))?;
+    let selected = format!("{:X}", destinations[1].0);
+    assert!(!call(&dispatch, "goals_list", json!({"workspace":selected}))?.contains("late delivery"));
+    {
+        let mut guard = node.lock().unwrap();
+        let store = guard.as_mut().unwrap();
+        assert!(carry(store, &original[1], Some(destinations[1].1))?.carried_net_new > 0);
+        assert_eq!(carry(store, &original[1], Some(destinations[1].1))?.carried_net_new, 0);
+    }
+    dispatch.close()?;
+    node.lock().unwrap().take().unwrap().close()?;
+    *node.lock().unwrap() = Some(NodeStore::open_node(&binding.pile, &binding.key)?);
+    let dispatch = open()?;
+    {
+        let view = node.lock().unwrap().as_mut().unwrap().config()?;
+        assert_eq!(view.sync_telemetry()?, Some(telemetry));
+        assert_eq!(view.health_destination()?, Some(destinations[0].1));
+    }
+    for (i, &(id, root)) in destinations.iter().enumerate() {
+        let hex_id = format!("{id:X}");
+        let board = call(&dispatch, "goals_list", json!({"workspace":hex_id}))?;
+        assert_eq!(board.contains("late delivery"), i == 1);
+        let credentials = call(&dispatch, "secrets_list", json!({"workspace":hex_id}))?;
+        let facts = read(node.lock().unwrap().as_mut().unwrap(), root)?;
+        let secrets = Secrets::with_storage(Storage::new(binding.pile.clone(), Some(binding.storage_key()?))
+            .with_collections(BTreeMap::from([(faculties::secrets::DEFAULT_SCOPE_ID,root)])));
+        for (j, (memory,key,projection,receipt)) in evidence.iter().enumerate() {
+            let expected = i == j;
+            assert_eq!(exists!(pattern!(&facts, [{ _?entry @ metadata::tag: *receipt }])), expected);
+            let note = format!("note for {}", original[j].label);
+            let recalled = call(&dispatch, "memory_raw", json!({"workspace":hex_id,"id":memory}));
+            let archived = call(&dispatch, "archive_show", json!({"workspace":hex_id,"id":format!("{projection:X}")}));
+            if expected {
+                assert_eq!(recalled?.trim_end(), note);
+                assert!(archived?.contains(&note));
+                assert!(credentials.contains(&format!("fixture {}", original[j].label)));
+                assert_eq!(&*secrets.get(*key)?, original[j].label.as_bytes());
+            } else {
+                assert!(recalled.is_err() || !recalled?.contains(&note));
+                assert!(archived.is_err() || !archived?.contains(&note));
+                assert!(secrets.get(*key).is_err());
+            }
+        }
+    }
+    dispatch.close()?;
+    node.lock().unwrap().take().unwrap().close()?;
+    Ok(())
 }
