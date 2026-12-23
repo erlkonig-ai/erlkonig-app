@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-files-guest"
+description = "Pure-pile Files faculty tools (files_list, files_show, files_tag, files_search, files_imports, files_tree, files_resolve, files_diff) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
