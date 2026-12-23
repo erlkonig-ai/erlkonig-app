@@ -701,6 +701,7 @@ enum Place {
 
 #[derive(Clone, Debug)]
 struct Declaration {
+    rights: Option<spawn_schema::Rights>,
     id: Id,
     host: Vec<HostKey>,
     place: Vec<Id>,
@@ -805,6 +806,7 @@ fn declaration_view<P: TriblePattern>(
     id: Id,
 ) -> Declaration {
     Declaration {
+        rights: spawn_schema::Rights::read_from(facts,id),
         addressed_only: exists!(pattern!(facts, [{ id @ metadata::tag: TAG_ADDRESSED_ONLY }])),
         scheduled: exists!(pattern!(facts, [{ id @ metadata::tag: TAG_SCHEDULED }])),
         id,
@@ -913,6 +915,16 @@ impl Declared {
                 write!(out, ", by {}", ids(&head.author)).unwrap();
             }
             writeln!(out, ")").unwrap();
+            if let Some(rights) = &head.rights {
+                writeln!(
+                    out,
+                    "  workspace roots: {} read, {} write, {} delegate",
+                    rights.read.len(),
+                    rights.write.len(),
+                    rights.delegate.len()
+                )
+                .unwrap();
+            }
             if !head.model_spec.is_empty() {
                 writeln!(out, "  binds model: {}", ids(&head.model_spec)).unwrap();
             }
@@ -2457,6 +2469,7 @@ fn brief_fragment(
 }
 
 fn rest_declaration_fragment(
+    ceiling: Option<&spawn_schema::Rights>,
     zooid: Id,
     follows: Vec<Id>,
     author: Id,
@@ -2465,7 +2478,13 @@ fn rest_declaration_fragment(
     despawn: bool,
     report: Option<String>,
 ) -> (Fragment, Id) {
+    let empty = spawn_schema::Rights::default();
+    let rights = ceiling.unwrap_or(&empty);
     let core = entity! { _ @
+        metadata::tag?: ceiling.is_some().then_some(spawn_schema::TAG_SCOPED),
+        attrs::may_read*: rights.read.iter().copied(),
+        attrs::may_write*: rights.write.iter().copied(),
+        attrs::may_delegate*: rights.delegate.iter().copied(),
         metadata::tag: KIND_DECLARATION,
         attrs::zooid: zooid,
         attrs::place?: Some(PLACE_AT_REST),
@@ -2597,7 +2616,11 @@ fn zooid_despawn(host: &Host) -> Result<String, String> {
     }
     let follows: Vec<Id> = view.declared.heads.iter().map(|head| head.id).collect();
     let declared_at = host.now_tai()?;
+    if view.declared.heads.len() > 1 && view.declared.heads.iter().any(|head|head.rights.is_some()) {
+        return Err("resolve concurrent workspace rights explicitly".into());
+    }
     let (fragment, declaration) = rest_declaration_fragment(
+        view.declared.heads.first().and_then(|head|head.rights.as_ref()),
         view.id,
         follows,
         author,

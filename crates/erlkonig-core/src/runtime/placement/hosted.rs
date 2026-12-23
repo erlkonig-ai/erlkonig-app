@@ -6,6 +6,7 @@ use super::super::hosted_mcp::HostedMcpAuthority;
 use super::super::spawn_delivery::{self, SpawnDelivery};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result, ensure};
+use faculties::spawn::declaration::Rights;
 use faculties::spawn::{
     ChildExit, ChildSpec, Commit, FeedEnd, HostKey, HostedMcp, LaunchConfig, LaunchRequest,
     Placement, Provider, RealiseRequest, Realised, Refusal, Spawn, require_zooid_name, next_context_due,
@@ -289,8 +290,15 @@ impl Children {
         !self.recovered || self.live.iter_mut().any(|child| child.ready(false))
     }
 
+    pub(super) fn set_incomplete(&self, incomplete: bool) {
+        if let Some(session) = &self.hosted_mcp {
+            session.authority.set_incomplete(incomplete);
+        }
+    }
+
     pub(super) fn reconcile(&mut self, spawn: &Spawn, placements: &[&Placement]) -> Vec<String> {
         self.fence_unplaced(placements);
+        self.set_incomplete(false);
         self.finish_ready(spawn, false)
     }
 
@@ -381,11 +389,27 @@ impl Children {
         // after acquiring the launch lock and before rendering any scripts.
         // Hosted MCP failures fail closed before commit; never fall back to
         // standalone `faculties mcp` or a node bearer.
+        let rights = self
+            .hosted_mcp
+            .as_ref()
+            .map(|_| Rights::for_placement(spawn.storage(), placement))
+            .transpose()?;
+        ensure!(
+            rights.is_some() || placement.launch.rights.is_none(),
+            "restricted declarations require scoped MCP"
+        );
         let (hosted_mcp_spec, hosted_workspace, hosted_extra_workspaces) = match &self.hosted_mcp {
             Some(session) => {
                 let bridge = provision.resolve_mcp_bridge()?;
                 let workspace = (session.workspace)()?;
-                let extra = (session.extra_workspaces)()?;
+                let rights = rights.as_ref().context("missing run authority")?;
+                let access = rights
+                    .access(&workspace.routes)
+                    .context("no access to hosted workspace")?;
+                let extra: Vec<_> = (session.extra_workspaces)()?
+                    .into_iter()
+                    .filter_map(|(name, ws)| rights.access(&ws.routes).map(|a| (name, (ws, a))))
+                    .collect();
                 let extra_servers = extra.iter().map(|(name, _)| name.clone()).collect();
                 (
                     Some(HostedMcp {
@@ -394,7 +418,7 @@ impl Children {
                         credential_dir: session.authority.credential_dir().to_path_buf(),
                         extra_servers,
                     }),
-                    Some(workspace),
+                    Some((workspace, access)),
                     extra,
                 )
             }
@@ -510,17 +534,18 @@ impl Children {
         };
         let mcp_authority = self.hosted_mcp.as_ref().map(|s| s.authority.clone());
         let provisioned_mcp = match (&self.hosted_mcp, hosted_workspace) {
-            (Some(session), Some(workspace)) => session
+            (Some(session), Some((workspace, access))) => session
                 .authority
-                .provision(&launched.name, launched.persona, run, workspace)
+                .provision_scoped(&launched.name, launched.persona, run, workspace, access)
                 .and_then(|_| {
-                    for (server, extra_ws) in hosted_extra_workspaces {
-                        session.authority.provision_server(
+                    for (server, (extra_ws, extra_access)) in hosted_extra_workspaces {
+                        session.authority.provision_server_scoped(
                             &launched.name,
                             launched.persona,
                             run,
                             &server,
                             extra_ws,
+                            extra_access,
                         )?;
                     }
                     Ok(())

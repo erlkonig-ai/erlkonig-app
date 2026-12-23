@@ -4111,3 +4111,44 @@ def goalsListLeanMarked (input : ByteArray) : IO ByteArray := do
         format!("lean-goals-marked\n{hosted_default}")
     );
 }
+
+#[test]
+fn scoped_guest_commit_preserves_run_metadata_and_refuses_a_read_only_session() -> Result<()> {
+    use triblespace::core::collection::{CollectionRead, CollectionRecord, CollectionRecordSelector};
+    use triblespace::core::repo::{BlobStoreGet, SnapshotSource};
+    use triblespace::prelude::*;
+    use faculties::schemas::spawn::spawn as attrs;
+    let f = Fixture::new();
+    let root = f.private_collection("guest-authority").handle();
+    let person = *genid();
+    let run = *genid();
+    let other = *genid();
+    let host = |run, writable| ScopedWorkspaceHost {
+        workspace_id: *genid(),
+        allowed_roles: [GOALS_SCOPE].into(),
+        allowed_write_roles: [GOALS_SCOPE].into(),
+        scoped_storage: f.storage.with_run_scope(person, run, writable)
+            .with_collections([(GOALS_SCOPE, root)].into()),
+    };
+    let row = entity! { _ @ triblespace::core::metadata::tag: GOALS_SCOPE };
+    let error = host(*genid(), false).commit_role_fragment(GOALS_SCOPE, row.clone()).unwrap_err();
+    assert!(format!("{error:#}").contains("read-only"), "{error:#}");
+    for id in [run,other] {
+        host(id,true).commit_role_fragment(GOALS_SCOPE,row.clone())?;
+    }
+    f.storage.with_authored(|writer,_|{
+        let snapshot = writer.store().snapshot()?;
+        let mut data = BTreeSet::new();
+        let mut authors = BTreeSet::new();
+        for record in snapshot.select_records(&[CollectionRecordSelector::Collection(root)].into())? {
+            let CollectionRecord::Commit(claim)=record else {continue};
+            claim.verify_strict()?;
+            data.insert(claim.data());
+            let metadata:TribleSet=BlobStoreGet::get(&snapshot,claim.metadata())?;
+            authors.extend(find!((r:Id,p:Id),pattern!(&metadata,[{?r @ attrs::persona: ?p}])));
+        }
+        assert_eq!(data.len(),1);
+        assert_eq!(authors,BTreeSet::from([(run,person),(other,person)]));
+        Ok(())
+    })
+}

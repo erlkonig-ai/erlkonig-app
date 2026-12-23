@@ -356,8 +356,14 @@ fn live(
         .routes
         .get(&blockdag::DEFAULT_SCOPE_ID)
         .context("missing Archive route")?;
+    let rights = faculties::spawn::declaration::Rights::for_placement(storage, placement)?;
+    let access = rights
+        .access(tools.collection_routes().context("missing tool routes")?)
+        .context("no declared access to embedded tools")?;
+    let binding = Arc::new(OnceLock::new());
     let mut native =
         NativeFaculties::with_storage(tools.clone(), placement.name.clone(), destination)?
+            .with_tool_scope(binding.clone(), access.writable, access.delegate)
             .with_read_control(stop.reads().clone());
     if let Some(tail) = placement.tip {
         native = native.resuming(tail);
@@ -493,6 +499,9 @@ fn live(
                 shell.session(),
                 &mut started,
             )?;
+            binding
+                .set((person, started.context("missing run after start")?))
+                .map_err(|_| anyhow::anyhow!("duplicate run binding"))?;
             shell.run_each(Extent::Live, stop.flag(), |_| {})
         })
     });

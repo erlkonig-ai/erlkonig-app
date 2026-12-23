@@ -2036,3 +2036,102 @@ fn hosted_persona_binding_refuses_cross_persona_writes_and_pins_relations_id() {
         "{body}"
     );
 }
+
+#[test]
+fn scoped_reader_can_read_but_cannot_write_spawn_or_change_workspace() {
+    let (h, a, b) = Harness::start();
+    let client = h.client();
+    let run = *genid();
+    let path = h
+        .authority
+        .provision_scoped(
+            "reader",
+            *genid(),
+            run,
+            a.clone(),
+            Access {
+                writable: false,
+                delegate: false,
+            },
+        )
+        .unwrap();
+    let token = fs::read_to_string(path).unwrap();
+    let (_, session, _) = h.init_session(&client, &token);
+    let session = session.unwrap();
+    let call = |name: &str, args: Value| {
+        let (_,body)=h.post(&client,&token,&session,json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":name,"arguments":args}}));
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let allowed = call("goals_list", json!({}));
+    assert!(
+        allowed["result"]["content"].is_array() && allowed["result"]["isError"] != true,
+        "{allowed}"
+    );
+    for (name, args) in [
+        ("goals_add", json!({"title":"unauthorized"})),
+        (
+            "zooid_spawn",
+            json!({"brief":"test","spawner":"reader","rights":["read","write"]}),
+        ),
+        ("zooid_spawn", json!({"name":"reader","spawner":"reader"})),
+        ("goals_list", json!({"workspace":format!("{:x}",b.id)})),
+    ] {
+        let refused = call(name, args);
+        assert!(
+            refused["result"]["isError"] == true || refused["error"].is_object(),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn one_declaration_selects_writable_primary_and_read_only_second_workspace() -> Result<()> {
+    use faculties::spawn::{LaunchConfig, Spawn, declaration::Rights};
+    let (h, a, b) = Harness::start();
+    let client = h.client();
+    let (_, session, _) = h.init_session(&client, &h.node_token);
+    let session = session.unwrap();
+    let call = |name: &str, mut args: Value| {
+        args["workspace"] = json!(format!("{:X}", a.id));
+        let (_,body)=h.post(&client,&h.node_token,&session,json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":name,"arguments":args}}));
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            reply["result"]["content"].is_array() && reply["result"]["isError"] != true,
+            "{reply}"
+        );
+    };
+    call("relations_add", json!({"label":"origin"}));
+    call(
+        "zooid_spawn",
+        json!({"brief":"mixed access","spawner":"origin","rights":["read","write"],"additional_rights":{(format!("{:X}",b.id)):["read"]}}),
+    );
+    let node = h.storage.node_key()?.id();
+    let storage = h.storage.clone().with_workspace(
+        faculties::workspace::Workspace {
+            id: a.id,
+            anchor: a.anchor,
+            label: a.label.clone(),
+            routes: a.routes.clone(),
+        },
+        node,
+    );
+    let spawn = Spawn::new(storage.clone(), LaunchConfig::under_home(h.dir.path()));
+    let placed = spawn.placed(spawn.local_host()?)?;
+    let placement = placed.here().next().context("missing declared placement")?;
+    let rights = Rights::for_placement(&storage, placement)?;
+    assert_eq!(
+        rights.access(&a.routes),
+        Some(Access {
+            writable: true,
+            delegate: false
+        })
+    );
+    assert_eq!(
+        rights.access(&b.routes),
+        Some(Access {
+            writable: false,
+            delegate: false
+        })
+    );
+    Ok(())
+}

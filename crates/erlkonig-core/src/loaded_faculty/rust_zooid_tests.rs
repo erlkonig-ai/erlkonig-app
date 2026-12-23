@@ -720,6 +720,8 @@ fn zooid_brief_and_despawn_write_parity_forks_idempotency_and_authorization() {
             metadata::tag: KIND_DECLARATION,
             spawn_attrs::zooid: zooid_id,
             spawn_attrs::host: host_key(0x55),
+            metadata::tag: faculties::schemas::spawn::TAG_SCOPED,
+            spawn_attrs::may_read: fx.spawn_source.handle(),
         };
         let d_id = d_core.root().unwrap();
         p_frag += d_core;
@@ -875,6 +877,9 @@ fn zooid_brief_and_despawn_write_parity_forks_idempotency_and_authorization() {
         .unwrap();
     assert!(rest.text.contains("put there by someone who is neither it nor its spawner"));
     fx.assert_read_parity("zooid_show", SYM_SHOW, &json!({"name": "delta-zooid"}));
+
+    let after_rest = fx.call_hosted("zooid_show", &json!({"name":"delta-zooid"})).unwrap();
+    assert!(after_rest.text.contains("workspace roots: 1 read, 0 write, 0 delegate"));
 
     // 5c. Repeat plain rest with no reason/report -> idempotent zero-commit no-op!
     let before_rest_noop = fx.spawn_foundation_count();

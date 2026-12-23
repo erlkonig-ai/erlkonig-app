@@ -1143,6 +1143,9 @@ fn observe(
     #[cfg(unix)]
     let placed = placed.map_err(|error| {
         if incomplete_read(&error) {
+            // Keep the process, but suspend tool authority until a complete
+            // observation can fence obsolete runs before resuming the rest.
+            children.set_incomplete(true);
             error
         } else {
             placement_fault(parent, children, error)

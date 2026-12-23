@@ -282,6 +282,17 @@ impl ScopedWorkspaceHost {
     /// Commit a fragment atomically to one declared writable role in the calling
     /// workspace. Refuses any role not explicitly listed in `write_roles`.
     pub fn commit_role_fragment(&self, role: Id, fragment: Fragment) -> Result<()> {
+        // The guest ABI can submit arbitrary facts. A run may publish
+        // a rest, but only the node's declaration writer checks delegation.
+        if self.scoped_storage.run_scope().is_some() {
+            use faculties::schemas::spawn::{KIND_DECLARATION, PLACE_AT_REST, spawn as attrs};
+            let facts=fragment.facts();
+            for id in find!(id:Id,pattern!(facts,[{?id @ metadata::tag: KIND_DECLARATION}])) {
+                if !exists!(pattern!(facts,[{id @ attrs::place: PLACE_AT_REST}])) {
+                    bail!("a guest cannot issue a run declaration");
+                }
+            }
+        }
         if !self.allowed_write_roles.contains(&role) {
             bail!(
                 "loaded faculty attempted to write undeclared write_role {:X} in workspace {:X}",
