@@ -931,11 +931,13 @@ fn diagnostics_chunk_parity_ids_aliases_images_refs_blanks_and_partial_cover() {
 
     fx.commit_memory(frag);
 
-    // 1. Odd-nibble prefix ("a5f") -> matches id_a (summary wins over image!).
+    // 1. Odd-nibble prefix ("a5f") -> matches BOTH `id_a` (direct; summary wins over 7-byte image!)
+    //    AND `id_b` (via its `id_a` alias; image-only `<image: 5 bytes>`).
     let odd = fx.assert_parity(SYM_CHUNK, "diagnostics_chunk", &json!({"id": "a5f"}));
-    assert!(odd.text.contains("Memory match set for 'a5f' (1 chunk(s))"));
+    assert!(odd.text.contains("Memory match set for 'a5f' (2 chunk(s))"));
     assert!(odd.text.contains("First line of A"));
-    assert!(!odd.text.contains("<image:"));
+    assert!(!odd.text.contains("<image: 7 bytes>"));
+    assert!(odd.text.contains("<image: 5 bytes>"));
     assert!(odd.text.contains("lens: work-lens"));
     // `id_b` has start_at, `id_c` has no start_at -> id_b sorts before id_c in references!
     let expected_refs = format!("  references: {id_b:x}, {id_c:x}");
