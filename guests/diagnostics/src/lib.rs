@@ -7,11 +7,11 @@
 //! `profiles::validate_current_secret_references` against `SECRETS`) on
 //! built-in Rust.
 //!
-//! Compiles `faculties/src/schemas/cognition.rs`, `faculties/src/schemas/triage.rs`,
-//! and `faculties/src/schemas/memory.rs` directly via `#[path]` (zero new
-//! `RustDepKit` crates, zero `unsafe as` pins) and enforces strict per-tool
-//! read scoping: `diagnostics_loops`, `diagnostics_timeline`, and
-//! `diagnostics_turn` touch only `COGNITION`, while `diagnostics_chunk` touches
+//! Compiles `faculties/src/schemas/cognition.rs` and `faculties/src/schemas/triage.rs`
+//! directly via `#[path]` (plus the minimal `memory_schema::ctx` subset without
+//! `triblespace_search::succinct::SuccinctBM25Blob`, zero new `RustDepKit` crates)
+//! and enforces strict per-tool read scoping: `diagnostics_loops`, `diagnostics_timeline`,
+//! and `diagnostics_turn` touch only `COGNITION`, while `diagnostics_chunk` touches
 //! only `MEMORY` — zero `Secrets`, `Profiles`, `Relations`, or `Message`
 //! access. Preserves exact open-world projections, competing-attempt fork and
 //! mixed-numbering exclusion, non-fatal missing-blob absence vs loud
@@ -32,9 +32,9 @@ use triblespace::core::inline::Encodes;
 use triblespace::core::metadata;
 use triblespace::core::query::{temp, TriblePattern};
 use triblespace::core::repo::BlobStoreGet;
-use triblespace::macros::{find, pattern};
+use triblespace::macros::{find, id_hex, pattern};
 use triblespace::prelude::{
-    and,
+    and, attributes,
     blobencodings::{RawBytes, UTF8String},
     inlineencodings::{GenId, Handle, NsTAIInterval, U256BE},
     Inline,
@@ -48,9 +48,28 @@ mod cognition_schema;
 #[path = "../../../../faculties/src/schemas/triage.rs"]
 mod triage_schema;
 
-#[allow(dead_code, unused_imports)]
-#[path = "../../../../faculties/src/schemas/memory.rs"]
-mod memory_schema;
+/// Minimal Memory schema subset without `triblespace_search::succinct::SuccinctBM25Blob`,
+/// mirroring the exact published attribute identities from `faculties/src/schemas/memory.rs`.
+mod memory_schema {
+    use super::*;
+
+    pub const DEFAULT_SCOPE_ID: Id = id_hex!("E2C3B4C4BE14218DE4B3EAC63EC1DEB5");
+    pub const KIND_CHUNK_ID: Id = id_hex!("40E6004417F9B767AFF1F138DE3D3AAC");
+
+    pub mod ctx {
+        use super::*;
+        attributes! {
+            "3292CF0B3B6077991D8ECE6E2973D4B6" unsafe as pub summary: Handle<UTF8String>;
+            "502F7D33822A90366F0F0ADA0556177F" unsafe as pub start_at: NsTAIInterval;
+            "DF84E872EB68FBFCA63D760F27FD8A6F" unsafe as pub end_at: NsTAIInterval;
+            "9B83D68AECD6888AA9CE95E754494768" unsafe as pub reference: GenId;
+            "316834CC6B0EA6F073BF5362D67AC530" unsafe as pub about_exec_result: GenId;
+            "A4E2B712CA28AB1EED76C34DE72AFA39" unsafe as pub about_archive_message: GenId;
+            "B53D37A3BE552B0F47E279D69AB7ECD3" unsafe as pub lens: Handle<UTF8String>;
+            "1490E76164F3B523E32EDB15D949BD1C" unsafe as pub image: Handle<RawBytes>;
+        }
+    }
+}
 
 use cognition_schema::DEFAULT_SCOPE_ID as COGNITION_SCOPE_ID;
 use memory_schema::{ctx, DEFAULT_SCOPE_ID as MEMORY_SCOPE_ID, KIND_CHUNK_ID};
@@ -1368,7 +1387,7 @@ fn diagnostics_turn(host: &Host) -> Result<String, String> {
         return Err("turn is one-based".to_owned());
     }
     let turn = raw_turn as usize;
-    let full = host.boolean("full")?.unwrap_or(false);
+    let full = host.flag("full")?.unwrap_or(false);
 
     require_role(host, COGNITION_SCOPE_ID, "cognition")?;
     let facts = host.facts(COGNITION_SCOPE_ID);
@@ -1655,7 +1674,9 @@ fn write_ids(label: &str, ids: &[Id], out: &mut String) {
 
 fn diagnostics_chunk(host: &Host) -> Result<String, String> {
     host.only_arguments(&["id"])?;
-    let prefix = host.require_string("id")?;
+    let prefix = host
+        .string("id")?
+        .ok_or_else(|| "missing required argument `id`".to_owned())?;
 
     require_role(host, MEMORY_SCOPE_ID, "memory")?;
     let facts = host.facts(MEMORY_SCOPE_ID);

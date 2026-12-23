@@ -593,9 +593,8 @@ fn diagnostics_guest_compiles_with_default_rust_dep_kit_and_runs() {
     let lib_src = std::fs::read_to_string(diag_src_dir.join("lib.rs")).unwrap();
     let cog_schema_src = std::fs::read_to_string(schemas_dir.join("cognition.rs")).unwrap();
     let triage_schema_src = std::fs::read_to_string(schemas_dir.join("triage.rs")).unwrap();
-    let mem_schema_src = std::fs::read_to_string(schemas_dir.join("memory.rs")).unwrap();
 
-    let (h_lib, h_cog, h_triage, h_mem) = fx
+    let (h_lib, h_cog, h_triage) = fx
         .storage
         .with_store(|store, _, _| {
             let h_lib: Inline<Handle<UTF8String>> =
@@ -606,11 +605,8 @@ fn diagnostics_guest_compiles_with_default_rust_dep_kit_and_runs() {
             let h_triage: Inline<Handle<UTF8String>> = store
                 .put(triage_schema_src.clone())
                 .map_err(|e| anyhow!("{e:?}"))?;
-            let h_mem: Inline<Handle<UTF8String>> = store
-                .put(mem_schema_src.clone())
-                .map_err(|e| anyhow!("{e:?}"))?;
             store.flush().map_err(|e| anyhow!("{e:?}"))?;
-            Ok((h_lib, h_cog, h_triage, h_mem))
+            Ok((h_lib, h_cog, h_triage))
         })
         .unwrap();
 
@@ -628,10 +624,6 @@ fn diagnostics_guest_compiles_with_default_rust_dep_kit_and_runs() {
             RustSourceFile {
                 path: "faculties/src/schemas/triage.rs",
                 blob_handle: h_triage,
-            },
-            RustSourceFile {
-                path: "faculties/src/schemas/memory.rs",
-                blob_handle: h_mem,
             },
         ],
         exports: ALL_SYMBOLS
@@ -651,7 +643,6 @@ fn diagnostics_guest_compiles_with_default_rust_dep_kit_and_runs() {
             ("erlkonig_app/guests/diagnostics/src/lib.rs", lib_src),
             ("faculties/src/schemas/cognition.rs", cog_schema_src),
             ("faculties/src/schemas/triage.rs", triage_schema_src),
-            ("faculties/src/schemas/memory.rs", mem_schema_src),
         ],
         scratch.path(),
     )
