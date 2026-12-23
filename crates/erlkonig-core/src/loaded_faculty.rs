@@ -2345,4 +2345,6 @@ mod rust_relations_tests;
 #[cfg(test)]
 mod rust_schema_catalog_tests;
 #[cfg(test)]
+mod rust_teams_tests;
+#[cfg(test)]
 mod tests;
