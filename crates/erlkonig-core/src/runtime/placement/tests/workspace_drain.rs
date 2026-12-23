@@ -320,7 +320,14 @@ fn config_edit_workspace_over_http_drains_hosted_child_and_resumes_on_new_owner(
         after_stop.runs[0].result
     );
 
-    // Restarting the owner on W2 automatically resumes the zooid with a successor run!
+    // A label change alone needs no new rights. The added Rules root does.
+    let old = after_stop.declared.heads[0].rights.as_ref().unwrap();
+    let routes_now = checker.storage().collection_routes().unwrap();
+    assert!(old.access(routes_now).is_none());
+    let rights = schema::Rights::primary(checker.storage())?;
+    publish_with_rights(&checker, &name, PlaceWish::Here, Some(rights))?;
+
+    // Restarting the owner on W2 now resumes the zooid with a successor run.
     let control = StartupControl::new(false).with_placement_executor(
         fixture2.provision.clone().bind("Placement fixture".to_owned()));
     let mut runtime2 = Runtime::start_controlled_with_guard(
@@ -459,6 +466,17 @@ fn aborted_drain_restores_placement_against_unchanged_revision() -> Result<()> {
     Ok(())
 }
 
+// These tests commit a parented run without executing its child. Give
+// that run the same scoped transport as the runtime that recovers it.
+fn pending_launch(fixture: &Scratch) -> Result<LaunchConfig> {
+    fixture.provision.hosted_launch(Some(faculties::spawn::HostedMcp {
+        program: fixture.provision.resolve_mcp_bridge()?,
+        url: "http://127.0.0.1:41234/".into(),
+        credential_dir: fixture.layout.dir.join("hosted-mcp"),
+        extra_servers: Vec::new(),
+    }))
+}
+
 /// A standing zooid whose run its own node lost (the owner crashed, or could
 /// not record stopping it) is started again by the node's placement pass, as
 /// one its node stopped is: no operator recovery, nothing surfaced. An exit-0
@@ -478,10 +496,7 @@ fn lost_run_of_a_standing_zooid_is_restarted_by_its_node() -> Result<()> {
 
     let parent = Spawn::new(
         publisher.storage().clone(),
-        LaunchConfig {
-            parent_owned: true,
-            ..fixture.provision.launch.clone()
-        },
+        pending_launch(&fixture)?,
     )
     .with_launcher(fixture.launcher.clone())
     .with_renderer(fixture.provision.renderer.clone().unwrap());
@@ -590,10 +605,7 @@ fn lost_run_is_surfaced_as_placement_problem_and_clears_after_recovery() -> Resu
 
     let parent = Spawn::new(
         publisher.storage().clone(),
-        LaunchConfig {
-            parent_owned: true,
-            ..fixture.provision.launch.clone()
-        },
+        pending_launch(&fixture)?,
     )
     .with_launcher(fixture.launcher.clone())
     .with_renderer(fixture.provision.renderer.clone().unwrap());

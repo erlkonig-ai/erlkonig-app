@@ -218,7 +218,8 @@ fn losing_write_authority_still_fences_running_children() -> Result<()> {
 
     let spawn = fixture.fixture_spawn()?;
     let parent = parent_of(&fixture, &spawn);
-    let declared = publish(&spawn, NAME, PlaceWish::Here)?;
+    let rights = schema::Rights::requested(spawn.storage(), &["read".into()])?;
+    let declared = publish_with_rights(&spawn, NAME, PlaceWish::Here, Some(rights))?;
     let mut children = Children::default();
     let release = children.fixture_live(
         &declared.name,

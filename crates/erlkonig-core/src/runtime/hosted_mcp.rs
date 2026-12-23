@@ -23,6 +23,7 @@ use crate::{
     workspace::Workspace,
 };
 use anyhow::{Context, Result, bail};
+use faculties::spawn::declaration::{Access, allows_tool};
 use faculties::{
     mcp::{
         self, Bytes, Faculty, Tool, catalog,
@@ -44,6 +45,7 @@ use zeroize::Zeroizing;
 
 #[derive(Clone, Debug)]
 struct GrantRecord {
+    access: Access,
     run: Id,
     name: String,
     persona: Id,
@@ -54,6 +56,7 @@ struct GrantRecord {
 
 #[derive(Default)]
 struct GrantState {
+    placement_incomplete: bool,
     by_grant: HashMap<Id, GrantRecord>,
     by_token: HashMap<blake3::Hash, Id>,
     grants_by_run: HashMap<Id, Vec<Id>>,
@@ -109,6 +112,7 @@ impl HostedMcpAuthority {
         persona: Id,
         run: Id,
         grant: Id,
+        access: Access,
         path: PathBuf,
         workspace: Workspace,
     ) -> Result<PathBuf> {
@@ -132,6 +136,7 @@ impl HostedMcpAuthority {
         state.by_grant.insert(
             grant,
             GrantRecord {
+                access,
                 run,
                 name: name.to_owned(),
                 persona,
@@ -150,6 +155,7 @@ impl HostedMcpAuthority {
     /// Issue a fresh ephemeral per-run bearer credential bound to `workspace`
     /// and `persona` and publish it atomically (mode 0600) to `<name>-<run:x>.mcp-token`.
     /// Fails closed without registering a grant if directory/file setup fails.
+    #[cfg(test)]
     pub(super) fn provision(
         &self,
         name: &str,
@@ -157,14 +163,35 @@ impl HostedMcpAuthority {
         run: Id,
         workspace: Workspace,
     ) -> Result<PathBuf> {
+        self.provision_scoped(
+            name,
+            persona,
+            run,
+            workspace,
+            Access {
+                writable: true,
+                delegate: true,
+            },
+        )
+    }
+
+    pub(super) fn provision_scoped(
+        &self,
+        name: &str,
+        persona: Id,
+        run: Id,
+        workspace: Workspace,
+        access: Access,
+    ) -> Result<PathBuf> {
         let path = self.credential_path(name, run);
-        self.provision_grant(name, persona, run, run, path, workspace)
+        self.provision_grant(name, persona, run, run, access, path, workspace)
     }
 
     /// Issue an additional named workspace-scoped bearer credential for the same
     /// running zooid (`<name>-<run:x>-<server>.mcp-token`), so one run can hold
     /// distinct named MCP connections per workspace (e.g. `"faculties"` for
     /// `private` and `"work"` for `work`) that all revoke atomically when `run` ends.
+    #[cfg(test)]
     pub(super) fn provision_server(
         &self,
         name: &str,
@@ -173,10 +200,32 @@ impl HostedMcpAuthority {
         server: &str,
         workspace: Workspace,
     ) -> Result<(Id, PathBuf)> {
+        self.provision_server_scoped(
+            name,
+            persona,
+            run,
+            server,
+            workspace,
+            Access {
+                writable: true,
+                delegate: true,
+            },
+        )
+    }
+
+    pub(super) fn provision_server_scoped(
+        &self,
+        name: &str,
+        persona: Id,
+        run: Id,
+        server: &str,
+        workspace: Workspace,
+        access: Access,
+    ) -> Result<(Id, PathBuf)> {
         faculties::spawn::validate_mcp_server_name(server)?;
         let grant = *triblespace::core::id::genid();
         let path = self.server_credential_path(name, run, server);
-        let path = self.provision_grant(name, persona, run, grant, path, workspace)?;
+        let path = self.provision_grant(name, persona, run, grant, access, path, workspace)?;
         Ok((grant, path))
     }
 
@@ -319,6 +368,22 @@ impl HostedMcpAuthority {
             .by_grant
             .get(&grant)
             .map(|record| record.workspace.clone())
+    }
+
+    pub(super) fn set_incomplete(&self, incomplete: bool) {
+        self.grants.lock().unwrap_or_else(|e| e.into_inner()).placement_incomplete = incomplete;
+    }
+
+    fn scope(&self, grant: Id) -> Result<(Id, Id, Access)> {
+        let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        if state.placement_incomplete {
+            bail!("run authority unavailable while placement is incomplete");
+        }
+        let record = state
+            .by_grant
+            .get(&grant)
+            .context("hosted MCP grant is withdrawn")?;
+        Ok((record.persona, record.run, record.access))
     }
 
     pub(super) fn is_active(&self, grant: Id) -> bool {
@@ -476,6 +541,7 @@ impl HostedDispatch {
             self.owners.borrow_mut().remove(&grant);
             bail!("hosted MCP grant is withdrawn");
         };
+        self.authority.scope(grant)?;
         let signer = self.verify_signer()?;
         let view = (self.config)().map_err(|_| {
             anyhow::anyhow!("node configuration is unavailable; hosted MCP grant refused")
@@ -681,6 +747,8 @@ impl HostedDispatch {
                 },
                 signer,
             );
+            let (persona, run, access) = self.authority.scope(grant)?;
+            let storage = storage.with_run_scope(persona, run, access.writable);
             let mut config = catalog::Config::new(&self.node.pile);
             config.key = Some(self.node.key.clone());
             let catalog = catalog::Catalog::with_storage(config, storage.clone());
@@ -710,8 +778,10 @@ impl ScopedFaculty for HostedDispatch {
 
     fn tool_filter(&self, grant: Id) -> Result<Option<Box<dyn Fn(&str) -> bool + '_>>> {
         let (workspace, _) = self.verify_grant(grant)?;
+        let (_, _, access) = self.authority.scope(grant)?;
         Ok(Some(Box::new(move |name: &str| {
-            self.workspace_allows_tool(&workspace, name)
+            allows_tool(access.writable, access.delegate, name)
+                && self.workspace_allows_tool(&workspace, name)
         })))
     }
 
@@ -729,7 +799,11 @@ impl ScopedFaculty for HostedDispatch {
         };
         let active = loaded_faculty::active_workspace_tools(&storage)?;
         let mut tools = Vec::new();
+        let (_, _, access) = self.authority.scope(grant)?;
         for (name, revision) in active {
+            if !revision.write_roles.is_empty() && (!access.writable || !access.delegate) {
+                continue;
+            }
             if name == "list_workspaces"
                 || name.starts_with("config_")
                 || name == "secrets_enter_local"
@@ -762,6 +836,10 @@ impl ScopedFaculty for HostedDispatch {
         Self::reject_workspace_override(&arguments)?;
         if name != "habit_add" {
             return Ok(None);
+        }
+        let (_, _, access) = self.authority.scope(grant)?;
+        if !allows_tool(access.writable, access.delegate, name) {
+            bail!("run lacks permission for {name}")
         }
         let Some(add) = faculties::habits::mcp::ScriptPath::from_arguments(arguments.clone())? else {
             return Ok(None);
@@ -823,6 +901,7 @@ impl ScopedFaculty for HostedDispatch {
             let label = self.subject_label(grant, &workspace);
             gate.check_boundary(grant, &label, name, arguments.as_ref())?;
         }
+        let (_, _, access) = self.authority.scope(grant)?;
         if let Some(runtime) = &self.loaded_faculty
             && workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID)
         {
@@ -832,6 +911,11 @@ impl ScopedFaculty for HostedDispatch {
             };
             let active = loaded_faculty::active_workspace_tools(&workspace_storage)?;
             if let Some(revision) = active.get(name) {
+                // A guest can emit arbitrary facts, including declarations
+                // in a unified workspace. Only a delegator can use that API.
+                if !revision.write_roles.is_empty() && (!access.writable || !access.delegate) {
+                    bail!("run lacks permission for loaded writer {name}");
+                }
                 let scoped_host = loaded_faculty::prepare_scoped_host(
                     workspace.id,
                     &workspace_storage,
@@ -840,6 +924,9 @@ impl ScopedFaculty for HostedDispatch {
                 let handler = runtime.load(revision, &workspace_storage)?;
                 return handler.invoke(&scoped_host, arguments, out);
             }
+        }
+        if !allows_tool(access.writable, access.delegate, name) {
+            bail!("run lacks permission for {name}");
         }
         if !self.workspace_allows_tool(&workspace, name) {
             return Err(mcp::invalid_arguments(format!(
