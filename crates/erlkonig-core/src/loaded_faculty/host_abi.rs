@@ -69,6 +69,7 @@ pub const OP_ARG_KEYS_PATH: u32 = 19;
 pub const OP_ARG_GET_PATH: u32 = 20;
 pub const OP_REQUIRE_COMPLETE: u32 = 21;
 pub const OP_TRY_GET_BLOB: u32 = 22;
+pub const OP_DOMAIN_IN_RANGE: u32 = 23;
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
@@ -933,6 +934,46 @@ pub(super) fn invoke_host_bytes(
                     Err(error) if is_missing_blob(&error) => Ok(vec![0u8]),
                     Err(error) => Err(format!("read blob {}: {error:?}", hex::encode(raw))),
                 }
+            }
+            OP_DOMAIN_IN_RANGE => {
+                if req.len() != 80 {
+                    return Err(
+                        "OP_DOMAIN_IN_RANGE requires 16-byte role + 32-byte min + 32-byte max"
+                            .into(),
+                    );
+                }
+                let role = read_id16(req, 0)?;
+                let min: [u8; 32] = req[16..48].try_into().unwrap();
+                let max: [u8; 32] = req[48..80].try_into().unwrap();
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
+                let mut vals: Vec<[u8; 32]> = Vec::new();
+                if min <= max {
+                    let var = Variable::<inlineencodings::R256>::new(0);
+                    let frontier = Frontier::default();
+                    let mut buf = ProposalBuffer::new();
+                    view.facts
+                        .domain_in_range(
+                            var,
+                            Inline::<inlineencodings::R256>::new(min),
+                            Inline::<inlineencodings::R256>::new(max),
+                        )
+                        .propose(0, &frontier, &mut buf);
+                    vals.extend(buf.live_values(0).copied());
+                    vals.sort_unstable();
+                    vals.dedup();
+                }
+                // Domain proposals span E/A/V and never widen `projected_blobs`:
+                // blob authorization remains strictly V-projected via pattern ops.
+                let mut resp = Vec::with_capacity(4 + vals.len() * 32);
+                resp.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+                for raw in vals {
+                    resp.extend_from_slice(&raw);
+                }
+                Ok(resp)
             }
             other => Err(format!("unknown ABI v2 host op {other}")),
         });

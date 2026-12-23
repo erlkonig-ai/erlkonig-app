@@ -69,6 +69,7 @@ const OP_ARG_KEYS_PATH: u32 = 19;
 const OP_ARG_GET_PATH: u32 = 20;
 const OP_REQUIRE_COMPLETE: u32 = 21;
 const OP_TRY_GET_BLOB: u32 = 22;
+const OP_DOMAIN_IN_RANGE: u32 = 23;
 
 /// One call's host. Valid until the guest entry point that received it returns.
 pub struct Host {
@@ -620,6 +621,85 @@ fn put_row(request: &mut Vec<u8>, row: &Row) {
 pub struct HostFacts<'h> {
     host: &'h Host,
     role: Id,
+}
+
+impl<'h> HostFacts<'h> {
+    /// Proposing range constraint over this role's domain values in `[min, max]`
+    /// (inclusive), backed by `FactArchive::domain_in_range` via
+    /// `OP_DOMAIN_IN_RANGE`. Unlike confirmation-only `value_range`, this
+    /// proposes only values inside `[min, max]` across the host ABI.
+    pub fn domain_in_range<V: InlineEncoding>(
+        &self,
+        variable: Variable<V>,
+        min: Inline<V>,
+        max: Inline<V>,
+    ) -> HostDomainRange<'h> {
+        let mut request = Vec::with_capacity(80);
+        request.extend_from_slice(&self.role[..]);
+        request.extend_from_slice(&min.raw);
+        request.extend_from_slice(&max.raw);
+        let values = self
+            .host
+            .ask(OP_DOMAIN_IN_RANGE, &request, |reader| {
+                let count = reader.u32()?;
+                (0..count).map(|_| reader.value()).collect()
+            })
+            .unwrap_or_default();
+        HostDomainRange {
+            variable: variable.index,
+            values,
+            _host: std::marker::PhantomData,
+        }
+    }
+}
+
+/// A proposing range constraint over domain values returned by `OP_DOMAIN_IN_RANGE`.
+pub struct HostDomainRange<'h> {
+    variable: VariableId,
+    values: Vec<RawInline>,
+    _host: std::marker::PhantomData<&'h Host>,
+}
+
+impl<'h> Constraint<'h> for HostDomainRange<'h> {
+    fn variables(&self) -> VariableSet {
+        VariableSet::new_singleton(self.variable)
+    }
+
+    fn estimate(&self, variable: VariableId, _binding: &Binding) -> Option<usize> {
+        (variable == self.variable).then_some(self.values.len())
+    }
+
+    fn propose(
+        &self,
+        variable: VariableId,
+        frontier: &Frontier<'_>,
+        proposals: &mut ProposalBuffer,
+    ) {
+        if variable != self.variable || frontier.is_empty() {
+            return;
+        }
+        for parent in 0..frontier.len() {
+            proposals.open(parent as u32);
+            proposals.extend_from_slice(&self.values);
+        }
+    }
+
+    fn confirm(&self, variable: VariableId, _frontier: &Frontier<'_>, cands: &mut Candidates<'_>) {
+        if variable != self.variable {
+            return;
+        }
+        for i in 0..cands.len() {
+            if cands.is_live(i) && self.values.binary_search(&cands.values()[i]).is_err() {
+                cands.kill(i);
+            }
+        }
+    }
+
+    fn satisfied(&self, binding: &Binding) -> bool {
+        binding
+            .get(self.variable)
+            .is_none_or(|value| self.values.binary_search(value).is_ok())
+    }
 }
 
 impl TriblePattern for HostFacts<'_> {
