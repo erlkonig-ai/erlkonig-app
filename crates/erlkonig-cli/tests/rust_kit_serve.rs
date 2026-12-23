@@ -345,8 +345,8 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
     //    (from a literal `erlkonig-app` repo) plus `faculties` schema/read
     //    sources into `Code`, delete both repos from disk, and compile/publish
     //    all 10 Goals tools via live `faculty_compile_publish` manifest mode
-    //    against the startup-loaded `erlkonig-guest` kit with zero hand-written
-    //    JSON schemas or source rewriting!
+    //    against the startup-loaded `erlkonig-guest` kit. The manifest itself
+    //    must supply every description and schema after the checkouts disappear.
     let raw_toml = fs::read_to_string(guests_dir.join("goals/Cargo.toml")).unwrap();
     let raw_lib = fs::read_to_string(guests_dir.join("goals/src/lib.rs")).unwrap();
     assert!(
@@ -446,11 +446,10 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
             "path": "guests/goals/Cargo.toml"
         })
     );
-    assert!(
-        publish_out["schema_source"]
-            .as_str()
-            .is_some_and(|s| s.contains("NativeFaculties")),
-        "missing schema_source provenance: {publish_out}"
+    assert_eq!(
+        publish_out["schema_source"],
+        "explicit manifest descriptions and schemas",
+        "Goals must publish from the pinned manifest without host schemas: {publish_out}"
     );
     let published_entries = publish_out["published"]
         .as_array()
