@@ -1,12 +1,16 @@
 //! Core pure-pile Memory journal tools (`memory_raw`, `memory_meta`,
-//! `memory_create`, `memory_correct`, `memory_respan`, `memory_tag`,
+//! `memory_create`, `memory_correct`, `memory_respan`,
+//! `memory_respan_instants`, `memory_respan_seams`, `memory_tag`,
 //! `memory_list`, `memory_check`, `memory_density`) as a native Rust guest.
 //!
-//! Leaves image-transcoding `memory_show`, host-path `memory_image`, BM25
-//! `memory_search`, WeMM `memory_similar`, cover-engine `memory_context`/
-//! `memory_churn`, Cognition/Archive `memory_turn`/`memory_provenance`,
-//! Comb-cursor `memory_consolidate_*`/`memory_replay_*`, and bulk-repair
-//! `memory_respan_instants`/`memory_respan_seams` on built-in Rust.
+//! Leaves image-transcoding `memory_show`/`memory_turn`, host-path
+//! `memory_image`, BM25 `memory_search`, WeMM `memory_similar`, cover-engine
+//! `memory_context`/`memory_churn`, Archive-scanning `memory_provenance`, and
+//! Comb-cursor `memory_consolidate`/`memory_replay` on built-in Rust. Note on
+//! output-budget ordering: hosted `memory_respan_instants`/`memory_respan_seams`
+//! emit their bounded example lines (at most 3 per category / 12 seam lines)
+//! before `publish_memory` and the closing summary after, whereas `host_abi`
+//! commits staged fragments before emitting the guest's rendered text.
 //!
 //! Compiles `faculties/src/schemas/relations.rs` and
 //! `faculties/src/schemas/blockdag.rs` directly via `#[path]` (zero new
@@ -160,6 +164,8 @@ erlkonig_guest::export_faculty! {
     "erlkonig_memory_create" => memory_create,
     "erlkonig_memory_correct" => memory_correct,
     "erlkonig_memory_respan" => memory_respan,
+    "erlkonig_memory_respan_instants" => memory_respan_instants,
+    "erlkonig_memory_respan_seams" => memory_respan_seams,
     "erlkonig_memory_tag" => memory_tag,
     "erlkonig_memory_list" => memory_list,
     "erlkonig_memory_check" => memory_check,
@@ -1726,6 +1732,71 @@ fn memory_correct(host: &Host) -> Result<String, String> {
     Ok(out)
 }
 
+fn respan_fragment_for<P: TriblePattern>(
+    space: &P,
+    texts: &HostTexts<'_>,
+    old: Id,
+    range: (i128, i128),
+) -> Result<(Fragment, Id), String> {
+    if let (Some(s), Some(e)) = (chunk_start_at(space, old), chunk_end_at(space, old)) {
+        if (interval_lower(s), interval_upper(e)) == range {
+            return Err(format!(
+                "memory {old:x} already spans {}",
+                format_time_range(range.0, range.1)
+            ));
+        }
+    }
+    let Some(summary_handle) = chunk_summary_handle(space, old) else {
+        return Err(format!(
+            "memory {old:x} has no text summary; respanning an image memory is not supported yet"
+        ));
+    };
+    let summary: View<str> = texts
+        .get(summary_handle)
+        .map_err(|e| format!("read the memory's text: {e}"))?;
+    let mut tags = BTreeSet::new();
+    if let Some(handle) = chunk_lens_handle(space, old) {
+        let lens: View<str> = texts
+            .get(handle)
+            .map_err(|e| format!("read the memory's lens: {e}"))?;
+        tags.insert(lens.as_ref().to_owned());
+    }
+    let corrects = find!(
+        of: Id,
+        pattern!(space, [{
+            old @ metadata::tag: &KIND_CHUNK_ID,
+            correction::of: ?of,
+        }])
+    )
+    .min();
+    let references: BTreeSet<Id> = chunk_references(space, old).into_iter().collect();
+    let (mut fragment, moved) = build_text_chunk_fragment(
+        summary.as_ref().to_owned(),
+        None,
+        point_interval(range.0)?,
+        point_interval(range.1)?,
+        &tags,
+        &references,
+        chunk_about_exec_result(space, old),
+        chunk_about_archive_message(space, old),
+        &BTreeSet::new(),
+        corrects,
+    )?;
+    if moved == old {
+        return Err(format!(
+            "memory {old:x} already spans {}",
+            format_time_range(range.0, range.1)
+        ));
+    }
+    let carried: BTreeSet<Id> =
+        find!(tag: Id, pattern!(space, [{ old @ metadata::tag: ?tag }])).collect();
+    fragment += entity! { ExclusiveId::force_ref(&moved) @ metadata::tag*: carried.iter() };
+    let written = chunk_observed_at(space, old);
+    fragment += entity! { ExclusiveId::force_ref(&moved) @ metadata::created_at*: written.iter() };
+    fragment += respan_edge(moved, old);
+    Ok((fragment, moved))
+}
+
 fn memory_respan(host: &Host) -> Result<String, String> {
     host.only_arguments(&["id", "range"])?;
     let selector = required_string(host, "id")?;
@@ -1741,63 +1812,7 @@ fn memory_respan(host: &Host) -> Result<String, String> {
     let texts = host.texts();
     let old = resolve_chunk_id(&space, &selector)?;
     let previous_range = chunk_span_str(&space, old);
-
-    if let (Some(s), Some(e)) = (chunk_start_at(&space, old), chunk_end_at(&space, old)) {
-        if (interval_lower(s), interval_upper(e)) == range {
-            return Err(format!(
-                "memory {old:x} already spans {}",
-                format_time_range(range.0, range.1)
-            ));
-        }
-    }
-    let Some(summary_handle) = chunk_summary_handle(&space, old) else {
-        return Err(format!(
-            "memory {old:x} has no text summary; respanning an image memory is not supported yet"
-        ));
-    };
-    let summary: View<str> = texts
-        .get(summary_handle)
-        .map_err(|e| format!("read the memory's text: {e}"))?;
-    let mut tags = BTreeSet::new();
-    if let Some(handle) = chunk_lens_handle(&space, old) {
-        let lens: View<str> = texts
-            .get(handle)
-            .map_err(|e| format!("read the memory's lens: {e}"))?;
-        tags.insert(lens.as_ref().to_owned());
-    }
-    let corrects = find!(
-        of: Id,
-        pattern!(&space, [{
-            old @ metadata::tag: &KIND_CHUNK_ID,
-            correction::of: ?of,
-        }])
-    )
-    .min();
-    let references: BTreeSet<Id> = chunk_references(&space, old).into_iter().collect();
-    let (mut fragment, moved) = build_text_chunk_fragment(
-        summary.as_ref().to_owned(),
-        None,
-        point_interval(range.0)?,
-        point_interval(range.1)?,
-        &tags,
-        &references,
-        chunk_about_exec_result(&space, old),
-        chunk_about_archive_message(&space, old),
-        &BTreeSet::new(),
-        corrects,
-    )?;
-    if moved == old {
-        return Err(format!(
-            "memory {old:x} already spans {}",
-            format_time_range(range.0, range.1)
-        ));
-    }
-    let carried: BTreeSet<Id> =
-        find!(tag: Id, pattern!(&space, [{ old @ metadata::tag: ?tag }])).collect();
-    fragment += entity! { ExclusiveId::force_ref(&moved) @ metadata::tag*: carried.iter() };
-    let written = chunk_observed_at(&space, old);
-    fragment += entity! { ExclusiveId::force_ref(&moved) @ metadata::created_at*: written.iter() };
-    fragment += respan_edge(moved, old);
+    let (fragment, moved) = respan_fragment_for(&space, &texts, old, range)?;
     host.stage_fragment(MEMORY_SCOPE_ID, &fragment)?;
 
     let mut out = String::new();
@@ -1808,6 +1823,225 @@ fn memory_respan(host: &Host) -> Result<String, String> {
         "  the same memory as {old:x} ({previous_range}), which stands aside"
     )
     .unwrap();
+    Ok(out)
+}
+
+fn leading_range(text: &str, stamp: i128) -> Option<(i128, i128)> {
+    let text = text.trim_start();
+    let tokens: Vec<&str> = text.split_whitespace().take(4).collect();
+    let first = *tokens.first()?;
+    if let Some(number) = first
+        .strip_suffix('m')
+        .or_else(|| first.strip_suffix('h'))
+        .or_else(|| first.strip_suffix('s'))
+    {
+        if let Ok(n) = number.parse::<f64>() {
+            if n > 0.0 && n.is_finite() && tokens.len() > 1 {
+                let unit = match first.chars().last()? {
+                    'h' => 3600.0,
+                    'm' => 60.0,
+                    _ => 1.0,
+                };
+                let dur_ns = (n * unit * (NANOS_PER_SECOND as f64)).round() as i128;
+                return Some((stamp - dur_ns, stamp));
+            }
+        }
+    }
+    let looks_like_date =
+        |t: &str| t.len() >= 10 && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-';
+    let mut joined = String::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        if looks_like_date(t) && t.len() == 10 && i + 1 < tokens.len() {
+            joined.push_str(t);
+            joined.push('T');
+            joined.push_str(tokens[i + 1]);
+            i += 2;
+        } else {
+            joined.push_str(t);
+            i += 1;
+        }
+        if joined.contains("..") || joined.contains('/') {
+            break;
+        }
+        joined.push(' ');
+    }
+    let head = joined.split_whitespace().next()?;
+    if !looks_like_date(head) {
+        return None;
+    }
+    let (a, b) = head.split_once("..").or_else(|| head.split_once('/'))?;
+    let from = parse_written_stamp(a)?;
+    let to = parse_written_stamp(b)?;
+    (from < to).then_some((from, to))
+}
+
+fn memory_respan_instants(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["dry_run"])?;
+    let dry_run = host.flag("dry_run")?.unwrap_or(false);
+
+    if !host.role_present(MEMORY_SCOPE_ID)? {
+        return Err("workspace collection role memory is unconfigured".to_owned());
+    }
+    host.require_complete(MEMORY_SCOPE_ID)?;
+    let space = host.facts(MEMORY_SCOPE_ID);
+    let texts = host.texts();
+
+    let two_days_ns: i128 = 2 * SECS_PER_DAY * NANOS_PER_SECOND;
+    let mut counts = BTreeMap::<&str, usize>::new();
+    let mut examples = BTreeMap::<&str, Vec<String>>::new();
+    let mut batch = Fragment::empty();
+    let mut planned = 0usize;
+
+    for id in all_chunk_ids(&space) {
+        let (Some(s), Some(e)) = (chunk_start_at(&space, id), chunk_end_at(&space, id)) else {
+            continue;
+        };
+        let (start, end) = (interval_lower(s), interval_upper(e));
+        if start < end {
+            continue;
+        }
+        let Some(summary_handle) = chunk_summary_handle(&space, id) else {
+            *counts.entry("image (skipped)").or_default() += 1;
+            continue;
+        };
+        let already = find!(
+            n: Id,
+            pattern!(&space, [{ ?n @ metadata::tag: &KIND_CHUNK_ID, metadata::supersedes: id }])
+        )
+        .any(|n| chunk_summary_handle(&space, n) == Some(summary_handle));
+        if already {
+            *counts.entry("already respanned").or_default() += 1;
+            continue;
+        }
+        let text: View<str> = texts
+            .get(summary_handle)
+            .map_err(|e| format!("read a memory's text: {e}"))?;
+        let (category, range) = if start > end {
+            ("inverted, turned forward", (end, start))
+        } else if let Some(range) = leading_range(text.as_ref(), start) {
+            let near = |t: i128| (t - start).abs() < two_days_ns;
+            if near(range.0) || near(range.1) {
+                ("range in its own text", range)
+            } else {
+                (
+                    "far-off range in text (given a moment; review)",
+                    (start - MOMENT_NS, start),
+                )
+            }
+        } else {
+            ("a moment ending at the stamp", (start - MOMENT_NS, start))
+        };
+        *counts.entry(category).or_default() += 1;
+        let shown = examples.entry(category).or_default();
+        if shown.len() < 3 {
+            let head: String = text.as_ref().chars().take(70).collect();
+            shown.push(format!(
+                "  {:x} {} -> {}  {:?}",
+                id,
+                format_time_range(start, end),
+                format_time_range(range.0, range.1),
+                head
+            ));
+        }
+        if !dry_run {
+            let (fragment, _) = respan_fragment_for(&space, &texts, id, range)?;
+            batch += fragment;
+        }
+        planned += 1;
+    }
+
+    let mut out = String::new();
+    for (category, n) in &counts {
+        writeln!(out, "{n:>6}  {category}").unwrap();
+        for line in examples.get(category).into_iter().flatten() {
+            writeln!(out, "{line}").unwrap();
+        }
+    }
+    if dry_run {
+        writeln!(
+            out,
+            "dry run: {planned} respan(s) would be written as one commit"
+        )
+        .unwrap();
+        return Ok(out);
+    }
+    if planned == 0 {
+        writeln!(out, "nothing to do").unwrap();
+        return Ok(out);
+    }
+    host.stage_fragment(MEMORY_SCOPE_ID, &batch)?;
+    writeln!(out, "{planned} respan(s) written as one commit").unwrap();
+    Ok(out)
+}
+
+fn memory_respan_seams(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["dry_run"])?;
+    let dry_run = host.flag("dry_run")?.unwrap_or(false);
+
+    if !host.role_present(MEMORY_SCOPE_ID)? {
+        return Err("workspace collection role memory is unconfigured".to_owned());
+    }
+    host.require_complete(MEMORY_SCOPE_ID)?;
+    let space = host.facts(MEMORY_SCOPE_ID);
+    let texts = host.texts();
+
+    let spans = collect_chunk_spans(&space);
+    let mut starts: Vec<i128> = spans.iter().map(|s| s.0).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let hour: i128 = 3_600 * NANOS_PER_SECOND;
+    let minute: i128 = 60 * NANOS_PER_SECOND;
+    let mut batch = Fragment::empty();
+    let mut planned = Vec::new();
+
+    for &(start, end, id) in &spans {
+        if end - start < hour {
+            continue;
+        }
+        let next = match starts.binary_search(&end) {
+            Ok(k) => starts.get(k + 1).copied(),
+            Err(k) => starts.get(k).copied(),
+        };
+        let Some(next) = next else { continue };
+        if next <= end || next - end > minute {
+            continue;
+        }
+        let range = (start, next);
+        planned.push((
+            id,
+            format_time_range(start, end),
+            format_time_range(range.0, range.1),
+        ));
+        if !dry_run {
+            let (fragment, _) = respan_fragment_for(&space, &texts, id, range)?;
+            batch += fragment;
+        }
+    }
+
+    let mut out = String::new();
+    for (id, from, to) in planned.iter().take(12) {
+        writeln!(out, "  {id:x} {from} -> {to}").unwrap();
+    }
+    if planned.len() > 12 {
+        writeln!(out, "  ... {} more", planned.len() - 12).unwrap();
+    }
+    if dry_run {
+        writeln!(
+            out,
+            "dry run: {} seam(s) would be closed as one commit",
+            planned.len()
+        )
+        .unwrap();
+        return Ok(out);
+    }
+    if planned.is_empty() {
+        writeln!(out, "nothing to do").unwrap();
+        return Ok(out);
+    }
+    host.stage_fragment(MEMORY_SCOPE_ID, &batch)?;
+    writeln!(out, "{} seam(s) closed as one commit", planned.len()).unwrap();
     Ok(out)
 }
 
