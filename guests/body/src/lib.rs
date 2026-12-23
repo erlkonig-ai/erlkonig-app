@@ -12,9 +12,7 @@
 //!   `(tai_ns, id)`, reading notes and only unknown modality blobs (never
 //!   fetching `capture::frame` or `capture::pose`), with exact `hifitime`
 //!   `ISO8601` TAI formatting (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnn TAI`),
-//! - `body_intent_get`: strict complete read (`OP_REQUIRE_COMPLETE`) over the
-//!   maintained LWW register `(metadata::tag, metadata::created_at)` via
-//!   `Host::register`, breaking equal-time ties by intrinsic event ID,
+//! - `body_intent_get`: complete facts, latest intent by time then ID,
 //! - `body_intent_set`: appends a timestamped literal VLA intent point record
 //!   and prints its exact 12-hex prefix confirmation.
 
@@ -24,23 +22,19 @@ use anybytes::View;
 use erlkonig_guest::Host;
 use triblespace::core::id::Id;
 use triblespace::core::metadata;
-use triblespace::core::query::ContainsConstraint;
 use triblespace::core::repo::BlobStoreGet;
 use triblespace::macros::{entity, find, pattern};
 use triblespace::prelude::{
-    and,
+    Fragment, Inline, IntoBlob, TryFromInline,
     blobencodings::UTF8String,
     inlineencodings::{Handle, NsTAIInterval},
-    Fragment, Inline, IntoBlob, TryFromInline,
 };
 
 #[allow(dead_code)]
 #[path = "../../../../faculties/src/schemas/body.rs"]
 mod body_schema;
 
-use body_schema::{
-    capture, intent, DEFAULT_SCOPE_ID as BODY_SCOPE_ID, KIND_CAPTURE, KIND_INTENT,
-};
+use body_schema::{DEFAULT_SCOPE_ID as BODY_SCOPE_ID, KIND_CAPTURE, KIND_INTENT, capture, intent};
 
 type TextHandle = Inline<Handle<UTF8String>>;
 type IntervalValue = Inline<NsTAIInterval>;
@@ -194,20 +188,7 @@ fn body_intent_get(host: &Host) -> Result<String, String> {
     host.require_complete(BODY_SCOPE_ID)?;
 
     let facts = host.facts(BODY_SCOPE_ID);
-    let intents = host.register(BODY_SCOPE_ID, metadata::tag.id(), metadata::created_at.id());
-    let winner = find!(
-        (id: Id, created_at: IntervalValue, text: TextHandle),
-        and!(
-            intents.has(id),
-            pattern!(&facts, [{ ?id @
-                metadata::tag: &KIND_INTENT,
-                metadata::created_at: ?created_at,
-                intent::text: ?text,
-            }])
-        )
-    )
-    .min_by_key(|(_, created_at, text)| (*created_at, *text));
-
+    let winner = intent::latest(&facts);
     let Some((id, _, text_handle)) = winner else {
         return Ok("(no intent yet — gemma hasn't reasoned anything)\n".to_owned());
     };
@@ -232,9 +213,7 @@ fn body_intent_set(host: &Host) -> Result<String, String> {
         metadata::created_at: created,
         intent::text: text_handle,
     };
-    let id = intent_entity
-        .root()
-        .expect("intent has one intrinsic root");
+    let id = intent_entity.root().expect("intent has one intrinsic root");
     fragment += intent_entity;
 
     host.stage_fragment(BODY_SCOPE_ID, &fragment)?;
