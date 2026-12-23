@@ -1,0 +1,702 @@
+//! Pure-pile Code catalogue query tools (`code_find`, `code_uses`, `code_show`,
+//! `code_dup`, `code_stats`) as a native Rust guest (`guests/code`), verified
+//! byte-for-byte against hosted `faculties::code::mcp::Code`, including:
+//! - empty-pile provenance footer ("searched NOTHING"),
+//! - multi-repo and multi-revision selection (`main` ref-mark recency,
+//!   fallback "newest observed; no scan of this repository is marked main",
+//!   `worktree`, `repo@commit`, `ref:<name>`, `repo` and `kind` filters),
+//! - `code_find` exact hits with signatures & docs, ABSENT verdict with
+//!   camelCase/snake_case near-miss declarations,
+//! - `code_uses` exact mentions, `kind`-filtered mentions, `imports: true`
+//!   root counting, NOT NAMED ANYWHERE, and the >=60-item unresolved-mention
+//!   spread caveat,
+//! - `code_show` by exact name and hex id prefix, multi-placement deduplication
+//!   across repos, `source: true` line slicing, and non-fatal missing unit
+//!   content blobs via `OP_TRY_GET_BLOB`,
+//! - `code_dup` exact cross-repo and same-repo duplicate grouping with
+//!   `min_lines` and `cross_repo` filtering,
+//! - `code_stats` per-revision unit/placement/parse-failure/kind tallies,
+//! - tolerant partial-cover reads with unread-foundation notes, argument
+//!   validation and missing-role refusals, and default `RustDepKit`
+//!   compilation with zero mirrored `code::*` pins.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, LazyLock};
+
+use anyhow::{anyhow, Result};
+use faculties::code::{
+    self, extract, mcp as hosted_mcp, IntervalValue,
+};
+use faculties::mcp::{Bytes, Faculty};
+use faculties::out::{Out, Part};
+use faculties::schemas::code::{Language, DEFAULT_SCOPE_ID as CODE};
+use faculties::storage::Storage;
+use serde_json::{json, Value};
+use triblespace::core::capability::CapabilityResource;
+use triblespace::core::collection::{private_policy, Collection, CollectionStoreExt};
+use triblespace::core::repo::StorageFlush;
+use triblespace::prelude::blobencodings::{SimpleArchive, UTF8String};
+use triblespace::prelude::inlineencodings::Handle;
+use triblespace::prelude::{genid, Fragment, Id, Inline, TryToInline};
+
+use super::*;
+use crate::faculty_artifact::{artifact_resource, FacultyExportSpec, LoadedFaculty};
+use crate::rust_faculty::{
+    build_input_resource as rust_build_input_resource, compile_verified_sources, RustBuildSpec,
+    RustDepKit, RustSourceFile, RustToolchain, DEFAULT_RUST_GUEST_DIRECT_CRATES,
+    DEFAULT_RUST_GUEST_PACKAGE,
+};
+
+const SYM_FIND: &str = "erlkonig_code_find";
+const SYM_USES: &str = "erlkonig_code_uses";
+const SYM_SHOW: &str = "erlkonig_code_show";
+const SYM_DUP: &str = "erlkonig_code_dup";
+const SYM_STATS: &str = "erlkonig_code_stats";
+
+const ALL_SYMBOLS: [&str; 5] = [SYM_FIND, SYM_USES, SYM_SHOW, SYM_DUP, SYM_STATS];
+
+/// Build the `erlkonig-code-guest` cdylib once per test binary.
+static CODE_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
+    let target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+        .map_or_else(|| guests.join("target"), PathBuf::from);
+    let built = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "erlkonig-code-guest",
+        ])
+        .arg("--target-dir")
+        .arg(&target)
+        .current_dir(&guests)
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "build erlkonig-code-guest failed:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let name = if cfg!(target_os = "macos") {
+        "liberlkonig_code_guest.dylib"
+    } else {
+        "liberlkonig_code_guest.so"
+    };
+    std::fs::read(target.join("release").join(name)).unwrap()
+});
+
+#[derive(Debug, Eq, PartialEq)]
+struct Rendered {
+    text: String,
+    notes: Vec<String>,
+}
+
+fn tai_point(secs: i128) -> IntervalValue {
+    let ns = secs * 1_000_000_000;
+    (ns, ns).try_to_inline().expect("valid point TAI interval")
+}
+
+struct CodeFixture {
+    _dir: tempfile::TempDir,
+    storage: Storage,
+    code_source: Collection<SimpleArchive>,
+    hosted: hosted_mcp::Code,
+    workspace_id: Id,
+    guest: Arc<LoadedFaculty>,
+}
+
+impl CodeFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = crate::paths::Layout::new(dir.path().join("data"));
+        std::fs::create_dir_all(&layout.dir).unwrap();
+        crate::init::prepare(&layout.bootstrap()).unwrap();
+        let pile_path = layout.default_pile();
+        let storage = Storage::shared_local(pile_path, Some(layout.default_key()));
+        let code_source = storage
+            .with_store(|store, signer, _| {
+                let code_source: Collection<SimpleArchive> = store
+                    .collection("code", private_policy(signer.verifying_key()))
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(code_source)
+            })
+            .unwrap();
+
+        let scoped = storage.with_collections(BTreeMap::from([(CODE, code_source.into())]));
+        let hosted = hosted_mcp::Code::with_storage(scoped.clone());
+        let inputs = CapabilityResource::new([0xC0; 32]);
+        let guest = LoadedFaculty::load_verified_bytes(
+            inputs,
+            artifact_resource(inputs, &CODE_IMAGE),
+            &CODE_IMAGE,
+        )
+        .unwrap();
+
+        Self {
+            _dir: dir,
+            storage: scoped,
+            code_source,
+            hosted,
+            workspace_id: genid().id,
+            guest,
+        }
+    }
+
+    fn commit_code(&self, fragment: Fragment) {
+        self.storage
+            .with_authored(|writer, _| {
+                writer.commit(self.code_source, fragment)?;
+                writer.ensure_downstream(self.code_source)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn raw_commit_code(&self, fragment: Fragment) {
+        self.storage
+            .with_store(|store, signer, _| {
+                store
+                    .commit(self.code_source, signer, fragment)
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn add_scan(
+        &self,
+        repo: &str,
+        commit: &str,
+        observed_secs: i128,
+        mode: &str,
+        refs: &[(&str, i128)],
+        files: &[(&str, &str)],
+    ) -> Id {
+        let mut frag = code::law_fragment();
+        let repo_h = frag.put::<UTF8String, _>(repo.to_owned());
+        let commit_h = frag.put::<UTF8String, _>(commit.to_owned());
+        let scan_core = code::scan_core(repo_h, commit_h);
+        let scan = scan_core.root().expect("scan root");
+        frag += scan_core;
+        frag += code::scan_annotation(scan, tai_point(observed_secs), mode);
+
+        for (ref_name, seen_secs) in refs {
+            let ref_h = frag.put::<UTF8String, _>((*ref_name).to_owned());
+            let mark_core = code::ref_mark_core(scan, ref_h);
+            let mark = mark_core.root().expect("mark root");
+            frag += mark_core;
+            frag += code::ref_mark_seen(mark, tai_point(*seen_secs));
+        }
+
+        for (path, source) in files {
+            let lang = Language::of_path(path).expect("supported language");
+            let extracted = extract::extract(source, lang);
+            let (unit_frag, unit) =
+                code::unit_fragment(repo, path, lang, source.as_bytes(), &extracted);
+            frag += unit_frag;
+            frag += code::scan_holds(scan, unit);
+        }
+
+        self.commit_code(frag);
+        scan
+    }
+
+    fn call_guest_roles(
+        &self,
+        symbol: &str,
+        read_roles: BTreeSet<Id>,
+        args: &Value,
+    ) -> Result<Rendered> {
+        let mut routes = BTreeMap::new();
+        if read_roles.contains(&CODE) {
+            routes.insert(CODE, self.code_source.into());
+        }
+        let host = ScopedWorkspaceHost {
+            workspace_id: self.workspace_id,
+            allowed_roles: read_roles,
+            allowed_write_roles: BTreeSet::new(),
+            scoped_storage: self.storage.clone().with_collections(routes),
+        };
+        let mut rendered = Rendered {
+            text: String::new(),
+            notes: Vec::new(),
+        };
+        let mut emit = |part| {
+            match part {
+                Part::Text { text } => rendered.text.push_str(&text),
+                Part::Note { text } => rendered.notes.push(text),
+                other => panic!("unexpected part: {other:?}"),
+            }
+            Ok(())
+        };
+        host_abi::invoke_host_bytes(
+            &self.guest,
+            symbol,
+            &host,
+            args.as_object().unwrap(),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(rendered)
+    }
+
+    fn call_guest(&self, symbol: &str, args: &Value) -> Result<Rendered> {
+        self.call_guest_roles(symbol, BTreeSet::from([CODE]), args)
+    }
+
+    fn call_hosted(&self, tool: &str, args: &Value) -> Result<Rendered> {
+        let mut rendered = Rendered {
+            text: String::new(),
+            notes: Vec::new(),
+        };
+        let mut emit = |part| {
+            match part {
+                Part::Text { text } => rendered.text.push_str(&text),
+                Part::Note { text } => rendered.notes.push(text),
+                other => panic!("unexpected part: {other:?}"),
+            }
+            Ok(())
+        };
+        self.hosted.call(
+            tool,
+            Bytes::from(serde_json::to_vec(args)?),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(rendered)
+    }
+
+    fn assert_parity(&self, tool: &str, symbol: &str, args: &Value) -> Rendered {
+        let hosted = self
+            .call_hosted(tool, args)
+            .unwrap_or_else(|e| panic!("hosted {tool}({args}) failed: {e:?}"));
+        let guest = self
+            .call_guest(symbol, args)
+            .unwrap_or_else(|e| panic!("guest {symbol}({args}) failed: {e:?}"));
+        assert_eq!(
+            guest.text, hosted.text,
+            "byte-for-byte mismatch for {tool}({args})"
+        );
+        assert_eq!(
+            guest.notes, hosted.notes,
+            "notes mismatch for {tool}({args})"
+        );
+        guest
+    }
+}
+
+const SHARED_HELPER_SRC: &str = r#"use alpha_crate::signal::Beacon;
+
+/// Shared multi-line helper kept byte-identical across repositories.
+pub fn shared_lattice_step(input: u64) -> u64 {
+    let a = input.wrapping_add(1);
+    let b = a.wrapping_mul(3);
+    let c = b ^ 0x55aa;
+    let d = c.rotate_left(7);
+    let e = d.wrapping_add(a);
+    let f = e.wrapping_sub(b);
+    let g = f ^ c;
+    g + 42
+}
+
+/// Core learner state.
+pub struct Learner {
+    pub steps: u64,
+}
+"#;
+
+const SHORT_DUP_SRC: &str = r#"/// Tiny duplicate below default 8-line floor.
+pub fn tiny_dup(x: u64) -> u64 {
+    x + 1
+}
+"#;
+
+fn populate_corpus(fx: &CodeFixture) {
+    // Repo alpha: old main commit.
+    fx.add_scan(
+        "alpha",
+        "11111111aaaa0000",
+        1_700_000_100,
+        "commit",
+        &[("main", 1_700_000_100)],
+        &[(
+            "src/legacy.rs",
+            "/// Old definition removed before latest main.\npub fn retired_probe() -> bool {\n    true\n}\n",
+        )],
+    );
+
+    // Build a file with 62 functions mentioning `CommonToken` to exercise the >=60 spread caveat.
+    let mut noisy_src = String::from("use common_root::Thing;\n\npub struct CommonToken;\n\n");
+    for idx in 0..62 {
+        noisy_src.push_str(&format!(
+            "pub fn use_common_{idx}(_t: CommonToken) -> usize {{ {idx} }}\n"
+        ));
+    }
+
+    // Repo alpha: newer main commit + lane/x ref mark + broken file for parse_failures.
+    fx.add_scan(
+        "alpha",
+        "22222222bbbb0000",
+        1_700_000_200,
+        "head",
+        &[("main", 1_700_000_250), ("lane/x", 1_700_000_260)],
+        &[
+            ("src/lib.rs", SHARED_HELPER_SRC),
+            ("src/short_a.rs", SHORT_DUP_SRC),
+            ("src/short_b.rs", SHORT_DUP_SRC),
+            ("src/noisy.rs", &noisy_src),
+            ("src/broken.rs", "pub fn broken_syntax( -> {\n"),
+        ],
+    );
+
+    // Repo alpha: worktree scan.
+    fx.add_scan(
+        "alpha",
+        "worktree:deadbeef01234567",
+        1_700_000_300,
+        "worktree",
+        &[],
+        &[(
+            "src/wip.rs",
+            "/// Worktree-only helper.\npub fn wip_only() -> u32 {\n    7\n}\n",
+        )],
+    );
+
+    // Repo beta: NO `main` mark — exercises newest-observed fallback + cross-repo exact duplicate.
+    fx.add_scan(
+        "beta",
+        "33333333cccc0000",
+        1_700_000_150,
+        "commit",
+        &[],
+        &[(
+            "src/mirror.rs",
+            &format!("{SHARED_HELPER_SRC}\npub struct Builder;\n"),
+        )],
+    );
+}
+
+#[test]
+fn code_guest_matches_hosted_across_all_five_pure_pile_tools() {
+    let fx = CodeFixture::new();
+
+    // Empty pile: every tool emits the exact "searched NOTHING" provenance footer.
+    fx.assert_parity("code_find", SYM_FIND, &json!({"name": "Anything"}));
+    fx.assert_parity("code_uses", SYM_USES, &json!({"identifier": "Anything"}));
+    fx.assert_parity(
+        "code_uses",
+        SYM_USES,
+        &json!({"identifier": "std", "imports": true}),
+    );
+    fx.assert_parity("code_dup", SYM_DUP, &json!({}));
+    fx.assert_parity("code_stats", SYM_STATS, &json!({}));
+
+    populate_corpus(&fx);
+
+    // 1. code_find: exact hits, filters, ABSENT with camelCase near-misses, and revision selectors.
+    let found = fx.assert_parity("code_find", SYM_FIND, &json!({"name": "shared_lattice_step"}));
+    assert!(found.text.contains("shared_lattice_step — 2 declaration(s)"));
+    assert!(found.text.contains("alpha@22222222 (main)"));
+    assert!(found.text.contains("beta@33333333 (newest observed; no scan of this repository is marked main)"));
+
+    fx.assert_parity(
+        "code_find",
+        SYM_FIND,
+        &json!({"name": "shared_lattice_step", "repo": "alpha", "kind": "fn"}),
+    );
+    let absent = fx.assert_parity("code_find", SYM_FIND, &json!({"name": "LearnerBuilder"}));
+    assert!(absent.text.contains("LearnerBuilder — ABSENT"));
+    assert!(absent.text.contains("nearby (NOT answers; name-similar declarations):"));
+    assert!(absent.text.contains("Learner"));
+    assert!(absent.text.contains("Builder"));
+
+    fx.assert_parity(
+        "code_find",
+        SYM_FIND,
+        &json!({"name": "retired_probe", "at": "alpha@11111111"}),
+    );
+    fx.assert_parity(
+        "code_find",
+        SYM_FIND,
+        &json!({"name": "wip_only", "at": "worktree"}),
+    );
+    fx.assert_parity(
+        "code_find",
+        SYM_FIND,
+        &json!({"name": "Learner", "at": "alpha@ref:lane/x"}),
+    );
+
+    // 2. code_uses: exact mentions, kind filter, imports count, NOT NAMED ANYWHERE, and >=60 caveat.
+    fx.assert_parity("code_uses", SYM_USES, &json!({"identifier": "Beacon"}));
+    fx.assert_parity(
+        "code_uses",
+        SYM_USES,
+        &json!({"identifier": "alpha_crate", "imports": true}),
+    );
+    fx.assert_parity(
+        "code_uses",
+        SYM_USES,
+        &json!({"identifier": "never_named_anywhere_xyz"}),
+    );
+    let spread = fx.assert_parity("code_uses", SYM_USES, &json!({"identifier": "CommonToken"}));
+    assert!(spread.text.contains("`mentions` is UNRESOLVED:"));
+    fx.assert_parity(
+        "code_uses",
+        SYM_USES,
+        &json!({"identifier": "CommonToken", "kind": "struct", "repo": "alpha"}),
+    );
+
+    // 3. code_show: by name, multi-placement, with source, and by hex prefix.
+    let shown = fx.assert_parity(
+        "code_show",
+        SYM_SHOW,
+        &json!({"selector": "shared_lattice_step", "source": true}),
+    );
+    assert!(shown.text.contains("placed in 2 location(s)"));
+    assert!(shown.text.contains("pub fn shared_lattice_step(input: u64) -> u64 {"));
+    let item_hex = shown
+        .text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("item "))
+        .expect("item <hex> header")
+        .to_owned();
+    fx.assert_parity(
+        "code_show",
+        SYM_SHOW,
+        &json!({"selector": &item_hex[..8], "source": false, "repo": "beta"}),
+    );
+
+    // 4. code_dup: default min_lines=8 (only shared_lattice_step), min_lines=2 (adds tiny_dup),
+    //    and cross_repo=true (keeps shared_lattice_step, drops same-repo tiny_dup).
+    let dup_default = fx.assert_parity("code_dup", SYM_DUP, &json!({}));
+    assert!(dup_default.text.contains("fn shared_lattice_step — 2 placement(s)"));
+    assert!(!dup_default.text.contains("tiny_dup"));
+
+    let dup_low = fx.assert_parity("code_dup", SYM_DUP, &json!({"min_lines": 2}));
+    assert!(dup_low.text.contains("tiny_dup"));
+
+    let dup_cross = fx.assert_parity(
+        "code_dup",
+        SYM_DUP,
+        &json!({"min_lines": 2, "cross_repo": true}),
+    );
+    assert!(dup_cross.text.contains("shared_lattice_step"));
+    assert!(!dup_cross.text.contains("tiny_dup"));
+
+    // 5. code_stats: full corpus + single-repo + revision selector.
+    let stats = fx.assert_parity("code_stats", SYM_STATS, &json!({}));
+    assert!(stats.text.contains("1 parse failure(s)"));
+    fx.assert_parity(
+        "code_stats",
+        SYM_STATS,
+        &json!({"repo": "alpha", "at": "ref:lane/x"}),
+    );
+}
+
+#[test]
+fn code_guest_tolerates_missing_unit_content_blob_on_source_show() {
+    let fx = CodeFixture::new();
+    let src = "/// Source whose content blob is deliberately omitted.\npub fn ghost_body() -> u32 {\n    9\n}\n";
+    let lang = Language::Rust;
+    let extracted = extract::extract(src, lang);
+    let (unit_frag, unit) =
+        code::unit_fragment("gamma", "src/ghost.rs", lang, src.as_bytes(), &extracted);
+
+    // Strip ONLY the raw content blob while keeping the unit facts and text blobs intact.
+    let content_handle = code::bytes_handle(src.as_bytes());
+    let (unit_facts, mut unit_blobs) = unit_frag.into_facts_and_blobs();
+    let mut filtered_blobs = triblespace::core::blob::MemoryBlobStore::new();
+    for (handle, blob) in triblespace::core::repo::SnapshotSource::snapshot(&mut unit_blobs)
+        .unwrap()
+        .iter()
+    {
+        if handle.raw != content_handle.raw {
+            filtered_blobs.insert(blob);
+        }
+    }
+    let mut rebuilt = Fragment::empty();
+    let repo_h = rebuilt.put::<UTF8String, _>("gamma".to_owned());
+    let commit_h = rebuilt.put::<UTF8String, _>("44444444dddd0000".to_owned());
+    let scan_core = code::scan_core(repo_h, commit_h);
+    let scan = scan_core.root().unwrap();
+    rebuilt += code::law_fragment();
+    rebuilt += scan_core;
+    rebuilt += code::scan_annotation(scan, tai_point(1_700_000_400), "head");
+    rebuilt += code::scan_holds(scan, unit);
+    rebuilt += Fragment::from_facts_and_blobs(unit_facts, filtered_blobs);
+    fx.commit_code(rebuilt);
+
+    // Hosted and guest both skip the missing raw content blob cleanly without failing.
+    let shown = fx.assert_parity(
+        "code_show",
+        SYM_SHOW,
+        &json!({"selector": "ghost_body", "source": true}),
+    );
+    assert!(shown.text.contains("ghost_body"));
+    assert!(!shown.text.contains("pub fn ghost_body() -> u32 {"));
+}
+
+#[test]
+fn code_guest_tolerates_partial_cover_and_reports_unread_notes() {
+    let fx = CodeFixture::new();
+    populate_corpus(&fx);
+
+    // Commit an unmaintained raw foundation so the maintained Rank9 index has one unread foundation.
+    let mut extra = Fragment::empty();
+    let repo_h = extra.put::<UTF8String, _>("delta".to_owned());
+    let commit_h = extra.put::<UTF8String, _>("55555555eeee0000".to_owned());
+    let scan_core = code::scan_core(repo_h, commit_h);
+    let scan = scan_core.root().unwrap();
+    extra += scan_core;
+    extra += code::scan_annotation(scan, tai_point(1_700_000_500), "commit");
+    fx.raw_commit_code(extra);
+
+    let hosted = fx
+        .call_hosted("code_stats", &json!({}))
+        .expect("hosted tolerant stats");
+    let guest = fx
+        .call_guest(SYM_STATS, &json!({}))
+        .expect("guest tolerant stats");
+    assert_eq!(guest.text, hosted.text);
+    assert!(
+        !hosted.notes.is_empty() && !guest.notes.is_empty(),
+        "both hosted and guest must report the unread foundation"
+    );
+    assert!(
+        guest.notes[0].contains("could not be loaded"),
+        "expected unread foundation note, got {:?}",
+        guest.notes
+    );
+}
+
+#[test]
+fn code_guest_refuses_unknown_arguments_and_missing_role() {
+    let fx = CodeFixture::new();
+
+    // Missing required argument.
+    assert!(fx.call_guest(SYM_FIND, &json!({})).is_err());
+    assert!(fx.call_guest(SYM_USES, &json!({})).is_err());
+    assert!(fx.call_guest(SYM_SHOW, &json!({})).is_err());
+
+    // Unknown argument refused.
+    assert!(fx
+        .call_guest(SYM_STATS, &json!({"bogus": true}))
+        .is_err());
+
+    // Negative min_lines refused.
+    assert!(fx
+        .call_guest(SYM_DUP, &json!({"min_lines": -1}))
+        .is_err());
+
+    // Missing code role refused.
+    let missing_role = fx
+        .call_guest_roles(SYM_STATS, BTreeSet::new(), &json!({}))
+        .unwrap_err();
+    assert!(
+        missing_role.to_string().contains("unconfigured"),
+        "unexpected error: {missing_role}"
+    );
+
+    // Unknown code_show selector refused.
+    let missing_item = fx
+        .call_guest(SYM_SHOW, &json!({"selector": "nonexistent_symbol"}))
+        .unwrap_err();
+    assert!(
+        missing_item
+            .to_string()
+            .contains("no catalogued item matches"),
+        "unexpected error: {missing_item}"
+    );
+}
+
+#[test]
+fn code_guest_compiles_via_default_rust_dep_kit_and_runs() {
+    let mut fx = CodeFixture::new();
+    populate_corpus(&fx);
+
+    let guests_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
+    let target_dir = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
+        .map_or_else(|| guests_dir.join("target"), PathBuf::from)
+        .join("code-kit");
+    let rust_tc = RustToolchain::discover().expect("discover rustc toolchain");
+    let kit = RustDepKit::from_cargo_build(
+        &guests_dir,
+        DEFAULT_RUST_GUEST_PACKAGE,
+        DEFAULT_RUST_GUEST_DIRECT_CRATES,
+        &target_dir,
+    )
+    .expect("build default erlkonig-guest RustDepKit");
+
+    let code_src_dir = guests_dir.join("code/src");
+    let schemas_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../faculties/src/schemas");
+    let lib_src = std::fs::read_to_string(code_src_dir.join("lib.rs"))
+        .unwrap()
+        .replace(
+            r#"#[path = "../../../../faculties/src/schemas/code.rs"]"#,
+            r#"#[path = "code_schema.rs"]"#,
+        );
+    let code_schema_src = std::fs::read_to_string(schemas_dir.join("code.rs")).unwrap();
+
+    let (h_lib, h_schema) = fx
+        .storage
+        .with_store(|store, _, _| {
+            let h_lib: Inline<Handle<UTF8String>> =
+                store.put(lib_src.clone()).map_err(|e| anyhow!("{e:?}"))?;
+            let h_schema: Inline<Handle<UTF8String>> = store
+                .put(code_schema_src.clone())
+                .map_err(|e| anyhow!("{e:?}"))?;
+            store.flush().map_err(|e| anyhow!("{e:?}"))?;
+            Ok((h_lib, h_schema))
+        })
+        .unwrap();
+
+    let spec = RustBuildSpec {
+        crate_root: "lib.rs",
+        files: vec![
+            RustSourceFile {
+                path: "lib.rs",
+                blob_handle: h_lib,
+            },
+            RustSourceFile {
+                path: "code_schema.rs",
+                blob_handle: h_schema,
+            },
+        ],
+        exports: ALL_SYMBOLS
+            .iter()
+            .map(|sym| FacultyExportSpec::host_bytes(*sym))
+            .collect(),
+        kit: Some(&kit),
+    };
+    let inputs =
+        rust_build_input_resource(&rust_tc.version, &rust_tc.target_triple, &spec).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let compiled = compile_verified_sources(
+        &rust_tc,
+        inputs,
+        &spec,
+        &[("lib.rs", lib_src), ("code_schema.rs", code_schema_src)],
+        scratch.path(),
+    )
+    .expect("compile code guest via default erlkonig-guest RustDepKit");
+
+    fx.guest =
+        LoadedFaculty::load_verified_bytes(inputs, compiled.artifact_resource, &compiled.bytes)
+            .unwrap();
+
+    fx.assert_parity("code_find", SYM_FIND, &json!({"name": "shared_lattice_step"}));
+    fx.assert_parity("code_uses", SYM_USES, &json!({"identifier": "Beacon"}));
+    fx.assert_parity(
+        "code_show",
+        SYM_SHOW,
+        &json!({"selector": "shared_lattice_step", "source": true}),
+    );
+    fx.assert_parity("code_dup", SYM_DUP, &json!({"cross_repo": true}));
+    fx.assert_parity("code_stats", SYM_STATS, &json!({}));
+}
