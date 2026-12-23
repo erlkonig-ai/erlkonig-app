@@ -515,6 +515,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erlkonig-rules-view-guest"
+version = "0.1.2"
+dependencies = [
+ "anybytes",
+ "anyhow",
+ "erlkonig-guest",
+ "triblespace",
+]
+
+[[package]]
 name = "erlkonig-schema-catalog-guest"
 version = "0.1.2"
 dependencies = [

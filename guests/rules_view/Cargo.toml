@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-rules-view-guest"
+description = "Malleable Avalanche view faculty tools (rules_view_seed, rules_view_list, rules_view_show, rules_view_publish, rules_view_run) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
