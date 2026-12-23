@@ -1,0 +1,17 @@
+[package]
+name = "erlkonig-code-guest"
+description = "Pure-pile Code catalogue query tools (code_find, code_uses, code_show, code_dup, code_stats) as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
