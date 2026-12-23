@@ -341,32 +341,25 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
     );
     assert_eq!(kit_entry["digest"].as_str(), Some(expected_digest.as_str()));
 
-    // 4. Ingest `guests/goals` into `Code`, delete the repo, and compile/publish
-    //    `goals_list` + `goals_add` + `goals_move` + `goals_tag` against the
-    //    startup-loaded `erlkonig-guest` kit!
+    // 4. Ingest verbatim unmodified `guests/goals/src/lib.rs` (from a literal
+    //    `erlkonig-app` repo) plus `faculties` schema/read sources into `Code`,
+    //    delete both repos from disk, and compile/publish `goals_list` +
+    //    `goals_add` + `goals_move` + `goals_tag` against the startup-loaded
+    //    `erlkonig-guest` kit with zero source rewriting!
     let raw_lib = fs::read_to_string(guests_dir.join("goals/src/lib.rs")).unwrap();
-    let rust_lib_src = raw_lib
-        .replace(
-            "#[path = \"../../../../faculties/src/schemas/compass.rs\"]\n",
-            "",
-        )
-        .replace(
-            "#[path = \"../../../../faculties/src/goals/read.rs\"]\n",
-            "",
-        );
+    assert!(
+        raw_lib.contains(r#"#[path = "../../../../faculties/src/schemas/compass.rs"]"#)
+            && raw_lib.contains(r#"#[path = "../../../../faculties/src/goals/read.rs"]"#),
+        "expected verbatim parent-relative #[path] declarations in guests/goals/src/lib.rs"
+    );
     let compass_src =
         fs::read_to_string(manifest_dir.join("../../../faculties/src/schemas/compass.rs")).unwrap();
     let read_src =
         fs::read_to_string(manifest_dir.join("../../../faculties/src/goals/read.rs")).unwrap();
 
-    let repo_dir = scratch.0.join("serve-goals-repo");
-    fs::create_dir_all(repo_dir.join("src")).unwrap();
-    fs::write(repo_dir.join("src/lib.rs"), &rust_lib_src).unwrap();
-    fs::write(repo_dir.join("src/compass.rs"), &compass_src).unwrap();
-    fs::write(repo_dir.join("src/read.rs"), &read_src).unwrap();
-    let run_git = |args: &[&str]| -> String {
+    let run_git = |dir: &Path, args: &[&str]| -> String {
         let out = Command::new("git")
-            .current_dir(&repo_dir)
+            .current_dir(dir)
             .args(args)
             .env("GIT_AUTHOR_NAME", "Test Author")
             .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
@@ -382,25 +375,48 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
         );
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
-    run_git(&["init", "-b", "main"]);
-    run_git(&["add", "src/lib.rs", "src/compass.rs", "src/read.rs"]);
-    run_git(&["commit", "-m", "serve goals guest"]);
-    let sha = run_git(&["rev-parse", "HEAD"]);
+
+    let app_repo = scratch.0.join("erlkonig-app");
+    fs::create_dir_all(app_repo.join("guests/goals/src")).unwrap();
+    fs::write(app_repo.join("guests/goals/src/lib.rs"), &raw_lib).unwrap();
+    run_git(&app_repo, &["init", "-b", "main"]);
+    run_git(&app_repo, &["add", "guests/goals/src/lib.rs"]);
+    run_git(&app_repo, &["commit", "-m", "verbatim goals guest"]);
+    let app_sha = run_git(&app_repo, &["rev-parse", "HEAD"]);
+
+    let fac_repo = scratch.0.join("faculties");
+    fs::create_dir_all(fac_repo.join("src/schemas")).unwrap();
+    fs::create_dir_all(fac_repo.join("src/goals")).unwrap();
+    fs::write(fac_repo.join("src/schemas/compass.rs"), &compass_src).unwrap();
+    fs::write(fac_repo.join("src/goals/read.rs"), &read_src).unwrap();
+    run_git(&fac_repo, &["init", "-b", "main"]);
+    run_git(
+        &fac_repo,
+        &["add", "src/schemas/compass.rs", "src/goals/read.rs"],
+    );
+    run_git(&fac_repo, &["commit", "-m", "faculties goals sources"]);
+    let fac_sha = run_git(&fac_repo, &["rev-parse", "HEAD"]);
+
     call_text(&cli_call(
         &staged_bin,
         &data,
         &url,
         "code_ingest",
-        &json!({"workspace": ws, "dirs": [repo_dir.to_str().unwrap()], "refs": ["main"]}),
+        &json!({
+            "workspace": ws,
+            "dirs": [app_repo.to_str().unwrap(), fac_repo.to_str().unwrap()],
+            "refs": ["main"]
+        }),
     ));
-    fs::remove_dir_all(&repo_dir).unwrap();
+    fs::remove_dir_all(&app_repo).unwrap();
+    fs::remove_dir_all(&fac_repo).unwrap();
 
     let list_schema = r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"tags":{"type":"array","items":{"type":"string"},"default":[]},"statuses":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#;
     let add_schema = r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","default":"todo"},"parent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
     let move_schema = r#"{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"persona":{"type":"string"}},"required":["id","status"],"additionalProperties":false}"#;
     let tag_schema = r#"{"type":"object","properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["id","tags"],"additionalProperties":false}"#;
 
-    call_text(&cli_call(
+    let publish_out: Value = serde_json::from_str(&call_text(&cli_call(
         &staged_bin,
         &data,
         &url,
@@ -409,11 +425,11 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
             "workspace": ws,
             "language": "rust",
             "kit": "erlkonig-guest",
-            "crate_root": "lib.rs",
+            "crate_root": "erlkonig_app/guests/goals/src/lib.rs",
             "files": [
-                {"path": "lib.rs", "code": {"repo": "serve-goals-repo", "revision": sha, "path": "src/lib.rs"}},
-                {"path": "compass.rs", "code": {"repo": "serve-goals-repo", "revision": sha, "path": "src/compass.rs"}},
-                {"path": "read.rs", "code": {"repo": "serve-goals-repo", "revision": sha, "path": "src/read.rs"}}
+                {"path": "erlkonig_app/guests/goals/src/lib.rs", "code": {"repo": "erlkonig-app", "revision": app_sha, "path": "guests/goals/src/lib.rs"}},
+                {"path": "faculties/src/schemas/compass.rs", "code": {"repo": "faculties", "revision": fac_sha, "path": "src/schemas/compass.rs"}},
+                {"path": "faculties/src/goals/read.rs", "code": {"repo": "faculties", "revision": fac_sha, "path": "src/goals/read.rs"}}
             ],
             "tools": [
                 {"name": "goals_list", "description": "Serve Rust goals_list", "input_schema": list_schema, "entry_symbol": "erlkonig_goals_list", "required_roles": ["compass"]},
@@ -422,7 +438,24 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
                 {"name": "goals_tag", "description": "Serve Rust goals_tag", "input_schema": tag_schema, "entry_symbol": "erlkonig_goals_tag", "required_roles": ["compass"], "write_roles": ["compass"]}
             ]
         }),
-    ));
+    )))
+    .unwrap();
+    let published_rev = publish_out["published"][0]["revision"]
+        .as_str()
+        .expect("published goals_list revision");
+    let inspected: Value = serde_json::from_str(&call_text(&cli_call(
+        &staged_bin,
+        &data,
+        &url,
+        "faculty_list",
+        &json!({"workspace": ws, "revision": published_rev}),
+    )))
+    .unwrap();
+    assert_eq!(
+        inspected["source"].as_str(),
+        Some(raw_lib.as_str()),
+        "published source must match verbatim guests/goals/src/lib.rs byte-for-byte"
+    );
 
     // Exercise live Rust guest writes + reads through the real `erlkonig serve` owner.
     let add_out = call_text(&cli_call(

@@ -2442,8 +2442,6 @@ pub fn compile_verified_sources(
 
     // The digest must describe everything the build read. rustc's dep-info
     // lists every file it opened (include_str!, #[path], mod files) and every
-    // The digest must describe everything the build read. rustc's dep-info
-    // lists every file it opened (include_str!, #[path], mod files) and every
     // env! / option_env! lookup; anything outside the spec (and staged kit) is refused.
     // This post-compile check protects artifact provenance, not rustc sandboxing.
     let dep_info = fs::read_to_string(out_dir.join(format!("{RUST_FACULTY_CRATE_NAME}.d")))?;
@@ -4255,7 +4253,7 @@ fn probe(_host: &erlkonig_guest::Host) -> Result<String, String> {
             Some(crate::faculty_artifact::FacultyExportKind::HostBytes)
         );
 
-        // Negative control: a nested crate attempting `#[path = "../../../../../outside.rs"]`
+        // Negative control: a nested crate attempting `#[path = "../../../../../../outside.rs"]`
         // to read a real file outside `<scratch>/src/` must be refused by `check_dep_info`.
         let outside_parent = tempfile::tempdir().unwrap();
         let nested_scratch = outside_parent.path().join("nested scratch");
