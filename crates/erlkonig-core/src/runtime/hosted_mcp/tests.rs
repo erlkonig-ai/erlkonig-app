@@ -2143,7 +2143,7 @@ fn loaded_guest_untrusted_output_arms_tier1_hold_and_reserved_names_are_refused(
         LoadedToolHandler, ScopedWorkspaceHost, publish_tool_revision, select_workspace_tool,
     };
     use crate::tool_gate::{HiddenPromptInjectionWatcher, ToolBoundaryGate};
-    use faculties::mcp::{Faculty, ScopedFaculty};
+    use faculties::mcp::Faculty;
     use faculties::out::{Out, Part};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2390,7 +2390,7 @@ fn loaded_guest_untrusted_output_arms_tier1_hold_and_reserved_names_are_refused(
         ws_gate.snapshot(16).armed_holds.is_empty(),
         "non-untrusted loaded tool in WorkspaceDispatch must not arm a hold"
     );
-    let _ = collect_out(&|out| dispatch.call("archive_show", ws_args, out))?;
+    let _ = collect_out(&|out| dispatch.call("archive_show", ws_args.clone(), out))?;
     let ws_holds = ws_gate.snapshot(16).armed_holds;
     assert_eq!(
         ws_holds.len(),
