@@ -30,6 +30,8 @@ use crate::node_keys::NodeWriter;
 use crate::node_schema as attrs;
 use crate::workspace::Workspace;
 
+mod direct_migration;
+
 /// Structured dry-run / apply audit receipt for [`NodeStore::consolidate_workspace`].
 #[derive(Clone, Debug)]
 pub(crate) struct WorkspaceConsolidationReport {
@@ -1043,11 +1045,15 @@ impl NodeStore {
         // into a shared project collection.
         let mut protected_roots = BTreeSet::new();
         for current_rev in expected.workspace_ids()? {
-            let current_ws = expected.workspace(current_rev)?.with_context(|| {
+            let (current_ws, destination) = expected.saved_workspace(current_rev)?.with_context(|| {
                 format!(
                     "current workspace {current_rev:X} cannot be interpreted; resolve before consolidating"
                 )
             })?;
+            // A direct destination can hold any domain, including protected
+            // history. A restricted consolidation must not fold it in merely
+            // because it has no saved role anchors.
+            protected_roots.extend(destination);
             for (&role, &root) in &current_ws.routes {
                 if crate::workspace::is_protected_role(role) {
                     protected_roots.insert(root);
@@ -1721,6 +1727,17 @@ impl NodeStore {
         destination: Option<CollectionHandle>,
         staging: triblespace::core::repo::memoryrepo::MemoryStore,
     ) -> Result<Id> {
+        self.publish_selection_with_sources(expected, value, destination, staging, None)
+    }
+
+    fn publish_selection_with_sources(
+        &mut self,
+        expected: &ConfigView,
+        value: &Workspace,
+        destination: Option<CollectionHandle>,
+        staging: triblespace::core::repo::memoryrepo::MemoryStore,
+        source: Option<&Workspace>,
+    ) -> Result<Id> {
         anyhow::ensure!(destination.is_none() || value.routes.is_empty(),
             "a direct workspace cannot also have role routes");
         if self.config_changed(expected)? {
@@ -1764,10 +1781,20 @@ impl NodeStore {
                 config::anchor*: roles.iter(), config::selects: *root,
             };
         }
+        let mut source_routes = Fragment::empty();
+        if let Some(source) = source {
+            anyhow::ensure!(previous == vec![source.id] && source.anchor == value.anchor,
+                "migration must replace exactly its original workspace revision");
+            for (&role, &root) in &source.routes {
+                source_routes += entity! { config::anchor: role, config::selects: root };
+            }
+        }
+        let source_blob = source.map(|_| source_routes.facts().clone());
         let mut fragment = entity! {
             metadata::tag: attrs::WORKSPACE, config::anchor: value.anchor,
             attrs::enrolled: true, metadata::name: value.label.clone(),
             attrs::workspace_route*: routes, metadata::supersedes*: previous,
+            attrs::workspace_source_routes?: source_blob,
         };
         fragment.blobs_mut().union(staging.blobs);
         let id = fragment.root().expect("workspace revision has a root");

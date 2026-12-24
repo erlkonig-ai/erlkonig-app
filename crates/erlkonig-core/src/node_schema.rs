@@ -46,6 +46,10 @@ attributes! {
     /// Workspace revision -> role selection (config::anchor + config::selects).
     /// Minted with `trible genid` on 2026-10-08.
     "57DCA7F297BF848DA19CFD2730D6293E" as workspace_route: inlineencodings::GenId;
+    /// Original role/root links retained by an explicit direct migration.
+    /// The revision's sole predecessor identifies their source workspace.
+    /// Minted with `trible genid` on 2026-12-24.
+    "51B797D1EA1357F35600BA87A39A3966" as workspace_source_routes: inlineencodings::Handle<blobencodings::SimpleArchive>;
     /// Public identity expected when loading the explicitly selected key file.
     /// Not an attestation author or an admission-policy authority.
     /// Minted with `trible genid` on 2026-10-08.

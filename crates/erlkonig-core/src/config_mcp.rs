@@ -84,6 +84,11 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"workspace":{"type":"string"},"target":{"type":"string","minLength":1},"apply":{"type":"boolean","default":false}},"required":["observation","workspace"],"additionalProperties":false}"#,
     },
     Tool {
+        name: "config_migrate_workspace",
+        description: "Explicitly migrate every saved role of one exact workspace, including workspace-local Memory, Archive, Secrets, Models and receipts, into one fresh collection private to this node. Requires scope='all_workspace_roles'; never inferred from label. This deliberately selects all workspace tools, so it is distinct from restricted project consolidation. Preview by default, no writes. Blocks actual node Config/reporting roots, unrelated workspace aliases, non-owner-only policies, observed external grants and unresolved relevant evidence. Audience evidence is local_snapshot_only, exhaustive=false: owner-only policy and no external grants observed on this node, never global exclusivity. Initial apply preserves anchor/label, drains affected local placement, carries admitted data/metadata pairs, and publishes a direct successor with immutable original source evidence. Retain source_workspace and returned successor_workspace. For later catch-up supply both exact IDs: only the recorded original sources may be copied into that still-current successor's destination, after renewed audience/access checks. An empty pass does not prove remote writers finished. No sharing grants, existing native sync choices or host reporting destinations are changed; a newly minted destination is selected for sync and contains the copied records. Preserving an old root opt-out is not a per-record sync opt-out. Existing declaration rights and delivery profiles do not transfer: reprovision them explicitly for the new exact revision/root. Finish catch-up before renaming: a rename supersedes the exact migration successor. Roles absent from the current direct runtime projection are blocked. No live or cross-host rollout is implied. On post-carry failure data may already exist in the target; inspect before retrying.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"successor_workspace":{"type":"string"},"scope":{"type":"string","enum":["all_workspace_roles"]},"apply":{"type":"boolean","default":false}},"required":["observation","source_workspace","scope"],"additionalProperties":false}"#,
+    },
+    Tool {
         name: "config_remove_workspace",
         description: "Withdraw exactly one current workspace revision, including an unavailable or conflicted revision shown by config_inspect. Other concurrent revisions remain visible; no winner is guessed. Collections, data, sharing authority, native sync selections, identity and services remain unchanged. Requires the latest observation from config_inspect.",
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"workspace":{"type":"string"}},"required":["observation","workspace"],"additionalProperties":false}"#,
@@ -286,6 +291,17 @@ struct Consolidate {
     observation: String,
     workspace: String,
     target: Option<String>,
+    #[serde(default)]
+    apply: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrateWorkspace {
+    observation: String,
+    source_workspace: String,
+    successor_workspace: Option<String>,
+    scope: String,
     #[serde(default)]
     apply: bool,
 }
@@ -884,6 +900,66 @@ impl ConfigMcp {
                     "outstanding_after": report.outstanding_after,
                 })
             }
+            "config_migrate_workspace" => {
+                let args: MigrateWorkspace = mcp::decode_arguments(arguments)?;
+                anyhow::ensure!(args.scope == "all_workspace_roles", "explicit all_workspace_roles scope is required");
+                current(&view, &args.observation)?;
+                let source = revision(&args.source_workspace)?;
+                let successor = args.successor_workspace.as_deref().map(revision).transpose()?;
+                let preflight = node.migrate_workspace(&view, source, successor, false)?;
+                let report = if !args.apply {
+                    preflight
+                } else {
+                    anyhow::ensure!(preflight.blockers.is_empty(),
+                        "migration blocked: {}", preflight.blockers.join("; "));
+                    let drain = if successor.is_none() {
+                        match self.services.provisioned_zooid_workspace() {
+                            Some(id) if view.anchor_supersedes(preflight.source.anchor, id)? => Some(id),
+                            _ => None,
+                        }
+                    } else { None };
+                    if let Some(id) = drain {
+                        drop(view);
+                        drop(guard);
+                        let drained = self.services.drain_placement_for(id,
+                            crate::runtime::placement::DrainMode::Shutdown)?;
+                        guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
+                        let node = guard.as_mut().context("node store is closed")?;
+                        let view = node.config()?;
+                        current(&view, &args.observation)?;
+                        let report = node.migrate_workspace(&view, source, successor, true)?;
+                        if let Some(drained) = drained { drained.commit(); }
+                        report
+                    } else {
+                        node.migrate_workspace(&view, source, successor, true)?
+                    }
+                };
+                let handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+                let ready = report.blockers.is_empty();
+                json!({
+                    "applied": args.apply,
+                    "ready_to_apply": ready,
+                    "blockers": report.blockers,
+                    "source_workspace": format!("{:X}", report.source.id),
+                    "successor_workspace": report.successor.map(|id| format!("{id:X}")),
+                    "destination": report.destination.map(handle),
+                    "requires_explicit_reprovisioning": true,
+                    "finish_catch_up_before_rename": true,
+                    "source_routes": report.source.routes.iter().map(|(&r,&h)| role_json(r,h)).collect::<Vec<_>>(),
+                    "protected_roles_included": report.source.routes.iter()
+                        .filter(|(r,_)| workspace::is_protected_role(**r))
+                        .map(|(&r,&h)| role_json(r,h)).collect::<Vec<_>>(),
+                    "audience_scope": "local_snapshot_only", "exhaustive": false,
+                    "audience_check": if ready { "owner-only policy, no external grants observed on this node" }
+                        else { "migration requirements not established; see blockers" },
+                    "carry": report.carry.map(|c| json!({
+                        "distinct_sources":c.distinct_sources.into_iter().map(handle).collect::<Vec<_>>(),
+                        "admitted_pairs":c.admitted_pairs, "carried_net_new":c.carried_net_new,
+                        "already_in_target":c.already_in_target, "unadmitted_skipped":c.unadmitted_skipped,
+                        "missing_after":c.missing_after, "outstanding_after":c.outstanding_after,
+                    })),
+                })
+            }
             "config_remove_workspace" => {
                 let args: WorkspaceRevision = mcp::decode_arguments(arguments)?;
                 current(&view, &args.observation)?;
@@ -1114,12 +1190,13 @@ impl ConfigMcp {
                 | "config_edit_workspace"
                 | "config_enable_workspace_erp"
                 | "config_consolidate_workspace"
+                | "config_migrate_workspace"
                 | "config_remove_workspace"
                 | "config_enroll_pending_share"
                 | "config_set_trusted_faculty_collection"
         ) && let Some(changes) = &self.tool_list_changes
         {
-            if name != "config_consolidate_workspace"
+            if !matches!(name, "config_consolidate_workspace" | "config_migrate_workspace")
                 || result.get("applied").and_then(Value::as_bool) == Some(true)
             {
                 changes.notify_node();

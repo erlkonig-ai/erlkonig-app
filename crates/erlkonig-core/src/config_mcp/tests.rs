@@ -15,6 +15,268 @@ struct Fixture {
 }
 
 #[test]
+fn direct_migration_publishes_all_local_roles_and_catches_late_writes_after_empty_pass() {
+    for keyed in [false, true] {
+        let f = Fixture::with_keyed(keyed);
+        let source = f.create("Private home");
+        let other = f.create("Second audience");
+        call(&f.dispatch, "goals_add", json!({"workspace":source,"title":"before migration"})).unwrap();
+        let memory = call(&f.dispatch, "memory_create", json!({"workspace":source,"summary":"private scratch memory"})).unwrap();
+        let memory_id = memory.lines().find_map(|line| line.strip_prefix("id: ")).unwrap();
+        let original = {
+            let mut guard = f.config.node.lock().unwrap();
+            guard.as_mut().unwrap().config().unwrap().workspace(revision(source.as_str().unwrap()).unwrap()).unwrap().unwrap()
+        };
+        {
+            use triblespace::core::collection::selection;
+            let mut guard = f.config.node.lock().unwrap();
+            let node = guard.as_mut().unwrap();
+            let facts = node.config().unwrap().facts().unwrap();
+            let root = original.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID];
+            let previous: Vec<Id> = find!(state: Id,
+                pattern!(&facts, [{ ?state @ selection::sync_collection: root }])).collect();
+            node.writer.commit(&mut node.pile,node.config,entity! {
+                selection::sync_collection:root, selection::sync_selected:false,
+                metadata::supersedes*:previous
+            }).unwrap();
+        }
+        let migrate = |successor: Option<&Value>, apply: bool| {
+            let mut args = json!({"observation":f.inspect()["observation"],
+                "source_workspace":source,"scope":"all_workspace_roles","apply":apply});
+            if let Some(id) = successor { args["successor_workspace"] = id.clone(); }
+            f.call("config_migrate_workspace", args)
+        };
+        let before = std::fs::metadata(&f.config.binding.pile).unwrap().len();
+        assert!(f.call("config_migrate_workspace", json!({
+            "observation":f.inspect()["observation"],"source_workspace":source,"apply":true
+        })).is_err());
+        let preview = migrate(None, false).unwrap();
+        assert_eq!(preview["ready_to_apply"], true, "{preview}");
+        assert_eq!(preview["audience_scope"], "local_snapshot_only");
+        assert_eq!(preview["exhaustive"], false);
+        assert!(preview["destination"].is_null());
+        assert_eq!(preview["source_routes"].as_array().unwrap().len(), original.routes.len());
+        assert!(!preview["protected_roles_included"].as_array().unwrap().is_empty());
+        assert_eq!(std::fs::metadata(&f.config.binding.pile).unwrap().len(), before);
+        let stale = f.inspect()["observation"].clone();
+        let applied = migrate(None, true).unwrap();
+        let successor = applied["successor_workspace"].clone();
+        assert_eq!(applied["carry"]["missing_after"], 0);
+        assert_eq!(applied["carry"]["outstanding_after"], 0);
+        assert!(f.call("config_migrate_workspace", json!({"observation":stale,
+            "source_workspace":source,"scope":"all_workspace_roles","apply":true})).is_err());
+        assert!(call(&f.dispatch, "goals_list", json!({"workspace":source})).is_err());
+        let board = call(&f.dispatch, "goals_list", json!({"workspace":successor})).unwrap();
+        assert!(board.contains("before migration"));
+        assert!(!call(&f.dispatch, "goals_list", json!({"workspace":other})).unwrap().contains("before migration"));
+        assert_eq!(migrate(Some(&successor), true).unwrap()["carry"]["carried_net_new"], 0);
+        // A still-old writer uses its explicit saved sources after an empty pass.
+        let old_storage = faculties::storage::Storage::new(f.config.binding.pile.clone(),
+            Some(f.config.binding.storage_key().unwrap())).with_collections(original.routes.clone());
+        let old_goals = faculties::goals::mcp::Goals::with_storage(old_storage.clone());
+        call(&old_goals, "goals_add", json!({"title":"late old write"})).unwrap();
+        old_storage.close().unwrap();
+        assert!(!call(&f.dispatch, "goals_list", json!({"workspace":successor})).unwrap().contains("late old write"));
+        assert!(migrate(Some(&successor), true).unwrap()["carry"]["carried_net_new"].as_u64().unwrap() > 0);
+        assert_eq!(migrate(Some(&successor), true).unwrap()["carry"]["carried_net_new"], 0);
+        f.dispatch.close().unwrap();
+        {
+            let mut guard = f.config.node.lock().unwrap();
+            guard.take().unwrap().close().unwrap();
+            *guard = Some(NodeStore::open_node(&f.config.binding.pile, &f.config.binding.key).unwrap());
+            let view = guard.as_mut().unwrap().config().unwrap();
+            let (saved, destination) = view.saved_workspace(revision(successor.as_str().unwrap()).unwrap()).unwrap().unwrap();
+            assert_eq!(saved.anchor, original.anchor);
+            assert_eq!(saved.label, original.label);
+            assert!(saved.routes.is_empty());
+            assert_eq!(format!("blake3:{}",hex::encode(destination.unwrap().raw)),applied["destination"]);
+            use triblespace::core::collection::selection::{self, Selection};
+            let facts = view.facts().unwrap();
+            assert_eq!(selection::sync_selection(&facts, original.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID]),Selection::Unselected);
+            assert_eq!(selection::sync_selection(&facts,destination.unwrap()),Selection::Selected);
+        }
+        assert!(call(&f.dispatch, "goals_list", json!({"workspace":successor})).unwrap().contains("late old write"));
+        assert!(call(&f.dispatch, "memory_raw", json!({"workspace":successor,"id":memory_id})).unwrap().contains("private scratch memory"));
+        assert!(call(&f.dispatch, "memory_raw", json!({"workspace":other,"id":memory_id})).is_err());
+    }
+}
+
+#[test]
+fn direct_migration_refuses_extra_policy_bindings_and_unmapped_roles() {
+    use triblespace::core::collection::{descriptor, AdmissionPolicy, read_capability};
+    for kind in ["open-read", "unknown-binding", "malformed-link", "custom-role"] {
+        let f = Fixture::new();
+        let source = f.create("Source");
+        let source = {
+            let mut guard = f.config.node.lock().unwrap();
+            let node = guard.as_mut().unwrap();
+            let view = node.config().unwrap();
+            let mut ws = view.workspace(revision(source.as_str().unwrap()).unwrap()).unwrap().unwrap();
+            if kind == "custom-role" {
+                ws.routes.insert(genid().id, *ws.routes.values().next().unwrap());
+            } else {
+                let extra = if kind == "open-read" {
+                    AdmissionPolicy::Open.binding(read_capability())
+                } else if kind == "unknown-binding" {
+                    entity! { metadata::tag: genid().id }
+                } else {
+                    Fragment::empty()
+                };
+                let policies = node.writer.private_bindings().unwrap() + extra;
+                let mut descriptor = descriptor::named_with_policies::<blobencodings::SimpleArchive>("not owner-only", policies);
+                if kind == "malformed-link" {
+                    let mut raw = [0u8; 64];
+                    raw[..16].copy_from_slice(&descriptor.root().unwrap().raw());
+                    raw[16..32].copy_from_slice(&triblespace::core::capability::policy::resource_policy.id().raw());
+                    descriptor.facts_mut().insert(&Trible::force_raw(raw).unwrap());
+                }
+                let collection: Collection<blobencodings::SimpleArchive> = node.pile.register_collection(
+                    descriptor
+                ).unwrap();
+                ws.routes.insert(faculties::schemas::compass::DEFAULT_SCOPE_ID, collection.handle());
+            }
+            node.put_workspace(&view,&ws).unwrap()
+        };
+        let args = json!({"observation":f.inspect()["observation"],"source_workspace":format!("{source:X}"),
+            "scope":"all_workspace_roles"});
+        let before = std::fs::metadata(&f.config.binding.pile).unwrap().len();
+        let preview = f.call("config_migrate_workspace",args.clone()).unwrap();
+        assert_eq!(preview["ready_to_apply"],false,"{kind}: {preview}");
+        let reason = preview["blockers"].to_string();
+        assert!(reason.contains(match kind { "custom-role" => "not exposed", "malformed-link" => "undecodable policy binding", _ => "complete policy" }),"{reason}");
+        let mut apply = args; apply["apply"] = json!(true);
+        assert!(f.call("config_migrate_workspace",apply).is_err());
+        assert_eq!(std::fs::metadata(&f.config.binding.pile).unwrap().len(),before);
+    }
+}
+
+#[test]
+fn direct_migration_blocks_node_destinations_and_unrelated_aliases_without_writes() {
+    for overlap in ["config", "health", "telemetry", "alias"] {
+        let f = Fixture::new();
+        let mut source = f.create("Local home");
+        {
+            let mut guard = f.config.node.lock().unwrap();
+            let node = guard.as_mut().unwrap();
+            let view = node.config().unwrap();
+            let mut ws = view.workspace(revision(source.as_str().unwrap()).unwrap()).unwrap().unwrap();
+            let root = ws.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID];
+            match overlap {
+                "config" => {
+                    ws.routes.insert(faculties::schemas::config::DEFAULT_SCOPE_ID, node.config.handle());
+                    source = json!(format!("{:X}", node.put_workspace(&view,&ws).unwrap()));
+                }
+                "health" => { node.set_health_destination(&view,Some(root)).unwrap(); }
+                "telemetry" => { node.set_sync_telemetry(&view,Some(&crate::sync_telemetry::Destination {
+                    root, worker:"scratch".into()
+                })).unwrap(); }
+                _ => { node.create_direct_workspace(&view,"Alias",Some(root)).unwrap(); }
+            }
+        }
+        let observation = f.inspect()["observation"].clone();
+        let bytes = std::fs::metadata(&f.config.binding.pile).unwrap().len();
+        let args = json!({"observation":observation,"source_workspace":source,
+            "scope":"all_workspace_roles"});
+        let preview = f.call("config_migrate_workspace",args.clone()).unwrap();
+        assert_eq!(preview["ready_to_apply"],false,"{overlap}: {preview}");
+        assert!(preview["carry"].is_null());
+        assert!(!preview["blockers"].as_array().unwrap().is_empty());
+        let mut apply = args; apply["apply"] = json!(true);
+        assert!(f.call("config_migrate_workspace",apply).is_err());
+        assert_eq!(std::fs::metadata(&f.config.binding.pile).unwrap().len(),bytes);
+    }
+}
+
+#[test]
+fn direct_migration_refuses_changed_sources_or_new_grants_before_copying_late_data() {
+    for change in ["source-route", "source-grant", "target-grant"] {
+        let f = Fixture::new();
+        let recipient = Fixture::new();
+        let source = f.create("Private source");
+        let original = {
+            let mut guard = f.config.node.lock().unwrap();
+            guard.as_mut().unwrap().config().unwrap().workspace(revision(source.as_str().unwrap()).unwrap()).unwrap().unwrap()
+        };
+        let migrate = |successor: Option<&Value>, apply: bool| {
+            let mut args = json!({"observation":f.inspect()["observation"],"source_workspace":source,
+                "scope":"all_workspace_roles","apply":apply});
+            if let Some(id) = successor { args["successor_workspace"] = id.clone(); }
+            f.call("config_migrate_workspace", args)
+        };
+        let applied = migrate(None, true).unwrap();
+        let successor = applied["successor_workspace"].clone();
+        assert_eq!(migrate(Some(&successor), true).unwrap()["carry"]["carried_net_new"], 0);
+        let old_storage = faculties::storage::Storage::new(f.config.binding.pile.clone(),Some(f.config.binding.storage_key().unwrap()))
+            .with_collections(original.routes.clone());
+        let old = faculties::goals::mcp::Goals::with_storage(old_storage.clone());
+        call(&old, "goals_add", json!({"title":"must remain outside"})).unwrap();
+        old_storage.close().unwrap();
+        match change {
+            "source-route" => {
+                let mut guard = f.config.node.lock().unwrap();
+                let node = guard.as_mut().unwrap();
+                let facts = node.config().unwrap().facts().unwrap();
+                let route = find!(route: Id, pattern!(&facts, [{ original.id @ attrs::workspace_route: ?route }])).next().unwrap();
+                node.writer.commit(&mut node.pile,node.config,
+                    entity! { ExclusiveId::force_ref(&route) @ config::anchor: genid().id }).unwrap();
+            }
+            "source-grant" => {
+                // Sharing the old root through an explicitly created temporary
+                // binding is observed evidence, even after that alias is removed.
+                let alias = f.call("config_create_workspace", json!({"observation":f.inspect()["observation"],
+                    "label":"Old source grant", "routes":[{"role":"compass","root":format!("blake3:{}",hex::encode(original.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID].raw))}]})).unwrap()["workspace"].clone();
+                f.share(&alias,&recipient,"read_only",Some(false)).unwrap();
+                f.call("config_remove_workspace",json!({"observation":f.inspect()["observation"],"workspace":alias})).unwrap();
+            }
+            _ => { f.share(&successor,&recipient,"read_only",Some(false)).unwrap(); }
+        }
+        let before = std::fs::metadata(&f.config.binding.pile).unwrap().len();
+        let error = migrate(Some(&successor), true).unwrap_err().to_string();
+        assert!(error.contains(if change == "source-route" {"source routes changed"} else {"external delegation"}), "{change}: {error}");
+        assert_eq!(std::fs::metadata(&f.config.binding.pile).unwrap().len(), before);
+        assert!(!call(&f.dispatch,"goals_list",json!({"workspace":successor})).unwrap().contains("must remain outside"));
+    }
+}
+
+#[test]
+fn restricted_consolidation_coexists_with_direct_workspace_and_refuses_its_aliases() {
+    let f = Fixture::new();
+    let direct = f.call("config_create_workspace", json!({
+        "observation":f.inspect()["observation"], "label":"Direct", "destination":"new"
+    })).unwrap()["workspace"].clone();
+    let root = {
+        let mut guard = f.config.node.lock().unwrap();
+        guard.as_mut().unwrap().config().unwrap()
+            .saved_workspace(revision(direct.as_str().unwrap()).unwrap()).unwrap().unwrap().1.unwrap()
+    };
+    let root = format!("blake3:{}", hex::encode(root.raw));
+    let restricted = f.call("config_create_workspace", json!({
+        "observation":f.inspect()["observation"], "label":"Restricted", "collection":"new"
+    })).unwrap()["workspace"].clone();
+    let dry = f.call("config_consolidate_workspace", json!({
+        "observation":f.inspect()["observation"], "workspace":restricted
+    })).unwrap();
+    assert_eq!(dry["ready_to_apply"], true);
+    let refusal = f.call("config_consolidate_workspace", json!({
+        "observation":f.inspect()["observation"], "workspace":restricted, "target":root,
+        "apply":true
+    })).unwrap_err().to_string();
+    assert!(refusal.contains("protected collection"), "{refusal}");
+    let applied = f.call("config_consolidate_workspace", json!({
+        "observation":f.inspect()["observation"], "workspace":restricted, "apply":true
+    })).unwrap();
+    assert_eq!(applied["applied"], true);
+    let alias = f.call("config_create_workspace", json!({
+        "observation":f.inspect()["observation"], "label":"Explicit alias",
+        "routes":[{"role":"compass","root":root}]
+    })).unwrap()["workspace"].clone();
+    let refusal = f.call("config_consolidate_workspace", json!({
+        "observation":f.inspect()["observation"], "workspace":alias, "apply":true
+    })).unwrap_err().to_string();
+    assert!(refusal.contains("aliases protected collection"), "{refusal}");
+}
+
+#[test]
 fn runtime_inspection_redacts_errors_and_retry_does_not_edit_config() {
     use crate::status::{CleanupFailure, ServiceState, Status};
     let mut f = Fixture::new();
@@ -53,16 +315,22 @@ fn runtime_inspection_redacts_errors_and_retry_does_not_edit_config() {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_keyed(false)
+    }
+
+    fn with_keyed(keyed: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let bootstrap = Bootstrap::new(dir.path());
         let signer = init::prepare(&bootstrap).unwrap();
+        if keyed { crate::node_keys::switched_fixture(&bootstrap.key); }
         let binding = NodeBinding {
             pile: bootstrap.pile.clone(),
             key: bootstrap.key,
             signer: signer.verifying_key().to_bytes(),
         };
         let node = Arc::new(Mutex::new(Some(
-            NodeStore::open(&bootstrap.pile, signer).unwrap(),
+            if keyed { NodeStore::open_node(&bootstrap.pile, &binding.key).unwrap() }
+            else { NodeStore::open(&bootstrap.pile, signer).unwrap() },
         )));
         let reader = node.clone();
         let dispatch = WorkspaceDispatch::new(binding.clone(), move || {
