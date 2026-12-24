@@ -4817,6 +4817,7 @@ fn direct_workspace_selection_keeps_a_mention_in_one_of_two_same_label_collectio
 #[test]
 fn direct_workspace_adopts_its_own_history_then_catches_a_late_old_write() -> Result<()> {
     use faculties::schemas::{blockdag, orient, swarm_health, workspace::PROJECT_DESTINATION};
+    use faculties::orient::{Orient, PresentationClaim, ReceiptRouteWithdrawn, presented_events};
     use faculties::secrets::Secrets;
     use faculties::storage::Storage;
     use triblespace::core::collection::{Collection, CollectionSnapshotExt};
@@ -4881,10 +4882,15 @@ fn direct_workspace_adopts_its_own_history_then_catches_a_late_old_write() -> Re
         let facts = read(store, ws.routes[&blockdag::DEFAULT_SCOPE_ID])?;
         let projection = find!(p: Id, pattern!(&facts, [{ ?p @ metadata::tag: blockdag::source_projection::KIND }]))
             .next().context("missing archive projection")?;
-        let receipt = genid().id;
-        let receipts = Collection::open(&store.pile.snapshot()?, ws.routes[&orient::RECEIPTS_SCOPE_ID])?;
-        store.writer.commit(&mut store.pile, receipts, entity! { metadata::tag: receipt })?;
-        store.pile.flush()?;
+        drop(guard);
+        let receipt = PresentationClaim {
+            collection: ws.routes[&orient::RECEIPTS_SCOPE_ID],
+            observer: genid().id,
+            events: vec![genid().id],
+            messages_only: true,
+            habits: Vec::new(),
+        };
+        Orient::with_storage(storage(ws)?).present(&receipt)?;
         evidence.push((memory, key, projection, receipt));
     }
     let carry = |store: &mut NodeStore, ws: &Workspace, target| {
@@ -4936,11 +4942,20 @@ fn direct_workspace_adopts_its_own_history_then_catches_a_late_old_write() -> Re
     // local pass could not have proved this writer was finished.
     let old = faculties::goals::mcp::Goals::with_storage(storage(&original[1])?);
     call(&old, "goals_add", json!({"title":"late delivery"}))?;
+    let mut late = evidence[1].3.clone();
+    late.events = vec![genid().id];
+    let direct = node.lock().unwrap().as_mut().unwrap().config()?
+        .runtime_workspace(destinations[1].0)?.unwrap();
+    let rejected = Orient::with_storage(storage(&direct)?).present(&late).unwrap_err();
+    assert!(rejected.is::<ReceiptRouteWithdrawn>(), "{rejected:#}");
+    Orient::with_storage(storage(&original[1])?).present(&late)?;
     let selected = format!("{:X}", destinations[1].0);
     assert!(!call(&dispatch, "goals_list", json!({"workspace":selected}))?.contains("late delivery"));
     {
         let mut guard = node.lock().unwrap();
         let store = guard.as_mut().unwrap();
+        let before = read(store, destinations[1].1)?;
+        assert!(!presented_events(&before, late.observer).contains(&late.events[0]));
         assert!(carry(store, &original[1], Some(destinations[1].1))?.carried_net_new > 0);
         assert_eq!(carry(store, &original[1], Some(destinations[1].1))?.carried_net_new, 0);
     }
@@ -4963,7 +4978,9 @@ fn direct_workspace_adopts_its_own_history_then_catches_a_late_old_write() -> Re
             .with_collections(BTreeMap::from([(faculties::secrets::DEFAULT_SCOPE_ID,root)])));
         for (j, (memory,key,projection,receipt)) in evidence.iter().enumerate() {
             let expected = i == j;
-            assert_eq!(exists!(pattern!(&facts, [{ _?entry @ metadata::tag: *receipt }])), expected);
+            let events = presented_events(&facts, receipt.observer);
+            assert_eq!(events.contains(&receipt.events[0]), expected);
+            assert_eq!(events.contains(&late.events[0]), expected && i == 1);
             let note = format!("note for {}", original[j].label);
             let recalled = call(&dispatch, "memory_raw", json!({"workspace":hex_id,"id":memory}));
             let archived = call(&dispatch, "archive_show", json!({"workspace":hex_id,"id":format!("{projection:X}")}));

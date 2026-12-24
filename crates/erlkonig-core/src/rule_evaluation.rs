@@ -58,7 +58,7 @@ pub(crate) const BOUNDS: Bounds = Bounds {
 pub(crate) fn routed_roots(view: &ConfigView) -> Result<Vec<CollectionHandle>> {
     let mut roots = Vec::new();
     for revision in view.workspace_ids()? {
-        if let Ok(Some(workspace)) = view.workspace(revision) {
+        if let Ok(Some(workspace)) = view.runtime_workspace(revision) {
             roots.extend(workspace.routes.get(&RULES_ROLE).copied());
         }
     }

@@ -360,7 +360,7 @@ impl Scratch {
         let mut node = self.node()?;
         let workspace = node
             .config()?
-            .workspace(self.provision.workspace)?
+            .runtime_workspace(self.provision.workspace)?
             .with_context(|| {
                 format!(
                     "zooid workspace {:X} is unavailable",

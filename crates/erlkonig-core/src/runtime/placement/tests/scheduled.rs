@@ -319,6 +319,15 @@ exit 63
 
 #[test]
 fn scheduled_occurrence_rule_fires_with_auto_provider_through_real_node_clock() -> Result<()> {
+    clock_driven_schedule(false)
+}
+
+#[test]
+fn direct_workspace_clock_fires_after_adoption_and_stops_when_disabled() -> Result<()> {
+    clock_driven_schedule(true)
+}
+
+fn clock_driven_schedule(direct: bool) -> Result<()> {
     use faculties::quota::{operations::Quota, Observation};
     use faculties::rules::schedule::{self, Cadence, ScheduleSpec};
     use faculties::schemas::quota::{PROVIDER_CLAUDE, PROVIDER_CODEX};
@@ -343,6 +352,9 @@ fn scheduled_occurrence_rule_fires_with_auto_provider_through_real_node_clock() 
         fixture.provision.workspace = node.publish_workspace(&view, &ws, staging)?;
     }
     node.close()?;
+    if direct {
+        adopt_direct(&mut fixture)?;
+    }
 
     let script = dir.path().join("bin/fake-claude");
     fixture.provision.launch.codex = script.clone();
@@ -453,5 +465,66 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'
     drop(publisher);
     drop(storage);
     runtime.finish()?;
+    Ok(())
+}
+
+// Publish a new exact revision only after the scratch node has carried every
+// selected source. No app, profile or service outside the fixture participates.
+fn adopt_direct(fixture: &mut Scratch) -> Result<()> {
+    use crate::node_schema as attrs;
+    use faculties::schemas::{config::config, workspace::PROJECT_DESTINATION};
+    use triblespace::core::{metadata, repo::StorageFlush};
+
+    let mut node = fixture.node()?;
+    let view = node.config()?;
+    let old = view.workspace(fixture.provision.workspace)?.unwrap();
+    let sources = old.routes.iter().map(|(&role, &root)| (role, root)).collect();
+    let report = node.carry_workspace_sources(&view, &old, sources, vec![], None, true)?;
+    assert_eq!((report.missing_after, report.outstanding_after), (Some(0), Some(0)));
+    let target = report.target.unwrap();
+    let route = entity! { metadata::tag: PROJECT_DESTINATION, config::selects: target };
+    let edit = entity! {
+        metadata::tag: attrs::WORKSPACE, config::anchor: old.anchor,
+        metadata::name: old.label.as_str(), attrs::enrolled: true,
+        metadata::supersedes: old.id, attrs::workspace_route*: route,
+    };
+    fixture.provision.workspace = edit.root().unwrap();
+    node.writer.commit(&mut node.pile, node.config, edit)?;
+    node.pile.flush()?;
+    node.close()?;
+    Ok(())
+}
+
+#[test]
+fn direct_workspace_needs_explicit_redeclaration_to_keep_a_reader() -> Result<()> {
+    use faculties::spawn::declaration::Rights;
+    let dir = tempfile::tempdir()?;
+    let mut fixture = hosted_live_scratch(dir.path())?;
+    let name = "fixture-reader";
+    let before = fixture.fixture_spawn()?;
+    let read = |s: &Spawn| Rights::requested(s.storage(), &["read".into()]);
+    let declare = |s: &Spawn| publish_with_rights(s, name, PlaceWish::Here, Some(read(s)?));
+    let first = declare(&before)?;
+    let check = |s: &Spawn| -> Result<_> {
+        let placed = s.placed(s.local_host()?)?;
+        let p = placed.here().next().context("missing placement")?;
+        Rights::for_placement(s.storage(), p)
+    };
+    assert_eq!(check(&before)?, read(&before)?);
+    before.storage().close()?;
+    drop(before);
+    adopt_direct(&mut fixture)?;
+    let after = fixture.fixture_spawn()?;
+    let err = check(&after).unwrap_err();
+    assert!(err.to_string().contains("no READ for the complete wake workspace"), "{err:#}");
+    let second = declare(&after)?;
+    assert_ne!(first.declaring.declaration, second.declaring.declaration);
+    assert_eq!(second.declaring.follows, vec![first.declaring.declaration]);
+    let rights = check(&after)?;
+    assert_eq!(rights, read(&after)?);
+    assert_eq!(rights.read.len(), 1);
+    assert!(rights.write.is_empty() && rights.delegate.is_empty());
+    assert!(after.show(name)?.runs.is_empty());
+    after.storage().close()?;
     Ok(())
 }
