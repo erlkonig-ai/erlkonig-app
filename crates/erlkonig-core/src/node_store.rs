@@ -617,7 +617,7 @@ impl ConfigView {
 
     /// Bridge one directly selected destination to the existing native adapters.
     /// The role vocabulary belongs to the running tools, never to the saved revision.
-    /// Keep this projection out of Config edits, grants and migration source discovery.
+    /// Use only for runtime selection. Config edits and migration need the saved shape.
     pub(crate) fn runtime_workspace(&self, id: Id) -> Result<Option<Workspace>> {
         let facts = self.facts()?;
         let Some(root) = faculties::workspace::project_destination(&facts, id)? else {

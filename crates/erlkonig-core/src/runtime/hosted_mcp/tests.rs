@@ -153,6 +153,33 @@ impl Harness {
         )
     }
 
+    // Keep the Goals collection and replace the saved routes by a direct
+    // destination. No implicit retargeting of an existing session is allowed.
+    fn select_direct(&self, old: &Workspace) -> Result<Workspace> {
+        use crate::node_schema as attrs;
+        use faculties::schemas::{config::config, workspace::PROJECT_DESTINATION};
+        use triblespace::core::{metadata, repo::StorageFlush};
+        use triblespace::prelude::*;
+
+        let root = old.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID];
+        let mut guard = self.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let route = entity! { metadata::tag: PROJECT_DESTINATION, config::selects: root };
+        let edit = entity! {
+            metadata::tag: attrs::WORKSPACE, config::anchor: old.anchor,
+            metadata::name: old.label.as_str(), attrs::enrolled: true,
+            metadata::supersedes: old.id, attrs::workspace_route*: route,
+        };
+        let id = edit.root().unwrap();
+        node.writer.commit(&mut node.pile, node.config, edit)?;
+        node.pile.flush()?;
+        let view = node.config()?;
+        assert!(view.runtime_workspace(old.id)?.is_none());
+        let ws = view.runtime_workspace(id)?.context("missing direct workspace")?;
+        assert_eq!(ws.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID], root);
+        Ok(ws)
+    }
+
     fn client(&self) -> reqwest::blocking::Client {
         reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -463,7 +490,17 @@ fn hosted_session_catalog_matches_standalone_and_enforces_workspace_and_signer_b
 
 #[test]
 fn shared_storage_serves_delivery_workspace_dispatch_and_hosted_across_workspace_retire() {
+    check_shared_delivery(false);
+}
+
+#[test]
+fn direct_workspace_delivery_and_hosted_session_survive_retiring_another_workspace() {
+    check_shared_delivery(true);
+}
+
+fn check_shared_delivery(direct: bool) {
     let (h, ws_a, ws_b) = Harness::start();
+    let ws_a = if direct { h.select_direct(&ws_a).unwrap() } else { ws_a };
     let client = h.client();
 
     // Also attach a NodeDeliveryAuthority sharing the exact same Storage.
@@ -2080,7 +2117,17 @@ fn hosted_persona_binding_refuses_cross_persona_writes_and_pins_relations_id() {
 
 #[test]
 fn scoped_reader_can_read_but_cannot_write_spawn_or_change_workspace() {
+    check_scoped_reader(false);
+}
+
+#[test]
+fn direct_workspace_scoped_reader_requires_a_fresh_grant_and_cannot_write() {
+    check_scoped_reader(true);
+}
+
+fn check_scoped_reader(direct: bool) {
     let (h, a, b) = Harness::start();
+    let a = if direct { h.select_direct(&a).unwrap() } else { a };
     let client = h.client();
     let run = *genid();
     let path = h
@@ -2123,12 +2170,39 @@ fn scoped_reader_can_read_but_cannot_write_spawn_or_change_workspace() {
             "{refused}"
         );
     }
+    // Even selecting the same Goals root again must invalidate this grant.
+    h.select_direct(&a).unwrap();
+    let (status, _) = h.post(&client, &token, &session, json!({
+        "jsonrpc":"2.0","id":10,"method":"tools/call",
+        "params":{"name":"goals_list","arguments":{}}
+    }));
+    assert_eq!(status, 401);
 }
 
 #[test]
 fn one_declaration_selects_writable_primary_and_read_only_second_workspace() -> Result<()> {
-    use faculties::spawn::{LaunchConfig, Spawn, declaration::Rights};
+    check_mixed_rights(false)
+}
+
+#[test]
+fn direct_workspace_placement_and_declaration_keep_separate_rights() -> Result<()> {
+    check_mixed_rights(true)
+}
+
+fn check_mixed_rights(direct: bool) -> Result<()> {
+    use faculties::spawn::{LaunchConfig, Provider, Spawn, declaration::Rights};
     let (h, a, b) = Harness::start();
+    let (a, b) = if direct {
+        (h.select_direct(&a)?, h.select_direct(&b)?)
+    } else {
+        (a, b)
+    };
+    let placement = PlacementExecutor::new(
+        a.label.clone(), h.dir.path().to_owned(), Provider::Codex,
+        LaunchConfig::under_home(h.dir.path()),
+    )?.with_extra_mcp_workspaces(vec![b.label.clone()]).pin(&h.node)?;
+    assert_eq!(placement.workspace(), a.id);
+    assert_eq!(placement.extra_mcp_workspaces(), &[b.id]);
     let client = h.client();
     let (_, session, _) = h.init_session(&client, &h.node_token);
     let session = session.unwrap();

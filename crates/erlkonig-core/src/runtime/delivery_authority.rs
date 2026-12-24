@@ -248,7 +248,7 @@ impl DeliveryAuthority for NodeDeliveryAuthority {
             }
         };
         let workspace = super::with_node(&self.node, |node| {
-            node.config()?.workspace(binding.workspace)
+            node.config()?.runtime_workspace(binding.workspace)
         })?
         .ok_or(faculties::orient::ReceiptRouteWithdrawn)?;
         if let Some(policy) = policy {

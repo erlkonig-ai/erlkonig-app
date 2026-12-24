@@ -160,7 +160,7 @@ impl PlacementExecutor<String> {
         let (id, extra_ids) = with_node(node, |node| {
             let config = node.config()?;
             let primary_id = config.workspace_pin(&self.workspace)?;
-            let primary_anchor = config.workspace(primary_id)?.map(|w| w.anchor);
+            let primary_anchor = config.runtime_workspace(primary_id)?.map(|w| w.anchor);
             let mut seen_ids = std::collections::BTreeSet::from([primary_id]);
             let mut seen_anchors = std::collections::BTreeSet::new();
             if let Some(anchor) = primary_anchor {
@@ -176,7 +176,7 @@ impl PlacementExecutor<String> {
                     seen_ids.insert(extra_id),
                     "duplicate hosted MCP workspace {selector:?} ({extra_id:X})"
                 );
-                let ws = config.workspace(extra_id)?.with_context(|| {
+                let ws = config.runtime_workspace(extra_id)?.with_context(|| {
                     format!("extra hosted MCP workspace {selector:?} ({extra_id:X}) is unavailable")
                 })?;
                 ensure!(
@@ -348,7 +348,7 @@ impl PlacementExecutor {
         let (workspace, shared_pile, id) = with_node(node, |node| {
             let workspace = node
                 .config()?
-                .workspace(self.workspace)?
+                .runtime_workspace(self.workspace)?
                 .with_context(|| format!("zooid workspace {:X} is unavailable", self.workspace))?;
             Ok((workspace, node.pile.clone(), node.writer.id()))
         })?;
@@ -679,7 +679,7 @@ pub(super) fn run(
                 url,
                 authority,
                 workspace: Arc::new(move || {
-                    with_node(&node_primary, |node| node.config()?.workspace(primary_ws))?
+                    with_node(&node_primary, |node| node.config()?.runtime_workspace(primary_ws))?
                         .with_context(|| format!("zooid workspace {primary_ws:x} is unavailable"))
                 }),
                 extra_workspaces: Arc::new(move || {
@@ -688,7 +688,7 @@ pub(super) fn run(
                     }
                     with_node(&node_extra, |node| {
                         let config = node.config()?;
-                        let primary_anchor = config.workspace(primary_ws)?.map(|w| w.anchor);
+                        let primary_anchor = config.runtime_workspace(primary_ws)?.map(|w| w.anchor);
                         let mut seen_ids = std::collections::BTreeSet::from([primary_ws]);
                         let mut seen_anchors = std::collections::BTreeSet::new();
                         if let Some(anchor) = primary_anchor {
@@ -701,7 +701,7 @@ pub(super) fn run(
                                 seen_ids.insert(extra_id),
                                 "duplicate hosted MCP workspace {extra_id:X}"
                             );
-                            let ws = config.workspace(extra_id)?.with_context(|| {
+                            let ws = config.runtime_workspace(extra_id)?.with_context(|| {
                                 format!("extra hosted MCP workspace {extra_id:X} is unavailable")
                             })?;
                             ensure!(
@@ -738,7 +738,7 @@ pub(super) fn run(
                             &provision.launch.state_dir,
                             Box::new(move || {
                                 let workspace =
-                                    with_node(&node, |node| node.config()?.workspace(workspace))?
+                                    with_node(&node, |node| node.config()?.runtime_workspace(workspace))?
                                         .with_context(|| {
                                         format!("zooid workspace {workspace:x} is unavailable")
                                     })?;
@@ -896,7 +896,7 @@ pub(super) fn run(
             let mut lost_runs_observed: Option<usize> = None;
             let outcome = (|| {
                 let workspace =
-                    with_node(&node, |node| node.config()?.workspace(provision.workspace));
+                    with_node(&node, |node| node.config()?.runtime_workspace(provision.workspace));
                 let authority = workspace.and_then(|workspace| {
                     ensure!(
                         workspace.is_some(),
