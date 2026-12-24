@@ -59,7 +59,7 @@ pub(super) fn inspect(
     signer: faculties::storage::NodeId,
 ) -> Result<Value> {
     let workspace = view
-        .workspace(revision(&args.workspace)?)?
+        .runtime_workspace(revision(&args.workspace)?)?
         .context("workspace is not current")?;
     let root = workspace
         .routes

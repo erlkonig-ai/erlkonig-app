@@ -2578,6 +2578,21 @@ fn check_local_turns(f: &Fixture) -> Result<()> {
         )
     };
     let result = read(json!(format!("{workspace:X}")))?;
+    let direct = |destination: &str| -> Result<Value> {
+        let created = f.call("config_create_workspace", json!({
+            "observation": f.inspect()["observation"],
+            "label": "diagnostics",
+            "destination": destination,
+        }))?;
+        Ok(created["workspace"].clone())
+    };
+    let same = direct(&format!("blake3:{}", hex::encode(root.raw)))?;
+    let other = direct("new")?;
+    assert_eq!(read(same)?, result);
+    assert_eq!(
+        read(other).unwrap_err().to_string(),
+        "no Drive session linked to that run in this workspace"
+    );
     let row = &result["sessions"][0];
     assert_eq!(row["session"], format!("{session_id:X}"));
     assert_eq!(row["drive_turn_count"], 53);
