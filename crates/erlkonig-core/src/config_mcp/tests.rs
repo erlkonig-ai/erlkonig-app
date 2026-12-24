@@ -5530,3 +5530,111 @@ fn config_direct_workspace_keyed_creation_survives_cold_reopen() -> Result<()> {
     assert!(call(&f.dispatch, "goals_list", json!({"workspace":second}))?.contains("Blue pencil"));
     Ok(())
 }
+
+// A single owner, two scratch views of its own data. Exercise the copy primitive
+// independently of the policy for publishing a new workspace revision.
+#[test]
+fn incremental_copy_keeps_old_routes_and_preserves_destination_writes() -> Result<()> {
+    let f = Fixture::with_keyed(true);
+    let source = f.create("Original");
+    let original = f.workspace(&source);
+    let target = f.call(
+        "config_create_workspace",
+        json!({
+            "observation": f.inspect()["observation"], "label": "Staging", "destination": "new"
+        }),
+    )?["workspace"]
+        .clone();
+    let target_id = revision(target.as_str().unwrap())?;
+    let destination = {
+        let mut guard = f.config.node.lock().unwrap();
+        let view = guard.as_mut().unwrap().config()?;
+        view.saved_workspace(target_id)?.unwrap().1.unwrap()
+    };
+    let copy = || -> Result<usize> {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let view = node.config()?;
+        assert_eq!(
+            view.saved_workspace(original.id)?,
+            Some((original.clone(), None))
+        );
+        let roles = original
+            .routes
+            .iter()
+            .map(|(&role, &root)| (role, root))
+            .collect();
+        let report =
+            node.carry_workspace_sources(&view, &original, roles, vec![], Some(destination), true)?;
+        assert_eq!(report.workspace_after, None);
+        assert_eq!(report.target, Some(destination));
+        assert_eq!(
+            (report.missing_after, report.outstanding_after),
+            (Some(0), Some(0))
+        );
+        assert!(!node.config_changed(&view)?);
+        Ok(report.carried_net_new)
+    };
+    let added = call(
+        &f.dispatch,
+        "goals_add",
+        json!({"workspace": source, "title": "Field notes"}),
+    )?;
+    let id = added
+        .trim()
+        .strip_prefix("Added goal ")
+        .context("goal receipt")?;
+    let note = |ws: &Value, text: &str| -> Result<String> {
+        let receipt = call(
+            &f.dispatch,
+            "goals_note",
+            json!({"workspace": ws, "id": id, "note": text}),
+        )?;
+        Ok(receipt
+            .strip_prefix("Added note ")
+            .context("note receipt")?
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned())
+    };
+    let show = |ws: &Value| -> Result<String> {
+        let mut text = String::new();
+        f.dispatch.call(
+            "goals_show",
+            Bytes::from(serde_json::to_vec(&json!({"workspace": ws, "id": id}))?),
+            &mut Out::new(&mut |part| {
+                match part {
+                    Part::Text { text: value } => text.push_str(&value),
+                    Part::Note { text } => panic!("incomplete goal read: {text}"),
+                    _ => panic!("unexpected goal output"),
+                }
+                Ok(())
+            }),
+        )?;
+        Ok(text)
+    };
+
+    assert!(copy()? > 0);
+    assert!(show(&target)?.contains("Field notes"));
+    assert_eq!(copy()?, 0);
+    let late = note(&source, "old side after empty pass")?;
+    let new = note(&target, "destination only")?;
+    assert!(!show(&target)?.contains(&late));
+    assert!(!show(&source)?.contains(&new));
+
+    assert!(copy()? > 0);
+    assert_eq!(copy()?, 0);
+    let text = show(&target)?;
+    for (key, body) in [
+        (late, "old side after empty pass"),
+        (new, "destination only"),
+    ] {
+        assert_eq!(text.matches(&format!("[{key}]")).count(), 1);
+        assert_eq!(text.lines().filter(|line| line.trim() == body).count(), 1);
+    }
+    let old = show(&source)?;
+    assert!(old.contains("old side after empty pass"));
+    assert!(!old.contains("destination only"));
+    Ok(())
+}
