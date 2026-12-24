@@ -121,6 +121,17 @@ struct Worker {
     stop: ResidentStop,
     join: Option<JoinHandle<Result<()>>>,
 }
+
+/// Only reads made before attempting to publish a run can defer its opening.
+#[derive(Debug)]
+struct Opening;
+
+impl std::fmt::Display for Opening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("opening embedded resident")
+    }
+}
+
 type Bound = Arc<OnceLock<Result<Arc<dyn ResidentSessions>, String>>>;
 pub(super) struct Residents {
     workers: Vec<Worker>,
@@ -164,6 +175,14 @@ impl Residents {
             if worker.join.as_ref().is_some_and(JoinHandle::is_finished) {
                 if let Err(error) = join_worker(worker) {
                     failures.push(format!("{error:#}"));
+                    // Report the gap, then let the next placement observation
+                    // reconsider the declaration and its current Archive tail.
+                    // A finished life still occupies its declaration.
+                    if error.is::<Opening>()
+                        && error.is::<faculties::storage::IncompleteAttachedRead>()
+                    {
+                        return false;
+                    }
                 }
             }
             current || worker.join.is_some()
@@ -460,7 +479,7 @@ fn live(
         native = native.resuming(tail);
     }
     stop.reads().check()?;
-    let view = spawn.show(&placement.name)?;
+    let view = spawn.show(&placement.name).context(Opening)?;
     let people = Relations::with_storage(storage.clone());
     let existing = people.person_state(&placement.name)?;
     let memory = model.memory_budget().map(|(budget, chars)| {
@@ -525,7 +544,8 @@ fn live(
         memory,
         model.folds(),
         model.tool_presentation(),
-    )?;
+    )
+    .context(Opening)?;
     if placement.tip.is_none() {
         let brief = view
             .briefed
@@ -535,12 +555,12 @@ fn live(
         prepared = prepared.with_brief("declaration", brief)?;
     }
     stop.reads().check()?;
-    let (prepared, mind) = sessions.attach(prepared, stop.clone())?;
+    let (prepared, mind) = sessions.attach(prepared, stop.clone()).context(Opening)?;
     ensure!(
         mind.archive_model().and_then(|f| f.root()) == placement.model_spec,
         "attached model differs from declaration"
     );
-    let current = spawn.placed(host)?;
+    let current = spawn.placed(host).context(Opening)?;
     ensure!(
         current.here().any(|now| now == placement),
         "declaration or Archive tail changed during preparation"
@@ -579,7 +599,7 @@ fn live(
         let mut startup =
             drive::telemetry::SessionStartup::workspace(&prepared.config().pile, storage)?;
         let label = mind.label().to_owned();
-        let shell = Shell::open_prepared(prepared, mind, &mut startup)?;
+        let shell = Shell::open_prepared(prepared, mind, &mut startup).context(Opening)?;
         drive::resident::live(shell, |shell| {
             stop.reads().check()?;
             record_start(
