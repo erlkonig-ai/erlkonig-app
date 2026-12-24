@@ -14,49 +14,55 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
-#[test]
-fn destination_preflight_pairs_nodes_without_conflating_names_or_authority() {
+// Two independent owners see the same destination. Only the first can write it.
+fn shared_destination(a: &Fixture, b: &Fixture) -> CollectionHandle {
     use faculties::storage::NodeId;
     use triblespace::core::capability::capability_action;
     use triblespace::core::collection::{AdmissionPolicy, ACTION_READ, ACTION_WRITE,
         descriptor, read_capability, write_capability, successor::quorum_binding};
     use triblespace::core::signing::SigningPublicKey;
+    let ids: Vec<_> = [a, b].into_iter().map(|f|
+        f.config.node.lock().unwrap().as_ref().unwrap().writer.id()).collect();
+    let read = entity! { capability_action: ACTION_READ };
+    let write = entity! { capability_action: ACTION_WRITE };
+    let policies = match (&ids[0], &ids[1]) {
+        (NodeId::Legacy(ka), NodeId::Legacy(kb)) =>
+            AdmissionPolicy::quorum([*ka, *kb], 1, None).unwrap().binding(read_capability())
+            + AdmissionPolicy::direct(*ka).binding(write_capability()),
+        (NodeId::Keyed {public: ka,..}, NodeId::Keyed {public: kb,..}) =>
+            quorum_binding(read.clone(), [ka.clone(), kb.clone()], 1).unwrap()
+            + quorum_binding(write.clone(), [ka.clone()], 1).unwrap(),
+        _ => unreachable!(),
+    };
+    let desc = descriptor::named_with_policies::<blobencodings::SimpleArchive>("Agreed target", policies);
+    let mut roots = Vec::new();
+    for f in [a, b] {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        for id in &ids {
+            if let NodeId::Keyed {public,..} = id {
+                node.pile.put::<SigningPublicKey,_>(public.clone()).unwrap();
+            }
+        }
+        node.pile.put::<blobencodings::SimpleArchive,_>(read.facts().clone()).unwrap();
+        node.pile.put::<blobencodings::SimpleArchive,_>(write.facts().clone()).unwrap();
+        roots.push(node.pile.register_collection::<blobencodings::SimpleArchive>(desc.clone()).unwrap().handle());
+        node.pile.flush().unwrap();
+    }
+    assert_eq!(roots[0], roots[1]);
+    roots[0]
+}
+
+#[test]
+fn destination_preflight_pairs_nodes_without_conflating_names_or_authority() {
     for keyed in [false, true] {
         let a = Fixture::with_keyed(keyed);
         let b = Fixture::with_keyed(keyed);
         let sa = a.create("Research");
         let sb = b.create("Research");
         assert_ne!(sa, sb);
-        let ids: Vec<_> = [&a, &b].into_iter().map(|f|
-            f.config.node.lock().unwrap().as_ref().unwrap().writer.id()).collect();
-        let read = entity! { capability_action: ACTION_READ };
-        let write = entity! { capability_action: ACTION_WRITE };
-        let policies = match (&ids[0], &ids[1]) {
-            (NodeId::Legacy(ka), NodeId::Legacy(kb)) =>
-                AdmissionPolicy::quorum([*ka, *kb], 1, None).unwrap().binding(read_capability())
-                + AdmissionPolicy::direct(*ka).binding(write_capability()),
-            (NodeId::Keyed {public: ka,..}, NodeId::Keyed {public: kb,..}) =>
-                quorum_binding(read.clone(), [ka.clone(), kb.clone()], 1).unwrap()
-                + quorum_binding(write.clone(), [ka.clone()], 1).unwrap(),
-            _ => unreachable!(),
-        };
-        let desc = descriptor::named_with_policies::<blobencodings::SimpleArchive>("Agreed target", policies);
-        let mut roots = Vec::new();
-        for f in [&a, &b] {
-            let mut guard = f.config.node.lock().unwrap();
-            let node = guard.as_mut().unwrap();
-            for id in &ids {
-                if let NodeId::Keyed {public,..} = id {
-                    node.pile.put::<SigningPublicKey,_>(public.clone()).unwrap();
-                }
-            }
-            node.pile.put::<blobencodings::SimpleArchive,_>(read.facts().clone()).unwrap();
-            node.pile.put::<blobencodings::SimpleArchive,_>(write.facts().clone()).unwrap();
-            roots.push(node.pile.register_collection::<blobencodings::SimpleArchive>(desc.clone()).unwrap().handle());
-            node.pile.flush().unwrap();
-        }
-        assert_eq!(roots[0], roots[1]);
-        let target = format!("blake3:{}",hex::encode(roots[0].raw));
+        let root = shared_destination(&a, &b);
+        let target = format!("blake3:{}",hex::encode(root.raw));
         let run = |f: &Fixture, source: &Value, target: &str| {
             let before = f.inspect();
             let bytes = std::fs::metadata(&f.config.binding.pile).unwrap().len();
@@ -5531,26 +5537,67 @@ fn config_direct_workspace_keyed_creation_survives_cold_reopen() -> Result<()> {
     Ok(())
 }
 
-// A single owner, two scratch views of its own data. Exercise the copy primitive
-// independently of the policy for publishing a new workspace revision.
+// Transfer committed records and the blobs they reference, never the writer’s
+// indexes. This tests the receiver independently of network scheduling.
+fn receive_keyed_goals(owner: &Fixture, peer: &Fixture, root: CollectionHandle) -> Result<()> {
+    use triblespace::core::collection::Collection;
+    use triblespace::core::repo::{KeyedCommitRead, KeyedCommitStore, reachable, transfer};
+
+    let snapshot = {
+        let mut guard = owner.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        node.pile.refresh()?;
+        node.pile.snapshot()?
+    };
+    let commits = snapshot.keyed_commits(root)?;
+    assert!(!commits.is_empty());
+    peer.dispatch.close()?;
+    let mut guard = peer.config.node.lock().unwrap();
+    let node = guard.as_mut().unwrap();
+    let blobs = commits.iter().flat_map(|commit| commit.blob_references());
+    for result in transfer(&snapshot, &mut node.pile, reachable(&snapshot, blobs)) {
+        result?;
+    }
+    for commit in commits {
+        node.pile.insert_keyed_commit(&commit)?;
+    }
+    let source = Collection::<blobencodings::SimpleArchive>::open(&node.pile.snapshot()?, root)?;
+    let targets = faculties::maintenance::workspace::register(
+        &mut node.pile, faculties::schemas::compass::DEFAULT_SCOPE_ID, source,
+    )?;
+    let mut driver = crate::runtime::maintenance_driver(
+        targets.into_iter().map(trible::maintenance::Target::Handle),
+    )?;
+    let signer = node.writer.keyed().unwrap().signer().clone();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        while let Some(pass) = driver.tick_keyed(&mut node.pile, &signer, &mut |_| {}).await? {
+            assert_eq!(pass.failures, 0);
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    node.pile.flush()?;
+    guard.take().unwrap().close()?;
+    *guard = Some(NodeStore::open_node(&peer.config.binding.pile, &peer.config.binding.key)?);
+    Ok(())
+}
+
 #[test]
 fn incremental_copy_keeps_old_routes_and_preserves_destination_writes() -> Result<()> {
     let f = Fixture::with_keyed(true);
     let source = f.create("Original");
     let original = f.workspace(&source);
-    let target = f.call(
-        "config_create_workspace",
-        json!({
-            "observation": f.inspect()["observation"], "label": "Staging", "destination": "new"
-        }),
-    )?["workspace"]
-        .clone();
-    let target_id = revision(target.as_str().unwrap())?;
-    let destination = {
-        let mut guard = f.config.node.lock().unwrap();
-        let view = guard.as_mut().unwrap().config()?;
-        view.saved_workspace(target_id)?.unwrap().1.unwrap()
+    let peer = Fixture::with_keyed(true);
+    let destination = shared_destination(&f, &peer);
+    let select = |node: &Fixture| -> Result<Value> {
+        Ok(node.call("config_create_workspace", json!({
+            "observation": node.inspect()["observation"], "label": "Staging",
+            "destination": format!("blake3:{}", hex::encode(destination.raw)),
+        }))?["workspace"].clone())
     };
+    let target = select(&f)?;
+    let reader = select(&peer)?;
+    assert_ne!(target, reader);
     let copy = || -> Result<usize> {
         let mut guard = f.config.node.lock().unwrap();
         let node = guard.as_mut().unwrap();
@@ -5598,9 +5645,9 @@ fn incremental_copy_keeps_old_routes_and_preserves_destination_writes() -> Resul
             .unwrap()
             .to_owned())
     };
-    let show = |ws: &Value| -> Result<String> {
+    let show = |node: &Fixture, ws: &Value| -> Result<String> {
         let mut text = String::new();
-        f.dispatch.call(
+        node.dispatch.call(
             "goals_show",
             Bytes::from(serde_json::to_vec(&json!({"workspace": ws, "id": id}))?),
             &mut Out::new(&mut |part| {
@@ -5616,24 +5663,34 @@ fn incremental_copy_keeps_old_routes_and_preserves_destination_writes() -> Resul
     };
 
     assert!(copy()? > 0);
-    assert!(show(&target)?.contains("Field notes"));
+    assert!(show(&f, &target)?.contains("Field notes"));
     assert_eq!(copy()?, 0);
+    receive_keyed_goals(&f, &peer, destination)?;
+    assert!(show(&peer, &reader)?.contains("Field notes"));
     let late = note(&source, "old side after empty pass")?;
     let new = note(&target, "destination only")?;
-    assert!(!show(&target)?.contains(&late));
-    assert!(!show(&source)?.contains(&new));
+    assert!(!show(&f, &target)?.contains(&late));
+    assert!(!show(&f, &source)?.contains(&new));
 
     assert!(copy()? > 0);
     assert_eq!(copy()?, 0);
-    let text = show(&target)?;
+    // A successful repeat on the writer says nothing about the other store.
+    let before = show(&peer, &reader)?;
+    assert!(before.contains("Field notes"));
+    assert!(!before.contains(&late));
+    assert!(!before.contains(&new));
+    receive_keyed_goals(&f, &peer, destination)?;
+    let text = show(&peer, &reader)?;
+    assert_eq!(text, show(&f, &target)?);
     for (key, body) in [
         (late, "old side after empty pass"),
         (new, "destination only"),
     ] {
         assert_eq!(text.matches(&format!("[{key}]")).count(), 1);
-        assert_eq!(text.lines().filter(|line| line.trim() == body).count(), 1);
+        let (_, row) = text.split_once(&format!("[{key}]")).unwrap();
+        assert_eq!(row.lines().nth(1).map(str::trim), Some(body));
     }
-    let old = show(&source)?;
+    let old = show(&f, &source)?;
     assert!(old.contains("old side after empty pass"));
     assert!(!old.contains("destination only"));
     Ok(())
