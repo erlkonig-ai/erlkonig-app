@@ -1350,7 +1350,7 @@ impl<R: triblespace::core::repo::StoreRead + triblespace::core::repo::KeyedCommi
 
         let mut notified = Vec::new();
         for ws_id in view.workspace_ids()? {
-            let Ok(Some(ws)) = view.workspace(ws_id) else {
+            let Ok(Some(ws)) = view.runtime_workspace(ws_id) else {
                 continue;
             };
             let mut roots = std::collections::BTreeMap::new();
