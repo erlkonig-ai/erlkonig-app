@@ -65,12 +65,12 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "config_create_workspace",
-        description: "Create a named workspace in this node's one store with its existing identity. Pass collection as 'new' for one fresh private source or an exact admitted root for one existing source. Project roles share that collection. This does not configure a resident home, private journal, archive, credentials or delivery receipts. READ access covers the entire collection. Do not combine collection with routes. Otherwise omit routes to create a fresh private collection bundle, or supply a nonempty complete list of existing local role/root choices from config_list_collections. After successful workspace publication, newly requested roots are separately selected for native sync. A selection failure does not roll back publication: reinspect before retrying. No sharing grant, key, path, secret or global workspace default is changed. Pass the observation from config_inspect; returns the exact workspace revision for ordinary faculty calls.",
-        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"label":{"type":"string"},"collection":{"type":"string","minLength":1},"routes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"role":{"type":"string"},"root":{"type":"string"}},"required":["role","root"],"additionalProperties":false}}},"required":["observation","label"],"additionalProperties":false}"#,
+        description: "Create a named workspace in this node's one store with its existing identity. Pass destination as 'new' or an admitted source handle to use one collection for all workspace tools, including Memory, Archive and Secrets. Every reader has access to the whole collection. For a restricted project pass collection as 'new' for one fresh private source or an exact admitted root for one existing source. Project roles share that collection. This does not configure a resident home, private journal, archive, credentials or delivery receipts. READ access covers the entire collection. Choose at most one of destination, collection and routes. Otherwise omit routes to create a fresh private collection bundle, or supply a nonempty complete list of existing local role/root choices from config_list_collections. After successful workspace publication, newly requested roots are separately selected for native sync. A selection failure does not roll back publication: reinspect before retrying. No sharing grant, key, path, secret or global workspace default is changed. Pass the observation from config_inspect; returns the exact workspace revision for ordinary faculty calls.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"label":{"type":"string"},"destination":{"type":"string","minLength":1},"collection":{"type":"string","minLength":1},"routes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"role":{"type":"string"},"root":{"type":"string"}},"required":["role","root"],"additionalProperties":false}}},"required":["observation","label"],"additionalProperties":false}"#,
     },
     Tool {
         name: "config_edit_workspace",
-        description: "Edit an exact current workspace revision, never a label or prefix. add_private_role creates one fresh owner-private collection for a missing role, preserving existing routes. Cannot combine it with routes. Omitted label/routes are preserved; supplied routes replace the entire bundle with nonempty existing local role/root choices. After workspace publication, newly added roots are separately selected for native sync; a label-only edit preserves native unselection/conflicts. Selection failure does not roll back publication: reinspect before retrying. Old workspace IDs become unavailable, never redirected. Stale observations or conflicted revisions are rejected: inspect again and explicitly resolve the choice. No sharing permissions change.",
+        description: "Edit an exact current workspace revision, never a label or prefix. A direct workspace can be renamed while keeping its destination. It cannot be edited into a role bundle. add_private_role creates one fresh owner-private collection for a missing role, preserving existing routes. Cannot combine it with routes. Omitted label/routes are preserved; supplied routes replace the entire bundle with nonempty existing local role/root choices. After workspace publication, newly added roots are separately selected for native sync; a label-only edit preserves native unselection/conflicts. Selection failure does not roll back publication: reinspect before retrying. Old workspace IDs become unavailable, never redirected. Stale observations or conflicted revisions are rejected: inspect again and explicitly resolve the choice. No sharing permissions change.",
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"workspace":{"type":"string"},"add_private_role":{"type":"string","minLength":1},"label":{"type":"string"},"routes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"role":{"type":"string"},"root":{"type":"string"}},"required":["role","root"],"additionalProperties":false}}},"required":["observation","workspace"],"additionalProperties":false}"#,
     },
     Tool {
@@ -180,6 +180,7 @@ struct Route {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
+    destination: Option<String>,
     collection: Option<String>,
     observation: String,
     label: String,
@@ -532,8 +533,14 @@ impl ConfigMcp {
                 let mut workspaces = Vec::new();
                 let mut unavailable = Vec::new();
                 for id in view.workspace_ids()? {
-                    match view.workspace(id) {
-                        Ok(Some(value)) => workspaces.push(workspace_json(&value)),
+                    match view.saved_workspace(id) {
+                        Ok(Some((value, destination))) => {
+                            let mut entry = workspace_json(&value);
+                            if let Some(root) = destination {
+                                entry["destination"] = json!(format!("blake3:{}", hex::encode(root.raw)));
+                            }
+                            workspaces.push(entry);
+                        }
                         other => unavailable.push(json!({"workspace":format!("{id:X}"),
                             "reason": match other { Err(error) => error.to_string(),
                                 _ => "workspace was removed or superseded".to_owned() }})),
@@ -694,7 +701,11 @@ impl ConfigMcp {
             "config_create_workspace" => {
                 let args: Create = mcp::decode_arguments(arguments)?;
                 current(&view, &args.observation)?;
-                let id = if let Some(source) = args.collection {
+                let direct = args.destination.is_some();
+                if direct && args.collection.is_some() {
+                    bail!("choose either a direct destination or a restricted project collection");
+                }
+                let id = if let Some(source) = args.destination.or(args.collection) {
                     if args.routes.is_some() {
                         bail!("choose either one collection or explicit routes");
                     }
@@ -702,7 +713,11 @@ impl ConfigMcp {
                         "new" => None,
                         handle => Some(parse_handle(handle)?),
                     };
-                    node.create_project(&view, &args.label, root)?
+                    if direct {
+                        node.create_direct_workspace(&view, &args.label, root)?
+                    } else {
+                        node.create_project(&view, &args.label, root)?
+                    }
                 } else if let Some(choices) = args.routes {
                     let discovery = Discovery::from_snapshot(
                         view.observed.snapshot().clone(),
@@ -730,9 +745,12 @@ impl ConfigMcp {
                     mcp::decode_arguments(arguments)?
                 };
                 current(&view, &args.observation)?;
-                let mut value = view
-                    .workspace(revision(&args.workspace)?)?
+                let (mut value, destination) = view
+                    .saved_workspace(revision(&args.workspace)?)?
                     .context("workspace is no longer current; call config_inspect")?;
+                if destination.is_some() && (args.routes.is_some() || args.add_private_role.is_some()) {
+                    bail!("a direct workspace has one destination and no editable role routes");
+                }
                 if args.add_private_role.is_some() && args.routes.is_some() {
                     bail!("choose either add_private_role or complete replacement routes");
                 }
@@ -774,13 +792,13 @@ impl ConfigMcp {
                         .config()
                         .context("node configuration is unavailable; native data recovery is required")?;
                     current(&view, &args.observation)?;
-                    let id = node.publish_workspace(&view, &value, staging)?;
+                    let id = node.publish_selection(&view, &value, destination, staging)?;
                     if let Some(drain_guard) = drain_guard {
                         drain_guard.commit();
                     }
                     id
                 } else {
-                    node.publish_workspace(&view, &value, staging)?
+                    node.publish_selection(&view, &value, destination, staging)?
                 };
                 json!({"workspace":format!("{id:X}")})
             }

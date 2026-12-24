@@ -159,7 +159,7 @@ pub fn run(args: &[OsString]) -> Result<bool> {
                         crate::node_schema::workspace_route: _?route },
                     { _?route @ faculties::schemas::config::config::selects: ?root },
                 ])));
-                let workspaces = view.workspace_ids()?.into_iter().map(|id| match view.workspace(id) {
+                let workspaces = view.workspace_ids()?.into_iter().map(|id| match view.runtime_workspace(id) {
                     Ok(Some(workspace)) => {
                         routes.extend(workspace.routes.iter().map(|(role, root)| (*role, *root)));
                         json!({"revision":format!("{id:X}"),"label":workspace.label,

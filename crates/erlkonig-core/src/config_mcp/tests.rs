@@ -4770,28 +4770,24 @@ fn workspace_history_keeps_direct_destinations_separate_from_current_selection()
 
 #[test]
 fn direct_workspace_selection_keeps_a_mention_in_one_of_two_same_label_collections() {
-    use faculties::schemas::{compass, workspace::PROJECT_DESTINATION};
-    use triblespace::core::collection::CollectionSnapshotExt;
+    use faculties::schemas::compass;
+    use triblespace::core::collection::{Collection, CollectionSnapshotExt};
 
     let f = Fixture::new();
-    let make = |name: &str| {
-        let collection = {
-            let mut guard = f.config.node.lock().unwrap();
-            let node = guard.as_mut().unwrap();
-            let policy = faculties::collection_names::private_policy(node.writer.place());
-            node.pile.collection(name, policy).unwrap()
-        };
-        let route = entity! { metadata::tag: PROJECT_DESTINATION, config::selects: collection.handle() };
-        let revision = entity! {
-            metadata::tag: attrs::WORKSPACE, config::anchor: genid().id,
-            attrs::enrolled: true, metadata::name: "Workshop", attrs::workspace_route*: route,
-        };
-        let id = revision.root().unwrap();
-        f.annotate(revision);
+    let make = || {
+        let created = f.call("config_create_workspace", json!({
+            "observation":f.inspect()["observation"],"label":"Workshop","destination":"new"
+        })).unwrap();
+        let id = revision(created["workspace"].as_str().unwrap()).unwrap();
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let view = node.config().unwrap();
+        let root = faculties::workspace::project_destination(&view.facts().unwrap(), id).unwrap().unwrap();
+        let collection = Collection::<blobencodings::SimpleArchive>::open(&node.pile.snapshot().unwrap(), root).unwrap();
         (id, collection)
     };
-    let (a, first) = make("one");
-    let (b, second) = make("two");
+    let (a, first) = make();
+    let (b, second) = make();
     assert_ne!(first.handle(), second.handle());
     let a = format!("{a:X}");
     let b = format!("{b:X}");
@@ -4998,5 +4994,123 @@ fn direct_workspace_adopts_its_own_history_then_catches_a_late_old_write() -> Re
     }
     dispatch.close()?;
     node.lock().unwrap().take().unwrap().close()?;
+    Ok(())
+}
+
+#[test]
+fn config_direct_workspace_rename_preserves_destination_and_manual_unselection() -> Result<()> {
+    use triblespace::core::collection::selection;
+    let f = Fixture::new();
+    let start = f.inspect()["observation"].clone();
+    let create = json!({"observation":start,"label":"First","destination":"new"});
+    let mut invalid = create.clone();
+    invalid["collection"] = json!("new");
+    assert!(f.call("config_create_workspace", invalid).is_err());
+    let mut invalid = create.clone();
+    invalid["routes"] = json!([]);
+    assert!(f.call("config_create_workspace", invalid).is_err());
+    let first = f.call("config_create_workspace", create.clone())?["workspace"].clone();
+    assert!(f.call("config_create_workspace", create).is_err());
+    f.reopen_node();
+    let inspect = f.inspect();
+    assert_eq!(inspect["unavailable"], json!([]));
+    let entry = &inspect["workspaces"][0];
+    assert_eq!(entry["workspace"], first);
+    assert_eq!(entry["roles"], json!([]));
+    let root = parse_handle(entry["destination"].as_str().unwrap())?;
+    assert_eq!(f.selection().sync, [root]);
+    let edit = json!({"workspace":first,"observation":inspect["observation"],"label":"Second"});
+    let mut invalid = edit.clone();
+    invalid["add_private_role"] = json!("files");
+    assert!(f.call("config_edit_workspace", invalid).is_err());
+    {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let signer = node.writer.compat_signer().unwrap();
+        selection::write_sync_selection(&mut node.pile, node.config, &signer, root, false)?;
+        node.pile.flush()?;
+    }
+    assert!(f.call("config_edit_workspace", edit.clone()).is_err());
+    let mut current = edit;
+    current["observation"] = f.inspect()["observation"].clone();
+    let second = f.call("config_edit_workspace", current)?["workspace"].clone();
+    assert_ne!(first, second);
+    f.reopen_node();
+    assert!(f.selection().sync.is_empty());
+    let inspect = f.inspect();
+    let row = &inspect["workspaces"][0];
+    assert_eq!(row["workspace"], second);
+    assert_eq!(row["label"], "Second");
+    assert_eq!(row["destination"], entry["destination"]);
+    assert_eq!(row["roles"], json!([]));
+    assert!(call(&f.dispatch, "goals_list", json!({"workspace":first})).is_err());
+    call(&f.dispatch, "goals_list", json!({"workspace":second}))?;
+    assert!(f.call("config_edit_workspace", json!({
+        "observation":inspect["observation"],"workspace":first,"label":"stale"
+    })).is_err());
+    Ok(())
+}
+
+#[test]
+fn config_direct_workspace_admission_preserves_read_only_access() -> Result<()> {
+    let owner = Fixture::new();
+    let recipient = Fixture::new();
+    let id = owner.call("config_create_workspace", json!({
+        "observation":owner.inspect()["observation"],"label":"Shared","destination":"new"
+    }))?["workspace"].clone();
+    let original = owner.config.node.lock().unwrap().as_mut().unwrap().config()?
+        .runtime_workspace(revision(id.as_str().unwrap())?)?.unwrap();
+    let handle = root_handles(&original)[0].clone();
+    let create = || json!({"observation":recipient.inspect()["observation"],
+        "label":"Read only","destination":handle});
+    owner.publish_descriptors_to(&recipient, &original);
+    assert!(recipient.call("config_create_workspace", create()).is_err());
+    assert_eq!(recipient.inspect()["workspaces"], json!([]));
+    owner.deliver(original.id, &original, &recipient);
+    let proofs = recipient.proofs();
+    let local = recipient.call("config_create_workspace", create())?["workspace"].clone();
+    recipient.reopen_node();
+    assert_eq!(recipient.inspect()["workspaces"][0]["destination"], handle);
+    call(&recipient.dispatch, "goals_list", json!({"workspace":local}))?;
+    assert!(call(&recipient.dispatch, "goals_add", json!({
+        "workspace":local,"title":"denied"
+    })).is_err());
+    assert_eq!(recipient.proofs(), proofs);
+    Ok(())
+}
+
+#[test]
+fn config_direct_workspace_keyed_creation_survives_cold_reopen() -> Result<()> {
+    use triblespace::core::collection::selection::{Selection, sync_selection};
+    let f = Fixture::new();
+    let reopen = |switch| -> Result<()> {
+        let mut guard = f.config.node.lock().unwrap();
+        guard.take().unwrap().close()?;
+        let binding = &f.config.binding;
+        if switch {
+            crate::node_keys::switched_fixture(&binding.key);
+        }
+        *guard = Some(NodeStore::open_node(&binding.pile, &binding.key)?);
+        Ok(())
+    };
+    reopen(true)?;
+    let first = f.call("config_create_workspace", json!({
+        "observation":f.inspect()["observation"],"label":"Workshop","destination":"new"
+    }))?["workspace"].clone();
+    reopen(false)?;
+    let seen = f.inspect();
+    let root = parse_handle(seen["workspaces"][0]["destination"].as_str().unwrap())?;
+    let second = f.call("config_edit_workspace", json!({
+        "workspace":first,"observation":seen["observation"],"label":"Studio"
+    }))?["workspace"].clone();
+    reopen(false)?;
+    let view = f.config.node.lock().unwrap().as_mut().unwrap().config()?;
+    let facts = view.facts()?;
+    assert_eq!(sync_selection(&facts, root), Selection::Selected);
+    assert_eq!(view.workspace_pin("Studio")?, revision(second.as_str().unwrap())?);
+    assert_eq!(faculties::workspace::project_destination(&facts, view.workspace_pin("Studio")?)?, Some(root));
+    assert!(view.runtime_workspace(revision(first.as_str().unwrap())?)?.is_none());
+    call(&f.dispatch, "goals_add", json!({"workspace":second,"title":"Blue pencil"}))?;
+    assert!(call(&f.dispatch, "goals_list", json!({"workspace":second}))?.contains("Blue pencil"));
     Ok(())
 }

@@ -258,7 +258,7 @@ fn observe(
         let config = node.config(cancelled).map_err(|_| "Workspaces are unavailable.".to_owned())?;
         config_view = Some(config.clone());
         for id in config.workspace_ids().map_err(|_| "Workspace choices are unavailable.".to_owned())? {
-            match config.workspace(id) {
+            match config.runtime_workspace(id) {
                 Ok(Some(workspace)) => result.choices.push(workspace),
                 _ => result.unavailable += 1,
             }
@@ -273,7 +273,7 @@ fn observe(
         }
         result.config = Some(Arc::new(config.clone()));
         let Some(choice) = selected.as_ref() else { return Ok(()); };
-        let current = config.workspace(choice.id).ok().flatten();
+        let current = config.runtime_workspace(choice.id).ok().flatten();
         let Some(current) = current else {
             result.invalidated = true;
             return Err("The selected workspace is unavailable.".into());

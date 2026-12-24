@@ -565,7 +565,7 @@ impl ConfigView {
     /// Resolve once on a frozen Config observation. Downstream requests keep
     /// using the exact revision and therefore cannot be retargeted mid-call.
     pub fn select_workspace(&self, selector: &str) -> Result<Workspace> {
-        self.workspace(self.workspace_pin(selector)?)?.context("workspace revision is unavailable")
+        self.runtime_workspace(self.workspace_pin(selector)?)?.context("workspace revision is unavailable")
     }
 
     pub(crate) fn workspace_pin(&self, selector: &str) -> Result<Id> {
@@ -618,22 +618,34 @@ impl ConfigView {
     /// Bridge one directly selected destination to the existing native adapters.
     /// The role vocabulary belongs to the running tools, never to the saved revision.
     /// Use only for runtime selection. Config edits and migration need the saved shape.
-    pub(crate) fn runtime_workspace(&self, id: Id) -> Result<Option<Workspace>> {
+    pub fn runtime_workspace(&self, id: Id) -> Result<Option<Workspace>> {
+        Ok(self.saved_workspace(id)?.map(|(mut workspace, destination)| {
+            if let Some(root) = destination {
+                workspace.routes = crate::workspace::roles().into_iter()
+                    .map(|(role, _)| (role, root)).collect();
+            }
+            workspace
+        }))
+    }
+
+    /// Keep a direct destination separate from explicitly saved role bindings.
+    pub(crate) fn saved_workspace(&self, id: Id) -> Result<Option<(Workspace, Option<CollectionHandle>)>> {
         let facts = self.facts()?;
         let Some(root) = faculties::workspace::project_destination(&facts, id)? else {
-            return faculties::workspace::resolve_revision(&facts, id, |label| self.text(label));
+            return Ok(faculties::workspace::resolve_revision(&facts, id, |label| self.text(label))?
+                .map(|workspace| (workspace, None)));
         };
         // project_destination already checked that this observation has exactly
         // one current identity and one unambiguous destination.
         let (anchor, label) = find!((anchor: Id, label: faculties::schemas::compass::TextHandle),
             pattern!(&facts, [{ id @ config::anchor: ?anchor, metadata::name: ?label }]))
             .next().context("missing workspace identity")?;
-        Ok(Some(Workspace {
+        Ok(Some((Workspace {
             id,
             anchor,
             label: self.text(label)?,
-            routes: crate::workspace::roles().into_iter().map(|(role, _)| (role, root)).collect(),
-        }))
+            routes: BTreeMap::new(),
+        }, Some(root))))
     }
 
     pub fn workspace(&self, revision: Id) -> Result<Option<Workspace>> {
@@ -939,10 +951,35 @@ impl NodeStore {
         label: &str,
         collection: Option<CollectionHandle>,
     ) -> Result<Id> {
+        let (mut workspace, root, staging) = self.project_source(expected, label, collection)?;
+        workspace.routes = faculties::collection_names::table()
+            .into_iter()
+            .filter(|(role, _)| !crate::workspace::is_protected_role(*role))
+            .map(|(role, _)| (role, root))
+            .collect();
+        self.publish_workspace(expected, &workspace, staging)
+    }
+
+    pub(crate) fn create_direct_workspace(
+        &mut self,
+        expected: &ConfigView,
+        label: &str,
+        collection: Option<CollectionHandle>,
+    ) -> Result<Id> {
+        let (workspace, root, staging) = self.project_source(expected, label, collection)?;
+        self.publish_selection(expected, &workspace, Some(root), staging)
+    }
+
+    fn project_source(
+        &self,
+        expected: &ConfigView,
+        label: &str,
+        collection: Option<CollectionHandle>,
+    ) -> Result<(Workspace, CollectionHandle, triblespace::core::repo::memoryrepo::MemoryStore)> {
         use triblespace::core::capability::policy;
         use triblespace::core::collection::records;
 
-        let mut workspace = Workspace::new(label.trim());
+        let workspace = Workspace::new(label.trim());
         let mut staging = triblespace::core::repo::memoryrepo::MemoryStore::default();
         let root = if let Some(handle) = collection {
             let discovery = crate::workspace::Discovery::from_snapshot(
@@ -959,12 +996,7 @@ impl NodeStore {
             })?;
             source.handle()
         };
-        workspace.routes = faculties::collection_names::table()
-            .into_iter()
-            .filter(|(role, _)| !crate::workspace::is_protected_role(*role))
-            .map(|(role, _)| (role, root))
-            .collect();
-        self.publish_workspace(expected, &workspace, staging)
+        Ok((workspace, root, staging))
     }
 
     /// Consolidate all non-protected project roles of an existing workspace
@@ -1679,6 +1711,18 @@ impl NodeStore {
         value: &Workspace,
         staging: triblespace::core::repo::memoryrepo::MemoryStore,
     ) -> Result<Id> {
+        self.publish_selection(expected, value, None, staging)
+    }
+
+    pub(crate) fn publish_selection(
+        &mut self,
+        expected: &ConfigView,
+        value: &Workspace,
+        destination: Option<CollectionHandle>,
+        staging: triblespace::core::repo::memoryrepo::MemoryStore,
+    ) -> Result<Id> {
+        anyhow::ensure!(destination.is_none() || value.routes.is_empty(),
+            "a direct workspace cannot also have role routes");
         if self.config_changed(expected)? {
             bail!("node configuration changed since this edit was opened; reload before saving");
         }
@@ -1694,7 +1738,8 @@ impl NodeStore {
         .collect();
         let mut previous_roots = std::collections::BTreeSet::new();
         for revision in &previous {
-            if let Ok(Some(workspace)) = expected.workspace_revision(*revision) {
+            if let Ok(Some((workspace, direct))) = expected.saved_workspace(*revision) {
+                previous_roots.extend(direct);
                 previous_roots.extend(workspace.routes.values().copied());
             }
         }
@@ -1705,9 +1750,15 @@ impl NodeStore {
         for (&role, &root) in &value.routes {
             destinations.entry(root).or_default().push(role);
         }
-        let requested_roots = destinations.keys().copied()
+        let requested_roots = destinations.keys().copied().chain(destination)
             .filter(|root| !previous_roots.contains(root));
         let mut routes = Fragment::empty();
+        if let Some(root) = destination {
+            routes += entity! {
+                metadata::tag: faculties::schemas::workspace::PROJECT_DESTINATION,
+                config::selects: root,
+            };
+        }
         for (root, roles) in &destinations {
             routes += entity! {
                 config::anchor*: roles.iter(), config::selects: *root,

@@ -159,10 +159,10 @@ impl NodeStore {
         if self.config_changed(expected)? {
             bail!("node configuration changed; inspect before sharing");
         }
-        let workspace = expected
-            .workspace(revision)?
+        let (workspace, destination) = expected
+            .saved_workspace(revision)?
             .context("workspace is no longer current; inspect before sharing")?;
-        if workspace.routes.is_empty() {
+        if destination.is_none() && workspace.routes.is_empty() {
             bail!("workspace has no collection routes to share");
         }
         // A share is a legacy Ed25519 AUTH grant. A switched node signs
@@ -178,7 +178,7 @@ impl NodeStore {
         let signer = issuer.verifying_key();
         let mut staging = MemoryRepo::default();
         let mut material = BTreeSet::new();
-        let roots: BTreeSet<_> = workspace.routes.values().copied().collect();
+        let roots: BTreeSet<_> = workspace.routes.values().copied().chain(destination).collect();
         let actions = if access.write() {
             vec![ACTION_READ, ACTION_WRITE]
         } else {

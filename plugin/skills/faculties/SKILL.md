@@ -19,6 +19,11 @@ observation. These node-scoped tools use the existing authenticated local
 integration while Erlkonig is open, even with zero workspaces.
 
 Use `config_create_workspace` with a friendly label for a fresh private bundle.
+For one collection across all tools, use `destination` with `new` or an admitted
+handle. Check the audience first. This includes Memory, Archive and Secrets
+records. A direct workspace has a `destination` and no saved role list. Rename
+it with a label-only edit. Keep `collection` for restricted projects and
+`routes` for explicit role bundles. These three choices are mutually exclusive.
 To organize existing data, use `config_list_collections`, then supply explicit
 role/root choices. Explain ambiguous choices in ordinary language; use returned
 IDs yourself. `config_edit_workspace` preserves omitted routes; supplied routes

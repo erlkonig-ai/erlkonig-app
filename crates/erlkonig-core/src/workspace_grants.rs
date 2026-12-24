@@ -236,9 +236,9 @@ impl NodeStore {
         let me = self.writer.place();
         let mut local_routes: BTreeMap<CollectionHandle, Vec<LocalRoute>> = BTreeMap::new();
         for revision in expected.workspace_ids()? {
-            if let Ok(Some(workspace)) = expected.workspace(revision) {
-                for root in workspace.routes.values() {
-                    local_routes.entry(*root).or_default().push(LocalRoute {
+            if let Ok(Some((workspace, destination))) = expected.saved_workspace(revision) {
+                for root in workspace.routes.values().copied().chain(destination) {
+                    local_routes.entry(root).or_default().push(LocalRoute {
                         workspace: workspace.id,
                         anchor: workspace.anchor,
                     });

@@ -429,7 +429,23 @@ lists the old register separately. Match anchors across the two registers.
 A historical mapping grants no access. Use `config_inspect` for current
 workspace IDs.
 
-For a project with one audience, call `config_create_workspace` with the
+For one workspace that stores all its tool data together, call
+`config_create_workspace` with the current `observation`, a local `label`
+and `"destination": "new"`. To use an existing source, pass its admitted
+`blake3:…` handle as `destination`. Choose this only when the same audience
+can read everything in the collection, including any Memory, Archive and
+Secrets records stored there. The underlying grants stay unchanged.
+Config saves the collection once. The running tools supply the available
+roles, so installing a tool does not require editing the workspace.
+
+`config_inspect` shows the saved `destination` with an empty `roles` list.
+`config_workspace_history` shows the handle under `destinations`.
+To rename, pass the exact revision, current observation and new label to
+`config_edit_workspace`. This preserves the destination and sync selection.
+Role edits apply only to bundles. Use one of `destination`, `collection`
+and `routes` per request.
+
+For a restricted project, call `config_create_workspace` with the
 current `observation` from `config_inspect`, a local `label` and one
 `collection`. Use `"new"` for a fresh private source. To activate an
 available source, supply its exact `blake3:…` handle. The descriptor and
@@ -448,7 +464,7 @@ does not configure Archive, Cognition, Config, Headspace, Memory, delivery
 receipts, Spawn or Secrets there. Keep a resident's home separate. These
 defaults do not hide data already present in an existing collection.
 
-For compatibility, omitting both `collection` and `routes` creates a
+For compatibility, omitting all three choices creates a
 private bundle with a separate collection per ordinary faculty role.
 For an explicit mix of destinations supply `routes` alone.
 `config_list_collections` discovers existing local roots and independent

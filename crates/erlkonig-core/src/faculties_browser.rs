@@ -183,13 +183,14 @@ impl ViewerNode {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut out = BTreeMap::new();
             for workspace in workspaces {
+                let roots: BTreeSet<_> = workspace.routes.values().collect();
                 let mut summary = WorkspaceAccess {
-                    collections: workspace.routes.len(),
+                    collections: roots.len(),
                     readable: 0,
                     writable: 0,
                     unknown: 0,
                 };
-                for handle in workspace.routes.values() {
+                for handle in roots {
                     let Ok(facts) = observed.get::<TribleSet, SimpleArchive>(*handle) else {
                         summary.unknown += 1;
                         continue;
@@ -264,7 +265,7 @@ impl ViewerNode {
         operation: impl FnOnce(&mut Pile, &faculties::storage::NodeKey) -> Result<T>,
     ) -> Result<T> {
         self.with_node(&cancelled, |node| {
-            let current = node.config()?.workspace(selected.id)?;
+            let current = node.config()?.runtime_workspace(selected.id)?;
             if current.as_ref() != Some(selected) { bail!("Workspace changed; choose it again."); }
             if self.is_stopping() || cancelled() { bail!("The viewer request was cancelled."); }
             let shared = node.pile.clone();
@@ -523,6 +524,28 @@ mod tests {
     }
 
     #[test]
+    fn direct_workspace_viewer_counts_one_root_and_revalidates_its_selection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bootstrap = Bootstrap::new(dir.path());
+        init::prepare(&bootstrap).unwrap();
+        crate::node_keys::switched_fixture(&bootstrap.key);
+        let mut node = NodeStore::open_node(&bootstrap.pile, &bootstrap.key)?;
+        let view = node.config()?;
+        let id = node.create_direct_workspace(&view, "Studio", None)?;
+        let reader = ViewerNode::scratch(node);
+        let selected = reader.config(|| false)?.select_workspace("Studio")?;
+        assert_eq!(selected.id, id);
+        assert!(selected.routes.len() > 1);
+        reader.revalidate(&selected, || false)?;
+        let access = reader.workspace_access(&[selected], &DependencyTracker::default(), || false)?;
+        assert_eq!(access[&id], WorkspaceAccess {
+            collections: 1, readable: 1, writable: 1, unknown: 0,
+        });
+        reader.node.lock().unwrap().take().unwrap().close()?;
+        Ok(())
+    }
+
+    #[test]
     fn workspace_access_reports_admitted_denied_and_unknown_descriptors() {
         use ed25519_dalek::SigningKey;
         use triblespace::core::collection::{
@@ -578,6 +601,8 @@ mod tests {
         let missing_coll = CollectionHandle::new([0xABu8; 32]);
 
         let mut workspace = Workspace::new("Mixed access");
+        // Two tool roles backed by one root count as one collection.
+        workspace.routes.insert(fucid().forget(), own_coll);
         workspace.routes.insert(fucid().forget(), own_coll);
         workspace.routes.insert(fucid().forget(), ro_coll);
         workspace.routes.insert(fucid().forget(), foreign_coll);
