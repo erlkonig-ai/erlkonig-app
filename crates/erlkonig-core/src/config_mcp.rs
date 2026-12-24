@@ -84,6 +84,11 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"workspace":{"type":"string"},"target":{"type":"string","minLength":1},"apply":{"type":"boolean","default":false}},"required":["observation","workspace"],"additionalProperties":false}"#,
     },
     Tool {
+        name: "config_preflight_workspace_destination",
+        description: "Read-only local evidence for a proposed workspace destination. Name an exact current source revision and existing collection handle, never a label or 'new'. Reports saved source routes, distinct source handles, the exact proposed destination, and this node's native READ/WRITE standing plus its local audience census at each root. No copying, publication, grants, selection or apply mode. Compare destination handles across nodes; equal labels and independent local admission do not establish agreement. This is not an audience-equivalence or migration-authorization check and does not change the private-only migration contract. Missing evidence stays explicit. No network acquisition; local_snapshot_only, exhaustive=false.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"destination":{"type":"string"}},"required":["observation","source_workspace","destination"],"additionalProperties":false}"#,
+    },
+    Tool {
         name: "config_migrate_workspace",
         description: "Explicitly migrate every saved role of one exact workspace, including workspace-local Memory, Archive, Secrets, Models and receipts, into one fresh collection private to this node. Requires scope='all_workspace_roles'; never inferred from label. This deliberately selects all workspace tools, so it is distinct from restricted project consolidation. Preview by default, no writes. Blocks actual node Config/reporting roots, unrelated workspace aliases, non-owner-only policies, observed external grants and unresolved relevant evidence. Audience evidence is local_snapshot_only, exhaustive=false: owner-only policy and no external grants observed on this node, never global exclusivity. Initial apply preserves anchor/label, drains affected local placement, carries admitted data/metadata pairs, and publishes a direct successor with immutable original source evidence. Retain source_workspace and returned successor_workspace. For later catch-up supply both exact IDs: only the recorded original sources may be copied into that still-current successor's destination, after renewed audience/access checks. An empty pass does not prove remote writers finished. No sharing grants, existing native sync choices or host reporting destinations are changed; a newly minted destination is selected for sync and contains the copied records. Preserving an old root opt-out is not a per-record sync opt-out. Existing declaration rights and delivery profiles do not transfer: reprovision them explicitly for the new exact revision/root. Finish catch-up before renaming: a rename supersedes the exact migration successor. Roles absent from the current direct runtime projection are blocked. No live or cross-host rollout is implied. On post-carry failure data may already exist in the target; inspect before retrying.",
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"successor_workspace":{"type":"string"},"scope":{"type":"string","enum":["all_workspace_roles"]},"apply":{"type":"boolean","default":false}},"required":["observation","source_workspace","scope"],"additionalProperties":false}"#,
@@ -898,6 +903,43 @@ impl ConfigMcp {
                     "unresident_commit_archives": report.unresident_commit_archives,
                     "missing_after": report.missing_after,
                     "outstanding_after": report.outstanding_after,
+                })
+            }
+            "config_preflight_workspace_destination" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Preflight {
+                    observation: String,
+                    source_workspace: String,
+                    destination: String,
+                }
+                let args: Preflight = mcp::decode_arguments(arguments)?;
+                current(&view, &args.observation)?;
+                let source_id = revision(&args.source_workspace)?;
+                let (source, direct) = view.saved_workspace(source_id)?
+                    .context("source workspace is not an exact current revision")?;
+                let destination = parse_handle(&args.destination)?;
+                let handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+                let sources: std::collections::BTreeSet<_> =
+                    source.routes.values().copied().chain(direct).collect();
+                let roots = sources.iter().copied().chain([destination])
+                    .map(handle).collect();
+                let signer = node.writer.id();
+                let observing_node_id = node.writer.node_id();
+                drop(guard);
+                let audience = audience::inspect_collections(&view, signer, observing_node_id,
+                    audience::AudienceRequest { roots })?;
+                json!({
+                    "observation":args.observation,
+                    "source_workspace":format!("{source_id:X}"),
+                    "source_routes":source.routes.iter().map(|(&r,&h)| role_json(r,h)).collect::<Vec<_>>(),
+                    "source_destination":direct.map(handle),
+                    "source_roots":sources.into_iter().map(handle).collect::<Vec<_>>(),
+                    "destination":handle(destination),
+                    "applied":false,
+                    "audience":audience,
+                    "not_established":["cross-node destination agreement", "audience equivalence",
+                        "global privacy", "remote writer completion", "permission to migrate"],
                 })
             }
             "config_migrate_workspace" => {

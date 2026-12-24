@@ -15,6 +15,137 @@ struct Fixture {
 }
 
 #[test]
+fn destination_preflight_pairs_nodes_without_conflating_names_or_authority() {
+    use faculties::storage::NodeId;
+    use triblespace::core::capability::capability_action;
+    use triblespace::core::collection::{AdmissionPolicy, ACTION_READ, ACTION_WRITE,
+        descriptor, read_capability, write_capability, successor::quorum_binding};
+    use triblespace::core::signing::SigningPublicKey;
+    for keyed in [false, true] {
+        let a = Fixture::with_keyed(keyed);
+        let b = Fixture::with_keyed(keyed);
+        let sa = a.create("Research");
+        let sb = b.create("Research");
+        assert_ne!(sa, sb);
+        let ids: Vec<_> = [&a, &b].into_iter().map(|f|
+            f.config.node.lock().unwrap().as_ref().unwrap().writer.id()).collect();
+        let read = entity! { capability_action: ACTION_READ };
+        let write = entity! { capability_action: ACTION_WRITE };
+        let policies = match (&ids[0], &ids[1]) {
+            (NodeId::Legacy(ka), NodeId::Legacy(kb)) =>
+                AdmissionPolicy::quorum([*ka, *kb], 1, None).unwrap().binding(read_capability())
+                + AdmissionPolicy::direct(*ka).binding(write_capability()),
+            (NodeId::Keyed {public: ka,..}, NodeId::Keyed {public: kb,..}) =>
+                quorum_binding(read.clone(), [ka.clone(), kb.clone()], 1).unwrap()
+                + quorum_binding(write.clone(), [ka.clone()], 1).unwrap(),
+            _ => unreachable!(),
+        };
+        let desc = descriptor::named_with_policies::<blobencodings::SimpleArchive>("Agreed target", policies);
+        let mut roots = Vec::new();
+        for f in [&a, &b] {
+            let mut guard = f.config.node.lock().unwrap();
+            let node = guard.as_mut().unwrap();
+            for id in &ids {
+                if let NodeId::Keyed {public,..} = id {
+                    node.pile.put::<SigningPublicKey,_>(public.clone()).unwrap();
+                }
+            }
+            node.pile.put::<blobencodings::SimpleArchive,_>(read.facts().clone()).unwrap();
+            node.pile.put::<blobencodings::SimpleArchive,_>(write.facts().clone()).unwrap();
+            roots.push(node.pile.register_collection::<blobencodings::SimpleArchive>(desc.clone()).unwrap().handle());
+            node.pile.flush().unwrap();
+        }
+        assert_eq!(roots[0], roots[1]);
+        let target = format!("blake3:{}",hex::encode(roots[0].raw));
+        let run = |f: &Fixture, source: &Value, target: &str| {
+            let before = f.inspect();
+            let bytes = std::fs::metadata(&f.config.binding.pile).unwrap().len();
+            let out = f.call("config_preflight_workspace_destination", json!({
+                "observation":before["observation"],"source_workspace":source,"destination":target
+            })).unwrap();
+            assert_eq!(f.inspect()["observation"],before["observation"]);
+            assert_eq!(std::fs::metadata(&f.config.binding.pile).unwrap().len(),bytes);
+            assert_eq!(out["applied"],false);
+            assert_eq!(out["audience"]["exhaustive"],false);
+            let expected: BTreeSet<_> = f.workspace(source).routes.values()
+                .map(|r|format!("blake3:{}",hex::encode(r.raw))).collect();
+            let actual: BTreeSet<_> = out["source_roots"].as_array().unwrap().iter()
+                .map(|v|v.as_str().unwrap().to_owned()).collect();
+            assert_eq!(actual,expected);
+            assert_eq!(out["source_routes"].as_array().unwrap().len(),f.workspace(source).routes.len());
+            out
+        };
+        let ra=run(&a,&sa,&target);
+        let rb=run(&b,&sb,&target);
+        assert_eq!(ra["destination"],rb["destination"]);
+        assert_ne!(ra["source_workspace"],rb["source_workspace"]);
+        assert_ne!(ra["source_roots"],rb["source_roots"]);
+        assert_ne!(ra["audience"]["observing_node_id"],rb["audience"]["observing_node_id"]);
+        for r in [&ra,&rb] {
+            assert_eq!(r["audience"]["collections"][&target]["local_node"]["read"]["outcome"],"met");
+        }
+        assert_eq!(ra["audience"]["collections"][&target]["local_node"]["write"]["outcome"],"met");
+        assert_eq!(rb["audience"]["collections"][&target]["local_node"]["write"]["outcome"],"unmet");
+        let private = |f: &Fixture| {
+            let id=f.call("config_create_workspace",json!({"observation":f.inspect()["observation"],
+                "label":"Same label", "destination":"new"})).unwrap()["workspace"].clone();
+            let mut guard=f.config.node.lock().unwrap();
+            let root=guard.as_mut().unwrap().config().unwrap()
+                .saved_workspace(revision(id.as_str().unwrap()).unwrap()).unwrap().unwrap().1.unwrap();
+            drop(guard);
+            let root=format!("blake3:{}",hex::encode(root.raw));
+            let before=f.inspect();
+            let bytes=std::fs::metadata(&f.config.binding.pile).unwrap().len();
+            let direct=f.call("config_preflight_workspace_destination",json!({
+                "observation":before["observation"],"source_workspace":id,"destination":root
+            })).unwrap();
+            assert_eq!(direct["source_routes"],json!([]));
+            assert_eq!(direct["source_destination"],root);
+            assert_eq!(direct["source_roots"],json!([root]));
+            assert_eq!(f.inspect()["observation"],before["observation"]);
+            assert_eq!(std::fs::metadata(&f.config.binding.pile).unwrap().len(),bytes);
+            root
+        };
+        let pa=private(&a); let pb=private(&b);
+        let ra=run(&a,&sa,&pa); let rb=run(&b,&sb,&pb);
+        assert_ne!(ra["destination"],rb["destination"]);
+        for (r,t) in [(&ra,&pa),(&rb,&pb)] {
+            for action in ["read","write"] {
+                assert_eq!(r["audience"]["collections"][t]["local_node"][action]["outcome"],"met");
+            }
+        }
+        // Missing target on B is not an observed denial or a private-policy disclosure.
+        let missing=run(&b,&sb,&pa);
+        let entry=&missing["audience"]["collections"][&pa];
+        assert_eq!(entry["status"],"descriptor_unavailable");
+        assert_eq!(entry["local_node"]["write"]["outcome"],"not_evaluated");
+        assert!(entry.get("policy").is_none());
+        // Once the descriptor arrives, no READ still hides its policy.
+        let aroot=parse_handle(&pa).unwrap();
+        let mut source=Workspace::new("transfer fixture");
+        source.routes.insert(faculties::schemas::compass::DEFAULT_SCOPE_ID,aroot);
+        a.publish_descriptors_to(&b,&source);
+        let denied=run(&b,&sb,&pa);
+        let entry=&denied["audience"]["collections"][&pa];
+        assert_eq!(entry["status"],"read_denied");
+        assert!(entry.get("policy").is_none());
+        assert_eq!(entry["local_node"]["read"]["outcome"],"unmet");
+        let mut args=json!({"observation":a.inspect()["observation"],"source_workspace":sa,"destination":pa});
+        args["apply"]=json!(true);
+        assert!(a.call("config_preflight_workspace_destination",args).is_err());
+        let stale=a.inspect()["observation"].clone();
+        let renamed=a.call("config_edit_workspace",json!({"observation":stale,
+            "workspace":sa,"label":"Renamed"})).unwrap();
+        assert!(a.call("config_preflight_workspace_destination",json!({
+            "observation":stale,"source_workspace":sa,"destination":target})).is_err());
+        assert!(a.call("config_preflight_workspace_destination",json!({
+            "observation":a.inspect()["observation"],"source_workspace":sa,"destination":target})).is_err());
+        assert!(!renamed.is_null());
+        println!("paired preflight keyed={keyed}: distinct source sets, same target read/write vs read-only; same-label private targets differ; no writes");
+    }
+}
+
+#[test]
 fn direct_migration_publishes_all_local_roles_and_catches_late_writes_after_empty_pass() {
     for keyed in [false, true] {
         let f = Fixture::with_keyed(keyed);
@@ -4664,6 +4795,8 @@ fn collection_audience_keyed_separates_invocation_delegation_open_unresolved_and
     let undecided = &out["collections"][&fmt(col_undecided)];
     assert_eq!(undecided["status"], json!("read_undecided"));
     assert_eq!(undecided["descriptor_resident"], json!(true));
+    assert_eq!(undecided["local_node"]["read"]["outcome"], "undefined");
+    assert!(!undecided["local_node"]["read"]["missing"].as_array().unwrap().is_empty());
     assert!(undecided.get("policy").is_none());
 
     let unavail = &out["collections"][&fmt(missing_handle)];

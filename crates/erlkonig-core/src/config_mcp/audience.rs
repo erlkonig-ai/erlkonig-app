@@ -48,7 +48,7 @@ const SCOPE_NOTE: &str = "Evaluated over resident descriptors, capability defini
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AudienceRequest {
-    roots: Vec<String>,
+    pub(super) roots: Vec<String>,
 }
 
 fn format_handle_raw(raw: [u8; 32]) -> String {
@@ -242,6 +242,44 @@ pub(super) fn inspect_collections(
     }))
 }
 
+// Own invocation is meaningful even when the node is not an enumerated policy
+// root or delegate (for example an open policy). Do not infer it from that census.
+fn local_standing(
+    snapshot: &PileSnapshot,
+    signer: &faculties::storage::NodeId,
+    handle: CollectionHandle,
+    facts: &TribleSet,
+    legacy_proofs: &[CapabilityProof],
+) -> Result<Value> {
+    use faculties::storage::NodeId;
+    let legacy = |key, action| legacy_outcome_json(collection_action_is_admitted_by_descriptor(
+        snapshot, handle, facts, None, action, key, legacy_proofs));
+    match signer {
+        NodeId::Legacy(key) => Ok(json!({
+            "read":legacy(*key, ACTION_READ), "write":legacy(*key, ACTION_WRITE),
+            "read_subject":hex::encode(key.as_bytes()),
+            "write_subject":hex::encode(key.as_bytes()), "write_kind":"legacy",
+        })),
+        NodeId::Keyed { public, place } => {
+            let subject = public.get_handle();
+            let proofs = snapshot.keyed_proofs(CapabilityResource::from(handle))?;
+            let (read, read_subject) = if successor::links_ml_dsa_44_quorum(facts) {
+                (keyed_outcome_json(successor::decide_authenticated_peer(
+                    snapshot, handle, subject, ACTION_READ, &proofs)), Some(hex::encode(subject.raw)))
+            } else if let Some(key) = place {
+                (legacy(*key, ACTION_READ), Some(hex::encode(key.as_bytes())))
+            } else {
+                (json!({"outcome":"unmet"}), None)
+            };
+            Ok(json!({"read":read, "read_subject":read_subject,
+                "write":keyed_outcome_json(successor::decide_keyed_writer(
+                    snapshot, handle, subject, &proofs)),
+                "write_subject":hex::encode(subject.raw), "write_kind":"keyed",
+            }))
+        }
+    }
+}
+
 fn inspect_one(
     snapshot: &PileSnapshot,
     signer: &faculties::storage::NodeId,
@@ -255,6 +293,7 @@ fn inspect_one(
         return Ok(json!({
             "status": "descriptor_unavailable",
             "descriptor_resident": false,
+            "local_node": {"read":{"outcome":"not_evaluated"}, "write":{"outcome":"not_evaluated"}},
         }));
     }
 
@@ -262,26 +301,31 @@ fn inspect_one(
         return Ok(json!({
             "status": "descriptor_invalid",
             "descriptor_resident": true,
+            "local_node": {"read":{"outcome":"not_evaluated"}, "write":{"outcome":"not_evaluated"}},
         }));
     };
     let Ok(resource) = descriptor::entity(&facts) else {
         return Ok(json!({
             "status": "descriptor_invalid",
             "descriptor_resident": true,
+            "local_node": {"read":{"outcome":"not_evaluated"}, "write":{"outcome":"not_evaluated"}},
         }));
     };
 
+    let standing = local_standing(snapshot, signer, handle, &facts, legacy_proofs)?;
     match node_keys::reads(signer, snapshot, handle, legacy_proofs) {
         Ok(Some(true)) => {}
         Ok(None) => {
             return Ok(json!({
                 "status": "read_undecided",
+                "local_node": standing,
                 "descriptor_resident": true,
             }));
         }
         Ok(Some(false)) | Err(_) => {
             return Ok(json!({
                 "status": "read_denied",
+                "local_node": standing,
                 "descriptor_resident": true,
             }));
         }
@@ -293,11 +337,13 @@ fn inspect_one(
         .and_then(|name_handle| snapshot.get::<View<str>, _>(name_handle).ok())
         .map(|s| s.to_string());
 
-    if successor::links_ml_dsa_44_quorum(&facts) {
-        inspect_keyed(snapshot, handle, &facts, resource, name)
+    let mut entry = if successor::links_ml_dsa_44_quorum(&facts) {
+        inspect_keyed(snapshot, handle, &facts, resource, name)?
     } else {
-        inspect_legacy(snapshot, handle, &facts, resource, name, legacy_proofs)
-    }
+        inspect_legacy(snapshot, handle, &facts, resource, name, legacy_proofs)?
+    };
+    entry["local_node"] = standing;
+    Ok(entry)
 }
 
 fn inspect_keyed(
