@@ -438,6 +438,112 @@ fn message_guest_matches_hosted_for_direct_group_ack_and_ack_all() {
 }
 
 #[test]
+fn direct_self_mail_is_one_inbox_item_and_own_broadcasts_stay_sent() {
+    use faculties::schemas::message::local;
+
+    // Run each writer first on fresh facts, then read the result through both.
+    for guest in [true, false] {
+        let fx = MessageFixture::new();
+        let me = fx.add_person("reader", &["mine"]);
+        let alias = fx.add_person("earlier", &[]);
+        let other = fx.add_person("peer", &[]);
+        fx.commit_relations(relations::identity_verdict_fragment(me, alias, true, &[]).unwrap());
+        let (group, snapshot) = fx.add_group("team", &[alias]);
+        let (mut broadcast, group_id) = message::message_fragment(
+            alias,
+            &Recipient::Group {
+                anchor: group,
+                snapshot,
+                basis: GROUP_SNAPSHOT_BASIS_WITNESSED,
+            },
+            "broadcast",
+            point(1_700_000_100.0),
+        );
+        broadcast += entity! { ExclusiveId::force_ref(&group_id) @
+            local::to: me,
+            local::from: other,
+        };
+        fx.commit_message(broadcast);
+        let (mut mixed, mixed_id) = message::message_fragment(
+            alias,
+            &Recipient::Person(me),
+            "mixed",
+            point(1_700_000_200.0),
+        );
+        mixed += entity! { ExclusiveId::force_ref(&mixed_id) @
+            local::from: other,
+            local::to: alias,
+        };
+        fx.commit_message(mixed);
+        let (direct, direct_id) = message::message_fragment(
+            me,
+            &Recipient::Person(me),
+            "reminder",
+            point(1_700_000_300.0),
+        );
+        fx.commit_message(direct);
+
+        let call = |symbol, name, args: Value| {
+            if guest {
+                fx.call_guest(symbol, true, &args)
+            } else {
+                fx.call_hosted(name, &args)
+            }
+        };
+        let list = |unread, limit| {
+            let args = json!({"reader": "mine", "unread": unread, "limit": limit});
+            let result = fx.call_guest(SYM_LIST, false, &args).unwrap();
+            assert_eq!(result, fx.call_hosted("message_list", &args).unwrap());
+            result.text
+        };
+        let all = list(false, 3);
+        assert_eq!(all.lines().count(), 3);
+        assert!(all.contains("reader -> reader (unread) reminder"), "{all}");
+        assert!(all.contains("earlier -> team (sent) broadcast"), "{all}");
+        assert!(!all.contains("peer"));
+        let unread = list(true, 10);
+        assert_eq!(unread.lines().count(), 2);
+        assert!(unread.contains(&format!("[{mixed_id:x}]")));
+        assert!(!unread.contains("broadcast"));
+        assert!(
+            call(
+                SYM_ACK,
+                "message_ack",
+                json!({"by":"mine","id":format!("{group_id:x}")})
+            )
+            .is_err()
+        );
+        let exact = json!({"by":"earlier","id":format!("{direct_id:x}")});
+        assert!(
+            call(SYM_ACK, "message_ack", exact.clone())
+                .unwrap()
+                .text
+                .starts_with("Marked ")
+        );
+        assert!(
+            call(SYM_ACK, "message_ack", exact)
+                .unwrap()
+                .text
+                .contains("already read")
+        );
+        assert_eq!(list(true, 10).lines().count(), 1);
+        let bulk = |from| {
+            call(
+                SYM_ACK_ALL,
+                "message_ack_all",
+                json!({"by":"mine","from":from}),
+            )
+            .unwrap()
+            .text
+        };
+        assert!(bulk("peer").starts_with("No unread"));
+        assert!(bulk("earlier").starts_with("Marked 1 message"));
+        assert_eq!(list(true, 10), "No messages.\n");
+        assert_eq!(list(false, 10).matches("(read)").count(), 2);
+    }
+}
+
+#[test]
 fn message_guest_respects_settled_identity_equivalence() {
     let fx = MessageFixture::new();
     let alice = fx.add_person("alice", &[]);

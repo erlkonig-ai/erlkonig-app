@@ -249,7 +249,7 @@ fn list(host: &Host) -> Result<String, String> {
             }])
         ))
     ) {
-        if !sent.contains(&id) && (!unread || !already_read.contains(&id)) {
+        if !unread || !already_read.contains(&id) {
             ranked.push((true, id, created_at, None));
         }
     }
@@ -301,6 +301,11 @@ fn list(host: &Host) -> Result<String, String> {
         if count >= limit {
             break;
         }
+        // A direct candidate with a snapshot can only qualify through
+        // the group or outbox arm. Check after ranking to bound lookups.
+        if incoming && delivered_through.is_none() && delivery_snapshot(&msg_facts, id).is_some() {
+            continue;
+        }
         if !seen_ids.insert(id) {
             continue;
         }
@@ -319,13 +324,8 @@ fn list(host: &Host) -> Result<String, String> {
             }])
         )
         .find(|(from, to, _)| {
-            if !incoming {
-                mine.binary_search(from).is_ok()
-            } else if delivered_through.is_none() {
-                mine.binary_search(to).is_ok()
-            } else {
-                true
-            }
+            (!sent.contains(&id) || mine.binary_search(from).is_ok())
+                && (!incoming || delivered_through.is_some() || mine.binary_search(to).is_ok())
         }) else {
             seen_ids.remove(&id);
             continue;
@@ -654,7 +654,12 @@ fn inbox_matching<M: TriblePattern, R: TriblePattern>(
             }])
         )
     )
-    .filter(|(id, ..)| !sent.contains(id))
+    // A snapshot fixes the audience even with an extra to fact. For a
+    // self-addressed envelope keep only the reader's sender witnesses.
+    .filter(|(id, from, ..)| {
+        (!sent.contains(id) || mine.binary_search(from).is_ok())
+            && delivery_snapshot(message_facts, *id).is_none()
+    })
     .map(|(id, from, to, body, created_at)| (id, from, to, body, created_at, None));
 
     let my_snapshots = member_snapshots(relation_facts, mine);
