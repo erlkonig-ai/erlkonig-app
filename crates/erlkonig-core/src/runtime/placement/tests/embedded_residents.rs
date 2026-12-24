@@ -17,6 +17,7 @@ fn model_identity() -> Fragment {
 #[derive(Default)]
 struct Measurements {
     binds: AtomicUsize,
+    opening_error: Mutex<Option<anyhow::Error>>,
     goals: bool,
     replies: Mutex<Vec<(String, bool, String)>>,
     permits: [AtomicUsize; 2],
@@ -164,6 +165,9 @@ impl Mind for Script {
         Some(model_identity())
     }
     fn archive_renderer(&self) -> Result<Option<ArchiveRenderer>> {
+        if let Some(error) = self.model.0.opening_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(Some(ArchiveRenderer {
             template: "literal".into(),
             tokenizer: "none".into(),
@@ -669,6 +673,51 @@ fn first_embedded_wake_uses_the_revised_brief() -> Result<()> {
 }
 
 #[test]
+fn incomplete_archive_open_retries_the_same_tail_without_a_second_declaration() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let model = Model::new(1);
+    let (fixture, publisher) = declared(&temp, &model, &NAMES[..1])?;
+    let mut runtime = fixture.start()?;
+    wait(&runtime, || model.0.queries[0].load(Ordering::Acquire) >= 2);
+    runtime.finish()?;
+    let host = fixture.signer.verifying_key().to_inline();
+    let placed = publisher.placed(host)?;
+    let original = placed.here().next().unwrap();
+    let tail = original.tip.unwrap();
+
+    // Inject the typed read error inside NativeEpoch::open, after the
+    // earlier context was installed but before publication of a new window.
+    let storage = publisher.storage();
+    let archive = storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        storage.open_collection_read_as(writer.store(), blockdag::DEFAULT_SCOPE_ID, &node, runtime)
+    })?;
+    let unread = archive.cover([triblespace::core::inline::Inline::new([7; 32])]);
+    *model.0.opening_error.lock().unwrap() = Some(
+        anyhow::Error::new(faculties::storage::IncompleteAttachedRead { unread })
+            .context("incomplete Archive during opening"),
+    );
+    let before = model.0.queries[0].load(Ordering::Acquire);
+    let mut restarted = fixture.start()?;
+    wait(&restarted, || {
+        model.0.queries[0].load(Ordering::Acquire) > before
+    });
+    restarted.finish()?;
+    let resumed = model.0.resumed.lock().unwrap();
+    assert_eq!(
+        resumed.iter().map(|r| r.1).collect::<Vec<_>>(),
+        [tail, tail]
+    );
+    assert_eq!(model.0.binds.load(Ordering::Acquire), 2);
+    assert_eq!(publisher.show(NAMES[0])?.runs.len(), 2);
+    assert_eq!(
+        publisher.placed(host)?.here().next().unwrap().declaration,
+        original.declaration
+    );
+    storage.close()
+}
+
+#[test]
 fn node_shutdown_interrupts_preparation_while_a_peer_is_running() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let model = Model::new(2);
@@ -812,9 +861,19 @@ fn two_declarations_share_a_model_stop_independently_and_recover_exact_tails() -
     let placed = publisher.placed(host)?;
     let tails = NAMES.map(|name| placed.here().find(|p| p.name == name).unwrap().tip.unwrap());
     assert_ne!(tails[0], tails[1]);
+    // Installing a context precedes the final Archive read. Wait until both
+    // residents actually run before shutting down, even if an open retried.
+    let before = model.0.queries.each_ref().map(|n| n.load(Ordering::Acquire));
     let mut restarted = fixture.start()?;
-    wait(&restarted, || model.0.resumed.lock().unwrap().len() == 2);
+    wait(&restarted, || {
+        model.0.queries.iter().zip(before).all(|(n, previous)| {
+            n.load(Ordering::Acquire) > previous
+        })
+    });
     assert_eq!(model.0.binds.load(Ordering::Acquire), 2);
+    for tail in tails {
+        assert!(model.0.resumed.lock().unwrap().iter().any(|r| r.1 == tail));
+    }
     for (index, tail, words) in model.0.resumed.lock().unwrap().iter() {
         assert_eq!(*tail, tails[*index]);
         assert!(
