@@ -258,7 +258,7 @@ impl ConfigView {
         for revision in self.workspace_ids()? {
             // Match enrolled_roots: an unsupported/conflicting binding is
             // reported by Config inspection, not guessed by maintenance.
-            if let Ok(Some(workspace)) = self.workspace(revision) {
+            if let Ok(Some(workspace)) = self.runtime_workspace(revision) {
                 routes.extend(workspace.routes);
             }
         }
@@ -613,6 +613,27 @@ impl ConfigView {
         ))
         .next()
         .is_some())
+    }
+
+    /// Bridge one directly selected destination to the existing native adapters.
+    /// The role vocabulary belongs to the running tools, never to the saved revision.
+    /// Keep this projection out of Config edits, grants and migration source discovery.
+    pub(crate) fn runtime_workspace(&self, id: Id) -> Result<Option<Workspace>> {
+        let facts = self.facts()?;
+        let Some(root) = faculties::workspace::project_destination(&facts, id)? else {
+            return faculties::workspace::resolve_revision(&facts, id, |label| self.text(label));
+        };
+        // project_destination already checked that this observation has exactly
+        // one current identity and one unambiguous destination.
+        let (anchor, label) = find!((anchor: Id, label: faculties::schemas::compass::TextHandle),
+            pattern!(&facts, [{ id @ config::anchor: ?anchor, metadata::name: ?label }]))
+            .next().context("missing workspace identity")?;
+        Ok(Some(Workspace {
+            id,
+            anchor,
+            label: self.text(label)?,
+            routes: crate::workspace::roles().into_iter().map(|(role, _)| (role, root)).collect(),
+        }))
     }
 
     pub fn workspace(&self, revision: Id) -> Result<Option<Workspace>> {
@@ -1504,7 +1525,7 @@ impl NodeStore {
         let view = self.config()?;
         let mut roots = std::collections::BTreeSet::new();
         for revision in view.workspace_ids()? {
-            if let Ok(Some(workspace)) = view.workspace(revision) {
+            if let Ok(Some(workspace)) = view.runtime_workspace(revision) {
                 roots.extend(workspace.routes.values().copied());
             }
         }

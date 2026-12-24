@@ -114,30 +114,6 @@ impl NativeFaculties {
 
 }
 
-/// Bridge one directly selected destination to the existing native adapters.
-/// The role vocabulary belongs to the running tools, never to the saved revision.
-/// Keep this projection out of Config edits, grants and migration source discovery.
-fn dispatch_binding(view: &ConfigView, id: Id) -> Result<Option<Workspace>> {
-    use faculties::schemas::config::config;
-    use triblespace::core::metadata;
-    use triblespace::prelude::*;
-    let facts = view.facts()?;
-    let Some(root) = faculties::workspace::project_destination(&facts, id)? else {
-        return faculties::workspace::resolve_revision(&facts, id, |label| view.text(label));
-    };
-    // project_destination already checked that this observation has exactly
-    // one current identity and one unambiguous destination.
-    let (anchor, label) = find!((anchor: Id, label: faculties::schemas::compass::TextHandle),
-        pattern!(&facts, [{ id @ config::anchor: ?anchor, metadata::name: ?label }]))
-        .next().context("missing workspace identity")?;
-    Ok(Some(Workspace {
-        id,
-        anchor,
-        label: view.text(label)?,
-        routes: crate::workspace::roles().into_iter().map(|(role, _)| (role, root)).collect(),
-    }))
-}
-
 impl WorkspaceDispatch {
     pub fn new(
         node: NodeBinding,
@@ -279,7 +255,7 @@ impl WorkspaceDispatch {
             anyhow::anyhow!("node configuration is unavailable; native data recovery is required")
         })?;
         // Config text handles are bearer capabilities, not diagnostic detail.
-        let resolved = dispatch_binding(&view, id)
+        let resolved = view.runtime_workspace(id)
             .map_err(|error| anyhow::anyhow!(error.to_string()));
         // IDs are opaque: native annotation can change the value under an
         // existing ID. Reuse only an owner for this exact observed value.
@@ -379,7 +355,7 @@ impl WorkspaceDispatch {
             if selected == Some(id) {
                 continue;
             }
-            let current = dispatch_binding(view, id);
+            let current = view.runtime_workspace(id);
             let unchanged = matches!(&current, Ok(Some(binding))
                 if self.owners.borrow().get(&id).is_some_and(|owner| owner.binding == *binding));
             if !unchanged {
@@ -477,7 +453,7 @@ impl Faculty for WorkspaceDispatch {
         self.retire(&view, None)?;
         let mut discovered: BTreeMap<String, mcp::DynamicTool> = BTreeMap::new();
         for id in view.workspace_ids()? {
-            let Ok(Some(workspace)) = dispatch_binding(&view, id) else {
+            let Ok(Some(workspace)) = view.runtime_workspace(id) else {
                 continue;
             };
             if !workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID) {
@@ -615,7 +591,7 @@ impl Faculty for WorkspaceDispatch {
             })?;
             self.retire(&view, None)?;
             if let Some(selector) = list.selector {
-                let selected = dispatch_binding(&view, view.workspace_pin(&selector)?)?.context("workspace revision is unavailable")?;
+                let selected = view.runtime_workspace(view.workspace_pin(&selector)?)?.context("workspace revision is unavailable")?;
                 return out.text(serde_json::to_string(&json!({
                     "selected_workspace": format!("{:X}", selected.id)
                 }))?);
@@ -623,7 +599,7 @@ impl Faculty for WorkspaceDispatch {
             let mut workspaces = Vec::new();
             let mut unavailable = Vec::new();
             for id in view.workspace_ids()? {
-                match dispatch_binding(&view, id) {
+                match view.runtime_workspace(id) {
                     Ok(Some(workspace)) => {
                         let roles: Vec<_> = workspace
                             .routes

@@ -1465,6 +1465,15 @@ fn switched_faculty_route_observer_tracks_keyed_foundations_and_ignores_keyed_me
 /// missing signature blob lands.
 #[test]
 fn switched_faculty_route_observer_filters_shared_root_and_defers_unhydrated_keyed_blobs() {
+    check_shared_observer(false);
+}
+
+#[test]
+fn direct_workspace_faculty_route_observer_tracks_one_current_root() {
+    check_shared_observer(true);
+}
+
+fn check_shared_observer(direct: bool) {
     use crate::loaded_faculty::{FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, TOOL_REVISION_TAG};
     use triblespace::core::collection::successor::keyed_private_descriptor;
     use triblespace::core::collection::{
@@ -1484,22 +1493,49 @@ fn switched_faculty_route_observer_filters_shared_root_and_defers_unhydrated_key
             keyed_private_descriptor("shared-project-keyed", &pk).unwrap(),
         )
         .unwrap();
-    let mut ws_def = crate::workspace::Workspace::new("Shared Keyed WS");
-    ws_def
-        .routes
-        .insert(faculties::schemas::compass::DEFAULT_SCOPE_ID, shared.handle());
-    ws_def.routes.insert(FACULTY_SCOPE_ID, shared.handle());
-    ws_def
-        .routes
-        .insert(FACULTY_SELECTION_SCOPE_ID, shared.handle());
-    let view0 = node.config().unwrap();
-    let ws = node.put_workspace(&view0, &ws_def).unwrap();
+    let ws = if direct {
+        use crate::node_schema as attrs;
+        use faculties::schemas::{config::config, workspace::PROJECT_DESTINATION};
+        let route = entity! { metadata::tag: PROJECT_DESTINATION, config::selects: shared.handle() };
+        let edit = entity! {
+            metadata::tag: attrs::WORKSPACE, config::anchor: genid().id,
+            metadata::name: "Shared Keyed WS", attrs::enrolled: true,
+            attrs::workspace_route*: route,
+        };
+        let id = edit.root().unwrap();
+        node.writer.commit(&mut node.pile, node.config, edit).unwrap();
+        id
+    } else {
+        let mut ws_def = crate::workspace::Workspace::new("Shared Keyed WS");
+        for role in [faculties::schemas::compass::DEFAULT_SCOPE_ID, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID] {
+            ws_def.routes.insert(role, shared.handle());
+        }
+        let view = node.config().unwrap();
+        node.put_workspace(&view, &ws_def).unwrap()
+    };
     node.pile.flush().unwrap();
 
     let changes = faculties::mcp::notifications::ToolListChanges::new();
     let mut obs: FacultyRouteObserver<PileSnapshot> = FacultyRouteObserver::default();
     let view = node.config().unwrap();
     assert!(obs.refresh_routes(&view, &changes).unwrap().is_empty());
+    assert!(!obs.is_empty(), "a current workspace must be observed");
+    assert_eq!(node.enrolled_roots().unwrap(), [shared.handle()]);
+    // Ask the real cold registrar which indexes it scheduled, before
+    // opening the expected status register could itself create it.
+    let mut selected = AllAccessible::default();
+    register_workspace_targets(
+        &mut node.pile,
+        node.writer.id(),
+        &mut selected,
+        view.maintenance_routes().unwrap(),
+    ).unwrap();
+    let status = node.pile.attach(shared,
+        triblespace::core::collection::lww_register::register_coordinates(
+            faculties::schemas::compass::board::status_of.id(), metadata::created_at.id(),
+        ),
+    ).unwrap();
+    assert!(selected.maintenance.contains(&status.handle()));
     let snap0 = node.pile.snapshot().unwrap();
     assert!(obs.check(&snap0, &changes).is_empty());
 
@@ -1575,6 +1611,13 @@ fn switched_faculty_route_observer_filters_shared_root_and_defers_unhydrated_key
         "subsequent check with no new changes must stay quiet"
     );
 
+    node.remove_workspace_revision(&view, ws).unwrap();
+    node.pile.flush().unwrap();
+    let removed = node.config().unwrap();
+    assert_eq!(obs.refresh_routes(&removed, &changes).unwrap(), vec![ws]);
+    assert!(obs.is_empty());
+    assert!(node.enrolled_roots().unwrap().is_empty());
+    assert!(removed.maintenance_routes().unwrap().is_empty());
     node.close().unwrap();
 }
 
