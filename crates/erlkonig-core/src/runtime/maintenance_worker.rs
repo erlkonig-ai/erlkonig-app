@@ -299,6 +299,34 @@ pub(super) fn run(
                         if !stop_check.is_stopping() {
                             let rules_start = ThreadUsageSample::now();
                             let round = rules.poll_at(&mut store, now);
+                            // Rule evaluation commits onto routed RULES roots (which on a
+                            // single-collection direct workspace are shared with Relations,
+                            // Quota, and Spawn). Ensure their downstream fact views
+                            // immediately so strict readers do not see an unindexed commit.
+                            if !round.published.is_empty() {
+                                for &collection in &round.published {
+                                    match writer {
+                                        crate::node_keys::NodeWriter::Legacy(signer) => {
+                                            faculties::storage::ensure_downstream(
+                                                &mut store,
+                                                collection,
+                                                signer,
+                                            )
+                                            .await?;
+                                        }
+                                        crate::node_keys::NodeWriter::Keyed(keyed) => {
+                                            faculties::storage::ensure_downstream_keyed(
+                                                &mut store,
+                                                collection,
+                                                &[],
+                                                keyed.signer(),
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                }
+                                store.flush()?;
+                            }
                             let rules_usage = rules_start.elapsed();
                             accounted.add(&rules_usage);
                             if rules_usage.is_heavy() {

@@ -106,6 +106,7 @@ pub(crate) struct Evaluators<T> {
 pub(crate) struct Round {
     pub(crate) firings: usize,
     pub(crate) publications: u64,
+    pub(crate) published: Vec<Collection<blobencodings::SimpleArchive>>,
 }
 
 impl<T: StoreSnapshot> Evaluators<T> {
@@ -218,7 +219,10 @@ impl<T: StoreSnapshot> Evaluators<T> {
             match evaluator.driver.poll_at(store, tai_ns) {
                 Ok(step) => {
                     round.firings += step.firings;
-                    round.publications += step.commits.len() as u64;
+                    if !step.commits.is_empty() {
+                        round.publications += step.commits.len() as u64;
+                        round.published.push(evaluator.collection);
+                    }
                     match step.outcome {
                         Outcome::Unchanged => {}
                         Outcome::Quiescent
