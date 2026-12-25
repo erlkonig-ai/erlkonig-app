@@ -20,6 +20,7 @@ pub fn run(
     wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
     tier1_watcher_socket: Option<PathBuf>,
     discord_live_config: Option<PathBuf>,
+    periodic_tools_config: Option<PathBuf>,
     rust_kits_dir: Option<PathBuf>,
     rustc_analyzer: Option<erlkonig_core::code_analyze::RustcAnalyzerConfig>,
 ) -> Result<()> {
@@ -34,6 +35,10 @@ pub fn run(
     if let Some(path) = discord_live_config {
         let cfg = erlkonig_core::runtime::DiscordLiveConfig::from_json_file(&path)?;
         control = control.with_discord_live(cfg);
+    }
+    if let Some(path) = periodic_tools_config {
+        let cfg = erlkonig_core::runtime::PeriodicToolsConfig::from_json_file(&path)?;
+        control = control.with_periodic_tools(cfg);
     }
     if let Some(socket_path) = tier1_watcher_socket {
         #[cfg(not(unix))]

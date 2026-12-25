@@ -92,6 +92,7 @@ fn run() -> Result<bool> {
                 args.wemm,
                 args.tier1_watcher_socket,
                 args.discord_live_config,
+                args.periodic_tools_config,
                 args.rust_kits_dir,
                 args.rustc_analyzer,
             )?;

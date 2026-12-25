@@ -70,7 +70,9 @@ mod workspace_upkeep;
 mod wemm_upkeep;
 pub use wemm_upkeep::{DEFAULT_VOICE_YIELD_QUIET, WemmUpkeepConfig};
 mod discord_live;
+mod periodic_tools;
 pub use discord_live::{DiscordLiveConfig, run_command as run_discord_live_command};
+pub use periodic_tools::{PeriodicToolJob, PeriodicToolsConfig};
 mod shared_pile;
 mod maintenance_worker;
 mod discovery;
@@ -605,6 +607,30 @@ impl Runtime {
         };
         let (services, retries) = ServiceControl::new(status.clone(), stop.clone());
         let services = services.with_placement_drain(placement_drain);
+        let periodic_tools_cfg = control.periodic_tools();
+        if let Some(cfg) = &periodic_tools_cfg {
+            if let Err(error) = cfg.validate() {
+                let closed = node
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .map_or(Ok(()), NodeStore::close);
+                #[cfg(feature = "wemm")]
+                let wemm_closed = {
+                    drop(prepared_wemm);
+                    wemm_storage.map_or(Ok(()), |storage| storage.close())
+                };
+                drop(prepared_discord_live);
+                let shared_closed = shared_storage.close();
+                drop((authority, channel, hosted_mcp, endpoint));
+                let pile_closed = shared_pile.close().context("close node pile");
+                let error = crate::node_store::with_close_error(error, closed);
+                #[cfg(feature = "wemm")]
+                let error = crate::node_store::with_close_error(error, wemm_closed);
+                let error = crate::node_store::with_close_error(error, shared_closed);
+                return Err(crate::node_store::with_close_error(error, pile_closed));
+            }
+        }
         let mut app = Self {
             binding,
             status,
@@ -691,6 +717,11 @@ impl Runtime {
         );
         #[cfg(feature = "embedded-drive")]
         let resident_faculties = faculty_runtime.clone();
+        let periodic_faculty_runtime = faculty_runtime.clone();
+        let periodic_rust_dep_kits = rust_dep_kits.clone();
+        let periodic_rustc_analyzer = rustc_analyzer.clone();
+        let periodic_tool_gate = tool_gate.clone();
+        let periodic_storage = shared_storage.clone();
         app.workers.push(
             thread::Builder::new()
                 .name("erlkonig-faculties".into())
@@ -763,6 +794,26 @@ impl Runtime {
                 initial_live,
                 discord_stop,
                 discord_status,
+            )?);
+        }
+        if let Some(periodic_cfg) = periodic_tools_cfg {
+            let periodic_stop = app.stop.subscribe();
+            let periodic_status = app.status.clone();
+            let periodic_binding = app.binding.clone();
+            let periodic_node = app.node.clone();
+            let periodic_activity = app.activity.clone();
+            app.workers.push(periodic_tools::spawn(
+                periodic_cfg,
+                periodic_binding,
+                periodic_storage,
+                periodic_node,
+                periodic_faculty_runtime,
+                periodic_rust_dep_kits,
+                periodic_rustc_analyzer,
+                periodic_tool_gate,
+                periodic_activity,
+                periodic_stop,
+                periodic_status,
             )?);
         }
         let placements = if let Some(executor) = placement_executor {

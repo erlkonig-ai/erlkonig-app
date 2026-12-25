@@ -672,6 +672,7 @@ impl ConfigMcp {
                         "discord_live_restarts":status.discord_live_restarts,
                         "discord_speech_state":media_worker_state_label(&status.discord_media.speech),
                         "discord_hearing_state":media_worker_state_label(&status.discord_media.hearing),
+                        "periodic_tools":status.periodic_tools,
                         "cleanup_failures":status.node.cleanup_failures,
                         "retry_pending":status.node.retry_pending,
                         "retry_available":status.config_problem.is_none()

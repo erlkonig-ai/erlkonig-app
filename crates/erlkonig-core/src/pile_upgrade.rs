@@ -64,6 +64,7 @@ pub struct StartupControl {
     wemm_upkeep: Option<crate::runtime::WemmUpkeepConfig>,
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
     discord_live: Option<crate::runtime::DiscordLiveConfig>,
+    periodic_tools: Option<crate::runtime::PeriodicToolsConfig>,
     cutover_manifest: Option<std::path::PathBuf>,
     rust_kits_dir: Option<std::path::PathBuf>,
     rustc_analyzer: Option<crate::code_analyze::RustcAnalyzerConfig>,
@@ -89,6 +90,7 @@ impl StartupControl {
             wemm_upkeep: None,
             tool_gate: None,
             discord_live: None,
+            periodic_tools: None,
             cutover_manifest: None,
             rust_kits_dir: None,
             rustc_analyzer: None,
@@ -160,6 +162,15 @@ impl StartupControl {
 
     pub(crate) fn discord_live(&self) -> Option<crate::runtime::DiscordLiveConfig> {
         self.discord_live.clone()
+    }
+
+    pub fn with_periodic_tools(mut self, config: crate::runtime::PeriodicToolsConfig) -> Self {
+        self.periodic_tools = Some(config);
+        self
+    }
+
+    pub(crate) fn periodic_tools(&self) -> Option<crate::runtime::PeriodicToolsConfig> {
+        self.periodic_tools.clone()
     }
 
     /// Host-owned directory of verified Rust dependency kits to register before

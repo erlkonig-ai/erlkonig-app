@@ -136,6 +136,23 @@ pub struct Status {
     /// independent of text gateway liveness.
     #[serde(default)]
     pub discord_media: faculties::discord::live::MediaHealthSnapshot,
+    /// Status of host-owned periodic Faculty tool jobs running inside this node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub periodic_tools: Vec<PeriodicToolStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodicToolStatus {
+    pub name: String,
+    pub tool: String,
+    pub workspace: String,
+    pub every_secs: u64,
+    pub runs: u64,
+    pub ok: u64,
+    pub errors: u64,
+    pub last_ok_at: Option<i64>,
+    pub last_error_at: Option<i64>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
