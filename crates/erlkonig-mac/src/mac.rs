@@ -266,7 +266,11 @@ pub fn main(startup: erlkonig_app::gui_startup::GuiStartup) {
         crown: None,
         wake_proxy,
     };
-    let mut app = App::new(shell, startup.layout, terminate);
+    let launch_args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with("-psn_"))
+        .collect();
+    let mut app = App::new(shell, startup.layout, terminate).with_launch_args(launch_args);
     if let Some(executor) = startup.executor {
         app = app.with_placement_executor(executor);
     }

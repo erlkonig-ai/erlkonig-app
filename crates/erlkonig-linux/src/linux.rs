@@ -350,7 +350,7 @@ pub fn main(startup: erlkonig_app::gui_startup::GuiStartup) {
         bus,
         autostart: autostart::dir(),
     };
-    let mut app = App::new(shell, startup.layout, terminate);
+    let mut app = App::new(shell, startup.layout, terminate).with_launch_args(std::env::args().skip(1).collect());
     if let Some(executor) = startup.executor {
         app = app.with_placement_executor(executor);
     }

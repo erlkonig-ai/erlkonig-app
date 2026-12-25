@@ -18,6 +18,7 @@ pub(crate) struct UpdateNotice {
     next_check: Instant,
     next_local_check: Instant,
     worker: Option<JoinHandle<Option<String>>>,
+    local_worker: Option<JoinHandle<self_update::LocalUpdateState>>,
     cancel: Arc<AtomicBool>,
     pub(crate) offered: Option<String>,
     pub(crate) local: self_update::LocalUpdateState,
@@ -29,20 +30,52 @@ impl UpdateNotice {
             next_check: Instant::now() + FIRST_CHECK_DELAY,
             next_local_check: Instant::now(),
             worker: None,
+            local_worker: None,
             cancel: Arc::new(AtomicBool::new(false)),
             offered: None,
             local: self_update::LocalUpdateState::None,
         }
     }
 
+    /// Non-blocking local staged-update poll: offloads cryptographic + tree hashing
+    /// onto a background worker thread so the GUI event loop never blocks.
     pub(crate) fn poll_local(&mut self, state_dir: &Path) {
-        if Instant::now() < self.next_local_check {
+        if self
+            .local_worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            if let Some(state) = self
+                .local_worker
+                .take()
+                .and_then(|worker| worker.join().ok())
+            {
+                self.local = state;
+            }
+        }
+        if self.cancel.load(Ordering::Relaxed)
+            || self.local_worker.is_some()
+            || Instant::now() < self.next_local_check
+        {
             return;
         }
-        self.refresh_local_now(state_dir);
+        self.next_local_check = Instant::now() + LOCAL_CHECK_INTERVAL;
+        if !state_dir.exists() {
+            self.local = self_update::LocalUpdateState::None;
+            return;
+        }
+        let dir = state_dir.to_path_buf();
+        self.local_worker = std::thread::Builder::new()
+            .name("erlkonig-local-update-check".into())
+            .spawn(move || self_update::inspect_local_update(&dir, None))
+            .ok();
     }
 
+    /// Synchronous immediate refresh (used after user clicks "Defer" and in tests).
     pub(crate) fn refresh_local_now(&mut self, state_dir: &Path) {
+        if let Some(worker) = self.local_worker.take() {
+            let _ = worker.join();
+        }
         self.next_local_check = Instant::now() + LOCAL_CHECK_INTERVAL;
         self.local = self_update::inspect_local_update(state_dir, None);
     }
@@ -90,6 +123,10 @@ impl UpdateNotice {
         self.worker
             .as_ref()
             .is_none_or(|worker| worker.is_finished())
+            && self
+                .local_worker
+                .as_ref()
+                .is_none_or(|worker| worker.is_finished())
     }
 }
 
@@ -97,6 +134,9 @@ impl Drop for UpdateNotice {
     fn drop(&mut self) {
         self.cancel();
         if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.local_worker.take() {
             let _ = worker.join();
         }
     }

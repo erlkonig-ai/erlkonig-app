@@ -51,7 +51,17 @@ const REJECTED_UPDATES_FILE: &str = "rejected-updates.toml";
 const DEFERRED_UPDATES_FILE: &str = "deferred-updates.toml";
 const LAST_UPDATE_FILE: &str = "last-update.toml";
 const STAGED_SUBDIR: &str = "staged";
-const STAGING_TMP_SUBDIR: &str = "staging-tmp";
+const STAGING_TMP_PREFIX: &str = "staging-tmp-";
+
+fn unique_staging_tmp_dir(state_dir: &Path) -> Result<PathBuf> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow!("generate staging nonce: {e}"))?;
+    Ok(state_dir.join(format!(
+        "{STAGING_TMP_PREFIX}{}-{}",
+        std::process::id(),
+        hex::encode(nonce)
+    )))
+}
 const STAGED_MANIFEST_FILE: &str = "manifest.toml";
 const STAGED_CANDIDATE_NAME: &str = "candidate";
 const TRUSTED_KEYS_FILE: &str = "trusted-keys.txt";
@@ -943,7 +953,14 @@ pub fn inspect_local_update(state_dir: &Path, current_blake3: Option<&str>) -> L
     let Ok(manifest) = UpdateManifest::parse_toml(&manifest_text) else {
         return LocalUpdateState::None;
     };
-    if current_blake3.is_some_and(|cur| cur == manifest.artifact_blake3) {
+    if current_blake3.is_some_and(|cur| cur.eq_ignore_ascii_case(&manifest.artifact_blake3)) {
+        return LocalUpdateState::None;
+    }
+    if let Ok(Some(last)) = load_last_update(state_dir)
+        && last
+            .new_blake3
+            .eq_ignore_ascii_case(&manifest.artifact_blake3)
+    {
         return LocalUpdateState::None;
     }
     let trusted_keys: Vec<PublicKey> = key_pairs.iter().map(|(_, pk)| pk.clone()).collect();
@@ -951,32 +968,42 @@ pub fn inspect_local_update(state_dir: &Path, current_blake3: Option<&str>) -> L
     let Ok(rejected) = load_rejected_store(state_dir) else {
         return LocalUpdateState::None;
     };
+    // Verify the small manifest signature/target/schema BEFORE hashing the full
+    // candidate tree, so rejected or deferred bundles never trigger repeated disk hashing.
+    if verify_manifest_pre_download(
+        &manifest,
+        &trusted_keys,
+        HOST_TARGET,
+        CURRENT_ROLLBACK_SCHEMA,
+        false,
+        None,
+        true,
+    )
+    .is_err()
+    {
+        return LocalUpdateState::None;
+    }
     if let Some(rej) = rejected
         .rejected
         .iter()
-        .find(|entry| entry.artifact_blake3 == manifest.artifact_blake3)
+        .find(|entry| entry.artifact_blake3.eq_ignore_ascii_case(&manifest.artifact_blake3))
     {
-        // Still verify signature before surfacing rejected metadata so an unsigned
-        // file cannot spoof a rejection notice.
-        if verify_candidate(
-            &candidate_path,
-            &manifest,
-            &trusted_keys,
-            HOST_TARGET,
-            CURRENT_ROLLBACK_SCHEMA,
-            false,
-            None,
-            true,
-        )
-        .is_ok()
-        {
-            return LocalUpdateState::Rejected {
-                version: rej.version.clone(),
-                artifact_blake3: rej.artifact_blake3.clone(),
-                reason: rej.reason.clone(),
-            };
-        }
-        return LocalUpdateState::None;
+        return LocalUpdateState::Rejected {
+            version: rej.version.clone(),
+            artifact_blake3: rej.artifact_blake3.clone(),
+            reason: rej.reason.clone(),
+        };
+    }
+    if let Ok(deferred) = load_deferred_store(state_dir)
+        && deferred
+            .deferred
+            .iter()
+            .any(|entry| entry.artifact_blake3.eq_ignore_ascii_case(&manifest.artifact_blake3))
+    {
+        return LocalUpdateState::Deferred {
+            version: manifest.version,
+            artifact_blake3: manifest.artifact_blake3,
+        };
     }
     let Ok(verified) = verify_candidate(
         &candidate_path,
@@ -990,17 +1017,6 @@ pub fn inspect_local_update(state_dir: &Path, current_blake3: Option<&str>) -> L
     ) else {
         return LocalUpdateState::None;
     };
-    if let Ok(deferred) = load_deferred_store(state_dir)
-        && deferred
-            .deferred
-            .iter()
-            .any(|entry| entry.artifact_blake3 == verified.artifact_blake3)
-    {
-        return LocalUpdateState::Deferred {
-            version: verified.version,
-            artifact_blake3: verified.artifact_blake3,
-        };
-    }
     LocalUpdateState::Ready(StagedCandidate {
         manifest_path,
         candidate_path,
@@ -1040,6 +1056,7 @@ pub fn build_apply_args(
     staged: &StagedCandidate,
     data_dir: &Path,
     mcp_url: &str,
+    launch_args: &[String],
 ) -> Vec<String> {
     let mut args = vec![
         "update".to_owned(),
@@ -1066,12 +1083,18 @@ pub fn build_apply_args(
         mcp_url.to_owned(),
         "--".to_owned(),
     ]);
+    args.extend(launch_args.iter().cloned());
     args
 }
 
 /// Build the exact `erlkonig update recover ...` argument vector for an interrupted handover.
-pub fn build_recover_args(state_dir: &Path, data_dir: &Path, mcp_url: &str) -> Vec<String> {
-    vec![
+pub fn build_recover_args(
+    state_dir: &Path,
+    data_dir: &Path,
+    mcp_url: &str,
+    launch_args: &[String],
+) -> Vec<String> {
+    let mut args = vec![
         "update".to_owned(),
         "recover".to_owned(),
         "--state-dir".to_owned(),
@@ -1081,7 +1104,9 @@ pub fn build_recover_args(state_dir: &Path, data_dir: &Path, mcp_url: &str) -> V
         "--url".to_owned(),
         mcp_url.to_owned(),
         "--".to_owned(),
-    ]
+    ];
+    args.extend(launch_args.iter().cloned());
+    args
 }
 
 /// Atomically publish a complete verified staging directory into `<state_dir>/staged`,
@@ -1129,11 +1154,7 @@ pub fn stage_local_candidate(
         retry_rejected,
     )?;
 
-    let tmp_dir = state_dir.join(STAGING_TMP_SUBDIR);
-    if tmp_dir.exists() {
-        fs::remove_dir_all(&tmp_dir)
-            .with_context(|| format!("clean stale staging dir {}", tmp_dir.display()))?;
-    }
+    let tmp_dir = unique_staging_tmp_dir(state_dir)?;
     paths::ensure_private_dir(&tmp_dir)
         .with_context(|| format!("create private staging dir {}", tmp_dir.display()))?;
 
@@ -1211,7 +1232,7 @@ pub fn fetch_and_stage_candidate(opts: &FetchStageOptions) -> Result<VerifiedCan
 
     let client = reqwest::Client::builder()
         .https_only(!opts.allow_loopback_http)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::limited(5))
         .no_proxy()
         .connect_timeout(opts.connect_timeout)
         .timeout(opts.transfer_timeout)
@@ -1291,11 +1312,7 @@ pub fn fetch_and_stage_candidate(opts: &FetchStageOptions) -> Result<VerifiedCan
     }
 
     // Step 2: stream artifact directly to a private temporary file under max_artifact_bytes.
-    let tmp_dir = opts.state_dir.join(STAGING_TMP_SUBDIR);
-    if tmp_dir.exists() {
-        fs::remove_dir_all(&tmp_dir)
-            .with_context(|| format!("clean stale staging dir {}", tmp_dir.display()))?;
-    }
+    let tmp_dir = unique_staging_tmp_dir(&opts.state_dir)?;
     paths::ensure_private_dir(&tmp_dir)
         .with_context(|| format!("create private staging dir {}", tmp_dir.display()))?;
 
@@ -1591,6 +1608,15 @@ pub fn apply_update<C: OwnerController>(
             };
             write_atomic_toml(&opts.state_dir.join(LAST_UPDATE_FILE), &receipt)?;
             let _ = fs::remove_file(&pending_path);
+            let staged = staged_dir(&opts.state_dir);
+            if let Ok(text) = fs::read_to_string(staged.join(STAGED_MANIFEST_FILE))
+                && let Ok(staged_manifest) = UpdateManifest::parse_toml(&text)
+                && staged_manifest
+                    .artifact_blake3
+                    .eq_ignore_ascii_case(&verified.artifact_blake3)
+            {
+                let _ = fs::remove_dir_all(&staged);
+            }
             Ok(UpdateOutcome::Updated {
                 version: verified.version,
                 old_blake3,
@@ -3515,6 +3541,23 @@ echo v2.1
             }
         );
 
+        // Already-installed last_update receipt suppresses the matching staged candidate (F1).
+        write_atomic_toml(
+            &state_dir.join(LAST_UPDATE_FILE),
+            &LastUpdateReceipt {
+                version: "0.9.1".into(),
+                old_blake3: "aa".repeat(32),
+                new_blake3: manifest2.artifact_blake3.clone(),
+                installed_path: "/opt/erlkonig".into(),
+                previous_backup_path: "/tmp/prev".into(),
+                node_id: "node1".into(),
+                completed_at_tai: now_tai_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(inspect_local_update(&state_dir, None), LocalUpdateState::None);
+        let _ = fs::remove_file(state_dir.join(LAST_UPDATE_FILE));
+
         // Pending handover takes priority over everything else.
         let pending = PendingHandover {
             phase: HandoverPhase::Swapped,
@@ -3562,6 +3605,7 @@ echo v2.1
                 signer_key_hex: "deadbeef".into(),
             },
         };
+        let extra = vec!["gui".to_owned(), "--data-dir".to_owned(), "/tmp/data".to_owned()];
         let apply = build_apply_args(
             dir.path(),
             Path::new("/Applications/Erlkonig.app"),
@@ -3569,16 +3613,22 @@ echo v2.1
             &staged,
             Path::new("/tmp/data"),
             "http://127.0.0.1:41234/",
+            &extra,
         );
         assert_eq!(&apply[..2], &["update", "apply"]);
         assert!(apply.windows(2).any(|w| w == ["--old-entrypoint", "Contents/MacOS/erlkonig"]));
         assert!(apply.windows(2).any(|w| w == ["--trust-key", "deadbeef"]));
         assert!(apply.windows(2).any(|w| w == ["--url", "http://127.0.0.1:41234/"]));
-        assert_eq!(apply.last().map(String::as_str), Some("--"));
+        assert_eq!(&apply[apply.len() - 4..], &["--", "gui", "--data-dir", "/tmp/data"]);
 
-        let recover = build_recover_args(dir.path(), Path::new("/tmp/data"), "http://127.0.0.1:41234/");
+        let recover = build_recover_args(
+            dir.path(),
+            Path::new("/tmp/data"),
+            "http://127.0.0.1:41234/",
+            &extra,
+        );
         assert_eq!(&recover[..2], &["update", "recover"]);
-        assert_eq!(recover.last().map(String::as_str), Some("--"));
+        assert_eq!(&recover[recover.len() - 4..], &["--", "gui", "--data-dir", "/tmp/data"]);
     }
 
     #[test]
@@ -3643,7 +3693,7 @@ echo v2.1
             false,
         )
         .unwrap();
-        assert!(!state_dir.join(STAGING_TMP_SUBDIR).exists());
+        assert!(fs::read_dir(&state_dir).unwrap().filter_map(Result::ok).all(|e| !e.file_name().to_string_lossy().starts_with(STAGING_TMP_PREFIX)));
         assert!(matches!(
             inspect_local_update(&state_dir, None),
             LocalUpdateState::Ready(s) if s.verified.version == "0.9.0" && s.verified.artifact_blake3 == m2.artifact_blake3
@@ -3740,6 +3790,14 @@ echo v2.1
                                 hits_s.fetch_add(1, Ordering::SeqCst);
                                 ("200 OK", &bb)
                             }
+                            "/redirect-good" => {
+                                let redir = format!(
+                                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/artifact-good\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(redir.as_bytes());
+                                let _ = stream.flush();
+                                continue;
+                            }
                             _ => ("404 Not Found", b"not found"),
                         };
                         let resp = format!(
@@ -3802,7 +3860,7 @@ echo v2.1
         .to_string();
         assert!(err.contains("maximum allowed size"), "{err}");
         assert!(!staged_dir(&state_dir).exists());
-        assert!(!state_dir.join(STAGING_TMP_SUBDIR).exists());
+        assert!(fs::read_dir(&state_dir).unwrap().filter_map(Result::ok).all(|e| !e.file_name().to_string_lossy().starts_with(STAGING_TMP_PREFIX)));
 
         // 3. Tampered artifact bytes -> BLAKE3 mismatch refused, staged/ untouched.
         let err = fetch_and_stage_candidate(&base_opts(
@@ -3814,18 +3872,18 @@ echo v2.1
         .to_string();
         assert!(err.contains("tampered"), "{err}");
         assert!(!staged_dir(&state_dir).exists());
-        assert!(!state_dir.join(STAGING_TMP_SUBDIR).exists());
+        assert!(fs::read_dir(&state_dir).unwrap().filter_map(Result::ok).all(|e| !e.file_name().to_string_lossy().starts_with(STAGING_TMP_PREFIX)));
 
-        // 4. Valid signed manifest + matching artifact -> atomically staged & Ready for GUI!
+        // 4. Valid signed manifest + matching artifact via 302 redirect (GitHub Releases pattern) -> atomically staged & Ready!
         let verified = fetch_and_stage_candidate(&base_opts(
             "/manifest-good.toml",
-            "/artifact-good",
+            "/redirect-good",
             64 * 1024,
         ))
         .unwrap();
         assert_eq!(verified.version, "0.9.5");
         assert_eq!(verified.artifact_blake3, good_manifest.artifact_blake3);
-        assert!(!state_dir.join(STAGING_TMP_SUBDIR).exists());
+        assert!(fs::read_dir(&state_dir).unwrap().filter_map(Result::ok).all(|e| !e.file_name().to_string_lossy().starts_with(STAGING_TMP_PREFIX)));
 
         fs::write(trusted_keys_path(&state_dir), format!("{key_hex}\n")).unwrap();
         assert!(matches!(

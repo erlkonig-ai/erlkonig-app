@@ -251,6 +251,8 @@ pub struct App<S: Shell> {
     pub shell: S,
     layout: Layout,
     placement_executor: Option<erlkonig_core::runtime::PlacementExecutor<String>>,
+    /// Original CLI arguments passed when launching the GUI (preserved across self-update restarts).
+    launch_args: Vec<String>,
     runtime: Option<Runtime>,
     faculties_browser: Option<crate::faculties_browser::BrowserWindow>,
     secret_entry: Option<crate::secret_entry_window::SecretEntryWindow>,
@@ -339,6 +341,7 @@ impl<S: Shell> App<S> {
             shell,
             layout,
             placement_executor: None,
+            launch_args: Vec::new(),
             runtime: None,
             faculties_browser: None,
             secret_entry: None,
@@ -373,6 +376,12 @@ impl<S: Shell> App<S> {
         executor: erlkonig_core::runtime::PlacementExecutor<String>,
     ) -> Self {
         self.placement_executor = Some(executor);
+        self
+    }
+
+    /// Preserve original GUI startup arguments across self-update apply/recover restarts.
+    pub fn with_launch_args(mut self, args: Vec<String>) -> Self {
+        self.launch_args = args;
         self
     }
 
@@ -558,6 +567,7 @@ impl<S: Shell> App<S> {
                         &staged,
                         &self.layout.dir,
                         &url,
+                        &self.launch_args,
                     );
                     if let Err(error) = self.shell.launch_self_update(&args) {
                         self.ask("Update not started", &error, &["OK"], Then::Nothing);
@@ -601,6 +611,7 @@ impl<S: Shell> App<S> {
                         &state_dir,
                         &self.layout.dir,
                         &url,
+                        &self.launch_args,
                     );
                     if let Err(error) = self.shell.launch_self_update(&args) {
                         self.ask("Recovery not started", &error, &["OK"], Then::Nothing);
@@ -1515,14 +1526,13 @@ impl<S: Shell> App<S> {
                     .unwrap_or(erlkonig_core::self_update::LocalUpdateState::None);
                 match local {
                     erlkonig_core::self_update::LocalUpdateState::PendingHandover(pending) => {
+                        let body = format!(
+                            "An earlier update to {} was interrupted before completing.\n\nErlkonig can restore the previous version and restart cleanly.",
+                            pending.new_version
+                        );
                         self.ask(
                             "Interrupted update detected",
-                            &format!(
-                                "An earlier update to {} was interrupted before completing.
-
-                                 Erlkonig can restore the previous version and restart cleanly.",
-                                pending.new_version
-                            ),
+                            &body,
                             &["Recover previous version", "Later"],
                             Then::RecoverUpdate,
                         );
@@ -1530,14 +1540,13 @@ impl<S: Shell> App<S> {
                     erlkonig_core::self_update::LocalUpdateState::Ready(staged) => {
                         let short = &staged.verified.artifact_blake3
                             [..12.min(staged.verified.artifact_blake3.len())];
+                        let body = format!(
+                            "Version {} is signed and verified ({short}).\n\nErlkonig will restart to apply the update and roll back automatically if startup fails.",
+                            staged.verified.version
+                        );
                         self.ask(
                             "Install Erlkonig update?",
-                            &format!(
-                                "Version {} is signed and verified ({short}).
-
-                                 Erlkonig will restart to apply the update and roll back                                  automatically if startup fails.",
-                                staged.verified.version
-                            ),
+                            &body,
                             &["Install & Restart", "Later", "Defer this version"],
                             Then::InstallUpdate(staged),
                         );
@@ -1938,7 +1947,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::new(Fake::default(), Layout::new(dir.path()), Arc::new(AtomicBool::new(false)));
+        let mut app = App::new(Fake::default(), Layout::new(dir.path()), Arc::new(AtomicBool::new(false)))
+            .with_launch_args(vec!["gui".into(), "--data-dir".into(), "/custom/data".into()]);
         app.test_url = Some("http://127.0.0.1:41999/".into());
         app.update_notice = Some(crate::update_notice::UpdateNotice::new());
         let log = app.shell.log.clone();
@@ -1981,7 +1991,12 @@ echo ok
         )
         .unwrap();
 
-        // Passive discovery: menu shows Install update 0.9.0… with zero unsolicited modal.
+        // Passive background-thread discovery: menu shows Install update 0.9.0… with zero unsolicited modal.
+        app.tick();
+        while !app.update_notice.as_ref().unwrap().is_finished() {
+            std::thread::yield_now();
+        }
+        app.next_refresh = Instant::now();
         app.tick();
         assert!(app.items.update_visible);
         assert_eq!(app.items.get_update.label, "Install update 0.9.0…");
@@ -1991,6 +2006,11 @@ echo ok
         // Click -> Later (button 1): no launch, no deferral, menu stays visible.
         app.on_menu(click());
         assert_eq!(app.prompts.len(), 1);
+        assert!(
+            !app.prompts[0].text.contains("  "),
+            "modal text must not contain stray indentation spaces: {:?}",
+            app.prompts[0].text
+        );
         app.answer(1);
         assert!(app.items.update_visible);
         assert!(!log.borrow().iter().any(|l| l.starts_with("self-update ")));
@@ -2024,6 +2044,7 @@ echo ok
         assert!(launched.contains("update apply"), "{launched}");
         assert!(launched.contains(&format!("--trust-key {key_hex}")), "{launched}");
         assert!(launched.contains("--url http://127.0.0.1:41999/"), "{launched}");
+        assert!(launched.ends_with("-- gui --data-dir /custom/data"), "{launched}");
     }
 
     #[test]
@@ -2031,7 +2052,8 @@ echo ok
         use erlkonig_core::self_update;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::new(Fake::default(), Layout::new(dir.path()), Arc::new(AtomicBool::new(false)));
+        let mut app = App::new(Fake::default(), Layout::new(dir.path()), Arc::new(AtomicBool::new(false)))
+            .with_launch_args(vec!["gui".into(), "--zooid-workspace".into(), "private".into()]);
         app.test_url = Some("http://127.0.0.1:42000/".into());
         app.update_notice = Some(crate::update_notice::UpdateNotice::new());
         let log = app.shell.log.clone();
@@ -2061,11 +2083,21 @@ started_at_tai = "2026-12-25T13:00:00 TAI"
         .unwrap();
 
         app.tick();
+        while !app.update_notice.as_ref().unwrap().is_finished() {
+            std::thread::yield_now();
+        }
+        app.next_refresh = Instant::now();
+        app.tick();
         assert!(app.items.update_visible);
         assert_eq!(app.items.get_update.label, "Recover interrupted update…");
         assert!(app.prompts.is_empty());
 
         app.on_menu(click());
+        assert!(
+            !app.prompts[0].text.contains("  "),
+            "recovery modal text must not contain stray indentation spaces: {:?}",
+            app.prompts[0].text
+        );
         app.answer(0);
         let launched = log
             .borrow()
@@ -2075,6 +2107,7 @@ started_at_tai = "2026-12-25T13:00:00 TAI"
             .expect("Recover previous version must invoke shell.launch_self_update");
         assert!(launched.contains("update recover"), "{launched}");
         assert!(launched.contains("--url http://127.0.0.1:42000/"), "{launched}");
+        assert!(launched.ends_with("-- gui --zooid-workspace private"), "{launched}");
     }
 
     #[test]
