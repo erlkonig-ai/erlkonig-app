@@ -6,7 +6,7 @@
 
 use anyhow::{Result, bail};
 use faculties::{
-    mcp::{self, Bytes, Faculty, Tool},
+    mcp::{self, Bytes, DynamicTool, Faculty, Tool},
     out::Out,
 };
 use serde::Deserialize;
@@ -35,6 +35,78 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"subject":{"type":"string","minLength":32,"maxLength":32},"reviewer":{"type":"string","minLength":1,"maxLength":160},"note":{"type":"string","maxLength":1024}},"required":["subject","reviewer","note"],"additionalProperties":false}"#,
     },
 ];
+
+/// Least-privilege single-hold review tools exposed ONLY on an ephemeral
+/// `ImmuneReview` grant (`immune_status` scoped to one `hold_id` +
+/// `immune_decide` pinned to that exact `hold_id`). Deliberately omits
+/// `immune_lift_quarantine`.
+pub(crate) fn scoped_review_tools() -> Vec<DynamicTool> {
+    TOOLS
+        .iter()
+        .filter(|tool| matches!(tool.name, "immune_status" | "immune_decide"))
+        .map(|tool| DynamicTool {
+            name: tool.name.to_owned(),
+            description: tool.description.to_owned(),
+            input_schema: tool.input_schema.to_owned(),
+        })
+        .collect()
+}
+
+/// Dispatch one call on an ephemeral single-hold `ImmuneReview` grant.
+/// Returns `Ok(true)` when `immune_decide` succeeded so the caller revokes the
+/// single-use review grant immediately.
+pub(crate) fn call_scoped_review(
+    gate: &ToolBoundaryGate,
+    allowed_hold_id: Id,
+    name: &str,
+    arguments: Bytes,
+    out: &mut Out<'_>,
+) -> Result<bool> {
+    match name {
+        "immune_status" => {
+            let args: StatusArgs = mcp::decode_arguments(arguments)?;
+            let limit = args
+                .audit_limit
+                .unwrap_or(DEFAULT_AUDIT_LIMIT)
+                .min(MAX_AUDIT_LIMIT);
+            let snapshot = gate.snapshot_for_hold(allowed_hold_id, limit);
+            out.text(serde_json::to_string(&snapshot)?)?;
+            Ok(false)
+        }
+        "immune_decide" => {
+            let args: DecideArgs = mcp::decode_arguments(arguments)?;
+            let hold_id = parse_id(&args.hold_id, "hold_id")?;
+            if hold_id != allowed_hold_id {
+                return Err(mcp::invalid_arguments(format!(
+                    "scoped immune review credential is bound to hold {:X}; refusing hold {:X}",
+                    allowed_hold_id, hold_id
+                )));
+            }
+            let reviewer = validate_reviewer(&args.reviewer)?;
+            let note = validate_note(&args.note)?;
+            let decision = match args.decision.as_str() {
+                "release" => GateDecision::Release { reviewer, note },
+                "quarantine" => GateDecision::Quarantine { reviewer, note },
+                other => {
+                    return Err(mcp::invalid_arguments(format!(
+                        "decision must be 'release' or 'quarantine', got {other:?}"
+                    )));
+                }
+            };
+            let decided = gate.decide_by_hold_id(hold_id, decision)?;
+            if !decided {
+                bail!("no active paused call matches hold_id {:X}", hold_id);
+            }
+            out.text(serde_json::to_string(&json!({
+                "decided": true,
+                "hold_id": format!("{hold_id:X}"),
+                "decision": args.decision,
+            }))?)?;
+            Ok(true)
+        }
+        _ => bail!("tool {name:?} is not permitted on a scoped immune review credential"),
+    }
+}
 
 pub(crate) struct ImmuneMcp {
     gate: ToolBoundaryGate,

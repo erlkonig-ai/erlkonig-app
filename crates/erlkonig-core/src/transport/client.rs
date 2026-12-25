@@ -23,8 +23,15 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(layout: &Layout, url: &str) -> Result<Self> {
+        Self::connect_with_credential_file(&layout.dir.join("mcp.token"), url).await
+    }
+
+    pub async fn connect_with_credential_file(
+        credential_file: &std::path::Path,
+        url: &str,
+    ) -> Result<Self> {
         let address = destination(url)?;
-        let token = credentials::load(&layout.dir.join("mcp.token")).map_err(anyhow::Error::msg)?;
+        let token = credentials::load(credential_file).map_err(anyhow::Error::msg)?;
         let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| anyhow!("invalid local credential"))?;
         authorization.set_sensitive(true);

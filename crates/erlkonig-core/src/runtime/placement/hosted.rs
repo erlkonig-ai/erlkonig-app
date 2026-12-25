@@ -533,16 +533,25 @@ impl Children {
             _ => None,
         };
         let mcp_authority = self.hosted_mcp.as_ref().map(|s| s.authority.clone());
+        let launched_provider = format!("{:?}", launched.provider).to_ascii_lowercase();
         let provisioned_mcp = match (&self.hosted_mcp, hosted_workspace) {
             (Some(session), Some((workspace, access))) => session
                 .authority
-                .provision_scoped(&launched.name, launched.persona, run, workspace, access)
+                .provision_scoped_with_provider(
+                    &launched.name,
+                    launched.persona,
+                    run,
+                    Some(launched_provider.as_str()),
+                    workspace,
+                    access,
+                )
                 .and_then(|_| {
                     for (server, (extra_ws, extra_access)) in hosted_extra_workspaces {
-                        session.authority.provision_server_scoped(
+                        session.authority.provision_server_scoped_with_provider(
                             &launched.name,
                             launched.persona,
                             run,
+                            Some(launched_provider.as_str()),
                             &server,
                             extra_ws,
                             extra_access,

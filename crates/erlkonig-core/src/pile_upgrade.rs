@@ -63,6 +63,7 @@ pub struct StartupControl {
     delivery_authority: Option<Arc<crate::runtime::LaunchDeliveryAuthority>>,
     wemm_upkeep: Option<crate::runtime::WemmUpkeepConfig>,
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
+    immune_tier2: Option<crate::runtime::ImmuneTier2Config>,
     discord_live: Option<crate::runtime::DiscordLiveConfig>,
     periodic_tools: Option<crate::runtime::PeriodicToolsConfig>,
     cutover_manifest: Option<std::path::PathBuf>,
@@ -89,6 +90,7 @@ impl StartupControl {
             delivery_authority: None,
             wemm_upkeep: None,
             tool_gate: None,
+            immune_tier2: None,
             discord_live: None,
             periodic_tools: None,
             cutover_manifest: None,
@@ -153,6 +155,15 @@ impl StartupControl {
 
     pub(crate) fn tool_gate(&self) -> Option<crate::tool_gate::ToolBoundaryGate> {
         self.tool_gate.clone()
+    }
+
+    pub fn with_immune_tier2(mut self, config: crate::runtime::ImmuneTier2Config) -> Self {
+        self.immune_tier2 = Some(config);
+        self
+    }
+
+    pub(crate) fn immune_tier2(&self) -> Option<crate::runtime::ImmuneTier2Config> {
+        self.immune_tier2.clone()
     }
 
     pub fn with_discord_live(mut self, config: crate::runtime::DiscordLiveConfig) -> Self {

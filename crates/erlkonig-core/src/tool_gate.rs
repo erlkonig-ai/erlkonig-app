@@ -288,11 +288,29 @@ pub struct PausedToolCall {
     pub hold: HoldTrigger,
     pub workspace: Id,
     pub workspace_label: String,
+    pub subject_provider: Option<String>,
     pub tool_name: String,
     pub arguments_digest: [u8; 32],
     pub arguments_preview: String,
     pub cancellation: PauseCancellation,
     reply: Option<mpsc::SyncSender<GateDecision>>,
+}
+
+/// Immutable notification emitted whenever an effectful MCP call enters the
+/// paused state awaiting Tier-2 cross-family review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PausedCallNotice {
+    pub hold_id: Id,
+    pub subject: Id,
+    pub subject_label: String,
+    pub subject_provider: Option<String>,
+    pub watcher: String,
+    pub reason: String,
+    pub trigger_evidence_digest: [u8; 32],
+    pub tool_name: String,
+    pub arguments_digest: [u8; 32],
+    pub arguments_preview: String,
+    pub remaining_ms: u64,
 }
 
 impl PausedToolCall {
@@ -370,6 +388,18 @@ pub enum AuditEvent {
     WatcherFallback {
         workspace: Id,
         tool_name: String,
+        reason: String,
+    },
+    Tier2Recruited {
+        workspace: Id,
+        hold_id: Id,
+        reviewer_target: String,
+        reviewer_provider: String,
+        note: String,
+    },
+    Tier2RecruitmentFailed {
+        workspace: Id,
+        hold_id: Id,
         reason: String,
     },
 }
@@ -563,6 +593,8 @@ struct State {
     workspaces: BTreeMap<Id, WorkspaceGateState>,
     pending: Vec<PausedToolCall>,
     audit: Vec<AuditEvent>,
+    pause_subscribers: Vec<mpsc::SyncSender<PausedCallNotice>>,
+    settled_subscribers: Vec<mpsc::SyncSender<Id>>,
     closed: bool,
 }
 
@@ -588,6 +620,107 @@ impl ToolBoundaryGate {
 
     pub fn has_watcher(&self) -> bool {
         self.watcher.is_some()
+    }
+
+    /// True while `hold_id` still has an active, uncancelled paused call.
+    pub fn is_hold_active(&self, hold_id: Id) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.closed
+            && state
+                .pending
+                .iter()
+                .any(|call| call.hold.hold_id == hold_id && !call.cancellation.is_cancelled())
+    }
+
+    /// Subscribe to immutable [`PausedCallNotice`] events emitted whenever an
+    /// effectful MCP tool call pauses for Tier-2 review.
+    pub fn subscribe_pauses(&self) -> mpsc::Receiver<PausedCallNotice> {
+        let (tx, rx) = mpsc::sync_channel(64);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pause_subscribers.push(tx);
+        rx
+    }
+
+    /// Subscribe to `hold_id` settlement notices emitted whenever a paused hold
+    /// completes (`Release`, `Quarantine`, `HoldExpired`, `clear_subject`, or
+    /// `close`), so single-hold review credentials can be revoked promptly.
+    pub fn subscribe_settled(&self) -> mpsc::Receiver<Id> {
+        let (tx, rx) = mpsc::sync_channel(128);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.settled_subscribers.push(tx);
+        rx
+    }
+
+    fn notify_pause(&self, notice: PausedCallNotice) {
+        let senders = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(state.pause_subscribers.len());
+            for tx in state.pause_subscribers.drain(..) {
+                match tx.try_send(notice.clone()) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => live.push(tx),
+                    Err(mpsc::TrySendError::Disconnected(_)) => {}
+                }
+            }
+            state.pause_subscribers = live;
+            Vec::<()>::new()
+        };
+        let _ = senders;
+    }
+
+    fn notify_settled(&self, hold_ids: &[Id]) {
+        if hold_ids.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(state.settled_subscribers.len());
+        for tx in state.settled_subscribers.drain(..) {
+            let mut disconnected = false;
+            for &hold_id in hold_ids {
+                match tx.try_send(hold_id) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if !disconnected {
+                live.push(tx);
+            }
+        }
+        state.settled_subscribers = live;
+    }
+
+    pub fn record_tier2_recruited(
+        &self,
+        workspace: Id,
+        hold_id: Id,
+        reviewer_target: impl Into<String>,
+        reviewer_provider: impl Into<String>,
+        note: impl Into<String>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.audit.push(AuditEvent::Tier2Recruited {
+            workspace,
+            hold_id,
+            reviewer_target: reviewer_target.into(),
+            reviewer_provider: reviewer_provider.into(),
+            note: note.into(),
+        });
+    }
+
+    pub fn record_tier2_recruitment_failed(
+        &self,
+        workspace: Id,
+        hold_id: Id,
+        reason: impl Into<String>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.audit.push(AuditEvent::Tier2RecruitmentFailed {
+            workspace,
+            hold_id,
+            reason: reason.into(),
+        });
     }
 
     /// Invoke `invoke` while teeing up to [`MAX_UNTRUSTED_INSPECT_BYTES`] of
@@ -766,13 +899,102 @@ impl ToolBoundaryGate {
     /// Clear transient state for one subject (for example when a hosted zooid
     /// run is revoked or finishes), cancelling any in-flight pause cleanly.
     pub fn clear_subject(&self, subject: Id) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ws) = state.workspaces.remove(&subject) {
-            if let Some(cancel) = ws.pausing {
-                cancel.cancel();
+        let settled_ids: Vec<Id> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ws) = state.workspaces.remove(&subject) {
+                if let Some(cancel) = ws.pausing {
+                    cancel.cancel();
+                }
+            }
+            let mut ids = Vec::new();
+            state.pending.retain(|call| {
+                if call.workspace == subject {
+                    ids.push(call.hold.hold_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            ids
+        };
+        self.notify_settled(&settled_ids);
+    }
+
+    /// Non-destructive read-only snapshot restricted strictly to one `hold_id`
+    /// for least-privilege single-hold Tier-2 review. Never exposes unrelated
+    /// holds, subjects, or quarantines.
+    pub fn snapshot_for_hold(&self, hold_id: Id, audit_limit: usize) -> ImmuneSnapshot {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut armed_holds = Vec::new();
+        let mut quarantines = Vec::new();
+        for (&subject, ws) in &state.workspaces {
+            if let Some(hold) = &ws.armed
+                && hold.hold_id == hold_id
+            {
+                armed_holds.push(ArmedHoldSummary {
+                    subject: format!("{subject:X}"),
+                    hold_id: format!("{:X}", hold.hold_id),
+                    watcher: hold.watcher.clone(),
+                    reason: hold.reason.clone(),
+                    trigger_evidence_digest: hex::encode(hold.trigger_evidence_digest),
+                    max_hold_ms: hold.max_hold.as_millis() as u64,
+                });
+            }
+            if let Some(q) = &ws.quarantined
+                && q.hold.hold_id == hold_id
+            {
+                quarantines.push(QuarantineSummary {
+                    subject: format!("{subject:X}"),
+                    hold_id: format!("{:X}", q.hold.hold_id),
+                    watcher: q.hold.watcher.clone(),
+                    reason: q.hold.reason.clone(),
+                    reviewer: q.reviewer.clone(),
+                    note: q.note.clone(),
+                });
             }
         }
-        state.pending.retain(|call| call.workspace != subject);
+        let paused_calls = state
+            .pending
+            .iter()
+            .filter(|call| call.hold.hold_id == hold_id && !call.cancellation.is_cancelled())
+            .map(|call| PausedCallSummary {
+                hold_id: format!("{:X}", call.hold.hold_id),
+                subject: format!("{:X}", call.workspace),
+                subject_label: call.workspace_label.clone(),
+                subject_provider: call.subject_provider.clone(),
+                watcher: call.hold.watcher.clone(),
+                reason: call.hold.reason.clone(),
+                trigger_evidence_digest: hex::encode(call.hold.trigger_evidence_digest),
+                tool_name: call.tool_name.clone(),
+                arguments_digest: hex::encode(call.arguments_digest),
+                arguments_preview: call.arguments_preview.clone(),
+                remaining_ms: call
+                    .cancellation
+                    .deadline
+                    .saturating_duration_since(now)
+                    .as_millis() as u64,
+            })
+            .collect();
+        let matching_audit: Vec<&AuditEvent> = state
+            .audit
+            .iter()
+            .filter(|event| audit_event_hold_id(event) == Some(hold_id))
+            .collect();
+        let start = matching_audit.len().saturating_sub(audit_limit);
+        let recent_audit = matching_audit[start..]
+            .iter()
+            .map(|event| AuditEventSummary::from(*event))
+            .collect();
+        ImmuneSnapshot {
+            watcher_configured: self.watcher.is_some(),
+            closed: state.closed,
+            armed_holds,
+            paused_calls,
+            quarantines,
+            audit_total: matching_audit.len(),
+            recent_audit,
+        }
     }
 
     /// Non-destructive read-only snapshot of active holds, paused calls,
@@ -812,6 +1034,7 @@ impl ToolBoundaryGate {
                 hold_id: format!("{:X}", call.hold.hold_id),
                 subject: format!("{:X}", call.workspace),
                 subject_label: call.workspace_label.clone(),
+                subject_provider: call.subject_provider.clone(),
                 watcher: call.hold.watcher.clone(),
                 reason: call.hold.reason.clone(),
                 trigger_evidence_digest: hex::encode(call.hold.trigger_evidence_digest),
@@ -843,14 +1066,21 @@ impl ToolBoundaryGate {
 
     /// Shut down the gate, cancelling any currently paused calls without executing them.
     pub fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.closed = true;
-        for ws in state.workspaces.values_mut() {
-            if let Some(cancel) = ws.pausing.take() {
-                cancel.cancel();
+        let settled_ids: Vec<Id> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            for ws in state.workspaces.values_mut() {
+                if let Some(cancel) = ws.pausing.take() {
+                    cancel.cancel();
+                }
             }
-        }
-        state.pending.clear();
+            state
+                .pending
+                .drain(..)
+                .map(|call| call.hold.hold_id)
+                .collect()
+        };
+        self.notify_settled(&settled_ids);
     }
 
     /// Non-blocking first half of [`Self::check_boundary`]:
@@ -865,6 +1095,19 @@ impl ToolBoundaryGate {
         &self,
         workspace: Id,
         workspace_label: &str,
+        tool_name: &str,
+        arguments: &[u8],
+    ) -> Result<Option<PendingPause>> {
+        self.prepare_boundary_for_provider(workspace, workspace_label, None, tool_name, arguments)
+    }
+
+    /// Like [`Self::prepare_boundary`], attaching the paused subject's provider
+    /// label (e.g. `"claude"`, `"codex"`, `"agy"`) for cross-family Tier-2 routing.
+    pub fn prepare_boundary_for_provider(
+        &self,
+        workspace: Id,
+        workspace_label: &str,
+        subject_provider: Option<&str>,
         tool_name: &str,
         arguments: &[u8],
     ) -> Result<Option<PendingPause>> {
@@ -925,20 +1168,45 @@ impl ToolBoundaryGate {
             tool_name: tool_name.to_owned(),
             arguments_digest,
         });
+        let sanitized_label: String = workspace_label
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect();
+        let clean_provider = subject_provider
+            .map(|p| {
+                p.chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect::<String>()
+            })
+            .filter(|p| !p.trim().is_empty());
+        let notice = PausedCallNotice {
+            hold_id: hold.hold_id,
+            subject: workspace,
+            subject_label: sanitized_label.clone(),
+            subject_provider: clean_provider.clone(),
+            watcher: hold.watcher.clone(),
+            reason: hold.reason.clone(),
+            trigger_evidence_digest: hold.trigger_evidence_digest,
+            tool_name: tool_name.to_owned(),
+            arguments_digest,
+            arguments_preview: arguments_preview.clone(),
+            remaining_ms: hold.max_hold.as_millis() as u64,
+        };
         state.pending.push(PausedToolCall {
             hold: hold.clone(),
             workspace,
-            workspace_label: workspace_label
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(160)
-                .collect(),
+            workspace_label: sanitized_label,
+            subject_provider: clean_provider,
             tool_name: tool_name.to_owned(),
             arguments_digest,
             arguments_preview,
             cancellation: cancellation.clone(),
             reply: Some(reply),
         });
+        drop(state);
+        self.notify_pause(notice);
         Ok(Some(PendingPause {
             gate: self.clone(),
             workspace,
@@ -1015,74 +1283,78 @@ impl PendingPause {
         };
 
         self.settled = true;
-        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ws) = state.workspaces.get_mut(&self.workspace) {
-            ws.pausing = None;
-        }
-        state.pending.retain(|p| p.hold.hold_id != self.hold.hold_id);
-
-        if external_cancel.load(Ordering::Acquire)
-            || self.cancellation.is_cancelled()
-            || state.closed
-        {
-            self.cancellation.cancel();
-            state.audit.push(AuditEvent::HoldExpired {
-                workspace: self.workspace,
-                hold_id: self.hold.hold_id,
-                tool_name: self.tool_name.clone(),
-            });
-            bail!(
-                "tool boundary hold {:X} expired or cancelled before review completed; {:?} was not executed",
-                self.hold.hold_id,
-                self.tool_name
-            );
-        }
-
-        match decision {
-            Ok(GateDecision::Release { reviewer, note }) => {
-                state.audit.push(AuditEvent::Released {
-                    workspace: self.workspace,
-                    hold_id: self.hold.hold_id,
-                    tool_name: self.tool_name.clone(),
-                    reviewer,
-                    note,
-                });
-                Ok(())
+        let outcome = {
+            let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ws) = state.workspaces.get_mut(&self.workspace) {
+                ws.pausing = None;
             }
-            Ok(GateDecision::Quarantine { reviewer, note }) => {
-                let ws = state.workspaces.entry(self.workspace).or_default();
-                ws.quarantined = Some(QuarantineState {
-                    hold: self.hold.clone(),
-                    reviewer: reviewer.clone(),
-                    note: note.clone(),
-                });
-                state.audit.push(AuditEvent::Quarantined {
-                    workspace: self.workspace,
-                    hold_id: self.hold.hold_id,
-                    tool_name: self.tool_name.clone(),
-                    reviewer: reviewer.clone(),
-                    note: note.clone(),
-                });
-                bail!(
-                    "tool boundary hold {:X} quarantined by {reviewer}: {note}; {:?} was not executed",
-                    self.hold.hold_id,
-                    self.tool_name
-                )
-            }
-            Err(_) => {
+            state.pending.retain(|p| p.hold.hold_id != self.hold.hold_id);
+
+            if external_cancel.load(Ordering::Acquire)
+                || self.cancellation.is_cancelled()
+                || state.closed
+            {
                 self.cancellation.cancel();
                 state.audit.push(AuditEvent::HoldExpired {
                     workspace: self.workspace,
                     hold_id: self.hold.hold_id,
                     tool_name: self.tool_name.clone(),
                 });
-                bail!(
-                    "tool boundary hold {:X} timed out awaiting review; {:?} was not executed",
+                Err(anyhow::anyhow!(
+                    "tool boundary hold {:X} expired or cancelled before review completed; {:?} was not executed",
                     self.hold.hold_id,
                     self.tool_name
-                )
+                ))
+            } else {
+                match decision {
+                    Ok(GateDecision::Release { reviewer, note }) => {
+                        state.audit.push(AuditEvent::Released {
+                            workspace: self.workspace,
+                            hold_id: self.hold.hold_id,
+                            tool_name: self.tool_name.clone(),
+                            reviewer,
+                            note,
+                        });
+                        Ok(())
+                    }
+                    Ok(GateDecision::Quarantine { reviewer, note }) => {
+                        let ws = state.workspaces.entry(self.workspace).or_default();
+                        ws.quarantined = Some(QuarantineState {
+                            hold: self.hold.clone(),
+                            reviewer: reviewer.clone(),
+                            note: note.clone(),
+                        });
+                        state.audit.push(AuditEvent::Quarantined {
+                            workspace: self.workspace,
+                            hold_id: self.hold.hold_id,
+                            tool_name: self.tool_name.clone(),
+                            reviewer: reviewer.clone(),
+                            note: note.clone(),
+                        });
+                        Err(anyhow::anyhow!(
+                            "tool boundary hold {:X} quarantined by {reviewer}: {note}; {:?} was not executed",
+                            self.hold.hold_id,
+                            self.tool_name
+                        ))
+                    }
+                    Err(_) => {
+                        self.cancellation.cancel();
+                        state.audit.push(AuditEvent::HoldExpired {
+                            workspace: self.workspace,
+                            hold_id: self.hold.hold_id,
+                            tool_name: self.tool_name.clone(),
+                        });
+                        Err(anyhow::anyhow!(
+                            "tool boundary hold {:X} timed out awaiting review; {:?} was not executed",
+                            self.hold.hold_id,
+                            self.tool_name
+                        ))
+                    }
+                }
             }
-        }
+        };
+        self.gate.notify_settled(&[self.hold.hold_id]);
+        outcome
     }
 }
 
@@ -1092,16 +1364,19 @@ impl Drop for PendingPause {
             return;
         }
         self.cancellation.cancel();
-        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ws) = state.workspaces.get_mut(&self.workspace) {
-            ws.pausing = None;
+        {
+            let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ws) = state.workspaces.get_mut(&self.workspace) {
+                ws.pausing = None;
+            }
+            state.pending.retain(|p| p.hold.hold_id != self.hold.hold_id);
+            state.audit.push(AuditEvent::HoldExpired {
+                workspace: self.workspace,
+                hold_id: self.hold.hold_id,
+                tool_name: self.tool_name.clone(),
+            });
         }
-        state.pending.retain(|p| p.hold.hold_id != self.hold.hold_id);
-        state.audit.push(AuditEvent::HoldExpired {
-            workspace: self.workspace,
-            hold_id: self.hold.hold_id,
-            tool_name: self.tool_name.clone(),
-        });
+        self.gate.notify_settled(&[self.hold.hold_id]);
     }
 }
 
@@ -1120,6 +1395,8 @@ pub struct PausedCallSummary {
     pub hold_id: String,
     pub subject: String,
     pub subject_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_provider: Option<String>,
     pub watcher: String,
     pub reason: String,
     pub trigger_evidence_digest: String,
@@ -1195,6 +1472,34 @@ pub enum AuditEventSummary {
         tool_name: String,
         reason: String,
     },
+    Tier2Recruited {
+        subject: String,
+        hold_id: String,
+        reviewer_target: String,
+        reviewer_provider: String,
+        note: String,
+    },
+    Tier2RecruitmentFailed {
+        subject: String,
+        hold_id: String,
+        reason: String,
+    },
+}
+
+fn audit_event_hold_id(event: &AuditEvent) -> Option<Id> {
+    match event {
+        AuditEvent::HoldArmed { hold_id, .. }
+        | AuditEvent::ReadOnlyBypassedDuringHold { hold_id, .. }
+        | AuditEvent::CallPaused { hold_id, .. }
+        | AuditEvent::Released { hold_id, .. }
+        | AuditEvent::Quarantined { hold_id, .. }
+        | AuditEvent::QuarantineBlocked { hold_id, .. }
+        | AuditEvent::QuarantineLifted { hold_id, .. }
+        | AuditEvent::HoldExpired { hold_id, .. }
+        | AuditEvent::Tier2Recruited { hold_id, .. }
+        | AuditEvent::Tier2RecruitmentFailed { hold_id, .. } => Some(*hold_id),
+        AuditEvent::WatcherFallback { .. } => None,
+    }
 }
 
 impl From<&AuditEvent> for AuditEventSummary {
@@ -1295,6 +1600,28 @@ impl From<&AuditEvent> for AuditEventSummary {
             } => Self::WatcherFallback {
                 subject: format!("{workspace:X}"),
                 tool_name: tool_name.clone(),
+                reason: reason.clone(),
+            },
+            AuditEvent::Tier2Recruited {
+                workspace,
+                hold_id,
+                reviewer_target,
+                reviewer_provider,
+                note,
+            } => Self::Tier2Recruited {
+                subject: format!("{workspace:X}"),
+                hold_id: format!("{hold_id:X}"),
+                reviewer_target: reviewer_target.clone(),
+                reviewer_provider: reviewer_provider.clone(),
+                note: note.clone(),
+            },
+            AuditEvent::Tier2RecruitmentFailed {
+                workspace,
+                hold_id,
+                reason,
+            } => Self::Tier2RecruitmentFailed {
+                subject: format!("{workspace:X}"),
+                hold_id: format!("{hold_id:X}"),
                 reason: reason.clone(),
             },
         }

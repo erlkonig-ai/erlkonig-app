@@ -22,20 +22,21 @@ pub const INPUT_LIMIT: usize = 1024 * 1024;
 
 pub const USAGE: &str = "\
 erlkonig workspaces list --url http://127.0.0.1:PORT/ [--data-dir ABSOLUTE_PATH] [--output json]
-erlkonig tools list --url http://127.0.0.1:PORT/ [--data-dir ABSOLUTE_PATH] [--output json]
-erlkonig call TOOL --url http://127.0.0.1:PORT/ [--data-dir ABSOLUTE_PATH] [--workspace LABEL_OR_ID]
+erlkonig tools list --url http://127.0.0.1:PORT/ [--data-dir ABSOLUTE_PATH | --credential-file ABSOLUTE_PATH] [--output json]
+erlkonig call TOOL --url http://127.0.0.1:PORT/ [--data-dir ABSOLUTE_PATH | --credential-file ABSOLUTE_PATH] [--workspace LABEL_OR_ID]
     [--json JSON | --json -] [--output json]";
 
 pub const HELP: &str = "\
 Erlkonig — explicit client for an already-running owner
 
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--data-dir ABSOLUTE_PATH] [--output json]
-  erlkonig tools list --url http://127.0.0.1:PORT/ [--data-dir ABSOLUTE_PATH] [--output json]
-  erlkonig call TOOL --url http://127.0.0.1:PORT/ [--data-dir ABSOLUTE_PATH] [--workspace LABEL_OR_ID]
+  erlkonig tools list --url http://127.0.0.1:PORT/ [--data-dir ABSOLUTE_PATH | --credential-file ABSOLUTE_PATH] [--output json]
+  erlkonig call TOOL --url http://127.0.0.1:PORT/ [--data-dir ABSOLUTE_PATH | --credential-file ABSOLUTE_PATH] [--workspace LABEL_OR_ID]
       [--json JSON | --json -] [--output json]
 
-Client commands accept --data-dir (the same app directory as the owner) and require an
-already-running owner and its explicit loopback URL.
+Client commands accept --data-dir (the same app directory as the owner) or
+--credential-file (one explicit private bearer token file, such as a scoped
+immune review credential) and require an already-running owner and its explicit loopback URL.
 --json - reads one JSON object from stdin. Default arguments are {}.
 --workspace resolves one current label or revision; selection lasts one call.
 Without --workspace, an explicit JSON workspace argument is passed unchanged.
@@ -53,6 +54,7 @@ pub enum ClientCommand {
 pub struct ClientArgs {
     pub command: ClientCommand,
     pub data_dir: Option<PathBuf>,
+    pub credential_file: Option<PathBuf>,
     pub url: Option<String>,
     pub workspace: Option<String>,
     pub json: Option<String>,
@@ -70,7 +72,7 @@ pub fn is_client_command(args: &[OsString]) -> bool {
         };
         if matches!(
             word,
-            "--data-dir" | "--url" | "--workspace" | "--json" | "--output"
+            "--data-dir" | "--credential-file" | "--url" | "--workspace" | "--json" | "--output"
         ) {
             if iter.next().is_none() {
                 return false;
@@ -98,6 +100,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ClientArgs> {
             return Ok(ClientArgs {
                 command: ClientCommand::Help,
                 data_dir: None,
+                credential_file: None,
                 url: None,
                 workspace: None,
                 json: None,
@@ -107,7 +110,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ClientArgs> {
         if word.starts_with('-') {
             if !matches!(
                 word,
-                "--data-dir" | "--url" | "--workspace" | "--json" | "--output"
+                "--data-dir"
+                    | "--credential-file"
+                    | "--url"
+                    | "--workspace"
+                    | "--json"
+                    | "--output"
             ) {
                 bail!("unknown option; use --help");
             }
@@ -131,6 +139,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ClientArgs> {
         _ => bail!("unknown command; use --help"),
     };
     let data_dir = options.remove("--data-dir").map(PathBuf::from);
+    let credential_file = options.remove("--credential-file").map(PathBuf::from);
+    if data_dir.is_some() && credential_file.is_some() {
+        bail!("--data-dir and --credential-file cannot be combined");
+    }
+    if let Some(path) = &credential_file {
+        if !path.is_absolute() {
+            bail!("--credential-file must be an absolute path");
+        }
+        if matches!(command, ClientCommand::Workspaces) {
+            bail!("--credential-file applies only to tools list and call");
+        }
+    }
     let mut text = |name| -> Result<Option<String>> {
         options
             .remove(name)
@@ -155,6 +175,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ClientArgs> {
     Ok(ClientArgs {
         command,
         data_dir,
+        credential_file,
         url,
         workspace,
         json,
@@ -180,26 +201,33 @@ pub fn run_parsed(args: &ClientArgs) -> Result<bool> {
         println!("{HELP}");
         return Ok(true);
     }
-    let dir = args
-        .data_dir
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(paths::default_data_dir)?;
-    if !dir.is_absolute() {
-        bail!("--data-dir must be an absolute path");
-    }
     let url = args
         .url
         .as_deref()
         .context("client commands require --url with the running owner's exact loopback URL")?;
-    // A client layout is only the credential location. It resolves no node,
-    // opens no pile/key, and creates neither files nor a default owner.
-    let layout = Layout::new(dir);
+    let credential_path = if let Some(path) = &args.credential_file {
+        if !path.is_absolute() {
+            bail!("--credential-file must be an absolute path");
+        }
+        path.clone()
+    } else {
+        let dir = args
+            .data_dir
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(paths::default_data_dir)?;
+        if !dir.is_absolute() {
+            bail!("--data-dir must be an absolute path");
+        }
+        // A client layout is only the credential location. It resolves no node,
+        // opens no pile/key, and creates neither files nor a default owner.
+        Layout::new(dir).dir.join("mcp.token")
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let mut client = Client::connect(&layout, url).await?;
+        let mut client = Client::connect_with_credential_file(&credential_path, url).await?;
         let mut stdout = std::io::stdout().lock();
         let result = execute_with_io(&mut client, args, std::io::stdin(), &mut stdout).await;
         client.close().await;
@@ -511,15 +539,41 @@ mod tests {
             ClientArgs {
                 command: ClientCommand::Call("knowledge_list".into()),
                 data_dir: Some(PathBuf::from("/tmp/app")),
+                credential_file: None,
                 url: Some("http://127.0.0.1:9/".into()),
                 workspace: Some("My work".into()),
                 json: Some("-".into()),
                 output_json: true,
             }
         );
+        let parsed_cred = parse(os(&[
+            "call",
+            "immune_status",
+            "--credential-file",
+            "/tmp/app/hosted-mcp/immune-review-01.mcp-token",
+            "--url",
+            "http://127.0.0.1:9/",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed_cred.credential_file,
+            Some(PathBuf::from("/tmp/app/hosted-mcp/immune-review-01.mcp-token"))
+        );
+        assert!(parse(os(&[
+            "tools",
+            "list",
+            "--credential-file",
+            "/tmp/app/hosted-mcp/immune-review-01.mcp-token",
+            "--url",
+            "http://127.0.0.1:9/",
+        ]))
+        .is_ok());
         for bad in [
             vec!["tools", "list", "--workspace", "x"],
             vec!["workspaces", "list", "--json", "{}"],
+            vec!["workspaces", "list", "--credential-file", "/tmp/tok"],
+            vec!["tools", "list", "--credential-file", "relative.tok"],
+            vec!["tools", "list", "--data-dir", "/tmp/app", "--credential-file", "/tmp/tok"],
             vec!["call", "knowledge_list", "--json", "{}", "--json", "{}"],
             vec!["tools", "list", "--output", "yaml"],
             vec!["tools", "list", "--unknown", "x"],

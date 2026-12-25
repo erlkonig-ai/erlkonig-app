@@ -28,13 +28,14 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
        [--wemm-poll SECS] [--wemm-max-bound N] [--wemm-copy-min-free BYTES]
        [--wemm-voice-yield-quiet SECS]]
       [--tier1-watcher-socket ABSOLUTE_PATH]
+      [--immune-tier2-config ABSOLUTE_JSON_PATH]
       [--discord-live-config ABSOLUTE_JSON_PATH]
       [--periodic-tools-config ABSOLUTE_JSON_PATH]
       [--rust-kits-dir ABSOLUTE_PATH]
       [--rustc-analyzer ABSOLUTE_PATH [--rustc-sysroot ABSOLUTE_PATH]]
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--output json]
-  erlkonig tools list --url http://127.0.0.1:PORT/ [--output json]
-  erlkonig call TOOL --url http://127.0.0.1:PORT/ [--workspace LABEL_OR_ID]
+  erlkonig tools list --url http://127.0.0.1:PORT/ [--credential-file ABSOLUTE_PATH] [--output json]
+  erlkonig call TOOL --url http://127.0.0.1:PORT/ [--credential-file ABSOLUTE_PATH] [--workspace LABEL_OR_ID]
       [--json JSON | --json -] [--output json]
 
 Owner and Faculty client commands accept --data-dir (the same app directory as the owner).
@@ -66,6 +67,7 @@ pub struct Args {
     pub zooids: Option<Zooids>,
     pub wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
     pub tier1_watcher_socket: Option<PathBuf>,
+    pub immune_tier2_config: Option<PathBuf>,
     pub discord_live_config: Option<PathBuf>,
     pub periodic_tools_config: Option<PathBuf>,
     pub rust_kits_dir: Option<PathBuf>,
@@ -87,6 +89,7 @@ fn bare(command: Command) -> Args {
         zooids: None,
         wemm: None,
         tier1_watcher_socket: None,
+        immune_tier2_config: None,
         discord_live_config: None,
         periodic_tools_config: None,
         rust_kits_dir: None,
@@ -102,7 +105,7 @@ fn has_client_version_flag(raw: &[OsString]) -> bool {
         };
         if matches!(
             word,
-            "--data-dir" | "--url" | "--workspace" | "--json" | "--output"
+            "--data-dir" | "--credential-file" | "--url" | "--workspace" | "--json" | "--output"
         ) {
             let _ = iter.next();
             continue;
@@ -171,6 +174,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                     | "--wemm-copy-min-free"
                     | "--wemm-voice-yield-quiet"
                     | "--tier1-watcher-socket"
+                    | "--immune-tier2-config"
                     | "--discord-live-config"
                     | "--periodic-tools-config"
                     | "--rust-kits-dir"
@@ -300,6 +304,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
             bail!("--tier1-watcher-socket must be an absolute path");
         }
     }
+    let immune_tier2_config = options.remove("--immune-tier2-config").map(PathBuf::from);
+    if let Some(path) = &immune_tier2_config {
+        if !path.is_absolute() {
+            bail!("--immune-tier2-config must be an absolute path");
+        }
+    }
     let discord_live_config = options.remove("--discord-live-config").map(PathBuf::from);
     if let Some(path) = &discord_live_config {
         if !path.is_absolute() {
@@ -347,6 +357,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         zooids,
         wemm,
         tier1_watcher_socket,
+        immune_tier2_config,
         discord_live_config,
         periodic_tools_config,
         rust_kits_dir,
@@ -392,6 +403,7 @@ mod tests {
             Command::Client(ClientArgs {
                 command: ClientCommand::Call("knowledge_list".into()),
                 data_dir: None,
+                credential_file: None,
                 url: None,
                 workspace: Some("My work".into()),
                 json: Some("-".into()),
@@ -475,14 +487,22 @@ mod tests {
         assert!(args(&["serve", "--wemm-copy-weights", "1"]).is_err());
         assert!(args(&["tools", "list", "--wemm-models", "root/profile"]).is_err());
 
-        let parsed =
-            args(&["serve", "--tier1-watcher-socket", "/run/user/1000/tier1.sock"]).unwrap();
         assert_eq!(
-            parsed.tier1_watcher_socket,
+            args(&["serve", "--tier1-watcher-socket", "/run/user/1000/tier1.sock"])
+                .unwrap()
+                .tier1_watcher_socket,
             Some(PathBuf::from("/run/user/1000/tier1.sock"))
         );
         assert!(args(&["serve", "--tier1-watcher-socket", "relative.sock"]).is_err());
         assert!(args(&["tools", "list", "--tier1-watcher-socket", "/run/tier1.sock"]).is_err());
+        assert_eq!(
+            args(&["serve", "--immune-tier2-config", "/etc/erlkonig/immune-tier2.json"])
+                .unwrap()
+                .immune_tier2_config,
+            Some(PathBuf::from("/etc/erlkonig/immune-tier2.json"))
+        );
+        assert!(args(&["serve", "--immune-tier2-config", "relative.json"]).is_err());
+        assert!(args(&["tools", "list", "--immune-tier2-config", "/etc/tier2.json"]).is_err());
         assert_eq!(
             args(&["serve", "--discord-live-config", "/etc/erlkonig/discord-live.json"])
                 .unwrap()

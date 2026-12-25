@@ -403,6 +403,7 @@ fn events_guest_add_show_note_cancel_resolve_match_hosted_byte_for_byte() {
         tzid: None,
         recurrence_id: None,
         last_modified: None,
+        tags: BTreeSet::new(),
     };
     let mut d2 = d1.clone();
     d2.summary = "Dentist v2".into();
@@ -475,6 +476,7 @@ fn events_guest_partial_cover_readonly_and_invalid_arguments() {
         tzid: None,
         recurrence_id: None,
         last_modified: None,
+        tags: BTreeSet::new(),
     })
     .unwrap();
     let hidden_id = format!("{:x}", hidden_frag.root().unwrap());

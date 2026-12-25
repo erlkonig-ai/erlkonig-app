@@ -14,11 +14,13 @@ use signal_hook::{
 };
 use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     layout: &Layout,
     zooids: Option<crate::command::Zooids>,
     wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
     tier1_watcher_socket: Option<PathBuf>,
+    immune_tier2_config: Option<PathBuf>,
     discord_live_config: Option<PathBuf>,
     periodic_tools_config: Option<PathBuf>,
     rust_kits_dir: Option<PathBuf>,
@@ -39,6 +41,10 @@ pub fn run(
     if let Some(path) = periodic_tools_config {
         let cfg = erlkonig_core::runtime::PeriodicToolsConfig::from_json_file(&path)?;
         control = control.with_periodic_tools(cfg);
+    }
+    if let Some(path) = immune_tier2_config {
+        let cfg = erlkonig_core::runtime::ImmuneTier2Config::from_json_file(&path)?;
+        control = control.with_immune_tier2(cfg);
     }
     if let Some(socket_path) = tier1_watcher_socket {
         #[cfg(not(unix))]

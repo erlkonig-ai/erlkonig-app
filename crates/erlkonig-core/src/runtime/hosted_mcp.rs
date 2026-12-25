@@ -49,7 +49,17 @@ struct GrantRecord {
     run: Id,
     name: String,
     persona: Id,
+    provider: Option<String>,
     workspace: Arc<Workspace>,
+    token_hash: blake3::Hash,
+    credential_path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct ImmuneReviewRecord {
+    hold_id: Id,
+    forbidden_subject: Id,
+    reviewer_label: String,
     token_hash: blake3::Hash,
     credential_path: PathBuf,
 }
@@ -58,8 +68,10 @@ struct GrantRecord {
 struct GrantState {
     placement_incomplete: bool,
     by_grant: HashMap<Id, GrantRecord>,
+    by_review_grant: HashMap<Id, ImmuneReviewRecord>,
     by_token: HashMap<blake3::Hash, Id>,
     grants_by_run: HashMap<Id, Vec<Id>>,
+    review_grants_by_hold: HashMap<Id, Vec<Id>>,
 }
 
 /// Ephemeral per-run hosted MCP grant registry shared between placement and HTTP.
@@ -106,6 +118,12 @@ impl HostedMcpAuthority {
             .join(format!("{name}-{run:x}-{server}.mcp-token"))
     }
 
+    pub(super) fn immune_review_credential_path(&self, hold_id: Id) -> PathBuf {
+        self.credential_dir
+            .join(format!("immune-review-{hold_id:x}.mcp-token"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn provision_grant(
         &self,
         name: &str,
@@ -113,6 +131,7 @@ impl HostedMcpAuthority {
         run: Id,
         grant: Id,
         access: Access,
+        provider: Option<String>,
         path: PathBuf,
         workspace: Workspace,
     ) -> Result<PathBuf> {
@@ -140,6 +159,7 @@ impl HostedMcpAuthority {
                 run,
                 name: name.to_owned(),
                 persona,
+                provider,
                 workspace: Arc::new(workspace),
                 token_hash,
                 credential_path: path.clone(),
@@ -175,6 +195,7 @@ impl HostedMcpAuthority {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn provision_scoped(
         &self,
         name: &str,
@@ -183,8 +204,29 @@ impl HostedMcpAuthority {
         workspace: Workspace,
         access: Access,
     ) -> Result<PathBuf> {
+        self.provision_scoped_with_provider(name, persona, run, None, workspace, access)
+    }
+
+    pub(super) fn provision_scoped_with_provider(
+        &self,
+        name: &str,
+        persona: Id,
+        run: Id,
+        provider: Option<&str>,
+        workspace: Workspace,
+        access: Access,
+    ) -> Result<PathBuf> {
         let path = self.credential_path(name, run);
-        self.provision_grant(name, persona, run, run, access, path, workspace)
+        self.provision_grant(
+            name,
+            persona,
+            run,
+            run,
+            access,
+            provider.map(str::to_owned),
+            path,
+            workspace,
+        )
     }
 
     /// Issue an additional named workspace-scoped bearer credential for the same
@@ -213,6 +255,7 @@ impl HostedMcpAuthority {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn provision_server_scoped(
         &self,
         name: &str,
@@ -222,11 +265,132 @@ impl HostedMcpAuthority {
         workspace: Workspace,
         access: Access,
     ) -> Result<(Id, PathBuf)> {
+        self.provision_server_scoped_with_provider(
+            name, persona, run, None, server, workspace, access,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn provision_server_scoped_with_provider(
+        &self,
+        name: &str,
+        persona: Id,
+        run: Id,
+        provider: Option<&str>,
+        server: &str,
+        workspace: Workspace,
+        access: Access,
+    ) -> Result<(Id, PathBuf)> {
         faculties::spawn::validate_mcp_server_name(server)?;
         let grant = *triblespace::core::id::genid();
         let path = self.server_credential_path(name, run, server);
-        let path = self.provision_grant(name, persona, run, grant, access, path, workspace)?;
+        let path = self.provision_grant(
+            name,
+            persona,
+            run,
+            grant,
+            access,
+            provider.map(str::to_owned),
+            path,
+            workspace,
+        )?;
         Ok((grant, path))
+    }
+
+    /// Issue a fresh ephemeral single-hold Tier-2 immune review bearer token
+    /// (`immune-review-<hold_id:x>.mcp-token`, mode 0600) exposing ONLY
+    /// `immune_status` (scoped to `hold_id`) and `immune_decide` (pinned to
+    /// `hold_id`). Never grants workspace, `ConfigMcp`, or `immune_lift_quarantine`
+    /// access.
+    pub(super) fn provision_immune_review(
+        &self,
+        hold_id: Id,
+        forbidden_subject: Id,
+        reviewer_label: &str,
+    ) -> Result<(Id, PathBuf)> {
+        ensure_private_dir(&self.credential_dir).with_context(|| {
+            format!(
+                "create hosted MCP credential directory {}",
+                self.credential_dir.display()
+            )
+        })?;
+        let grant = *triblespace::core::id::genid();
+        let path = self.immune_review_credential_path(hold_id);
+        let mut raw = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(&mut *raw).context("generate immune review bearer credential")?;
+        let token = Zeroizing::new(hex::encode(&*raw));
+        let token_hash = blake3::hash(token.as_bytes());
+        write_atomic(&path, token.as_bytes())
+            .with_context(|| format!("write immune review credential {}", path.display()))?;
+        let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        state.by_token.insert(token_hash, grant);
+        state.by_review_grant.insert(
+            grant,
+            ImmuneReviewRecord {
+                hold_id,
+                forbidden_subject,
+                reviewer_label: reviewer_label.to_owned(),
+                token_hash,
+                credential_path: path.clone(),
+            },
+        );
+        state
+            .review_grants_by_hold
+            .entry(hold_id)
+            .or_default()
+            .push(grant);
+        Ok((grant, path))
+    }
+
+    /// Immediately withdraw one single-hold immune review grant and unlink its
+    /// credential file without touching the paused subject's gate state.
+    pub(super) fn revoke_immune_review_grant(&self, grant: Id) {
+        let removed = {
+            let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+            let record = state.by_review_grant.remove(&grant);
+            if let Some(record) = &record {
+                state.by_token.remove(&record.token_hash);
+                if let Some(list) = state.review_grants_by_hold.get_mut(&record.hold_id) {
+                    list.retain(|id| *id != grant);
+                    if list.is_empty() {
+                        state.review_grants_by_hold.remove(&record.hold_id);
+                    }
+                }
+            }
+            record
+        };
+        if let Some(record) = removed {
+            if let Some(changes) = &self.tool_list_changes {
+                changes.revoke_scoped(grant);
+            }
+            let _ = fs::remove_file(record.credential_path);
+        }
+    }
+
+    /// Immediately withdraw every single-hold immune review grant bound to
+    /// `hold_id` and unlink their credential files (idempotent).
+    pub(super) fn revoke_immune_review_for_hold(&self, hold_id: Id) {
+        let removed: Vec<(Id, PathBuf)> = {
+            let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+            let grant_ids = state
+                .review_grants_by_hold
+                .remove(&hold_id)
+                .unwrap_or_default();
+            let mut out = Vec::with_capacity(grant_ids.len());
+            for grant in grant_ids {
+                if let Some(record) = state.by_review_grant.remove(&grant) {
+                    state.by_token.remove(&record.token_hash);
+                    out.push((grant, record.credential_path));
+                }
+            }
+            out
+        };
+        for (grant, path) in removed {
+            if let Some(changes) = &self.tool_list_changes {
+                changes.revoke_scoped(grant);
+            }
+            let _ = fs::remove_file(path);
+        }
     }
 
     fn clear_grant_side_effects(&self, grant: Id, credential_path: &Path) {
@@ -289,25 +453,31 @@ impl HostedMcpAuthority {
 
     /// Withdraw every active hosted grant and remove its credential file.
     pub(super) fn revoke_all(&self) {
-        let (grants, paths): (Vec<Id>, Vec<PathBuf>) = {
+        let (mut grants, mut paths): (Vec<Id>, Vec<PathBuf>) = {
             let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
             state.by_token.clear();
             state.grants_by_run.clear();
-            state
+            state.review_grants_by_hold.clear();
+            let (mut grants, mut paths): (Vec<Id>, Vec<PathBuf>) = state
                 .by_grant
                 .drain()
                 .map(|(grant, record)| (grant, record.credential_path))
-                .unzip()
+                .unzip();
+            for (grant, record) in state.by_review_grant.drain() {
+                grants.push(grant);
+                paths.push(record.credential_path);
+            }
+            (grants, paths)
         };
         if let Some(gate) = &self.tool_gate {
             gate.close();
         }
         if let Some(changes) = &self.tool_list_changes {
-            for grant in grants {
+            for grant in grants.drain(..) {
                 changes.revoke_scoped(grant);
             }
         }
-        for path in paths {
+        for path in paths.drain(..) {
             let _ = fs::remove_file(path);
         }
     }
@@ -352,6 +522,25 @@ impl HostedMcpAuthority {
             .by_grant
             .get(&grant)
             .map(|record| (record.name.clone(), record.persona))
+    }
+
+    pub(super) fn provider_for(&self, grant: Id) -> Option<String> {
+        let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .by_grant
+            .get(&grant)
+            .and_then(|record| record.provider.clone())
+    }
+
+    pub(super) fn immune_review_for(&self, grant: Id) -> Option<(Id, Id, String)> {
+        let state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
+        state.by_review_grant.get(&grant).map(|record| {
+            (
+                record.hold_id,
+                record.forbidden_subject,
+                record.reviewer_label.clone(),
+            )
+        })
     }
 
     pub(super) fn workspace_for(&self, grant: Id) -> Option<Arc<Workspace>> {
@@ -748,6 +937,7 @@ impl HostedDispatch {
 fn is_reserved_hosted_tool(name: &str) -> bool {
     name == "list_workspaces"
         || name.starts_with("config_")
+        || name.starts_with("immune_")
         || name == "secrets_enter_local"
         || name == "secrets_fulfil_request_local"
         || name == "secrets_import_1password_local"
@@ -761,10 +951,17 @@ impl ScopedFaculty for HostedDispatch {
     }
 
     fn check(&self, grant: Id) -> std::result::Result<(), ScopedGrantError> {
+        if self.authority.immune_review_for(grant).is_some() {
+            let _ = self.verify_signer()?;
+            return Ok(());
+        }
         self.verify_grant(grant).map(|_| ())
     }
 
     fn notification_scope(&self, grant: Id) -> Option<Id> {
+        if self.authority.immune_review_for(grant).is_some() {
+            return None;
+        }
         self.authority.workspace_for(grant).map(|ws| ws.id)
     }
 
@@ -772,6 +969,12 @@ impl ScopedFaculty for HostedDispatch {
         &self,
         grant: Id,
     ) -> std::result::Result<Option<Box<dyn Fn(&str) -> bool + '_>>, ScopedGrantError> {
+        if self.authority.immune_review_for(grant).is_some() {
+            let _ = self.verify_signer()?;
+            return Ok(Some(Box::new(|name: &str| {
+                matches!(name, "immune_status" | "immune_decide")
+            })));
+        }
         let (workspace, _, access) = self.verify_grant(grant)?;
         Ok(Some(Box::new(move |name: &str| {
             allows_tool(access.writable, access.delegate, name)
@@ -780,6 +983,13 @@ impl ScopedFaculty for HostedDispatch {
     }
 
     fn dynamic_tools(&self, grant: Id) -> Result<Vec<mcp::DynamicTool>> {
+        if self.authority.immune_review_for(grant).is_some() {
+            let _ = self.verify_signer()?;
+            if self.tool_gate.is_none() {
+                return Ok(Vec::new());
+            }
+            return Ok(crate::immune_mcp::scoped_review_tools());
+        }
         let Some(_) = &self.loaded_faculty else {
             return Ok(Vec::new());
         };
@@ -820,6 +1030,9 @@ impl ScopedFaculty for HostedDispatch {
         name: &str,
         arguments: Bytes,
     ) -> Result<Option<mcp::HostInput<'_>>> {
+        if self.authority.immune_review_for(grant).is_some() {
+            return Ok(None);
+        }
         Self::reject_workspace_override(&arguments)?;
         if name != "habit_add" {
             return Ok(None);
@@ -864,13 +1077,24 @@ impl ScopedFaculty for HostedDispatch {
         name: &str,
         arguments: Bytes,
     ) -> Result<Option<mcp::PendingWork<'_>>> {
+        if self.authority.immune_review_for(grant).is_some() {
+            return Ok(None);
+        }
         let Some(gate) = &self.tool_gate else {
             return Ok(None);
         };
         let (workspace, signer, _) = self.verify_grant(grant)?;
         let arguments = self.prepare_hosted_arguments(grant, &workspace, signer, name, arguments)?;
         let label = self.subject_label(grant, &workspace);
-        let Some(pause) = gate.prepare_boundary(grant, &label, name, arguments.as_ref())? else {
+        let provider = self.authority.provider_for(grant);
+        let Some(pause) = gate.prepare_boundary_for_provider(
+            grant,
+            &label,
+            provider.as_deref(),
+            name,
+            arguments.as_ref(),
+        )?
+        else {
             return Ok(None);
         };
         let tool_name = name.to_owned();
@@ -881,6 +1105,20 @@ impl ScopedFaculty for HostedDispatch {
     }
 
     fn call(&self, grant: Id, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
+        if let Some((hold_id, _forbidden_subject, _reviewer_label)) =
+            self.authority.immune_review_for(grant)
+        {
+            let _ = self.verify_signer()?;
+            let gate = self
+                .tool_gate
+                .as_ref()
+                .context("immune boundary gate is not configured on this node")?;
+            let decided = crate::immune_mcp::call_scoped_review(gate, hold_id, name, arguments, out)?;
+            if decided {
+                self.authority.revoke_immune_review_grant(grant);
+            }
+            return Ok(());
+        }
         let (workspace, signer, access) = self.verify_grant(grant)?;
         let arguments =
             self.prepare_hosted_arguments(grant, &workspace, signer.clone(), name, arguments)?;
