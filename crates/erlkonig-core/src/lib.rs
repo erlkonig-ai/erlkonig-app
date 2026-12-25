@@ -7,6 +7,7 @@
 pub const HOST_TARGET: &str = env!("ERLKONIG_HOST_TARGET");
 
 mod active_work;
+pub mod code_analyze;
 pub mod config;
 pub mod config_projection;
 mod config_mcp;

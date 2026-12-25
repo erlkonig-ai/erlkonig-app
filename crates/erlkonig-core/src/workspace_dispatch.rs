@@ -70,6 +70,7 @@ pub struct WorkspaceDispatch {
     tool_gate: Option<ToolBoundaryGate>,
     loaded_faculty: Option<Arc<dyn LoadedFacultyRuntime>>,
     rust_dep_kits: Arc<std::sync::RwLock<BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
+    rustc_analyzer: Arc<std::sync::RwLock<Option<crate::code_analyze::RustcAnalyzerConfig>>>,
     tool_list_changes: Option<faculties::mcp::notifications::ToolListChanges>,
 }
 
@@ -193,6 +194,12 @@ impl WorkspaceDispatch {
             &faculty_mcp::FACULTY_PUBLISH_RUST_KIT,
             faculty_mcp::FACULTY_PUBLISH_RUST_KIT.input_schema,
         )?;
+        register_tool(
+            &mut tools,
+            &mut schemas,
+            &crate::code_analyze::CODE_ANALYZE_RUST,
+            crate::code_analyze::CODE_ANALYZE_RUST.input_schema,
+        )?;
         Ok(Self {
             node,
             backing,
@@ -206,17 +213,28 @@ impl WorkspaceDispatch {
             tool_gate: None,
             loaded_faculty: None,
             rust_dep_kits: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            rustc_analyzer: Arc::new(std::sync::RwLock::new(None)),
             tool_list_changes: None,
         })
     }
 
     /// Attach host-registered Rust dependency kits available by name to
-    /// `faculty_compile_publish(language: "rust", kit: ...)`.
+    /// `faculty_compile_publish(language: "rust", kit: ...)` and `code_analyze_rust`.
     pub fn with_rust_dep_kits(
         mut self,
         kits: Arc<std::sync::RwLock<BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
     ) -> Self {
         self.rust_dep_kits = kits;
+        self
+    }
+
+    /// Attach the host-configured `rustc-v1` compiler analyzer available to
+    /// `code_analyze_rust`.
+    pub fn with_rustc_analyzer(
+        mut self,
+        analyzer: Arc<std::sync::RwLock<Option<crate::code_analyze::RustcAnalyzerConfig>>>,
+    ) -> Self {
+        self.rustc_analyzer = analyzer;
         self
     }
 
@@ -476,6 +494,7 @@ impl Faculty for WorkspaceDispatch {
                     || name == FULFIL_REQUEST_LOCAL.name
                     || name == IMPORT_LOCAL.name
                     || faculty_mcp::is_reserved_faculty_tool(&name)
+                    || crate::code_analyze::is_reserved_code_tool(&name)
                 {
                     bail!(
                         "loaded workspace faculty tool {name:?} collides with reserved host tool"
@@ -661,7 +680,39 @@ impl Faculty for WorkspaceDispatch {
         let is_reserved_host_tool = name == ENTER_LOCAL.name
             || name == FULFIL_REQUEST_LOCAL.name
             || name == IMPORT_LOCAL.name
-            || faculty_mcp::is_reserved_faculty_tool(name);
+            || faculty_mcp::is_reserved_faculty_tool(name)
+            || crate::code_analyze::is_reserved_code_tool(name);
+        if crate::code_analyze::is_reserved_code_tool(name) {
+            let workspace_storage = {
+                let owner = self.workspace_owner(&workspace)?;
+                owner.storage.clone()
+            };
+            let trusted = (self.config)()
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "node configuration is unavailable; native data recovery is required"
+                    )
+                })?
+                .trusted_faculty_collections()?;
+            let rust_kits_snapshot = self
+                .rust_dep_kits
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let analyzer_snapshot = self
+                .rustc_analyzer
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            return crate::code_analyze::call_code_analyze_rust(
+                selected.arguments,
+                &workspace_storage,
+                &trusted,
+                &rust_kits_snapshot,
+                analyzer_snapshot.as_ref(),
+                out,
+            );
+        }
         if faculty_mcp::is_reserved_faculty_tool(name) {
             let workspace_storage = {
                 let owner = self.workspace_owner(&workspace)?;
@@ -683,6 +734,7 @@ impl Faculty for WorkspaceDispatch {
                 faculty_mcp::FACULTY_COMPILE_PUBLISH.name,
                 faculty_mcp::FACULTY_SELECT.name,
                 faculty_mcp::FACULTY_PUBLISH_RUST_KIT.name,
+                crate::code_analyze::CODE_ANALYZE_RUST.name,
             ]);
             let rust_kits_snapshot = self
                 .rust_dep_kits

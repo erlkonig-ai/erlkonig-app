@@ -89,6 +89,7 @@ fn run() -> Result<bool> {
                 args.tier1_watcher_socket,
                 args.discord_live_config,
                 args.rust_kits_dir,
+                args.rustc_analyzer,
             )?;
             Ok(true)
         }

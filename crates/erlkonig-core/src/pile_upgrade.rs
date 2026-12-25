@@ -66,6 +66,7 @@ pub struct StartupControl {
     discord_live: Option<crate::runtime::DiscordLiveConfig>,
     cutover_manifest: Option<std::path::PathBuf>,
     rust_kits_dir: Option<std::path::PathBuf>,
+    rustc_analyzer: Option<crate::code_analyze::RustcAnalyzerConfig>,
 }
 
 impl StartupControl {
@@ -90,6 +91,7 @@ impl StartupControl {
             discord_live: None,
             cutover_manifest: None,
             rust_kits_dir: None,
+            rustc_analyzer: None,
         }
     }
 
@@ -169,6 +171,20 @@ impl StartupControl {
 
     pub(crate) fn rust_kits_dir(&self) -> Option<std::path::PathBuf> {
         self.rust_kits_dir.clone()
+    }
+
+    /// Host-owned `rustc-v1` compiler analyzer (e.g. `graph-rustc-xrate`) and
+    /// optional pinned sysroot available to `code_analyze_rust`.
+    pub fn with_rustc_analyzer(
+        mut self,
+        config: crate::code_analyze::RustcAnalyzerConfig,
+    ) -> Self {
+        self.rustc_analyzer = Some(config);
+        self
+    }
+
+    pub(crate) fn rustc_analyzer(&self) -> Option<crate::code_analyze::RustcAnalyzerConfig> {
+        self.rustc_analyzer.clone()
     }
 
     /// Opt in after a trusted local launcher has authorized an exact run and

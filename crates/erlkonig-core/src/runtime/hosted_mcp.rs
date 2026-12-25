@@ -752,6 +752,7 @@ fn is_reserved_hosted_tool(name: &str) -> bool {
         || name == "secrets_fulfil_request_local"
         || name == "secrets_import_1password_local"
         || faculty_mcp::is_reserved_faculty_tool(name)
+        || crate::code_analyze::is_reserved_code_tool(name)
 }
 
 impl ScopedFaculty for HostedDispatch {

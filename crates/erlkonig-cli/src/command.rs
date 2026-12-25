@@ -27,6 +27,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
       [--tier1-watcher-socket ABSOLUTE_PATH]
       [--discord-live-config ABSOLUTE_JSON_PATH]
       [--rust-kits-dir ABSOLUTE_PATH]
+      [--rustc-analyzer ABSOLUTE_PATH [--rustc-sysroot ABSOLUTE_PATH]]
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig tools list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig call TOOL --url http://127.0.0.1:PORT/ [--workspace LABEL_OR_ID]
@@ -63,6 +64,7 @@ pub struct Args {
     pub tier1_watcher_socket: Option<PathBuf>,
     pub discord_live_config: Option<PathBuf>,
     pub rust_kits_dir: Option<PathBuf>,
+    pub rustc_analyzer: Option<erlkonig_core::code_analyze::RustcAnalyzerConfig>,
 }
 
 pub struct Zooids {
@@ -82,6 +84,7 @@ fn bare(command: Command) -> Args {
         tier1_watcher_socket: None,
         discord_live_config: None,
         rust_kits_dir: None,
+        rustc_analyzer: None,
     }
 }
 
@@ -164,6 +167,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                     | "--tier1-watcher-socket"
                     | "--discord-live-config"
                     | "--rust-kits-dir"
+                    | "--rustc-analyzer"
+                    | "--rustc-sysroot"
             ) {
                 bail!("unknown option; use --help");
             }
@@ -300,6 +305,26 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
             bail!("--rust-kits-dir must be an absolute path");
         }
     }
+    let rustc_analyzer = match (
+        options.remove("--rustc-analyzer").map(PathBuf::from),
+        options.remove("--rustc-sysroot").map(PathBuf::from),
+    ) {
+        (None, None) => None,
+        (None, Some(_)) => bail!("--rustc-sysroot requires --rustc-analyzer"),
+        (Some(driver), sysroot) => {
+            if !driver.is_absolute() {
+                bail!("--rustc-analyzer must be an absolute path");
+            }
+            if let Some(sr) = &sysroot
+                && !sr.is_absolute()
+            {
+                bail!("--rustc-sysroot must be an absolute path");
+            }
+            Some(erlkonig_core::code_analyze::RustcAnalyzerConfig::new(
+                driver, sysroot,
+            ))
+        }
+    };
     if url.is_some() || output_json {
         bail!("serve uses the configured endpoint and prints its actual URL");
     }
@@ -311,6 +336,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         tier1_watcher_socket,
         discord_live_config,
         rust_kits_dir,
+        rustc_analyzer,
     })
 }
 
@@ -459,5 +485,33 @@ mod tests {
         );
         assert!(args(&["serve", "--rust-kits-dir", "relative-kits"]).is_err());
         assert!(args(&["tools", "list", "--rust-kits-dir", "/opt/erlkonig/rust-kits"]).is_err());
+        let parsed_analyzer = args(&[
+            "serve",
+            "--rustc-analyzer",
+            "/opt/erlkonig/graph-rustc-xrate",
+            "--rustc-sysroot",
+            "/opt/erlkonig/sysroot-1.98.0",
+        ])
+        .unwrap()
+        .rustc_analyzer
+        .unwrap();
+        assert_eq!(
+            parsed_analyzer.driver,
+            PathBuf::from("/opt/erlkonig/graph-rustc-xrate")
+        );
+        assert_eq!(
+            parsed_analyzer.sysroot,
+            Some(PathBuf::from("/opt/erlkonig/sysroot-1.98.0"))
+        );
+        assert!(args(&["serve", "--rustc-sysroot", "/opt/sysroot"]).is_err());
+        assert!(args(&["serve", "--rustc-analyzer", "relative-bin"]).is_err());
+        assert!(args(&[
+            "serve",
+            "--rustc-analyzer",
+            "/opt/bin",
+            "--rustc-sysroot",
+            "relative-sysroot"
+        ])
+        .is_err());
     }
 }

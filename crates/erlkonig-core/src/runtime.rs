@@ -110,6 +110,7 @@ pub struct Runtime {
     local_import: crate::local_import::LocalImport,
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
     rust_dep_kits: Arc<std::sync::RwLock<std::collections::BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
+    rustc_analyzer: Arc<std::sync::RwLock<Option<crate::code_analyze::RustcAnalyzerConfig>>>,
     workers: Vec<JoinHandle<Result<()>>>,
     viewer_workers: Vec<JoinHandle<Result<()>>>,
     viewer_interests: crate::faculties_browser::ViewerInterests,
@@ -264,6 +265,13 @@ impl Runtime {
                 )?,
                 None => std::collections::BTreeMap::new(),
             },
+        };
+        let initial_rustc_analyzer = match control.rustc_analyzer() {
+            Some(cfg) => {
+                cfg.validate()?;
+                Some(cfg)
+            }
+            None => None,
         };
         ensure_private_dir(&layout.dir)?;
         let lock = lease(&layout.lock()).context(
@@ -616,6 +624,7 @@ impl Runtime {
             local_import: crate::local_import::LocalImport::default(),
             tool_gate: control.tool_gate(),
             rust_dep_kits: Arc::new(std::sync::RwLock::new(initial_rust_dep_kits)),
+            rustc_analyzer: Arc::new(std::sync::RwLock::new(initial_rustc_analyzer)),
             workers: Vec::new(),
             viewer_workers: Vec::new(),
             viewer_interests: Default::default(),
@@ -660,6 +669,7 @@ impl Runtime {
         let local_import = app.local_import.clone();
         let tool_gate = app.tool_gate.clone();
         let rust_dep_kits = app.rust_dep_kits.clone();
+        let rustc_analyzer = app.rustc_analyzer.clone();
         let mcp_url = app.status().mcp_url.context("local MCP address")?;
         let hosted_mcp_url = mcp_url.clone();
         let hosted_storage = shared_storage.clone();
@@ -698,6 +708,7 @@ impl Runtime {
                         .with_local_import(local_import)
                         .with_loaded_faculty_runtime(faculty_runtime.clone())
                         .with_rust_dep_kits(rust_dep_kits)
+                        .with_rustc_analyzer(rustc_analyzer)
                         .with_tool_list_changes(mcp_tool_changes);
                         let mut hosted = hosted_mcp::HostedDispatch::new(
                             binding,
@@ -920,6 +931,22 @@ impl Runtime {
             .unwrap_or_else(|e| e.into_inner())
             .insert(name, kit);
         Ok(digest)
+    }
+
+    /// Configure (or clear) the host-owned `rustc-v1` compiler analyzer used by
+    /// `code_analyze_rust`.
+    pub fn set_rustc_analyzer(
+        &self,
+        config: Option<crate::code_analyze::RustcAnalyzerConfig>,
+    ) -> Result<()> {
+        if let Some(cfg) = &config {
+            cfg.validate()?;
+        }
+        *self
+            .rustc_analyzer
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = config;
+        Ok(())
     }
 
     pub fn create_workspace(&self, expected: &ConfigView, label: &str) -> Result<Id> {
@@ -3029,6 +3056,7 @@ mod tests {
             local_import: crate::local_import::LocalImport::default(),
             tool_gate: None,
             rust_dep_kits: Default::default(),
+            rustc_analyzer: Default::default(),
             workers: Vec::new(), viewer_workers: Vec::new(), viewer_interests: Default::default(),
             lock: None, startup_notice: None,
         };

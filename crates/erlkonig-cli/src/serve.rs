@@ -21,11 +21,15 @@ pub fn run(
     tier1_watcher_socket: Option<PathBuf>,
     discord_live_config: Option<PathBuf>,
     rust_kits_dir: Option<PathBuf>,
+    rustc_analyzer: Option<erlkonig_core::code_analyze::RustcAnalyzerConfig>,
 ) -> Result<()> {
     erlkonig_core::logging::init_owner_tracing();
     let mut control = StartupControl::new(false);
     if let Some(dir) = rust_kits_dir {
         control = control.with_rust_kits_dir(dir);
+    }
+    if let Some(analyzer) = rustc_analyzer {
+        control = control.with_rustc_analyzer(analyzer);
     }
     if let Some(path) = discord_live_config {
         let cfg = erlkonig_core::runtime::DiscordLiveConfig::from_json_file(&path)?;
