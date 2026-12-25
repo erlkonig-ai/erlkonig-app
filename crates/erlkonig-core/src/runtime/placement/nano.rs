@@ -3,6 +3,7 @@
 use super::embedded::{ResidentModel, ResidentSessions, ResidentStop};
 use super::local_mind::{
     bind_preflight_and_reclaim, check_initial_token_price, spawn_resource_observer,
+    validate_soma_url,
 };
 use super::resource;
 use anyhow::{Context, Result, ensure};
@@ -74,6 +75,9 @@ struct Provision {
     top_k: usize,
     #[serde(default)]
     min_p: f32,
+    /// Optional Soma HTTP(S) origin for live ephemeral `/camera/stream` vision perception.
+    #[serde(default)]
+    soma_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -110,6 +114,9 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
         min_p: p.min_p,
     };
     sampling.validate()?;
+    if let Some(ref url) = p.soma_url {
+        validate_soma_url(url)?;
+    }
     let spec = Id::from_hex(&p.model_spec).context("invalid model specification ID")?;
     let root = Id::from_hex(&p.model_root).context("invalid model root")?;
     let options = ModelOptions {
@@ -179,6 +186,9 @@ impl ResidentModel for Nano {
     }
     fn folds(&self) -> bool {
         false
+    }
+    fn soma_url(&self) -> Option<&str> {
+        self.provision.soma_url.as_deref()
     }
     fn tool_presentation(&self) -> drive::tool_index::ToolPresentation {
         drive::tool_index::ToolPresentation::Full
@@ -584,5 +594,24 @@ mod tests {
         let late = owner.acquire(&stop, spawn_mock, serve_mock).unwrap_err();
         assert_eq!(late.to_string(), "bind failed");
         assert_eq!(owner.finish().unwrap_err().to_string(), "bind failed");
+    }
+
+    #[test]
+    fn provision_parses_and_validates_optional_soma_url() {
+        let (def, _, _) = parse_provision(sample_provision("").as_bytes()).unwrap();
+        assert_eq!(def.soma_url, None);
+
+        let (ok, _, _) = parse_provision(
+            sample_provision(r#", "soma_url": "http://127.0.0.1:8765""#).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(ok.soma_url.as_deref(), Some("http://127.0.0.1:8765"));
+
+        assert!(
+            parse_provision(
+                sample_provision(r#", "soma_url": "http://127.0.0.1:8765/extra""#).as_bytes()
+            )
+            .is_err()
+        );
     }
 }

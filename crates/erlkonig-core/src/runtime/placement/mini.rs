@@ -3,6 +3,7 @@
 use super::embedded::{ResidentModel, ResidentSessions, ResidentStop};
 use super::local_mind::{
     bind_preflight_and_reclaim, check_initial_token_price, spawn_resource_observer,
+    validate_soma_url,
 };
 use super::resource;
 use anyhow::{Context, Result, ensure};
@@ -88,6 +89,10 @@ struct Provision {
     /// existing behavior; zero is invalid.
     #[serde(default)]
     bind_file_reclaim_bytes: Option<NonZeroU64>,
+    /// Optional Soma HTTP(S) origin for live ephemeral `/camera/stream` vision perception.
+    /// Requires `vision: true`.
+    #[serde(default)]
+    soma_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -97,19 +102,11 @@ struct Mini {
     provision: Arc<Provision>,
 }
 
-pub(super) fn from_provision_bytes(
-    executor: super::PlacementExecutor,
-    bytes: &[u8],
-) -> Result<super::PlacementExecutor> {
-    let p: Provision =
-        serde_json::from_slice(bytes).context("read shared Mini provision")?;
+fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
+    let p: Provision = serde_json::from_slice(bytes).context("read shared Mini provision")?;
     ensure!(
         p.kind.as_deref().unwrap_or("mini") == "mini",
         "expected local mind kind \"mini\""
-    );
-    ensure!(
-        Id::from_hex(&p.workspace) == Some(executor.workspace()),
-        "local mind belongs to another workspace"
     );
     ensure!(
         p.model_pile.is_absolute() && !p.system_prompt.trim().is_empty(),
@@ -125,15 +122,33 @@ pub(super) fn from_provision_bytes(
         usize::try_from(p.context_window_tokens.get())? <= p.total_context_tokens.get(),
         "one context exceeds total context tokens"
     );
+    if let Some(ref url) = p.soma_url {
+        ensure!(p.vision, "local mind soma_url requires vision: true");
+        validate_soma_url(url)?;
+    }
+    let spec = Id::from_hex(&p.model_spec).context("invalid model specification ID")?;
+    let options = ModelOptions {
+        path: p.model_pile.clone(),
+        root: Id::from_hex(&p.model_root).context("invalid model root")?,
+        collection: p.model_collection.clone(),
+        vision: p.vision,
+        global_kv_format: p.global_kv_format.into(),
+    };
+    Ok((p, options, spec))
+}
+
+pub(super) fn from_provision_bytes(
+    executor: super::PlacementExecutor,
+    bytes: &[u8],
+) -> Result<super::PlacementExecutor> {
+    let (p, options, spec) = parse_provision(bytes)?;
+    ensure!(
+        Id::from_hex(&p.workspace) == Some(executor.workspace()),
+        "local mind belongs to another workspace"
+    );
     let mini = Mini {
-        spec: Id::from_hex(&p.model_spec).context("invalid model specification ID")?,
-        options: ModelOptions {
-            path: p.model_pile.clone(),
-            root: Id::from_hex(&p.model_root).context("invalid model root")?,
-            collection: p.model_collection.clone(),
-            vision: p.vision,
-            global_kv_format: p.global_kv_format.into(),
-        },
+        spec,
+        options,
         provision: Arc::new(p),
     };
     executor.with_model(Arc::new(mini))
@@ -160,6 +175,9 @@ impl ResidentModel for Mini {
     }
     fn folds(&self) -> bool {
         false
+    }
+    fn soma_url(&self) -> Option<&str> {
+        self.provision.soma_url.as_deref()
     }
     fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>> {
         let monitor = spawn_resource_observer(
@@ -557,5 +575,54 @@ mod tests {
         };
         assert_eq!(make_mini(false).visual_impression_model_root(), None);
         assert_eq!(make_mini(true).visual_impression_model_root(), Some(root));
+    }
+
+    #[test]
+    fn provision_soma_url_requires_vision_and_valid_origin() {
+        let base = serde_json::json!({
+            "workspace": "00000000000000000000000000000001",
+            "model_spec": "00000000000000000000000000000002",
+            "model_pile": "/tmp/model.pile",
+            "model_collection": "0000000000000000000000000000000000000000000000000000000000000003",
+            "model_root": "00000000000000000000000000000004",
+            "system_prompt": "scratch",
+            "context_window_tokens": 1024,
+            "memory_chars": 256,
+            "initial_token_price_limit": 1024,
+            "required_available_bytes": 1,
+            "resource_policy": {
+                "evidence": "unit",
+                "bind_host_bytes": 1,
+                "bind_charged_bytes": 1,
+                "reserve_host_bytes": 1,
+                "reserve_charged_bytes": 1,
+                "reclaim_credit_cap_bytes": 0,
+                "full_stall_avg10_limit_percent": 10,
+                "host_full_stall_avg10_limit_percent": 10
+            },
+            "max_sessions": 2,
+            "total_context_tokens": 2048,
+            "resident_kv_tokens": 256,
+            "tensor_pool_bytes": 1024
+        });
+        assert!(parse_provision(&serde_json::to_vec(&base).unwrap()).unwrap().0.soma_url.is_none());
+
+        let mut blind_soma = base.clone();
+        blind_soma["soma_url"] = "http://127.0.0.1:8765".into();
+        let err = parse_provision(&serde_json::to_vec(&blind_soma).unwrap())
+            .err()
+            .expect("soma_url with vision=false must fail");
+        assert!(err.to_string().contains("vision: true"), "{err:#}");
+
+        let mut bad_url = base.clone();
+        bad_url["vision"] = true.into();
+        bad_url["soma_url"] = "http://127.0.0.1:8765/camera/stream".into();
+        assert!(parse_provision(&serde_json::to_vec(&bad_url).unwrap()).is_err());
+
+        let mut ok = base;
+        ok["vision"] = true.into();
+        ok["soma_url"] = "http://127.0.0.1:8765/".into();
+        let (parsed, _, _) = parse_provision(&serde_json::to_vec(&ok).unwrap()).unwrap();
+        assert_eq!(parsed.soma_url.as_deref(), Some("http://127.0.0.1:8765/"));
     }
 }

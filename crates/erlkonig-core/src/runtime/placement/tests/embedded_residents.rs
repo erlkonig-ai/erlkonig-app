@@ -28,6 +28,8 @@ struct Measurements {
     opening: Mutex<Vec<drive::world::Event>>,
     wake_visual_impressions: Mutex<Vec<(usize, Vec<Vec<u8>>)>>,
     visual_maintainer_starts: AtomicUsize,
+    accepts_image: bool,
+    sensed: Mutex<Vec<(String, String, Vec<u8>, Option<drive::world::CaptureTiming>)>>,
 }
 #[derive(Clone)]
 struct Model(
@@ -35,10 +37,11 @@ struct Model(
     usize,
     Option<(drive::context::ModelBudget, usize)>,
     Option<Id>,
+    Option<String>,
 );
 impl Model {
     fn new(slots: usize) -> Self {
-        Self(Arc::default(), slots, None, None)
+        Self(Arc::default(), slots, None, None, None)
     }
     fn with_visual_memory(
         mut self,
@@ -47,6 +50,10 @@ impl Model {
     ) -> Self {
         self.2 = Some(budget);
         self.3 = visual_root;
+        self
+    }
+    fn with_soma_url(mut self, url: String) -> Self {
+        self.4 = Some(url);
         self
     }
 }
@@ -68,6 +75,9 @@ impl ResidentModel for Model {
     }
     fn folds(&self) -> bool {
         false
+    }
+    fn soma_url(&self) -> Option<&str> {
+        self.4.as_deref()
     }
     fn bind(&self, _: ResidentStop) -> Result<Arc<dyn ResidentSessions>> {
         self.0.binds.fetch_add(1, Ordering::SeqCst);
@@ -161,6 +171,9 @@ impl Mind for Script {
     fn label(&self) -> &str {
         "controlled embedded model"
     }
+    fn supports_image_input(&self) -> bool {
+        self.model.0.accepts_image
+    }
     fn archive_model(&self) -> Option<Fragment> {
         Some(model_identity())
     }
@@ -224,6 +237,22 @@ impl Mind for Script {
         entity! { metadata::name: NAMES[self.index] }
     }
     fn observe(&mut self, view: MergedView<'_>) -> Turn {
+        for event in view.events {
+            if let drive::world::Payload::Sensed {
+                source,
+                content_type,
+                bytes,
+                capture,
+            } = &event.payload
+            {
+                self.model.0.sensed.lock().unwrap().push((
+                    source.clone(),
+                    content_type.clone(),
+                    bytes.clone(),
+                    capture.clone(),
+                ));
+            }
+        }
         if self.model.0.goals {
             for event in view.events {
                 if let drive::world::Payload::Result {
@@ -1239,4 +1268,146 @@ fn resident_goals_guest_tracks_selection_and_live_trust() -> Result<()> {
     assert!(!error && text.contains("Added goal"), "{text}");
     runtime.finish()?;
     storage.close()
+}
+
+#[test]
+fn embedded_resident_receives_live_soma_camera_frame_without_archiving_bytes() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    // Distinct synthetic JPEG payload (SOI .. marker payload .. EOI) so we can verify
+    // both exact delivery to `Mind::observe` and zero raw bytes persisted in the pile.
+    let mut jpeg = vec![0xFFu8, 0xD8, 0xFF, 0xFE, 0x00, 0x22];
+    jpeg.extend_from_slice(b"EPHEMERAL_SOMA_EMBEDDED_FRAME_42");
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    let epoch: u64 = 42;
+    let seq: u64 = 17;
+    let unix_ns: i64 = 1_766_660_000_000_000_000;
+    let mono_ns: u64 = 9_000_000_000;
+
+    let mut record = Vec::with_capacity(56 + jpeg.len());
+    record.extend_from_slice(b"SOMACAM1");
+    record.extend_from_slice(&epoch.to_le_bytes());
+    record.extend_from_slice(&seq.to_le_bytes());
+    record.extend_from_slice(&unix_ns.to_le_bytes());
+    record.extend_from_slice(&mono_ns.to_le_bytes());
+    record.extend_from_slice(&8u32.to_le_bytes());
+    record.extend_from_slice(&8u32.to_le_bytes());
+    record.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+    record.extend_from_slice(&0u32.to_le_bytes());
+    record.extend_from_slice(&jpeg);
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let camera_hits = Arc::new(AtomicUsize::new(0));
+    let other_hits = Arc::new(AtomicUsize::new(0));
+    let frame_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let cam_h = Arc::clone(&camera_hits);
+    let oth_h = Arc::clone(&other_hits);
+    let sent_flag = Arc::clone(&frame_sent);
+    let stop_flag = Arc::clone(&shutdown);
+    let rec_bytes = record.clone();
+
+    let server = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut streams = Vec::new();
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut req = BufReader::new(&mut stream);
+                    let mut first = String::new();
+                    if req.read_line(&mut first).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if req.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    if first == "GET /camera/stream HTTP/1.1\r\n" {
+                        cam_h.fetch_add(1, Ordering::SeqCst);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nContent-Type: application/vnd.soma.jpeg-frames\r\nx-soma-camera-header: magic-8,epoch-u64le,seq-u64le,capture-unix-ns-i64le,capture-mono-ns-u64le,width-u32le,height-u32le,jpeg-len-u32le,flags-u32le\r\nx-soma-camera-clock: capture_unix_ns=CLOCK_REALTIME,capture_mono_ns=CLOCK_MONOTONIC,host=producer,instant=capture\r\nx-soma-camera-epoch: {epoch}\r\nx-soma-camera-source: mock\r\n\r\n"
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = write!(stream, "{:x}\r\n", rec_bytes.len());
+                        let _ = stream.write_all(&rec_bytes);
+                        let _ = stream.write_all(b"\r\n");
+                        let _ = stream.flush();
+                        sent_flag.store(true, Ordering::Release);
+                        streams.push(stream);
+                    } else {
+                        oth_h.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(streams);
+    });
+
+    let temp = tempfile::tempdir()?;
+    let mut meas = Measurements::default();
+    meas.accepts_image = true;
+    let model = Model(
+        Arc::new(meas),
+        1,
+        None,
+        None,
+        Some(format!("http://{addr}")),
+    );
+    let (fixture, _publisher) = declared(&temp, &model, &[NAMES[0]])?;
+    // Hold turn 1 permit until the camera stream has flushed the first frame, then release.
+    model.0.permits[0].store(0, Ordering::Release);
+    let mut runtime = fixture.start()?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !frame_sent.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(frame_sent.load(Ordering::Acquire), "fake Soma never received /camera/stream");
+    // Brief settle so Drive's perception thread parses the 56-byte header + JPEG into pending camera slot.
+    thread::sleep(Duration::from_millis(100));
+    model.0.permits[0].store(2, Ordering::Release);
+
+    wait(&runtime, || !model.0.sensed.lock().unwrap().is_empty());
+    let sensed = model.0.sensed.lock().unwrap().clone();
+    assert!(
+        sensed.iter().any(|(src, ct, bytes, cap)| {
+            src == "soma-camera"
+                && ct == "image/jpeg"
+                && bytes == &jpeg
+                && matches!(
+                    cap,
+                    Some(drive::world::CaptureTiming::Camera(h))
+                        if h.epoch == epoch && h.seq == seq && h.capture_unix_ns == unix_ns
+                )
+        }),
+        "expected live soma-camera frame with exact CaptureTiming::Camera(epoch=42, seq=17), got {sensed:?}"
+    );
+    assert_eq!(other_hits.load(Ordering::SeqCst), 0, "native vision resident must make zero /audio or other Soma requests");
+    assert!(camera_hits.load(Ordering::SeqCst) >= 1);
+
+    shutdown.store(true, Ordering::Release);
+    runtime.finish()?;
+    let _ = server.join();
+
+    // Verify ZERO raw camera bytes persisted into the node pile.
+    let pile_bytes = std::fs::read(fixture.layout.selected_node()?.0.pile)?;
+    assert!(
+        !pile_bytes
+            .windows(b"EPHEMERAL_SOMA_EMBEDDED_FRAME_42".len())
+            .any(|w| w == b"EPHEMERAL_SOMA_EMBEDDED_FRAME_42"),
+        "raw Soma camera frame bytes must never be archived into the pile"
+    );
+    Ok(())
 }
