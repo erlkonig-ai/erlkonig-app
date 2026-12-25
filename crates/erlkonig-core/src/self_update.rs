@@ -23,7 +23,8 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -34,7 +35,7 @@ use triblespace::core::blob::{Blob, Bytes, TryFromBlob};
 use triblespace::core::signing::{PublicKey, Signer, SigningPublicKey, verify};
 
 use crate::HOST_TARGET;
-use crate::paths::Layout;
+use crate::paths::{self, Layout};
 use crate::transport::client::Client;
 
 /// Current canonical update manifest format version.
@@ -147,6 +148,10 @@ pub struct PendingHandover {
     pub phase: HandoverPhase,
     pub installed_path: String,
     pub exchange_path: String,
+    /// Relative entrypoint inside the *previous* installed artifact (used on rollback).
+    #[serde(default)]
+    pub old_entrypoint: String,
+    /// Relative entrypoint inside the *new* candidate artifact.
     pub entrypoint: String,
     pub old_blake3: String,
     pub new_blake3: String,
@@ -172,6 +177,8 @@ pub struct LastUpdateReceipt {
 #[derive(Clone, Debug)]
 pub struct ApplyOptions {
     pub installed_path: PathBuf,
+    /// Relative entrypoint inside the currently installed artifact (used on rollback).
+    pub old_entrypoint: String,
     pub candidate_path: PathBuf,
     pub manifest: UpdateManifest,
     pub trusted_keys: Vec<PublicKey>,
@@ -419,6 +426,13 @@ pub fn resolve_entrypoint(artifact_root: &Path, entrypoint: &str) -> Result<Path
     Ok(artifact_root.join(rel))
 }
 
+fn reject_nul_bytes(field: &str, value: &str) -> Result<()> {
+    if value.as_bytes().contains(&0) {
+        bail!("update manifest field `{field}` must not contain NUL bytes");
+    }
+    Ok(())
+}
+
 /// Sign an update artifact file or bundle with a post-quantum ML-DSA-44 (or Ed25519) [`Signer`].
 pub fn sign_artifact(
     artifact: &Path,
@@ -428,6 +442,9 @@ pub fn sign_artifact(
     compatible_rollback_schema: u32,
     signer: &Signer,
 ) -> Result<UpdateManifest> {
+    reject_nul_bytes("version", version)?;
+    reject_nul_bytes("target", target)?;
+    reject_nul_bytes("entrypoint", entrypoint)?;
     if version.trim().is_empty() {
         bail!("update version must not be empty");
     }
@@ -482,6 +499,10 @@ pub fn verify_candidate(
             MANIFEST_FORMAT_VERSION
         );
     }
+    reject_nul_bytes("version", &manifest.version)?;
+    reject_nul_bytes("target", &manifest.target)?;
+    reject_nul_bytes("entrypoint", &manifest.entrypoint)?;
+    reject_nul_bytes("artifact_blake3", &manifest.artifact_blake3)?;
     if trusted_keys.is_empty() {
         bail!("refusing update: no trusted publisher signing keys configured");
     }
@@ -668,14 +689,22 @@ pub fn atomic_exchange(a: &Path, b: &Path) -> Result<()> {
             b.display()
         );
     }
+    sync_parent_dir(a);
+    sync_parent_dir(b);
     Ok(())
 }
 
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("chmod 0700 {}", dir.display()))?;
-    Ok(())
+    paths::ensure_private_dir(dir)
+        .with_context(|| format!("ensure private directory {}", dir.display()))
 }
 
 fn write_atomic_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -692,6 +721,7 @@ fn write_atomic_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    sync_parent_dir(path);
     Ok(())
 }
 
@@ -864,6 +894,23 @@ pub fn apply_update<C: OwnerController>(
         );
     }
     let old_blake3 = hex::encode(hash_artifact_tree(&opts.installed_path)?);
+    if old_blake3 == verified.artifact_blake3 {
+        bail!(
+            "refusing no-op update: candidate {} matches currently installed artifact ({})",
+            verified.version,
+            &old_blake3[..12]
+        );
+    }
+    let old_entrypoint_check = resolve_entrypoint(&opts.installed_path, &opts.old_entrypoint)?;
+    if !fs::metadata(&old_entrypoint_check)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+    {
+        bail!(
+            "refusing update: current installed entrypoint {} is missing or not executable",
+            old_entrypoint_check.display()
+        );
+    }
     let exchange_slot = exchange_dir.join(EXCHANGE_SLOT_NAME);
 
     // Stage candidate copy into exchange slot on same filesystem and re-verify its digest.
@@ -883,6 +930,7 @@ pub fn apply_update<C: OwnerController>(
         phase: HandoverPhase::Staged,
         installed_path: opts.installed_path.to_string_lossy().into_owned(),
         exchange_path: exchange_slot.to_string_lossy().into_owned(),
+        old_entrypoint: opts.old_entrypoint.clone(),
         entrypoint: verified.entrypoint.clone(),
         old_blake3: old_blake3.clone(),
         new_blake3: verified.artifact_blake3.clone(),
@@ -906,7 +954,7 @@ pub fn apply_update<C: OwnerController>(
     if let Err(swap_err) = atomic_exchange(&opts.installed_path, &exchange_slot) {
         let _ = remove_path_any(&exchange_slot);
         let _ = fs::remove_file(&pending_path);
-        let old_entry = resolve_entrypoint(&opts.installed_path, &verified.entrypoint)?;
+        let old_entry = resolve_entrypoint(&opts.installed_path, &opts.old_entrypoint)?;
         let _ = controller.start_owner(&old_entry);
         return Err(swap_err).context("atomic swap failed; attempted restart of previous owner");
     }
@@ -989,7 +1037,7 @@ pub fn apply_update<C: OwnerController>(
                 &reason,
             )?;
 
-            let old_entry = resolve_entrypoint(&opts.installed_path, &verified.entrypoint)?;
+            let old_entry = resolve_entrypoint(&opts.installed_path, &opts.old_entrypoint)?;
             let restored_pid = controller
                 .start_owner(&old_entry)
                 .context("restart previous healthy owner after rollback")?;
@@ -1062,7 +1110,7 @@ pub fn recover_handover<C: OwnerController>(
             &journal.new_version,
             "interrupted handover recovered by automatic rollback",
         )?;
-        let entry = resolve_entrypoint(&installed, &journal.entrypoint)?;
+        let entry = resolve_entrypoint(&installed, &journal.old_entrypoint)?;
         let restored_pid = controller.start_owner(&entry)?;
         let snap = wait_owner_healthy(
             controller,
@@ -1087,7 +1135,7 @@ pub fn recover_handover<C: OwnerController>(
         let snap = match controller.inspect_owner() {
             Ok(s) if s.services_running && s.node_id == journal.expected_node_id => s,
             _ => {
-                let entry = resolve_entrypoint(&installed, &journal.entrypoint)?;
+                let entry = resolve_entrypoint(&installed, &journal.old_entrypoint)?;
                 let pid = controller.start_owner(&entry)?;
                 wait_owner_healthy(
                     controller,
@@ -1116,18 +1164,43 @@ pub fn recover_handover<C: OwnerController>(
 }
 
 /// Real local OS + local HTTP MCP controller for production single-machine handovers.
-#[derive(Clone, Debug)]
+///
+/// Requires an explicit fixed local control `--url` (non-ephemeral `mcp_port`).
+/// Retains spawned child handles so a crashing candidate is reaped immediately
+/// instead of lingering as a zombie that fools `kill(pid, 0)`.
+#[derive(Debug)]
 pub struct LocalMcpOwnerController {
     pub data_dir: PathBuf,
     pub url: String,
     pub launch_args: Vec<OsString>,
-    pub owner_pid_file: PathBuf,
+    pub owner_pid_file: Option<PathBuf>,
+    spawned_children: Mutex<Vec<Child>>,
 }
 
 impl LocalMcpOwnerController {
+    pub fn new(
+        data_dir: PathBuf,
+        url: String,
+        launch_args: Vec<OsString>,
+        owner_pid_file: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            data_dir,
+            url,
+            launch_args,
+            owner_pid_file,
+            spawned_children: Mutex::new(Vec::new()),
+        }
+    }
+
     fn read_pid_hint(&self) -> Result<u32> {
-        let text = fs::read_to_string(&self.owner_pid_file)
-            .with_context(|| format!("read owner pid file {}", self.owner_pid_file.display()))?;
+        let Some(path) = &self.owner_pid_file else {
+            bail!(
+                "owner config_inspect did not report `owner_pid` and no --pid-file fallback was provided"
+            );
+        };
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("read owner pid file {}", path.display()))?;
         let pid: u32 = text.trim().parse().context("parse owner pid")?;
         if pid <= 1 {
             bail!("refusing invalid owner pid {pid}");
@@ -1136,12 +1209,102 @@ impl LocalMcpOwnerController {
     }
 
     fn write_pid_hint(&self, pid: u32) -> Result<()> {
-        if let Some(parent) = self.owner_pid_file.parent() {
-            ensure_private_dir(parent)?;
+        let Some(path) = &self.owner_pid_file else {
+            return Ok(());
+        };
+        // Never chmod arbitrary parent directories (such as /tmp or $HOME); only ensure they exist.
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create pid-file parent {}", parent.display()))?;
         }
-        fs::write(&self.owner_pid_file, format!("{pid}\n"))?;
+        fs::write(path, format!("{pid}\n"))
+            .with_context(|| format!("write owner pid file {}", path.display()))?;
         Ok(())
     }
+
+    /// Reap any exited direct child owned by this controller; returns `Some(alive)`
+    /// when `pid` is tracked in `spawned_children`.
+    fn poll_tracked_child_alive(&self, pid: u32) -> Option<bool> {
+        let mut list = self
+            .spawned_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut idx = 0;
+        while idx < list.len() {
+            if list[idx].id() == pid {
+                return match list[idx].try_wait() {
+                    Ok(Some(_status)) => {
+                        list.swap_remove(idx);
+                        Some(false)
+                    }
+                    Ok(None) => Some(true),
+                    Err(_) => Some(false),
+                };
+            }
+            idx += 1;
+        }
+        None
+    }
+}
+
+/// Parse a `config_inspect` JSON payload into an [`OwnerSnapshot`].
+/// Prefers the serving owner's live `owner_pid` field over any fallback PID file,
+/// and keys workspace roles by opaque `role_id` when present (falling back to `role`).
+pub fn parse_config_inspect_snapshot(doc: &Value, fallback_pid: Option<u32>) -> Result<OwnerSnapshot> {
+    let node_id = doc["node_id"]
+        .as_str()
+        .context("missing node_id in config_inspect")?
+        .to_owned();
+    let pid = match doc.get("owner_pid").and_then(Value::as_u64) {
+        Some(raw) => {
+            let p = u32::try_from(raw).context("owner_pid out of u32 range")?;
+            if p <= 1 {
+                bail!("refusing invalid owner_pid {p} from config_inspect");
+            }
+            p
+        }
+        None => fallback_pid.ok_or_else(|| {
+            anyhow!("config_inspect omitted `owner_pid` and no fallback PID was supplied")
+        })?,
+    };
+    let rt = &doc["runtime"];
+    let services_running = rt["services"].as_str() == Some("running")
+        && rt["sync_running"].as_bool() == Some(true)
+        && rt["maintenance_running"].as_bool() == Some(true)
+        && rt["session_failed"].as_bool() != Some(true)
+        && rt["zooid_placement_failed"].as_bool() != Some(true)
+        && rt["zooid_placement_provision_lost"].as_bool() != Some(true)
+        && rt["zooid_placement_lost_runs"].as_u64().unwrap_or(0) == 0;
+    let mut workspaces = BTreeMap::new();
+    if let Some(ws_list) = doc["workspaces"].as_array() {
+        for ws in ws_list {
+            let id = ws["workspace"].as_str().unwrap_or_default().to_owned();
+            let label = ws["label"].as_str().unwrap_or_default().to_owned();
+            let mut roles = Vec::new();
+            if let Some(role_list) = ws["roles"].as_array() {
+                for r in role_list {
+                    let role = r
+                        .get("role_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| r.get("role").and_then(Value::as_str))
+                        .unwrap_or_default()
+                        .to_owned();
+                    let root = r["root"].as_str().unwrap_or_default().to_owned();
+                    roles.push((role, root));
+                }
+            }
+            roles.sort();
+            workspaces.insert(id, (label, roles));
+        }
+    }
+    Ok(OwnerSnapshot {
+        pid,
+        node_id,
+        workspaces,
+        services_running,
+    })
 }
 
 impl OwnerController for LocalMcpOwnerController {
@@ -1166,47 +1329,20 @@ impl OwnerController for LocalMcpOwnerController {
                 .context("missing text body in config_inspect response")?;
             serde_json::from_str(text).context("parse config_inspect JSON")
         })?;
-        let node_id = doc["node_id"]
-            .as_str()
-            .context("missing node_id in config_inspect")?
-            .to_owned();
-        let rt = &doc["runtime"];
-        let services_running = rt["services"].as_str() == Some("running")
-            && rt["sync_running"].as_bool() == Some(true)
-            && rt["maintenance_running"].as_bool() == Some(true)
-            && rt["session_failed"].as_bool() != Some(true)
-            && rt["zooid_placement_failed"].as_bool() != Some(true)
-            && rt["zooid_placement_provision_lost"].as_bool() != Some(true)
-            && rt["zooid_placement_lost_runs"].as_u64().unwrap_or(0) == 0;
-        let mut workspaces = BTreeMap::new();
-        if let Some(ws_list) = doc["workspaces"].as_array() {
-            for ws in ws_list {
-                let id = ws["workspace"].as_str().unwrap_or_default().to_owned();
-                let label = ws["label"].as_str().unwrap_or_default().to_owned();
-                let mut roles = Vec::new();
-                if let Some(role_list) = ws["roles"].as_array() {
-                    for r in role_list {
-                        let role = r["role"].as_str().unwrap_or_default().to_owned();
-                        let root = r["root"].as_str().unwrap_or_default().to_owned();
-                        roles.push((role, root));
-                    }
-                }
-                roles.sort();
-                workspaces.insert(id, (label, roles));
-            }
-        }
-        let pid = self.read_pid_hint()?;
-        Ok(OwnerSnapshot {
-            pid,
-            node_id,
-            workspaces,
-            services_running,
-        })
+        let fallback_pid = if doc.get("owner_pid").and_then(Value::as_u64).is_some() {
+            None
+        } else {
+            Some(self.read_pid_hint()?)
+        };
+        parse_config_inspect_snapshot(&doc, fallback_pid)
     }
 
     fn stop_owner(&self, pid: u32, timeout: Duration) -> Result<()> {
         if pid <= 1 {
             bail!("refusing to stop pid {pid}");
+        }
+        if !self.is_pid_alive(pid) {
+            return Ok(());
         }
         let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
         if rc != 0 {
@@ -1235,12 +1371,25 @@ impl OwnerController for LocalMcpOwnerController {
             .spawn()
             .with_context(|| format!("spawn updated owner {}", installed_entrypoint.display()))?;
         let pid = child.id();
+        self.spawned_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(child);
         self.write_pid_hint(pid)?;
         Ok(pid)
     }
 
     fn is_pid_alive(&self, pid: u32) -> bool {
         if pid <= 1 {
+            return false;
+        }
+        if let Some(alive) = self.poll_tracked_child_alive(pid) {
+            return alive;
+        }
+        // Also reap any untracked direct child so zombies never read alive.
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        if waited == pid as libc::pid_t {
             return false;
         }
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
@@ -1266,9 +1415,10 @@ Commands:
   status   --state-dir DIR
   apply    --installed PATH --artifact PATH --manifest MANIFEST.toml
            --trust-key HEX... --state-dir DIR --data-dir PATH --url URL
-           --pid-file PATH [--allow-irreversible] [--retry-rejected]
+           [--old-entrypoint REL] [--pid-file PATH]
+           [--allow-irreversible] [--retry-rejected]
            -- <launch-args...>
-  recover  --state-dir DIR --data-dir PATH --url URL --pid-file PATH
+  recover  --state-dir DIR --data-dir PATH --url URL [--pid-file PATH]
            -- <launch-args...>
 ";
 
@@ -1472,6 +1622,7 @@ fn cli_status(args: &[OsString]) -> Result<()> {
 
 fn cli_apply(args: &[OsString]) -> Result<()> {
     let mut installed: Option<PathBuf> = None;
+    let mut old_entrypoint: Option<String> = None;
     let mut artifact: Option<PathBuf> = None;
     let mut manifest_path: Option<PathBuf> = None;
     let mut trusted_keys = Vec::new();
@@ -1493,6 +1644,9 @@ fn cli_apply(args: &[OsString]) -> Result<()> {
         match tok.as_ref() {
             "--installed" => {
                 installed = Some(PathBuf::from(next_val(args, &mut i, "--installed")?))
+            }
+            "--old-entrypoint" => {
+                old_entrypoint = Some(next_str(args, &mut i, "--old-entrypoint")?)
             }
             "--artifact" => artifact = Some(PathBuf::from(next_val(args, &mut i, "--artifact")?)),
             "--manifest" => {
@@ -1520,8 +1674,10 @@ fn cli_apply(args: &[OsString]) -> Result<()> {
 
     let manifest =
         UpdateManifest::parse_toml(&fs::read_to_string(manifest_path.context("--manifest")?)?)?;
+    let resolved_old_entrypoint = old_entrypoint.unwrap_or_else(|| manifest.entrypoint.clone());
     let opts = ApplyOptions {
         installed_path: installed.context("--installed")?,
+        old_entrypoint: resolved_old_entrypoint,
         candidate_path: artifact.context("--artifact")?,
         manifest,
         trusted_keys,
@@ -1535,12 +1691,12 @@ fn cli_apply(args: &[OsString]) -> Result<()> {
         stability_hold: Duration::from_secs(10),
         poll_interval: Duration::from_millis(250),
     };
-    let controller = LocalMcpOwnerController {
-        data_dir: data_dir.context("--data-dir")?,
-        url: url.context("--url")?,
+    let controller = LocalMcpOwnerController::new(
+        data_dir.context("--data-dir")?,
+        url.context("--url")?,
         launch_args,
-        owner_pid_file: pid_file.context("--pid-file")?,
-    };
+        pid_file,
+    );
     match apply_update(&opts, &controller)? {
         UpdateOutcome::Updated {
             version,
@@ -1596,12 +1752,12 @@ fn cli_recover(args: &[OsString]) -> Result<()> {
         i += 1;
     }
 
-    let controller = LocalMcpOwnerController {
-        data_dir: data_dir.context("--data-dir")?,
-        url: url.context("--url")?,
+    let controller = LocalMcpOwnerController::new(
+        data_dir.context("--data-dir")?,
+        url.context("--url")?,
         launch_args,
-        owner_pid_file: pid_file.context("--pid-file")?,
-    };
+        pid_file,
+    );
     let outcome = recover_handover(
         &state_dir.context("--state-dir")?,
         &controller,
@@ -1741,6 +1897,7 @@ mod tests {
         let err = apply_update(
             &ApplyOptions {
                 installed_path: installed.clone(),
+                old_entrypoint: String::new(),
                 candidate_path: candidate.clone(),
                 manifest: untrusted_manifest,
                 trusted_keys: vec![trusted_pk.clone()],
@@ -1774,6 +1931,7 @@ mod tests {
         let err = apply_update(
             &ApplyOptions {
                 installed_path: installed.clone(),
+                old_entrypoint: String::new(),
                 candidate_path: candidate.clone(),
                 manifest: valid_manifest,
                 trusted_keys: vec![trusted_pk.clone()],
@@ -1807,6 +1965,7 @@ mod tests {
         let err = apply_update(
             &ApplyOptions {
                 installed_path: installed.clone(),
+                old_entrypoint: String::new(),
                 candidate_path: candidate.clone(),
                 manifest: incompatible_manifest,
                 trusted_keys: vec![trusted_pk],
@@ -1851,6 +2010,7 @@ mod tests {
         let ctl = MockController::new(|bytes| bytes.windows(7).any(|w| w == b"GOOD_V1"));
         let opts = ApplyOptions {
             installed_path: installed.clone(),
+            old_entrypoint: String::new(),
             candidate_path: candidate.clone(),
             manifest: manifest.clone(),
             trusted_keys: vec![pk],
@@ -1896,6 +2056,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let installed = tmp.path().join("bin/erlkonig");
         let state_dir = tmp.path().join("state");
+        ensure_private_dir(&state_dir).unwrap();
         let exchange_slot = state_dir.join(EXCHANGE_DIR).join(EXCHANGE_SLOT_NAME);
         // Simulate crash right after atomic swap: BAD_V2 sits at installed, GOOD_V1 sits in exchange_slot.
         make_exec(&installed, "#!/bin/sh\necho BAD_V2\n");
@@ -1907,6 +2068,7 @@ mod tests {
             phase: HandoverPhase::Swapped,
             installed_path: installed.to_string_lossy().into_owned(),
             exchange_path: exchange_slot.to_string_lossy().into_owned(),
+            old_entrypoint: String::new(),
             entrypoint: String::new(),
             old_blake3,
             new_blake3: new_blake3.clone(),
@@ -1985,6 +2147,7 @@ mod tests {
         let outcome = apply_update(
             &ApplyOptions {
                 installed_path: installed.clone(),
+                old_entrypoint: "Contents/MacOS/erlkonig".to_owned(),
                 candidate_path: candidate,
                 manifest,
                 trusted_keys: vec![pk],
@@ -2210,6 +2373,7 @@ s.close()
         // Step A: Signed crashing v2 rolls back automatically to v1 with pile preserved.
         let bad_opts = ApplyOptions {
             installed_path: installed.clone(),
+            old_entrypoint: String::new(),
             candidate_path: bad_v2,
             manifest: bad_manifest,
             trusted_keys: vec![pk.clone()],
@@ -2232,6 +2396,7 @@ s.close()
         // Step B: Signed healthy v2 updates cleanly, preserves pile, and retains v1 backup.
         let good_opts = ApplyOptions {
             installed_path: installed.clone(),
+            old_entrypoint: String::new(),
             candidate_path: good_v2,
             manifest: good_manifest,
             trusted_keys: vec![pk],
@@ -2318,5 +2483,168 @@ s.close()
         assert!(format!("{err:#}").contains("tampered"), "{err:#}");
 
         run_update_command(os(&["status", "--state-dir", state_dir.to_str().unwrap()])).unwrap();
+    }
+
+    #[test]
+    fn local_mcp_controller_reaps_crashed_child_immediately() {
+        let tmp = tempdir().unwrap();
+        let crash_bin = tmp.path().join("crash-fast");
+        make_exec(&crash_bin, "#!/bin/sh\nexit 17\n");
+        let pid_dir = tmp.path().join("shared-dir");
+        fs::create_dir_all(&pid_dir).unwrap();
+        fs::set_permissions(&pid_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let pid_file = pid_dir.join("owner.pid");
+
+        let ctl = LocalMcpOwnerController::new(
+            tmp.path().join("data"),
+            "http://127.0.0.1:41773/".to_owned(),
+            vec![],
+            Some(pid_file.clone()),
+        );
+        let pid = ctl.start_owner(&crash_bin).unwrap();
+        // F4: parent directory mode of owner_pid_file must never be mutated to 0700.
+        assert_eq!(fs::metadata(&pid_dir).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // F1: crashed direct child is reaped promptly instead of lingering as a zombie.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ctl.is_pid_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "crashed child {pid} lingered as unreaped zombie"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // stop_owner on an already-reaped crashed child returns Ok immediately.
+        ctl.stop_owner(pid, Duration::from_millis(200)).unwrap();
+    }
+
+    #[test]
+    fn parse_config_inspect_prefers_owner_pid_and_uses_role_id() {
+        let doc = json!({
+            "node_id": "node-abc",
+            "owner_pid": 4242,
+            "runtime": {
+                "services": "running",
+                "sync_running": true,
+                "maintenance_running": true,
+                "session_failed": false,
+                "zooid_placement_failed": false,
+                "zooid_placement_provision_lost": false,
+                "zooid_placement_lost_runs": 0
+            },
+            "workspaces": [{
+                "workspace": "WS1",
+                "label": "private",
+                "roles": [
+                    {"role": "goals", "role_id": "ROLE_GOALS_HEX", "root": "blake3:1111"},
+                    {"role": null, "role_id": "CUSTOM_OPAQUE_A", "root": "blake3:2222"},
+                    {"role": null, "role_id": "CUSTOM_OPAQUE_B", "root": "blake3:3333"}
+                ]
+            }]
+        });
+        // F2: live owner_pid (4242) beats stale fallback_pid (9999).
+        let snap = parse_config_inspect_snapshot(&doc, Some(9999)).unwrap();
+        assert_eq!(snap.pid, 4242);
+        // F5: opaque role_id keeps custom null-named roles distinct.
+        let (_, roles) = &snap.workspaces["WS1"];
+        assert_eq!(
+            roles,
+            &vec![
+                ("CUSTOM_OPAQUE_A".to_owned(), "blake3:2222".to_owned()),
+                ("CUSTOM_OPAQUE_B".to_owned(), "blake3:3333".to_owned()),
+                ("ROLE_GOALS_HEX".to_owned(), "blake3:1111".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn rollback_restarts_old_entrypoint_and_refuses_identical_digest_and_nul() {
+        let tmp = tempdir().unwrap();
+        let installed = tmp.path().join("Old.app");
+        let candidate = tmp.path().join("New.app");
+        let state_dir = tmp.path().join("state");
+        make_exec(&installed.join("bin/old-erlkonig"), "#!/bin/sh\necho OLD_OK\n");
+        make_exec(&candidate.join("bin/new-erlkonig"), "#!/bin/sh\necho NEW_BAD\n");
+
+        let (signer, pk) = pq_signer(66);
+
+        // F5: NUL byte in version/entrypoint is rejected on sign and verify.
+        let nul_err = sign_artifact(
+            &candidate,
+            "0.2\0evil",
+            HOST_TARGET,
+            "bin/new-erlkonig",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap_err();
+        assert!(format!("{nul_err:#}").contains("NUL"), "{nul_err:#}");
+
+        // F3a: Identical digest update is refused BEFORE staging or draining.
+        let same_manifest = sign_artifact(
+            &installed,
+            "0.1.0-same",
+            HOST_TARGET,
+            "bin/old-erlkonig",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+        let ctl = MockController::new(|bytes| bytes.windows(6).any(|w| w == b"OLD_OK"));
+        let err = apply_update(
+            &ApplyOptions {
+                installed_path: installed.clone(),
+                old_entrypoint: "bin/old-erlkonig".to_owned(),
+                candidate_path: installed.clone(),
+                manifest: same_manifest,
+                trusted_keys: vec![pk.clone()],
+                state_dir: state_dir.clone(),
+                expected_target: HOST_TARGET.to_owned(),
+                current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+                allow_irreversible: false,
+                retry_rejected: false,
+                drain_timeout: Duration::from_secs(2),
+                startup_timeout: Duration::from_secs(2),
+                stability_hold: Duration::ZERO,
+                poll_interval: Duration::from_millis(5),
+            },
+            &ctl,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("no-op update"), "{err:#}");
+        assert_eq!(*ctl.stop_count.borrow(), 0);
+
+        // F3b: Unhealthy bundle with CHANGED relative entrypoint rolls back and restarts `bin/old-erlkonig`.
+        let bad_new_manifest = sign_artifact(
+            &candidate,
+            "0.2.0-new-layout",
+            HOST_TARGET,
+            "bin/new-erlkonig",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+        let outcome = apply_update(
+            &ApplyOptions {
+                installed_path: installed.clone(),
+                old_entrypoint: "bin/old-erlkonig".to_owned(),
+                candidate_path: candidate,
+                manifest: bad_new_manifest,
+                trusted_keys: vec![pk],
+                state_dir,
+                expected_target: HOST_TARGET.to_owned(),
+                current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+                allow_irreversible: false,
+                retry_rejected: false,
+                drain_timeout: Duration::from_secs(2),
+                startup_timeout: Duration::from_secs(2),
+                stability_hold: Duration::ZERO,
+                poll_interval: Duration::from_millis(5),
+            },
+            &ctl,
+        )
+        .unwrap();
+        assert!(matches!(outcome, UpdateOutcome::RolledBack { version, .. } if version == "0.2.0-new-layout"));
+        assert!(installed.join("bin/old-erlkonig").exists());
     }
 }

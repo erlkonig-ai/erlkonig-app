@@ -645,7 +645,7 @@ impl ConfigMcp {
                 let status = self.services.status.lock().unwrap_or_else(|e| e.into_inner());
                 // The active identity: H on a switched node. The retained
                 // key appears only as its placement name.
-                let mut inspected = json!({"node_id":node.writer.node_id(), "observation":view.observation()?,
+                let mut inspected = json!({"node_id":node.writer.node_id(), "owner_pid":std::process::id(), "observation":view.observation()?,
                     "health_reporting":health_reporting, "sync_telemetry":sync_telemetry,
                     "trusted_faculty_collections":format_roots(&trusted_faculties),
                     "trusted_faculty_collection_conflicts":format_roots(&conflicted_faculties),
