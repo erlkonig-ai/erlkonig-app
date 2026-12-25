@@ -47,6 +47,7 @@ mod parented_runs;
 #[cfg(unix)]
 mod spawn_delivery;
 pub use delivery_policy::bind_command as bind_delivery_command;
+pub use delivery_policy::reconcile_prepared_command as reconcile_delivery_command;
 
 /// Run the embedded `zooid` subcommand (`erlkonig zooid ...`) using the
 /// exact `faculties` build compiled into this `erlkonig` executable.

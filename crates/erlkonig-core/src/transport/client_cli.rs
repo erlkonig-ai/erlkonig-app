@@ -478,6 +478,7 @@ mod tests {
             vec!["serve"],
             vec!["zooid", "list"],
             vec!["delivery-bind"],
+            vec!["delivery-reconcile"],
             vec!["public-key"],
         ] {
             assert!(!is_client_command(&os(&unmatched)), "{unmatched:?}");

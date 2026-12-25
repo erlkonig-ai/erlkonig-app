@@ -707,6 +707,137 @@ pub fn bind_command(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+/// Explicit operator reconciliation for an exact fenced `Prepared` + `Offered`
+/// Spawn delivery pair with no live custody. Verifies the original binding
+/// tuple across the ledger and handoff sidecar without bypassing native
+/// delivery authority.
+pub fn reconcile_prepared_command(args: &[OsString]) -> Result<()> {
+    let usage = "delivery-reconcile --data-dir DIR --profile NAME --delivery ID --binding ID --workspace ID --run ID --conversation ID [--pile PATH]";
+    if args.len() == 1 && args[0] == "--help" {
+        println!("{usage}");
+        return Ok(());
+    }
+    let mut args = args.iter();
+    let mut dir = None;
+    let mut profile = None;
+    let mut delivery = None;
+    let mut binding_id = None;
+    let mut workspace = None;
+    let mut run = None;
+    let mut conversation = None;
+    let mut explicit_pile = None;
+    while let Some(key) = args.next() {
+        let value = args.next().context(usage)?;
+        match key.to_str() {
+            Some("--data-dir") if dir.is_none() => dir = Some(Path::new(value)),
+            Some("--profile") if profile.is_none() => {
+                profile = Some(value.to_str().context(usage)?)
+            }
+            Some("--delivery") if delivery.is_none() => {
+                delivery = Some(id(value.to_str().context(usage)?)?)
+            }
+            Some("--binding") if binding_id.is_none() => {
+                binding_id = Some(id(value.to_str().context(usage)?)?)
+            }
+            Some("--workspace") if workspace.is_none() => {
+                workspace = Some(id(value.to_str().context(usage)?)?)
+            }
+            Some("--run") if run.is_none() => run = Some(id(value.to_str().context(usage)?)?),
+            Some("--conversation") if conversation.is_none() => {
+                conversation = Some(value.to_str().context(usage)?)
+            }
+            Some("--pile") if explicit_pile.is_none() => explicit_pile = Some(Path::new(value)),
+            _ => bail!(usage),
+        }
+    }
+    let dir = dir.context(usage)?;
+    ensure!(dir.is_absolute(), "--data-dir must be an absolute path");
+    let profile = profile.context(usage)?;
+    let delivery = delivery.context(usage)?;
+    let binding_id = binding_id.context(usage)?;
+    let workspace = workspace.context(usage)?;
+    let run = run.context(usage)?;
+    let conversation = conversation.context(usage)?;
+    ensure!(!conversation.is_empty(), "--conversation must not be empty");
+
+    let (pile, expected_signer) = match explicit_pile {
+        Some(path) => {
+            ensure!(path.is_absolute(), "--pile must be an absolute path");
+            (path.to_path_buf(), None)
+        }
+        None => {
+            let locator_path = dir.join("node.json");
+            match fs::read(&locator_path) {
+                Ok(bytes) => {
+                    let locator: crate::config::NodeLocator = serde_json::from_slice(&bytes)
+                        .with_context(|| format!("parse {}", locator_path.display()))?;
+                    let binding = locator.binding()?;
+                    (binding.pile, Some(binding.signer))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    (dir.join("self.pile"), None)
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", locator_path.display()));
+                }
+            }
+        }
+    };
+
+    let prof_dir = profile_dir(dir, profile)?;
+    let policy =
+        Provisioned::load(&prof_dir, expected_signer)?.context("no local delivery policy")?;
+    ensure!(
+        policy.provider == Provider::Spawn && policy.parented,
+        "delivery-reconcile applies only to parented Spawn profiles"
+    );
+    let recipient = faculties::spawn::handoff::Recipient::load(&prof_dir)?;
+    ensure!(
+        recipient.zooid == profile,
+        "profile {profile:?} does not match recipient zooid {:?}",
+        recipient.zooid
+    );
+
+    let binding = Binding {
+        id: binding_id,
+        workspace,
+        persona: policy.persona,
+        run: Some(run),
+        conversation: conversation.to_owned(),
+    };
+    let evidence = format!(
+        "explicit original-binding reconciliation of fenced prepared offer: profile={profile}, binding={binding_id:x}, workspace={workspace:x}, run={run:x}, delivery={delivery:x}"
+    );
+    let owner =
+        faculties::orient::delivery::OwnerLock::acquire(&policy.owner_dir, &pile, policy.persona)?;
+    let ledger =
+        faculties::orient::ledger::DeliveryLedger::open(&policy.owner_dir, &pile, policy.persona)?;
+    let handoff = faculties::spawn::handoff::Handoff::new(&recipient.state_dir, &recipient.zooid);
+    ledger.reconcile_fenced_prepared(&owner, &binding, delivery, &evidence, |entry| {
+        handoff.withdraw_fenced_prepared(
+            entry.binding.id,
+            entry.delivery,
+            entry.binding.run.context("missing original run")?,
+            &entry.binding.conversation,
+            &entry.report,
+        )
+    })?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "profile": profile,
+            "persona": format!("{:x}", policy.persona),
+            "delivery": format!("{delivery:x}"),
+            "binding": format!("{binding_id:x}"),
+            "workspace": format!("{workspace:x}"),
+            "run": format!("{run:x}"),
+            "conversation": conversation,
+            "state": "withdrawn",
+        })
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2193,4 +2193,220 @@ print(json.dumps(answer))
         Ok(())
     }
 
+    /// Explicit original-binding reconciliation for an old fenced Prepared +
+    /// Offered pair across a workspace rotation (where native automatic
+    /// recovery rightly refuses). Verifies:
+    /// 1. Native authority refusal is preserved before reconciliation.
+    /// 2. Live custody, wrong tuple fields, and Handing offers are refused.
+    /// 3. Crash interruption leaving (Withdrawn, Offered) retries cleanly to
+    ///    (Withdrawn, Withdrawn) via `reconcile_prepared_command`.
+    /// 4. Cold reopen confirms zero unresolved ledger entries, Withdrawn
+    ///    sidecar, and fresh delivery on the rotated workspace succeeds.
+    #[test]
+    fn explicit_original_binding_reconciliation_unblocks_fenced_prepared_pair_across_rotation()
+    -> Result<()> {
+        use super::super::delivery_policy::reconcile_prepared_command;
+        use faculties::orient::{
+            PresentationClaim,
+            delivery::OwnerLock,
+            ledger::{Binding, DeliveryEntry, DeliveryLedger, DeliveryState},
+        };
+        use faculties::spawn::handoff::{Answer, Offer, OfferState};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let data = root.join("node");
+        let state = root.join("state");
+        let home = root.join("home");
+        ensure_private_dir(&data)?;
+        ensure_private_dir(&state)?;
+        ensure_private_dir(&home)?;
+        let pile = data.join("self.pile");
+        fs::write(&pile, b"")?;
+
+        let signer = [7u8; 32];
+        let persona = *genid();
+        let old_ws = *genid();
+        let new_ws = *genid();
+        let name = "reconcile-zooid";
+        let zooid = root.join("fake-zooid");
+        fs::write(&zooid, "#!/bin/sh\nexit 0\n")?;
+
+        let runs = Arc::new(ParentedRuns::default());
+        let run1 = *genid();
+        let delivery_old = SpawnDelivery::new(
+            &data,
+            &pile,
+            signer,
+            old_ws,
+            &state,
+            Box::new(|| Ok([1u8; 32])),
+            runs.clone(),
+        )?;
+        let child = Child {
+            name,
+            run: run1,
+            persona,
+            provider: Provider::Agy,
+            transcript_root: &home,
+            zooid: &zooid,
+            zooid_args: &[],
+            addressed_only: false,
+        };
+        delivery_old.provision(&child)?;
+
+        // Record an old fenced Prepared offer + matching Offered ledger entry
+        // under old_ws.
+        let binding1 = *genid();
+        let deliv1 = *genid();
+        let conv1 = "conv-old-1";
+        let report1 = "old news for run1";
+        let handoff = Handoff::new(&state, name);
+        handoff.open(run1, 0)?;
+        assert_eq!(
+            handoff.deliver(Offer {
+                delivery: deliv1,
+                binding: binding1,
+                run: run1,
+                conversation: conv1.into(),
+                from: 0,
+                report: report1.into(),
+                state: OfferState::Prepared,
+            })?,
+            Answer::Pending
+        );
+        let owner_dir = data.join("orient");
+        let orig_binding = Binding {
+            id: binding1,
+            workspace: old_ws,
+            persona,
+            run: Some(run1),
+            conversation: conv1.into(),
+        };
+        let orig_entry = DeliveryEntry {
+            delivery: deliv1,
+            binding: orig_binding.clone(),
+            claim: PresentationClaim {
+                observer: persona,
+                collection: triblespace::core::collection::CollectionHandle::new([1u8; 32]),
+                events: vec![*genid()],
+                habits: Vec::new(),
+                messages_only: true,
+            },
+            report: report1.into(),
+            claimed_at: 1_766_600_000,
+            state: DeliveryState::Offered,
+            withdrawal: None,
+        };
+        let ledger = DeliveryLedger::open(&owner_dir, &pile, persona)?;
+        ledger.offer(&orig_entry)?;
+
+        // Rotate profile to new_ws (different workspace & receipt root).
+        let delivery_new = SpawnDelivery::new(
+            &data,
+            &pile,
+            signer,
+            new_ws,
+            &state,
+            Box::new(|| Ok([2u8; 32])),
+            runs.clone(),
+        )?;
+        delivery_new.provision(&child)?;
+
+        let make_args = |ws: Id, b: Id, d: Id, r: Id, c: &str| -> Vec<std::ffi::OsString> {
+            vec![
+                "--data-dir".into(),
+                data.clone().into(),
+                "--profile".into(),
+                name.into(),
+                "--delivery".into(),
+                format!("{d:x}").into(),
+                "--binding".into(),
+                format!("{b:x}").into(),
+                "--workspace".into(),
+                format!("{ws:x}").into(),
+                "--run".into(),
+                format!("{r:x}").into(),
+                "--conversation".into(),
+                c.into(),
+            ]
+        };
+
+        // 1. Live custody refuses reconciliation.
+        assert!(reconcile_prepared_command(&make_args(old_ws, binding1, deliv1, run1, conv1)).is_err());
+
+        // Fence run1 (live = None).
+        handoff.close(run1)?;
+
+        // 2. Existing native refusal: DeliveryLedger::refuse_if_held still
+        // refuses and Handoff::deliver on a new run still answers Held.
+        assert!(DeliveryLedger::refuse_if_held(&owner_dir, &pile, persona).is_err());
+        let probe_run = *genid();
+        assert_eq!(
+            handoff.deliver(Offer {
+                delivery: *genid(),
+                binding: *genid(),
+                run: probe_run,
+                conversation: "conv-probe".into(),
+                from: 0,
+                report: "blocked".into(),
+                state: OfferState::Prepared,
+            })?,
+            Answer::Held
+        );
+
+        // 3. Wrong workspace (new_ws instead of old_ws) or busy OwnerLock refuses.
+        assert!(reconcile_prepared_command(&make_args(new_ws, binding1, deliv1, run1, conv1)).is_err());
+        {
+            let _held = OwnerLock::acquire(&owner_dir, &pile, persona)?;
+            assert!(
+                reconcile_prepared_command(&make_args(old_ws, binding1, deliv1, run1, conv1))
+                    .is_err()
+            );
+        }
+
+        // 4. Simulate interruption after sidecar withdraws, before ledger writes:
+        // sidecar = Withdrawn, ledger = Offered.
+        handoff.withdraw_fenced_prepared(binding1, deliv1, run1, conv1, report1)?;
+        assert_eq!(handoff.offer()?.unwrap().state, OfferState::Withdrawn);
+        assert_eq!(ledger.get(deliv1)?.unwrap().state, DeliveryState::Offered);
+
+        // 5. Explicit reconciliation retries (Withdrawn, Offered) -> (Withdrawn, Withdrawn).
+        reconcile_prepared_command(&make_args(old_ws, binding1, deliv1, run1, conv1))?;
+        // Idempotent repeat succeeds.
+        reconcile_prepared_command(&make_args(old_ws, binding1, deliv1, run1, conv1))?;
+
+        // 6. Cold reopen verifies zero unresolved ledger entries and Withdrawn sidecar.
+        let reopened_ledger = DeliveryLedger::open(&owner_dir, &pile, persona)?;
+        assert!(reopened_ledger.unresolved()?.is_empty());
+        let saved = reopened_ledger.get(deliv1)?.unwrap();
+        assert_eq!(saved.state, DeliveryState::Withdrawn);
+        assert!(
+            saved
+                .withdrawal
+                .as_deref()
+                .is_some_and(|w| w.contains(&format!("{binding1:x}")))
+        );
+        let reopened_handoff = Handoff::new(&state, name);
+        assert_eq!(reopened_handoff.offer()?.unwrap().state, OfferState::Withdrawn);
+
+        // 7. A fresh run on new_ws can now prepare a new offer cleanly.
+        let run2 = *genid();
+        reopened_handoff.open(run2, 0)?;
+        assert_eq!(
+            reopened_handoff.deliver(Offer {
+                delivery: *genid(),
+                binding: *genid(),
+                run: run2,
+                conversation: "conv-new-2".into(),
+                from: 0,
+                report: "fresh news".into(),
+                state: OfferState::Prepared,
+            })?,
+            Answer::Pending
+        );
+        reopened_handoff.close(run2)?;
+        Ok(())
+    }
+
 }

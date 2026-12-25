@@ -62,6 +62,10 @@ fn run() -> Result<bool> {
         erlkonig_core::runtime::bind_delivery_command(&argv.skip(1).collect::<Vec<_>>())?;
         return Ok(true);
     }
+    if argv.peek().is_some_and(|arg| arg == "delivery-reconcile") {
+        erlkonig_core::runtime::reconcile_delivery_command(&argv.skip(1).collect::<Vec<_>>())?;
+        return Ok(true);
+    }
     let args = command::parse(argv)?;
     match args.command {
         command::Command::Help => {

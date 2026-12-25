@@ -11,6 +11,8 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
   erlkonig mcp-stdio --data-dir DIR --url LOOPBACK [--delivery-credential-file PRIVATE_PATH]
   erlkonig delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING]
       claude-channel requires --credential-file. codex-app-server omits it.
+  erlkonig delivery-reconcile --data-dir DIR --profile NAME --delivery ID --binding ID --workspace ID --run ID --conversation ID [--pile PATH]
+      Explicitly withdraw a fenced Prepared + Offered Spawn delivery by its original tuple.
   erlkonig --version
   erlkonig cutover project-config --data-dir ABSOLUTE_PATH --manifest FILE [--mint] [--apply]
       The /38 cutover (C6) on a stopped, switched node: project its legacy

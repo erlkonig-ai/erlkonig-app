@@ -62,6 +62,11 @@ pub fn transport_command(args: &[std::ffi::OsString]) -> Result<bool, String> {
             .map_err(|error| format!("{error:#}"))?;
         return Ok(true);
     }
+    if args.first().is_some_and(|arg| arg == "delivery-reconcile") {
+        erlkonig_core::runtime::reconcile_delivery_command(&args[1..])
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
+    }
     if let Some(success) = erlkonig_core::transport::client_cli::try_run(args)
         .map_err(|error| format!("{error:#}"))?
     {
