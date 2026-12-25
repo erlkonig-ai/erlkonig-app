@@ -41,6 +41,15 @@ pub trait ResidentModel: Send + Sync {
     fn soma_url(&self) -> Option<&str> {
         None
     }
+    /// Optional in-process Tier-1 prompt-injection watcher sharing this model's weights.
+    fn tier1_watcher(&self) -> Option<Arc<dyn crate::tool_gate::Tier1Watcher>> {
+        None
+    }
+    /// Whether the placement worker should bind the model on startup so its
+    /// embedded Tier-1 watcher is live before any local resident attaches.
+    fn eager_bind_for_watcher(&self) -> bool {
+        false
+    }
     fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>>;
 }
 
@@ -56,6 +65,11 @@ pub trait ResidentSessions: Send + Sync {
     /// when [`ResidentModel::visual_impression_model_root`] is `Some(_)`.
     fn start_visual_impressions(&self, storage: Storage) -> Result<()> {
         storage.finish(Ok(()))
+    }
+    /// Trigger non-blocking background binding of the shared model owner so an
+    /// embedded Tier-1 watcher becomes live without waiting for a resident.
+    fn warm_watcher(&self) -> Result<()> {
+        Ok(())
     }
     fn finish(&self) -> Result<()> {
         Ok(())
@@ -165,6 +179,17 @@ impl Residents {
             bound: Default::default(),
             visual_started: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Eagerly initialize the shared model owner in the background for an
+    /// embedded Tier-1 watcher before any local resident is declared.
+    pub(super) fn warm_model_for_watcher(&self, model: &Arc<dyn ResidentModel>) -> Result<()> {
+        let sessions = self
+            .bound
+            .get_or_init(|| model.bind(self.stops.owner.clone()).map_err(|e| format!("{e:#}")))
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        sessions.warm_watcher()
     }
 
     pub(super) fn needs_attention(&self) -> bool {

@@ -239,6 +239,11 @@ impl<W> PlacementExecutor<W> {
         Ok(self)
     }
 
+    #[cfg(feature = "embedded-drive")]
+    pub(crate) fn embedded_tier1_watcher(&self) -> Option<Arc<dyn crate::tool_gate::Tier1Watcher>> {
+        self.model.as_ref().and_then(|model| model.tier1_watcher())
+    }
+
     pub fn new(
         workspace: W,
         workdir: PathBuf,
@@ -671,6 +676,14 @@ pub(super) fn run(
         let mut last_problem = None;
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops, resident_faculties);
+        #[cfg(feature = "embedded-drive")]
+        if let Some(model) = provision.model.as_ref() {
+            if model.eager_bind_for_watcher() {
+                if let Err(error) = residents.warm_model_for_watcher(model) {
+                    eprintln!("embedded Tier-1 watcher eager bind failed: {error:#}");
+                }
+            }
+        }
         #[cfg(unix)]
         let hosted_mcp_session = hosted_mcp.map(|(url, authority)| {
             let (node_primary, primary_ws) = (node.clone(), provision.workspace);
