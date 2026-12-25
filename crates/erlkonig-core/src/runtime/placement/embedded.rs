@@ -173,8 +173,9 @@ impl Residents {
             .any(|worker| worker.join.as_ref().is_some_and(JoinHandle::is_finished))
     }
 
-    pub fn reconcile(&mut self, placed: &Placed, spawn: &Spawn, host: HostKey) -> Result<()> {
+    pub fn reconcile(&mut self, placed: &Placed, spawn: &Spawn, host: HostKey) -> Result<bool> {
         let mut failures = Vec::new();
+        let mut evicted_context_full = false;
         self.workers.retain_mut(|worker| {
             let current = placed
                 .here()
@@ -194,8 +195,9 @@ impl Residents {
                             }) {
                                 Ok(()) => {
                                     // Evict the finished context so this placement pass
-                                    // immediately launches a fresh continuation from the
-                                    // updated Archive tail via `resume_with_fit`.
+                                    // re-samples `placed` and launches a fresh continuation
+                                    // from the updated Archive tail via `resume_with_fit`.
+                                    evicted_context_full = true;
                                     return false;
                                 }
                                 Err(error) => {
@@ -223,7 +225,7 @@ impl Residents {
             current || worker.join.is_some()
         });
         ensure!(failures.is_empty(), "{}", failures.join("; "));
-        Ok(())
+        Ok(evicted_context_full)
     }
 
     pub fn names(&self) -> Vec<String> {

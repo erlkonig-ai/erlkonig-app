@@ -1148,7 +1148,25 @@ fn observe(
     });
     let (placed, sampled_placed, host_id, mut watch_deps) = placed?;
     #[cfg(feature = "embedded-drive")]
-    residents.reconcile(&placed, spawn, host)?;
+    let (placed, sampled_placed, host_id, mut watch_deps) =
+        if residents.reconcile(&placed, spawn, host)? {
+            // An embedded resident settled ContextFull and was evicted after joining
+            // its final Archive publication; re-sample `placed` so the start loop
+            // below launches from the fresh tail rather than the pre-exit snapshot.
+            let refreshed = spawn.placed_observed(host);
+            #[cfg(unix)]
+            let refreshed = refreshed.map_err(|error| {
+                if incomplete_read(&error) {
+                    children.set_incomplete(true);
+                    error
+                } else {
+                    placement_fault(parent, children, error)
+                }
+            });
+            refreshed?
+        } else {
+            (placed, sampled_placed, host_id, watch_deps)
+        };
     if placed.here().next().is_some() {
         let authority = require_placement_write_observed(spawn);
         #[cfg(unix)]
