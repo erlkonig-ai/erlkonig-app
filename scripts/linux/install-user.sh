@@ -11,6 +11,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 : "${HOME:?HOME is not set}"
 bin_dir="$HOME/.local/bin"
+lib_dir="$HOME/.local/lib/erlkonig"
+kits_dir="$lib_dir/rust-kits"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 config="${XDG_CONFIG_HOME:-$HOME/.config}"
 app_id=ai.erlkonig.app
@@ -21,7 +23,8 @@ if [ "${1:-}" = "--uninstall" ]; then
     for icon in "$data"/icons/hicolor/*/apps/"$app_id".png; do
         [ -e "$icon" ] && rm -f "$icon"
     done
-    rm -rf "$data/erlkonig-notices"
+    rm -rf "$data/erlkonig-notices" "$kits_dir"
+    rmdir "$lib_dir" 2>/dev/null || true
     echo "Removed Erlkonig. Its data directory ($data/erlkonig) was left in place."
     exit 0
 fi
@@ -37,6 +40,16 @@ cp -R "$here/notices" "$notice_stage"
 rm -rf "$data/erlkonig-notices"
 mv "$notice_stage" "$data/erlkonig-notices"
 trap - EXIT
+if [ -d "$here/rust-kits" ]; then
+    "$here/erlkonig" rust-kit verify --dir "$here/rust-kits" >/dev/null
+    mkdir -p "$lib_dir"
+    kits_stage="$lib_dir/.rust-kits.partial-$$"
+    trap 'rm -rf "$kits_stage"' EXIT
+    cp -R "$here/rust-kits" "$kits_stage"
+    rm -rf "$kits_dir"
+    mv "$kits_stage" "$kits_dir"
+    trap - EXIT
+fi
 # Replace atomically, so a running copy keeps its executable.
 cp "$here/erlkonig" "$bin.partial"
 chmod 0755 "$bin.partial"

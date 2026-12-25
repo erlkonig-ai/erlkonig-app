@@ -6,7 +6,14 @@ root=$APPIMAGE_WORK_ROOT
 : "${CARGO_TARGET_DIR:?set native build target directory}"
 appdir="$root/AppDir"
 [ ! -e "$appdir" ] || { echo 'AppDir already exists; preserve or explicitly replace it first.' >&2; exit 1; }
-install -Dm755 "$CARGO_TARGET_DIR/release/erlkonig-linux" "$appdir/usr/bin/erlkonig"
+app_root=$(CDPATH= cd -- "$ERLKONIG_APP_ROOT" && pwd -P)
+target_root=$(CDPATH= cd -- "$CARGO_TARGET_DIR" && pwd -P)
+install -Dm755 "$target_root/release/erlkonig-linux" "$appdir/usr/bin/erlkonig"
+"$appdir/usr/bin/erlkonig" rust-kit stage \
+    --guests-dir "$app_root/guests" \
+    --out-dir "$appdir/usr/lib/erlkonig/rust-kits" \
+    --target-dir "$target_root/rust-kit"
+"$appdir/usr/bin/erlkonig" rust-kit verify --dir "$appdir/usr/lib/erlkonig/rust-kits" >/dev/null
 install -m755 "$assets/packaging/AppRun" "$appdir/AppRun"
 install -m644 "$assets/packaging/ai.erlkonig.app.desktop" "$appdir/ai.erlkonig.app.desktop"
 "$CARGO_TARGET_DIR/release/examples/linux-icons" "$appdir/usr/share/icons/hicolor"

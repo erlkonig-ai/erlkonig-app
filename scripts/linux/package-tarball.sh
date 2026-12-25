@@ -18,12 +18,22 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name"
 cp "$target/release/erlkonig-linux" "$stage/$name/erlkonig"
+chmod 0755 "$stage/$name/erlkonig"
+case "$target" in
+    /*) abs_target=$target ;;
+    *) abs_target="$PWD/$target" ;;
+esac
+"$stage/$name/erlkonig" rust-kit stage \
+    --guests-dir "$root/guests" \
+    --out-dir "$stage/$name/rust-kits" \
+    --target-dir "$abs_target/rust-kit"
+"$stage/$name/erlkonig" rust-kit verify --dir "$stage/$name/rust-kits" >/dev/null
 cargo run --release --locked -p erlkonig-app --example linux-icons \
     --manifest-path "$root/Cargo.toml" -- "$stage/$name/icons"
 cp -R "$root/notices" "$stage/$name/notices"
 cp "$root/scripts/linux/install-user.sh" "$stage/$name/install-user.sh"
 cp "$root/scripts/linux/ai.erlkonig.app.desktop.in" "$stage/$name/"
-chmod 0755 "$stage/$name/install-user.sh" "$stage/$name/erlkonig"
+chmod 0755 "$stage/$name/install-user.sh"
 
 mkdir -p "$out"
 tar -C "$stage" -czf "$out/$name.tar.gz" "$name"

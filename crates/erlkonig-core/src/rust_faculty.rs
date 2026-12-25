@@ -1046,17 +1046,24 @@ pub fn sign_rust_dep_kits_dir(
 }
 
 /// Locate a release-bundled `rust-kits/` directory adjacent to `exe`, checking:
-/// 1. `<exe_dir>/rust-kits` (Linux staged release directory)
+/// 1. `<exe_dir>/rust-kits` (flat staged release directory)
 /// 2. `<exe_dir>/../Resources/rust-kits` (macOS `.app/Contents/Resources/rust-kits`)
+/// 3. `<exe_dir>/../lib/erlkonig/rust-kits` (Linux FHS user install
+///    `~/.local/bin/erlkonig` and AppImage `AppDir/usr/bin/erlkonig`)
 pub fn discover_bundled_rust_kits_dir_from(exe: &Path) -> Option<PathBuf> {
     let exe_dir = exe.parent()?;
     let adjacent = exe_dir.join(RUST_KITS_SUBDIR);
     if adjacent.is_dir() {
         return Some(adjacent);
     }
-    let resources = exe_dir.parent()?.join("Resources").join(RUST_KITS_SUBDIR);
+    let parent = exe_dir.parent()?;
+    let resources = parent.join("Resources").join(RUST_KITS_SUBDIR);
     if resources.is_dir() {
         return Some(resources);
+    }
+    let linux_lib = parent.join("lib").join("erlkonig").join(RUST_KITS_SUBDIR);
+    if linux_lib.is_dir() {
+        return Some(linux_lib);
     }
     None
 }
@@ -4085,6 +4092,22 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
         assert_eq!(
             discover_bundled_rust_kits_dir_from(&mac_app.join("MacOS/erlkonig")),
             Some(mac_app.join("Resources/rust-kits"))
+        );
+
+        // Linux FHS user install (~/.local/bin/erlkonig) and AppImage
+        // (AppDir/usr/bin/erlkonig) resolve ../lib/erlkonig/rust-kits.
+        let linux_fhs = tmp.path().join("linux-fhs/usr");
+        fs::create_dir_all(linux_fhs.join("bin")).unwrap();
+        fs::create_dir_all(linux_fhs.join("lib/erlkonig/rust-kits")).unwrap();
+        assert_eq!(
+            discover_bundled_rust_kits_dir_from(&linux_fhs.join("bin/erlkonig")),
+            Some(linux_fhs.join("lib/erlkonig/rust-kits"))
+        );
+        // Adjacent <exe_dir>/rust-kits takes precedence over ../lib/erlkonig/rust-kits.
+        fs::create_dir_all(linux_fhs.join("bin/rust-kits")).unwrap();
+        assert_eq!(
+            discover_bundled_rust_kits_dir_from(&linux_fhs.join("bin/erlkonig")),
+            Some(linux_fhs.join("bin/rust-kits"))
         );
 
         assert_eq!(
