@@ -5190,3 +5190,150 @@ fn pile_stored_rust_dep_kit_skips_tampered_kit_and_untrusted_faculty_refuses_pil
     );
     assert_eq!(runtime.on_demand_compile_count.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn faculty_publish_rust_kit_mcp_publishes_idempotently_enforces_trust_and_serves_second_zero_kit_host() {
+    let f = Fixture::new();
+    let faculty_col = f.private_collection("mcp-publish-kit-faculties");
+    let sel_col = f.private_collection("mcp-publish-kit-selection");
+
+    let kit_dir = f._dir.path().join("host-registered-tiny-math");
+    let (disk_kit, _) = build_tiny_math_dep_kit(&kit_dir);
+    let expected_digest = hex::encode(disk_kit.digest().unwrap());
+    let expected_source_digest = hex::encode(disk_kit.source_digest().unwrap());
+
+    let ws = f.register_workspace(
+        "MCP Publish Kit WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+
+    // Host A has `"tiny-math"` registered on disk, but `faculty_col` is NOT trusted yet.
+    let host_a_kits = Arc::new(RwLock::new(BTreeMap::from([(
+        "tiny-math".to_owned(),
+        disk_kit,
+    )])));
+    let runtime_a = Arc::new(
+        WorkspaceFacultyRuntime::with_host_trusted_collections([
+            faculty_col.handle(),
+            sel_col.handle(),
+        ])
+        .with_rust_dep_kits(Arc::clone(&host_a_kits)),
+    );
+    let dispatch_a = f
+        .dispatch(Arc::clone(&runtime_a) as Arc<dyn LoadedFacultyRuntime>, &[])
+        .with_rust_dep_kits(host_a_kits);
+    let mut server_a = open_session(&dispatch_a);
+
+    // 1. Negative security control: untrusted `faculty_col` is refused before publishing.
+    let denied = rpc_call(
+        &mut server_a,
+        2,
+        "faculty_publish_rust_kit",
+        json!({"workspace": ws_hex, "kit": "tiny-math"}),
+    );
+    assert_eq!(denied["result"]["isError"], json!(true), "{denied}");
+    assert!(
+        denied["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted collection"),
+        "{denied}"
+    );
+
+    // Trust `faculty_col` and `sel_col` in NodeStore.
+    {
+        let mut node = NodeStore::open(&f.layout.default_pile(), f.signer.clone()).unwrap();
+        let view = node.config().unwrap();
+        node.set_trusted_faculty_collection(&view, faculty_col.handle(), true)
+            .unwrap();
+        let view = node.config().unwrap();
+        node.set_trusted_faculty_collection(&view, sel_col.handle(), true)
+            .unwrap();
+        node.close().unwrap();
+    }
+
+    // 2. Negative control: unknown host kit is refused cleanly.
+    let missing = rpc_call(
+        &mut server_a,
+        3,
+        "faculty_publish_rust_kit",
+        json!({"workspace": ws_hex, "kit": "does-not-exist"}),
+    );
+    assert_eq!(missing["result"]["isError"], json!(true), "{missing}");
+
+    // 3. First publish succeeds with `already_present: false`.
+    let pub1_msg = rpc_call(
+        &mut server_a,
+        4,
+        "faculty_publish_rust_kit",
+        json!({"workspace": ws_hex, "kit": "tiny-math"}),
+    );
+    let pub1: Value = serde_json::from_str(&call_text(&pub1_msg)).expect("pub1 json");
+    assert_eq!(pub1["kit"], json!("tiny-math"), "{pub1}");
+    assert_eq!(pub1["digest"], json!(expected_digest), "{pub1}");
+    assert_eq!(pub1["source_digest"], json!(expected_source_digest), "{pub1}");
+    assert_eq!(pub1["file_count"], json!(1), "{pub1}");
+    assert_eq!(pub1["already_present"], json!(false), "{pub1}");
+
+    // 4. Repeat publish is idempotent (`already_present: true`, same entity).
+    let pub2_msg = rpc_call(
+        &mut server_a,
+        5,
+        "faculty_publish_rust_kit",
+        json!({"workspace": ws_hex, "kit": "tiny-math"}),
+    );
+    let pub2: Value = serde_json::from_str(&call_text(&pub2_msg)).expect("pub2 json");
+    assert_eq!(pub2["already_present"], json!(true), "{pub2}");
+    assert_eq!(pub2["entity"], pub1["entity"], "{pub2}");
+    assert_eq!(pub2["digest"], pub1["digest"], "{pub2}");
+
+    // 5. Delete Host A's disk kit dir, open Host B with ZERO host-registered disk kits,
+    //    and compile + execute a guest against the pile-published kit straight over MCP!
+    std::fs::remove_dir_all(&kit_dir).unwrap();
+    assert!(!kit_dir.exists());
+
+    let runtime_b = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        faculty_col.handle(),
+        sel_col.handle(),
+    ]));
+    let dispatch_b = f.dispatch(Arc::clone(&runtime_b) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server_b = open_session(&dispatch_b);
+
+    let comp_msg = rpc_call(
+        &mut server_b,
+        2,
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws_hex,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "kit": "tiny-math",
+            "files": [
+                {"path": "lib.rs", "source": tiny_math_guest_lib_rs("3")},
+                {"path": "abi.rs", "source": RUST_PILE_GUEST_ABI_RS},
+            ],
+            "tools": [{
+                "name": "tiny_math_from_mcp_kit",
+                "description": "Compiled on Host B with zero disk kits",
+                "input_schema": RUST_HELLO_SCHEMA,
+                "entry_symbol": RUST_GUEST_EXPORT,
+            }],
+        }),
+    );
+    let comp: Value = serde_json::from_str(&call_text(&comp_msg)).expect("comp json");
+    assert_eq!(comp["kit_source"], json!("pile"), "{comp}");
+    assert_eq!(comp["kit_digest"], json!(expected_digest), "{comp}");
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server_b,
+            3,
+            "tiny_math_from_mcp_kit",
+            json!({"workspace": ws_hex, "name": "Ada"}),
+        )),
+        "triple-v3=21"
+    );
+}

@@ -80,8 +80,17 @@ pub(crate) const FACULTY_SELECT: Tool = Tool {
     input_schema: r#"{"type":"object","properties":{"tool":{"type":"string","minLength":1},"active":{"type":"boolean"},"revision":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$"},"build_input_digest":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"artifact_digest":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"source_digest":{"type":"string","pattern":"^[0-9A-Fa-f]{64}$"},"allowed_optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"allowed_write_roles":{"type":"array","items":{"type":"string"},"default":[]}},"required":["tool","active"],"additionalProperties":false}"#,
 };
 
+pub(crate) const FACULTY_PUBLISH_RUST_KIT: Tool = Tool {
+    name: "faculty_publish_rust_kit",
+    description: "Publish one host-registered compiled Rust dependency kit (e.g. `erlkonig-guest`) and its verified `.rlib`/`.rmeta`/`.so`/`.dylib` blobs into this workspace's `faculty` collection as a canonical zero-JSON `ERDK\x01` manifest so synced hosts on the same target and toolchain can compile and load kit-linked Rust faculties without a local `rust-kits/` disk directory. Requires the workspace's `faculty` collection to be BOTH host-trusted (via config_set_trusted_faculty_collection) AND WRITE-admitted. Idempotent when the exact kit digest is already present in the collection.",
+    input_schema: r#"{"type":"object","properties":{"kit":{"type":"string","minLength":1,"description":"Name of the host-registered Rust dependency kit to publish (check faculty_list rust_kits)."}},"required":["kit"],"additionalProperties":false}"#,
+};
+
 pub(crate) fn is_reserved_faculty_tool(name: &str) -> bool {
-    name == FACULTY_LIST.name || name == FACULTY_COMPILE_PUBLISH.name || name == FACULTY_SELECT.name
+    name == FACULTY_LIST.name
+        || name == FACULTY_COMPILE_PUBLISH.name
+        || name == FACULTY_SELECT.name
+        || name == FACULTY_PUBLISH_RUST_KIT.name
 }
 
 #[derive(Deserialize)]
@@ -300,6 +309,12 @@ impl Drop for ScratchBuildDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishRustKitArgs {
+    kit: String,
 }
 
 #[derive(Deserialize)]
@@ -1474,6 +1489,107 @@ pub(crate) fn call_faculty_tool(
                     resp
                 }
             }
+        }
+        "faculty_publish_rust_kit" => {
+            let args: PublishRustKitArgs = mcp::decode_arguments(arguments)?;
+            let faculty_handle = storage
+                .collection_routes()
+                .and_then(|routes| routes.get(&FACULTY_SCOPE_ID).copied())
+                .ok_or_else(|| {
+                    mcp::invalid_arguments(
+                        "workspace has no faculty role; add one via config_edit_workspace(add_private_role: \"faculty\")",
+                    )
+                })?;
+
+            // Host consent gate BEFORE reading host kit bytes or discovering rustc.
+            if !trusted_collections.contains(&faculty_handle) {
+                bail!(
+                    "host has not consented to publish native Rust dependency kits into untrusted collection {}; trust it first via config_set_trusted_faculty_collection",
+                    format_handle(faculty_handle)
+                );
+            }
+
+            let faculty_col = storage.with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                storage.open_collection_write_as(
+                    writer.store(),
+                    FACULTY_SCOPE_ID,
+                    &node,
+                    runtime,
+                )
+            })?;
+
+            let kit = rust_dep_kits.get(&args.kit).ok_or_else(|| {
+                anyhow!(
+                    "unknown host-registered Rust dependency kit {:?}; check faculty_list for host-registered rust_kits",
+                    args.kit
+                )
+            })?;
+            let compiled_digest = kit
+                .digest()
+                .map_err(|e| anyhow!("validate Rust dependency kit {:?}: {e}", args.kit))?;
+            let source_digest = kit
+                .source_digest()
+                .map_err(|e| anyhow!("validate Rust dependency kit {:?}: {e}", args.kit))?;
+            let tc = RustToolchain::discover_for_host()
+                .map_err(|e| anyhow!("discover Rust toolchain: {e}"))?;
+
+            let existing = loaded_faculty::find_pile_rust_dep_kit(
+                storage,
+                faculty_col,
+                &tc.target_triple,
+                &tc.version,
+                Some(&args.kit),
+                Some(source_digest),
+            )?;
+            let (entity_id, already_present) = if let Some((_, pile_kit)) = existing
+                && pile_kit.digest().ok() == Some(compiled_digest)
+            {
+                let matching_entity = loaded_faculty::list_pile_rust_dep_kits(storage)?
+                    .into_iter()
+                    .find(|k| {
+                        k.name == args.kit
+                            && k.target_triple == tc.target_triple
+                            && k.toolchain_version == tc.version
+                            && k.kit_digest == hex::encode(compiled_digest)
+                    })
+                    .map(|k| k.entity_id);
+                if let Some(id) = matching_entity {
+                    (id, true)
+                } else {
+                    let id = loaded_faculty::publish_rust_dep_kit(
+                        storage,
+                        faculty_col,
+                        &args.kit,
+                        &tc.target_triple,
+                        &tc.version,
+                        kit,
+                    )?;
+                    (id, false)
+                }
+            } else {
+                let id = loaded_faculty::publish_rust_dep_kit(
+                    storage,
+                    faculty_col,
+                    &args.kit,
+                    &tc.target_triple,
+                    &tc.version,
+                    kit,
+                )?;
+                (id, false)
+            };
+
+            json!({
+                "entity": format!("{entity_id:X}"),
+                "kit": args.kit,
+                "target_triple": tc.target_triple,
+                "toolchain": tc.version,
+                "digest": hex::encode(compiled_digest),
+                "source_digest": hex::encode(source_digest),
+                "direct_crates": kit.direct.keys().cloned().collect::<Vec<_>>(),
+                "file_count": kit.files.len(),
+                "already_present": already_present,
+            })
         }
         "faculty_select" => {
             let args: SelectArgs = mcp::decode_arguments(arguments)?;

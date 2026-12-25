@@ -187,6 +187,12 @@ impl WorkspaceDispatch {
             &faculty_mcp::FACULTY_SELECT,
             faculty_mcp::FACULTY_SELECT.input_schema,
         )?;
+        register_tool(
+            &mut tools,
+            &mut schemas,
+            &faculty_mcp::FACULTY_PUBLISH_RUST_KIT,
+            faculty_mcp::FACULTY_PUBLISH_RUST_KIT.input_schema,
+        )?;
         Ok(Self {
             node,
             backing,
@@ -676,6 +682,7 @@ impl Faculty for WorkspaceDispatch {
                 faculty_mcp::FACULTY_LIST.name,
                 faculty_mcp::FACULTY_COMPILE_PUBLISH.name,
                 faculty_mcp::FACULTY_SELECT.name,
+                faculty_mcp::FACULTY_PUBLISH_RUST_KIT.name,
             ]);
             let rust_kits_snapshot = self
                 .rust_dep_kits
