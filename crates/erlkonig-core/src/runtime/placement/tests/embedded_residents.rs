@@ -1555,3 +1555,173 @@ fn embedded_resident_rapid_context_full_loop_stops_at_spawn_guard() -> Result<()
     runtime.finish()?;
     Ok(())
 }
+
+#[cfg(all(feature = "embedded-mini", target_os = "linux"))]
+#[test]
+fn local_mind_online_learning_provision_validates_and_persists_resident_dag_cleanly() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (fixture, publisher) = declared(&temp, &Model::new(2), &[])?;
+    let path = temp.path().join("shared-model-ol.json");
+    let model_file = temp.path().join("model-not-opened.pile");
+    let spec = genid().id;
+    let base_root = genid().id;
+    let collection =
+        publisher.storage().selected_workspace().unwrap().routes[&schema::DEFAULT_SCOPE_ID];
+    let mut provision = serde_json::json!({
+        "workspace": format!("{:x}", fixture.provision.workspace),
+        "model_spec": format!("{spec:x}"),
+        "model_root": format!("{base_root:x}"),
+        "model_pile": model_file,
+        "model_collection": hex::encode(collection.raw),
+        "system_prompt": "scratch",
+        "context_window_tokens": 1024,
+        "memory_chars": 256,
+        "initial_token_price_limit": 1024,
+        "required_available_bytes": 1,
+        "resource_policy": {
+            "evidence": "synthetic parser fixture",
+            "bind_host_bytes": 1,
+            "bind_charged_bytes": 1,
+            "reserve_host_bytes": 1,
+            "reserve_charged_bytes": 1,
+            "reclaim_credit_cap_bytes": 0,
+            "full_stall_avg10_limit_percent": 10,
+            "host_full_stall_avg10_limit_percent": 10
+        },
+        "max_sessions": 2,
+        "total_context_tokens": 2048,
+        "resident_kv_tokens": 256,
+        "tensor_pool_bytes": 1024,
+        "online_learning": {
+            "lr": 0.05,
+            "stochastic": true,
+            "anchor_weight": 1.0,
+            "seed": 42,
+            "anchor_rows": 4,
+            "learn_cover": false,
+            "residents": ["resident-alpha"]
+        }
+    });
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    fixture.provision.clone().with_local_mind(&path)?;
+
+    // Reject invalid lr, negative anchor_weight, empty resident, duplicate resident, bad collection hex.
+    for bad in [
+        serde_json::json!({"lr": 0.0, "residents": ["resident-alpha"]}),
+        serde_json::json!({"lr": -0.1, "residents": ["resident-alpha"]}),
+        serde_json::json!({"anchor_weight": -1.0, "residents": ["resident-alpha"]}),
+        serde_json::json!({"residents": ["   "]}),
+        serde_json::json!({"residents": ["resident-alpha", "resident-alpha"]}),
+        serde_json::json!({"collection": "not-64-hex"}),
+    ] {
+        provision["online_learning"] = bad;
+        std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+        assert!(
+            fixture.provision.clone().with_local_mind(&path).is_err(),
+            "expected invalid online_learning provision to fail closed"
+        );
+    }
+
+    // Storage round-trip: persist step 3, persist step 7, persist another persona at step 99,
+    // verify reload picks step 7 for pazaz, ignores makap, and 0-step persist writes nothing.
+    let storage = publisher.storage();
+    let opts = drive::mini::OnlineLearnOptions::default();
+    let hidden = 64usize;
+    let inter = 32usize;
+    let patch1 = vec![drive::mind::LearnedExpertPatch {
+        layer: 23,
+        expert: 5,
+        w13_codes: Some(vec![0x3Cu8; 2 * inter * hidden]),
+        w2_codes: Some(vec![0x40u8; hidden * inter]),
+    }];
+    let patch2 = vec![drive::mind::LearnedExpertPatch {
+        layer: 23,
+        expert: 5,
+        w13_codes: Some(vec![0x42u8; 2 * inter * hidden]),
+        w2_codes: None,
+    }];
+    let (r1, leaves1) = super::super::mini::persist_resident_overrides_to_storage(
+        storage,
+        collection,
+        base_root,
+        "resident-alpha",
+        Some(genid().id),
+        3,
+        &opts,
+        hidden,
+        inter,
+        &patch1,
+    )?
+    .expect("step 3 persisted");
+    assert_eq!(leaves1, 2);
+    let (r2, leaves2) = super::super::mini::persist_resident_overrides_to_storage(
+        storage,
+        collection,
+        base_root,
+        "resident-alpha",
+        Some(genid().id),
+        7,
+        &opts,
+        hidden,
+        inter,
+        &patch2,
+    )?
+    .expect("step 7 persisted");
+    assert_eq!(leaves2, 1);
+    assert_ne!(r1, r2);
+    let _other = super::super::mini::persist_resident_overrides_to_storage(
+        storage,
+        collection,
+        base_root,
+        "resident-beta",
+        None,
+        99,
+        &opts,
+        hidden,
+        inter,
+        &patch1,
+    )?;
+    // Zero-step persist is a clean no-op.
+    assert!(
+        super::super::mini::persist_resident_overrides_to_storage(
+            storage,
+            collection,
+            base_root,
+            "resident-alpha",
+            None,
+            0,
+            &opts,
+            hidden,
+            inter,
+            &patch2,
+        )?
+        .is_none()
+    );
+
+    let (got_root, got_steps, got_experts) =
+        super::super::mini::load_resident_overrides_from_storage(
+            storage,
+            collection,
+            base_root,
+            "resident-alpha",
+        )?
+        .expect("expected pazaz override");
+    assert_eq!(got_root, r2);
+    assert_eq!(got_steps, 7);
+    assert_eq!(got_experts.len(), 1);
+    assert_eq!(got_experts[0].expert, 5);
+    assert_eq!(
+        got_experts[0].w13_codes.as_deref(),
+        Some(vec![0x42u8; 2 * inter * hidden].as_slice())
+    );
+    assert!(
+        super::super::mini::load_resident_overrides_from_storage(
+            storage,
+            collection,
+            base_root,
+            "resident-unlisted",
+        )?
+        .is_none()
+    );
+    Ok(())
+}

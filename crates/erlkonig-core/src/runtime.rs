@@ -3856,6 +3856,7 @@ mod tests {
                     transcript: "hello in-process".into(),
                     wav: vec![0x52, 0x49, 0x46, 0x46, 9, 8, 7, 6],
                     attachment: None,
+                    speaker: None,
                 },
                 10,
             )
@@ -3868,6 +3869,7 @@ mod tests {
                     start_ms: 1_765_000_000_000,
                     heard_ms: 1_765_000_001_000,
                     text: "hello".into(),
+                    speaker: None,
                 },
                 10,
             )

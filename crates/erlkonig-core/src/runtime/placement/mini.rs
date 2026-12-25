@@ -20,7 +20,7 @@ use drive::{
 use faculties::{memory::Memory, storage::Storage};
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, atomic::Ordering},
@@ -103,6 +103,84 @@ struct Provision {
     /// live even before any local Mini resident attaches.
     #[serde(default)]
     immune_watcher_eager_bind: bool,
+    /// Optional opt-in native Layer-23 MXFP8 online learning configuration.
+    /// Absent (or with an empty `residents` list) leaves every resident strictly frozen.
+    #[serde(default)]
+    online_learning: Option<OnlineLearningProvision>,
+}
+
+fn default_learn_lr() -> f32 {
+    0.05
+}
+fn default_true() -> bool {
+    true
+}
+fn default_learn_anchor_weight() -> f32 {
+    1.0
+}
+fn default_learn_anchor_rows() -> usize {
+    4
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OnlineLearningProvision {
+    #[serde(default = "default_learn_lr")]
+    lr: f32,
+    #[serde(default = "default_true")]
+    stochastic: bool,
+    #[serde(default = "default_learn_anchor_weight")]
+    anchor_weight: f32,
+    #[serde(default)]
+    seed: u32,
+    #[serde(default = "default_learn_anchor_rows")]
+    anchor_rows: usize,
+    #[serde(default)]
+    learn_cover: bool,
+    /// Explicit opt-in list of resident persona labels allowed to learn online.
+    /// Empty list keeps all residents strictly frozen.
+    #[serde(default)]
+    residents: Vec<String>,
+    /// Optional 64-hex collection handle on the node's own pile for persisting
+    /// and reloading resident override roots (defaults to `model_collection`).
+    #[serde(default)]
+    collection: Option<String>,
+}
+
+impl OnlineLearningProvision {
+    fn to_drive_options(&self) -> drive::mini::OnlineLearnOptions {
+        drive::mini::OnlineLearnOptions {
+            lr: self.lr,
+            stochastic: self.stochastic,
+            anchor_weight: self.anchor_weight,
+            seed: self.seed,
+            anchor_rows: self.anchor_rows,
+            learn_cover: self.learn_cover,
+        }
+    }
+
+    fn allows(&self, persona: &str) -> bool {
+        self.residents.iter().any(|r| r == persona)
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.to_drive_options().validate()?;
+        let mut seen = HashSet::new();
+        for name in &self.residents {
+            ensure!(
+                !name.trim().is_empty(),
+                "online_learning.residents entries must be non-empty"
+            );
+            ensure!(
+                seen.insert(name.as_str()),
+                "duplicate online_learning resident {name:?}"
+            );
+        }
+        if let Some(ref col) = self.collection {
+            crate::config::parse_handle(col)?;
+        }
+        Ok(())
+    }
 }
 
 /// Shared slot publishing the live [`LocalSessions`] handle once the Mini model
@@ -203,6 +281,9 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
             "local mind immune_watcher_eager_bind requires immune_watcher_pile"
         );
     }
+    if let Some(ref ol) = p.online_learning {
+        ol.validate()?;
+    }
     let spec = Id::from_hex(&p.model_spec).context("invalid model specification ID")?;
     let options = ModelOptions {
         path: p.model_pile.clone(),
@@ -280,6 +361,7 @@ impl ResidentModel for Mini {
             worker: Default::default(),
             monitor: Mutex::new(Some(monitor)),
             visual_maintainer: Default::default(),
+            learn_meta: Default::default(),
         }))
     }
 }
@@ -291,6 +373,9 @@ struct Sessions {
     worker: Mutex<Option<thread::JoinHandle<Result<()>>>>,
     monitor: Mutex<Option<thread::JoinHandle<Result<()>>>>,
     visual_maintainer: Mutex<Option<thread::JoinHandle<Result<()>>>>,
+    /// Per-persona `(prior_cumulative_steps, hidden, inter)` recorded when a
+    /// consented learning resident attaches so exit persistence records exact metadata.
+    learn_meta: Mutex<HashMap<String, (u64, usize, usize)>>,
 }
 
 impl Sessions {
@@ -398,7 +483,7 @@ impl ResidentSessions for Sessions {
             .context("missing admitted workspace")?
             .clone();
         let limit = self.mini.provision.initial_token_price_limit.get();
-        let admitted = startup::prepare_within(
+        let mut admitted = startup::prepare_within(
             self.mini.options.clone(),
             prepared,
             native.catalog(),
@@ -408,6 +493,43 @@ impl ResidentSessions for Sessions {
             admitted.model_spec() == self.mini.spec,
             "prepared release differs from the declared model"
         );
+        if let Some(ref ol) = self.mini.provision.online_learning
+            && ol.allows(native.persona())
+        {
+            let col_hex = ol
+                .collection
+                .as_deref()
+                .unwrap_or(&self.mini.provision.model_collection);
+            let col_handle = crate::config::parse_handle(col_hex)?;
+            let (hidden, inter) = admitted.model_dims()?;
+            let loaded = load_resident_overrides_from_storage(
+                native.storage(),
+                col_handle,
+                self.mini.options.root,
+                native.persona(),
+            )?;
+            let prior_steps = match loaded {
+                Some((ov_root, steps, experts)) => {
+                    eprintln!(
+                        "Mini online learning resumed for {}: override_root={ov_root:X} ({steps} prior steps, {} experts)",
+                        native.persona(),
+                        experts.len()
+                    );
+                    admitted = admitted
+                        .with_online_learning(ol.to_drive_options())?
+                        .with_initial_learned_experts(experts);
+                    steps
+                }
+                None => {
+                    admitted = admitted.with_online_learning(ol.to_drive_options())?;
+                    0
+                }
+            };
+            self.learn_meta
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(native.persona().to_owned(), (prior_steps, hidden, inter));
+        }
         let (prompt, floor) = admitted.initial_token_counts();
         check_initial_token_price(prompt, floor, limit)?;
         eprintln!("Mini initial tokens: prompt={prompt} floor={floor} limit={limit}");
@@ -442,6 +564,56 @@ impl ResidentSessions for Sessions {
     }
     fn warm_watcher(&self) -> Result<()> {
         self.spawn_owner_if_needed()
+    }
+    fn persist_learned_weights(
+        &self,
+        storage: &Storage,
+        persona: &str,
+        archive_tail: Option<Id>,
+        session_steps: u64,
+        experts: Vec<drive::mind::LearnedExpertPatch>,
+    ) -> Result<Option<(Id, usize)>> {
+        if session_steps == 0 || experts.is_empty() {
+            return Ok(None);
+        }
+        let Some(ref ol) = self.mini.provision.online_learning else {
+            return Ok(None);
+        };
+        if !ol.allows(persona) {
+            return Ok(None);
+        }
+        let (prior_steps, hidden, inter) = self
+            .learn_meta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(persona)
+            .copied()
+            .context("missing model dims for learning resident persistence")?;
+        let col_hex = ol
+            .collection
+            .as_deref()
+            .unwrap_or(&self.mini.provision.model_collection);
+        let col_handle = crate::config::parse_handle(col_hex)?;
+        let total_steps = prior_steps.saturating_add(session_steps);
+        let outcome = persist_resident_overrides_to_storage(
+            storage,
+            col_handle,
+            self.mini.options.root,
+            persona,
+            archive_tail,
+            total_steps,
+            &ol.to_drive_options(),
+            hidden,
+            inter,
+            &experts,
+        )?;
+        if outcome.is_some() {
+            self.learn_meta
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(persona.to_owned(), (total_steps, hidden, inter));
+        }
+        Ok(outcome)
     }
     fn finish(&self) -> Result<()> {
         self.stop.cancel();
@@ -796,4 +968,69 @@ mod tests {
         }
     }
 
+}
+
+
+/// Read a resident's latest persisted Layer-23 MXFP8 override root directly from
+/// `collection` on the node's own `Storage` (zero second `.pile` open).
+pub(super) fn load_resident_overrides_from_storage(
+    storage: &Storage,
+    collection: triblespace::core::collection::CollectionHandle,
+    base_root: Id,
+    persona: &str,
+) -> Result<Option<(Id, u64, Vec<drive::mini::LearnedExpertPayload>)>> {
+    storage.with_authored(|writer, _runtime| {
+        use triblespace::core::repo::SnapshotSource;
+        let snapshot = writer.store().snapshot()?;
+        let Ok(col) = triblespace::core::collection::Collection::<
+            triblespace::prelude::blobencodings::SimpleArchive,
+        >::open(&snapshot, collection) else {
+            return Ok(None);
+        };
+        let facts = faculties::storage::stored_facts_with_residual(&snapshot, col)?;
+        startup::load_latest_resident_expert_overrides(&facts, &snapshot, base_root, persona)
+    })
+}
+
+/// Publish a resident's changed Layer-23 MXFP8 experts as a standard `MiniRoot`
+/// DAG child directly into `collection` on the node's own `Storage` (legacy or `/38` keyed).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn persist_resident_overrides_to_storage(
+    storage: &Storage,
+    collection: triblespace::core::collection::CollectionHandle,
+    base_root: Id,
+    persona: &str,
+    archive_tail: Option<Id>,
+    total_steps: u64,
+    opts: &drive::mini::OnlineLearnOptions,
+    hidden: usize,
+    inter: usize,
+    experts: &[drive::mind::LearnedExpertPatch],
+) -> Result<Option<(Id, usize)>> {
+    if total_steps == 0 || experts.is_empty() {
+        return Ok(None);
+    }
+    storage.with_authored(|writer, _runtime| {
+        use triblespace::core::repo::{SnapshotSource, StorageFlush};
+        let snapshot = writer.store().snapshot()?;
+        let col = triblespace::core::collection::Collection::<
+            triblespace::prelude::blobencodings::SimpleArchive,
+        >::open(&snapshot, collection)
+        .context("open model collection for resident online-learning persistence")?;
+        drop(snapshot);
+        let (ov_root, frag, leaf_count) = startup::build_resident_override_fragment(
+            writer.store(),
+            base_root,
+            persona,
+            archive_tail,
+            total_steps,
+            opts,
+            hidden,
+            inter,
+            experts,
+        )?;
+        writer.commit(col, frag)?;
+        writer.store().flush()?;
+        Ok(Some((ov_root, leaf_count)))
+    })
 }

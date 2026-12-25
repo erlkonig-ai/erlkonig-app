@@ -71,6 +71,18 @@ pub trait ResidentSessions: Send + Sync {
     fn warm_watcher(&self) -> Result<()> {
         Ok(())
     }
+    /// Persist a consented learning resident's changed Layer-23 MXFP8 experts
+    /// into the model collection on clean context exit/rest/rollover.
+    fn persist_learned_weights(
+        &self,
+        _storage: &Storage,
+        _persona: &str,
+        _archive_tail: Option<Id>,
+        _session_steps: u64,
+        _experts: Vec<drive::mind::LearnedExpertPatch>,
+    ) -> Result<Option<(Id, usize)>> {
+        Ok(None)
+    }
     fn finish(&self) -> Result<()> {
         Ok(())
     }
@@ -689,6 +701,34 @@ fn live(
                 .set((person, run))
                 .map_err(|_| anyhow::anyhow!("duplicate run binding"))?;
             shell.run_each(Extent::Live, stop.flag(), |_| {})?;
+            let learned_steps = shell.learned_steps();
+            if learned_steps > 0
+                && let Some(experts) = shell.export_learned_experts()?
+                && !experts.is_empty()
+            {
+                let tail = shell.native_archive_tail();
+                match sessions.persist_learned_weights(
+                    storage,
+                    &placement.name,
+                    tail,
+                    learned_steps,
+                    experts,
+                ) {
+                    Ok(Some((ov_root, leaves))) => {
+                        eprintln!(
+                            "Mini online learning persisted for {}: root={ov_root:X} ({leaves} leaves, +{learned_steps} steps)",
+                            placement.name
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!(
+                            "Mini online learning persistence failed for {}: {error:#}",
+                            placement.name
+                        );
+                    }
+                }
+            }
             Ok(if shell.context_exhausted() {
                 LifeEnd::ContextFull { run }
             } else {
