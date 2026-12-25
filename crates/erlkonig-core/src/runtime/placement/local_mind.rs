@@ -252,3 +252,36 @@ pub(super) fn bind_preflight_and_reclaim(
     }
     Ok(())
 }
+
+/// Validate an optional Soma HTTP(S) origin matching `drive::perception::base_url`.
+pub(crate) fn validate_soma_url(raw: &str) -> Result<()> {
+    let url = reqwest::Url::parse(raw).context("parse local mind soma_url")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && matches!(url.path(), "" | "/")
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "local mind soma_url must be an HTTP(S) origin"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_soma_url;
+
+    #[test]
+    fn validate_soma_url_accepts_origins_and_rejects_paths_queries_and_userinfo() {
+        assert!(validate_soma_url("http://127.0.0.1:8765").is_ok());
+        assert!(validate_soma_url("http://127.0.0.1:8765/").is_ok());
+        assert!(validate_soma_url("https://reachy.local:8443").is_ok());
+        assert!(validate_soma_url("ftp://127.0.0.1:8765").is_err());
+        assert!(validate_soma_url("http://127.0.0.1:8765/camera/stream").is_err());
+        assert!(validate_soma_url("http://127.0.0.1:8765/?a=1").is_err());
+        assert!(validate_soma_url("http://127.0.0.1:8765/#frag").is_err());
+        assert!(validate_soma_url("http://user:pass@127.0.0.1:8765").is_err());
+    }
+}

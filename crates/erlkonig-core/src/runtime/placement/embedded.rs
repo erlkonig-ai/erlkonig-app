@@ -37,6 +37,10 @@ pub trait ResidentModel: Send + Sync {
     fn tool_presentation(&self) -> drive::tool_index::ToolPresentation {
         drive::tool_index::ToolPresentation::Indexed
     }
+    /// Optional Soma HTTP(S) origin attached as ephemeral camera perception (`with_soma`).
+    fn soma_url(&self) -> Option<&str> {
+        None
+    }
     fn bind(&self, stop: ResidentStop) -> Result<Arc<dyn ResidentSessions>>;
 }
 
@@ -546,6 +550,9 @@ fn live(
         model.tool_presentation(),
     )
     .context(Opening)?;
+    if let Some(url) = model.soma_url() {
+        prepared = prepared.with_soma(Some(url)).context(Opening)?;
+    }
     if placement.tip.is_none() {
         let brief = view
             .briefed
