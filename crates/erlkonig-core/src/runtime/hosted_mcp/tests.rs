@@ -2632,3 +2632,86 @@ fn placement_incomplete_returns_503_and_recovers_on_same_session_while_withdrawn
         "refused 503 write must not execute: {body}"
     );
 }
+
+
+#[test]
+fn node_dispatch_replaces_same_place_zooid_rights_while_hosted_run_cannot() -> Result<()> {
+    use faculties::spawn::{LaunchConfig, Spawn, declaration::Rights};
+    let (h, a, _) = Harness::start();
+    let client = h.client();
+    let (_, node_sess, _) = h.init_session(&client, &h.node_token);
+    let node_sess = node_sess.unwrap();
+    let node_call = |name: &str, mut args: Value| -> Value {
+        args["workspace"] = json!(format!("{:X}", a.id));
+        let (_, body) = h.post(
+            &client,
+            &h.node_token,
+            &node_sess,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}),
+        );
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+
+    let added = node_call("relations_add", json!({"label":"origin"}));
+    assert!(added["result"]["isError"] != true, "{added}");
+    let origin_text = added["result"]["content"][0]["text"].as_str().unwrap();
+    let origin_hex = origin_text
+        .split_whitespace()
+        .find(|tok| tok.len() == 32 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+        .context("missing origin persona id")?;
+    let origin_id = Id::from_hex(origin_hex).context("invalid origin persona id")?;
+
+    // Step A: node declares a named zooid here with empty rights (e.g. after a cross-host move).
+    let spawned = node_call(
+        "zooid_spawn",
+        json!({"brief":"same-place ceiling probe","spawner":"origin","here":true,"rights":[]}),
+    );
+    assert!(spawned["result"]["isError"] != true, "{spawned}");
+    let text = spawned["result"]["content"][0]["text"].as_str().unwrap();
+    let zname = text.lines().next().unwrap().to_owned();
+
+    // A hosted run with full delegate access still cannot widen that zooid's ceiling at the same place.
+    let run_id = *genid();
+    let cred_path = h
+        .authority
+        .provision("origin", origin_id, run_id, a.clone())?;
+    let run_token = fs::read_to_string(cred_path)?;
+    let (_, run_sess, _) = h.init_session(&client, &run_token);
+    let run_sess = run_sess.unwrap();
+    let (_, run_body) = h.post(
+        &client,
+        &run_token,
+        &run_sess,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"zooid_spawn","arguments":{"name":zname,"spawner":"origin","here":true,"rights":["read","write","delegate"]}}}),
+    );
+    let run_reply: Value = serde_json::from_str(&run_body)?;
+    assert!(
+        run_reply["result"]["isError"] == true && run_body.contains("redeclaration would expand workspace rights"),
+        "hosted run must not widen ceiling: {run_body}"
+    );
+
+    // Step B: the trusted node caller (WorkspaceDispatch) replaces the single standing ceiling in place.
+    let replaced = node_call(
+        "zooid_spawn",
+        json!({"name":zname,"spawner":"origin","here":true,"rights":["read","write","delegate"]}),
+    );
+    assert!(
+        replaced["result"]["content"].is_array() && replaced["result"]["isError"] != true,
+        "node caller must replace same-place ceiling: {replaced}"
+    );
+
+    let node = h.storage.node_key()?.id();
+    let storage = h.storage.clone().with_workspace(a.clone(), node);
+    let spawn = Spawn::new(storage.clone(), LaunchConfig::under_home(h.dir.path()));
+    let placed = spawn.placed(spawn.local_host()?)?;
+    let placement = placed.here().next().context("missing placement")?;
+    let rights = Rights::for_placement(&storage, placement)?;
+    assert_eq!(
+        rights.access(&a.routes),
+        Some(Access {
+            writable: true,
+            delegate: true
+        })
+    );
+    Ok(())
+}
