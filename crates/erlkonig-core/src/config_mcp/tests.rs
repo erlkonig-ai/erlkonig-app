@@ -5947,3 +5947,178 @@ fn destination_preflight_coverage_checks_admitted_pairs_and_disclosure() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn shared_destination_carry_and_switch_respect_coverage_and_readonly_peers() -> Result<()> {
+    for keyed in [false, true] {
+        let a = Fixture::with_keyed(keyed);
+        let b = Fixture::with_keyed(keyed);
+        let root = shared_destination(&a, &b);
+        let dest_str = format!("blake3:{}", hex::encode(root.raw));
+
+        let sa = a.create("Shared Work");
+        let original_a = a.workspace(&sa);
+        let added = call(&a.dispatch, "goals_add", json!({"workspace": sa, "title": "Milestone"}))?;
+        let goal_id = added.trim().strip_prefix("Added goal ").context("goal receipt")?.to_owned();
+
+        // Owner-private config_migrate_workspace still refuses a workspace whose target is shared;
+        // existing private-only contract is untouched.
+        let sb = b.create("Shared Work");
+
+        // Switch preview writes zero bytes and blocks while missing_in_destination_count > 0.
+        let bytes_a = std::fs::metadata(&a.config.binding.pile)?.len();
+        let obs_a = a.inspect()["observation"].clone();
+        let sw_preview = a.call("config_switch_workspace_destination", json!({
+            "observation": obs_a,
+            "source_workspace": sa,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+        }))?;
+        assert_eq!(std::fs::metadata(&a.config.binding.pile)?.len(), bytes_a);
+        assert_eq!(sw_preview["applied"], false);
+        assert_eq!(sw_preview["ready_to_apply"], false);
+        assert!(!sw_preview["blockers"].as_array().unwrap().is_empty());
+        assert!(a.call("config_switch_workspace_destination", json!({
+            "observation": obs_a,
+            "source_workspace": sa,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        })).is_err());
+
+        // Read-only peer b is blocked from carrying (preview and apply).
+        let bytes_b = std::fs::metadata(&b.config.binding.pile)?.len();
+        let carry_b_prev = b.call("config_carry_workspace_sources", json!({
+            "observation": b.inspect()["observation"],
+            "source_workspace": sb,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+        }))?;
+        assert_eq!(std::fs::metadata(&b.config.binding.pile)?.len(), bytes_b);
+        assert_eq!(carry_b_prev["ready_to_apply"], false);
+        assert!(b.call("config_carry_workspace_sources", json!({
+            "observation": b.inspect()["observation"],
+            "source_workspace": sb,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        })).is_err());
+
+        // Unrelated workspace aliasing destination blocks carry and switch.
+        let alias = a.call("config_create_workspace", json!({
+            "observation": a.inspect()["observation"],
+            "label": "Alias",
+            "destination": dest_str,
+        }))?["workspace"].clone();
+        let aliased = a.call("config_carry_workspace_sources", json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": sa,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+        }))?;
+        assert_eq!(aliased["ready_to_apply"], false);
+        assert!(aliased["blockers"].as_array().unwrap().iter().any(|v| v.as_str().unwrap_or("").contains("aliases")));
+        a.call("config_remove_workspace", json!({
+            "observation": a.inspect()["observation"],
+            "workspace": alias,
+        }))?;
+
+        // Writer a previews carry (zero bytes) then applies carry without changing Config.
+        let bytes_a2 = std::fs::metadata(&a.config.binding.pile)?.len();
+        let obs_before_carry = a.inspect()["observation"].clone();
+        let carry_prev = a.call("config_carry_workspace_sources", json!({
+            "observation": obs_before_carry,
+            "source_workspace": sa,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+        }))?;
+        assert_eq!(std::fs::metadata(&a.config.binding.pile)?.len(), bytes_a2);
+        assert_eq!(carry_prev["applied"], false);
+        assert_eq!(carry_prev["ready_to_apply"], true);
+        assert!(carry_prev["carry"]["carried_net_new"].as_u64().unwrap() >= 1);
+
+        let carry_1 = a.call("config_carry_workspace_sources", json!({
+            "observation": obs_before_carry,
+            "source_workspace": sa,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }))?;
+        assert_eq!(carry_1["applied"], true);
+        assert_eq!(carry_1["config_unchanged"], true);
+        assert_eq!(a.inspect()["observation"], obs_before_carry);
+        assert_eq!(carry_1["carry"]["missing_after"], 0);
+        assert_eq!(carry_1["carry"]["outstanding_after"], 0);
+
+        let carry_2 = a.call("config_carry_workspace_sources", json!({
+            "observation": obs_before_carry,
+            "source_workspace": sa,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }))?;
+        assert_eq!(carry_2["carry"]["carried_net_new"], 0);
+
+        // Now writer a switches workspace onto destination in place (preserving anchor & label).
+        let switched = a.call("config_switch_workspace_destination", json!({
+            "observation": obs_before_carry,
+            "source_workspace": sa,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }))?;
+        assert_eq!(switched["applied"], true);
+        assert_eq!(switched["ready_to_apply"], true);
+        assert_eq!(switched["destination"], dest_str);
+        let succ = switched["successor_workspace"].clone();
+        assert_ne!(succ, sa);
+        let (succ_ws, succ_direct) = a.config.node.lock().unwrap().as_mut().unwrap().config()?
+            .saved_workspace(revision(succ.as_str().unwrap())?)?.unwrap();
+        assert_eq!(succ_direct, Some(root));
+        assert!(succ_ws.routes.is_empty());
+        assert_eq!(succ_ws.anchor, original_a.anchor);
+        assert_eq!(succ_ws.label, original_a.label);
+        assert!(call(&a.dispatch, "goals_show", json!({"workspace": succ, "id": goal_id}))?.contains("Milestone"));
+
+        // Post-switch late write directly to original Goals root is caught up via
+        // config_carry_workspace_sources(source_workspace, successor_workspace, destination).
+        let old_goals_root = original_a.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID];
+        {
+            let mut guard = a.config.node.lock().unwrap();
+            let node = guard.as_mut().unwrap();
+            let col = triblespace::core::collection::Collection::<blobencodings::SimpleArchive>::open(
+                &node.pile.snapshot()?,
+                old_goals_root,
+            )?;
+            let note_id = genid();
+            let goal_entity = Id::from_hex(&goal_id).unwrap();
+            let now = faculties::clock::point_now().unwrap();
+            let body = "late straggler after switch";
+            let fact = entity! {
+                &note_id @
+                triblespace::core::metadata::tag: faculties::schemas::compass::KIND_NOTE_ID,
+                faculties::schemas::compass::board::task: goal_entity,
+                faculties::schemas::compass::board::note: body,
+                triblespace::core::metadata::created_at: now,
+            };
+            node.writer.commit(&mut node.pile, col, fact)?;
+            node.pile.flush()?;
+        }
+        let catchup = a.call("config_carry_workspace_sources", json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": sa,
+            "successor_workspace": succ,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }))?;
+        assert_eq!(catchup["applied"], true);
+        assert_eq!(catchup["config_unchanged"], true);
+        assert_eq!(catchup["carry"]["carried_net_new"], 1);
+        assert_eq!(catchup["carry"]["missing_after"], 0);
+        assert_eq!(catchup["carry"]["outstanding_after"], 0);
+        let after = call(&a.dispatch, "goals_show", json!({"workspace": succ, "id": goal_id}))?;
+        assert!(after.contains("late straggler after switch"));
+    }
+    Ok(())
+}

@@ -2236,3 +2236,531 @@ fn incremental_carry_syncs_over_keyed_transport_and_catches_delayed_peer_write()
     assert!(b_cold_list.contains("Field notes"));
     app_b_cold.finish().unwrap();
 }
+
+/// Full shared-workspace rollout across two live switched ML-DSA-44 `Runtime`s
+/// speaking real `/39` loopback peer sync and live maintenance, driven strictly
+/// through live HTTP MCP (`config_carry_workspace_sources`,
+/// `config_preflight_workspace_destination`, `config_switch_workspace_destination`).
+///
+/// Exercises:
+/// 1. Writer carries via live MCP while both nodes stay running (Config unchanged).
+/// 2. Partitioned RO peer adds a remote-only old-root note and is blocked from
+///    switching (`missing_in_destination_count == 1`).
+/// 3. Reconnect over `/39`, writer runs live MCP catch-up carry, both nodes agree
+///    on `destination_admitted_digest` with `missing == 0`.
+/// 4. Both RW writer and RO peer switch `"Shared Old"` in place onto `destination`
+///    via live MCP `config_switch_workspace_destination(apply: true)` (preserving
+///    anchor, label, and `workspace_source_routes`).
+/// 5. A post-switch straggler note written directly to `old_goals` is carried via
+///    live MCP `config_carry_workspace_sources(source_workspace, successor_workspace,
+///    destination, apply: true)`, replicates over `/39`, and survives isolated cold
+///    reopen on the RO peer with zero warnings.
+#[test]
+fn shared_workspace_rollout_over_keyed_transport_uses_mcp_carry_coverage_and_switch() {
+    use crate::transport::client::Client;
+    use anyhow::Context;
+    use serde_json::{Value, json};
+    use std::net::SocketAddr;
+    use triblespace::core::capability::capability_action;
+    use triblespace::core::collection::successor::quorum_binding;
+    use triblespace::core::collection::{
+        ACTION_READ, ACTION_WRITE, Collection, CollectionStoreExt, descriptor,
+    };
+    use triblespace::core::repo::{BlobStorePut, StorageFlush};
+    use triblespace::core::signing::SigningPublicKey;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("writer");
+    let dir_b = dir.path().join("peer");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let (layout_a, _, typed_a) = switched_node(&dir_a);
+    let (layout_b, _, typed_b) = switched_node(&dir_b);
+    let pk_a = typed_a.public_key();
+    let pk_b = typed_b.public_key();
+    let h_b = pk_b.get_handle();
+
+    let read_cap = entity! { capability_action: ACTION_READ };
+    let write_cap = entity! { capability_action: ACTION_WRITE };
+    let old_policy = quorum_binding(read_cap.clone(), [pk_a.clone(), pk_b.clone()], 1).unwrap()
+        + quorum_binding(write_cap.clone(), [pk_a.clone(), pk_b.clone()], 1).unwrap();
+    let old_desc =
+        descriptor::named_with_policies::<blobencodings::SimpleArchive>("rollout-old-goals", old_policy);
+    let dest_policy = quorum_binding(read_cap.clone(), [pk_a.clone(), pk_b.clone()], 1).unwrap()
+        + quorum_binding(write_cap.clone(), [pk_a.clone()], 1).unwrap();
+    let dest_desc = descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+        "rollout-destination",
+        dest_policy,
+    );
+
+    let seed_node = |layout: &Layout| -> (CollectionHandle, CollectionHandle, Id) {
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(&view, &settings(true)).unwrap();
+        for pk in [&pk_a, &pk_b] {
+            node.pile.put::<SigningPublicKey, _>(pk.clone()).unwrap();
+        }
+        node.pile
+            .put::<blobencodings::SimpleArchive, _>(read_cap.facts().clone())
+            .unwrap();
+        node.pile
+            .put::<blobencodings::SimpleArchive, _>(write_cap.facts().clone())
+            .unwrap();
+        let old_col = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(old_desc.clone())
+            .unwrap();
+        let dest_col = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(dest_desc.clone())
+            .unwrap();
+        let keyed = node.writer.keyed().unwrap().clone();
+        for root in [old_col.handle(), dest_col.handle()] {
+            selection::write_keyed_sync_selection(
+                &mut node.pile,
+                node.config,
+                keyed.signer(),
+                root,
+                true,
+            )
+            .unwrap();
+        }
+        let mut ws_old = crate::workspace::Workspace::new("Shared Old");
+        ws_old
+            .routes
+            .insert(faculties::schemas::compass::DEFAULT_SCOPE_ID, old_col.handle());
+        let view = node.config().unwrap();
+        let old_ws_id = node.put_workspace(&view, &ws_old).unwrap();
+        node.pile.flush().unwrap();
+        node.close().unwrap();
+        (old_col.handle(), dest_col.handle(), old_ws_id)
+    };
+
+    let (old_goals, destination, old_ws_a) = seed_node(&layout_a);
+    let (old_goals_b, dest_b, old_ws_b) = seed_node(&layout_b);
+    assert_eq!(old_goals, old_goals_b);
+    assert_eq!(destination, dest_b);
+    let dest_str = format!("blake3:{}", hex::encode(destination.raw));
+    let old_ws_a_str = format!("{old_ws_a:X}");
+    let old_ws_b_str = format!("{old_ws_b:X}");
+
+    let start_live = |layout: &Layout| -> (Runtime, String, Vec<SocketAddr>) {
+        let app = Runtime::start_with_guard(layout, Arc::new(|| Ok(()))).unwrap();
+        let status = wait_for(&app, |s| {
+            s.node.sync_running && !s.node.bound_sockets.is_empty() && s.mcp_url.is_some()
+        });
+        let addrs: Vec<SocketAddr> = status
+            .node
+            .bound_sockets
+            .iter()
+            .map(|s| s.parse::<SocketAddr>().unwrap())
+            .collect();
+        let url = status.mcp_url.clone().unwrap();
+        (app, url, addrs)
+    };
+
+    let set_peer_addrs = |layout: &Layout, addrs: &[SocketAddr]| {
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let keyed = node.writer.keyed().unwrap().clone();
+        selection::write_keyed_sync_addresses(
+            &mut node.pile,
+            node.config,
+            keyed.signer(),
+            h_b,
+            addrs.iter().copied(),
+        )
+        .unwrap();
+        node.pile.flush().unwrap();
+        node.close().unwrap();
+    };
+
+    let mcp_raw = |layout: &Layout, url: &str, name: &str, args: Value| -> anyhow::Result<Value> {
+        rt.block_on(async {
+            let mut client = Client::connect(layout, url).await?;
+            let result = client.call(name, args).await;
+            client.close().await;
+            result
+        })
+    };
+
+    let strict_text = |value: &Value| -> anyhow::Result<String> {
+        if value.get("isError").and_then(Value::as_bool) == Some(true) {
+            anyhow::bail!("MCP tool returned error: {value}");
+        }
+        let parts = value
+            .get("content")
+            .and_then(Value::as_array)
+            .context("expected MCP content array")?;
+        if parts.len() != 1 {
+            anyhow::bail!("expected single warning-free content part, got {value}");
+        }
+        let text = parts[0]
+            .get("text")
+            .and_then(Value::as_str)
+            .context("expected text content part")?;
+        if text.starts_with("Note:") {
+            anyhow::bail!("unexpected warning note part: {text}");
+        }
+        Ok(text.to_owned())
+    };
+
+    let mcp_json = |layout: &Layout, url: &str, name: &str, args: Value| -> Value {
+        let raw = mcp_raw(layout, url, name, args).unwrap();
+        let text = strict_text(&raw).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+
+    let obs = |layout: &Layout, url: &str| -> String {
+        mcp_json(layout, url, "config_inspect", json!({}))["observation"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let wait_goal_show = |layout: &Layout,
+                          url: &str,
+                          ws: &str,
+                          goal_id: &str,
+                          accept: &dyn Fn(&str) -> bool|
+     -> String {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            let last = match mcp_raw(layout, url, "goals_show", json!({"workspace": ws, "id": goal_id})) {
+                Ok(raw) => match strict_text(&raw) {
+                    Ok(text) if accept(&text) => return text,
+                    Ok(text) => format!("not yet matching: {text}"),
+                    Err(err) => format!("warning/error: {err:#}"),
+                },
+                Err(err) => format!("rpc error: {err:#}"),
+            };
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for goals_show on {ws}: {last}"
+            );
+            thread::sleep(Duration::from_millis(150));
+        }
+    };
+
+    let wait_cov = |layout: &Layout,
+                    url: &str,
+                    source_ws: &str,
+                    accept: &dyn Fn(&Value) -> bool|
+     -> Value {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            let out = mcp_json(
+                layout,
+                url,
+                "config_preflight_workspace_destination",
+                json!({
+                    "observation": obs(layout, url),
+                    "source_workspace": source_ws,
+                    "destination": dest_str,
+                    "include_coverage": true,
+                }),
+            );
+            if accept(&out["coverage"]) {
+                return out;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for coverage on {source_ws}: {out}"
+            );
+            thread::sleep(Duration::from_millis(150));
+        }
+    };
+
+    // Start live Peer B and Peer A connected over real /39 sync.
+    let (mut app_b, url_b, addrs_b1) = start_live(&layout_b);
+    set_peer_addrs(&layout_a, &addrs_b1);
+    let (mut app_a, url_a, _) = start_live(&layout_a);
+
+    // Stage 1: Goal created on old_ws_a, carried via live MCP while both nodes stay live.
+    let added = strict_text(
+        &mcp_raw(
+            &layout_a,
+            &url_a,
+            "goals_add",
+            json!({"workspace": old_ws_a_str, "title": "Rollout goal"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let goal_id = added
+        .trim()
+        .strip_prefix("Added goal ")
+        .expect("goal receipt")
+        .to_owned();
+
+    let obs_a1 = obs(&layout_a, &url_a);
+    let carry_1 = mcp_json(
+        &layout_a,
+        &url_a,
+        "config_carry_workspace_sources",
+        json!({
+            "observation": obs_a1,
+            "source_workspace": old_ws_a_str,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    );
+    assert_eq!(carry_1["applied"], true);
+    assert_eq!(carry_1["config_unchanged"], true);
+    assert_eq!(obs(&layout_a, &url_a), obs_a1);
+    assert_eq!(carry_1["carry"]["missing_after"], 0);
+
+    // Wait for both old_goals and destination to sync to Peer B over /39.
+    let _ = wait_goal_show(&layout_b, &url_b, &old_ws_b_str, &goal_id, &|t| {
+        t.contains("Rollout goal")
+    });
+    let cov_b1 = wait_cov(&layout_b, &url_b, &old_ws_b_str, &|c| {
+        c["destination_admitted_count"] == 1
+            && c["missing_in_destination_count"] == 0
+            && c["unresident_destination_archives"] == 0
+    });
+    let cov_a1 = wait_cov(&layout_a, &url_a, &old_ws_a_str, &|c| {
+        c["destination_admitted_count"] == 1 && c["missing_in_destination_count"] == 0
+    });
+    assert_eq!(
+        cov_a1["coverage"]["destination_admitted_digest"],
+        cov_b1["coverage"]["destination_admitted_digest"]
+    );
+
+    // Stage 2: Partition. Stop both, restart ONLY Peer B, write offline remote_late note,
+    // and verify Peer B is BLOCKED from switching while missing_in_destination_count == 1.
+    app_a.finish().unwrap();
+    app_b.finish().unwrap();
+    let (mut app_b, url_b, addrs_b2) = start_live(&layout_b);
+    let remote_late_receipt = strict_text(
+        &mcp_raw(
+            &layout_b,
+            &url_b,
+            "goals_note",
+            json!({"workspace": old_ws_b_str, "id": goal_id, "note": "offline remote note"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let remote_late_id = remote_late_receipt
+        .strip_prefix("Added note ")
+        .expect("note receipt")
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let blocked_switch = mcp_raw(
+        &layout_b,
+        &url_b,
+        "config_switch_workspace_destination",
+        json!({
+            "observation": obs(&layout_b, &url_b),
+            "source_workspace": old_ws_b_str,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    );
+    assert!(
+        blocked_switch.is_err()
+            || blocked_switch
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("isError"))
+                .and_then(Value::as_bool)
+                == Some(true),
+        "peer with uncarried local note must be blocked from switching: {blocked_switch:?}"
+    );
+
+    // Stage 3: Reconnect over /39, carry via live MCP on Peer A, verify matching coverage,
+    // and switch BOTH RW Peer A and RO Peer B via live MCP!
+    set_peer_addrs(&layout_a, &addrs_b2);
+    let (mut app_a, url_a, _) = start_live(&layout_a);
+    let _ = wait_goal_show(&layout_a, &url_a, &old_ws_a_str, &goal_id, &|t| {
+        t.contains(&remote_late_id)
+    });
+
+    let carry_2 = mcp_json(
+        &layout_a,
+        &url_a,
+        "config_carry_workspace_sources",
+        json!({
+            "observation": obs(&layout_a, &url_a),
+            "source_workspace": old_ws_a_str,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    );
+    assert_eq!(carry_2["carry"]["carried_net_new"], 1);
+    assert_eq!(carry_2["carry"]["missing_after"], 0);
+
+    let cov_a2 = wait_cov(&layout_a, &url_a, &old_ws_a_str, &|c| {
+        c["source_admitted_count"] == 2
+            && c["destination_admitted_count"] == 2
+            && c["missing_in_destination_count"] == 0
+    });
+    let cov_b2 = wait_cov(&layout_b, &url_b, &old_ws_b_str, &|c| {
+        c["source_admitted_count"] == 2
+            && c["destination_admitted_count"] == 2
+            && c["missing_in_destination_count"] == 0
+            && c["unresident_destination_archives"] == 0
+    });
+    assert_eq!(
+        cov_a2["coverage"]["destination_admitted_digest"],
+        cov_b2["coverage"]["destination_admitted_digest"]
+    );
+    assert_eq!(cov_b2["coverage"]["local_signer_outstanding"], Value::Null);
+
+    // Switch BOTH Peer A (RW) and Peer B (RO!) in place via live MCP.
+    let sw_a = mcp_json(
+        &layout_a,
+        &url_a,
+        "config_switch_workspace_destination",
+        json!({
+            "observation": obs(&layout_a, &url_a),
+            "source_workspace": old_ws_a_str,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    );
+    let sw_b = mcp_json(
+        &layout_b,
+        &url_b,
+        "config_switch_workspace_destination",
+        json!({
+            "observation": obs(&layout_b, &url_b),
+            "source_workspace": old_ws_b_str,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    );
+    assert_eq!(sw_a["applied"], true);
+    assert_eq!(sw_b["applied"], true);
+    let switched_a = sw_a["successor_workspace"].as_str().unwrap().to_owned();
+    let switched_b = sw_b["successor_workspace"].as_str().unwrap().to_owned();
+    assert_ne!(switched_a, old_ws_a_str);
+    assert_ne!(switched_b, old_ws_b_str);
+
+    let b_switched_show = wait_goal_show(&layout_b, &url_b, &switched_b, &goal_id, &|t| {
+        t.contains("Rollout goal") && t.contains(&remote_late_id)
+    });
+    assert!(b_switched_show.contains("offline remote note"));
+
+    // Stage 4: Post-switch straggler note written directly to old_goals on Peer B
+    // (simulating a late writer on the old root), synced over /39 to Peer A, and
+    // caught up via live MCP config_carry_workspace_sources(source, successor, destination)!
+    let straggler_id = genid();
+    let straggler_hex = format!("{:X}", straggler_id.id).to_lowercase();
+    app_b.finish().unwrap();
+    {
+        let mut node_b =
+            NodeStore::open_node(&layout_b.default_pile(), &layout_b.default_key()).unwrap();
+        let col = Collection::<blobencodings::SimpleArchive>::open(
+            &node_b.pile.snapshot().unwrap(),
+            old_goals,
+        )
+        .unwrap();
+        let goal_entity = Id::from_hex(&goal_id).unwrap();
+        let now = faculties::clock::point_now().unwrap();
+        let fact = entity! {
+            &straggler_id @
+            triblespace::core::metadata::tag: faculties::schemas::compass::KIND_NOTE_ID,
+            faculties::schemas::compass::board::task: goal_entity,
+            faculties::schemas::compass::board::note: "post-switch straggler note",
+            triblespace::core::metadata::created_at: now,
+        };
+        node_b.writer.commit(&mut node_b.pile, col, fact).unwrap();
+        node_b.pile.flush().unwrap();
+        node_b.close().unwrap();
+    }
+    let (mut app_b, url_b, addrs_b3) = start_live(&layout_b);
+    app_a.finish().unwrap();
+    set_peer_addrs(&layout_a, &addrs_b3);
+    let (mut app_a, url_a, _) = start_live(&layout_a);
+
+    // Wait for the straggler on old_goals to reach Peer A via /39, then carry it via live MCP!
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let preview = mcp_json(
+            &layout_a,
+            &url_a,
+            "config_carry_workspace_sources",
+            json!({
+                "observation": obs(&layout_a, &url_a),
+                "source_workspace": old_ws_a_str,
+                "successor_workspace": switched_a,
+                "destination": dest_str,
+                "scope": "all_workspace_roles",
+            }),
+        );
+        if preview["carry"]["carried_net_new"] == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for straggler commit to reach Peer A: {preview}"
+        );
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    let catchup = mcp_json(
+        &layout_a,
+        &url_a,
+        "config_carry_workspace_sources",
+        json!({
+            "observation": obs(&layout_a, &url_a),
+            "source_workspace": old_ws_a_str,
+            "successor_workspace": switched_a,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    );
+    assert_eq!(catchup["applied"], true);
+    assert_eq!(catchup["config_unchanged"], true);
+    assert_eq!(catchup["carry"]["carried_net_new"], 1);
+    assert_eq!(catchup["carry"]["missing_after"], 0);
+
+    let b_final = wait_goal_show(&layout_b, &url_b, &switched_b, &goal_id, &|t| {
+        t.contains(&straggler_hex)
+    });
+    let a_final = strict_text(
+        &mcp_raw(
+            &layout_a,
+            &url_a,
+            "goals_show",
+            json!({"workspace": switched_a, "id": goal_id}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(b_final, a_final);
+    assert!(b_final.contains("post-switch straggler note"));
+    assert!(b_final.contains("offline remote note"));
+
+    // Isolated cold reopen on RO Peer B with Writer stopped.
+    app_a.finish().unwrap();
+    app_b.finish().unwrap();
+    let (mut app_b_cold, url_b_cold, _) = start_live(&layout_b);
+    let b_cold = strict_text(
+        &mcp_raw(
+            &layout_b,
+            &url_b_cold,
+            "goals_show",
+            json!({"workspace": switched_b, "id": goal_id}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(b_cold, b_final);
+    app_b_cold.finish().unwrap();
+}

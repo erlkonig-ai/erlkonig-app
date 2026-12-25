@@ -90,6 +90,16 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"destination":{"type":"string"},"include_coverage":{"type":"boolean","default":false}},"required":["observation","source_workspace","destination"],"additionalProperties":false}"#,
     },
     Tool {
+        name: "config_carry_workspace_sources",
+        description: "Carry admitted (data, metadata) commit pairs from every saved role of one exact workspace into an explicit existing collection handle (including shared-audience destinations) without changing Config or switching workspace routes. Requires scope='all_workspace_roles' and an exact blake3:<64-hex> destination (never 'new'). Preview by default (apply=false writes nothing). Requires local READ on every source root and local READ+WRITE on destination, zero overlap with node Config/reporting roots, and zero aliasing with unrelated workspaces. Supports pre-switch staging (source_workspace only) and post-switch catch-up (original source_workspace plus its still-current direct successor_workspace carrying matching workspace_source_routes). Does not verify cross-node audience equivalence or remote writer completion.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"successor_workspace":{"type":"string"},"destination":{"type":"string"},"scope":{"type":"string","enum":["all_workspace_roles"]},"apply":{"type":"boolean","default":false}},"required":["observation","source_workspace","destination","scope"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "config_switch_workspace_destination",
+        description: "Switch an exact current saved-role workspace onto an agreed existing readable collection handle without copying data (works for both read/write and read-only peers). Requires scope='all_workspace_roles' and an exact blake3:<64-hex> destination (never 'new'). Preview by default (apply=false writes nothing). Blocks unless local READ is met on all saved source roots and destination, missing_in_destination_count is 0, source/destination unavailable and undecided counts are 0, unresident_destination_archives is 0, legacy_keyed counts are 0, and there is no Config/reporting overlap or unrelated workspace aliasing. On apply, drains affected local placement, preserves anchor and label, records immutable workspace_source_routes evidence for post-switch catch-up, and selects destination for sync without changing old root sync choices. Existing declaration rights and delivery profiles do not transfer; reprovision explicitly.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"destination":{"type":"string"},"scope":{"type":"string","enum":["all_workspace_roles"]},"apply":{"type":"boolean","default":false}},"required":["observation","source_workspace","destination","scope"],"additionalProperties":false}"#,
+    },
+    Tool {
         name: "config_migrate_workspace",
         description: "Explicitly migrate every saved role of one exact workspace, including workspace-local Memory, Archive, Secrets, Models and receipts, into one fresh collection private to this node. Requires scope='all_workspace_roles'; never inferred from label. This deliberately selects all workspace tools, so it is distinct from restricted project consolidation. Preview by default, no writes. Blocks actual node Config/reporting roots, unrelated workspace aliases, non-owner-only policies, observed external grants and unresolved relevant evidence. Audience evidence is local_snapshot_only, exhaustive=false: owner-only policy and no external grants observed on this node, never global exclusivity. Initial apply preserves anchor/label, drains affected local placement, carries admitted data/metadata pairs, and publishes a direct successor with immutable original source evidence. Retain source_workspace and returned successor_workspace. For later catch-up supply both exact IDs: only the recorded original sources may be copied into that still-current successor's destination, after renewed audience/access checks. An empty pass does not prove remote writers finished. No sharing grants, existing native sync choices or host reporting destinations are changed; a newly minted destination is selected for sync and contains the copied records. Preserving an old root opt-out is not a per-record sync opt-out. Existing declaration rights and delivery profiles do not transfer: reprovision them explicitly for the new exact revision/root. Finish catch-up before renaming: a rename supersedes the exact migration successor. Roles absent from the current direct runtime projection are blocked. No live or cross-host rollout is implied. On post-carry failure data may already exist in the target; inspect before retrying.",
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"successor_workspace":{"type":"string"},"scope":{"type":"string","enum":["all_workspace_roles"]},"apply":{"type":"boolean","default":false}},"required":["observation","source_workspace","scope"],"additionalProperties":false}"#,
@@ -297,6 +307,29 @@ struct Consolidate {
     observation: String,
     workspace: String,
     target: Option<String>,
+    #[serde(default)]
+    apply: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CarryWorkspaceSources {
+    observation: String,
+    source_workspace: String,
+    successor_workspace: Option<String>,
+    destination: String,
+    scope: String,
+    #[serde(default)]
+    apply: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchWorkspaceDestination {
+    observation: String,
+    source_workspace: String,
+    destination: String,
+    scope: String,
     #[serde(default)]
     apply: bool,
 }
@@ -962,6 +995,198 @@ impl ConfigMcp {
                 }
                 out
             }
+            "config_carry_workspace_sources" => {
+                let args: CarryWorkspaceSources = mcp::decode_arguments(arguments)?;
+                anyhow::ensure!(
+                    args.scope == "all_workspace_roles",
+                    "explicit all_workspace_roles scope is required"
+                );
+                current(&view, &args.observation)?;
+                let source = revision(&args.source_workspace)?;
+                let successor = args
+                    .successor_workspace
+                    .as_deref()
+                    .map(revision)
+                    .transpose()?;
+                let destination = parse_handle(&args.destination)?;
+                let report = node.carry_workspace_to_destination(
+                    &view,
+                    source,
+                    successor,
+                    destination,
+                    args.apply,
+                )?;
+                let handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+                let ready = report.blockers.is_empty();
+                json!({
+                    "applied": args.apply,
+                    "ready_to_apply": ready,
+                    "config_unchanged": true,
+                    "blockers": report.blockers,
+                    "source_workspace": format!("{:X}", report.source.id),
+                    "successor_workspace": report.successor.map(|id| format!("{id:X}")),
+                    "destination": report.destination.map(handle),
+                    "source_routes": report.source.routes.iter().map(|(&r,&h)| role_json(r,h)).collect::<Vec<_>>(),
+                    "audience_scope": "local_snapshot_only",
+                    "exhaustive": false,
+                    "carry": report.carry.map(|c| json!({
+                        "distinct_sources": c.distinct_sources.into_iter().map(handle).collect::<Vec<_>>(),
+                        "admitted_pairs": c.admitted_pairs,
+                        "carried_net_new": c.carried_net_new,
+                        "already_in_target": c.already_in_target,
+                        "unadmitted_skipped": c.unadmitted_skipped,
+                        "source_unavailable": c.source_unavailable,
+                        "source_undecided": c.source_undecided,
+                        "target_undecided": c.target_undecided,
+                        "unresident_commit_archives": c.unresident_commit_archives,
+                        "missing_after": c.missing_after,
+                        "outstanding_after": c.outstanding_after,
+                    })),
+                })
+            }
+            "config_switch_workspace_destination" => {
+                let args: SwitchWorkspaceDestination = mcp::decode_arguments(arguments)?;
+                anyhow::ensure!(
+                    args.scope == "all_workspace_roles",
+                    "explicit all_workspace_roles scope is required"
+                );
+                current(&view, &args.observation)?;
+                let source_id = revision(&args.source_workspace)?;
+                let destination = parse_handle(&args.destination)?;
+                let handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+                let compute_coverage = |view: &ConfigView, node: &crate::node_store::NodeStore| -> Result<(Value, Value, Vec<String>)> {
+                    let (saved, direct) = view
+                        .saved_workspace(source_id)?
+                        .context("source workspace is not an exact current revision")?;
+                    anyhow::ensure!(
+                        direct.is_none(),
+                        "source workspace is already a direct destination"
+                    );
+                    let sources: BTreeSet<_> = saved.routes.values().copied().collect();
+                    let roots = sources
+                        .iter()
+                        .copied()
+                        .chain([destination])
+                        .map(handle)
+                        .collect();
+                    let signer = node.writer.id();
+                    let observing_node_id = node.writer.node_id();
+                    let audience = audience::inspect_collections(
+                        view,
+                        signer.clone(),
+                        observing_node_id,
+                        audience::AudienceRequest { roots },
+                    )?;
+                    let cov = coverage::inspect_coverage(
+                        view,
+                        &signer,
+                        &sources,
+                        destination,
+                        &audience,
+                    )?;
+                    let mut blockers = Vec::new();
+                    if cov["destination_readable"].as_bool() != Some(true) {
+                        blockers.push(format!(
+                            "destination {} is not locally readable",
+                            handle(destination)
+                        ));
+                    }
+                    if let Some(unreadable) = cov["unreadable_source_roots"].as_array() {
+                        for root in unreadable {
+                            if let Some(s) = root.as_str() {
+                                blockers.push(format!("source {s} is not locally readable"));
+                            }
+                        }
+                    }
+                    if cov["complete_for_local_sources"].as_bool() == Some(true) {
+                        for (field, label) in [
+                            ("missing_in_destination_count", "admitted source pair(s) missing in destination"),
+                            ("source_unavailable", "keyed source commit(s) awaiting detached key/signature blobs"),
+                            ("source_undecided", "source pair(s) with undecided writer admission"),
+                            ("destination_unavailable", "keyed destination commit(s) awaiting detached key/signature blobs"),
+                            ("destination_undecided", "destination pair(s) with undecided writer admission"),
+                            ("unresident_destination_archives", "admitted destination commit archive blob(s) not resident locally"),
+                            ("legacy_keyed_sources", "source collection(s) hold keyed commits invisible to an unswitched legacy node"),
+                            ("legacy_keyed_destination", "destination holds keyed commits invisible to an unswitched legacy node"),
+                        ] {
+                            let count = cov[field].as_u64().unwrap_or(1);
+                            if count > 0 {
+                                blockers.push(format!("{count} {label}"));
+                            }
+                        }
+                    }
+                    Ok((audience, cov, blockers))
+                };
+                let (audience, cov, cov_blockers) = compute_coverage(&view, node)?;
+                let preflight = node.switch_workspace_destination(
+                    &view,
+                    source_id,
+                    destination,
+                    cov_blockers,
+                    false,
+                )?;
+                let (report, final_audience, final_cov) = if !args.apply {
+                    (preflight, audience, cov)
+                } else {
+                    anyhow::ensure!(
+                        preflight.blockers.is_empty(),
+                        "workspace switch blocked: {}",
+                        preflight.blockers.join("; ")
+                    );
+                    let drain = match self.services.provisioned_zooid_workspace() {
+                        Some(id) if view.anchor_supersedes(preflight.source.anchor, id)? => Some(id),
+                        _ => None,
+                    };
+                    if let Some(id) = drain {
+                        drop(view);
+                        drop(guard);
+                        let drained = self.services.drain_placement_for(
+                            id,
+                            crate::runtime::placement::DrainMode::Shutdown,
+                        )?;
+                        guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
+                        let node = guard.as_mut().context("node store is closed")?;
+                        let view = node.config()?;
+                        current(&view, &args.observation)?;
+                        let (aud2, cov2, cb2) = compute_coverage(&view, node)?;
+                        let report = node.switch_workspace_destination(
+                            &view,
+                            source_id,
+                            destination,
+                            cb2,
+                            true,
+                        )?;
+                        if let Some(drained) = drained {
+                            drained.commit();
+                        }
+                        (report, aud2, cov2)
+                    } else {
+                        let (aud2, cov2, cb2) = compute_coverage(&view, node)?;
+                        let report = node.switch_workspace_destination(
+                            &view,
+                            source_id,
+                            destination,
+                            cb2,
+                            true,
+                        )?;
+                        (report, aud2, cov2)
+                    }
+                };
+                let ready = report.blockers.is_empty();
+                json!({
+                    "applied": args.apply,
+                    "ready_to_apply": ready,
+                    "blockers": report.blockers,
+                    "source_workspace": format!("{:X}", report.source.id),
+                    "successor_workspace": report.successor.map(|id| format!("{id:X}")),
+                    "destination": report.destination.map(handle),
+                    "requires_explicit_reprovisioning": true,
+                    "finish_catch_up_before_rename": true,
+                    "source_routes": report.source.routes.iter().map(|(&r,&h)| role_json(r,h)).collect::<Vec<_>>(),
+                    "audience": final_audience,
+                    "coverage": final_cov,
+                })
+            }
             "config_migrate_workspace" => {
                 let args: MigrateWorkspace = mcp::decode_arguments(arguments)?;
                 anyhow::ensure!(args.scope == "all_workspace_roles", "explicit all_workspace_roles scope is required");
@@ -1252,13 +1477,19 @@ impl ConfigMcp {
                 | "config_edit_workspace"
                 | "config_enable_workspace_erp"
                 | "config_consolidate_workspace"
+                | "config_switch_workspace_destination"
                 | "config_migrate_workspace"
                 | "config_remove_workspace"
                 | "config_enroll_pending_share"
                 | "config_set_trusted_faculty_collection"
         ) && let Some(changes) = &self.tool_list_changes
         {
-            if !matches!(name, "config_consolidate_workspace" | "config_migrate_workspace")
+            if !matches!(
+                name,
+                "config_consolidate_workspace"
+                    | "config_switch_workspace_destination"
+                    | "config_migrate_workspace"
+            )
                 || result.get("applied").and_then(Value::as_bool) == Some(true)
             {
                 changes.notify_node();
