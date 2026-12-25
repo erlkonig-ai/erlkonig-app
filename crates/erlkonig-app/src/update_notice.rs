@@ -1,7 +1,8 @@
 //! One optional advisory check per day while the native app is running.
 //! CLI/MCP transports never construct this worker. It has no persistent state.
 
-use erlkonig_core::update_catalog;
+use erlkonig_core::{self_update, update_catalog};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -11,22 +12,39 @@ use std::time::{Duration, Instant};
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const LOCAL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) struct UpdateNotice {
     next_check: Instant,
+    next_local_check: Instant,
     worker: Option<JoinHandle<Option<String>>>,
     cancel: Arc<AtomicBool>,
     pub(crate) offered: Option<String>,
+    pub(crate) local: self_update::LocalUpdateState,
 }
 
 impl UpdateNotice {
     pub(crate) fn new() -> Self {
         Self {
             next_check: Instant::now() + FIRST_CHECK_DELAY,
+            next_local_check: Instant::now(),
             worker: None,
             cancel: Arc::new(AtomicBool::new(false)),
             offered: None,
+            local: self_update::LocalUpdateState::None,
         }
+    }
+
+    pub(crate) fn poll_local(&mut self, state_dir: &Path) {
+        if Instant::now() < self.next_local_check {
+            return;
+        }
+        self.refresh_local_now(state_dir);
+    }
+
+    pub(crate) fn refresh_local_now(&mut self, state_dir: &Path) {
+        self.next_local_check = Instant::now() + LOCAL_CHECK_INTERVAL;
+        self.local = self_update::inspect_local_update(state_dir, None);
     }
 
     pub(crate) fn poll(&mut self) {

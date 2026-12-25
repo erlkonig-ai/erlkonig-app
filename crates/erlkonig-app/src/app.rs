@@ -68,6 +68,21 @@ pub trait Shell {
     ) -> erlkonig_core::local_import::ImportAnswer {
         erlkonig_core::local_import::ImportAnswer::Unavailable
     }
+    /// Launch a detached `erlkonig update <apply|recover>` helper using the
+    /// running executable. Tests override this to observe exact arguments.
+    fn launch_self_update(&self, args: &[String]) -> Result<(), String> {
+        let exe = paths::launcher_executable()
+            .or_else(|_| std::env::current_exe())
+            .map_err(|e| format!("Could not locate the Erlkonig executable: {e}"))?;
+        std::process::Command::new(&exe)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not start the Erlkonig updater: {e}"))
+    }
 }
 
 /// The menu as plain data: what every entry shows, which optional entries
@@ -192,6 +207,10 @@ pub enum Then {
     Connect(Vec<install::Host>),
     /// Answer only the migration/branch choice offered by this startup task.
     StartupChoice,
+    /// Button 0 installs & restarts; button 1 dismisses; button 2 defers this exact digest.
+    InstallUpdate(erlkonig_core::self_update::StagedCandidate),
+    /// Button 0 launches crash-safe handover recovery; button 1 dismisses.
+    RecoverUpdate,
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -506,6 +525,112 @@ impl<S: Shell> App<S> {
                     prompt.answer(answer == 0 && self.quitting.is_none() && !self.terminate.load(Ordering::Relaxed));
                 }
             }
+            Then::InstallUpdate(staged) => {
+                let state_dir = erlkonig_core::self_update::default_state_dir(&self.layout.dir);
+                if answer == 0 {
+                    let Some(url) = self.mcp_url() else {
+                        self.ask(
+                            "Update not started",
+                            "Erlkonig services must be running before applying an update.",
+                            &["OK"],
+                            Then::Nothing,
+                        );
+                        return;
+                    };
+                    let exe = match paths::launcher_executable().or_else(|_| std::env::current_exe()) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.ask(
+                                "Update not started",
+                                &format!("Could not locate the running executable: {e}"),
+                                &["OK"],
+                                Then::Nothing,
+                            );
+                            return;
+                        }
+                    };
+                    let (installed, old_entrypoint) =
+                        erlkonig_core::self_update::detect_installed_target(&exe);
+                    let args = erlkonig_core::self_update::build_apply_args(
+                        &state_dir,
+                        &installed,
+                        &old_entrypoint,
+                        &staged,
+                        &self.layout.dir,
+                        &url,
+                    );
+                    if let Err(error) = self.shell.launch_self_update(&args) {
+                        self.ask("Update not started", &error, &["OK"], Then::Nothing);
+                    }
+                } else if answer == 2 {
+                    match erlkonig_core::self_update::defer_candidate(
+                        &state_dir,
+                        &staged.verified.artifact_blake3,
+                        &staged.verified.version,
+                    ) {
+                        Ok(()) => {
+                            if let Some(notice) = &mut self.update_notice {
+                                notice.refresh_local_now(&state_dir);
+                            }
+                            self.sync_update_item();
+                        }
+                        Err(error) => {
+                            self.ask(
+                                "Update not deferred",
+                                &format!("{error:#}"),
+                                &["OK"],
+                                Then::Nothing,
+                            );
+                        }
+                    }
+                }
+            }
+            Then::RecoverUpdate => {
+                if answer == 0 {
+                    let Some(url) = self.mcp_url() else {
+                        self.ask(
+                            "Recovery not started",
+                            "Erlkonig services must be running before recovering an update.",
+                            &["OK"],
+                            Then::Nothing,
+                        );
+                        return;
+                    };
+                    let state_dir = erlkonig_core::self_update::default_state_dir(&self.layout.dir);
+                    let args = erlkonig_core::self_update::build_recover_args(
+                        &state_dir,
+                        &self.layout.dir,
+                        &url,
+                    );
+                    if let Err(error) = self.shell.launch_self_update(&args) {
+                        self.ask("Recovery not started", &error, &["OK"], Then::Nothing);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_update_item(&mut self) {
+        let Some(notice) = &self.update_notice else {
+            self.items.update_visible = false;
+            return;
+        };
+        match &notice.local {
+            erlkonig_core::self_update::LocalUpdateState::PendingHandover(_) => {
+                self.items.get_update.label = "Recover interrupted update…".into();
+                self.items.update_visible = true;
+            }
+            erlkonig_core::self_update::LocalUpdateState::Ready(staged) => {
+                self.items.get_update.label =
+                    format!("Install update {}…", staged.verified.version);
+                self.items.update_visible = true;
+            }
+            erlkonig_core::self_update::LocalUpdateState::None
+            | erlkonig_core::self_update::LocalUpdateState::Deferred { .. }
+            | erlkonig_core::self_update::LocalUpdateState::Rejected { .. } => {
+                self.items.get_update.label = "Get update…".into();
+                self.items.update_visible = notice.offered.is_some();
+            }
         }
     }
 
@@ -755,10 +880,12 @@ impl<S: Shell> App<S> {
         if Instant::now() < self.next_refresh {
             return false;
         }
+        let state_dir = erlkonig_core::self_update::default_state_dir(&self.layout.dir);
         if let Some(notice) = &mut self.update_notice {
             notice.poll();
-            self.items.update_visible = notice.offered.is_some();
+            notice.poll_local(&state_dir);
         }
+        self.sync_update_item();
         self.offer_startup_choice();
         if self.terminate.load(Ordering::Relaxed) {
             self.quit();
@@ -1381,7 +1508,47 @@ impl<S: Shell> App<S> {
             self.quit();
         } else if id == &self.items.get_update.id {
             if self.quitting.is_none() && self.items.update_visible {
-                self.shell.open_url(erlkonig_core::update_catalog::DOWNLOAD_URL);
+                let local = self
+                    .update_notice
+                    .as_ref()
+                    .map(|n| n.local.clone())
+                    .unwrap_or(erlkonig_core::self_update::LocalUpdateState::None);
+                match local {
+                    erlkonig_core::self_update::LocalUpdateState::PendingHandover(pending) => {
+                        self.ask(
+                            "Interrupted update detected",
+                            &format!(
+                                "An earlier update to {} was interrupted before completing.
+
+                                 Erlkonig can restore the previous version and restart cleanly.",
+                                pending.new_version
+                            ),
+                            &["Recover previous version", "Later"],
+                            Then::RecoverUpdate,
+                        );
+                    }
+                    erlkonig_core::self_update::LocalUpdateState::Ready(staged) => {
+                        let short = &staged.verified.artifact_blake3
+                            [..12.min(staged.verified.artifact_blake3.len())];
+                        self.ask(
+                            "Install Erlkonig update?",
+                            &format!(
+                                "Version {} is signed and verified ({short}).
+
+                                 Erlkonig will restart to apply the update and roll back                                  automatically if startup fails.",
+                                staged.verified.version
+                            ),
+                            &["Install & Restart", "Later", "Defer this version"],
+                            Then::InstallUpdate(staged),
+                        );
+                    }
+                    erlkonig_core::self_update::LocalUpdateState::None
+                    | erlkonig_core::self_update::LocalUpdateState::Deferred { .. }
+                    | erlkonig_core::self_update::LocalUpdateState::Rejected { .. } => {
+                        self.shell
+                            .open_url(erlkonig_core::update_catalog::DOWNLOAD_URL);
+                    }
+                }
             }
         } else if id == &self.items.retry_services.id {
             if let Some(Err(error)) = self.runtime.as_ref().map(Runtime::retry_services) {
@@ -1467,6 +1634,12 @@ mod tests {
         }
         fn set_login(&self, on: bool) -> Result<(), String> {
             self.log.borrow_mut().push(format!("login {on}"));
+            Ok(())
+        }
+        fn launch_self_update(&self, args: &[String]) -> Result<(), String> {
+            self.log
+                .borrow_mut()
+                .push(format!("self-update {}", args.join(" ")));
             Ok(())
         }
         fn open_login_settings(&self) {
@@ -1756,6 +1929,152 @@ mod tests {
         log.borrow_mut().clear();
         app.on_menu(click());
         assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn staged_signed_update_supports_later_defer_and_install_restart_passively() {
+        use erlkonig_core::self_update;
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(Fake::default(), Layout::new(dir.path()), Arc::new(AtomicBool::new(false)));
+        app.test_url = Some("http://127.0.0.1:41999/".into());
+        app.update_notice = Some(crate::update_notice::UpdateNotice::new());
+        let log = app.shell.log.clone();
+        let click = || MenuEvent { id: MenuId::new("erlkonig.get-update") };
+
+        let state_dir = self_update::default_state_dir(dir.path());
+        paths::ensure_private_dir(&state_dir).unwrap();
+        let staged = self_update::staged_dir(&state_dir);
+        std::fs::create_dir_all(&staged).unwrap();
+        let cand_path = staged.join("candidate");
+        std::fs::write(&cand_path, "#!/bin/sh
+echo ok
+").unwrap();
+        std::fs::set_permissions(&cand_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let seed_path = dir.path().join("seed.hex");
+        std::fs::write(&seed_path, "07".repeat(32)).unwrap();
+        let manifest_path = staged.join("manifest.toml");
+        self_update::run_update_command([
+            OsString::from("sign"),
+            OsString::from("--artifact"),
+            cand_path.as_os_str().to_os_string(),
+            OsString::from("--version"),
+            OsString::from("0.9.0"),
+            OsString::from("--seed-file"),
+            seed_path.as_os_str().to_os_string(),
+            OsString::from("--out"),
+            manifest_path.as_os_str().to_os_string(),
+        ])
+        .unwrap();
+        let manifest = self_update::UpdateManifest::parse_toml(
+            &std::fs::read_to_string(&manifest_path).unwrap(),
+        )
+        .unwrap();
+        let key_hex = manifest.public_key.clone();
+        std::fs::write(
+            self_update::trusted_keys_path(&state_dir),
+            format!("{key_hex}
+"),
+        )
+        .unwrap();
+
+        // Passive discovery: menu shows Install update 0.9.0… with zero unsolicited modal.
+        app.tick();
+        assert!(app.items.update_visible);
+        assert_eq!(app.items.get_update.label, "Install update 0.9.0…");
+        assert!(app.prompts.is_empty());
+        assert!(!log.borrow().iter().any(|l| l.starts_with("alert ")));
+
+        // Click -> Later (button 1): no launch, no deferral, menu stays visible.
+        app.on_menu(click());
+        assert_eq!(app.prompts.len(), 1);
+        app.answer(1);
+        assert!(app.items.update_visible);
+        assert!(!log.borrow().iter().any(|l| l.starts_with("self-update ")));
+
+        // Click -> Defer this version (button 2): persists digest and hides menu immediately.
+        app.on_menu(click());
+        app.answer(2);
+        assert!(!app.items.update_visible);
+        let deferred = self_update::load_deferred_store(&state_dir).unwrap();
+        assert_eq!(deferred.deferred.len(), 1);
+        assert_eq!(deferred.deferred[0].artifact_blake3, manifest.artifact_blake3);
+
+        // Clear defer and re-inspect -> Install & Restart (button 0) launches `update apply`.
+        self_update::clear_deferred(&state_dir, None).unwrap();
+        app.update_notice
+            .as_mut()
+            .unwrap()
+            .refresh_local_now(&state_dir);
+        app.next_refresh = Instant::now();
+        app.tick();
+        assert!(app.items.update_visible);
+        log.borrow_mut().clear();
+        app.on_menu(click());
+        app.answer(0);
+        let launched = log
+            .borrow()
+            .iter()
+            .find(|l| l.starts_with("self-update "))
+            .cloned()
+            .expect("Install & Restart must invoke shell.launch_self_update");
+        assert!(launched.contains("update apply"), "{launched}");
+        assert!(launched.contains(&format!("--trust-key {key_hex}")), "{launched}");
+        assert!(launched.contains("--url http://127.0.0.1:41999/"), "{launched}");
+    }
+
+    #[test]
+    fn pending_handover_surfaces_recovery_menu_item_and_launches_recover() {
+        use erlkonig_core::self_update;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(Fake::default(), Layout::new(dir.path()), Arc::new(AtomicBool::new(false)));
+        app.test_url = Some("http://127.0.0.1:42000/".into());
+        app.update_notice = Some(crate::update_notice::UpdateNotice::new());
+        let log = app.shell.log.clone();
+        let click = || MenuEvent { id: MenuId::new("erlkonig.get-update") };
+
+        let state_dir = self_update::default_state_dir(dir.path());
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let old_hex = "aa".repeat(32);
+        let new_hex = "bb".repeat(32);
+        std::fs::write(
+            state_dir.join("pending-handover.toml"),
+            format!(
+                r#"phase = "swapped"
+installed_path = "/opt/erlkonig"
+exchange_path = "/tmp/prev"
+old_entrypoint = ""
+entrypoint = ""
+old_blake3 = "{old_hex}"
+new_blake3 = "{new_hex}"
+new_version = "0.9.1"
+expected_node_id = "node1"
+rollback_compatible = true
+started_at_tai = "2026-12-25T13:00:00 TAI"
+"#
+            ),
+        )
+        .unwrap();
+
+        app.tick();
+        assert!(app.items.update_visible);
+        assert_eq!(app.items.get_update.label, "Recover interrupted update…");
+        assert!(app.prompts.is_empty());
+
+        app.on_menu(click());
+        app.answer(0);
+        let launched = log
+            .borrow()
+            .iter()
+            .find(|l| l.starts_with("self-update "))
+            .cloned()
+            .expect("Recover previous version must invoke shell.launch_self_update");
+        assert!(launched.contains("update recover"), "{launched}");
+        assert!(launched.contains("--url http://127.0.0.1:42000/"), "{launched}");
     }
 
     #[test]

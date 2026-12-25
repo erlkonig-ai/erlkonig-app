@@ -48,7 +48,12 @@ pub const CURRENT_ROLLBACK_SCHEMA: u32 = 1;
 const SIGNING_DOMAIN: &[u8] = b"erlkonig-update-v1\0";
 const PENDING_HANDOVER_FILE: &str = "pending-handover.toml";
 const REJECTED_UPDATES_FILE: &str = "rejected-updates.toml";
+const DEFERRED_UPDATES_FILE: &str = "deferred-updates.toml";
 const LAST_UPDATE_FILE: &str = "last-update.toml";
+const STAGED_SUBDIR: &str = "staged";
+const STAGED_MANIFEST_FILE: &str = "manifest.toml";
+const STAGED_CANDIDATE_NAME: &str = "candidate";
+const TRUSTED_KEYS_FILE: &str = "trusted-keys.txt";
 const EXCHANGE_DIR: &str = "exchange";
 const EXCHANGE_SLOT_NAME: &str = "previous";
 
@@ -131,6 +136,47 @@ pub struct RejectedUpdate {
 pub struct RejectedUpdatesStore {
     #[serde(default)]
     pub rejected: Vec<RejectedUpdate>,
+}
+
+/// Persistent record of a verified candidate the user chose to defer.
+/// Keyed by exact canonical BLAKE3 digest so deferring one version never hides a newer one.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeferredUpdate {
+    pub artifact_blake3: String,
+    pub version: String,
+    pub deferred_at_tai: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeferredUpdatesStore {
+    #[serde(default)]
+    pub deferred: Vec<DeferredUpdate>,
+}
+
+/// A locally staged, signature-verified update candidate ready for user-confirmed install.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedCandidate {
+    pub manifest_path: PathBuf,
+    pub candidate_path: PathBuf,
+    pub trusted_keys_hex: Vec<String>,
+    pub verified: VerifiedCandidate,
+}
+
+/// Passive local self-update state inspected by the desktop app or CLI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LocalUpdateState {
+    None,
+    PendingHandover(PendingHandover),
+    Ready(StagedCandidate),
+    Deferred {
+        version: String,
+        artifact_blake3: String,
+    },
+    Rejected {
+        version: String,
+        artifact_blake3: String,
+        reason: String,
+    },
 }
 
 /// Phase of an in-flight atomic handover, persisted to `<state_dir>/pending-handover.toml`.
@@ -773,6 +819,244 @@ pub fn load_last_update(state_dir: &Path) -> Result<Option<LastUpdateReceipt>> {
     let parsed: LastUpdateReceipt =
         toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
     Ok(Some(parsed))
+}
+
+/// Canonical self-update state directory inside an Erlkonig `data_dir`.
+pub fn default_state_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("self-update")
+}
+
+/// Directory holding a locally staged candidate (`manifest.toml` + `candidate`).
+pub fn staged_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join(STAGED_SUBDIR)
+}
+
+/// Path to the optional per-line hex trusted publisher keys file inside `state_dir`.
+pub fn trusted_keys_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(TRUSTED_KEYS_FILE)
+}
+
+pub fn load_deferred_store(state_dir: &Path) -> Result<DeferredUpdatesStore> {
+    let path = state_dir.join(DEFERRED_UPDATES_FILE);
+    if !path.exists() {
+        return Ok(DeferredUpdatesStore::default());
+    }
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+}
+
+pub fn defer_candidate(state_dir: &Path, artifact_blake3: &str, version: &str) -> Result<()> {
+    paths::ensure_private_dir(state_dir)
+        .with_context(|| format!("ensure private state_dir {}", state_dir.display()))?;
+    let mut store = load_deferred_store(state_dir)?;
+    store
+        .deferred
+        .retain(|entry| entry.artifact_blake3 != artifact_blake3);
+    store.deferred.push(DeferredUpdate {
+        artifact_blake3: artifact_blake3.to_owned(),
+        version: version.to_owned(),
+        deferred_at_tai: now_tai_string(),
+    });
+    write_atomic_toml(&state_dir.join(DEFERRED_UPDATES_FILE), &store)
+}
+
+pub fn clear_deferred(state_dir: &Path, artifact_blake3: Option<&str>) -> Result<()> {
+    let path = state_dir.join(DEFERRED_UPDATES_FILE);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut store = load_deferred_store(state_dir)?;
+    match artifact_blake3 {
+        Some(hex) => store.deferred.retain(|entry| entry.artifact_blake3 != hex),
+        None => store.deferred.clear(),
+    }
+    write_atomic_toml(&path, &store)
+}
+
+pub fn load_trusted_keys_file(path: &Path) -> Result<Vec<(String, PublicKey)>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let pk = parse_public_key_hex(trimmed)?;
+        out.push((trimmed.to_owned(), pk));
+    }
+    Ok(out)
+}
+
+/// Inspect `state_dir` passively without network I/O or mutating disk state.
+/// Fails closed to [`LocalUpdateState::None`] when trusted keys are absent or
+/// the staged candidate fails cryptographic, target, or schema verification.
+pub fn inspect_local_update(state_dir: &Path, current_blake3: Option<&str>) -> LocalUpdateState {
+    if !state_dir.exists() {
+        return LocalUpdateState::None;
+    }
+    if let Ok(Some(pending)) = load_pending_handover(state_dir) {
+        return LocalUpdateState::PendingHandover(pending);
+    }
+    let staged = staged_dir(state_dir);
+    let manifest_path = staged.join(STAGED_MANIFEST_FILE);
+    let candidate_path = staged.join(STAGED_CANDIDATE_NAME);
+    if !manifest_path.exists() || !candidate_path.exists() {
+        return LocalUpdateState::None;
+    }
+    let Ok(key_pairs) = load_trusted_keys_file(&trusted_keys_path(state_dir)) else {
+        return LocalUpdateState::None;
+    };
+    if key_pairs.is_empty() {
+        return LocalUpdateState::None;
+    }
+    let Ok(manifest_text) = fs::read_to_string(&manifest_path) else {
+        return LocalUpdateState::None;
+    };
+    let Ok(manifest) = UpdateManifest::parse_toml(&manifest_text) else {
+        return LocalUpdateState::None;
+    };
+    if current_blake3.is_some_and(|cur| cur == manifest.artifact_blake3) {
+        return LocalUpdateState::None;
+    }
+    let trusted_keys: Vec<PublicKey> = key_pairs.iter().map(|(_, pk)| pk.clone()).collect();
+    let trusted_keys_hex: Vec<String> = key_pairs.into_iter().map(|(h, _)| h).collect();
+    let Ok(rejected) = load_rejected_store(state_dir) else {
+        return LocalUpdateState::None;
+    };
+    if let Some(rej) = rejected
+        .rejected
+        .iter()
+        .find(|entry| entry.artifact_blake3 == manifest.artifact_blake3)
+    {
+        // Still verify signature before surfacing rejected metadata so an unsigned
+        // file cannot spoof a rejection notice.
+        if verify_candidate(
+            &candidate_path,
+            &manifest,
+            &trusted_keys,
+            HOST_TARGET,
+            CURRENT_ROLLBACK_SCHEMA,
+            false,
+            None,
+            true,
+        )
+        .is_ok()
+        {
+            return LocalUpdateState::Rejected {
+                version: rej.version.clone(),
+                artifact_blake3: rej.artifact_blake3.clone(),
+                reason: rej.reason.clone(),
+            };
+        }
+        return LocalUpdateState::None;
+    }
+    let Ok(verified) = verify_candidate(
+        &candidate_path,
+        &manifest,
+        &trusted_keys,
+        HOST_TARGET,
+        CURRENT_ROLLBACK_SCHEMA,
+        false,
+        Some(&rejected),
+        false,
+    ) else {
+        return LocalUpdateState::None;
+    };
+    if let Ok(deferred) = load_deferred_store(state_dir)
+        && deferred
+            .deferred
+            .iter()
+            .any(|entry| entry.artifact_blake3 == verified.artifact_blake3)
+    {
+        return LocalUpdateState::Deferred {
+            version: verified.version,
+            artifact_blake3: verified.artifact_blake3,
+        };
+    }
+    LocalUpdateState::Ready(StagedCandidate {
+        manifest_path,
+        candidate_path,
+        trusted_keys_hex,
+        verified,
+    })
+}
+
+/// Detect the installed artifact root and relative entrypoint from the running executable.
+/// For macOS `.app` bundles (`.../Erlkonig.app/Contents/MacOS/<bin>`), returns the `.app`
+/// directory and `Contents/MacOS/<bin>`. For single executables/AppImages, returns `(exe, "")`.
+pub fn detect_installed_target(executable: &Path) -> (PathBuf, String) {
+    if let Some(bin_name) = executable.file_name().and_then(|n| n.to_str())
+        && let Some(macos_dir) = executable.parent()
+        && macos_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+        && let Some(contents_dir) = macos_dir.parent()
+        && contents_dir.file_name().and_then(|n| n.to_str()) == Some("Contents")
+        && let Some(app_bundle) = contents_dir.parent()
+        && app_bundle
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        return (
+            app_bundle.to_path_buf(),
+            format!("Contents/MacOS/{bin_name}"),
+        );
+    }
+    (executable.to_path_buf(), String::new())
+}
+
+/// Build the exact `erlkonig update apply ...` argument vector for a verified staged candidate.
+pub fn build_apply_args(
+    state_dir: &Path,
+    installed_path: &Path,
+    old_entrypoint: &str,
+    staged: &StagedCandidate,
+    data_dir: &Path,
+    mcp_url: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "update".to_owned(),
+        "apply".to_owned(),
+        "--installed".to_owned(),
+        installed_path.to_string_lossy().into_owned(),
+        "--old-entrypoint".to_owned(),
+        old_entrypoint.to_owned(),
+        "--artifact".to_owned(),
+        staged.candidate_path.to_string_lossy().into_owned(),
+        "--manifest".to_owned(),
+        staged.manifest_path.to_string_lossy().into_owned(),
+    ];
+    for key_hex in &staged.trusted_keys_hex {
+        args.push("--trust-key".to_owned());
+        args.push(key_hex.clone());
+    }
+    args.extend([
+        "--state-dir".to_owned(),
+        state_dir.to_string_lossy().into_owned(),
+        "--data-dir".to_owned(),
+        data_dir.to_string_lossy().into_owned(),
+        "--url".to_owned(),
+        mcp_url.to_owned(),
+        "--".to_owned(),
+    ]);
+    args
+}
+
+/// Build the exact `erlkonig update recover ...` argument vector for an interrupted handover.
+pub fn build_recover_args(state_dir: &Path, data_dir: &Path, mcp_url: &str) -> Vec<String> {
+    vec![
+        "update".to_owned(),
+        "recover".to_owned(),
+        "--state-dir".to_owned(),
+        state_dir.to_string_lossy().into_owned(),
+        "--data-dir".to_owned(),
+        data_dir.to_string_lossy().into_owned(),
+        "--url".to_owned(),
+        mcp_url.to_owned(),
+        "--".to_owned(),
+    ]
 }
 
 fn now_tai_string() -> String {
@@ -1420,6 +1704,7 @@ Commands:
            -- <launch-args...>
   recover  --state-dir DIR --data-dir PATH --url URL [--pid-file PATH]
            -- <launch-args...>
+  defer    --state-dir DIR (--blake3 HEX --version VER | --clear [--blake3 HEX])
 ";
 
 /// CLI entrypoint shared by `erlkonig-cli`, `erlkonig-linux`, and `erlkonig-mac`.
@@ -1444,6 +1729,7 @@ where
         "status" => cli_status(&rest),
         "apply" => cli_apply(&rest),
         "recover" => cli_recover(&rest),
+        "defer" => cli_defer(&rest),
         other => bail!("unknown update command `{other}`; run `erlkonig update --help`"),
     }
 }
@@ -1617,6 +1903,50 @@ fn cli_status(args: &[OsString]) -> Result<()> {
             );
         }
     }
+    let deferred = load_deferred_store(&state_dir)?;
+    if deferred.deferred.is_empty() {
+        println!("deferred: none");
+    } else {
+        for d in deferred.deferred {
+            println!(
+                "deferred: version={} blake3={} at={}",
+                d.version,
+                &d.artifact_blake3[..12.min(d.artifact_blake3.len())],
+                d.deferred_at_tai
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cli_defer(args: &[OsString]) -> Result<()> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut blake3: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut clear = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_string_lossy().as_ref() {
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_val(args, &mut i, "--state-dir")?))
+            }
+            "--blake3" => blake3 = Some(next_str(args, &mut i, "--blake3")?),
+            "--version" => version = Some(next_str(args, &mut i, "--version")?),
+            "--clear" => clear = true,
+            other => bail!("unknown flag `{other}` for `erlkonig update defer`"),
+        }
+        i += 1;
+    }
+    let state_dir = state_dir.context("--state-dir is required")?;
+    if clear {
+        clear_deferred(&state_dir, blake3.as_deref())?;
+        println!("deferred: cleared");
+        return Ok(());
+    }
+    let blake3 = blake3.context("--blake3 is required unless --clear is set")?;
+    let version = version.context("--version is required unless --clear is set")?;
+    defer_candidate(&state_dir, &blake3, &version)?;
+    println!("deferred: version={version} blake3={}", &blake3[..12.min(blake3.len())]);
     Ok(())
 }
 
@@ -2646,5 +2976,170 @@ s.close()
         .unwrap();
         assert!(matches!(outcome, UpdateOutcome::RolledBack { version, .. } if version == "0.2.0-new-layout"));
         assert!(installed.join("bin/old-erlkonig").exists());
+    }
+
+    #[test]
+    fn local_update_inspection_verifies_defers_rejects_and_detects_pending_handover() {
+        let dir = tempdir().unwrap();
+        let state_dir = default_state_dir(dir.path());
+        assert_eq!(inspect_local_update(&state_dir, None), LocalUpdateState::None);
+
+        let (signer, _pk) = pq_signer(11);
+        let key_hex = encode_public_key_hex(&signer.public_key());
+        paths::ensure_private_dir(&state_dir).unwrap();
+        let staged = staged_dir(&state_dir);
+        fs::create_dir_all(&staged).unwrap();
+        let cand_path = staged.join(STAGED_CANDIDATE_NAME);
+        make_exec(&cand_path, "#!/bin/sh
+echo v2
+");
+        let manifest = sign_artifact(
+            &cand_path,
+            "0.9.0",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+        fs::write(staged.join(STAGED_MANIFEST_FILE), manifest.to_toml_string().unwrap()).unwrap();
+
+        // Missing trusted-keys.txt -> fail closed.
+        assert_eq!(inspect_local_update(&state_dir, None), LocalUpdateState::None);
+
+        // Wrong trusted key -> fail closed.
+        let (other_signer, _) = pq_signer(22);
+        fs::write(
+            trusted_keys_path(&state_dir),
+            format!("# comment
+{}
+", encode_public_key_hex(&other_signer.public_key())),
+        )
+        .unwrap();
+        assert_eq!(inspect_local_update(&state_dir, None), LocalUpdateState::None);
+
+        // Matching trusted key -> Ready.
+        fs::write(trusted_keys_path(&state_dir), format!("{key_hex}
+")).unwrap();
+        match inspect_local_update(&state_dir, None) {
+            LocalUpdateState::Ready(s) => {
+                assert_eq!(s.verified.version, "0.9.0");
+                assert_eq!(s.verified.artifact_blake3, manifest.artifact_blake3);
+                assert_eq!(s.trusted_keys_hex, vec![key_hex.clone()]);
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        // Same current digest -> None (already installed).
+        assert_eq!(
+            inspect_local_update(&state_dir, Some(&manifest.artifact_blake3)),
+            LocalUpdateState::None
+        );
+
+        // Defer exact digest -> Deferred.
+        defer_candidate(&state_dir, &manifest.artifact_blake3, "0.9.0").unwrap();
+        assert_eq!(
+            inspect_local_update(&state_dir, None),
+            LocalUpdateState::Deferred {
+                version: "0.9.0".to_owned(),
+                artifact_blake3: manifest.artifact_blake3.clone(),
+            }
+        );
+
+        // A newer candidate digest is immediately Ready even though 0.9.0 is deferred.
+        make_exec(&cand_path, "#!/bin/sh
+echo v2.1
+");
+        let manifest2 = sign_artifact(
+            &cand_path,
+            "0.9.1",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+        fs::write(staged.join(STAGED_MANIFEST_FILE), manifest2.to_toml_string().unwrap()).unwrap();
+        assert!(matches!(
+            inspect_local_update(&state_dir, None),
+            LocalUpdateState::Ready(s) if s.verified.version == "0.9.1"
+        ));
+
+        // Rejected digest -> Rejected.
+        record_rejected_update(&state_dir, &manifest2.artifact_blake3, "0.9.1", "crashed on boot")
+            .unwrap();
+        assert_eq!(
+            inspect_local_update(&state_dir, None),
+            LocalUpdateState::Rejected {
+                version: "0.9.1".to_owned(),
+                artifact_blake3: manifest2.artifact_blake3.clone(),
+                reason: "crashed on boot".to_owned(),
+            }
+        );
+
+        // Pending handover takes priority over everything else.
+        let pending = PendingHandover {
+            phase: HandoverPhase::Swapped,
+            installed_path: "/opt/erlkonig".into(),
+            exchange_path: "/tmp/prev".into(),
+            old_entrypoint: String::new(),
+            entrypoint: String::new(),
+            old_blake3: "aa".repeat(32),
+            new_blake3: manifest2.artifact_blake3.clone(),
+            new_version: "0.9.1".into(),
+            expected_node_id: "node1".into(),
+            rollback_compatible: true,
+            started_at_tai: now_tai_string(),
+        };
+        write_atomic_toml(&state_dir.join(PENDING_HANDOVER_FILE), &pending).unwrap();
+        assert_eq!(
+            inspect_local_update(&state_dir, None),
+            LocalUpdateState::PendingHandover(pending)
+        );
+    }
+
+    #[test]
+    fn detect_installed_target_handles_macos_app_bundle_and_single_binary() {
+        let mac_exe = Path::new("/Applications/Erlkonig.app/Contents/MacOS/erlkonig");
+        let (installed, ep) = detect_installed_target(mac_exe);
+        assert_eq!(installed, PathBuf::from("/Applications/Erlkonig.app"));
+        assert_eq!(ep, "Contents/MacOS/erlkonig");
+
+        let linux_exe = Path::new("/usr/local/bin/erlkonig");
+        let (installed, ep) = detect_installed_target(linux_exe);
+        assert_eq!(installed, PathBuf::from("/usr/local/bin/erlkonig"));
+        assert_eq!(ep, "");
+
+        let dir = tempdir().unwrap();
+        let staged = StagedCandidate {
+            manifest_path: dir.path().join("manifest.toml"),
+            candidate_path: dir.path().join("candidate"),
+            trusted_keys_hex: vec!["deadbeef".into()],
+            verified: VerifiedCandidate {
+                version: "0.9.0".into(),
+                target: HOST_TARGET.into(),
+                entrypoint: "Contents/MacOS/erlkonig".into(),
+                artifact_blake3: "11".repeat(32),
+                compatible_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+                signer_key_hex: "deadbeef".into(),
+            },
+        };
+        let apply = build_apply_args(
+            dir.path(),
+            Path::new("/Applications/Erlkonig.app"),
+            "Contents/MacOS/erlkonig",
+            &staged,
+            Path::new("/tmp/data"),
+            "http://127.0.0.1:41234/",
+        );
+        assert_eq!(&apply[..2], &["update", "apply"]);
+        assert!(apply.windows(2).any(|w| w == ["--old-entrypoint", "Contents/MacOS/erlkonig"]));
+        assert!(apply.windows(2).any(|w| w == ["--trust-key", "deadbeef"]));
+        assert!(apply.windows(2).any(|w| w == ["--url", "http://127.0.0.1:41234/"]));
+        assert_eq!(apply.last().map(String::as_str), Some("--"));
+
+        let recover = build_recover_args(dir.path(), Path::new("/tmp/data"), "http://127.0.0.1:41234/");
+        assert_eq!(&recover[..2], &["update", "recover"]);
+        assert_eq!(recover.last().map(String::as_str), Some("--"));
     }
 }
