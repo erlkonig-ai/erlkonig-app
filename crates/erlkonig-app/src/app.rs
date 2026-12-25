@@ -74,12 +74,24 @@ pub trait Shell {
         let exe = paths::launcher_executable()
             .or_else(|_| std::env::current_exe())
             .map_err(|e| format!("Could not locate the Erlkonig executable: {e}"))?;
-        std::process::Command::new(&exe)
-            .args(args)
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `setsid()` is async-signal-safe and isolates the short-lived updater
+            // from the outgoing GUI app's process group before `SIGTERM` drains the old app.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setsid();
+                    Ok(())
+                });
+            }
+        }
+        cmd.spawn()
             .map(|_| ())
             .map_err(|e| format!("Could not start the Erlkonig updater: {e}"))
     }

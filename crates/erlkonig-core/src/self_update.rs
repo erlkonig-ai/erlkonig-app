@@ -22,6 +22,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -1894,9 +1895,12 @@ pub fn parse_config_inspect_snapshot(doc: &Value, fallback_pid: Option<u32>) -> 
         })?,
     };
     let rt = &doc["runtime"];
+    let maintenance_expected = doc["settings"]["maintenance_enabled"]
+        .as_bool()
+        .unwrap_or(true);
     let services_running = rt["services"].as_str() == Some("running")
         && rt["sync_running"].as_bool() == Some(true)
-        && rt["maintenance_running"].as_bool() == Some(true)
+        && (!maintenance_expected || rt["maintenance_running"].as_bool() == Some(true))
         && rt["session_failed"].as_bool() != Some(true)
         && rt["zooid_placement_failed"].as_bool() != Some(true)
         && rt["zooid_placement_provision_lost"].as_bool() != Some(true)
@@ -1987,11 +1991,21 @@ impl OwnerController for LocalMcpOwnerController {
     }
 
     fn start_owner(&self, installed_entrypoint: &Path) -> Result<u32> {
-        let child = Command::new(installed_entrypoint)
-            .args(&self.launch_args)
+        let mut cmd = Command::new(installed_entrypoint);
+        cmd.args(&self.launch_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setsid()` is async-signal-safe and detaches the spawned owner into its
+        // own session/process group so it survives after the short-lived updater exits,
+        // while keeping the parent-child handle intact for immediate crash reaping.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+        let child = cmd
             .spawn()
             .with_context(|| format!("spawn updated owner {}", installed_entrypoint.display()))?;
         let pid = child.id();
@@ -3313,6 +3327,71 @@ s.close()
         }
         // stop_owner on an already-reaped crashed child returns Ok immediately.
         ctl.stop_owner(pid, Duration::from_millis(200)).unwrap();
+    }
+
+    #[test]
+    fn parse_config_inspect_respects_maintenance_enabled_setting() {
+        let maint_off_doc = json!({
+            "node_id": "node-maint-off",
+            "owner_pid": 4242,
+            "settings": { "maintenance_enabled": false },
+            "runtime": {
+                "services": "running",
+                "sync_running": true,
+                "maintenance_running": false,
+                "session_failed": false,
+                "zooid_placement_failed": false,
+                "zooid_placement_provision_lost": false,
+                "zooid_placement_lost_runs": 0
+            },
+            "workspaces": []
+        });
+        let snap_off = parse_config_inspect_snapshot(&maint_off_doc, None).unwrap();
+        assert!(
+            snap_off.services_running,
+            "maintenance_enabled=false must allow maintenance_running=false"
+        );
+
+        let maint_on_stopped_doc = json!({
+            "node_id": "node-maint-on",
+            "owner_pid": 4242,
+            "settings": { "maintenance_enabled": true },
+            "runtime": {
+                "services": "running",
+                "sync_running": true,
+                "maintenance_running": false,
+                "session_failed": false,
+                "zooid_placement_failed": false,
+                "zooid_placement_provision_lost": false,
+                "zooid_placement_lost_runs": 0
+            },
+            "workspaces": []
+        });
+        let snap_on = parse_config_inspect_snapshot(&maint_on_stopped_doc, None).unwrap();
+        assert!(
+            !snap_on.services_running,
+            "maintenance_enabled=true must require maintenance_running=true"
+        );
+    }
+
+    #[test]
+    fn local_mcp_controller_detaches_child_into_own_session_while_reaping() {
+        let dir = tempdir().unwrap();
+        let ctrl = LocalMcpOwnerController::new(
+            dir.path().to_path_buf(),
+            "http://127.0.0.1:1/".to_owned(),
+            vec![OsString::from("-c"), OsString::from("sleep 10")],
+            None,
+        );
+        let pid = ctrl.start_owner(Path::new("/bin/sh")).unwrap();
+        assert!(ctrl.is_pid_alive(pid));
+        let sid = unsafe { libc::getsid(pid as libc::pid_t) };
+        assert_eq!(
+            sid, pid as libc::pid_t,
+            "spawned owner must be its own session leader (setsid)"
+        );
+        ctrl.stop_owner(pid, Duration::from_secs(5)).unwrap();
+        assert!(!ctrl.is_pid_alive(pid));
     }
 
     #[test]

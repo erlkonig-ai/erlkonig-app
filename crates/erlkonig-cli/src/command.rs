@@ -8,6 +8,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
   erlkonig zooid --help
   erlkonig discord-live --help
   erlkonig rust-kit --help
+  erlkonig update --help
   erlkonig mcp-stdio --data-dir DIR --url LOOPBACK [--delivery-credential-file PRIVATE_PATH]
   erlkonig delivery-bind --data-dir DIR [--profile NAME] --conversation ID [--credential-file NEW_PATH] [--run ID] [--replaces BINDING]
       claude-channel requires --credential-file. codex-app-server omits it.
