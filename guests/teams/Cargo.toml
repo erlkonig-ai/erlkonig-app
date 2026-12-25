@@ -32,21 +32,29 @@ source_path = "src/schemas/teams.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "teams_attachments_list"
+description = "List attachments of resident, currently live Teams messages. Does not sync or fetch remote attachment bytes."
+input_schema = "{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"description\":\"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common.\"},\"chat_id\":{\"type\":\"string\"},\"message_id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20,\"description\":\"Newest N resident results; 0 means unlimited.\"},\"descending\":{\"type\":\"boolean\",\"default\":false}},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_teams_attachments_list"
 required_roles = ["teams"]
 
 [[package.metadata.erlkonig.tools]]
 name = "teams_context_show"
+description = "Show the configured professional Teams identity and work/privacy boundary without opening credential plaintext."
+input_schema = "{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"description\":\"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common.\"}},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_teams_context_show"
 required_roles = ["teams"]
 
 [[package.metadata.erlkonig.tools]]
 name = "teams_context_set"
+description = "Publish the professional identity and work/privacy boundary for one explicit concrete tenant. Both strings are literal, not host input selectors."
+input_schema = "{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"description\":\"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common.\"},\"present_as\":{\"type\":\"string\"},\"boundary\":{\"type\":\"string\"}},\"required\":[\"tenant\",\"present_as\",\"boundary\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_teams_context_set"
 required_roles = ["teams"]
 write_roles = ["teams"]
 
 [[package.metadata.erlkonig.tools]]
 name = "teams_auth_status"
+description = "Inspect safe auth-profile metadata, exact encrypted Secrets version references, and any profile forks. Never returns credential plaintext."
+input_schema = "{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"description\":\"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common.\"}},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_teams_auth_status"
 required_roles = ["teams"]

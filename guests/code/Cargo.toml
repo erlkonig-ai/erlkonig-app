@@ -32,30 +32,42 @@ source_path = "src/schemas/code.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "code_find"
+description = "Where a name is DEFINED. An absence is an affirmative verdict carrying the number of units it is absent from and the revisions it was checked at, plus exactly-queried name-similar declarations that are labelled as NOT answers. Never uses a lexical index, because a lexical index cannot represent absence."
+input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Exact declaration name.\"},\"kind\":{\"type\":\"string\"},\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\",\"description\":\"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which).\"}},\"required\":[\"name\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_code_find"
 required_roles = ["code"]
 
 [[package.metadata.erlkonig.tools]]
 name = "code_uses"
+description = "Which declarations syntactically NAME an identifier, including paths recovered from inside macro token streams. Accepts a full '::'-joined path such as burn::train. Mentions are UNRESOLVED and positionless, so a common identifier returns a spread line and that caveat rather than a settled answer. Zero rows is the answer, not an empty result."
+input_schema = "{\"type\":\"object\",\"properties\":{\"identifier\":{\"type\":\"string\"},\"imports\":{\"type\":\"boolean\",\"description\":\"Instead count the units whose 'use' paths start with this root.\"},\"kind\":{\"type\":\"string\"},\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\",\"description\":\"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which).\"}},\"required\":[\"identifier\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_code_uses"
 required_roles = ["code"]
 
 [[package.metadata.erlkonig.tools]]
 name = "code_show"
+description = "Everything the catalogue holds about one declaration, selected by item id prefix or by name, including every location in the selected revisions. Byte-identical code in two files is ONE item with two placements."
+input_schema = "{\"type\":\"object\",\"properties\":{\"selector\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\",\"description\":\"Same revision selector as code_find, e.g. repo@commit.\"},\"source\":{\"type\":\"boolean\",\"description\":\"Include the declaration's source lines.\"}},\"required\":[\"selector\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_code_show"
 required_roles = ["code"]
 
 [[package.metadata.erlkonig.tools]]
 name = "code_dup"
+description = "Code that exists in more than one place, as a self-join on the placement relation. These are EXACT duplicates; near-duplicates are out of scope. Exactness is the normalized token stream, which under rust-syn-v1 includes `///` doc comments, so two identical bodies are separate items when only one is documented and the reported count is a floor."
+input_schema = "{\"type\":\"object\",\"properties\":{\"min_lines\":{\"type\":\"integer\",\"description\":\"Ignore duplicates shorter than this many lines.\"},\"cross_repo\":{\"type\":\"boolean\",\"description\":\"Only duplication that crosses a repository boundary.\"},\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\",\"description\":\"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which).\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_code_dup"
 required_roles = ["code"]
 
 [[package.metadata.erlkonig.tools]]
 name = "code_stats"
+description = "What the catalogue holds per revision: units, placements, parse failures and declaration kinds."
+input_schema = "{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\",\"description\":\"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which).\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_code_stats"
 required_roles = ["code"]
 
 [[package.metadata.erlkonig.tools]]
 name = "code_structure"
+description = "Upward-compile ONE catalogued revision via stratified Avalanche rules: trace direct and transitive field/alias type containment (`holds`, e.g. [\"BTreeMap\",\"BTreeSet\"]) and/or derive a Mermaid UML classDiagram (`uml: true`). Reports exact rust-syn-v2 and rust-nav-v1 coverage denominators and refuses `holds` on v1-only scans rather than claiming zero hits."
+input_schema = "{\"type\":\"object\",\"properties\":{\"holds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Target type names to trace directly and transitively through struct/enum/union fields and type aliases.\"},\"path_prefix\":{\"type\":\"string\",\"description\":\"Optional repo-relative path prefix restricting displayed hits and UML edges.\"},\"uml\":{\"type\":\"boolean\",\"description\":\"Include a Mermaid classDiagram of derived UML composition and use edges.\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Maximum UML edges per relation (default 200; 0 means unlimited).\"},\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\",\"description\":\"Single revision to inspect: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>.\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_code_structure"
 required_roles = ["code"]

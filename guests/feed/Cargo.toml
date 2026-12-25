@@ -32,10 +32,14 @@ source_path = "src/schemas/feed.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "feed_show"
+description = "One feed item by its source id (HN: the item number): its parent chain, each version with its newest sighting's score, and the items in the pile that name it as parent. raw adds the newest sighting's kept JSON."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1},\"source\":{\"type\":\"string\",\"default\":\"hn\"},\"raw\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_feed_show"
 required_roles = ["feed"]
 
 [[package.metadata.erlkonig.tools]]
 name = "feed_coverage"
+description = "A numbered source's ids in the pile: answered (items and nulls) and unanswered (failed or never asked) over from..=to (default: through the newest cutoff), with the first unanswered ranges."
+input_schema = "{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\",\"default\":\"hn\"},\"from\":{\"type\":\"integer\",\"minimum\":1,\"default\":1},\"to\":{\"type\":\"integer\",\"minimum\":1},\"gaps\":{\"type\":\"integer\",\"minimum\":0,\"default\":10}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_feed_coverage"
 required_roles = ["feed"]

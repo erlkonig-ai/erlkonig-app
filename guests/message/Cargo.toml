@@ -31,23 +31,31 @@ source_path = "src/schemas/message.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "message_send"
+description = "Send literal text from an explicit active person to a person or group. Group delivery uses the selected group snapshot. No PERSONA fallback or @file/stdin expansion."
+input_schema = "{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\",\"minLength\":1},\"to\":{\"type\":\"string\",\"minLength\":1},\"text\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"from\",\"to\",\"text\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_message_send"
 required_roles = ["message", "relations"]
 write_roles = ["message"]
 
 [[package.metadata.erlkonig.tools]]
 name = "message_list"
+description = "List recent inbox and outbox messages for a reader, latest first. Unread restricts results to unread inbox messages. Listing does not acknowledge delivery."
+input_schema = "{\"type\":\"object\",\"properties\":{\"reader\":{\"type\":\"string\",\"minLength\":1},\"unread\":{\"type\":\"boolean\",\"default\":false},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20}},\"required\":[\"reader\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_message_list"
 required_roles = ["message", "relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "message_ack"
+description = "Idempotently mark one eligible inbox message as read by an explicit reader."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1},\"by\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"id\",\"by\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_message_ack"
 required_roles = ["message", "relations"]
 write_roles = ["message"]
 
 [[package.metadata.erlkonig.tools]]
 name = "message_ack_all"
+description = "Acknowledge currently unread inbox messages in one commit, optionally restricted to one sender. Frozen group delivery and settled identity equivalence are preserved."
+input_schema = "{\"type\":\"object\",\"properties\":{\"by\":{\"type\":\"string\",\"minLength\":1},\"from\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"by\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_message_ack_all"
 required_roles = ["message", "relations"]
 write_roles = ["message"]

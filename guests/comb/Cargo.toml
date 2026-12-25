@@ -27,36 +27,48 @@ source_path = "guests/comb/src/lib.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "memory_consolidate_start"
+description = "Set an explicit persona's consolidation edge."
+input_schema = "{\"type\":\"object\",\"properties\":{\"persona\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Explicit session cursor identity; never inherited from the host.\"},\"timestamp\":{\"type\":\"string\",\"description\":\"TAI YYYY-MM-DDTHH:MM:SS.\"}},\"required\":[\"persona\",\"timestamp\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_memory_consolidate_start"
 required_roles = ["memory-comb"]
 write_roles = ["memory-comb"]
 
 [[package.metadata.erlkonig.tools]]
 name = "memory_consolidate_stop"
+description = "Stop an explicit persona's consolidation cursor."
+input_schema = "{\"type\":\"object\",\"properties\":{\"persona\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Explicit session cursor identity; never inherited from the host.\"}},\"required\":[\"persona\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_memory_consolidate_stop"
 required_roles = ["memory-comb"]
 write_roles = ["memory-comb"]
 
 [[package.metadata.erlkonig.tools]]
 name = "memory_replay_start"
+description = "Start chronological journal replay at a diagnostic grain for an explicit persona."
+input_schema = "{\"type\":\"object\",\"properties\":{\"persona\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Explicit session cursor identity; never inherited from the host.\"},\"grain\":{\"type\":\"string\",\"description\":\"Positive duration such as 90m, 2h, 1d, 4w.\"},\"from\":{\"type\":\"string\",\"description\":\"TAI YYYY-MM-DDTHH:MM:SS.\"}},\"required\":[\"persona\",\"grain\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_memory_replay_start"
 required_roles = ["memory-comb"]
 write_roles = ["memory-comb"]
 
 [[package.metadata.erlkonig.tools]]
 name = "memory_replay_stop"
+description = "Stop an explicit persona's journal replay."
+input_schema = "{\"type\":\"object\",\"properties\":{\"persona\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Explicit session cursor identity; never inherited from the host.\"}},\"required\":[\"persona\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_memory_replay_stop"
 required_roles = ["memory-comb"]
 write_roles = ["memory-comb"]
 
 [[package.metadata.erlkonig.tools]]
 name = "archive_replay_start"
+description = "Start or reset this explicit persona's exact Archive replay cursor at the supplied Gregorian TAI timestamp."
+input_schema = "{\"type\":\"object\",\"properties\":{\"persona\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"}},\"required\":[\"persona\",\"from\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_archive_replay_start"
 required_roles = ["memory-comb"]
 write_roles = ["memory-comb"]
 
 [[package.metadata.erlkonig.tools]]
 name = "archive_replay_stop"
+description = "Stop this explicit persona's Archive replay cursor."
+input_schema = "{\"type\":\"object\",\"properties\":{\"persona\":{\"type\":\"string\"}},\"required\":[\"persona\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_archive_replay_stop"
 required_roles = ["memory-comb"]
 write_roles = ["memory-comb"]

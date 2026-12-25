@@ -47,24 +47,32 @@ source_path = "src/schemas/relations.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "alarm_show"
+description = "Show one alarm: what, decays, evidence, every rung that ran and how it ended, and every ack, resolve and note."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_alarm_show"
 required_roles = ["alarm"]
 optional_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "alarm_ack"
+description = "Record that an alarm was seen, which closes it. id is the alarm id or a unique prefix. from is who saw it (an active Relations person; required). via is cli (default: from saw it) or relayed (from relays JP's word; evidence then says what JP said and where)."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1},\"from\":{\"type\":\"string\",\"minLength\":1},\"via\":{\"type\":\"string\",\"enum\":[\"cli\",\"relayed\"],\"default\":\"cli\"},\"evidence\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"id\",\"from\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_alarm_ack"
 required_roles = ["alarm", "relations"]
 write_roles = ["alarm"]
 
 [[package.metadata.erlkonig.tools]]
 name = "alarm_resolve"
+description = "Record that an alarm's cause was dealt with, which closes it. false_alarm marks it as a false alarm, which halves its raiser's daily allowance for 7 days. from is who resolves (required)."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1},\"from\":{\"type\":\"string\",\"minLength\":1},\"reason\":{\"type\":\"string\",\"minLength\":1},\"false_alarm\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"id\",\"from\",\"reason\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_alarm_resolve"
 required_roles = ["alarm", "relations"]
 write_roles = ["alarm"]
 
 [[package.metadata.erlkonig.tools]]
 name = "alarm_note"
+description = "Attach literal news to an alarm without restarting its ladder. from is who notes it (required)."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1},\"from\":{\"type\":\"string\",\"minLength\":1},\"text\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"id\",\"from\",\"text\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_alarm_note"
 required_roles = ["alarm", "relations"]
 write_roles = ["alarm"]

@@ -665,6 +665,17 @@ fn required_string(host: &Host, name: &str) -> Result<String, String> {
 // MCP tool entrypoints
 // ---------------------------------------------------------------------------
 
+fn normalize_tag(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    if trimmed.is_empty() {
+        return Err("event tag must not be empty".to_owned());
+    }
+    if trimmed.bytes().any(|byte| matches!(byte, 0 | b'\r' | b'\n')) {
+        return Err("event tag contains a forbidden control character".to_owned());
+    }
+    Ok(trimmed.to_lowercase())
+}
+
 fn add(host: &Host) -> Result<String, String> {
     host.only_arguments(&[
         "summary",
@@ -676,6 +687,7 @@ fn add(host: &Host) -> Result<String, String> {
         "transp",
         "description",
         "note",
+        "tags",
     ])?;
     let summary = required_string(host, "summary")?;
     let from = required_string(host, "from")?;
@@ -686,6 +698,10 @@ fn add(host: &Host) -> Result<String, String> {
     let transp_arg = host.string("transp")?;
     let description = host.string("description")?;
     let note = host.string("note")?;
+    let mut normalized_tags = BTreeSet::new();
+    for raw_tag in host.strings("tags")? {
+        normalized_tags.insert(normalize_tag(&raw_tag)?);
+    }
 
     let status = match status_arg.as_deref() {
         None | Some("confirmed") => STATUS_CONFIRMED,
@@ -744,8 +760,21 @@ fn add(host: &Host) -> Result<String, String> {
     let status_h: TextHandle = fragment.put(status.to_owned());
     let transp_h: TextHandle = fragment.put(transp.to_owned());
 
+    let mut tag_facts = Fragment::empty();
+    let mut tag_ids = Vec::with_capacity(normalized_tags.len());
+    for tag in &normalized_tags {
+        let tag_entity = entity! {
+            metadata::name: tag.as_str(),
+        };
+        if let Some(tag_id) = tag_entity.root() {
+            tag_ids.push(tag_id);
+        }
+        tag_facts += tag_entity;
+    }
+
     let record = entity! {
         metadata::tag: &KIND_EVENT_ID,
+        metadata::tag*: tag_ids,
         event::ical_uid: uid_h,
         event::summary: summary_h,
         event::description?: description_h.as_ref(),
@@ -757,6 +786,7 @@ fn add(host: &Host) -> Result<String, String> {
     };
     let event_id = record.root().expect("event record has one root");
     fragment += record;
+    fragment += tag_facts;
 
     if let Some(note_text) = &note {
         fragment += note_fragment(event_id, note_text, host.now_tai()?)?;
@@ -823,6 +853,21 @@ fn show(host: &Host) -> Result<String, String> {
         writeln!(out, "  rrule:    {rule}").unwrap();
     }
     writeln!(out, "  uid:      {uid}").unwrap();
+    let mut tag_names = BTreeSet::new();
+    for tag_h in find!(
+        tag_h: TextHandle,
+        pattern!(&facts, [{ event_id @ metadata::tag: _?t }, { _?t @ metadata::name: ?tag_h }])
+    ) {
+        tag_names.insert(read_text(&texts, tag_h)?);
+    }
+    if !tag_names.is_empty() {
+        let rendered_tags = tag_names
+            .iter()
+            .map(|tag| format!("#{tag}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        writeln!(out, "  tags:     {rendered_tags}").unwrap();
+    }
     if let Some(desc) = &description {
         writeln!(out, "  ----").unwrap();
         for line in desc.lines() {

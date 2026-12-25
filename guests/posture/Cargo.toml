@@ -37,32 +37,44 @@ source_path = "src/schemas/decide.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "posture_list"
+description = "List finding groups from a frozen authorized scan/Decide observation, optionally for one exact scan. Benign decisions hide findings unless include_resolved. Finding IDs are included; examples limits payload reads per group."
+input_schema = "{\"type\":\"object\",\"properties\":{\"scan\":{\"type\":\"string\"},\"examples\":{\"type\":\"integer\",\"minimum\":0,\"default\":3},\"include_resolved\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_posture_list"
 required_roles = ["posture-scan", "decide"]
 
 [[package.metadata.erlkonig.tools]]
 name = "posture_coverage"
+description = "Show exactly what one scan checked, did not check, failed to parse, or omitted. Omit scan to select the unique newest scan; timestamp ties require an explicit ID."
+input_schema = "{\"type\":\"object\",\"properties\":{\"scan\":{\"type\":\"string\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_posture_coverage"
 required_roles = ["posture-scan"]
 
 [[package.metadata.erlkonig.tools]]
 name = "posture_scans"
+description = "List recorded authorized scans, newest first. Read only; no scanning or model loading."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_posture_scans"
 required_roles = ["posture-scan"]
 
 [[package.metadata.erlkonig.tools]]
 name = "posture_vocab_list"
+description = "List channel vocabulary: protected terms, and separately released ones. A term register with several heads is reported as an error, never resolved by time."
+input_schema = "{\"type\":\"object\",\"properties\":{\"channel\":{\"type\":\"string\",\"minLength\":1}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_posture_vocab_list"
 required_roles = ["posture-policy"]
 
 [[package.metadata.erlkonig.tools]]
 name = "posture_vocab_add"
+description = "Protect a term on a channel: write a protected state to the term's register, superseding its released state. Protecting an already protected term writes nothing. Term and rationale are literal, with normal term/channel canonicalization; the rationale annotates the state."
+input_schema = "{\"type\":\"object\",\"properties\":{\"term\":{\"type\":\"string\",\"minLength\":1},\"channel\":{\"type\":\"string\",\"minLength\":1},\"why\":{\"type\":\"string\"}},\"required\":[\"term\",\"channel\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_posture_vocab_add"
 required_roles = ["posture-policy"]
 write_roles = ["posture-policy"]
 
 [[package.metadata.erlkonig.tools]]
 name = "posture_vocab_release"
+description = "Release a protected term on a channel: write a released state superseding its protected state, so audits stop checking it. Releasing an already released term writes nothing; a never-protected term is refused."
+input_schema = "{\"type\":\"object\",\"properties\":{\"term\":{\"type\":\"string\",\"minLength\":1},\"channel\":{\"type\":\"string\",\"minLength\":1},\"why\":{\"type\":\"string\"}},\"required\":[\"term\",\"channel\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_posture_vocab_release"
 required_roles = ["posture-policy"]
 write_roles = ["posture-policy"]

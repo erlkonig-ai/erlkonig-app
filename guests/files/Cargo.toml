@@ -27,41 +27,57 @@ source_path = "guests/files/src/lib.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "files_list"
+description = "List imported files, optionally filtered by tags and MIME prefix."
+input_schema = "{\"type\":\"object\",\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"mime\":{\"type\":\"string\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_files_list"
 required_roles = ["files"]
 
 [[package.metadata.erlkonig.tools]]
 name = "files_show"
+description = "Inspect metadata for a stored file, directory, or import."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Stored entity id, content hash, or unambiguous prefix\"}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_files_show"
 required_roles = ["files"]
 
 [[package.metadata.erlkonig.tools]]
 name = "files_tag"
+description = "Add a tag to a stored file."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"id\",\"name\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_files_tag"
 required_roles = ["files"]
 write_roles = ["files"]
 
 [[package.metadata.erlkonig.tools]]
 name = "files_search"
+description = "Search stored file names, media types, and tags."
+input_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_files_search"
 required_roles = ["files"]
 
 [[package.metadata.erlkonig.tools]]
 name = "files_imports"
+description = "List stored imports."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_files_imports"
 required_roles = ["files"]
 
 [[package.metadata.erlkonig.tools]]
 name = "files_tree"
+description = "Inspect a stored directory or import tree."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"depth\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_files_tree"
 required_roles = ["files"]
 
 [[package.metadata.erlkonig.tools]]
 name = "files_resolve"
+description = "Resolve literal selectors in one collection view. Returns one result or diagnostic for each selector; never reads a local file or stdin."
+input_schema = "{\"type\":\"object\",\"properties\":{\"selectors\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"selectors\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_files_resolve"
 required_roles = ["files"]
 
 [[package.metadata.erlkonig.tools]]
 name = "files_diff"
+description = "Compare stored files, directories, or imports."
+input_schema = "{\"type\":\"object\",\"properties\":{\"left\":{\"type\":\"string\"},\"right\":{\"type\":\"string\"}},\"required\":[\"left\",\"right\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_files_diff"
 required_roles = ["files"]

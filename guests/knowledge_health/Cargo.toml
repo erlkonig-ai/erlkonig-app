@@ -26,30 +26,42 @@ source_path = "guests/knowledge_health/src/lib.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_health"
+description = "Read research-health counts from one frozen Knowledge frontier. Logical entries and current states are distinct; divergent heads remain visible."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_health"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_tag_counts"
+description = "Count current tag evidence both by state occurrence and logical entry, without choosing a fork winner."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_tag_counts"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_quality"
+description = "Show every published or refuted current Knowledge state, including divergent heads."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_quality"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_hubs"
+description = "Count uniquely resolved incoming references to active Knowledge entries. Ambiguous and missing selectors are reported separately."
+input_schema = "{\"type\":\"object\",\"properties\":{\"top\":{\"type\":\"integer\",\"minimum\":0,\"default\":15}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_hubs"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_risk"
+description = "Show current entries citing refuted or audit-warned evidence. Ambiguous references are reported with all candidate entries, not resolved arbitrarily."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_risk"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_orphans"
+description = "List Knowledge entries whose every current state has no outgoing references, with stable entry IDs and fork visibility."
+input_schema = "{\"type\":\"object\",\"properties\":{\"top\":{\"type\":\"integer\",\"minimum\":0,\"default\":20}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_orphans"
 required_roles = ["wiki"]

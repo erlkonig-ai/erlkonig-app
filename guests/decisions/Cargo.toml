@@ -31,39 +31,53 @@ source_path = "src/schemas/decide.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "decisions_propose"
+description = "Propose a stable decision with literal title/context and optional exact about ID. No @file/stdin expansion."
+input_schema = "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"minLength\":1},\"context\":{\"type\":\"string\",\"minLength\":1},\"about\":{\"type\":\"string\"}},\"required\":[\"title\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_decisions_propose"
 required_roles = ["decide"]
 write_roles = ["decide"]
 
 [[package.metadata.erlkonig.tools]]
 name = "decisions_factor"
+description = "Add one independent pro or con factor while the decision is unresolved. Text is literal; ID or unambiguous prefix selects the decision."
+input_schema = "{\"type\":\"object\",\"properties\":{\"decision\":{\"type\":\"string\",\"minLength\":1},\"text\":{\"type\":\"string\",\"minLength\":1},\"side\":{\"type\":\"string\",\"enum\":[\"pro\",\"con\"]}},\"required\":[\"decision\",\"text\",\"side\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_decisions_factor"
 required_roles = ["decide"]
 write_roles = ["decide"]
 
 [[package.metadata.erlkonig.tools]]
 name = "decisions_resolve"
+description = "Resolve only an open decision. Requires at least one pro and one con unless force is explicitly true. The optional machine-readable result tag name/exact ID is separate from free outcome prose."
+input_schema = "{\"type\":\"object\",\"properties\":{\"decision\":{\"type\":\"string\",\"minLength\":1},\"outcome\":{\"type\":\"string\",\"minLength\":1},\"result\":{\"type\":\"string\",\"description\":\"Known tag name (benign) or exact 32-character ID; omitted means no machine-readable result.\"},\"force\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"decision\",\"outcome\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_decisions_resolve"
 required_roles = ["decide"]
 write_roles = ["decide"]
 
 [[package.metadata.erlkonig.tools]]
 name = "decisions_reconcile"
+description = "Reconcile only a genuinely divergent resolution fork, citing every current head in one new resolution. Agreement is already resolved and is not a fork. Outcome prose, machine-readable result, and explicit force stay distinct."
+input_schema = "{\"type\":\"object\",\"properties\":{\"decision\":{\"type\":\"string\",\"minLength\":1},\"outcome\":{\"type\":\"string\",\"minLength\":1},\"result\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"decision\",\"outcome\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_decisions_reconcile"
 required_roles = ["decide"]
 write_roles = ["decide"]
 
 [[package.metadata.erlkonig.tools]]
 name = "decisions_list"
+description = "List unresolved and diagnostically unsettled decisions. all includes closed/agreeing states; forced selects only semantically resolved explicitly forced states."
+input_schema = "{\"type\":\"object\",\"properties\":{\"all\":{\"type\":\"boolean\",\"default\":false},\"forced\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_decisions_list"
 required_roles = ["decide"]
 
 [[package.metadata.erlkonig.tools]]
 name = "decisions_show"
+description = "Show a decision, its factors, and every live resolution head without selecting a winner from a divergent fork."
+input_schema = "{\"type\":\"object\",\"properties\":{\"decision\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"decision\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_decisions_show"
 required_roles = ["decide"]
 
 [[package.metadata.erlkonig.tools]]
 name = "decisions_resolve_id"
+description = "Resolve a decision ID or unambiguous hexadecimal prefix."
+input_schema = "{\"type\":\"object\",\"properties\":{\"prefix\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"prefix\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_decisions_resolve_id"
 required_roles = ["decide"]

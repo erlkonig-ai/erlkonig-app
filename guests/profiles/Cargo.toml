@@ -37,35 +37,47 @@ source_path = "src/schemas/cognition.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "profiles_list"
+description = "List current profile anchors, agreement/fork status, and active profile without decrypting credentials."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_profiles_list"
 required_roles = ["headspace"]
 
 [[package.metadata.erlkonig.tools]]
 name = "profiles_use"
+description = "Switch to a settled profile name/anchor without arbitrating forks."
+input_schema = "{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"}},\"required\":[\"profile\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_profiles_use"
 required_roles = ["headspace"]
 write_roles = ["headspace"]
 
 [[package.metadata.erlkonig.tools]]
 name = "profiles_set"
+description = "Set one typed non-secret field of the settled active profile. Text is literal; booleans and counts are JSON boolean/integer, not CLI text."
+input_schema = "{\"type\":\"object\",\"properties\":{\"field\":{\"type\":\"string\",\"enum\":[\"model\",\"base-url\",\"reasoning-effort\",\"stream\",\"context-window-tokens\",\"max-output-tokens\",\"prompt-safety-margin-tokens\",\"prompt-chars-per-token\"]},\"value\":{}},\"required\":[\"field\",\"value\"],\"additionalProperties\":false,\"oneOf\":[{\"properties\":{\"field\":{\"const\":\"model\"},\"value\":{\"type\":\"string\"}}},{\"properties\":{\"field\":{\"const\":\"base-url\"},\"value\":{\"type\":\"string\"}}},{\"properties\":{\"field\":{\"const\":\"reasoning-effort\"},\"value\":{\"type\":\"string\"}}},{\"properties\":{\"field\":{\"const\":\"stream\"},\"value\":{\"type\":\"boolean\"}}},{\"properties\":{\"field\":{\"const\":\"context-window-tokens\"},\"value\":{\"type\":\"integer\",\"minimum\":0}}},{\"properties\":{\"field\":{\"const\":\"max-output-tokens\"},\"value\":{\"type\":\"integer\",\"minimum\":0}}},{\"properties\":{\"field\":{\"const\":\"prompt-safety-margin-tokens\"},\"value\":{\"type\":\"integer\",\"minimum\":0}}},{\"properties\":{\"field\":{\"const\":\"prompt-chars-per-token\"},\"value\":{\"type\":\"integer\",\"minimum\":0}}}]}"
 entry_symbol = "erlkonig_profiles_set"
 required_roles = ["headspace"]
 write_roles = ["headspace"]
 
 [[package.metadata.erlkonig.tools]]
 name = "profiles_unset"
+description = "Clear the active profile's optional reasoning-effort field."
+input_schema = "{\"type\":\"object\",\"properties\":{\"field\":{\"type\":\"string\",\"enum\":[\"reasoning-effort\"]}},\"required\":[\"field\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_profiles_unset"
 required_roles = ["headspace"]
 write_roles = ["headspace"]
 
 [[package.metadata.erlkonig.tools]]
 name = "profiles_secret_unset"
+description = "Remove one exact credential reference from a complete successor; does not delete the immutable Secrets version."
+input_schema = "{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"model\",\"tavily\",\"exa\"]}},\"required\":[\"role\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_profiles_secret_unset"
 required_roles = ["headspace"]
 write_roles = ["headspace"]
 
 [[package.metadata.erlkonig.tools]]
 name = "profiles_reconcile"
+description = "Choose one retained complete snapshot and join every live head on that track, preserving fork evidence."
+input_schema = "{\"type\":\"object\",\"properties\":{\"snapshot\":{\"type\":\"string\"}},\"required\":[\"snapshot\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_profiles_reconcile"
 required_roles = ["headspace"]
 write_roles = ["headspace"]

@@ -791,19 +791,26 @@ mod tests {
                 );
             }
 
-            // 3. Build compile_publish request with explicit activate=false and verify schemas.
+            // 3. Every standard guest manifest is self-contained: builds with zero
+            //    host schemas, inherits nothing, and matches its built-in definition.
+            assert!(
+                inherited_schemas(&manifest).unwrap().is_empty(),
+                "guests/{guest} still inherits built-in host schemas"
+            );
             let built = build_compile_publish_request(
                 &manifest,
                 &revisions,
                 &repo_names,
-                &schemas,
+                &BTreeMap::new(),
                 false,
             )
-            .unwrap_or_else(|e| panic!("build publish request for {guest}: {e:#}"));
+            .unwrap_or_else(|e| panic!("build zero-host-schema publish request for {guest}: {e:#}"));
             assert_eq!(built.payload["activate"], json!(false));
-            if manifest.tools.iter().all(|tool| tool.description.is_none()) {
-                assert_eq!(built.schema_source, RUNNING_HOST_SCHEMA_SOURCE);
-            }
+            assert_eq!(
+                built.schema_source,
+                "explicit manifest descriptions and schemas",
+                "guests/{guest} must not depend on running host schemas"
+            );
             let tools_arr = built.payload["tools"].as_array().unwrap();
             assert_eq!(tools_arr.len(), manifest.tools.len());
             for (spec, rendered) in manifest.tools.iter().zip(tools_arr) {
@@ -812,11 +819,25 @@ mod tests {
                     "duplicate tool {:?} across guests",
                     spec.name
                 );
-                assert!(!rendered["description"].as_str().unwrap().is_empty());
+                let desc = rendered["description"].as_str().unwrap();
+                assert!(!desc.is_empty());
                 let schema_str = rendered["input_schema"].as_str().unwrap();
                 serde_json::from_str::<Value>(schema_str).unwrap_or_else(|e| {
                     panic!("invalid JSON schema for {}: {e}", spec.name)
                 });
+                let builtin = schemas
+                    .get(&spec.name)
+                    .unwrap_or_else(|| panic!("missing built-in schema for {}", spec.name));
+                assert_eq!(
+                    desc, builtin.description,
+                    "description drift in guests/{guest} tool {}",
+                    spec.name
+                );
+                assert_eq!(
+                    schema_str, builtin.input_schema,
+                    "input_schema drift in guests/{guest} tool {}",
+                    spec.name
+                );
             }
         }
 
@@ -1118,7 +1139,7 @@ required_roles = ["not-a-real-role"]
         )
         .expect("build diagnostics publish request from Code manifest");
         assert_eq!(built.payload["activate"], json!(false));
-        assert_eq!(built.schema_source, RUNNING_HOST_SCHEMA_SOURCE);
+        assert_eq!(built.schema_source, "explicit manifest descriptions and schemas");
         assert_eq!(
             built.manifest_code_ref,
             Some((
@@ -1678,7 +1699,7 @@ required_roles = ["not-a-real-role"]
         );
         assert_eq!(
             pub_v1["schema_source"].as_str(),
-            Some(RUNNING_HOST_SCHEMA_SOURCE)
+            Some("explicit manifest descriptions and schemas")
         );
         let pub_v1_list = pub_v1["published"].as_array().unwrap();
         assert_eq!(pub_v1_list.len(), 4);

@@ -32,16 +32,22 @@ source_path = "src/schemas/body.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "body_list"
+description = "List deliberate captures newest first, reading their notes but not frame or pose payloads. Does not inspect hardware."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_body_list"
 required_roles = ["body"]
 
 [[package.metadata.erlkonig.tools]]
 name = "body_intent_get"
+description = "Read the current sparse VLA intent from a complete frozen fact/payload snapshot. With include_meta=true, returns id, tai_ns, created_at, a blank line, and the verbatim intent text (or 'none' if unset). This does not execute it or contact a robot."
+input_schema = "{\"type\":\"object\",\"properties\":{\"include_meta\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_body_intent_get"
 required_roles = ["body"]
 
 [[package.metadata.erlkonig.tools]]
 name = "body_intent_set"
+description = "Append a timestamped literal VLA intent; newest creation time wins with intrinsic event ID breaking ties. This records an instruction, not proof of physical execution. @file and @- are ordinary text."
+input_schema = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_body_intent_set"
 required_roles = ["body"]
 write_roles = ["body"]

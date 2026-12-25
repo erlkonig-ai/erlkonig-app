@@ -47,22 +47,30 @@ source_path = "src/schemas/quota.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "zooid_list"
+description = "Every spawned zooid, one line each: name, number of runs, how the latest ended, the brief's first line."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_zooid_list"
 required_roles = ["spawn"]
 
 [[package.metadata.erlkonig.tools]]
 name = "zooid_show"
+description = "One spawned zooid by name, where it declares that it lives, and its latest runs (start and end, exit, unit, workdir, persona, spawner) with the newest report whole and a count of older runs; and its latest past requests of the removed host queue, with their outcomes. all prints every run with every report; run prints exactly one run with its report."
+input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1},\"brief\":{\"type\":\"boolean\",\"description\":\"Also print the brief.\"},\"all\":{\"type\":\"boolean\",\"description\":\"Print every run, each with its report.\"},\"run\":{\"type\":\"string\",\"description\":\"Print exactly this run (its full id in hex), with its report.\"}},\"required\":[\"name\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_zooid_show"
 required_roles = ["spawn"]
 
 [[package.metadata.erlkonig.tools]]
 name = "zooid_brief"
+description = "Give an existing zooid another brief, as a step in its lineage. Its first brief stays its identity and stays readable; this records a brief revision following every one standing here, with persona as who recorded it, the time and why. The next context uses the new brief. A running context keeps its original brief. This call leaves placement unchanged. zooid_spawn with name and a different brief records the same revision and declares placement. A zooid named by its first brief's hash takes another brief like any other: the name claims nothing about its brief now. When revisions recorded concurrently both stand, the one recorded latest is current, and on equal times the larger brief hash. Recording the brief it already has writes nothing."
+input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"description\":\"The zooid's name.\"},\"brief\":{\"type\":\"string\",\"minLength\":1,\"description\":\"The whole new brief as text.\"},\"persona\":{\"type\":\"string\",\"minLength\":1,\"description\":\"The active persona recording it (label or id). No PERSONA fallback.\"},\"why\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"name\",\"brief\",\"persona\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_zooid_brief"
 required_roles = ["spawn", "relations"]
 write_roles = ["spawn"]
 
 [[package.metadata.erlkonig.tools]]
 name = "zooid_despawn"
+description = "Put a zooid at rest: its own goodbye when it feels its purpose is fulfilled, its spawner's for it, or anyone else's. Records a declaration at rest following every one standing. Said by the zooid itself or a spawner of one of its runs it is a despawn, with the optional report; a report is never required, and despawning without one is complete. Said by anyone else it is a plain rest, with why and no report. The context under way ends at its turn's end (a fed resident's input closes) and no next context starts. zooid_spawn places it again."
+input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1,\"description\":\"The zooid's name.\"},\"persona\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Who says it (label or id). No PERSONA fallback.\"},\"report\":{\"type\":\"string\",\"description\":\"An optional report, as text: the zooid's or its spawner's only.\"},\"why\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Why, in words.\"}},\"required\":[\"name\",\"persona\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_zooid_despawn"
 required_roles = ["spawn", "relations"]
 write_roles = ["spawn"]

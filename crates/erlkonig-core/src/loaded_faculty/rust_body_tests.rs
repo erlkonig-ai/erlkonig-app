@@ -227,6 +227,12 @@ fn body_guest_all_3_tools_match_hosted_byte_for_byte() {
         fx.call_guest(SYM_INTENT_GET, false, &json!({})).unwrap(),
         fx.call_hosted("body_intent_get", &json!({})).unwrap()
     );
+    assert_eq!(
+        fx.call_guest(SYM_INTENT_GET, false, &json!({"include_meta": true}))
+            .unwrap(),
+        fx.call_hosted("body_intent_get", &json!({"include_meta": true}))
+            .unwrap()
+    );
 
     // Seed captures with zero nanos, fractional nanos, missing frame/pose blobs,
     // known modalities (vision, audio, touch), custom modality, and optional notes.
@@ -329,6 +335,12 @@ fn body_guest_all_3_tools_match_hosted_byte_for_byte() {
     assert_eq!(
         fx.call_guest(SYM_INTENT_GET, false, &json!({})).unwrap(),
         fx.call_hosted("body_intent_get", &json!({})).unwrap()
+    );
+    assert_eq!(
+        fx.call_guest(SYM_INTENT_GET, false, &json!({"include_meta": true}))
+            .unwrap(),
+        fx.call_hosted("body_intent_get", &json!({"include_meta": true}))
+            .unwrap()
     );
 
     // Append a newer literal intent through the guest (including literal "@file" text!).

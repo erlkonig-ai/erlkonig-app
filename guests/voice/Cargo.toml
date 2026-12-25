@@ -32,11 +32,15 @@ source_path = "src/schemas/voice.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "voice_route"
+description = "Read the latest stored private say and public shout routing policies (or built-in defaults). Metadata only: no device enumeration, Reachy probe, synthesis, or playback. Private say routing still rejects public devices even if its policy lists them."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_voice_route"
 required_roles = ["voice"]
 
 [[package.metadata.erlkonig.tools]]
 name = "voice_route_set"
+description = "Publish an ordered device-name preference list for local say or shout routing. Names are literal case-insensitive match patterns, not files. A new timestamped generation replaces older policy generations; exact timestamp ties are unioned. This changes future host routing only and does not play audio. The say privacy check cannot be configured away."
+input_schema = "{\"type\":\"object\",\"properties\":{\"channel\":{\"type\":\"string\",\"enum\":[\"say\",\"shout\"]},\"devices\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\",\"minLength\":1}}},\"required\":[\"channel\",\"devices\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_voice_route_set"
 required_roles = ["voice"]
 write_roles = ["voice"]

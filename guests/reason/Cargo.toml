@@ -36,6 +36,8 @@ source_path = "src/schemas/reason.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "reason_record"
+description = "Record a literal reasoning note with optional explicit turn/worker attribution. Optional command_text records a separate intended-action event; it is metadata and is NEVER executed. Does not consult TURN_ID, WORKER_ID, stdin, or host files."
+input_schema = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"minLength\":1},\"turn_id\":{\"type\":\"string\"},\"worker_id\":{\"type\":\"string\"},\"command_text\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"text\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_reason_record"
 required_roles = ["cognition"]
 write_roles = ["cognition"]

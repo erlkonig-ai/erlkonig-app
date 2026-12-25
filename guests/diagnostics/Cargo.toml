@@ -37,20 +37,28 @@ source_path = "src/schemas/triage.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "diagnostics_loops"
+description = "Inspect recent execution attempts and repeated failure patterns; never executes or retries a command."
+input_schema = "{\"type\":\"object\",\"properties\":{\"recent\":{\"type\":\"integer\",\"minimum\":0,\"default\":40},\"min_repeat\":{\"type\":\"integer\",\"minimum\":0,\"default\":3}},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_diagnostics_loops"
 required_roles = ["cognition"]
 
 [[package.metadata.erlkonig.tools]]
 name = "diagnostics_timeline"
+description = "Inspect interleaved exec/model/reason activity newest first; zero recent yields no rows."
+input_schema = "{\"type\":\"object\",\"properties\":{\"recent\":{\"type\":\"integer\",\"minimum\":0,\"default\":80}},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_diagnostics_timeline"
 required_roles = ["cognition"]
 
 [[package.metadata.erlkonig.tools]]
 name = "diagnostics_turn"
+description = "Inspect a recent turn cycle without model or command execution. turn is one-based."
+input_schema = "{\"type\":\"object\",\"properties\":{\"turn\":{\"type\":\"integer\",\"minimum\":1,\"default\":1},\"full\":{\"type\":\"boolean\",\"default\":false}},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_diagnostics_turn"
 required_roles = ["cognition"]
 
 [[package.metadata.erlkonig.tools]]
 name = "diagnostics_chunk"
+description = "Inspect every canonical memory/alias matching an id prefix, preserving overlapping episode identity."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_diagnostics_chunk"
 required_roles = ["memory-journal"]

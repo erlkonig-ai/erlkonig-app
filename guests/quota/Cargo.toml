@@ -32,16 +32,22 @@ source_path = "src/schemas/quota.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "quota_record"
+description = "Record one provider-reported reading of one rate-limit window. provider is claude, codex or gemini; account is an opaque digest (never a raw account id or email); window_secs is the window length; used is the used percentage as reported; resets_at and observed_at are unix seconds (observed_at defaults to now). host is explicit: the server's own host name is not assumed to be the observer's. bucket is optional: the provider-side allowance name (e.g. a Codex rateLimitsByLimitId key or Gemini bucket name), so two allowances with the same window length stay apart; omit it when the provider has none."
+input_schema = "{\"type\":\"object\",\"properties\":{\"provider\":{\"type\":\"string\",\"enum\":[\"claude\",\"codex\",\"gemini\"]},\"account\":{\"type\":\"string\"},\"window_secs\":{\"type\":\"integer\",\"minimum\":1},\"used\":{\"type\":\"number\",\"minimum\":0},\"resets_at\":{\"type\":\"integer\"},\"observed_at\":{\"type\":\"integer\"},\"host\":{\"type\":\"string\"},\"bucket\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"provider\",\"account\",\"window_secs\",\"used\",\"resets_at\",\"host\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_quota_record"
 required_roles = ["quota"]
 write_roles = ["quota"]
 
 [[package.metadata.erlkonig.tools]]
 name = "quota_show"
+description = "Show the latest reading per provider, account, window and bucket: quota remaining/used %, window remaining/elapsed % and time left, signed pace in percentage points (used minus elapsed: positive is faster usage than an even pace, negative is slower; a planning heuristic with a 5-point margin), the age of the last recorded observation (STALE after 6 h, never dropped), and the reset time in UTC and Europe/Berlin. When any were recorded, also the latest reading of each provider's own public status page (the provider's claim, not a measurement; STALE after 1 h). States how many observations it examined."
+input_schema = "{\"type\":\"object\",\"properties\":{\"json\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_quota_show"
 required_roles = ["quota"]
 
 [[package.metadata.erlkonig.tools]]
 name = "quota_history"
+description = "Read all stored quota observations in the half-open observed-time interval [since, until), as JSON. Both bounds are Unix seconds. Keeps provider, account, window and bucket separate, preserves repeated recorded values, and does not interpolate missing history or fetch provider data."
+input_schema = "{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\"},\"until\":{\"type\":\"integer\"}},\"required\":[\"since\",\"until\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_quota_history"
 required_roles = ["quota"]

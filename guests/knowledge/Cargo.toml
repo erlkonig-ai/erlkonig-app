@@ -32,47 +32,65 @@ source_path = "src/schemas/relations.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_show"
+description = "Display the current frontier, including every fork head. exact=true pins the named immutable revision."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"exact\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_show"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_list"
+description = "List current entries with optional tag/backlink filters; all includes archived entries."
+input_schema = "{\"type\":\"object\",\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"with_backlink_tag\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"without_backlink_tag\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"with_backlink_type\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"without_backlink_type\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"all\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_list"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_history"
+description = "Inspect causal revision history with all predecessor/frontier identities."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Revision id or unambiguous prefix\"}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_history"
 required_roles = ["wiki"]
 optional_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_diff"
+description = "Compare revisions at one-based causal-history positions; defaults to the last two."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"from\":{\"type\":\"integer\",\"minimum\":1},\"to\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_diff"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_tag_list"
+description = "List known tags and revision counts."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_tag_list"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_tag_mint"
+description = "Create or find a content-derived named tag and return its ID."
+input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_tag_mint"
 required_roles = ["wiki"]
 write_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_links"
+description = "Inspect one entry's citations or audit all frontier links. strict reports archived-target breakage as an error; unwritten targets are forward references."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\",\"minimum\":0,\"default\":15},\"strict\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_links"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_check"
+description = "Report live-frontier link integrity without requesting optional whole-corpus Typst compilation."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_check"
 required_roles = ["wiki"]
 
 [[package.metadata.erlkonig.tools]]
 name = "knowledge_fix_truncated"
+description = "Resolve literal scheme:prefix lines and report expansions/errors. Does not read a local file or stdin and does not edit stored content."
+input_schema = "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"}},\"required\":[\"input\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_fix_truncated"
 required_roles = ["wiki", "files"]

@@ -47,28 +47,38 @@ source_path = "src/schemas/quota.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "rules_view_seed"
+description = "Publish a built-in seed malleable Avalanche view (`quota-summary` default, or `habit-due`) into the workspace's `rules` collection and return its pinned `view_revision` ID."
+input_schema = "{\"type\":\"object\",\"properties\":{\"view\":{\"type\":\"string\",\"enum\":[\"quota-summary\",\"habit-due\"],\"default\":\"quota-summary\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_rules_view_seed"
 required_roles = ["rules"]
 write_roles = ["rules"]
 
 [[package.metadata.erlkonig.tools]]
 name = "rules_view_list"
+description = "List stored malleable Avalanche view revisions in the workspace's `rules` collection, marking current register heads (`[head]`)."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_rules_view_list"
 required_roles = ["rules"]
 
 [[package.metadata.erlkonig.tools]]
 name = "rules_view_show"
+description = "Project one stored malleable view revision (`revision`, 32-hex ID) back into exact editable Avalanche `.rules` source text so it can be inspected and adapted."
+input_schema = "{\"type\":\"object\",\"properties\":{\"revision\":{\"type\":\"string\",\"pattern\":\"^[0-9a-fA-F]{32}$\"}},\"required\":[\"revision\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_rules_view_show"
 required_roles = ["rules"]
 
 [[package.metadata.erlkonig.tools]]
 name = "rules_view_publish"
+description = "Parse editable Avalanche `.rules` source text, statically certify FKMP WeaklyAcyclic termination (refusing PotentialAvalanche and DynamicProgram), and publish a new malleable view revision (optionally superseding an earlier revision) without rebuilding any binary."
+input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1},\"source\":{\"type\":\"string\",\"minLength\":1},\"supersedes\":{\"type\":\"string\",\"pattern\":\"^[0-9a-fA-F]{32}$\"}},\"required\":[\"name\",\"source\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_rules_view_publish"
 required_roles = ["rules"]
 write_roles = ["rules"]
 
 [[package.metadata.erlkonig.tools]]
 name = "rules_view_run"
+description = "Evaluate a pinned malleable view revision ephemerally in a fresh in-memory reactive::Environment over frozen `rules` and `readings` collection snapshots plus explicit demand targets or a snapshot-boundary `seed` (`latest_quota`, `active_habits`, `open_decisions`) and `as_of` timestamp. Writes zero bytes to the pile and returns answers alongside the pinned `view_revision` ID. `collection` defaults to the seed's collection (or `quota`) and accepts `quota`, `goals`, `habits`, `decisions`, `knowledge`, `rules`, `code`, `paper_review`, or any 32-hex scope ID."
+input_schema = "{\"type\":\"object\",\"properties\":{\"revision\":{\"type\":\"string\",\"pattern\":\"^[0-9a-fA-F]{32}$\"},\"targets\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"pattern\":\"^[0-9a-fA-F]{32}$\"},\"default\":[]},\"seed\":{\"type\":\"string\",\"enum\":[\"latest_quota\",\"active_habits\",\"open_decisions\"]},\"collection\":{\"type\":\"string\"},\"as_of\":{\"type\":\"integer\"},\"budget\":{\"type\":\"integer\",\"minimum\":1,\"default\":1024}},\"required\":[\"revision\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_rules_view_run"
 required_roles = ["rules"]
 optional_roles = ["compass", "wiki", "decide", "habit", "quota", "code"]

@@ -36,6 +36,8 @@ source_path = "src/schemas/patience.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "patience_extend"
+description = "Publish a timeout-extension request for an explicit execution turn and worker. A receipt confirms publication, not acceptance by a runtime. Never runs a command and never reads ambient TURN_ID or WORKER_ID."
+input_schema = "{\"type\":\"object\",\"properties\":{\"turn_id\":{\"type\":\"string\"},\"worker_id\":{\"type\":\"string\"},\"duration_ms\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"turn_id\",\"worker_id\",\"duration_ms\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_patience_extend"
 required_roles = ["cognition"]
 write_roles = ["cognition"]

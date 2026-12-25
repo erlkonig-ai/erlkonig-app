@@ -32,11 +32,15 @@ source_path = "src/schemas/relations.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "linkedin_review"
+description = "Read unresolved same-label identity pairs derived from current resident Relations profiles and verdicts. No token or network required; no review catalog is persisted."
+input_schema = "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":50,\"description\":\"Maximum pairs to display; zero displays none while retaining the total count.\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_linkedin_review"
 required_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "linkedin_resolve"
+description = "Append an explicit same-person or distinct-person identity verdict between two Relations anchors, superseding every current direct fork head. Repeated settled verdicts are no-ops. Does not destructively merge or rewrite profiles."
+input_schema = "{\"type\":\"object\",\"properties\":{\"first\":{\"type\":\"string\",\"description\":\"Exact person hex ID or unambiguous prefix.\"},\"second\":{\"type\":\"string\",\"description\":\"Exact person hex ID or unambiguous prefix.\"},\"same\":{\"type\":\"boolean\"}},\"required\":[\"first\",\"second\",\"same\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_linkedin_resolve"
 required_roles = ["relations"]
 write_roles = ["relations"]

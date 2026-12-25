@@ -37,146 +37,198 @@ source_path = "src/schemas/relations.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_add"
+description = "Add a stable person anchor with an initial full profile and active lifecycle. All text is literal; authority is the configured signer, not an ambient persona."
+input_schema = "{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"id\":{\"type\":\"string\",\"description\":\"Optional exact 32-character person id; otherwise mint a new anchor.\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"profile\":{\"type\":\"object\",\"properties\":{\"aliases\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"affinities\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"first_name\":{\"type\":\"string\"},\"last_name\":{\"type\":\"string\"},\"display_name\":{\"type\":\"string\"},\"note\":{\"type\":\"string\",\"description\":\"Literal prose; @file and @- never read host input.\"},\"teams_user_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"emails\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"phones\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"company\":{\"type\":\"string\"},\"position\":{\"type\":\"string\"},\"profile_urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"additionalProperties\":false}},\"required\":[\"label\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_add"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_set"
+description = "Replace only supplied fields on one settled current profile; add optional provenance without changing profile identity."
+input_schema = "{\"type\":\"object\",\"properties\":{\"person\":{\"type\":\"string\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"patch\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"aliases\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"affinities\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"first_name\":{\"type\":\"string\"},\"last_name\":{\"type\":\"string\"},\"display_name\":{\"type\":\"string\"},\"note\":{\"type\":\"string\",\"description\":\"Literal prose; @file and @- never read host input.\"},\"teams_user_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"emails\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"phones\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"company\":{\"type\":\"string\"},\"position\":{\"type\":\"string\"},\"profile_urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"clear\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"aliases\",\"affinities\",\"first_name\",\"last_name\",\"display_name\",\"note\",\"teams_user_ids\",\"emails\",\"phones\",\"company\",\"position\",\"profile_urls\"]},\"default\":[]}},\"additionalProperties\":false,\"description\":\"Omitted fields remain untouched; present arrays replace the complete set, including []. Use clear for optional fields; clearing and replacing the same field conflicts. A profile fork must be explicitly reconciled.\"}},\"required\":[\"person\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_set"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_reconcile"
+description = "Collapse all concurrent profile heads. Choose a current base head explicitly if semantic profile values disagree."
+input_schema = "{\"type\":\"object\",\"properties\":{\"person\":{\"type\":\"string\"},\"base\":{\"type\":\"string\"},\"patch\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"aliases\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"affinities\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"first_name\":{\"type\":\"string\"},\"last_name\":{\"type\":\"string\"},\"display_name\":{\"type\":\"string\"},\"note\":{\"type\":\"string\",\"description\":\"Literal prose; @file and @- never read host input.\"},\"teams_user_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"emails\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"phones\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"company\":{\"type\":\"string\"},\"position\":{\"type\":\"string\"},\"profile_urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"clear\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"aliases\",\"affinities\",\"first_name\",\"last_name\",\"display_name\",\"note\",\"teams_user_ids\",\"emails\",\"phones\",\"company\",\"position\",\"profile_urls\"]},\"default\":[]}},\"additionalProperties\":false,\"description\":\"Omitted fields remain untouched; present arrays replace the complete set, including []. Use clear for optional fields; clearing and replacing the same field conflicts. A profile fork must be explicitly reconciled.\"}},\"required\":[\"person\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_reconcile"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_list"
+description = "List people and visible profile/lifecycle forks. Filter retired people explicitly."
+input_schema = "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":50},\"filter\":{\"type\":\"string\",\"enum\":[\"active\",\"all\",\"retired\"],\"default\":\"active\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_list"
 required_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_show"
+description = "Show a person or organisation and its ties, including every current head when profiles or lifecycles are forked."
+input_schema = "{\"type\":\"object\",\"properties\":{\"person\":{\"type\":\"string\"}},\"required\":[\"person\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_show"
 required_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_retire"
+description = "Publish a retired lifecycle successor; reconcile every current lifecycle head."
+input_schema = "{\"type\":\"object\",\"properties\":{\"person\":{\"type\":\"string\"}},\"required\":[\"person\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_retire"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_unretire"
+description = "Publish an active lifecycle successor; reconcile every current lifecycle head."
+input_schema = "{\"type\":\"object\",\"properties\":{\"person\":{\"type\":\"string\"}},\"required\":[\"person\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_unretire"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_group_create"
+description = "Create an addressable, initially empty group."
+input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_group_create"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_group_add"
+description = "Add a person to a settled group. Settled same-person verdicts count as existing membership without rewriting exact anchors."
+input_schema = "{\"type\":\"object\",\"properties\":{\"group\":{\"type\":\"string\"},\"person\":{\"type\":\"string\"}},\"required\":[\"group\",\"person\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_group_add"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_group_remove"
+description = "Remove a person's settled identity-equivalent members from a group."
+input_schema = "{\"type\":\"object\",\"properties\":{\"group\":{\"type\":\"string\"},\"person\":{\"type\":\"string\"}},\"required\":[\"group\",\"person\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_group_remove"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_group_rename"
+description = "Rename one settled group."
+input_schema = "{\"type\":\"object\",\"properties\":{\"group\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"group\",\"name\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_group_rename"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_group_colony"
+description = "Mark a group as a colony: new task zooids whose spawner belongs to it get its name as a prefix. Grants no membership or authority."
+input_schema = "{\"type\":\"object\",\"properties\":{\"group\":{\"type\":\"string\"}},\"required\":[\"group\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_group_colony"
 required_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_group_reconcile"
+description = "Reconcile all group heads using the exact union of their members. An explicit name is required when names disagree."
+input_schema = "{\"type\":\"object\",\"properties\":{\"group\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"group\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_group_reconcile"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_group_list"
+description = "List groups and visible current-head forks."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_group_list"
 required_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_group_show"
+description = "Show every current group head with exact members."
+input_schema = "{\"type\":\"object\",\"properties\":{\"group\":{\"type\":\"string\"}},\"required\":[\"group\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_group_show"
 required_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_identity_resolve"
+description = "Publish an explicit same-person (same=true) or distinct-person (same=false) verdict for two exact person anchors, reconciling existing verdict heads."
+input_schema = "{\"type\":\"object\",\"properties\":{\"first\":{\"type\":\"string\"},\"second\":{\"type\":\"string\"},\"same\":{\"type\":\"boolean\"}},\"required\":[\"first\",\"second\",\"same\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_identity_resolve"
 required_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_identity_list"
+description = "List all canonical identity pairs and every live verdict head."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_identity_list"
 required_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_org_add"
+description = "Add an organisation (company, bank, programme, public body) with an initial profile and active lifecycle. Refuses a label or alias that already names an organisation."
+input_schema = "{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"profile\":{\"type\":\"object\",\"properties\":{\"aliases\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"display_name\":{\"type\":\"string\"},\"note\":{\"type\":\"string\",\"description\":\"Literal prose.\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"emails\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"phones\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"additionalProperties\":false}},\"required\":[\"label\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_org_add"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_org_set"
+description = "Replace only supplied fields on one organisation's settled current profile; add optional provenance without changing profile identity."
+input_schema = "{\"type\":\"object\",\"properties\":{\"organisation\":{\"type\":\"string\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"patch\":{\"type\":\"object\",\"properties\":{\"label\":{\"type\":\"string\"},\"aliases\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"display_name\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"emails\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"phones\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"clear\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"aliases\",\"display_name\",\"note\",\"urls\",\"emails\",\"phones\"]},\"default\":[]}},\"additionalProperties\":false,\"description\":\"Omitted fields remain untouched; present arrays replace the complete set.\"}},\"required\":[\"organisation\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_org_set"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_org_list"
+description = "List organisations and visible profile/lifecycle forks."
+input_schema = "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":200},\"filter\":{\"type\":\"string\",\"enum\":[\"active\",\"all\",\"retired\"],\"default\":\"active\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_org_list"
 required_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_org_show"
+description = "Show one organisation and its ties."
+input_schema = "{\"type\":\"object\",\"properties\":{\"organisation\":{\"type\":\"string\"}},\"required\":[\"organisation\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_org_show"
 required_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_org_retire"
+description = "Mark an organisation retired (defunct, merged away, out of scope)."
+input_schema = "{\"type\":\"object\",\"properties\":{\"organisation\":{\"type\":\"string\"}},\"required\":[\"organisation\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_org_retire"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_org_unretire"
+description = "Mark an organisation active again."
+input_schema = "{\"type\":\"object\",\"properties\":{\"organisation\":{\"type\":\"string\"}},\"required\":[\"organisation\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_org_unretire"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_tie_add"
+description = "Record a labelled, directed tie 'subject relation object' between two people or organisations (e.g. subject 'Ada', relation 'works at', object 'Bremer Aufbau-Bank', role 'Geschäftsführerin'). Subject, relation, object and role are the claim's identity: recording it again converges on the same tie and adds the new sources. Times: YYYY, YYYY-MM, YYYY-MM-DD, YYYY-MM-DDTHH:MM (UTC) or A..B."
+input_schema = "{\"type\":\"object\",\"properties\":{\"subject\":{\"type\":\"string\",\"description\":\"Person or organisation label, alias, id, or id prefix.\"},\"relation\":{\"type\":\"string\"},\"object\":{\"type\":\"string\",\"description\":\"Person or organisation label, alias, id, or id prefix.\"},\"role\":{\"type\":\"string\"},\"since\":{\"type\":\"string\"},\"until\":{\"type\":\"string\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[],\"description\":\"URLs or notes; they accumulate.\"},\"persona\":{\"type\":\"string\",\"description\":\"Optional active Relations persona label or full id for cooperative attribution; never read from the server's PERSONA environment.\"}},\"required\":[\"subject\",\"relation\",\"object\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_tie_add"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_tie_end"
+description = "Record that a tie ended (an annotation; the tie stays visible with its end)."
+input_schema = "{\"type\":\"object\",\"properties\":{\"tie\":{\"type\":\"string\",\"description\":\"Tie id or unique id prefix.\"},\"until\":{\"type\":\"string\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"persona\":{\"type\":\"string\",\"description\":\"Optional active Relations persona label or full id for cooperative attribution; never read from the server's PERSONA environment.\"}},\"required\":[\"tie\",\"until\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_tie_end"
 required_roles = ["relations"]
 write_roles = ["relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "relations_ties"
+description = "List every tie with a person or organisation as subject or object, with roles, validity, sources and authors."
+input_schema = "{\"type\":\"object\",\"properties\":{\"entry\":{\"type\":\"string\"}},\"required\":[\"entry\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_relations_ties"
 required_roles = ["relations"]

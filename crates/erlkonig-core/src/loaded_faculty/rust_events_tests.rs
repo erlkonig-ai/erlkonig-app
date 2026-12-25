@@ -275,7 +275,8 @@ fn events_guest_add_show_note_cancel_resolve_match_hosted_byte_for_byte() {
                 "status": "tentative",
                 "transp": "transparent",
                 "description": "Agenda line 1\nAgenda line 2",
-                "note": "Bring notes"
+                "note": "Bring notes",
+                "tags": ["#Bremen", "Work", "bremen"]
             }),
         )
         .unwrap();

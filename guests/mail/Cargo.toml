@@ -37,31 +37,43 @@ source_path = "src/schemas/relations.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "mail_account_list"
+description = "List resident account identities, configuration heads and disabled/quiet/forked state without opening credential plaintext."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_mail_account_list"
 required_roles = ["mail"]
 
 [[package.metadata.erlkonig.tools]]
 name = "mail_outbox"
+description = "List resident draft intents and their pending, accepted, or uncertain delivery state."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_mail_outbox"
 required_roles = ["mail"]
 
 [[package.metadata.erlkonig.tools]]
 name = "mail_list"
+description = "List resident inbound projections for an explicit active Relations persona. This is not a fetch and does not mark messages read."
+input_schema = "{\"type\":\"object\",\"properties\":{\"persona\":{\"type\":\"string\"},\"unread\":{\"type\":\"boolean\",\"default\":false},\"spam\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"persona\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_mail_list"
 required_roles = ["mail", "relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "mail_read"
+description = "Publish intrinsic read/seen evidence for an explicit active Relations persona and wire message. This marks read; use mail_show to display contents."
+input_schema = "{\"type\":\"object\",\"properties\":{\"persona\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"persona\",\"message\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_mail_read"
 required_roles = ["mail", "relations"]
 write_roles = ["mail"]
 
 [[package.metadata.erlkonig.tools]]
 name = "mail_show"
+description = "Display every resident parser projection for one wire message, without marking it read or fetching mail."
+input_schema = "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}},\"required\":[\"message\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_mail_show"
 required_roles = ["mail"]
 
 [[package.metadata.erlkonig.tools]]
 name = "mail_attachments"
+description = "List the attachments of one wire message: ordinal, original filename, media type, size, BLAKE3 content handle and occurrence id, or what is not resident. Returns no bytes and records nothing; the host CLI `mail attachments --save <dir>` writes the files."
+input_schema = "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}},\"required\":[\"message\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_mail_attachments"
 required_roles = ["mail", "files"]

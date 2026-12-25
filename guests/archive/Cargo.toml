@@ -37,10 +37,14 @@ source_path = "src/schemas/archive_v3.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "archive_show"
+description = "Inspect one exact projection's text, provenance and held-fact metadata, by projection (receipt) id prefix, one node by the id a search hit leads with, or one library file by its whole id. Media rows identify resident blobs or unresolved external pointers; this diagnostic does not claim to render media. Content a recorded safety-classifier stop followed is withheld and named in its place, for a reader of the stopped provider or one that declares none; reader_provider (anthropic, google or openai; any other value counts as none) is the caller's own advisory declaration, and another provider's reader gets the content after a note; force prints it."
+input_schema = "{\"type\":\"object\",\"properties\":{\"reader_provider\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_archive_show"
 required_roles = ["archive"]
 
 [[package.metadata.erlkonig.tools]]
 name = "archive_thread"
+description = "Inspect the full canonical ancestor DAG of one projection (receipt) id prefix, or of one node by the id a search hit leads with, or of a conversation's newest held leaf by its source locator (session/<id>, which leaves subagent threads out, or thread/<id>), or where a native zooid's history ends (zooid/<name>), named in a first line; exceeding limit is an error so no fork is hidden. tail shows only the newest N ancestors (fewest steps back, ties by id), in reading order, and says whether older ones exist; limit does not apply to it. compact shows the newest records compactly within max_bytes (default 32768, at least 1024): text as said (long text cut, with its size), a tool call as its name and the start of its arguments, a tool result or other long body as its node and byte count (archive_show reads it), reasoning left out; the walk stops at the cap and names the next node back to go on from. Content a recorded safety-classifier stop followed is withheld and named in its place, for a reader of the stopped provider or one that declares none; reader_provider (anthropic, google or openai; any other value counts as none) is the caller's own advisory declaration, and another provider's reader gets the content after a note; force prints it."
+input_schema = "{\"type\":\"object\",\"properties\":{\"reader_provider\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"default\":100},\"tail\":{\"type\":\"integer\",\"minimum\":1},\"compact\":{\"type\":\"boolean\",\"default\":false},\"max_bytes\":{\"type\":\"integer\",\"minimum\":1024},\"force\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_archive_thread"
 required_roles = ["archive"]

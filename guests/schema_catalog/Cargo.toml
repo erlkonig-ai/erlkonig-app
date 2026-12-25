@@ -30,10 +30,14 @@ source_path = "src/schemas/atlas.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "schemas_list"
+description = "List named Schemas entities, preserving every metadata variant."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_schemas_list"
 required_roles = ["atlas"]
 
 [[package.metadata.erlkonig.tools]]
 name = "schemas_show"
+description = "Show every metadata variant for one entity id or unique prefix."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Entity id or unique prefix\"}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_schemas_show"
 required_roles = ["atlas"]

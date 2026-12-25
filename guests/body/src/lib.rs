@@ -184,18 +184,30 @@ fn body_list(host: &Host) -> Result<String, String> {
 }
 
 fn body_intent_get(host: &Host) -> Result<String, String> {
-    host.only_arguments(&[])?;
+    host.only_arguments(&["include_meta"])?;
+    let include_meta = host.flag("include_meta")?.unwrap_or(false);
     host.require_complete(BODY_SCOPE_ID)?;
 
     let facts = host.facts(BODY_SCOPE_ID);
     let winner = intent::latest(&facts);
-    let Some((id, _, text_handle)) = winner else {
+    let Some((id, created, text_handle)) = winner else {
+        if include_meta {
+            return Ok("none\n".to_owned());
+        }
         return Ok("(no intent yet — gemma hasn't reasoned anything)\n".to_owned());
     };
     let text = host
         .texts()
         .get::<View<str>, UTF8String>(text_handle)
         .map_err(|error| format!("read latest intent {id:X}: {error}"))?;
+    if include_meta {
+        let tai_ns = interval_key(created)?;
+        return Ok(format!(
+            "id: {id:x}\ntai_ns: {tai_ns}\ncreated_at: {}\n\n{}\n",
+            format_tai_iso8601(tai_ns),
+            text.as_ref()
+        ));
+    }
     Ok(format!("{}\n", text.as_ref()))
 }
 

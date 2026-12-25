@@ -42,27 +42,37 @@ source_path = "src/schemas/relations.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "discord_auth_status"
+description = "Show the workspace's Discord authentication revision and exact encrypted Secrets references. Never opens or returns credential plaintext."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_discord_auth_status"
 required_roles = ["discord"]
 
 [[package.metadata.erlkonig.tools]]
 name = "discord_read"
+description = "Read resident Discord observations, including divergent latest versions. Each message line carries its Discord message id (id=...), which discord_send takes as reply_to; a reply says which message it replies to: that message's id, and its author and first words when it is stored. No token or network access required; call discord_pull explicitly for fresh data."
+input_schema = "{\"type\":\"object\",\"properties\":{\"channel_id\":{\"type\":\"string\"},\"since\":{\"type\":\"string\",\"description\":\"RFC3339 timestamp.\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20,\"description\":\"Newest N messages; 0 means unlimited.\"},\"descending\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_discord_read"
 required_roles = ["discord"]
 
 [[package.metadata.erlkonig.tools]]
 name = "discord_say"
+description = "Queue one literal line for the Discord voice speaker joined to channel_id. Requires Discord collection WRITE. Uses the workspace's storage without opening a second store or loading speech models. A request ID confirms publication only. Playback depends on a connected speaker and, across hosts, sync. Do not retry an uncertain call automatically."
+input_schema = "{\"type\":\"object\",\"properties\":{\"channel_id\":{\"type\":\"string\",\"pattern\":\"^[1-9][0-9]{0,19}$\",\"description\":\"Discord voice channel ID.\"},\"text\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Words to speak. @file and @- are literal.\"},\"persona\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Name of the requesting persona.\"},\"guild\":{\"type\":\"string\",\"pattern\":\"^[1-9][0-9]{0,19}$\",\"description\":\"Optional Discord guild ID to record.\"},\"options\":{\"type\":\"object\",\"properties\":{\"direction\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Delivery instruction, separate from spoken words. Omit to inherit the speaker's direction.\"},\"clear_direction\":{\"type\":\"boolean\",\"description\":\"Clear the inherited direction. Incompatible with direction or a non-unit cfg_scale.\"},\"cfg_scale\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"description\":\"Breeze guidance strength.\"}},\"additionalProperties\":false}},\"required\":[\"channel_id\",\"text\",\"persona\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_discord_say"
 required_roles = ["discord"]
 write_roles = ["discord"]
 
 [[package.metadata.erlkonig.tools]]
 name = "discord_exclusive_status"
+description = "List every exclusive voice notification period, active or ended: whom it notifies, start and end (end records included), and how many lines discord live published in it."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_discord_exclusive_status"
 required_roles = ["discord", "relations"]
 
 [[package.metadata.erlkonig.tools]]
 name = "discord_exclusive_end"
+description = "End your (persona's) active exclusive voice periods in a Discord channel now. What was published in them keeps its recipients; what is said once discord live has read the end is shared again."
+input_schema = "{\"type\":\"object\",\"properties\":{\"channel_id\":{\"type\":\"string\"},\"persona\":{\"type\":\"string\",\"description\":\"Whose periods to end: a Relations label, alias or id.\"}},\"required\":[\"channel_id\",\"persona\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_discord_exclusive_end"
 required_roles = ["discord", "relations"]
 write_roles = ["discord"]

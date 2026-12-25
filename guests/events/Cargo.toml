@@ -32,29 +32,39 @@ source_path = "src/schemas/planner.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "events_add"
+description = "Add an event and optional initial note in one publication. ISO dates and timezone-free datetimes are interpreted as UTC; timezone-bearing RFC3339 is respected. Missing end means one day for a date or one hour otherwise. All prose, including @ strings, is literal."
+input_schema = "{\"type\":\"object\",\"properties\":{\"summary\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"},\"rrule\":{\"type\":\"string\"},\"location\":{\"type\":\"string\"},\"status\":{\"type\":\"string\",\"enum\":[\"tentative\",\"confirmed\",\"cancelled\"]},\"transp\":{\"type\":\"string\",\"enum\":[\"opaque\",\"transparent\"]},\"description\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"minLength\":1}}},\"required\":[\"summary\",\"from\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_events_add"
 required_roles = ["planner"]
 write_roles = ["planner"]
 
 [[package.metadata.erlkonig.tools]]
 name = "events_show"
+description = "Show the selected event, its cancellation state, UID, description and notes from one frozen authorized observation."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_events_show"
 required_roles = ["planner"]
 
 [[package.metadata.erlkonig.tools]]
 name = "events_note"
+description = "Attach an immutable literal note to an event ID or unambiguous prefix. @file and @- are ordinary text."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1},\"text\":{\"type\":\"string\"}},\"required\":[\"id\",\"text\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_events_note"
 required_roles = ["planner"]
 write_roles = ["planner"]
 
 [[package.metadata.erlkonig.tools]]
 name = "events_cancel"
+description = "Idempotently assert monotone cancellation. Baseline event fields are not overwritten and exact repeats publish nothing."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_events_cancel"
 required_roles = ["planner"]
 write_roles = ["planner"]
 
 [[package.metadata.erlkonig.tools]]
 name = "events_resolve"
+description = "Resolve an event ID or unambiguous hexadecimal prefix."
+input_schema = "{\"type\":\"object\",\"properties\":{\"prefix\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"prefix\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_events_resolve"
 required_roles = ["planner"]
 write_roles = ["planner"]
