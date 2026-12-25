@@ -1818,6 +1818,21 @@ impl LocalMcpOwnerController {
         }
     }
 
+    /// Resolve loopback candidate URLs in priority order: live `<data_dir>/mcp.url`
+    /// first (so restarted ephemeral-port `mcp_port == 0` owners are discovered immediately),
+    /// followed by any explicit `--url` fallback.
+    pub(crate) fn candidate_urls(&self, layout: &Layout) -> Vec<String> {
+        let mut urls = Vec::with_capacity(2);
+        if let Some(live) = crate::paths::read_loopback_endpoint(&layout.endpoint()) {
+            urls.push(live);
+        }
+        let explicit = self.url.trim();
+        if !explicit.is_empty() && !urls.iter().any(|u| u == explicit) {
+            urls.push(explicit.to_owned());
+        }
+        urls
+    }
+
     fn read_pid_hint(&self) -> Result<u32> {
         let Some(path) = &self.owner_pid_file else {
             bail!(
@@ -1938,25 +1953,49 @@ pub fn parse_config_inspect_snapshot(doc: &Value, fallback_pid: Option<u32>) -> 
 impl OwnerController for LocalMcpOwnerController {
     fn inspect_owner(&self) -> Result<OwnerSnapshot> {
         let layout = Layout::new(self.data_dir.clone());
+        let candidates = self.candidate_urls(&layout);
+        if candidates.is_empty() {
+            bail!(
+                "no live loopback MCP endpoint found in {} and no --url fallback provided",
+                layout.endpoint().display()
+            );
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let doc: Value = runtime.block_on(async {
-            let mut client = Client::connect(&layout, &self.url).await?;
-            let result = client.call("config_inspect", json!({})).await?;
-            client.close().await;
-            if result.get("isError").and_then(Value::as_bool) == Some(true) {
-                bail!("config_inspect returned error");
+        let mut last_err = None;
+        let mut doc = None;
+        for candidate in &candidates {
+            let attempt: Result<Value> = runtime.block_on(async {
+                let mut client = Client::connect(&layout, candidate).await?;
+                let result = client.call("config_inspect", json!({})).await?;
+                client.close().await;
+                if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                    bail!("config_inspect returned error");
+                }
+                let text = result
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("text"))
+                    .and_then(Value::as_str)
+                    .context("missing text body in config_inspect response")?;
+                serde_json::from_str(text).context("parse config_inspect JSON")
+            });
+            match attempt {
+                Ok(parsed) => {
+                    doc = Some(parsed);
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
             }
-            let text = result
-                .get("content")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|item| item.get("text"))
-                .and_then(Value::as_str)
-                .context("missing text body in config_inspect response")?;
-            serde_json::from_str(text).context("parse config_inspect JSON")
-        })?;
+        }
+        let doc = match doc {
+            Some(d) => d,
+            None => return Err(last_err.unwrap_or_else(|| anyhow!("failed to inspect owner"))),
+        };
         let fallback_pid = if doc.get("owner_pid").and_then(Value::as_u64).is_some() {
             None
         } else {
@@ -2504,7 +2543,7 @@ fn cli_apply(args: &[OsString]) -> Result<()> {
     };
     let controller = LocalMcpOwnerController::new(
         data_dir.context("--data-dir")?,
-        url.context("--url")?,
+        url.unwrap_or_default(),
         launch_args,
         pid_file,
     );
@@ -2565,7 +2604,7 @@ fn cli_recover(args: &[OsString]) -> Result<()> {
 
     let controller = LocalMcpOwnerController::new(
         data_dir.context("--data-dir")?,
-        url.context("--url")?,
+        url.unwrap_or_default(),
         launch_args,
         pid_file,
     );
@@ -3986,5 +4025,55 @@ echo v2.1
 
         stop.store(true, Ordering::Release);
         let _ = server.join();
+    }
+
+    #[test]
+    fn local_mcp_controller_prefers_live_loopback_mcp_url_and_rejects_non_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().to_path_buf());
+        let controller = LocalMcpOwnerController::new(
+            dir.path().to_path_buf(),
+            "http://127.0.0.1:41001/".to_owned(),
+            vec![],
+            None,
+        );
+        // Without mcp.url, explicit fallback is used.
+        assert_eq!(
+            controller.candidate_urls(&layout),
+            vec!["http://127.0.0.1:41001/".to_owned()]
+        );
+        // Valid live loopback mcp.url takes priority ahead of stale explicit fallback.
+        crate::paths::write_loopback_endpoint(&layout.endpoint(), "http://127.0.0.1:52345/")
+            .unwrap();
+        assert_eq!(
+            controller.candidate_urls(&layout),
+            vec![
+                "http://127.0.0.1:52345/".to_owned(),
+                "http://127.0.0.1:41001/".to_owned(),
+            ]
+        );
+        // Empty --url discovers live mcp.url alone.
+        let discovery_only =
+            LocalMcpOwnerController::new(dir.path().to_path_buf(), String::new(), vec![], None);
+        assert_eq!(
+            discovery_only.candidate_urls(&layout),
+            vec!["http://127.0.0.1:52345/".to_owned()]
+        );
+        // Non-loopback or tampered mcp.url is ignored cleanly.
+        fs::write(layout.endpoint(), "http://192.168.1.50:41773/\n").unwrap();
+        assert_eq!(
+            controller.candidate_urls(&layout),
+            vec!["http://127.0.0.1:41001/".to_owned()]
+        );
+        assert!(discovery_only.candidate_urls(&layout).is_empty());
+        assert!(crate::paths::write_loopback_endpoint(
+            &layout.endpoint(),
+            "http://example.com:41773/"
+        )
+        .is_err());
+        assert_eq!(
+            crate::paths::parse_loopback_http_url("http://[::1]:54321"),
+            Some("http://[::1]:54321/".to_owned())
+        );
     }
 }

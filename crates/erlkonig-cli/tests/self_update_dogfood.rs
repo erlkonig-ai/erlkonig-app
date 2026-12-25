@@ -745,3 +745,292 @@ fn real_binary_single_machine_self_update_rollback_recovery_and_upgrade() {
     owner.stop_clean(Duration::from_secs(15));
     assert!(!is_pid_alive(v2_pid));
 }
+
+
+#[test]
+fn ephemeral_port_self_update_and_rollback_discovers_live_endpoint() {
+    let real_erlkonig = PathBuf::from(env!("CARGO_BIN_EXE_erlkonig"));
+    let tmp = TempDirGuard::new("erlkonig-su-ephemeral");
+    let home = tmp.path().join("home");
+    let xdg = tmp.path().join("xdg");
+    let data_dir = tmp.path().join("data");
+    let state_dir = data_dir.join("self-update");
+    let custody_dir = home.join(".local/share/triblespace/custody");
+    fs::create_dir_all(&custody_dir).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    ensure_private_dir(&data_dir).unwrap();
+
+    // Seed an isolated single-machine pile with mcp_port = 0 (default desktop ephemeral port).
+    let bootstrap = Bootstrap::new(&custody_dir);
+    init::prepare(&bootstrap).expect("prepare isolated disposable pile & key");
+    {
+        let mut store =
+            NodeStore::open_node(&bootstrap.pile, &bootstrap.key).expect("open disposable NodeStore");
+        let view = store.config().expect("read initial config");
+        let settings = NodeSettings {
+            mcp_port: 0,
+            maintenance_enabled: false,
+            relays: Some(BTreeSet::new()),
+            mesh_seeds: BTreeSet::new(),
+        };
+        store
+            .put_settings(&view, &settings)
+            .expect("save ephemeral-port settings");
+        let view2 = store.config().expect("read updated config");
+        store
+            .create_workspace(&view2, "EphemeralDogfood")
+            .expect("create EphemeralDogfood workspace");
+        store.close().expect("close disposable NodeStore");
+    }
+
+    let installed = tmp.path().join("installed.bundle");
+    let v2_good = tmp.path().join("v2-good.bundle");
+    let v2_bad = tmp.path().join("v2-bad.bundle");
+    build_bundle(&installed, Some(&real_erlkonig), "0.1.0-ephemeral");
+    build_bundle(&v2_good, Some(&real_erlkonig), "0.2.0-ephemeral");
+    build_bundle(&v2_bad, None, "0.2.0-ephemeral-bad");
+
+    let trusted_seed = tmp.path().join("trusted.seed");
+    fs::write(&trusted_seed, "33".repeat(32)).unwrap();
+    let v2_good_manifest = tmp.path().join("v2-good.manifest.toml");
+    let v2_bad_manifest = tmp.path().join("v2-bad.manifest.toml");
+
+    run_ok(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &[
+            "update",
+            "sign",
+            "--artifact",
+            v2_good.to_str().unwrap(),
+            "--version",
+            "0.2.0-ephemeral",
+            "--entrypoint",
+            "bin/erlkonig",
+            "--seed-file",
+            trusted_seed.to_str().unwrap(),
+            "--out",
+            v2_good_manifest.to_str().unwrap(),
+        ],
+    );
+    let parsed_good =
+        UpdateManifest::parse_toml(&fs::read_to_string(&v2_good_manifest).unwrap()).unwrap();
+    let trusted_pub_hex = parsed_good.public_key.clone();
+
+    run_ok(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &[
+            "update",
+            "sign",
+            "--artifact",
+            v2_bad.to_str().unwrap(),
+            "--version",
+            "0.2.0-ephemeral-bad",
+            "--entrypoint",
+            "bin/erlkonig",
+            "--seed-file",
+            trusted_seed.to_str().unwrap(),
+            "--out",
+            v2_bad_manifest.to_str().unwrap(),
+        ],
+    );
+
+    let data_s = data_dir.to_str().unwrap();
+    let state_s = state_dir.to_str().unwrap();
+    let installed_s = installed.to_str().unwrap();
+    let endpoint_path = data_dir.join("mcp.url");
+
+    // Start v1 on ephemeral port (mcp_port == 0) and wait for Runtime to publish mcp.url.
+    let v1_bin = installed.join("bin/erlkonig");
+    let v1_child = Command::new(&v1_bin)
+        .args(["serve", "--data-dir", data_s])
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg)
+        .env_remove("TRIBLESPACE_PILE")
+        .env_remove("TRIBLESPACE_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ephemeral v1 owner");
+    let v1_pid = v1_child.id();
+    let mut owner = OwnerGuard::new(v1_pid);
+    let v1_reaper = thread::spawn(move || {
+        let mut child = v1_child;
+        let _ = child.wait();
+    });
+
+    let wait_endpoint = || -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Some(url) = erlkonig_core::paths::read_loopback_endpoint(&endpoint_path) {
+                return url;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("timed out waiting for live mcp.url at {}", endpoint_path.display());
+    };
+
+    let url1 = wait_endpoint();
+    let snap1 = wait_owner_ready(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &data_dir,
+        &url1,
+        Duration::from_secs(45),
+    );
+    assert_eq!(snap1["owner_pid"].as_u64(), Some(v1_pid as u64));
+
+    // Write a live Goal before updating.
+    let _ = run_ok(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &[
+            "call",
+            "goals_add",
+            "--data-dir",
+            data_s,
+            "--url",
+            &url1,
+            "--workspace",
+            "EphemeralDogfood",
+            "--json",
+            r#"{"title":"Survive ephemeral-port self-update"}"#,
+        ],
+    );
+
+    // 1. Signed crashing v2: pass ONLY stale url1 -> automatic rollback restarts v1 on a NEW
+    //    ephemeral port, discovered automatically via mcp.url!
+    let out_bad = run_isolated(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &[
+            "update",
+            "apply",
+            "--artifact",
+            v2_bad.to_str().unwrap(),
+            "--manifest",
+            v2_bad_manifest.to_str().unwrap(),
+            "--installed",
+            installed_s,
+            "--old-entrypoint",
+            "bin/erlkonig",
+            "--state-dir",
+            state_s,
+            "--trust-key",
+            &trusted_pub_hex,
+            "--data-dir",
+            data_s,
+            "--url",
+            &url1,
+            "--",
+            "serve",
+            "--data-dir",
+            data_s,
+        ],
+    );
+    let _ = v1_reaper.join();
+    assert!(
+        !out_bad.status.success(),
+        "crashing v2 apply must exit non-zero after automatic rollback"
+    );
+    let bad_err = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        bad_err.contains("rolled back cleanly"),
+        "expected automatic rollback message: {bad_err}"
+    );
+    let url_after_rollback = erlkonig_core::paths::read_loopback_endpoint(&endpoint_path)
+        .expect("mcp.url must be published by rolled-back v1");
+    let snap_rb = wait_owner_ready(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &data_dir,
+        &url_after_rollback,
+        Duration::from_secs(30),
+    );
+    let rb_pid = snap_rb["owner_pid"].as_u64().unwrap() as u32;
+    owner.set(rb_pid);
+    assert_ne!(rb_pid, v1_pid);
+
+    // 2. Signed healthy v2: OMIT --url completely (discovering live mcp.url before and after
+    //    restart onto another fresh ephemeral port!).
+    let out_good = run_ok(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &[
+            "update",
+            "apply",
+            "--artifact",
+            v2_good.to_str().unwrap(),
+            "--manifest",
+            v2_good_manifest.to_str().unwrap(),
+            "--installed",
+            installed_s,
+            "--old-entrypoint",
+            "bin/erlkonig",
+            "--state-dir",
+            state_s,
+            "--trust-key",
+            &trusted_pub_hex,
+            "--data-dir",
+            data_s,
+            "--",
+            "serve",
+            "--data-dir",
+            data_s,
+        ],
+    );
+    assert!(
+        out_good.contains("updated: version=0.2.0-ephemeral"),
+        "expected healthy ephemeral upgrade: {out_good}"
+    );
+    let url_v2 = erlkonig_core::paths::read_loopback_endpoint(&endpoint_path)
+        .expect("mcp.url must be published by upgraded v2");
+    let snap_v2 = wait_owner_ready(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &data_dir,
+        &url_v2,
+        Duration::from_secs(30),
+    );
+    let v2_pid = snap_v2["owner_pid"].as_u64().unwrap() as u32;
+    owner.set(v2_pid);
+    assert_ne!(v2_pid, rb_pid);
+    assert_eq!(snap_v2["node_id"], snap1["node_id"]);
+
+    let goals_after = run_ok(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &[
+            "call",
+            "goals_list",
+            "--data-dir",
+            data_s,
+            "--url",
+            &url_v2,
+            "--workspace",
+            "EphemeralDogfood",
+        ],
+    );
+    assert!(
+        goals_after.contains("Survive ephemeral-port self-update"),
+        "Goal must survive ephemeral-port rollback and upgrade: {goals_after}"
+    );
+
+    owner.stop_clean(Duration::from_secs(15));
+    assert!(!is_pid_alive(v2_pid));
+    assert!(
+        !endpoint_path.exists(),
+        "clean Runtime::finish must remove mcp.url"
+    );
+}

@@ -103,6 +103,10 @@ impl Layout {
     pub fn lock(&self) -> PathBuf {
         self.dir.join("node.lock")
     }
+    /// Private loopback URL of the currently running local MCP owner, held under `node.lock`.
+    pub fn endpoint(&self) -> PathBuf {
+        self.dir.join("mcp.url")
+    }
     /// Unresolved fixture default, never runtime diagnostics or routing.
     pub fn default_pile(&self) -> PathBuf {
         self.node.pile.clone()
@@ -120,6 +124,7 @@ const OUR_FILES: &[&str] = &[
     "self.pile",
     "self.key",
     "mcp.token",
+    "mcp.url",
 ];
 
 /// True when `dir` is empty or holds one of Erlkonig's own files.
@@ -203,6 +208,69 @@ fn appimage_launcher(executable: PathBuf, appimage: Option<&std::ffi::OsStr>, ap
 /// (`/private/var/folders/.../AppTranslocation/...`) until the user moves it.
 pub fn is_translocated(path: &Path) -> bool {
     path.to_string_lossy().contains("/AppTranslocation/")
+}
+
+
+/// Parse and normalize a strict loopback HTTP endpoint URL (`http://127.0.0.1:<port>/`
+/// or `http://[::1]:<port>/`). Rejects non-loopback hosts, hostnames, port 0, non-HTTP
+/// schemes, paths, queries, fragments, and userinfo.
+pub fn parse_loopback_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("http://")?;
+    let host_port = rest.strip_suffix('/').unwrap_or(rest);
+    if host_port.contains('/')
+        || host_port.contains('?')
+        || host_port.contains('#')
+        || host_port.contains('@')
+    {
+        return None;
+    }
+    let addr: std::net::SocketAddr = host_port.parse().ok()?;
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return None;
+    }
+    Some(format!("http://{addr}/"))
+}
+
+/// Atomically publish the active owner's loopback MCP URL (`0600`) under `node.lock`.
+pub(crate) fn write_loopback_endpoint(path: &Path, url: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let normalized = parse_loopback_http_url(url).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-loopback MCP endpoint URL `{url}`"),
+        )
+    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "endpoint path has no parent"))?;
+    let tmp = parent.join(format!(".mcp.url.{}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(normalized.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Read the active owner's loopback MCP URL from `mcp.url`, returning `None` if absent
+/// or not a valid loopback HTTP URL.
+pub fn read_loopback_endpoint(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    parse_loopback_http_url(&text)
+}
+
+/// Best-effort removal of `mcp.url` on clean shutdown while still holding `node.lock`.
+pub(crate) fn remove_loopback_endpoint(path: &Path) {
+    let _ = fs::remove_file(path);
 }
 
 #[cfg(test)]

@@ -118,6 +118,7 @@ pub struct Runtime {
     workers: Vec<JoinHandle<Result<()>>>,
     viewer_workers: Vec<JoinHandle<Result<()>>>,
     viewer_interests: crate::faculties_browser::ViewerInterests,
+    endpoint_file: std::path::PathBuf,
     lock: Option<File>,
     startup_notice: Option<String>,
 }
@@ -679,6 +680,7 @@ impl Runtime {
             workers: Vec::new(),
             viewer_workers: Vec::new(),
             viewer_interests: Default::default(),
+            endpoint_file: layout.endpoint(),
             lock: Some(lock),
             startup_notice: control.notice(),
         };
@@ -722,6 +724,8 @@ impl Runtime {
         let rust_dep_kits = app.rust_dep_kits.clone();
         let rustc_analyzer = app.rustc_analyzer.clone();
         let mcp_url = app.status().mcp_url.context("local MCP address")?;
+        crate::paths::write_loopback_endpoint(&app.endpoint_file, &mcp_url)
+            .context("publish local MCP endpoint")?;
         let hosted_mcp_url = mcp_url.clone();
         let hosted_storage = shared_storage.clone();
         let hosted_authority = hosted_mcp.clone();
@@ -1209,6 +1213,7 @@ impl Runtime {
                 failures.push(format!("close shared pile: {e:#}"));
             }
         }
+        crate::paths::remove_loopback_endpoint(&self.endpoint_file);
         self.lock.take();
         update(&self.status, |s| {
             s.running = false;
@@ -3134,6 +3139,7 @@ mod tests {
             rust_dep_kits: Default::default(),
             rustc_analyzer: Default::default(),
             workers: Vec::new(), viewer_workers: Vec::new(), viewer_interests: Default::default(),
+            endpoint_file: directory.path().join("mcp.url"),
             lock: None, startup_notice: None,
         };
         for _ in 0..32 {
