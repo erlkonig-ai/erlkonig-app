@@ -481,35 +481,58 @@ struct SocketWatchReply {
     error: Option<String>,
 }
 
+/// Convert one Inkling 2 Mini Pass-0 verdict + scores into a [`WatchVerdict`],
+/// shared identically by [`UnixSocketTier1Watcher`] and the in-process embedded
+/// Mini watcher so both enforce the exact same reason format, evidence-span
+/// sanitization, and fallback semantics.
+#[cfg_attr(not(any(unix, feature = "embedded-mini")), allow(dead_code))]
+pub(crate) fn verdict_from_pass0_scores(
+    tool_name: &str,
+    untrusted_text: &str,
+    verdict: &str,
+    p_injection: f32,
+    p_idk: f32,
+    evidence_span: &str,
+    max_hold: Duration,
+) -> WatchVerdict {
+    match verdict {
+        "allow" => WatchVerdict::Allow,
+        "hold_injection" | "hold_uncertain" => {
+            let span: String = evidence_span
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(160)
+                .collect();
+            let reason = format!(
+                "{verdict} (p_inj={p_injection:.3}, p_idk={p_idk:.3}, tool={tool_name}, span={span:?})"
+            );
+            WatchVerdict::Hold(HoldTrigger::new(
+                "inkling-mini-pass0",
+                reason,
+                untrusted_text.as_bytes(),
+                max_hold,
+            ))
+        }
+        other => WatchVerdict::Fallback {
+            reason: format!("unexpected watcher verdict {other:?}"),
+            trigger: detect_hidden_prompt_injection(untrusted_text),
+        },
+    }
+}
+
 #[cfg(unix)]
 impl Tier1Watcher for UnixSocketTier1Watcher {
     fn inspect(&self, tool_name: &str, untrusted_text: &str) -> WatchVerdict {
         match self.query_socket(untrusted_text) {
-            Ok(reply) => match reply.verdict.as_str() {
-                "allow" => WatchVerdict::Allow,
-                "hold_injection" | "hold_uncertain" => {
-                    let span: String = reply
-                        .evidence_span
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(160)
-                        .collect();
-                    let reason = format!(
-                        "{} (p_inj={:.3}, p_idk={:.3}, tool={}, span={:?})",
-                        reply.verdict, reply.p_injection, reply.p_idk, tool_name, span
-                    );
-                    WatchVerdict::Hold(HoldTrigger::new(
-                        "inkling-mini-pass0",
-                        reason,
-                        untrusted_text.as_bytes(),
-                        self.max_hold,
-                    ))
-                }
-                other => WatchVerdict::Fallback {
-                    reason: format!("unexpected watcher verdict {other:?}"),
-                    trigger: detect_hidden_prompt_injection(untrusted_text),
-                },
-            },
+            Ok(reply) => verdict_from_pass0_scores(
+                tool_name,
+                untrusted_text,
+                reply.verdict.as_str(),
+                reply.p_injection,
+                reply.p_idk,
+                &reply.evidence_span,
+                self.max_hold,
+            ),
             Err(err) => WatchVerdict::Fallback {
                 reason: format!("{err:#}"),
                 trigger: detect_hidden_prompt_injection(untrusted_text),
