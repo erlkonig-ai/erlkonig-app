@@ -6,6 +6,8 @@
 //! loaded faculties) and enforce host trust consent (`trusted_faculty_collections`)
 //! and collection WRITE admission BEFORE invoking `lean`, `rustc`, or `cc`.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -39,6 +41,26 @@ use crate::rust_faculty::{
     self, OwnedRustSourceBundle, RustBuildSpec, RustDepKit, RustSourceFile, RustToolchain,
 };
 use crate::workspace;
+
+#[cfg(test)]
+thread_local! {
+    static COMPILE_PUBLISH_INVOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_compile_publish_invocations() {
+    COMPILE_PUBLISH_INVOCATIONS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn compile_publish_invocations() -> usize {
+    COMPILE_PUBLISH_INVOCATIONS.with(Cell::get)
+}
+
+#[cfg(test)]
+fn record_compile_publish_invocation() {
+    COMPILE_PUBLISH_INVOCATIONS.with(|c| c.set(c.get() + 1));
+}
 
 pub(crate) const FACULTY_LIST: Tool = Tool {
     name: "faculty_list",
@@ -1110,16 +1132,30 @@ pub(crate) fn call_faculty_tool(
                     let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec)
                         .map_err(|e| anyhow!("compute Lean build input digest: {e}"))?;
 
-                    let temp_dir = ScratchBuildDir::create("erlkonig-lean-build")?;
-                    let compiled = compile_verified_sources(
-                        &tc,
-                        build_inputs,
-                        &spec,
-                        &module_sources,
-                        &temp_dir.0,
-                    )
-                    .map_err(|e| anyhow!("Lean compile/proof failed (nothing published): {e}"))?;
-                    drop(temp_dir);
+                    let (compiled, reused_artifact) = if let Some(reused) =
+                        loaded_faculty::find_reusable_compiled_artifact(
+                            storage,
+                            faculty_col,
+                            build_inputs,
+                            &tc.target_triple,
+                            &tc.version,
+                        )? {
+                        (reused, true)
+                    } else {
+                        #[cfg(test)]
+                        record_compile_publish_invocation();
+                        let temp_dir = ScratchBuildDir::create("erlkonig-lean-build")?;
+                        let compiled = compile_verified_sources(
+                            &tc,
+                            build_inputs,
+                            &spec,
+                            &module_sources,
+                            &temp_dir.0,
+                        )
+                        .map_err(|e| anyhow!("Lean compile/proof failed (nothing published): {e}"))?;
+                        drop(temp_dir);
+                        (compiled, false)
+                    };
 
                     let build_input_hex = hex::encode(compiled.build_inputs.as_bytes());
                     let artifact_hex = hex::encode(compiled.artifact_resource.as_bytes());
@@ -1205,6 +1241,7 @@ pub(crate) fn call_faculty_tool(
                         "build_input_digest": build_input_hex,
                         "artifact_digest": artifact_hex,
                         "artifact_bytes": compiled.bytes.len(),
+                        "reused_artifact": reused_artifact,
                         "activated": activate,
                         "published": published,
                     })
@@ -1272,16 +1309,30 @@ pub(crate) fn call_faculty_tool(
                         rust_faculty::build_input_resource(&tc.version, &tc.target_triple, &spec)
                             .map_err(|e| anyhow!("compute Rust build input digest: {e}"))?;
 
-                    let temp_dir = ScratchBuildDir::create("erlkonig-rust-build")?;
-                    let compiled = rust_faculty::compile_verified_sources(
-                        &tc,
-                        build_inputs,
-                        &spec,
-                        &file_sources,
-                        &temp_dir.0,
-                    )
-                    .map_err(|e| anyhow!("Rust compile failed (nothing published): {e}"))?;
-                    drop(temp_dir);
+                    let (compiled, reused_artifact) = if let Some(reused) =
+                        loaded_faculty::find_reusable_compiled_artifact(
+                            storage,
+                            faculty_col,
+                            build_inputs,
+                            &tc.target_triple,
+                            &tc.version,
+                        )? {
+                        (reused, true)
+                    } else {
+                        #[cfg(test)]
+                        record_compile_publish_invocation();
+                        let temp_dir = ScratchBuildDir::create("erlkonig-rust-build")?;
+                        let compiled = rust_faculty::compile_verified_sources(
+                            &tc,
+                            build_inputs,
+                            &spec,
+                            &file_sources,
+                            &temp_dir.0,
+                        )
+                        .map_err(|e| anyhow!("Rust compile failed (nothing published): {e}"))?;
+                        drop(temp_dir);
+                        (compiled, false)
+                    };
 
                     let build_input_hex = hex::encode(compiled.build_inputs.as_bytes());
                     let artifact_hex = hex::encode(compiled.artifact_resource.as_bytes());
@@ -1373,6 +1424,7 @@ pub(crate) fn call_faculty_tool(
                         "build_input_digest": build_input_hex,
                         "artifact_digest": artifact_hex,
                         "artifact_bytes": compiled.bytes.len(),
+                        "reused_artifact": reused_artifact,
                         "activated": activate,
                         "published": published,
                     });

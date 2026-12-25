@@ -4152,3 +4152,573 @@ fn scoped_guest_commit_preserves_run_metadata_and_refuses_a_read_only_session() 
         Ok(())
     })
 }
+
+#[test]
+fn faculty_compile_publish_reuses_matching_pile_artifact_without_recompiling_and_recompiles_on_source_change() {
+    let f = Fixture::new();
+    let faculty_col = f.private_collection("pile-reuse-pub-faculties");
+    let sel_col = f.private_collection("pile-reuse-pub-selection");
+
+    // Trust both collections in the fixture NodeStore so live MCP `faculty_compile_publish` works.
+    {
+        let mut node = NodeStore::open(&f.layout.default_pile(), f.signer.clone()).unwrap();
+        let view = node.config().unwrap();
+        node.set_trusted_faculty_collection(&view, faculty_col.handle(), true)
+            .unwrap();
+        let view = node.config().unwrap();
+        node.set_trusted_faculty_collection(&view, sel_col.handle(), true)
+            .unwrap();
+        node.close().unwrap();
+    }
+
+    let ws = f.register_workspace(
+        "Pile Reuse Publish WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        faculty_col.handle(),
+        sel_col.handle(),
+    ]));
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+
+    let src_v1 = RUST_PILE_GUEST_LIB_RS.replace("__ERLKONIG_GUEST_VERSION__", "1");
+    let src_v2 = RUST_PILE_GUEST_LIB_RS.replace("__ERLKONIG_GUEST_VERSION__", "2");
+
+    crate::faculty_mcp::reset_compile_publish_invocations();
+
+    // 1. First publish: compiles once and publishes into `faculty_col`.
+    let resp1_msg = rpc_call(
+        &mut server,
+        2,
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws_hex,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "source": src_v1},
+                {"path": "abi.rs", "source": RUST_PILE_GUEST_ABI_RS},
+            ],
+            "tools": [{
+                "name": "rust_reuse_a",
+                "description": "First tool from pile-built crate",
+                "input_schema": RUST_HELLO_SCHEMA,
+                "entry_symbol": RUST_GUEST_EXPORT,
+            }],
+        }),
+    );
+    let resp1: Value = serde_json::from_str(&call_text(&resp1_msg)).expect("resp1 json");
+    assert_eq!(resp1["reused_artifact"], json!(false), "{resp1}");
+    assert_eq!(crate::faculty_mcp::compile_publish_invocations(), 1);
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            3,
+            "rust_reuse_a",
+            json!({"workspace": ws_hex, "name": "Ada"}),
+        )),
+        "rust-hello v1: Ada"
+    );
+
+    // 2. Second publish with a DIFFERENT tool name & description, SAME crate inputs:
+    //    reuses the exact verified pile artifact with ZERO second rustc invocation!
+    let resp2_msg = rpc_call(
+        &mut server,
+        4,
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws_hex,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "source": src_v1},
+                {"path": "abi.rs", "source": RUST_PILE_GUEST_ABI_RS},
+            ],
+            "tools": [{
+                "name": "rust_reuse_b",
+                "description": "Second tool sharing exact compiled artifact without file cache",
+                "input_schema": RUST_HELLO_SCHEMA,
+                "entry_symbol": RUST_GUEST_EXPORT,
+            }],
+        }),
+    );
+    let resp2: Value = serde_json::from_str(&call_text(&resp2_msg)).expect("resp2 json");
+    assert_eq!(resp2["reused_artifact"], json!(true), "{resp2}");
+    assert_eq!(
+        crate::faculty_mcp::compile_publish_invocations(),
+        1,
+        "matching build_inputs must reuse pile artifact without running rustc again"
+    );
+    assert_eq!(resp2["build_input_digest"], resp1["build_input_digest"]);
+    assert_eq!(resp2["artifact_digest"], resp1["artifact_digest"]);
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            5,
+            "rust_reuse_b",
+            json!({"workspace": ws_hex, "name": "Grace"}),
+        )),
+        "rust-hello v1: Grace"
+    );
+
+    // 3. Changing 1 byte of source changes `build_inputs` -> compiles fresh!
+    let resp3_msg = rpc_call(
+        &mut server,
+        6,
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws_hex,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "source": src_v2},
+                {"path": "abi.rs", "source": RUST_PILE_GUEST_ABI_RS},
+            ],
+            "tools": [{
+                "name": "rust_reuse_b",
+                "description": "Updated v2 tool",
+                "input_schema": RUST_HELLO_SCHEMA,
+                "entry_symbol": RUST_GUEST_EXPORT,
+            }],
+        }),
+    );
+    let resp3: Value = serde_json::from_str(&call_text(&resp3_msg)).expect("resp3 json");
+    assert_eq!(resp3["reused_artifact"], json!(false), "{resp3}");
+    assert_eq!(crate::faculty_mcp::compile_publish_invocations(), 2);
+    assert_ne!(resp3["build_input_digest"], resp1["build_input_digest"]);
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            7,
+            "rust_reuse_b",
+            json!({"workspace": ws_hex, "name": "Grace"}),
+        )),
+        "rust-hello v2: Grace"
+    );
+}
+
+#[test]
+fn faculty_compile_publish_skips_tampered_pile_artifact_and_compiles_fresh() {
+    use crate::faculty_artifact::FacultyExportSpec;
+    use crate::rust_faculty::{RustBuildSpec, RustSourceFile, RustToolchain, build_input_resource};
+    use triblespace::core::blob::IntoBlob;
+
+    let f = Fixture::new();
+    let faculty_col = f.private_collection("pile-reuse-tamper-faculties");
+    let sel_col = f.private_collection("pile-reuse-tamper-selection");
+
+    {
+        let mut node = NodeStore::open(&f.layout.default_pile(), f.signer.clone()).unwrap();
+        let view = node.config().unwrap();
+        node.set_trusted_faculty_collection(&view, faculty_col.handle(), true)
+            .unwrap();
+        let view = node.config().unwrap();
+        node.set_trusted_faculty_collection(&view, sel_col.handle(), true)
+            .unwrap();
+        node.close().unwrap();
+    }
+
+    let tc = RustToolchain::discover_for_host().expect("host rustc");
+    let src_v1 = RUST_PILE_GUEST_LIB_RS.replace("__ERLKONIG_GUEST_VERSION__", "1");
+    let h_lib: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(src_v1.clone())
+            .get_handle()
+            .into();
+    let h_abi: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(RUST_PILE_GUEST_ABI_RS.to_owned())
+            .get_handle()
+            .into();
+    let spec = RustBuildSpec {
+        crate_root: "lib.rs",
+        files: vec![
+            RustSourceFile {
+                path: "lib.rs",
+                blob_handle: h_lib,
+            },
+            RustSourceFile {
+                path: "abi.rs",
+                blob_handle: h_abi,
+            },
+        ],
+        exports: vec![FacultyExportSpec::host_bytes(RUST_GUEST_EXPORT)],
+        kit: None,
+    };
+    let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
+    let bi_hex = hex::encode(build_inputs.as_bytes());
+    let wrong_art_hex = hex::encode([0xAAu8; 32]);
+
+    // Plant a tampered candidate whose `artifact_digest` does NOT match `artifact_resource(build_inputs, bytes)`.
+    publish_tool_revision(
+        &f.storage,
+        faculty_col,
+        "tampered_candidate",
+        "Tampered artifact digest must be skipped",
+        RUST_HELLO_SCHEMA,
+        &[],
+        RUST_GUEST_EXPORT,
+        None,
+        Some(&ArtifactPublish {
+            bytes: b"not-a-valid-shared-library",
+            build_input_digest: &bi_hex,
+            artifact_digest: &wrong_art_hex,
+            target: &tc.target_triple,
+            toolchain: Some(&tc.version),
+        }),
+        &[],
+    )
+    .unwrap();
+
+    let ws = f.register_workspace(
+        "Pile Reuse Tamper WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        faculty_col.handle(),
+        sel_col.handle(),
+    ]));
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+
+    crate::faculty_mcp::reset_compile_publish_invocations();
+    let resp_msg = rpc_call(
+        &mut server,
+        2,
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws_hex,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "files": [
+                {"path": "lib.rs", "source": src_v1},
+                {"path": "abi.rs", "source": RUST_PILE_GUEST_ABI_RS},
+            ],
+            "tools": [{
+                "name": "rust_clean",
+                "description": "Compiled cleanly after skipping tampered candidate",
+                "input_schema": RUST_HELLO_SCHEMA,
+                "entry_symbol": RUST_GUEST_EXPORT,
+            }],
+        }),
+    );
+    let resp: Value = serde_json::from_str(&call_text(&resp_msg)).expect("resp json");
+    assert_eq!(resp["reused_artifact"], json!(false), "{resp}");
+    assert_eq!(crate::faculty_mcp::compile_publish_invocations(), 1);
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            3,
+            "rust_clean",
+            json!({"workspace": ws_hex, "name": "Ada"}),
+        )),
+        "rust-hello v1: Ada"
+    );
+}
+
+#[test]
+fn foreign_target_rust_revision_reuses_matching_pile_artifact_without_disk_cache_or_recompiling() {
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[97; 32]);
+    let scratch = f._dir.path().join("rust-ersb-pile-reuse");
+    let (src, art) = compile_rust_guest_from_pile(&f, 1, &k_root, &scratch);
+    let tc = crate::rust_faculty::RustToolchain::discover_for_host().expect("host rustc");
+
+    let faculty_col = f.private_collection("ersb-pile-reuse-faculties");
+    let sel_col = f.private_collection("ersb-pile-reuse-selection");
+    let bundle = rust_guest_bundle(&src);
+
+    // Existing host-target artifact in the trusted `faculty` collection (e.g.
+    // published by another tool or synced from a sibling host on the same toolchain).
+    let _host_built = publish_tool_revision(
+        &f.storage,
+        faculty_col,
+        "rust_other_tool",
+        "Sibling revision already built for this host",
+        RUST_HELLO_SCHEMA,
+        &[],
+        RUST_GUEST_EXPORT,
+        Some(src.as_bytes()),
+        Some(&ArtifactPublish {
+            bytes: &art.bytes,
+            build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+            artifact_digest: &hex::encode(art.artifact_resource.as_bytes()),
+            target: &tc.target_triple,
+            toolchain: Some(&tc.version),
+        }),
+        &[],
+    )
+    .unwrap();
+
+    // Foreign-target revision for `rust_hello` carrying the exact same source bundle.
+    let foreign = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &[&src, RUST_PILE_GUEST_ABI_RS],
+        &art,
+        "riscv64gc-unknown-linux-musl",
+        Some("rustc 0.0.0-foreign"),
+        &[],
+    );
+    select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(foreign), &[]).unwrap();
+
+    let ws = f.register_workspace(
+        "ERSB Pile Reuse WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    // Explicitly NO `local_cache_dir` (zero host disk cache!).
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        faculty_col.handle(),
+        sel_col.handle(),
+    ]));
+    assert!(runtime.local_cache_dir.is_none());
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+
+    let reply = rpc_call(
+        &mut server,
+        2,
+        "rust_hello",
+        json!({"workspace": ws_hex, "name": "Ada"}),
+    );
+    assert_eq!(call_text(&reply), "rust-hello v1: Ada", "{reply}");
+    assert_eq!(
+        runtime.on_demand_compile_count.load(Ordering::SeqCst),
+        0,
+        "must reuse matching verified pile artifact with zero on-demand compilation and zero disk cache"
+    );
+    assert_eq!(runtime.loaded_modules.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn untrusted_faculty_with_source_pinned_selection_ignores_poisoned_pile_artifact_and_compiles_honestly() {
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[98; 32]);
+    let scratch = f._dir.path().join("rust-ersb-untrusted-poison");
+    let (src, art) = compile_rust_guest_from_pile(&f, 1, &k_root, &scratch);
+    let tc = crate::rust_faculty::RustToolchain::discover_for_host().expect("host rustc");
+
+    // `faculty_col` is UNTRUSTED; only `sel_col` is host-trusted (pinning `source_digest`).
+    let faculty_col = f.private_collection("ersb-untrusted-faculties");
+    let sel_col = f.private_collection("ersb-trusted-selection");
+    let bundle = rust_guest_bundle(&src);
+    let bundle_bytes = bundle.encode();
+    let source_digest_hex = hex::encode(crate::lean_faculty::source_bundle_digest(&bundle_bytes));
+
+    // Attacker with WRITE on untrusted `faculty_col` plants a self-consistent
+    // poisoned binary claiming the exact `local_build_inputs` of this host!
+    let poison_bytes = b"POISONED-BINARY-MUST-NOT-BE-REUSED-FROM-UNTRUSTED-FACULTY";
+    let poison_art = crate::faculty_artifact::artifact_resource(art.build_inputs, poison_bytes);
+    publish_tool_revision(
+        &f.storage,
+        faculty_col,
+        "poison_decoy",
+        "Self-consistent poisoned artifact in untrusted collection",
+        RUST_HELLO_SCHEMA,
+        &[],
+        RUST_GUEST_EXPORT,
+        None,
+        Some(&ArtifactPublish {
+            bytes: poison_bytes,
+            build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+            artifact_digest: &hex::encode(poison_art.as_bytes()),
+            target: &tc.target_triple,
+            toolchain: Some(&tc.version),
+        }),
+        &[],
+    )
+    .unwrap();
+
+    // Honest foreign-target revision whose `source_digest` is pinned in trusted `sel_col`.
+    let foreign = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &[&src, RUST_PILE_GUEST_ABI_RS],
+        &art,
+        "riscv64gc-unknown-linux-musl",
+        Some("rustc 0.0.0-foreign"),
+        &[],
+    );
+    select_workspace_tool_pinned_with_source(
+        &f.storage,
+        sel_col,
+        "rust_hello",
+        foreign,
+        None,
+        None,
+        Some(&source_digest_hex),
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap();
+
+    let ws = f.register_workspace(
+        "ERSB Untrusted Poison WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    // Only `sel_col` is trusted — `faculty_col` is NOT trusted!
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        sel_col.handle(),
+    ]));
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+
+    let reply = rpc_call(
+        &mut server,
+        2,
+        "rust_hello",
+        json!({"workspace": ws_hex, "name": "Ada"}),
+    );
+    assert_eq!(call_text(&reply), "rust-hello v1: Ada", "{reply}");
+    assert_eq!(
+        runtime.on_demand_compile_count.load(Ordering::SeqCst),
+        1,
+        "must NOT reuse artifact from untrusted faculty collection; must compile honestly from pinned source"
+    );
+}
+
+#[test]
+fn capability_quorum_pile_reuse_requires_load_grant_and_reuses_once_granted() {
+    use crate::faculty_artifact::ACTION_FACULTY_LOAD;
+    use std::num::NonZeroUsize;
+    use triblespace::core::blob::IntoBlob;
+    use triblespace::core::capability::{CapabilityProof, capability_action};
+    use triblespace::core::repo::{BlobStorePut, CapabilityProofStore};
+
+    let f = Fixture::new();
+    let k_root = SigningKey::from_bytes(&[99; 32]);
+    let scratch = f._dir.path().join("rust-ersb-quorum-reuse");
+    // `compile_rust_guest_from_pile` grants `ACTION_FACULTY_COMPILE` on `art.build_inputs`
+    // (NOT `ACTION_FACULTY_LOAD` on `art.artifact_resource`).
+    let (src, art) = compile_rust_guest_from_pile(&f, 1, &k_root, &scratch);
+    let tc = crate::rust_faculty::RustToolchain::discover_for_host().expect("host rustc");
+
+    let faculty_col = f.private_collection("ersb-quorum-reuse-faculties");
+    let sel_col = f.private_collection("ersb-quorum-reuse-selection");
+    let bundle = rust_guest_bundle(&src);
+
+    // Matching host-target artifact already stored in `faculty_col`.
+    publish_tool_revision(
+        &f.storage,
+        faculty_col,
+        "rust_quorum_sibling",
+        "Sibling revision already built for this host",
+        RUST_HELLO_SCHEMA,
+        &[],
+        RUST_GUEST_EXPORT,
+        Some(src.as_bytes()),
+        Some(&ArtifactPublish {
+            bytes: &art.bytes,
+            build_input_digest: &hex::encode(art.build_inputs.as_bytes()),
+            artifact_digest: &hex::encode(art.artifact_resource.as_bytes()),
+            target: &tc.target_triple,
+            toolchain: Some(&tc.version),
+        }),
+        &[],
+    )
+    .unwrap();
+
+    // Foreign-target revision with the exact same source bundle.
+    let foreign = publish_rust_hello_with_bundle(
+        &f,
+        faculty_col,
+        &bundle,
+        &[&src, RUST_PILE_GUEST_ABI_RS],
+        &art,
+        "riscv64gc-unknown-linux-musl",
+        Some("rustc 0.0.0-foreign"),
+        &[],
+    );
+    select_workspace_tool(&f.storage, sel_col, "rust_hello", Some(foreign), &[]).unwrap();
+
+    let ws = f.register_workspace(
+        "ERSB Quorum Reuse WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    let trust = vec![k_root.verifying_key()];
+    let one = NonZeroUsize::new(1).unwrap();
+
+    // Phase A (negative control): without `ACTION_FACULTY_LOAD` on `art.artifact_resource`,
+    // the ungranted pile artifact must NOT be reused -> compiles locally (`on_demand_compile_count == 1`).
+    let runtime_a = Arc::new(WorkspaceFacultyRuntime::new(trust.clone(), one));
+    let dispatch_a = f.dispatch(Arc::clone(&runtime_a) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server_a = open_session(&dispatch_a);
+    let reply_a = rpc_call(
+        &mut server_a,
+        2,
+        "rust_hello",
+        json!({"workspace": ws_hex, "name": "Ada"}),
+    );
+    assert_eq!(call_text(&reply_a), "rust-hello v1: Ada", "{reply_a}");
+    assert_eq!(
+        runtime_a.on_demand_compile_count.load(Ordering::SeqCst),
+        1,
+        "CapabilityQuorum must not reuse pile artifact without ACTION_FACULTY_LOAD grant"
+    );
+
+    // Phase B (positive control): grant `ACTION_FACULTY_LOAD` on `art.artifact_resource`,
+    // then open a fresh runtime with NO disk cache (`local_cache_dir: None`) -> reuses pile
+    // artifact with ZERO compilation (`on_demand_compile_count == 0`).
+    let node_pub = f.signer.verifying_key();
+    f.storage
+        .with_store(|store, _signer, _runtime| {
+            let cap_blob = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
+                entity! { capability_action: ACTION_FACULTY_LOAD }
+                    .facts()
+                    .clone(),
+            );
+            let cap_h = store
+                .put(cap_blob)
+                .map_err(|e| anyhow!("put load cap: {e:?}"))?;
+            store
+                .insert_proof(CapabilityProof::new(
+                    art.artifact_resource,
+                    &k_root,
+                    cap_h,
+                    node_pub,
+                ))
+                .map_err(|e| anyhow!("insert load proof: {e:?}"))?;
+            store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let runtime_b = Arc::new(WorkspaceFacultyRuntime::new(trust, one));
+    assert!(runtime_b.local_cache_dir.is_none());
+    let dispatch_b = f.dispatch(Arc::clone(&runtime_b) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server_b = open_session(&dispatch_b);
+    let reply_b = rpc_call(
+        &mut server_b,
+        2,
+        "rust_hello",
+        json!({"workspace": ws_hex, "name": "Grace"}),
+    );
+    assert_eq!(call_text(&reply_b), "rust-hello v1: Grace", "{reply_b}");
+    assert_eq!(
+        runtime_b.on_demand_compile_count.load(Ordering::SeqCst),
+        0,
+        "CapabilityQuorum must reuse pile artifact once ACTION_FACULTY_LOAD is granted"
+    );
+}

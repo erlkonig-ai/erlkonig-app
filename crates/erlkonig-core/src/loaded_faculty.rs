@@ -17,6 +17,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -925,6 +927,203 @@ fn parse_revision<R: BlobStoreGet>(
     }))
 }
 
+/// Look up an already-published, digest-verified compiled artifact inside a
+/// workspace's `faculty` collection matching the exact `build_inputs`,
+/// `target_triple`, and `toolchain_version`, without any host disk cache.
+///
+/// Callers MUST verify host consent for `faculty_col` before reusing bytes
+/// from it (for example, `trusted_collections.contains(&faculty_handle)` in
+/// `faculty_compile_publish`, or `faculty_is_trusted` / `ACTION_FACULTY_LOAD`
+/// quorum in `WorkspaceFacultyRuntime::load_from_source_bundle`).
+///
+/// Candidates are evaluated in deterministic `(artifact_blob_handle, rev_id)`
+/// order. Any revision with conflicting artifact metadata, missing blob bytes,
+/// or a failing `artifact_resource(build_inputs, bytes)` check is skipped so
+/// open-world partial sync or a stale/tampered entry falls through cleanly.
+pub(crate) fn find_reusable_compiled_artifact_in_facts<S, F>(
+    snapshot: &S,
+    def_facts: &TribleSet,
+    build_inputs: CapabilityResource,
+    target_triple: &str,
+    toolchain_version: &str,
+    mut accept_artifact: F,
+) -> Result<Option<crate::faculty_artifact::CompiledArtifact>>
+where
+    S: BlobStoreGet,
+    F: FnMut(CapabilityResource) -> Result<bool>,
+{
+    let target_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(target_triple.to_owned())
+            .get_handle()
+            .into();
+    let tc_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(toolchain_version.to_owned())
+            .get_handle()
+            .into();
+    let bi_lower_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(hex::encode(build_inputs.as_bytes()))
+            .get_handle()
+            .into();
+
+    let mut candidates: Vec<(
+        [u8; 32],
+        Id,
+        Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+        Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+        Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+    )> = find!(
+        (
+            rev_id: Id,
+            bi_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+            blob_h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+            art_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+        ),
+        pattern!(def_facts, [{ ?rev_id @
+            metadata::tag: TOOL_REVISION_TAG,
+            schema::build_input_digest: ?bi_h,
+            schema::artifact_target: target_h,
+            schema::artifact_toolchain: tc_h,
+            schema::artifact_blob: ?blob_h,
+            schema::artifact_digest: ?art_h
+        }])
+    )
+    .map(|(rev_id, bi_h, blob_h, art_h)| (blob_h.raw, rev_id, bi_h, blob_h, art_h))
+    .collect();
+    candidates.sort_by_key(|(blob_raw, rev_id, _, _, _)| (*blob_raw, *rev_id));
+
+    for (blob_raw, rev_id, bi_h, blob_h, art_h) in candidates {
+        if bi_h != bi_lower_h {
+            let Ok(bi_text) = read_text(snapshot, bi_h) else {
+                continue;
+            };
+            if parse_digest_resource(&bi_text, "build_input_digest").ok() != Some(build_inputs) {
+                continue;
+            }
+        }
+
+        // Open-world discipline: skip revisions with conflicting artifact metadata.
+        let Ok(Some(bi_unique)) = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(def_facts, [{ rev_id @ schema::build_input_digest: ?h }])
+            ),
+            rev_id,
+            "build_input_digest",
+        ) else {
+            continue;
+        };
+        if parse_digest_resource(&bi_unique, "build_input_digest").ok() != Some(build_inputs) {
+            continue;
+        }
+        let Ok(Some(tgt_unique)) = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(def_facts, [{ rev_id @ schema::artifact_target: ?h }])
+            ),
+            rev_id,
+            "artifact_target",
+        ) else {
+            continue;
+        };
+        if tgt_unique != target_triple {
+            continue;
+        }
+        let Ok(Some(tc_unique)) = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(def_facts, [{ rev_id @ schema::artifact_toolchain: ?h }])
+            ),
+            rev_id,
+            "artifact_toolchain",
+        ) else {
+            continue;
+        };
+        if tc_unique != toolchain_version {
+            continue;
+        }
+        let Ok(Some(unique_blob)) = unique_blob_field(
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+                pattern!(def_facts, [{ rev_id @ schema::artifact_blob: ?h }])
+            ),
+            rev_id,
+            "artifact_blob",
+        ) else {
+            continue;
+        };
+        if unique_blob != blob_raw {
+            continue;
+        }
+        let Ok(Some(declared_art_hex)) = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(def_facts, [{ rev_id @ schema::artifact_digest: ?h }])
+            ),
+            rev_id,
+            "artifact_digest",
+        ) else {
+            continue;
+        };
+        if read_text(snapshot, art_h).ok().as_deref() != Some(declared_art_hex.as_str()) {
+            continue;
+        }
+        let Ok(expected_art) = parse_digest_resource(&declared_art_hex, "artifact_digest") else {
+            continue;
+        };
+
+        let Ok(artifact_bytes): Result<Bytes, _> = BlobStoreGet::get(snapshot, blob_h) else {
+            continue;
+        };
+        let actual_art =
+            crate::faculty_artifact::artifact_resource(build_inputs, artifact_bytes.as_ref());
+        if actual_art != expected_art {
+            continue;
+        }
+        let artifact_blake3 = *blake3::hash(artifact_bytes.as_ref()).as_bytes();
+        if artifact_blake3 != blob_raw {
+            continue;
+        }
+        if !accept_artifact(actual_art)? {
+            continue;
+        }
+        return Ok(Some(crate::faculty_artifact::CompiledArtifact {
+            build_inputs,
+            artifact_resource: actual_art,
+            artifact_blake3,
+            bytes: artifact_bytes.to_vec(),
+        }));
+    }
+
+    Ok(None)
+}
+
+/// Convenience wrapper for callers (such as `faculty_compile_publish`) that
+/// already verified host trust and admission on `faculty_col`.
+pub(crate) fn find_reusable_compiled_artifact(
+    storage: &Storage,
+    faculty_col: Collection<blobencodings::SimpleArchive>,
+    build_inputs: CapabilityResource,
+    target_triple: &str,
+    toolchain_version: &str,
+) -> Result<Option<crate::faculty_artifact::CompiledArtifact>> {
+    storage.with_authored(|writer, _runtime| {
+        let snapshot = writer.store().snapshot()?;
+        let (def_facts, _) = read_fact_collection(faculty_col, &snapshot)?;
+        find_reusable_compiled_artifact_in_facts(
+            &snapshot,
+            &def_facts,
+            build_inputs,
+            target_triple,
+            toolchain_version,
+            |_| Ok(true),
+        )
+    })
+}
+
 /// Resolve all currently enabled [`FacultyToolRevision`]s for one workspace's
 /// `Storage` (reading directly from its routed `FACULTY_SCOPE_ID` and optional
 /// `FACULTY_SELECTION_SCOPE_ID` collections under the caller's READ authority).
@@ -1374,6 +1573,8 @@ pub struct WorkspaceFacultyRuntime {
     rust_dep_kits: Arc<RwLock<BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
     cache: Mutex<BTreeMap<(Id, [u8; 32]), Arc<dyn LoadedToolHandler>>>,
     loaded_modules: Mutex<BTreeMap<[u8; 32], (Arc<LoadedFaculty>, CapabilityResource)>>,
+    #[cfg(test)]
+    on_demand_compile_count: AtomicUsize,
 }
 
 impl WorkspaceFacultyRuntime {
@@ -1412,6 +1613,8 @@ impl WorkspaceFacultyRuntime {
             rust_dep_kits: Arc::default(),
             cache: Mutex::new(BTreeMap::new()),
             loaded_modules: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            on_demand_compile_count: AtomicUsize::new(0),
         }
     }
 
@@ -1974,6 +2177,20 @@ impl LocalBuild<'_> {
         }
     }
 
+    fn target_triple(&self) -> &str {
+        match self {
+            Self::Lean { tc, .. } => &tc.target_triple,
+            Self::Rust { tc, .. } => &tc.target_triple,
+        }
+    }
+
+    fn toolchain_version(&self) -> &str {
+        match self {
+            Self::Lean { tc, .. } => &tc.version,
+            Self::Rust { tc, .. } => &tc.version,
+        }
+    }
+
     /// Host-local cache key over the bundle digest, compiler version, target,
     /// and (for Rust) this host's local compiled dependency kit digest.
     fn cache_key(&self, bundle_digest: [u8; 32]) -> Result<[u8; 32]> {
@@ -2185,10 +2402,17 @@ impl WorkspaceFacultyRuntime {
             }));
         }
 
-        // 4. Check the compile quorum and read every source from the pile
-        //    inside one brief store lock, then RELEASE the lock before invoking
-        //    the compiler or disk I/O.
-        let sources: Vec<(&str, String)> = storage.with_authored(|writer, _runtime| {
+        // 4. Check the compile quorum, check the pile-backed `faculty`
+        //    collection (strictly under host consent) for an existing verified
+        //    artifact matching `local_build_inputs`, and otherwise read every
+        //    source from the pile inside one brief store lock before releasing
+        //    the lock for disk I/O or compilation.
+        enum PileBuildLookup<'a> {
+            Reused(crate::faculty_artifact::CompiledArtifact),
+            Sources(Vec<(&'a str, String)>),
+        }
+
+        let lookup: PileBuildLookup<'_> = storage.with_authored(|writer, runtime| {
             let snapshot = writer.store().snapshot()?;
             if let HostLoadConsent::CapabilityQuorum {
                 trust_roots,
@@ -2221,7 +2445,82 @@ impl WorkspaceFacultyRuntime {
                     );
                 }
             }
-            build
+
+            // Pile-native compiled-artifact reuse (no host file cache).
+            // Under host-trusted collections, ONLY consult `faculty_col` when
+            // `faculty_is_trusted` is true; a source-pinned selection over an
+            // untrusted `faculty` collection must compile honestly from source.
+            let can_consult_pile = match &self.consent {
+                HostLoadConsent::HostTrustedCollections(_)
+                | HostLoadConsent::DynamicHostTrusted(_) => faculty_is_trusted,
+                HostLoadConsent::CapabilityQuorum { .. } => true,
+            };
+            if can_consult_pile {
+                let node = writer.key().id();
+                if let Ok(faculty_col) = storage.open_collection_read_as(
+                    writer.store(),
+                    FACULTY_SCOPE_ID,
+                    &node,
+                    runtime,
+                ) && let Ok((def_facts, _)) = read_fact_collection(faculty_col, &snapshot)
+                {
+                    let reused = match &self.consent {
+                        HostLoadConsent::HostTrustedCollections(_)
+                        | HostLoadConsent::DynamicHostTrusted(_) => {
+                            find_reusable_compiled_artifact_in_facts(
+                                &snapshot,
+                                &def_facts,
+                                local_build_inputs,
+                                build.target_triple(),
+                                build.toolchain_version(),
+                                |_| Ok(true),
+                            )?
+                        }
+                        HostLoadConsent::CapabilityQuorum {
+                            trust_roots,
+                            threshold,
+                        } => {
+                            let faculties::storage::NodeKey::Legacy(signer) = writer.key() else {
+                                bail!(
+                                    "legacy Ed25519 capability-quorum faculty consent is not supported on a keyed node"
+                                );
+                            };
+                            let vk = signer.verifying_key();
+                            find_reusable_compiled_artifact_in_facts(
+                                &snapshot,
+                                &def_facts,
+                                local_build_inputs,
+                                build.target_triple(),
+                                build.toolchain_version(),
+                                |actual_art| {
+                                    let decision =
+                                        crate::faculty_artifact::decide_capability_quorum(
+                                            &snapshot,
+                                            trust_roots,
+                                            vk,
+                                            actual_art,
+                                            crate::faculty_artifact::ACTION_FACULTY_LOAD,
+                                            *threshold,
+                                        )
+                                        .map_err(|error| {
+                                            anyhow!(
+                                                "check load capability quorum for reusable {language} artifact on revision {:X}: {error}",
+                                                revision.revision_id
+                                            )
+                                        })?;
+                                    Ok(decision
+                                        == triblespace::core::capability::QuorumOutcome::Met)
+                                },
+                            )?
+                        }
+                    };
+                    if let Some(reused) = reused {
+                        return Ok(PileBuildLookup::Reused(reused));
+                    }
+                }
+            }
+
+            let sources = build
                 .sources()
                 .into_iter()
                 .map(|(name, handle)| {
@@ -2235,74 +2534,97 @@ impl WorkspaceFacultyRuntime {
                         })?;
                     Ok((name, src_view.to_string()))
                 })
-                .collect()
+                .collect::<Result<Vec<_>>>()?;
+            Ok(PileBuildLookup::Sources(sources))
         })?;
 
-        // 5. Check host-local disk cache (outside pile lock) before compiling.
-        let loaded = if let Some((cached_bytes, cached_art)) =
-            self.try_read_local_disk_cache(local_key, local_build_inputs)
-        {
-            LoadedFaculty::load_verified_bytes(
+        // 5. Load directly from pile reuse, else check host-local disk cache
+        //    (outside pile lock) before compiling.
+        let loaded = match lookup {
+            PileBuildLookup::Reused(reused) => LoadedFaculty::load_verified_bytes(
                 local_build_inputs,
-                cached_art,
-                cached_bytes.as_slice(),
+                reused.artifact_resource,
+                reused.bytes.as_slice(),
             )
             .map_err(|error| {
                 anyhow!(
-                    "stage/load locally cached {language} faculty {:X}: {error}",
+                    "stage/load pile-reused {language} faculty {:X}: {error}",
                     revision.revision_id
                 )
-            })?
-        } else {
-            // 6. Compile locally in a private 0700 scratch dir.
-            struct ScratchBuildDir(std::path::PathBuf);
-            impl Drop for ScratchBuildDir {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_dir_all(&self.0);
-                }
-            }
-            let scratch_path = std::env::temp_dir().join(format!(
-                "erlkonig-{}-ondemand-{:X}",
-                language.to_ascii_lowercase(),
-                genid().id
-            ));
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&scratch_path)
-                    .with_context(|| {
+            })?,
+            PileBuildLookup::Sources(sources) => {
+                if let Some((cached_bytes, cached_art)) =
+                    self.try_read_local_disk_cache(local_key, local_build_inputs)
+                {
+                    LoadedFaculty::load_verified_bytes(
+                        local_build_inputs,
+                        cached_art,
+                        cached_bytes.as_slice(),
+                    )
+                    .map_err(|error| {
+                        anyhow!(
+                            "stage/load locally cached {language} faculty {:X}: {error}",
+                            revision.revision_id
+                        )
+                    })?
+                } else {
+                    // 6. Compile locally in a private 0700 scratch dir.
+                    #[cfg(test)]
+                    self.on_demand_compile_count.fetch_add(1, Ordering::SeqCst);
+                    struct ScratchBuildDir(std::path::PathBuf);
+                    impl Drop for ScratchBuildDir {
+                        fn drop(&mut self) {
+                            let _ = std::fs::remove_dir_all(&self.0);
+                        }
+                    }
+                    let scratch_path = std::env::temp_dir().join(format!(
+                        "erlkonig-{}-ondemand-{:X}",
+                        language.to_ascii_lowercase(),
+                        genid().id
+                    ));
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        std::fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&scratch_path)
+                            .with_context(|| {
+                                format!("create temporary on-demand {language} build directory")
+                            })?;
+                    }
+                    #[cfg(not(unix))]
+                    std::fs::create_dir(&scratch_path).with_context(|| {
                         format!("create temporary on-demand {language} build directory")
                     })?;
-            }
-            #[cfg(not(unix))]
-            std::fs::create_dir(&scratch_path).with_context(|| {
-                format!("create temporary on-demand {language} build directory")
-            })?;
-            let temp_dir = ScratchBuildDir(scratch_path);
-            let compiled = build
-                .compile(local_build_inputs, &sources, &temp_dir.0)
-                .map_err(|error| {
-                    anyhow!(
-                        "on-demand cross-host {language} compile failed for revision {:X}: {error}",
-                        revision.revision_id
-                    )
-                })?;
-            drop(temp_dir);
+                    let temp_dir = ScratchBuildDir(scratch_path);
+                    let compiled = build
+                        .compile(local_build_inputs, &sources, &temp_dir.0)
+                        .map_err(|error| {
+                            anyhow!(
+                                "on-demand cross-host {language} compile failed for revision {:X}: {error}",
+                                revision.revision_id
+                            )
+                        })?;
+                    drop(temp_dir);
 
-            self.write_local_disk_cache(local_key, compiled.artifact_resource, &compiled.bytes);
-            LoadedFaculty::load_verified_bytes(
-                local_build_inputs,
-                compiled.artifact_resource,
-                &compiled.bytes,
-            )
-            .map_err(|error| {
-                anyhow!(
-                    "stage/load on-demand compiled {language} faculty {:X}: {error}",
-                    revision.revision_id
-                )
-            })?
+                    self.write_local_disk_cache(
+                        local_key,
+                        compiled.artifact_resource,
+                        &compiled.bytes,
+                    );
+                    LoadedFaculty::load_verified_bytes(
+                        local_build_inputs,
+                        compiled.artifact_resource,
+                        &compiled.bytes,
+                    )
+                    .map_err(|error| {
+                        anyhow!(
+                            "stage/load on-demand compiled {language} faculty {:X}: {error}",
+                            revision.revision_id
+                        )
+                    })?
+                }
+            }
         };
 
         self.loaded_modules
