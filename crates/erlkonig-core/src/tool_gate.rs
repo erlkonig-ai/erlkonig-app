@@ -119,6 +119,7 @@ pub fn is_effectful_tool(name: &str) -> bool {
             | "code_candidates"
             | "code_blame"
             | "code_structure"
+            | "code_arch"
             | "diagnostics_scan"
             | "diagnostics_loops"
             | "diagnostics_timeline"
@@ -1374,6 +1375,7 @@ mod tests {
             "rules_schedule_list",
             "rules_view_run",
             "code_structure",
+            "code_arch",
         ] {
             assert!(!is_effectful_tool(ro), "{ro} should be read-only");
         }
