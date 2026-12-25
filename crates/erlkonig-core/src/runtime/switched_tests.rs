@@ -1654,3 +1654,495 @@ fn single_collection_workspace_reopens_with_one_keyed_selection() {
     assert_eq!(view.workspace_ids().unwrap(), vec![revision]);
     node.close().unwrap();
 }
+
+/// End-to-end incremental workspace carry across two independent switched
+/// ML-DSA-44 `Runtime` nodes speaking real `/39` loopback peer sync with live
+/// maintenance and live MCP tool dispatch.
+///
+/// Exercises:
+/// 1. Initial carry on writer (keeping old workspace routes and Config intact)
+///    replicating over `/39` to a read-only peer whose own live maintenance
+///    worker indexes the destination automatically.
+/// 2. Partitioned delayed writes: peer adds a remote-only note on the shared
+///    old Goals root while offline, writer adds a destination-only note and
+///    runs a zero-carry pass before reconnect.
+/// 3. Reconnect over `/39`: destination-only note reaches peer, delayed old
+///    note reaches writer, catch-up carry picks up the delayed old note and
+///    replicates it back over `/39`, and the peer preserves the exact warning-
+///    free read across a cold reopen with the writer stopped.
+#[test]
+fn incremental_carry_syncs_over_keyed_transport_and_catches_delayed_peer_write() {
+    use crate::transport::client::Client;
+    use anyhow::Context;
+    use serde_json::{Value, json};
+    use std::net::SocketAddr;
+    use triblespace::core::capability::capability_action;
+    use triblespace::core::collection::successor::quorum_binding;
+    use triblespace::core::collection::{
+        ACTION_READ, ACTION_WRITE, CollectionStoreExt, descriptor,
+    };
+    use triblespace::core::repo::{BlobStorePut, StorageFlush};
+    use triblespace::core::signing::SigningPublicKey;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("writer");
+    let dir_b = dir.path().join("peer");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let (layout_a, _, typed_a) = switched_node(&dir_a);
+    let (layout_b, _, typed_b) = switched_node(&dir_b);
+    let pk_a = typed_a.public_key();
+    let pk_b = typed_b.public_key();
+    let h_b = pk_b.get_handle();
+
+    let read_cap = entity! { capability_action: ACTION_READ };
+    let write_cap = entity! { capability_action: ACTION_WRITE };
+    let old_policy = quorum_binding(read_cap.clone(), [pk_a.clone(), pk_b.clone()], 1).unwrap()
+        + quorum_binding(write_cap.clone(), [pk_a.clone(), pk_b.clone()], 1).unwrap();
+    let old_desc =
+        descriptor::named_with_policies::<blobencodings::SimpleArchive>("shared-old-goals", old_policy);
+    let dest_policy = quorum_binding(read_cap.clone(), [pk_a.clone(), pk_b.clone()], 1).unwrap()
+        + quorum_binding(write_cap.clone(), [pk_a.clone()], 1).unwrap();
+    let dest_desc = descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+        "shared-destination",
+        dest_policy,
+    );
+
+    let seed_node = |layout: &Layout| -> (CollectionHandle, CollectionHandle, Id) {
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(&view, &settings(true)).unwrap();
+        for pk in [&pk_a, &pk_b] {
+            node.pile.put::<SigningPublicKey, _>(pk.clone()).unwrap();
+        }
+        node.pile
+            .put::<blobencodings::SimpleArchive, _>(read_cap.facts().clone())
+            .unwrap();
+        node.pile
+            .put::<blobencodings::SimpleArchive, _>(write_cap.facts().clone())
+            .unwrap();
+        let old_col = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(old_desc.clone())
+            .unwrap();
+        let dest_col = node
+            .pile
+            .register_collection::<blobencodings::SimpleArchive>(dest_desc.clone())
+            .unwrap();
+        let keyed = node.writer.keyed().unwrap().clone();
+        for root in [old_col.handle(), dest_col.handle()] {
+            selection::write_keyed_sync_selection(
+                &mut node.pile,
+                node.config,
+                keyed.signer(),
+                root,
+                true,
+            )
+            .unwrap();
+        }
+        let mut ws_old = crate::workspace::Workspace::new("Shared Old");
+        ws_old
+            .routes
+            .insert(faculties::schemas::compass::DEFAULT_SCOPE_ID, old_col.handle());
+        let view = node.config().unwrap();
+        let old_ws_id = node.put_workspace(&view, &ws_old).unwrap();
+        node.pile.flush().unwrap();
+        node.close().unwrap();
+        (old_col.handle(), dest_col.handle(), old_ws_id)
+    };
+
+    let (old_goals_a, dest_a, old_ws_a) = seed_node(&layout_a);
+    let (old_goals_b, dest_b, old_ws_b) = seed_node(&layout_b);
+    assert_eq!(old_goals_a, old_goals_b);
+    assert_eq!(dest_a, dest_b);
+    let destination = dest_a;
+    let dest_str = format!("blake3:{}", hex::encode(destination.raw));
+    let old_ws_a_str = format!("{old_ws_a:X}");
+    let old_ws_b_str = format!("{old_ws_b:X}");
+
+    let start_live = |layout: &Layout| -> (Runtime, String, Vec<SocketAddr>) {
+        let app = Runtime::start_with_guard(layout, Arc::new(|| Ok(()))).unwrap();
+        let status = wait_for(&app, |s| {
+            s.node.sync_running && !s.node.bound_sockets.is_empty() && s.mcp_url.is_some()
+        });
+        let addrs: Vec<SocketAddr> = status
+            .node
+            .bound_sockets
+            .iter()
+            .map(|s| s.parse::<SocketAddr>().unwrap())
+            .collect();
+        let url = status.mcp_url.clone().unwrap();
+        (app, url, addrs)
+    };
+
+    let set_peer_addrs = |layout: &Layout, addrs: &[SocketAddr]| {
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let keyed = node.writer.keyed().unwrap().clone();
+        selection::write_keyed_sync_addresses(
+            &mut node.pile,
+            node.config,
+            keyed.signer(),
+            h_b,
+            addrs.iter().copied(),
+        )
+        .unwrap();
+        node.pile.flush().unwrap();
+        node.close().unwrap();
+    };
+
+    let mcp_raw = |layout: &Layout, url: &str, name: &str, args: Value| -> anyhow::Result<Value> {
+        rt.block_on(async {
+            let mut client = Client::connect(layout, url).await?;
+            let result = client.call(name, args).await;
+            client.close().await;
+            result
+        })
+    };
+
+    let strict_text = |value: &Value| -> anyhow::Result<String> {
+        if value.get("isError").and_then(Value::as_bool) == Some(true) {
+            anyhow::bail!("MCP tool returned error: {value}");
+        }
+        let parts = value
+            .get("content")
+            .and_then(Value::as_array)
+            .context("expected MCP content array")?;
+        if parts.len() != 1 {
+            anyhow::bail!("expected single warning-free content part, got {value}");
+        }
+        let text = parts[0]
+            .get("text")
+            .and_then(Value::as_str)
+            .context("expected text content part")?;
+        if text.starts_with("Note:") {
+            anyhow::bail!("unexpected warning note part: {text}");
+        }
+        Ok(text.to_owned())
+    };
+
+    let mcp_json = |layout: &Layout, url: &str, name: &str, args: Value| -> Value {
+        let raw = mcp_raw(layout, url, name, args).unwrap();
+        let text = strict_text(&raw).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+
+    let wait_goal_show = |layout: &Layout,
+                          url: &str,
+                          ws: &str,
+                          goal_id: &str,
+                          accept: &dyn Fn(&str) -> bool|
+     -> String {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            let last = match mcp_raw(layout, url, "goals_show", json!({"workspace": ws, "id": goal_id})) {
+                Ok(raw) => match strict_text(&raw) {
+                    Ok(text) if accept(&text) => return text,
+                    Ok(text) => format!("not yet matching: {text}"),
+                    Err(err) => format!("warning/error: {err:#}"),
+                },
+                Err(err) => format!("rpc error: {err:#}"),
+            };
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for goals_show on {ws}: {last}"
+            );
+            thread::sleep(Duration::from_millis(150));
+        }
+    };
+
+    let run_carry = || -> usize {
+        let mut node =
+            NodeStore::open_node(&layout_a.default_pile(), &layout_a.default_key()).unwrap();
+        let view = node.config().unwrap();
+        let (saved, direct) = view.saved_workspace(old_ws_a).unwrap().unwrap();
+        assert!(direct.is_none());
+        let roles = saved.routes.iter().map(|(&r, &h)| (r, h)).collect();
+        let report = node
+            .carry_workspace_sources(&view, &saved, roles, vec![], Some(destination), true)
+            .unwrap();
+        assert_eq!(report.workspace_after, None);
+        assert_eq!(report.target, Some(destination));
+        assert_eq!(
+            (report.missing_after, report.outstanding_after),
+            (Some(0), Some(0))
+        );
+        assert!(!node.config_changed(&view).unwrap());
+        node.pile.flush().unwrap();
+        node.close().unwrap();
+        report.carried_net_new
+    };
+
+    // Start live Peer B, wire Peer A -> Peer B, and start live Peer A.
+    let (mut app_b, url_b, addrs_b1) = start_live(&layout_b);
+    set_peer_addrs(&layout_a, &addrs_b1);
+    let (mut app_a, url_a, _) = start_live(&layout_a);
+
+    // Select the agreed destination as a direct workspace on both live owners.
+    let select_dest = |layout: &Layout, url: &str| -> String {
+        let obs = mcp_json(layout, url, "config_inspect", json!({}))["observation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        mcp_json(
+            layout,
+            url,
+            "config_create_workspace",
+            json!({
+                "observation": obs,
+                "label": "Shared New",
+                "destination": dest_str,
+            }),
+        )["workspace"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let target_a = select_dest(&layout_a, &url_a);
+    let target_b = select_dest(&layout_b, &url_b);
+    assert_ne!(target_a, target_b);
+
+    // Peer B is read-only on destination.
+    let denied = mcp_raw(
+        &layout_b,
+        &url_b,
+        "goals_add",
+        json!({"workspace": target_b, "title": "denied"}),
+    );
+    assert!(
+        denied.is_err()
+            || denied
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("isError"))
+                .and_then(Value::as_bool)
+                == Some(true),
+        "read-only peer must not write to destination: {denied:?}"
+    );
+
+    // Read-only destination preflight on both live owners agrees on handle and distinguishes write standing.
+    let preflight = |layout: &Layout, url: &str, source_ws: &str| -> Value {
+        let obs = mcp_json(layout, url, "config_inspect", json!({}))["observation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        mcp_json(
+            layout,
+            url,
+            "config_preflight_workspace_destination",
+            json!({
+                "observation": obs,
+                "source_workspace": source_ws,
+                "destination": dest_str,
+            }),
+        )
+    };
+    let pf_a = preflight(&layout_a, &url_a, &old_ws_a_str);
+    let pf_b = preflight(&layout_b, &url_b, &old_ws_b_str);
+    assert_eq!(pf_a["applied"], false);
+    assert_eq!(pf_b["applied"], false);
+    assert_eq!(pf_a["destination"], dest_str);
+    assert_eq!(pf_b["destination"], dest_str);
+    assert_eq!(
+        pf_a["audience"]["collections"][&dest_str]["local_node"]["read"]["outcome"],
+        "met"
+    );
+    assert_eq!(
+        pf_a["audience"]["collections"][&dest_str]["local_node"]["write"]["outcome"],
+        "met"
+    );
+    assert_eq!(
+        pf_b["audience"]["collections"][&dest_str]["local_node"]["read"]["outcome"],
+        "met"
+    );
+    assert_eq!(
+        pf_b["audience"]["collections"][&dest_str]["local_node"]["write"]["outcome"],
+        "unmet"
+    );
+
+    // Stage 1: Writer creates a goal on old workspace, carries it once, and
+    // replicates over real /39 sync while Peer B stays running.
+    let added = strict_text(
+        &mcp_raw(
+            &layout_a,
+            &url_a,
+            "goals_add",
+            json!({"workspace": old_ws_a_str, "title": "Field notes"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let goal_id = added
+        .trim()
+        .strip_prefix("Added goal ")
+        .expect("goal receipt")
+        .to_owned();
+
+    app_a.finish().unwrap();
+    assert!(run_carry() > 0);
+    assert_eq!(run_carry(), 0);
+    let (mut app_a, url_a, _) = start_live(&layout_a);
+
+    let b_dest_1 = wait_goal_show(&layout_b, &url_b, &target_b, &goal_id, &|t| {
+        t.contains("Field notes")
+    });
+    assert!(b_dest_1.contains("Field notes"));
+    let _ = wait_goal_show(&layout_b, &url_b, &old_ws_b_str, &goal_id, &|t| {
+        t.contains("Field notes")
+    });
+
+    // Stage 2: Partition. Stop Peer B, write a destination-only note on Peer A,
+    // and run a zero-carry pass on Peer A before Peer B writes its offline note.
+    app_b.finish().unwrap();
+
+    let add_note = |layout: &Layout, url: &str, ws: &str, body: &str| -> String {
+        let receipt = strict_text(
+            &mcp_raw(
+                layout,
+                url,
+                "goals_note",
+                json!({"workspace": ws, "id": goal_id, "note": body}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        receipt
+            .strip_prefix("Added note ")
+            .expect("note receipt")
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+
+    let dest_note_id = add_note(&layout_a, &url_a, &target_a, "destination only");
+    app_a.finish().unwrap();
+    // A zero local carry on the writer proves nothing about unseen remote writes.
+    assert_eq!(run_carry(), 0);
+
+    // Bring Peer B up alone (Peer A is stopped, Peer B has no address for A).
+    let (mut app_b, url_b, addrs_b2) = start_live(&layout_b);
+    let b_partitioned = strict_text(
+        &mcp_raw(
+            &layout_b,
+            &url_b,
+            "goals_show",
+            json!({"workspace": target_b, "id": goal_id}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(b_partitioned.contains("Field notes"));
+    assert!(!b_partitioned.contains(&dest_note_id));
+    assert!(!b_partitioned.contains("destination only"));
+
+    let remote_late_id = add_note(
+        &layout_b,
+        &url_b,
+        &old_ws_b_str,
+        "peer old write while partitioned",
+    );
+
+    // Stage 3: Reconnect over real /39 transport and observe both delayed arrivals.
+    set_peer_addrs(&layout_a, &addrs_b2);
+    let (mut app_a, url_a, _) = start_live(&layout_a);
+
+    let b_after_dest = wait_goal_show(&layout_b, &url_b, &target_b, &goal_id, &|t| {
+        t.contains(&dest_note_id)
+    });
+    assert!(b_after_dest.contains("destination only"));
+    assert!(!b_after_dest.contains(&remote_late_id));
+
+    let a_old_synced = wait_goal_show(&layout_a, &url_a, &old_ws_a_str, &goal_id, &|t| {
+        t.contains(&remote_late_id)
+    });
+    assert!(a_old_synced.contains("peer old write while partitioned"));
+    assert!(!a_old_synced.contains(&dest_note_id));
+
+    let a_dest_before_catchup = strict_text(
+        &mcp_raw(
+            &layout_a,
+            &url_a,
+            "goals_show",
+            json!({"workspace": target_a, "id": goal_id}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(a_dest_before_catchup.contains(&dest_note_id));
+    assert!(!a_dest_before_catchup.contains(&remote_late_id));
+
+    // Catch-up carry picks up Peer B's delayed old-root write and replicates it
+    // back over /39 while Peer B stays running.
+    app_a.finish().unwrap();
+    assert!(run_carry() > 0);
+    assert_eq!(run_carry(), 0);
+    let (mut app_a, url_a, _) = start_live(&layout_a);
+
+    let b_final = wait_goal_show(&layout_b, &url_b, &target_b, &goal_id, &|t| {
+        t.contains(&remote_late_id)
+    });
+    let a_final = strict_text(
+        &mcp_raw(
+            &layout_a,
+            &url_a,
+            "goals_show",
+            json!({"workspace": target_a, "id": goal_id}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(b_final, a_final);
+    for (key, body) in [
+        (&remote_late_id, "peer old write while partitioned"),
+        (&dest_note_id, "destination only"),
+    ] {
+        assert_eq!(b_final.matches(&format!("[{key}]")).count(), 1);
+        let (_, row) = b_final.split_once(&format!("[{key}]")).unwrap();
+        assert_eq!(row.lines().nth(1).map(str::trim), Some(body));
+    }
+    let a_old_final = strict_text(
+        &mcp_raw(
+            &layout_a,
+            &url_a,
+            "goals_show",
+            json!({"workspace": old_ws_a_str, "id": goal_id}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(a_old_final.contains(&remote_late_id));
+    assert!(!a_old_final.contains(&dest_note_id));
+
+    // Cold reopen check on Peer B with Writer completely stopped.
+    app_a.finish().unwrap();
+    app_b.finish().unwrap();
+    let (mut app_b_cold, url_b_cold, _) = start_live(&layout_b);
+    let b_cold_show = strict_text(
+        &mcp_raw(
+            &layout_b,
+            &url_b_cold,
+            "goals_show",
+            json!({"workspace": target_b, "id": goal_id}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(b_cold_show, b_final);
+    let b_cold_list = strict_text(
+        &mcp_raw(
+            &layout_b,
+            &url_b_cold,
+            "goals_list",
+            json!({"workspace": target_b}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(b_cold_list.contains("Field notes"));
+    app_b_cold.finish().unwrap();
+}
