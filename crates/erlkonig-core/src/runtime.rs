@@ -70,6 +70,7 @@ mod workspace_upkeep;
 mod wemm_upkeep;
 pub use wemm_upkeep::{DEFAULT_VOICE_YIELD_QUIET, WemmUpkeepConfig};
 mod discord_live;
+mod account_quota;
 mod periodic_tools;
 pub use discord_live::{DiscordLiveConfig, run_command as run_discord_live_command};
 pub use periodic_tools::{PeriodicToolJob, PeriodicToolsConfig};

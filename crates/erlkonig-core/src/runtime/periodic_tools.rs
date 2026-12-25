@@ -7,6 +7,11 @@
 //! directly through `WorkspaceDispatch`. Operator-supplied configuration only;
 //! replicated facts never provision or alter periodic jobs.
 
+use super::account_quota::{
+    DEFAULT_PROBE_TIMEOUT_SECS, DEFAULT_REFRESH_SECS, QuotaDedupeCache, QuotaHomeTarget,
+    QuotaObservation, parse_codex_rate_limits, parse_gemini_statusline, probe_codex_home,
+    probe_gemini_home,
+};
 use super::{SharedNode, update, with_node};
 use crate::{
     active_work::ActiveWork,
@@ -86,6 +91,21 @@ struct RawPeriodicToolJob {
     fetch: Option<bool>,
     #[serde(default)]
     index_on_change: Option<bool>,
+    // `kind: "account_quota_probe"` fields:
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    codex_bin: Option<PathBuf>,
+    #[serde(default)]
+    agy_bin: Option<PathBuf>,
+    #[serde(default)]
+    codex_homes: Option<Vec<QuotaHomeTarget>>,
+    #[serde(default)]
+    gemini_homes: Option<Vec<QuotaHomeTarget>>,
+    #[serde(default)]
+    refresh_secs: Option<u64>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
     every_secs: u64,
     #[serde(default)]
     initial_delay_secs: u64,
@@ -111,6 +131,19 @@ pub enum PeriodicJobAction {
         refs: Vec<String>,
         fetch: bool,
         index_on_change: bool,
+    },
+    /// Probe Codex (`codex app-server --stdio`) and/or Gemini (isolated-HOME
+    /// PTY `agy --settings`) account rate limits with zero model turns and
+    /// write changed/refresh-due observations directly via `quota_record`.
+    /// Replaces external account-quota timers + `quota-collect.py`.
+    AccountQuotaProbe {
+        host: String,
+        codex_bin: Option<PathBuf>,
+        agy_bin: Option<PathBuf>,
+        codex_homes: Vec<QuotaHomeTarget>,
+        gemini_homes: Vec<QuotaHomeTarget>,
+        refresh_secs: u64,
+        timeout_secs: u64,
     },
 }
 
@@ -190,6 +223,40 @@ impl PeriodicToolJob {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn account_quota_probe(
+        name: impl Into<String>,
+        workspace: impl Into<String>,
+        host: impl Into<String>,
+        codex_bin: Option<PathBuf>,
+        agy_bin: Option<PathBuf>,
+        codex_homes: Vec<QuotaHomeTarget>,
+        gemini_homes: Vec<QuotaHomeTarget>,
+        refresh_secs: u64,
+        timeout_secs: u64,
+        every_secs: u64,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            workspace: workspace.into(),
+            tool: "account_quota_probe".to_owned(),
+            arguments: default_empty_object(),
+            action: PeriodicJobAction::AccountQuotaProbe {
+                host: host.into(),
+                codex_bin,
+                agy_bin,
+                codex_homes,
+                gemini_homes,
+                refresh_secs,
+                timeout_secs,
+            },
+            every_secs,
+            initial_delay_secs: 0,
+            interval_override: None,
+            initial_delay_override: None,
+        }
+    }
+
     pub fn with_initial_delay_secs(mut self, secs: u64) -> Self {
         self.initial_delay_secs = secs;
         self
@@ -216,6 +283,7 @@ impl PeriodicToolJob {
         match &self.action {
             PeriodicJobAction::Tool { tool, .. } => tool.as_str(),
             PeriodicJobAction::CodeIngestGit { .. } => "code_ingest_git",
+            PeriodicJobAction::AccountQuotaProbe { .. } => "account_quota_probe",
         }
     }
 
@@ -287,6 +355,80 @@ impl PeriodicToolJob {
                     );
                 }
             }
+            PeriodicJobAction::AccountQuotaProbe {
+                host,
+                codex_bin,
+                agy_bin,
+                codex_homes,
+                gemini_homes,
+                refresh_secs,
+                timeout_secs,
+            } => {
+                ensure!(
+                    !host.trim().is_empty() && !host.chars().any(|c| c.is_whitespace() || c.is_control()),
+                    "periodic tool job {:?}: account_quota_probe requires a valid host label",
+                    self.name
+                );
+                ensure!(
+                    !codex_homes.is_empty() || !gemini_homes.is_empty(),
+                    "periodic tool job {:?}: account_quota_probe requires at least one codex_homes or gemini_homes entry",
+                    self.name
+                );
+                if !codex_homes.is_empty() {
+                    let bin = codex_bin.as_ref().with_context(|| {
+                        format!(
+                            "periodic tool job {:?}: codex_bin is required when codex_homes is non-empty",
+                            self.name
+                        )
+                    })?;
+                    ensure!(
+                        bin.is_absolute(),
+                        "periodic tool job {:?}: codex_bin must be absolute: {}",
+                        self.name,
+                        bin.display()
+                    );
+                }
+                if !gemini_homes.is_empty() {
+                    let bin = agy_bin.as_ref().with_context(|| {
+                        format!(
+                            "periodic tool job {:?}: agy_bin is required when gemini_homes is non-empty",
+                            self.name
+                        )
+                    })?;
+                    ensure!(
+                        bin.is_absolute(),
+                        "periodic tool job {:?}: agy_bin must be absolute: {}",
+                        self.name,
+                        bin.display()
+                    );
+                }
+                for target in codex_homes.iter().chain(gemini_homes.iter()) {
+                    ensure!(
+                        target.path.is_absolute(),
+                        "periodic tool job {:?}: quota home path must be absolute: {}",
+                        self.name,
+                        target.path.display()
+                    );
+                    if let Some(af) = &target.account_file {
+                        ensure!(
+                            af.is_absolute(),
+                            "periodic tool job {:?}: account_file must be absolute: {}",
+                            self.name,
+                            af.display()
+                        );
+                    }
+                }
+                ensure!(
+                    *refresh_secs >= 1,
+                    "periodic tool job {:?}: refresh_secs must be at least 1",
+                    self.name
+                );
+                ensure!(
+                    *timeout_secs >= 1,
+                    "periodic tool job {:?}: timeout_secs must be at least 1",
+                    self.name
+                );
+            }
         }
         Ok(())
     }
@@ -331,7 +473,14 @@ impl PeriodicToolsConfig {
                             && j.branch.is_none()
                             && j.refs.is_none()
                             && j.fetch.is_none()
-                            && j.index_on_change.is_none(),
+                            && j.index_on_change.is_none()
+                            && j.host.is_none()
+                            && j.codex_bin.is_none()
+                            && j.agy_bin.is_none()
+                            && j.codex_homes.is_none()
+                            && j.gemini_homes.is_none()
+                            && j.refresh_secs.is_none()
+                            && j.timeout_secs.is_none(),
                         "periodic tool job {:?}: code_ingest_git fields are not valid for kind \"tool\"",
                         j.name
                     );
@@ -344,7 +493,15 @@ impl PeriodicToolsConfig {
                 }
                 "code_ingest_git" => {
                     ensure!(
-                        j.tool.is_none() && j.arguments.is_none(),
+                        j.tool.is_none()
+                            && j.arguments.is_none()
+                            && j.host.is_none()
+                            && j.codex_bin.is_none()
+                            && j.agy_bin.is_none()
+                            && j.codex_homes.is_none()
+                            && j.gemini_homes.is_none()
+                            && j.refresh_secs.is_none()
+                            && j.timeout_secs.is_none(),
                         "periodic tool job {:?}: tool/arguments fields are not valid for kind \"code_ingest_git\"",
                         j.name
                     );
@@ -369,6 +526,39 @@ impl PeriodicToolsConfig {
                         refs,
                         fetch,
                         index_on_change,
+                        j.every_secs,
+                    )
+                    .with_initial_delay_secs(j.initial_delay_secs)
+                }
+                "account_quota_probe" => {
+                    ensure!(
+                        j.tool.is_none()
+                            && j.arguments.is_none()
+                            && j.repos.is_none()
+                            && j.remote.is_none()
+                            && j.branch.is_none()
+                            && j.refs.is_none()
+                            && j.fetch.is_none()
+                            && j.index_on_change.is_none(),
+                        "periodic tool job {:?}: tool/code_ingest_git fields are not valid for kind \"account_quota_probe\"",
+                        j.name
+                    );
+                    let host = j.host.with_context(|| {
+                        format!(
+                            "periodic tool job {:?}: host is required for kind \"account_quota_probe\"",
+                            j.name
+                        )
+                    })?;
+                    PeriodicToolJob::account_quota_probe(
+                        j.name,
+                        j.workspace,
+                        host,
+                        j.codex_bin,
+                        j.agy_bin,
+                        j.codex_homes.unwrap_or_default(),
+                        j.gemini_homes.unwrap_or_default(),
+                        j.refresh_secs.unwrap_or(DEFAULT_REFRESH_SECS),
+                        j.timeout_secs.unwrap_or(DEFAULT_PROBE_TIMEOUT_SECS),
                         j.every_secs,
                     )
                     .with_initial_delay_secs(j.initial_delay_secs)
@@ -533,6 +723,7 @@ struct JobState {
     job: PeriodicToolJob,
     next_due: Instant,
     status: PeriodicToolStatus,
+    quota_dedupe: QuotaDedupeCache,
 }
 
 impl JobState {
@@ -554,6 +745,7 @@ impl JobState {
             job,
             next_due,
             status,
+            quota_dedupe: QuotaDedupeCache::default(),
         }
     }
 }
@@ -563,10 +755,53 @@ fn publish_status(status: &Arc<Mutex<Status>>, states: &[JobState]) {
     update(status, |s| s.periodic_tools = snapshot);
 }
 
+fn record_quota_batch(
+    dispatch: &impl Faculty,
+    ws_hex: &str,
+    observations: &[QuotaObservation],
+    dedupe: &mut QuotaDedupeCache,
+    refresh_secs: u64,
+) -> Result<()> {
+    let mut grouped: BTreeMap<(String, String, String), Vec<&QuotaObservation>> = BTreeMap::new();
+    for obs in observations {
+        grouped
+            .entry((obs.provider.clone(), obs.account.clone(), obs.host.clone()))
+            .or_default()
+            .push(obs);
+    }
+    for ((provider, account, host), group) in grouped {
+        let owned: Vec<QuotaObservation> = group.into_iter().cloned().collect();
+        let observed_at = owned.iter().map(|o| o.observed_at).max().unwrap_or(0);
+        if dedupe.should_skip(&provider, &account, &host, &owned, observed_at, refresh_secs) {
+            continue;
+        }
+        for obs in &owned {
+            let mut map = serde_json::Map::new();
+            map.insert("workspace".to_owned(), serde_json::Value::String(ws_hex.to_owned()));
+            map.insert("provider".to_owned(), serde_json::Value::String(obs.provider.clone()));
+            map.insert("account".to_owned(), serde_json::Value::String(obs.account.clone()));
+            map.insert("window_secs".to_owned(), serde_json::json!(obs.window_secs));
+            map.insert("used".to_owned(), serde_json::json!(obs.used_percent));
+            map.insert("resets_at".to_owned(), serde_json::json!(obs.resets_at));
+            map.insert("observed_at".to_owned(), serde_json::json!(obs.observed_at));
+            map.insert("host".to_owned(), serde_json::Value::String(obs.host.clone()));
+            if let Some(bucket) = &obs.bucket {
+                map.insert("bucket".to_owned(), serde_json::Value::String(bucket.clone()));
+            }
+            let payload = serde_json::to_vec(&serde_json::Value::Object(map))
+                .context("serialize quota_record arguments")?;
+            dispatch.call("quota_record", payload.into(), &mut Out::new(&mut |_| Ok(())))?;
+        }
+        dedupe.mark_recorded(&provider, &account, &host, &owned, observed_at);
+    }
+    Ok(())
+}
+
 fn invoke_job(
     node: &SharedNode,
     dispatch: &impl Faculty,
     job: &PeriodicToolJob,
+    quota_dedupe: &mut QuotaDedupeCache,
     stop: &watch::Receiver<bool>,
 ) -> Result<()> {
     let workspace = with_node(node, |node| {
@@ -680,6 +915,76 @@ fn invoke_job(
             }
             Ok(())
         }
+        PeriodicJobAction::AccountQuotaProbe {
+            host,
+            codex_bin,
+            agy_bin,
+            codex_homes,
+            gemini_homes,
+            refresh_secs,
+            timeout_secs,
+        } => {
+            let timeout = Duration::from_secs(*timeout_secs);
+            let mut failures: Vec<String> = Vec::new();
+            for target in codex_homes {
+                if *stop.borrow() {
+                    bail!("cancelled during account_quota_probe");
+                }
+                let label = target
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "codex".to_owned());
+                let res: Result<()> = (|| {
+                    let bin = codex_bin
+                        .as_deref()
+                        .context("codex_bin missing for codex target")?;
+                    let payload = probe_codex_home(&target.path, bin, timeout, stop)?;
+                    let observed_at = unix_now_secs();
+                    let obs = parse_codex_rate_limits(
+                        &payload,
+                        observed_at,
+                        host,
+                        target.account_file.as_deref(),
+                    )?;
+                    record_quota_batch(dispatch, &ws_hex, &obs, quota_dedupe, *refresh_secs)
+                })();
+                if let Err(err) = res {
+                    failures.push(format!("codex({label}): {err:#}"));
+                }
+            }
+            for target in gemini_homes {
+                if *stop.borrow() {
+                    bail!("cancelled during account_quota_probe");
+                }
+                let label = target
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "gemini".to_owned());
+                let res: Result<()> = (|| {
+                    let bin = agy_bin
+                        .as_deref()
+                        .context("agy_bin missing for gemini target")?;
+                    let payload = probe_gemini_home(&target.path, bin, timeout, stop)?;
+                    let observed_at = unix_now_secs();
+                    let obs = parse_gemini_statusline(
+                        &payload,
+                        observed_at,
+                        host,
+                        target.account_file.as_deref(),
+                    )?;
+                    record_quota_batch(dispatch, &ws_hex, &obs, quota_dedupe, *refresh_secs)
+                })();
+                if let Err(err) = res {
+                    failures.push(format!("gemini({label}): {err:#}"));
+                }
+            }
+            if !failures.is_empty() {
+                bail!("{}", failures.join("; "));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -758,7 +1063,7 @@ pub(super) fn spawn(
                         if state.next_due > check_now {
                             continue;
                         }
-                        let outcome = invoke_job(&node, &tracked, &state.job, &stop);
+                        let outcome = invoke_job(&node, &tracked, &state.job, &mut state.quota_dedupe, &stop);
                         let ts = unix_now_secs();
                         state.status.runs = state.status.runs.saturating_add(1);
                         match outcome {
@@ -901,6 +1206,11 @@ mod tests {
             json!({ "jobs": [{ "name": "flag-branch", "workspace": "private", "kind": "code_ingest_git", "repos": ["/abs/repo"], "branch": "-bad", "every_secs": 10 }] }),
             json!({ "jobs": [{ "name": "mixed-fields", "workspace": "private", "kind": "code_ingest_git", "tool": "code_ingest", "repos": ["/abs/repo"], "every_secs": 10 }] }),
             json!({ "jobs": [{ "name": "mixed-tool", "workspace": "private", "tool": "goals_list", "repos": ["/abs/repo"], "every_secs": 10 }] }),
+            json!({ "jobs": [{ "name": "q-no-host", "workspace": "private", "kind": "account_quota_probe", "codex_bin": "/usr/bin/codex", "codex_homes": [{"path": "/srv/codex"}], "every_secs": 60 }] }),
+            json!({ "jobs": [{ "name": "q-empty", "workspace": "private", "kind": "account_quota_probe", "host": "node1", "every_secs": 60 }] }),
+            json!({ "jobs": [{ "name": "q-no-bin", "workspace": "private", "kind": "account_quota_probe", "host": "node1", "codex_homes": [{"path": "/srv/codex"}], "every_secs": 60 }] }),
+            json!({ "jobs": [{ "name": "q-rel-home", "workspace": "private", "kind": "account_quota_probe", "host": "node1", "codex_bin": "/usr/bin/codex", "codex_homes": [{"path": "rel/codex"}], "every_secs": 60 }] }),
+            json!({ "jobs": [{ "name": "q-mixed", "workspace": "private", "kind": "account_quota_probe", "host": "node1", "tool": "quota_show", "codex_bin": "/usr/bin/codex", "codex_homes": [{"path": "/srv/codex"}], "every_secs": 60 }] }),
         ] {
             fs::write(&file, serde_json::to_vec(&bad).unwrap()).unwrap();
             assert!(
@@ -938,12 +1248,26 @@ mod tests {
                     "index_on_change": true,
                     "every_secs": 900,
                     "initial_delay_secs": 30
+                },
+                {
+                    "name": "account-quota",
+                    "workspace": "private",
+                    "kind": "account_quota_probe",
+                    "host": "spark-a",
+                    "codex_bin": "/usr/local/bin/codex",
+                    "agy_bin": "/usr/local/bin/agy",
+                    "codex_homes": [{ "path": "/srv/accounts/codex" }],
+                    "gemini_homes": [{ "path": "/srv/accounts/gemini" }],
+                    "refresh_secs": 3600,
+                    "timeout_secs": 20,
+                    "every_secs": 1800
                 }
             ]
         });
         fs::write(&file, serde_json::to_vec(&good).unwrap()).unwrap();
         let parsed = PeriodicToolsConfig::from_json_file(&file).unwrap();
-        assert_eq!(parsed.jobs.len(), 3);
+        assert_eq!(parsed.jobs.len(), 4);
+        assert_eq!(parsed.jobs[3].tool_label(), "account_quota_probe");
         assert_eq!(parsed.jobs[0].name, "teams-pull");
         assert_eq!(parsed.jobs[0].initial_delay_secs, 180);
         assert_eq!(parsed.jobs[1].arguments, json!({ "host": "sky" }));
@@ -1273,6 +1597,249 @@ mod tests {
         );
 
         runtime.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_runs_periodic_account_quota_probe_dedupes_and_isolates_failures() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let layout = Layout::new(root.join("node"));
+        fs::create_dir(&layout.dir)?;
+        let signer = init::prepare(&layout.bootstrap()).map_err(anyhow::Error::msg)?;
+
+        // Prepare fake Codex & Gemini homes plus a broken Codex home (missing auth.json).
+        let codex_home = root.join("codex-home");
+        let broken_codex_home = root.join("broken-codex-home");
+        let gemini_home = root.join("gemini-home");
+        fs::create_dir_all(&codex_home)?;
+        fs::create_dir_all(&broken_codex_home)?;
+        fs::create_dir_all(&gemini_home)?;
+        fs::write(codex_home.join("auth.json"), "{}")?;
+        fs::write(gemini_home.join("antigravity-oauth-token"), "stub-token")?;
+
+        let codex_used_file = root.join("codex-used.txt");
+        fs::write(&codex_used_file, "15.0")?;
+        let fake_codex = root.join("fake-codex.sh");
+        fs::write(
+            &fake_codex,
+            format!(
+                r#"#!/bin/sh
+set -eu
+[ "$1" = "app-server" ] && [ "$2" = "--stdio" ]
+[ -f "$CODEX_HOME/auth.json" ]
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"ok":true}}}}
+'
+      ;;
+    *'"id":2'*)
+      used=$(cat {})
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"accountId":"stub-codex-acct","rateLimitsByLimitId":{{"codex":{{"limitId":"codex","primary":{{"usedPercent":%s,"windowDurationMins":300,"resetsAt":1893456000}}}}}}}}}}
+' "$used"
+      exit 0
+      ;;
+  esac
+done
+"#,
+                codex_used_file.display()
+            ),
+        )?;
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755))?;
+
+        let fake_agy = root.join("fake-agy.sh");
+        fs::write(
+            &fake_agy,
+            r#"#!/bin/sh
+set -eu
+[ "$1" = "--settings" ]
+settings="$2"
+[ -L "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]
+cmd=$(grep -o '"[^"]*capture\.sh"' "$settings" | head -n 1 | tr -d '"')
+printf '{"email":"Stub.User@Example.COM","quota":{"gemini-5h":{"remaining_fraction":0.6,"reset_time":"2030-01-01T00:00:00Z"}}}' | "$cmd"
+sleep 5
+"#,
+        )?;
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755))?;
+
+        {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            let port = listener.local_addr()?.port();
+            drop(listener);
+
+            let mut store = NodeStore::open(&layout.default_pile(), signer.clone())?;
+            let policy = faculties::collection_names::private_policy(signer.verifying_key());
+            let mut ws = Workspace::new("private");
+            for (role, label) in faculties::collection_names::table() {
+                let col = store
+                    .pile
+                    .collection(&format!("scratch {label}"), policy.clone())?;
+                ws.routes.insert(role, col.handle());
+            }
+            let view = store.config()?;
+            let mut settings = view.settings()?;
+            settings.mcp_port = port;
+            settings.maintenance_enabled = false;
+            settings.relays = Some(BTreeSet::new());
+            store.put_settings(&view, &settings)?;
+            let view = store.config()?;
+            store.put_workspace(&view, &ws)?;
+            store.close()?;
+        }
+
+        let config = PeriodicToolsConfig {
+            jobs: vec![
+                PeriodicToolJob::account_quota_probe(
+                    "quota-healthy",
+                    "private",
+                    "test-host",
+                    Some(fake_codex.clone()),
+                    Some(fake_agy.clone()),
+                    vec![QuotaHomeTarget {
+                        path: codex_home.clone(),
+                        account_file: None,
+                    }],
+                    vec![QuotaHomeTarget {
+                        path: gemini_home.clone(),
+                        account_file: None,
+                    }],
+                    3600,
+                    15,
+                    1,
+                )
+                .with_durations(Duration::from_millis(120), Duration::ZERO),
+                PeriodicToolJob::account_quota_probe(
+                    "quota-partial",
+                    "private",
+                    "test-host-partial",
+                    Some(fake_codex.clone()),
+                    Some(fake_agy.clone()),
+                    vec![QuotaHomeTarget {
+                        path: broken_codex_home.clone(),
+                        account_file: None,
+                    }],
+                    vec![QuotaHomeTarget {
+                        path: gemini_home.clone(),
+                        account_file: None,
+                    }],
+                    3600,
+                    15,
+                    1,
+                )
+                .with_durations(Duration::from_millis(200), Duration::ZERO),
+            ],
+        };
+
+        let control = StartupControl::new(false).with_periodic_tools(config);
+        let mut runtime = Runtime::start_controlled(&layout, &control)?;
+        let mcp_url = runtime.status().mcp_url.context("missing mcp_url")?;
+
+        // Wait for at least 3 healthy ticks (proving dedupe suppresses duplicate writes on ticks 2 & 3)
+        // and 1 partial error tick (broken codex home reported while gemini sibling still recorded).
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = runtime.status();
+            let healthy = status.periodic_tools.iter().find(|j| j.name == "quota-healthy");
+            let partial = status.periodic_tools.iter().find(|j| j.name == "quota-partial");
+            if let (Some(h), Some(p)) = (healthy, partial)
+                && h.ok >= 3
+                && p.errors >= 1
+            {
+                assert_eq!(h.errors, 0, "healthy quota job should have 0 errors: {h:?}");
+                assert!(
+                    p.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("broken-codex-home")),
+                    "expected broken codex home in error: {:?}",
+                    p.last_error
+                );
+                break;
+            }
+            if Instant::now() > deadline {
+                let snap = runtime.status().periodic_tools;
+                let _ = runtime.finish();
+                bail!("account_quota_probe did not settle: {snap:?}");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let show_json = call_mcp_text(
+            &layout,
+            &mcp_url,
+            "quota_show",
+            Some("private"),
+            r#"{"json":true}"#,
+        )?;
+        let expected_codex_acct = super::super::account_quota::sha256_hex("stub-codex-acct");
+        let expected_gemini_acct = super::super::account_quota::sha256_hex("stub.user@example.com");
+        assert!(show_json.contains(&expected_codex_acct), "missing codex hash: {show_json}");
+        assert!(show_json.contains(&expected_gemini_acct), "missing gemini hash: {show_json}");
+        assert!(!show_json.contains("stub-codex-acct"), "raw accountId leaked: {show_json}");
+        assert!(!show_json.contains("Example.COM"), "raw email leaked: {show_json}");
+
+        // Verify dedupe: with 3+ healthy ticks and unchanged readings, history for test-host codex must have exactly 1 observation.
+        let hist_before = call_mcp_text(
+            &layout,
+            &mcp_url,
+            "quota_history",
+            Some("private"),
+            r#"{"since":0,"until":2500000000}"#,
+        )?;
+        let rows_before: serde_json::Value = serde_json::from_str(hist_before.trim())?;
+        let codex_rows_before = rows_before["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["provider"] == "codex" && r["host"] == json!(["test-host"]))
+            .count();
+        assert_eq!(
+            codex_rows_before, 1,
+            "dedupe must prevent redundant identical quota_record writes: {rows_before}"
+        );
+        let partial_gemini_rows = rows_before["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["provider"] == "gemini" && r["host"] == json!(["test-host-partial"]))
+            .count();
+        assert_eq!(
+            partial_gemini_rows, 1,
+            "gemini sibling must still record when codex target fails: {rows_before}"
+        );
+
+        // Mutate reported codex usage -> next tick must record the changed value.
+        fs::write(&codex_used_file, "42.5")?;
+        let change_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let hist_after = call_mcp_text(
+                &layout,
+                &mcp_url,
+                "quota_history",
+                Some("private"),
+                r#"{"since":0,"until":2500000000}"#,
+            )?;
+            let rows_after: serde_json::Value = serde_json::from_str(hist_after.trim())?;
+            let seen_updated = rows_after["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["provider"] == "codex" && r["host"] == json!(["test-host"]) && r["used_percent"] == json!([42.5]));
+            if seen_updated {
+                break;
+            }
+            if Instant::now() > change_deadline {
+                let _ = runtime.finish();
+                bail!("changed codex reading 42.5 was never recorded: {rows_after}");
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+
+        let stop_started = Instant::now();
+        runtime.finish()?;
+        assert!(stop_started.elapsed() < Duration::from_secs(5));
         Ok(())
     }
 }
