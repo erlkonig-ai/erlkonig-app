@@ -56,6 +56,10 @@ pub const TOOL_REVISION_TAG: Id = id_hex!("B435C963EE8796F44603817656FFE0A4");
 /// Minted verbatim with `trible genid` on 2026-12-18.
 pub const TOOL_SELECTION_TAG: Id = id_hex!("AF33226BA7FBD2302A77AE76BCC8E03A");
 
+/// Entity tag marking a pile-stored compiled [`crate::rust_faculty::RustDepKit`]
+/// inside a `faculty` collection. Minted verbatim with `trible genid` on 2026-12-25.
+pub const RUST_DEP_KIT_TAG: Id = id_hex!("DB0D04CF0D46C8E1CA64BAD2FE7CE786");
+
 /// TribleSpace attributes for versioned faculty definitions and workspace
 /// selections. All IDs minted verbatim with `trible genid` on 2026-12-18.
 pub mod schema {
@@ -111,6 +115,20 @@ pub mod schema {
         "5D95DABE05E3EFCD98EB14133026A2B1" as pub selects_revision: inlineencodings::GenId;
         /// Explicit enable/disable state for a tool revision or workspace selection.
         "6029BC6E30BF94DB16A5D4C96FF6B4E8" as pub enabled: inlineencodings::Boolean;
+        /// Logical name of a pile-stored Rust dependency kit (e.g. `"erlkonig-guest"`).
+        /// Minted verbatim via `trible genid` on 2026-12-25.
+        "D6D0B71D963F97C6A821400044AB372E" as pub kit_name: inlineencodings::Handle<blobencodings::UTF8String>;
+        /// Canonical zero-JSON `ERDK\x01` binary manifest blob for a pile-stored Rust dependency kit.
+        /// Minted verbatim via `trible genid` on 2026-12-25.
+        "8FA1604C14F6176F9423D2C47D403952" as pub kit_manifest_blob: inlineencodings::Handle<blobencodings::RawBytes>;
+        /// Multi-valued `RawBytes` blob handles for every `.rlib`/`.rmeta`/`.so`/`.dylib`
+        /// referenced by `kit_manifest_blob`, recorded directly on the kit entity so
+        /// ordinary TribleSpace blob reachability replicates every dependency file.
+        /// Minted verbatim via `trible genid` on 2026-12-25.
+        "3177626F9A85BD68CBA2A39B41842D77" as pub kit_file_blob: inlineencodings::Handle<blobencodings::RawBytes>;
+        /// Compiled 64-hex BLAKE3 [`crate::rust_faculty::RustDepKit::digest`] of a pile-stored kit.
+        /// Minted verbatim via `trible genid` on 2026-12-25.
+        "30596FBBAE2A02722FA7DE792CACDF9C" as pub kit_digest: inlineencodings::Handle<blobencodings::UTF8String>;
     }
 }
 
@@ -121,10 +139,15 @@ pub mod schema {
 pub(crate) fn is_faculty_fragment(facts: &TribleSet) -> bool {
     if exists!(pattern!(facts, [{ _?e @ metadata::tag: TOOL_REVISION_TAG }]))
         || exists!(pattern!(facts, [{ _?e @ metadata::tag: TOOL_SELECTION_TAG }]))
+        || exists!(pattern!(facts, [{ _?e @ metadata::tag: RUST_DEP_KIT_TAG }]))
     {
         return true;
     }
-    let faculty_attrs: [Id; 18] = [
+    let faculty_attrs: [Id; 22] = [
+        schema::kit_name.id(),
+        schema::kit_manifest_blob.id(),
+        schema::kit_file_blob.id(),
+        schema::kit_digest.id(),
         schema::tool_name.id(),
         schema::description.id(),
         schema::input_schema.id(),
@@ -925,6 +948,408 @@ fn parse_revision<R: BlobStoreGet>(
         artifact_digest,
         pinned_selection,
     }))
+}
+
+/// Metadata summary for one pile-stored [`crate::rust_faculty::RustDepKit`]
+/// observed in a workspace's `faculty` collection (for read-only listing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PileRustDepKitSummary {
+    pub entity_id: Id,
+    pub name: String,
+    pub target_triple: String,
+    pub toolchain_version: String,
+    pub source_digest: String,
+    pub kit_digest: String,
+    pub direct_crates: Vec<String>,
+    pub file_count: usize,
+}
+
+/// Publish a validated, compiled [`crate::rust_faculty::RustDepKit`] and every
+/// `.rlib`/`.rmeta`/`.so`/`.dylib` blob it contains into a writable `faculty`
+/// collection as content-addressed `RawBytes` blobs plus a canonical `ERDK\x01`
+/// manifest (zero JSON, content-derived intrinsic entity ID).
+pub fn publish_rust_dep_kit(
+    storage: &Storage,
+    collection: Collection<blobencodings::SimpleArchive>,
+    kit_name: &str,
+    target_triple: &str,
+    toolchain_version: &str,
+    kit: &crate::rust_faculty::RustDepKit,
+) -> Result<Id> {
+    let compiled_digest = kit
+        .digest()
+        .map_err(|e| anyhow!("validate RustDepKit {kit_name:?}: {e}"))?;
+    let source_digest = kit
+        .source_digest()
+        .map_err(|e| anyhow!("validate RustDepKit {kit_name:?} source_digest: {e}"))?;
+    let manifest = crate::rust_faculty::OwnedRustDepKitManifest::from_dep_kit(kit)
+        .map_err(|e| anyhow!("build ERDK\x01 manifest for {kit_name:?}: {e}"))?;
+    let manifest_bytes = manifest.encode();
+
+    // Read and BLAKE3-verify every file BEFORE acquiring the store write lock.
+    let mut verified_files: Vec<(String, Vec<u8>, [u8; 32])> = Vec::with_capacity(kit.files.len());
+    for kf in &kit.files {
+        let bytes = kf
+            .read_verified_bytes()
+            .map_err(|e| anyhow!("verify kit file {:?} for {kit_name:?}: {e}", kf.file_name))?;
+        verified_files.push((kf.file_name.clone(), bytes, kf.blake3));
+    }
+
+    let source_digest_hex = hex::encode(source_digest);
+    let kit_digest_hex = hex::encode(compiled_digest);
+
+    storage.with_authored(|writer, _runtime| {
+        let mut frag = Fragment::default();
+        let manifest_handle =
+            frag.put::<blobencodings::RawBytes, _>(Bytes::from(manifest_bytes.clone()));
+        let kit_core = entity! { _ @
+            metadata::tag: RUST_DEP_KIT_TAG,
+            schema::kit_name: kit_name,
+            schema::kit_manifest_blob: manifest_handle,
+            schema::source_digest: source_digest_hex.as_str(),
+            schema::kit_digest: kit_digest_hex.as_str(),
+            schema::artifact_target: target_triple,
+            schema::artifact_toolchain: toolchain_version,
+        };
+        let kit_id = kit_core
+            .root()
+            .ok_or_else(|| anyhow!("missing intrinsic root for RustDepKit {kit_name:?}"))?;
+        frag += kit_core;
+        for (_, bytes, expected_blake3) in &verified_files {
+            let file_handle = frag.put::<blobencodings::RawBytes, _>(Bytes::from(bytes.clone()));
+            if file_handle.raw != *expected_blake3 {
+                bail!("RustDepKit {kit_name:?} blob handle mismatch after put");
+            }
+            frag += entity! { ExclusiveId::force_ref(&kit_id) @
+                schema::kit_file_blob: file_handle,
+            };
+        }
+        writer
+            .commit(collection, frag)
+            .map_err(|error| anyhow!("commit RustDepKit {kit_name:?}: {error:?}"))?;
+        writer
+            .store()
+            .flush()
+            .map_err(|error| anyhow!("flush RustDepKit {kit_name:?}: {error:?}"))?;
+        Ok(kit_id)
+    })
+}
+
+/// Look up a verified compiled [`crate::rust_faculty::RustDepKit`] stored inside
+/// `def_facts` matching `target_triple`, `toolchain_version`, and optionally
+/// `kit_name` and/or `source_digest`.
+///
+/// Callers MUST verify host trust for the `faculty` collection BEFORE calling
+/// this function (never link dependency `.rlib`s from an untrusted collection).
+pub(crate) fn find_pile_rust_dep_kit_in_facts<S: BlobStoreGet>(
+    snapshot: &S,
+    def_facts: &TribleSet,
+    target_triple: &str,
+    toolchain_version: &str,
+    kit_name: Option<&str>,
+    source_digest: Option<[u8; 32]>,
+) -> Result<Option<(String, crate::rust_faculty::RustDepKit)>> {
+    let target_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(target_triple.to_owned())
+            .get_handle()
+            .into();
+    let tc_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(toolchain_version.to_owned())
+            .get_handle()
+            .into();
+
+    let mut candidates: Vec<(
+        [u8; 32],
+        Id,
+        Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+    )> = find!(
+        (
+            kit_id: Id,
+            manifest_h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+        ),
+        pattern!(def_facts, [{ ?kit_id @
+            metadata::tag: RUST_DEP_KIT_TAG,
+            schema::kit_manifest_blob: ?manifest_h,
+            schema::artifact_target: target_h,
+            schema::artifact_toolchain: tc_h
+        }])
+    )
+    .map(|(kit_id, manifest_h)| (manifest_h.raw, kit_id, manifest_h))
+    .collect();
+    candidates.sort_by_key(|(manifest_raw, kit_id, _)| (*manifest_raw, *kit_id));
+
+    for (manifest_raw, kit_id, manifest_h) in candidates {
+        let Ok(Some(name_unique)) = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(def_facts, [{ kit_id @ schema::kit_name: ?h }])
+            ),
+            kit_id,
+            "kit_name",
+        ) else {
+            continue;
+        };
+        if let Some(wanted_name) = kit_name
+            && name_unique != wanted_name
+        {
+            continue;
+        }
+        let Ok(Some(tgt_unique)) = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(def_facts, [{ kit_id @ schema::artifact_target: ?h }])
+            ),
+            kit_id,
+            "artifact_target",
+        ) else {
+            continue;
+        };
+        if tgt_unique != target_triple {
+            continue;
+        }
+        let Ok(Some(tc_unique)) = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(def_facts, [{ kit_id @ schema::artifact_toolchain: ?h }])
+            ),
+            kit_id,
+            "artifact_toolchain",
+        ) else {
+            continue;
+        };
+        if tc_unique != toolchain_version {
+            continue;
+        }
+        let Ok(Some(unique_manifest)) = unique_blob_field(
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+                pattern!(def_facts, [{ kit_id @ schema::kit_manifest_blob: ?h }])
+            ),
+            kit_id,
+            "kit_manifest_blob",
+        ) else {
+            continue;
+        };
+        if unique_manifest != manifest_raw {
+            continue;
+        }
+        let Ok(Some(src_hex)) = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(def_facts, [{ kit_id @ schema::source_digest: ?h }])
+            ),
+            kit_id,
+            "source_digest",
+        ) else {
+            continue;
+        };
+        let Ok(declared_src) = parse_digest_resource(&src_hex, "kit.source_digest") else {
+            continue;
+        };
+        if let Some(wanted_src) = source_digest
+            && *declared_src.as_bytes() != wanted_src
+        {
+            continue;
+        }
+        let Ok(Some(dig_hex)) = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(def_facts, [{ kit_id @ schema::kit_digest: ?h }])
+            ),
+            kit_id,
+            "kit_digest",
+        ) else {
+            continue;
+        };
+        let Ok(declared_dig) = parse_digest_resource(&dig_hex, "kit.kit_digest") else {
+            continue;
+        };
+
+        let Ok(manifest_bytes): Result<Bytes, _> = BlobStoreGet::get(snapshot, manifest_h) else {
+            continue;
+        };
+        if *blake3::hash(manifest_bytes.as_ref()).as_bytes() != manifest_raw {
+            continue;
+        }
+        let Ok(manifest) =
+            crate::rust_faculty::OwnedRustDepKitManifest::decode(manifest_bytes.as_ref())
+        else {
+            continue;
+        };
+        if manifest.source_digest != *declared_src.as_bytes() {
+            continue;
+        }
+        let Ok(kit) = manifest.materialize_from_pile(snapshot) else {
+            continue;
+        };
+        let Ok(actual_dig) = kit.digest() else {
+            continue;
+        };
+        if actual_dig != *declared_dig.as_bytes() {
+            continue;
+        }
+        return Ok(Some((name_unique, kit)));
+    }
+
+    Ok(None)
+}
+
+/// Convenience wrapper for `faculty_compile_publish` (which already verified
+/// host trust and admission on `faculty_col`).
+pub(crate) fn find_pile_rust_dep_kit(
+    storage: &Storage,
+    faculty_col: Collection<blobencodings::SimpleArchive>,
+    target_triple: &str,
+    toolchain_version: &str,
+    kit_name: Option<&str>,
+    source_digest: Option<[u8; 32]>,
+) -> Result<Option<(String, crate::rust_faculty::RustDepKit)>> {
+    storage.with_authored(|writer, _runtime| {
+        let snapshot = writer.store().snapshot()?;
+        let (def_facts, _) = read_fact_collection(faculty_col, &snapshot)?;
+        find_pile_rust_dep_kit_in_facts(
+            &snapshot,
+            &def_facts,
+            target_triple,
+            toolchain_version,
+            kit_name,
+            source_digest,
+        )
+    })
+}
+
+/// Read-only listing of pile-stored Rust dependency kits in the workspace's
+/// routed `faculty` collection (invokes no compiler and loads no `.rlib` blobs).
+pub(crate) fn list_pile_rust_dep_kits(storage: &Storage) -> Result<Vec<PileRustDepKitSummary>> {
+    let Some(_faculty_handle) = storage
+        .collection_routes()
+        .and_then(|routes| routes.get(&FACULTY_SCOPE_ID).copied())
+    else {
+        return Ok(Vec::new());
+    };
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let faculty_col =
+            storage.open_collection_read_as(writer.store(), FACULTY_SCOPE_ID, &node, runtime)?;
+        let snapshot = writer.store().snapshot()?;
+        let (def_facts, _) = read_fact_collection(faculty_col, &snapshot)?;
+        let mut kit_ids: Vec<Id> = find!(
+            kit_id: Id,
+            pattern!(&def_facts, [{ ?kit_id @ metadata::tag: RUST_DEP_KIT_TAG }])
+        )
+        .collect();
+        kit_ids.sort();
+        kit_ids.dedup();
+        let mut out = Vec::new();
+        for kit_id in kit_ids {
+            let Ok(Some(name)) = unique_text_field(
+                &snapshot,
+                find!(
+                    h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                    pattern!(&def_facts, [{ kit_id @ schema::kit_name: ?h }])
+                ),
+                kit_id,
+                "kit_name",
+            ) else {
+                continue;
+            };
+            let Ok(Some(target_triple)) = unique_text_field(
+                &snapshot,
+                find!(
+                    h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                    pattern!(&def_facts, [{ kit_id @ schema::artifact_target: ?h }])
+                ),
+                kit_id,
+                "artifact_target",
+            ) else {
+                continue;
+            };
+            let Ok(Some(toolchain_version)) = unique_text_field(
+                &snapshot,
+                find!(
+                    h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                    pattern!(&def_facts, [{ kit_id @ schema::artifact_toolchain: ?h }])
+                ),
+                kit_id,
+                "artifact_toolchain",
+            ) else {
+                continue;
+            };
+            let Ok(Some(source_digest)) = unique_text_field(
+                &snapshot,
+                find!(
+                    h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                    pattern!(&def_facts, [{ kit_id @ schema::source_digest: ?h }])
+                ),
+                kit_id,
+                "source_digest",
+            ) else {
+                continue;
+            };
+            let Ok(Some(kit_digest)) = unique_text_field(
+                &snapshot,
+                find!(
+                    h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                    pattern!(&def_facts, [{ kit_id @ schema::kit_digest: ?h }])
+                ),
+                kit_id,
+                "kit_digest",
+            ) else {
+                continue;
+            };
+            let Ok(Some(manifest_raw)) = unique_blob_field(
+                find!(
+                    h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
+                    pattern!(&def_facts, [{ kit_id @ schema::kit_manifest_blob: ?h }])
+                ),
+                kit_id,
+                "kit_manifest_blob",
+            ) else {
+                continue;
+            };
+            let manifest_h =
+                Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(manifest_raw);
+            let Ok(manifest_bytes): Result<Bytes, _> = BlobStoreGet::get(&snapshot, manifest_h)
+            else {
+                continue;
+            };
+            let Ok(manifest) =
+                crate::rust_faculty::OwnedRustDepKitManifest::decode(manifest_bytes.as_ref())
+            else {
+                continue;
+            };
+            out.push(PileRustDepKitSummary {
+                entity_id: kit_id,
+                name,
+                target_triple,
+                toolchain_version,
+                source_digest,
+                kit_digest,
+                direct_crates: manifest.direct.keys().cloned().collect(),
+                file_count: manifest.files.len(),
+            });
+        }
+        out.sort_by(|a, b| {
+            (
+                a.name.as_str(),
+                a.target_triple.as_str(),
+                a.toolchain_version.as_str(),
+                a.entity_id,
+            )
+                .cmp(&(
+                    b.name.as_str(),
+                    b.target_triple.as_str(),
+                    b.toolchain_version.as_str(),
+                    b.entity_id,
+                ))
+        });
+        Ok(out)
+    })
 }
 
 /// Look up an already-published, digest-verified compiled artifact inside a
@@ -2330,8 +2755,81 @@ impl WorkspaceFacultyRuntime {
         //    (and, for Rust, to the registered kit it names by digest).
         let bundle_bytes = self.read_source_bundle(revision, storage, bundle_raw)?;
         let bundle = SourceBundle::decode(revision, bundle_bytes.as_ref())?;
+        let mut rust_tc: Option<crate::rust_faculty::RustToolchain> = None;
         let rust_kit = match &bundle {
-            SourceBundle::Rust(rust) => self.registered_kit(revision, rust)?,
+            SourceBundle::Rust(rust) => {
+                if let Some(wanted) = &rust.kit {
+                    if let Ok(Some(host_kit)) = self.registered_kit(revision, rust) {
+                        Some(host_kit)
+                    } else if matches!(
+                        self.consent,
+                        HostLoadConsent::HostTrustedCollections(_)
+                            | HostLoadConsent::DynamicHostTrusted(_)
+                    ) && faculty_is_trusted
+                    {
+                        // Check whether any pile kit with `wanted.digest` exists BEFORE
+                        // discovering `rustc`, so a missing kit is refused without invoking
+                        // any compiler.
+                        let wanted_src_h: Inline<
+                            inlineencodings::Handle<blobencodings::UTF8String>,
+                        > = IntoBlob::<blobencodings::UTF8String>::to_blob(hex::encode(
+                            wanted.digest,
+                        ))
+                        .get_handle()
+                        .into();
+                        let has_candidate = storage.with_authored(|writer, runtime| {
+                            let node = writer.key().id();
+                            let faculty_col = storage.open_collection_read_as(
+                                writer.store(),
+                                FACULTY_SCOPE_ID,
+                                &node,
+                                runtime,
+                            )?;
+                            let snapshot = writer.store().snapshot()?;
+                            let (def_facts, _) = read_fact_collection(faculty_col, &snapshot)?;
+                            Ok(exists!(pattern!(&def_facts, [{ _?kit_id @
+                                metadata::tag: RUST_DEP_KIT_TAG,
+                                schema::source_digest: wanted_src_h
+                            }])))
+                        })?;
+                        if !has_candidate {
+                            self.registered_kit(revision, rust)?
+                        } else {
+                            let tc = self.discover_rust_toolchain()?;
+                            let pile_kit = storage.with_authored(|writer, runtime| {
+                                let node = writer.key().id();
+                                let faculty_col = storage.open_collection_read_as(
+                                    writer.store(),
+                                    FACULTY_SCOPE_ID,
+                                    &node,
+                                    runtime,
+                                )?;
+                                let snapshot = writer.store().snapshot()?;
+                                let (def_facts, _) =
+                                    read_fact_collection(faculty_col, &snapshot)?;
+                                find_pile_rust_dep_kit_in_facts(
+                                    &snapshot,
+                                    &def_facts,
+                                    &tc.target_triple,
+                                    &tc.version,
+                                    None,
+                                    Some(wanted.digest),
+                                )
+                            })?;
+                            rust_tc = Some(tc);
+                            if let Some((_, kit)) = pile_kit {
+                                Some(kit)
+                            } else {
+                                self.registered_kit(revision, rust)?
+                            }
+                        }
+                    } else {
+                        self.registered_kit(revision, rust)?
+                    }
+                } else {
+                    None
+                }
+            }
             SourceBundle::Lean(_) => None,
         };
         let build = match &bundle {
@@ -2339,15 +2837,21 @@ impl WorkspaceFacultyRuntime {
                 tc: self.discover_toolchain()?,
                 spec: lean.as_spec(),
             },
-            SourceBundle::Rust(rust) => LocalBuild::Rust {
-                tc: self.discover_rust_toolchain()?,
-                spec: rust.as_spec(rust_kit.as_ref()).map_err(|error| {
-                    anyhow!(
-                        "link Rust source bundle for revision {:X}: {error}",
-                        revision.revision_id
-                    )
-                })?,
-            },
+            SourceBundle::Rust(rust) => {
+                let tc = match rust_tc {
+                    Some(tc) => tc,
+                    None => self.discover_rust_toolchain()?,
+                };
+                LocalBuild::Rust {
+                    tc,
+                    spec: rust.as_spec(rust_kit.as_ref()).map_err(|error| {
+                        anyhow!(
+                            "link Rust source bundle for revision {:X}: {error}",
+                            revision.revision_id
+                        )
+                    })?,
+                }
+            }
         };
         let language = build.language();
         let local_key = build.cache_key(bundle_raw)?;

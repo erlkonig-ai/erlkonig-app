@@ -3240,7 +3240,7 @@ fn target_matching_rust_revision_loads_as_published_without_asking_any_compiler(
 /// a bundle that is neither Lean nor Rust is refused with the revision id.
 #[test]
 fn rust_bundle_naming_an_unregistered_kit_or_an_unknown_bundle_is_refused_by_name() {
-    use crate::rust_faculty::{RustDepKit, RustKitFile, RustKitIdentity};
+    use crate::rust_faculty::{RustDepKit, RustKitFile, RustKitIdentity, RustKitSource};
 
     let f = Fixture::new();
     let faculty_col = f.private_collection("ersb-kit-faculties");
@@ -3315,7 +3315,7 @@ fn rust_bundle_naming_an_unregistered_kit_or_an_unknown_bundle_is_refused_by_nam
         direct: BTreeMap::from([("foo".into(), "libfoo-1.rlib".into())]),
         files: vec![RustKitFile {
             file_name: "libfoo-1.rlib".into(),
-            path: "/nonexistent/libfoo-1.rlib".into(),
+            source: RustKitSource::Disk("/nonexistent/libfoo-1.rlib".into()),
             blake3: [7; 32],
         }],
     };
@@ -3376,7 +3376,7 @@ fn foreign_target_kit_linked_rust_goals_revision_rebuilds_against_local_compiled
 
     use crate::faculty_artifact::FacultyExportSpec;
     use crate::rust_faculty::{
-        OwnedRustSourceBundle, RustBuildSpec, RustDepKit, RustKitFile, RustSourceFile,
+        OwnedRustSourceBundle, RustBuildSpec, RustDepKit, RustKitFile, RustKitSource, RustSourceFile,
     };
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -3404,7 +3404,7 @@ fn foreign_target_kit_linked_rust_goals_revision_rebuilds_against_local_compiled
         direct: BTreeMap::from([("erlkonig_guest".into(), "libforeign_guest.rlib".into())]),
         files: vec![RustKitFile {
             file_name: "libforeign_guest.rlib".into(),
-            path: PathBuf::from("/foreign-host/libforeign_guest.rlib"),
+            source: RustKitSource::Disk(PathBuf::from("/foreign-host/libforeign_guest.rlib")),
             blake3: [0xEE; 32],
         }],
     };
@@ -4721,4 +4721,472 @@ fn capability_quorum_pile_reuse_requires_load_grant_and_reuses_once_granted() {
         0,
         "CapabilityQuorum must reuse pile artifact once ACTION_FACULTY_LOAD is granted"
     );
+}
+
+fn build_tiny_math_dep_kit(dir: &std::path::Path) -> (crate::rust_faculty::RustDepKit, std::path::PathBuf) {
+    use crate::rust_faculty::{RustDepKit, RustKitFile, RustToolchain};
+    use std::process::Command;
+
+    let tc = RustToolchain::discover_for_host().expect("host rustc");
+    std::fs::create_dir_all(dir).unwrap();
+    let dep_src = dir.join("kit_math.rs");
+    std::fs::write(&dep_src, "pub fn triple(x: u32) -> u32 { x * 3 }\n").unwrap();
+    let out = Command::new(&tc.rustc_bin)
+        .args([
+            "--edition",
+            "2021",
+            "--crate-type",
+            "rlib",
+            "--crate-name",
+            "kit_math",
+            "-C",
+            "opt-level=2",
+            "--out-dir",
+        ])
+        .arg(dir)
+        .arg(&dep_src)
+        .output()
+        .expect("run rustc for kit_math");
+    assert!(
+        out.status.success(),
+        "rustc kit_math failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rlib_path = dir.join("libkit_math.rlib");
+    let rlib_bytes = std::fs::read(&rlib_path).unwrap();
+    let rlib_hash = *blake3::hash(&rlib_bytes).as_bytes();
+    let kit = RustDepKit {
+        source_digest: *blake3::hash(b"tiny-math-kit-source-v1").as_bytes(),
+        direct: BTreeMap::from([("kit_math".to_owned(), "libkit_math.rlib".to_owned())]),
+        files: vec![RustKitFile::from_disk(
+            "libkit_math.rlib",
+            rlib_path.clone(),
+            rlib_hash,
+        )],
+    };
+    (kit, rlib_path)
+}
+
+fn tiny_math_guest_lib_rs(ver: &str) -> String {
+    RUST_PILE_GUEST_LIB_RS
+        .replace("__ERLKONIG_GUEST_VERSION__", ver)
+        .replace(
+            r#"Ok(format!("rust-hello v{VERSION}: {name}"))"#,
+            r#"Ok(format!("triple-v{VERSION}={}", kit_math::triple(7)))"#,
+        )
+}
+
+#[test]
+fn pile_stored_rust_dep_kit_compiles_via_mcp_and_rebuilds_foreign_revision_with_zero_disk_kits() {
+    use crate::rust_faculty::{
+        OwnedRustSourceBundle, RustBuildSpec, RustSourceFile, RustToolchain,
+    };
+    use triblespace::core::blob::IntoBlob;
+
+    let f = Fixture::new();
+    let tc = RustToolchain::discover_for_host().expect("host rustc");
+    let faculty_col = f.private_collection("pile-kit-faculties");
+    let sel_col = f.private_collection("pile-kit-selection");
+
+    {
+        let mut node = NodeStore::open(&f.layout.default_pile(), f.signer.clone()).unwrap();
+        let view = node.config().unwrap();
+        node.set_trusted_faculty_collection(&view, faculty_col.handle(), true)
+            .unwrap();
+        let view = node.config().unwrap();
+        node.set_trusted_faculty_collection(&view, sel_col.handle(), true)
+            .unwrap();
+        node.close().unwrap();
+    }
+
+    // 1. Build a real `.rlib` dependency kit, publish it into `faculty_col`,
+    //    and DELETE the entire on-disk kit directory before any guest compiles!
+    let kit_dir = f._dir.path().join("ephemeral-tiny-math-kit");
+    let (disk_kit, _rlib_path) = build_tiny_math_dep_kit(&kit_dir);
+    let expected_kit_digest = hex::encode(disk_kit.digest().unwrap());
+    let expected_kit_source_digest = hex::encode(disk_kit.source_digest().unwrap());
+    let kit_entity = publish_rust_dep_kit(
+        &f.storage,
+        faculty_col,
+        "tiny-math",
+        &tc.target_triple,
+        &tc.version,
+        &disk_kit,
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&kit_dir).unwrap();
+    assert!(!kit_dir.exists(), "on-disk kit dir must be deleted before build");
+
+    let ws = f.register_workspace(
+        "Pile Kit WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+
+    // Fresh runtime and dispatch with ZERO host-registered disk kits and NO disk cache!
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        faculty_col.handle(),
+        sel_col.handle(),
+    ]));
+    assert!(runtime.rust_dep_kits.read().unwrap().is_empty());
+    assert!(runtime.local_cache_dir.is_none());
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+
+    // 2. `faculty_list` surfaces the pile-stored kit without invoking rustc.
+    let list_msg = rpc_call(&mut server, 2, "faculty_list", json!({"workspace": ws_hex}));
+    let list_json: Value = serde_json::from_str(&call_text(&list_msg)).expect("list json");
+    assert_eq!(list_json["rust_kits"].as_array().unwrap().len(), 0);
+    let pile_kits = list_json["pile_rust_kits"].as_array().unwrap();
+    assert_eq!(pile_kits.len(), 1, "{list_json}");
+    assert_eq!(pile_kits[0]["entity"], json!(format!("{kit_entity:X}")));
+    assert_eq!(pile_kits[0]["name"], json!("tiny-math"));
+    assert_eq!(pile_kits[0]["digest"], json!(expected_kit_digest));
+    assert_eq!(pile_kits[0]["source_digest"], json!(expected_kit_source_digest));
+
+    // 3. `faculty_compile_publish` compiles a kit-linked Rust guest using ONLY
+    //    the pile-stored `"tiny-math"` kit (zero disk kits on host!).
+    let src_v1 = tiny_math_guest_lib_rs("1");
+    crate::faculty_mcp::reset_compile_publish_invocations();
+    let pub1_msg = rpc_call(
+        &mut server,
+        3,
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws_hex,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "kit": "tiny-math",
+            "files": [
+                {"path": "lib.rs", "source": src_v1},
+                {"path": "abi.rs", "source": RUST_PILE_GUEST_ABI_RS},
+            ],
+            "tools": [{
+                "name": "tiny_math_a",
+                "description": "Linked against pile-stored tiny-math kit",
+                "input_schema": RUST_HELLO_SCHEMA,
+                "entry_symbol": RUST_GUEST_EXPORT,
+            }],
+        }),
+    );
+    let pub1: Value = serde_json::from_str(&call_text(&pub1_msg)).expect("pub1 json");
+    assert_eq!(pub1["kit_source"], json!("pile"), "{pub1}");
+    assert_eq!(pub1["kit_digest"], json!(expected_kit_digest), "{pub1}");
+    assert_eq!(pub1["reused_artifact"], json!(false), "{pub1}");
+    assert_eq!(crate::faculty_mcp::compile_publish_invocations(), 1);
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            4,
+            "tiny_math_a",
+            json!({"workspace": ws_hex, "name": "Ada"}),
+        )),
+        "triple-v1=21"
+    );
+
+    // 4. Second publish sharing same crate + pile kit reuses the compiled `.so`
+    //    with zero second rustc invocation!
+    let pub2_msg = rpc_call(
+        &mut server,
+        5,
+        "faculty_compile_publish",
+        json!({
+            "workspace": ws_hex,
+            "language": "rust",
+            "crate_root": "lib.rs",
+            "kit": "tiny-math",
+            "files": [
+                {"path": "lib.rs", "source": src_v1},
+                {"path": "abi.rs", "source": RUST_PILE_GUEST_ABI_RS},
+            ],
+            "tools": [{
+                "name": "tiny_math_b",
+                "description": "Second tool reusing compiled artifact over pile kit",
+                "input_schema": RUST_HELLO_SCHEMA,
+                "entry_symbol": RUST_GUEST_EXPORT,
+            }],
+        }),
+    );
+    let pub2: Value = serde_json::from_str(&call_text(&pub2_msg)).expect("pub2 json");
+    assert_eq!(pub2["kit_source"], json!("pile"), "{pub2}");
+    assert_eq!(pub2["reused_artifact"], json!(true), "{pub2}");
+    assert_eq!(crate::faculty_mcp::compile_publish_invocations(), 1);
+    assert_eq!(
+        call_text(&rpc_call(
+            &mut server,
+            6,
+            "tiny_math_b",
+            json!({"workspace": ws_hex, "name": "Grace"}),
+        )),
+        "triple-v1=21"
+    );
+
+    // 5. Cross-host foreign-target revision (v2 source, never built on this host)
+    //    rebuilds on demand using ONLY the pile-stored `RustDepKit` with zero disk kits!
+    let src_v2 = tiny_math_guest_lib_rs("2");
+    let h_lib: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(src_v2.clone())
+            .get_handle()
+            .into();
+    let h_abi: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(RUST_PILE_GUEST_ABI_RS.to_owned())
+            .get_handle()
+            .into();
+    let spec_v2 = RustBuildSpec {
+        crate_root: "lib.rs",
+        files: vec![
+            RustSourceFile {
+                path: "lib.rs",
+                blob_handle: h_lib,
+            },
+            RustSourceFile {
+                path: "abi.rs",
+                blob_handle: h_abi,
+            },
+        ],
+        exports: vec![crate::faculty_artifact::FacultyExportSpec::host_bytes(
+            RUST_GUEST_EXPORT,
+        )],
+        kit: Some(&disk_kit),
+    };
+    let bundle_v2 = OwnedRustSourceBundle::from_spec(&spec_v2, Some("tiny-math")).unwrap();
+    let bundle_bytes = bundle_v2.encode();
+    let bundle_digest_hex = hex::encode(crate::lean_faculty::source_bundle_digest(&bundle_bytes));
+    let foreign_rev = publish_tool_revision_with_bundle(
+        &f.storage,
+        faculty_col,
+        "tiny_math_foreign",
+        "Foreign-target revision rebuilt against pile-stored tiny-math kit",
+        RUST_HELLO_SCHEMA,
+        &[],
+        &[],
+        &[],
+        RUST_GUEST_EXPORT,
+        Some(src_v2.as_bytes()),
+        Some(&SourceBundlePublish {
+            bundle_bytes: &bundle_bytes,
+            module_sources: &[&src_v2, RUST_PILE_GUEST_ABI_RS],
+            source_digest: &bundle_digest_hex,
+        }),
+        Some(&ArtifactPublish {
+            bytes: b"foreign-target-placeholder-bytes",
+            build_input_digest: &hex::encode([0x11u8; 32]),
+            artifact_digest: &hex::encode([0x22u8; 32]),
+            target: "riscv64gc-unknown-linux-musl",
+            toolchain: Some("rustc 0.0.0-foreign"),
+        }),
+        &[],
+    )
+    .unwrap();
+    select_workspace_tool(
+        &f.storage,
+        sel_col,
+        "tiny_math_foreign",
+        Some(foreign_rev),
+        &[],
+    )
+    .unwrap();
+
+    // Brand-new runtime (no in-memory modules, no disk cache, no host disk kits).
+    let runtime2 = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        faculty_col.handle(),
+        sel_col.handle(),
+    ]));
+    let dispatch2 = f.dispatch(Arc::clone(&runtime2) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server2 = open_session(&dispatch2);
+    let reply = rpc_call(
+        &mut server2,
+        2,
+        "tiny_math_foreign",
+        json!({"workspace": ws_hex, "name": "Ada"}),
+    );
+    assert_eq!(call_text(&reply), "triple-v2=21", "{reply}");
+    assert_eq!(runtime2.on_demand_compile_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn pile_stored_rust_dep_kit_skips_tampered_kit_and_untrusted_faculty_refuses_pile_kit() {
+    use crate::rust_faculty::{
+        OwnedRustDepKitManifest, OwnedRustSourceBundle, RustBuildSpec, RustSourceFile,
+        RustToolchain,
+    };
+    use triblespace::core::blob::IntoBlob;
+
+    let f = Fixture::new();
+    let tc = RustToolchain::discover_for_host().expect("host rustc");
+    let faculty_col = f.private_collection("untrusted-pile-kit-faculties");
+    let sel_col = f.private_collection("trusted-pile-kit-selection");
+
+    let kit_dir = f._dir.path().join("ephemeral-untrusted-math-kit");
+    let (disk_kit, _) = build_tiny_math_dep_kit(&kit_dir);
+    let manifest_bytes = OwnedRustDepKitManifest::from_dep_kit(&disk_kit)
+        .unwrap()
+        .encode();
+    let bad_src_hex = hex::encode(disk_kit.source_digest().unwrap());
+    let wrong_kit_digest_hex = hex::encode([0xCCu8; 32]);
+
+    // 1. Negative integrity control: commit a tampered kit entity with wrong `kit_digest`.
+    f.storage
+        .with_authored(|writer, _runtime| {
+            let mut frag = Fragment::default();
+            let manifest_h =
+                frag.put::<blobencodings::RawBytes, _>(Bytes::from(manifest_bytes.clone()));
+            frag += entity! { _ @
+                metadata::tag: RUST_DEP_KIT_TAG,
+                schema::kit_name: "tiny-math",
+                schema::kit_manifest_blob: manifest_h,
+                schema::source_digest: bad_src_hex.as_str(),
+                schema::kit_digest: wrong_kit_digest_hex.as_str(),
+                schema::artifact_target: tc.target_triple.as_str(),
+                schema::artifact_toolchain: tc.version.as_str(),
+            };
+            writer.commit(faculty_col, frag).unwrap();
+            writer.store().flush().unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    // Lookup must skip the tampered kit cleanly and return None.
+    let found = find_pile_rust_dep_kit(
+        &f.storage,
+        faculty_col,
+        &tc.target_triple,
+        &tc.version,
+        Some("tiny-math"),
+        None,
+    )
+    .unwrap();
+    assert!(found.is_none(), "tampered pile kit must be skipped");
+
+    // 2. Publish a valid pile kit into `faculty_col`, delete disk dir, then test
+    //    that an UNTRUSTED `faculty_col` (with only `sel_col` trusted + source_digest pinned)
+    //    REFUSES to link the pile-stored kit!
+    publish_rust_dep_kit(
+        &f.storage,
+        faculty_col,
+        "tiny-math",
+        &tc.target_triple,
+        &tc.version,
+        &disk_kit,
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&kit_dir).unwrap();
+
+    // Sanity: valid kit IS found when queried directly (tampered one skipped cleanly).
+    let found_valid = find_pile_rust_dep_kit(
+        &f.storage,
+        faculty_col,
+        &tc.target_triple,
+        &tc.version,
+        Some("tiny-math"),
+        None,
+    )
+    .unwrap();
+    assert!(found_valid.is_some(), "valid kit must be found after skipping tampered entry");
+
+    let src_v1 = tiny_math_guest_lib_rs("1");
+    let h_lib: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(src_v1.clone())
+            .get_handle()
+            .into();
+    let h_abi: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+        IntoBlob::<blobencodings::UTF8String>::to_blob(RUST_PILE_GUEST_ABI_RS.to_owned())
+            .get_handle()
+            .into();
+    let spec = RustBuildSpec {
+        crate_root: "lib.rs",
+        files: vec![
+            RustSourceFile {
+                path: "lib.rs",
+                blob_handle: h_lib,
+            },
+            RustSourceFile {
+                path: "abi.rs",
+                blob_handle: h_abi,
+            },
+        ],
+        exports: vec![crate::faculty_artifact::FacultyExportSpec::host_bytes(
+            RUST_GUEST_EXPORT,
+        )],
+        kit: Some(&disk_kit),
+    };
+    let bundle = OwnedRustSourceBundle::from_spec(&spec, Some("tiny-math")).unwrap();
+    let bundle_bytes = bundle.encode();
+    let bundle_digest_hex = hex::encode(crate::lean_faculty::source_bundle_digest(&bundle_bytes));
+    let foreign_rev = publish_tool_revision_with_bundle(
+        &f.storage,
+        faculty_col,
+        "tiny_math_untrusted",
+        "Must refuse untrusted pile kit",
+        RUST_HELLO_SCHEMA,
+        &[],
+        &[],
+        &[],
+        RUST_GUEST_EXPORT,
+        Some(src_v1.as_bytes()),
+        Some(&SourceBundlePublish {
+            bundle_bytes: &bundle_bytes,
+            module_sources: &[&src_v1, RUST_PILE_GUEST_ABI_RS],
+            source_digest: &bundle_digest_hex,
+        }),
+        Some(&ArtifactPublish {
+            bytes: b"foreign-target-placeholder-bytes",
+            build_input_digest: &hex::encode([0x33u8; 32]),
+            artifact_digest: &hex::encode([0x44u8; 32]),
+            target: "riscv64gc-unknown-linux-musl",
+            toolchain: Some("rustc 0.0.0-foreign"),
+        }),
+        &[],
+    )
+    .unwrap();
+    select_workspace_tool_pinned_with_source(
+        &f.storage,
+        sel_col,
+        "tiny_math_untrusted",
+        foreign_rev,
+        None,
+        None,
+        Some(&bundle_digest_hex),
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap();
+
+    let ws = f.register_workspace(
+        "Untrusted Pile Kit WS",
+        [
+            (FACULTY_SCOPE_ID, faculty_col.handle()),
+            (FACULTY_SELECTION_SCOPE_ID, sel_col.handle()),
+        ],
+    );
+    let ws_hex = format!("{ws:X}");
+    // ONLY `sel_col` is host-trusted; `faculty_col` is UNTRUSTED, and host has NO disk kits!
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([
+        sel_col.handle(),
+    ]));
+    let dispatch = f.dispatch(Arc::clone(&runtime) as Arc<dyn LoadedFacultyRuntime>, &[]);
+    let mut server = open_session(&dispatch);
+    let resp = rpc_call(
+        &mut server,
+        2,
+        "tiny_math_untrusted",
+        json!({"workspace": ws_hex, "name": "Ada"}),
+    );
+    assert_eq!(
+        resp["result"]["isError"],
+        json!(true),
+        "untrusted faculty pile kit must be refused: {resp}"
+    );
+    let err_text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(
+        err_text.contains("tiny-math") && err_text.contains("registered no kit"),
+        "expected clear missing-kit refusal, got: {err_text}"
+    );
+    assert_eq!(runtime.on_demand_compile_count.load(Ordering::SeqCst), 0);
 }

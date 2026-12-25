@@ -25,6 +25,7 @@ use std::fmt;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::process::Command;
 
 use ed25519_dalek::VerifyingKey;
@@ -32,7 +33,8 @@ use serde::{Deserialize, Serialize};
 use triblespace::core::blob::IntoBlob;
 use triblespace::core::capability::{CapabilityResource, QuorumOutcome};
 use triblespace::core::repo::CapabilityProofRead;
-use triblespace::prelude::blobencodings::UTF8String;
+use faculties::mcp::Bytes;
+use triblespace::prelude::blobencodings::{RawBytes, UTF8String};
 use triblespace::prelude::inlineencodings::Handle;
 use triblespace::prelude::{BlobStoreGet, Inline, View};
 
@@ -46,6 +48,7 @@ const DEP_KIT_DOMAIN: &[u8] = b"rust-faculty-dep-kit-v1\0";
 const DEP_KIT_SOURCE_DOMAIN: &[u8] = b"rust-faculty-dep-kit-source-v1\0";
 /// Magic and version of an encoded [`OwnedRustSourceBundle`].
 pub const SOURCE_BUNDLE_MAGIC: &[u8; 5] = b"ERSB\x01";
+pub const DEP_KIT_MANIFEST_MAGIC: &[u8; 5] = b"ERDK\x01";
 const LOCAL_CACHE_KEY_DOMAIN: &[u8] = b"erlkonig-rust-local-cache-v1\0";
 const RUST_KIT_MANIFEST_FILE: &str = "kit.json";
 const RUST_KIT_MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -187,16 +190,75 @@ pub struct RustSourceFile<'a> {
     pub blob_handle: Inline<Handle<UTF8String>>,
 }
 
+/// Backing storage for one [`RustKitFile`] before it is staged into `<scratch>/deps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RustKitSource {
+    /// Host filesystem path (e.g. from `cargo build` or a host-staged kit directory).
+    Disk(PathBuf),
+    /// Content-addressed bytes already read from a TribleSpace pile blob.
+    Bytes(Arc<[u8]>),
+}
+
 /// One prebuilt dependency artifact (`.rlib`, `.rmeta`, `.dylib`, or `.so`)
 /// in a pinned [`RustDepKit`], bound by its flat filename and exact BLAKE3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustKitFile {
     /// Flat filename inside the staged `<scratch>/deps` directory.
     pub file_name: String,
-    /// Host path to read bytes from when staging; never hashed into the digest.
-    pub path: PathBuf,
+    /// Where the file's bytes live; never hashed into the kit digest.
+    pub source: RustKitSource,
     /// Exact BLAKE3 digest of the file's bytes, verified before `rustc` runs.
     pub blake3: [u8; 32],
+}
+
+impl RustKitFile {
+    /// Construct a file entry backed by a host filesystem path.
+    pub fn from_disk(file_name: impl Into<String>, path: PathBuf, blake3: [u8; 32]) -> Self {
+        Self {
+            file_name: file_name.into(),
+            source: RustKitSource::Disk(path),
+            blake3,
+        }
+    }
+
+    /// Construct a file entry backed by in-memory bytes (e.g. read from a pile blob).
+    pub fn from_bytes(
+        file_name: impl Into<String>,
+        bytes: impl Into<Arc<[u8]>>,
+        blake3: [u8; 32],
+    ) -> Self {
+        Self {
+            file_name: file_name.into(),
+            source: RustKitSource::Bytes(bytes.into()),
+            blake3,
+        }
+    }
+
+    /// Host filesystem path when this entry is disk-backed.
+    pub fn disk_path(&self) -> Option<&Path> {
+        match &self.source {
+            RustKitSource::Disk(path) => Some(path.as_path()),
+            RustKitSource::Bytes(_) => None,
+        }
+    }
+
+    /// Read the file's bytes from disk or memory and verify their exact BLAKE3
+    /// digest against [`Self::blake3`].
+    pub fn read_verified_bytes(&self) -> Result<Vec<u8>, RustFacultyError> {
+        let bytes = match &self.source {
+            RustKitSource::Disk(path) => fs::read(path).map_err(|e| RustFacultyError::KitRead {
+                file_name: self.file_name.clone(),
+                detail: e.to_string(),
+            })?,
+            RustKitSource::Bytes(buf) => buf.as_ref().to_vec(),
+        };
+        if *blake3::hash(&bytes).as_bytes() != self.blake3 {
+            return Err(RustFacultyError::KitDigestMismatch {
+                file_name: self.file_name.clone(),
+            });
+        }
+        Ok(bytes)
+    }
 }
 
 /// Content-pinned dependency kit supplied to a Rust guest faculty build.
@@ -371,7 +433,7 @@ impl RustDepKit {
                         file_name.clone(),
                         RustKitFile {
                             file_name: file_name.clone(),
-                            path,
+                            source: RustKitSource::Disk(path),
                             blake3,
                         },
                     );
@@ -478,15 +540,7 @@ impl RustDepKit {
 
         let mut manifest_files = Vec::with_capacity(sorted.len());
         for kf in sorted {
-            let bytes = fs::read(&kf.path).map_err(|e| RustFacultyError::KitRead {
-                file_name: kf.file_name.clone(),
-                detail: e.to_string(),
-            })?;
-            if *blake3::hash(&bytes).as_bytes() != kf.blake3 {
-                return Err(RustFacultyError::KitDigestMismatch {
-                    file_name: kf.file_name.clone(),
-                });
-            }
+            let bytes = kf.read_verified_bytes()?;
             let dest = dir.join(&kf.file_name);
             fs::write(&dest, &bytes)?;
             manifest_files.push(RustKitManifestFile {
@@ -609,7 +663,7 @@ impl RustDepKit {
             }
             files.push(RustKitFile {
                 file_name: entry.file_name,
-                path: file_path,
+                source: RustKitSource::Disk(file_path),
                 blake3: expected_blake3,
             });
         }
@@ -867,15 +921,7 @@ pub fn sign_rust_dep_kits_dir(
                 let mut updated_files = Vec::with_capacity(existing.files.len());
                 let mut signed_dylibs = 0usize;
                 for kf in &existing.files {
-                    let bytes = fs::read(&kf.path).map_err(|e| RustFacultyError::KitRead {
-                        file_name: kf.file_name.clone(),
-                        detail: e.to_string(),
-                    })?;
-                    if *blake3::hash(&bytes).as_bytes() != kf.blake3 {
-                        return Err(RustFacultyError::KitDigestMismatch {
-                            file_name: kf.file_name.clone(),
-                        });
-                    }
+                    let bytes = kf.read_verified_bytes()?;
                     let dest = kit_out.join(&kf.file_name);
                     fs::write(&dest, &bytes)?;
 
@@ -932,7 +978,7 @@ pub fn sign_rust_dep_kits_dir(
 
                     updated_files.push(RustKitFile {
                         file_name: kf.file_name.clone(),
-                        path: dest,
+                        source: RustKitSource::Disk(dest),
                         blake3: new_blake3,
                     });
                 }
@@ -1878,6 +1924,184 @@ fn validate_kit_name(name: &str) -> Result<(), RustFacultyError> {
     Ok(())
 }
 
+/// Canonical zero-JSON binary manifest (`ERDK\x01`) for a compiled [`RustDepKit`]
+/// stored as content-addressed blobs inside a TribleSpace `faculty` collection.
+///
+/// Each `.rlib` / `.rmeta` / `.so` / `.dylib` file is referenced by its flat
+/// `file_name` and exact `RawBytes` blob handle (equal to its BLAKE3 digest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedRustDepKitManifest {
+    pub source_digest: [u8; 32],
+    pub direct: BTreeMap<String, String>,
+    pub files: Vec<(String, [u8; 32])>,
+}
+
+impl OwnedRustDepKitManifest {
+    /// Build a canonical manifest from a validated [`RustDepKit`].
+    pub fn from_dep_kit(kit: &RustDepKit) -> Result<Self, RustFacultyError> {
+        validate_dep_kit(kit)?;
+        let mut files: Vec<(String, [u8; 32])> = kit
+            .files
+            .iter()
+            .map(|kf| (kf.file_name.clone(), kf.blake3))
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(Self {
+            source_digest: kit.source_digest,
+            direct: kit.direct.clone(),
+            files,
+        })
+    }
+
+    /// Encode into canonical `ERDK\x01` bytes (zero JSON).
+    pub fn encode(&self) -> Vec<u8> {
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(DEP_KIT_MANIFEST_MAGIC);
+        out.extend_from_slice(&self.source_digest);
+        out.extend_from_slice(&(self.direct.len() as u32).to_le_bytes());
+        for (crate_name, file_name) in &self.direct {
+            push_str(&mut out, crate_name);
+            push_str(&mut out, file_name);
+        }
+        let mut sorted_files = self.files.clone();
+        sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
+        out.extend_from_slice(&(sorted_files.len() as u32).to_le_bytes());
+        for (file_name, digest) in &sorted_files {
+            push_str(&mut out, file_name);
+            out.extend_from_slice(digest);
+        }
+        out
+    }
+
+    /// Decode and structurally validate a canonical `ERDK\x01` manifest.
+    pub fn decode(bytes: &[u8]) -> Result<Self, RustFacultyError> {
+        let bad = |msg: String| RustFacultyError::InvalidSpec(msg);
+        let mut pos = 0usize;
+        let take = |pos: &mut usize, n: usize| -> Result<&[u8], RustFacultyError> {
+            let end = pos
+                .checked_add(n)
+                .filter(|end| *end <= bytes.len())
+                .ok_or_else(|| bad("truncated Rust dependency kit manifest".into()))?;
+            let slice = &bytes[*pos..end];
+            *pos = end;
+            Ok(slice)
+        };
+        let take_u32 = |pos: &mut usize| -> Result<usize, RustFacultyError> {
+            let raw = take(pos, 4)?;
+            Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize)
+        };
+        let take_str = |pos: &mut usize| -> Result<String, RustFacultyError> {
+            let len = take_u32(pos)?;
+            std::str::from_utf8(take(pos, len)?)
+                .map(str::to_owned)
+                .map_err(|_| bad("invalid UTF-8 in Rust dependency kit manifest".into()))
+        };
+        let take_digest = |pos: &mut usize| -> Result<[u8; 32], RustFacultyError> {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(take(pos, 32)?);
+            Ok(arr)
+        };
+
+        if take(&mut pos, DEP_KIT_MANIFEST_MAGIC.len())? != DEP_KIT_MANIFEST_MAGIC {
+            return Err(bad(
+                "not a Rust dependency kit manifest (magic is not ERDK\x01)".into(),
+            ));
+        }
+        let source_digest = take_digest(&mut pos)?;
+
+        let direct_count = take_u32(&mut pos)?;
+        if direct_count == 0 || direct_count > MAX_KIT_FILES {
+            return Err(bad(format!(
+                "Rust dependency kit manifest has invalid direct count {direct_count}"
+            )));
+        }
+        let mut direct = BTreeMap::new();
+        for _ in 0..direct_count {
+            let crate_name = take_str(&mut pos)?;
+            let file_name = take_str(&mut pos)?;
+            if direct.insert(crate_name.clone(), file_name).is_some() {
+                return Err(bad(format!(
+                    "duplicate direct crate {crate_name:?} in Rust dependency kit manifest"
+                )));
+            }
+        }
+
+        let file_count = take_u32(&mut pos)?;
+        if file_count == 0 || file_count > MAX_KIT_FILES {
+            return Err(bad(format!(
+                "Rust dependency kit manifest has invalid file count {file_count}"
+            )));
+        }
+        let mut files = Vec::with_capacity(file_count);
+        for _ in 0..file_count {
+            let file_name = take_str(&mut pos)?;
+            let digest = take_digest(&mut pos)?;
+            files.push((file_name, digest));
+        }
+
+        if pos != bytes.len() {
+            return Err(bad(format!(
+                "trailing {} byte(s) in Rust dependency kit manifest",
+                bytes.len() - pos
+            )));
+        }
+
+        let probe_kit = RustDepKit {
+            source_digest,
+            direct: direct.clone(),
+            files: files
+                .iter()
+                .map(|(name, digest)| RustKitFile::from_bytes(name.clone(), Vec::new(), *digest))
+                .collect(),
+        };
+        validate_dep_kit(&probe_kit)?;
+        Ok(Self {
+            source_digest,
+            direct,
+            files,
+        })
+    }
+
+    /// Materialize a verified in-memory [`RustDepKit`] by fetching every file
+    /// blob directly from `reader` and checking its BLAKE3 digest.
+    pub fn materialize_from_pile<R: BlobStoreGet>(
+        &self,
+        reader: &R,
+    ) -> Result<RustDepKit, RustFacultyError> {
+        let mut files = Vec::with_capacity(self.files.len());
+        for (file_name, digest) in &self.files {
+            let handle = Inline::<Handle<RawBytes>>::new(*digest);
+            let bytes: Bytes = BlobStoreGet::get(reader, handle).map_err(|e| {
+                RustFacultyError::KitRead {
+                    file_name: file_name.clone(),
+                    detail: format!("read pile blob {}: {e:?}", hex::encode(digest)),
+                }
+            })?;
+            if *blake3::hash(bytes.as_ref()).as_bytes() != *digest {
+                return Err(RustFacultyError::KitDigestMismatch {
+                    file_name: file_name.clone(),
+                });
+            }
+            files.push(RustKitFile::from_bytes(
+                file_name.clone(),
+                bytes.as_ref().to_vec(),
+                *digest,
+            ));
+        }
+        let kit = RustDepKit {
+            source_digest: self.source_digest,
+            direct: self.direct.clone(),
+            files,
+        };
+        validate_dep_kit(&kit)?;
+        Ok(kit)
+    }
+}
+
 /// Host-local cache key binding a Rust source bundle digest to this host's
 /// exact rustc version, target triple, codegen flags, and local compiled
 /// dependency kit digest (if any).
@@ -2393,15 +2617,7 @@ pub fn compile_verified_sources(
         let deps_dir = scratch.join("deps");
         fs::create_dir(&deps_dir)?;
         for kf in &kit.files {
-            let bytes = fs::read(&kf.path).map_err(|e| RustFacultyError::KitRead {
-                file_name: kf.file_name.clone(),
-                detail: e.to_string(),
-            })?;
-            if *blake3::hash(&bytes).as_bytes() != kf.blake3 {
-                return Err(RustFacultyError::KitDigestMismatch {
-                    file_name: kf.file_name.clone(),
-                });
-            }
+            let bytes = kf.read_verified_bytes()?;
             let dest = deps_dir.join(&kf.file_name);
             fs::write(&dest, &bytes)?;
             #[cfg(unix)]
@@ -3015,7 +3231,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
             direct: BTreeMap::from([("foo".into(), "libfoo-1.rlib".into())]),
             files: vec![RustKitFile {
                 file_name: "libfoo-1.rlib".into(),
-                path: PathBuf::from("/nonexistent/libfoo-1.rlib"),
+                source: RustKitSource::Disk(PathBuf::from("/nonexistent/libfoo-1.rlib")),
                 blake3: [7; 32],
             }],
         }
@@ -3148,7 +3364,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
     fn dep_kit_validation_rejects_bad_filenames_duplicates_and_dangling_direct() {
         let valid_file = RustKitFile {
             file_name: "libfoo-1234.rlib".into(),
-            path: PathBuf::from("/tmp/libfoo-1234.rlib"),
+            source: RustKitSource::Disk(PathBuf::from("/tmp/libfoo-1234.rlib")),
             blake3: [1; 32],
         };
         let ok = RustDepKit {
@@ -3173,7 +3389,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
                 direct: BTreeMap::from([("foo".into(), bad.into())]),
                 files: vec![RustKitFile {
                     file_name: bad.into(),
-                    path: PathBuf::from("/tmp/x"),
+                    source: RustKitSource::Disk(PathBuf::from("/tmp/x")),
                     blake3: [1; 32],
                 }],
             };
@@ -3231,12 +3447,12 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
     fn dep_kit_digest_binds_every_direct_and_file_independently_of_order() {
         let f_a = RustKitFile {
             file_name: "liba-1.rlib".into(),
-            path: PathBuf::from("/host-one/liba-1.rlib"),
+            source: RustKitSource::Disk(PathBuf::from("/host-one/liba-1.rlib")),
             blake3: [10; 32],
         };
         let f_b = RustKitFile {
             file_name: "libb-2.rlib".into(),
-            path: PathBuf::from("/host-one/libb-2.rlib"),
+            source: RustKitSource::Disk(PathBuf::from("/host-one/libb-2.rlib")),
             blake3: [20; 32],
         };
         let kit1 = RustDepKit {
@@ -3250,11 +3466,11 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
             direct: BTreeMap::from([("a".into(), "liba-1.rlib".into())]),
             files: vec![
                 RustKitFile {
-                    path: PathBuf::from("/host-two/libb-2.rlib"),
+                    source: RustKitSource::Disk(PathBuf::from("/host-two/libb-2.rlib")),
                     ..f_b.clone()
                 },
                 RustKitFile {
-                    path: PathBuf::from("/host-two/liba-1.rlib"),
+                    source: RustKitSource::Disk(PathBuf::from("/host-two/liba-1.rlib")),
                     ..f_a.clone()
                 },
             ],
@@ -3411,7 +3627,7 @@ pub extern "C" fn erlkonig_faculty_abi_version() -> u32 {
             direct: BTreeMap::from([("kit_math".into(), "libkit_math.rlib".into())]),
             files: vec![RustKitFile {
                 file_name: "libkit_math.rlib".into(),
-                path: rlib_path.clone(),
+                source: RustKitSource::Disk(rlib_path.clone()),
                 blake3: rlib_hash,
             }],
         };
@@ -3505,7 +3721,7 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
             direct: kit.direct.clone(),
             files: vec![RustKitFile {
                 file_name: "libkit_math.rlib".into(),
-                path: rlib_path,
+                source: RustKitSource::Disk(rlib_path),
                 blake3: *blake3::hash(&tampered).as_bytes(),
             }],
         };
@@ -3782,7 +3998,7 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
             direct: BTreeMap::from([("helper".to_owned(), "libhelper-abc.rlib".to_owned())]),
             files: vec![RustKitFile {
                 file_name: "libhelper-abc.rlib".to_owned(),
-                path: rlib_path,
+                source: RustKitSource::Disk(rlib_path),
                 blake3,
             }],
         };
@@ -3798,7 +4014,10 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
         let reloaded = loaded.get("sample-kit").expect("sample-kit loaded");
         assert_eq!(reloaded.source_digest, [0x42; 32]);
         assert_eq!(reloaded.digest().unwrap(), kit.digest().unwrap());
-        assert_eq!(reloaded.files[0].path, kit_dir.join("libhelper-abc.rlib"));
+        assert_eq!(
+            reloaded.files[0].disk_path(),
+            Some(kit_dir.join("libhelper-abc.rlib").as_path())
+        );
 
         // Wrong target triple is refused naming both triples.
         let wrong_target_dir = tmp.path().join("wrong-target");
@@ -3961,18 +4180,19 @@ pub extern "C" fn erlkonig_kit_scale(x: u32) -> u32 { kit_math::scale(x) }
         let mut first_dylib = None;
         for kf in &signed_kit.files {
             if kf.file_name.ends_with(".dylib") {
+                let dylib_path = kf.disk_path().expect("signed kit dylib is disk-backed");
                 if first_dylib.is_none() {
-                    first_dylib = Some(kf.path.clone());
+                    first_dylib = Some(dylib_path.to_path_buf());
                 }
                 let status = Command::new("/usr/bin/codesign")
                     .args(["--verify", "--strict"])
-                    .arg(&kf.path)
+                    .arg(dylib_path)
                     .status()
                     .unwrap();
                 assert!(
                     status.success(),
                     "codesign --verify failed for {:?}",
-                    kf.path
+                    dylib_path
                 );
             }
         }

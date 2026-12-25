@@ -880,12 +880,29 @@ pub(crate) fn call_faculty_tool(
                         })
                     })
                     .collect();
+                let pile_rust_kits_json: Vec<Value> =
+                    loaded_faculty::list_pile_rust_dep_kits(storage)?
+                        .into_iter()
+                        .map(|k| {
+                            json!({
+                                "entity": format!("{:X}", k.entity_id),
+                                "name": k.name,
+                                "target_triple": k.target_triple,
+                                "toolchain": k.toolchain_version,
+                                "digest": k.kit_digest,
+                                "source_digest": k.source_digest,
+                                "direct_crates": k.direct_crates,
+                                "file_count": k.file_count,
+                            })
+                        })
+                        .collect();
                 json!({
                     "faculty_collection": faculty_handle.map(format_handle),
                     "faculty_collection_trusted": faculty_handle.is_some_and(|h| trusted_collections.contains(&h)),
                     "selection_collection": selection_handle.map(format_handle),
                     "selection_collection_trusted": selection_handle.is_some_and(|h| trusted_collections.contains(&h)),
                     "rust_kits": rust_kits_json,
+                    "pile_rust_kits": pile_rust_kits_json,
                     "active_tools": active_json,
                     "revisions": revisions_json,
                 })
@@ -1249,28 +1266,47 @@ pub(crate) fn call_faculty_tool(
                 CompileLanguage::Rust => {
                     let crate_root = effective_crate_root.as_deref().expect("validated above");
                     let files = effective_files.as_deref().expect("validated above");
-                    let selected_kit = match effective_kit.as_deref() {
-                        Some(kit_name) => {
-                            let kit = rust_dep_kits.get(kit_name).ok_or_else(|| {
-                                anyhow!(
-                                    "unknown Rust dependency kit {kit_name:?}; check faculty_list for host-registered rust_kits"
-                                )
-                            })?;
-                            let digest = kit.digest().map_err(|e| {
-                                anyhow!("validate Rust dependency kit {kit_name:?}: {e}")
-                            })?;
-                            let source_digest = kit.source_digest().map_err(|e| {
-                                anyhow!("validate Rust dependency kit {kit_name:?}: {e}")
-                            })?;
-                            Some((
-                                kit_name,
-                                kit,
-                                hex::encode(digest),
-                                hex::encode(source_digest),
-                            ))
-                        }
-                        None => None,
-                    };
+                    let tc = RustToolchain::discover_for_host()
+                        .map_err(|e| anyhow!("discover Rust toolchain: {e}"))?;
+                    let selected_kit: Option<(&str, RustDepKit, String, String, &'static str)> =
+                        match effective_kit.as_deref() {
+                            Some(kit_name) => {
+                                let (kit, kit_source) = if let Some(host_kit) =
+                                    rust_dep_kits.get(kit_name)
+                                {
+                                    (host_kit.clone(), "host")
+                                } else if let Some((_, pile_kit)) =
+                                    loaded_faculty::find_pile_rust_dep_kit(
+                                        storage,
+                                        faculty_col,
+                                        &tc.target_triple,
+                                        &tc.version,
+                                        Some(kit_name),
+                                        None,
+                                    )?
+                                {
+                                    (pile_kit, "pile")
+                                } else {
+                                    bail!(
+                                        "unknown Rust dependency kit {kit_name:?}; check faculty_list for host-registered rust_kits or pile_rust_kits"
+                                    );
+                                };
+                                let digest = kit.digest().map_err(|e| {
+                                    anyhow!("validate Rust dependency kit {kit_name:?}: {e}")
+                                })?;
+                                let source_digest = kit.source_digest().map_err(|e| {
+                                    anyhow!("validate Rust dependency kit {kit_name:?}: {e}")
+                                })?;
+                                Some((
+                                    kit_name,
+                                    kit,
+                                    hex::encode(digest),
+                                    hex::encode(source_digest),
+                                    kit_source,
+                                ))
+                            }
+                            None => None,
+                        };
 
                     let mut resolved_files: Vec<(String, String)> = Vec::with_capacity(files.len());
                     for f in files {
@@ -1279,8 +1315,6 @@ pub(crate) fn call_faculty_tool(
                         resolved_files.push((f.path.clone(), source_text));
                     }
 
-                    let tc = RustToolchain::discover_for_host()
-                        .map_err(|e| anyhow!("discover Rust toolchain: {e}"))?;
                     let mut file_specs = Vec::with_capacity(resolved_files.len());
                     let mut file_sources = Vec::with_capacity(resolved_files.len());
                     for (path, source_text) in &resolved_files {
@@ -1303,7 +1337,7 @@ pub(crate) fn call_faculty_tool(
                         crate_root,
                         files: file_specs,
                         exports,
-                        kit: selected_kit.as_ref().map(|(_, kit, _, _)| *kit),
+                        kit: selected_kit.as_ref().map(|(_, kit, _, _, _)| kit),
                     };
                     let build_inputs =
                         rust_faculty::build_input_resource(&tc.version, &tc.target_triple, &spec)
@@ -1338,7 +1372,7 @@ pub(crate) fn call_faculty_tool(
                     let artifact_hex = hex::encode(compiled.artifact_resource.as_bytes());
                     let bundle_bytes = OwnedRustSourceBundle::from_spec(
                         &spec,
-                        selected_kit.as_ref().map(|(name, _, _, _)| *name),
+                        selected_kit.as_ref().map(|(name, _, _, _, _)| *name),
                     )
                     .map_err(|e| anyhow!("encode Rust source bundle: {e}"))?
                     .encode();
@@ -1416,11 +1450,12 @@ pub(crate) fn call_faculty_tool(
                         "target_triple": tc.target_triple,
                         "source_digest": source_digest_hex,
                         "file_count": resolved_files.len(),
-                        "kit": selected_kit.as_ref().map(|(name, _, _, _)| *name),
-                        "kit_digest": selected_kit.as_ref().map(|(_, _, digest, _)| digest.as_str()),
+                        "kit": selected_kit.as_ref().map(|(name, _, _, _, _)| *name),
+                        "kit_source": selected_kit.as_ref().map(|(_, _, _, _, src)| *src),
+                        "kit_digest": selected_kit.as_ref().map(|(_, _, digest, _, _)| digest.as_str()),
                         "kit_source_digest": selected_kit
                             .as_ref()
-                            .map(|(_, _, _, source_digest)| source_digest.as_str()),
+                            .map(|(_, _, _, source_digest, _)| source_digest.as_str()),
                         "build_input_digest": build_input_hex,
                         "artifact_digest": artifact_hex,
                         "artifact_bytes": compiled.bytes.len(),
