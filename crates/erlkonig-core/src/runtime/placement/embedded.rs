@@ -118,12 +118,18 @@ impl Stops {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LifeEnd {
+    Stopped,
+    ContextFull { run: Id },
+}
+
 struct Worker {
     zooid: Id,
     name: String,
     declaration: Id,
     stop: ResidentStop,
-    join: Option<JoinHandle<Result<()>>>,
+    join: Option<JoinHandle<Result<LifeEnd>>>,
 }
 
 /// Only reads made before attempting to publish a run can defer its opening.
@@ -167,7 +173,7 @@ impl Residents {
             .any(|worker| worker.join.as_ref().is_some_and(JoinHandle::is_finished))
     }
 
-    pub fn reconcile(&mut self, placed: &Placed) -> Result<()> {
+    pub fn reconcile(&mut self, placed: &Placed, spawn: &Spawn, host: HostKey) -> Result<()> {
         let mut failures = Vec::new();
         self.workers.retain_mut(|worker| {
             let current = placed
@@ -177,15 +183,40 @@ impl Residents {
                 worker.stop.cancel();
             }
             if worker.join.as_ref().is_some_and(JoinHandle::is_finished) {
-                if let Err(error) = join_worker(worker) {
-                    failures.push(format!("{error:#}"));
-                    // Report the gap, then let the next placement observation
-                    // reconsider the declaration and its current Archive tail.
-                    // A finished life still occupies its declaration.
-                    if error.is::<Opening>()
-                        && error.is::<faculties::storage::IncompleteAttachedRead>()
-                    {
-                        return false;
+                match join_worker(worker) {
+                    Ok(LifeEnd::Stopped) => {}
+                    Ok(LifeEnd::ContextFull { run }) => {
+                        if current {
+                            match spawn.show(&worker.name).and_then(|view| {
+                                faculties::spawn::operations::next_context_due(&view, run, host)
+                                    .map(|_| ())
+                                    .map_err(|why| anyhow::anyhow!(why))
+                            }) {
+                                Ok(()) => {
+                                    // Evict the finished context so this placement pass
+                                    // immediately launches a fresh continuation from the
+                                    // updated Archive tail via `resume_with_fit`.
+                                    return false;
+                                }
+                                Err(error) => {
+                                    failures.push(format!(
+                                        "{}: context-limit rollover stopped: {error:#}",
+                                        worker.name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        failures.push(format!("{error:#}"));
+                        // Report the gap, then let the next placement observation
+                        // reconsider the declaration and its current Archive tail.
+                        // A finished life still occupies its declaration.
+                        if error.is::<Opening>()
+                            && error.is::<faculties::storage::IncompleteAttachedRead>()
+                        {
+                            return false;
+                        }
                     }
                 }
             }
@@ -311,9 +342,9 @@ impl Residents {
         Ok(())
     }
 }
-fn join_worker(worker: &mut Worker) -> Result<()> {
+fn join_worker(worker: &mut Worker) -> Result<LifeEnd> {
     let Some(join) = worker.join.take() else {
-        return Ok(());
+        return Ok(LifeEnd::Stopped);
     };
     match join
         .join()
@@ -328,7 +359,7 @@ fn join_worker(worker: &mut Worker) -> Result<()> {
                     &triblespace::core::repo::async_store::AcquiringReadInterrupted::Cancelled,
                 ) =>
         {
-            Ok(())
+            Ok(LifeEnd::Stopped)
         }
         result => result,
     }
@@ -460,7 +491,7 @@ fn live(
     stop: &ResidentStop,
     host: HostKey,
     launcher: &dyn Launcher,
-) -> Result<()> {
+) -> Result<LifeEnd> {
     let storage = spawn.storage();
     let workspace = storage
         .selected_workspace()
@@ -549,7 +580,8 @@ fn live(
         model.folds(),
         model.tool_presentation(),
     )
-    .context(Opening)?;
+    .context(Opening)?
+    .with_stop_on_context_exhaustion(true);
     if let Some(url) = model.soma_url() {
         prepared = prepared.with_soma(Some(url)).context(Opening)?;
     }
@@ -600,8 +632,15 @@ fn live(
             (person, true)
         }
     };
+    let previous_context = view
+        .runs
+        .last()
+        .filter(|run| {
+            run.ended() && run.context_full && run.realises.contains(&placement.declaration)
+        })
+        .map(|run| run.id);
     let mut started = None;
-    let result = drive::resident::caught("resident opening and life", || {
+    let result: Result<LifeEnd> = drive::resident::caught("resident opening and life", || {
         stop.reads().check()?;
         let mut startup =
             drive::telemetry::SessionStartup::workspace(&prepared.config().pile, storage)?;
@@ -615,22 +654,30 @@ fn live(
                 person,
                 &label,
                 shell.session(),
+                previous_context,
                 &mut started,
             )?;
+            let run = started.context("missing run after start")?;
             binding
-                .set((person, started.context("missing run after start")?))
+                .set((person, run))
                 .map_err(|_| anyhow::anyhow!("duplicate run binding"))?;
-            shell.run_each(Extent::Live, stop.flag(), |_| {})
+            shell.run_each(Extent::Live, stop.flag(), |_| {})?;
+            Ok(if shell.context_exhausted() {
+                LifeEnd::ContextFull { run }
+            } else {
+                LifeEnd::Stopped
+            })
         })
     });
     let settled = (|| -> Result<()> {
         if let Some(run) = started {
+            let context_full = matches!(result, Ok(LifeEnd::ContextFull { .. }));
             let exit = Exit {
                 code: Some(u64::from(result.is_err())),
                 signal: None,
                 result: Some(if result.is_ok() { "success" } else { "failure" }.into()),
             };
-            let end = settlement_fragment(
+            let mut end = settlement_fragment(
                 run,
                 faculties::clock::point_now()?,
                 &exit,
@@ -639,6 +686,11 @@ fn live(
                 &Reported::default(),
             )
             .0;
+            if context_full {
+                end += entity! { ExclusiveId::force_ref(&run) @
+                    metadata::tag: schema::TAG_CONTEXT_FULL_RUN,
+                };
+            }
             publish(storage, end, || {})?;
         }
         Ok(())
@@ -662,7 +714,7 @@ fn live(
         (result, Ok(()), Ok(())) => result,
         (result, settled, retired) => anyhow::bail!(
             "{}",
-            [result, settled, retired]
+            [result.map(|_| ()), settled, retired]
                 .into_iter()
                 .filter_map(Result::err)
                 .map(|e| format!("{e:#}"))
@@ -678,6 +730,7 @@ fn record_start(
     person: Id,
     label: &str,
     session: Id,
+    previous_context: Option<Id>,
     started: &mut Option<Id>,
 ) -> Result<()> {
     let core = entity! { _ @ metadata::tag: schema::KIND_RUN, schema::spawn::of: placement.zooid,
@@ -688,7 +741,9 @@ fn record_start(
     let model = fragment.put::<blobencodings::UTF8String, _>(label.to_owned());
     fragment += entity! { ExclusiveId::force_ref(&run) @ schema::spawn::persona: person,
     drive::schema::session::in_session: session,
-    schema::spawn::provider: provider, schema::spawn::model: model, schema::spawn::resumes?: placement.tip };
+    schema::spawn::provider: provider, schema::spawn::model: model,
+    schema::spawn::resumes?: placement.tip,
+    schema::spawn::previous_life?: previous_context };
     fragment += realises_fragment(run, placement.declaration);
     if let Some(occurrence) = placement.pending {
         fragment += started_fragment(run, occurrence);

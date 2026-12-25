@@ -1148,7 +1148,7 @@ fn observe(
     });
     let (placed, sampled_placed, host_id, mut watch_deps) = placed?;
     #[cfg(feature = "embedded-drive")]
-    residents.reconcile(&placed)?;
+    residents.reconcile(&placed, spawn, host)?;
     if placed.here().next().is_some() {
         let authority = require_placement_write_observed(spawn);
         #[cfg(unix)]

@@ -30,6 +30,9 @@ struct Measurements {
     visual_maintainer_starts: AtomicUsize,
     accepts_image: bool,
     sensed: Mutex<Vec<(String, String, Vec<u8>, Option<drive::world::CaptureTiming>)>>,
+    exhaust_on_first_result: std::sync::atomic::AtomicBool,
+    always_exhaust: std::sync::atomic::AtomicBool,
+    resumed_results: Mutex<Vec<(usize, Id, Vec<String>)>>,
 }
 #[derive(Clone)]
 struct Model(
@@ -222,6 +225,22 @@ impl Mind for Script {
                     _ => None,
                 })
                 .collect();
+            let result_cmds = image
+                .history
+                .iter()
+                .filter_map(|item| match item {
+                    ContextItem::Input(drive::mind::ContextInput::CommandResult {
+                        command, ..
+                    }) => Some(command.name().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            self.model
+                .0
+                .resumed_results
+                .lock()
+                .unwrap()
+                .push((self.index, tail, result_cmds));
             self.model
                 .0
                 .resumed
@@ -232,6 +251,31 @@ impl Mind for Script {
         self.epoch = next;
         self.position = image.monologue_end;
         Ok(())
+    }
+    fn admit_observation(
+        &mut self,
+        events: &[drive::world::Event],
+    ) -> Result<drive::mind::ObservationAdmission> {
+        let has_model_result = events.iter().any(|ev| {
+            matches!(
+                &ev.payload,
+                drive::world::Payload::Result {
+                    decision_id: Some(_),
+                    ..
+                }
+            )
+        });
+        if has_model_result
+            && (self.model.0.always_exhaust.load(Ordering::Acquire)
+                || self
+                    .model
+                    .0
+                    .exhaust_on_first_result
+                    .swap(false, Ordering::AcqRel))
+        {
+            return Ok(drive::mind::ObservationAdmission::ReplaceContext);
+        }
+        Ok(drive::mind::ObservationAdmission::Ready)
     }
     fn take_exhaust(&mut self) -> Fragment {
         entity! { metadata::name: NAMES[self.index] }
@@ -1409,5 +1453,105 @@ fn embedded_resident_receives_live_soma_camera_frame_without_archiving_bytes() -
             .any(|w| w == b"EPHEMERAL_SOMA_EMBEDDED_FRAME_42"),
         "raw Soma camera frame bytes must never be archived into the pile"
     );
+    Ok(())
+}
+
+
+#[test]
+fn embedded_resident_rolls_over_cleanly_on_context_full_preserving_model_tool_result() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let model = Model::new(1);
+    model.0.exhaust_on_first_result.store(true, Ordering::Release);
+    let (fixture, spawn) = declared(&temp, &model, &[NAMES[0]])?;
+    model.0.permits[0].store(2, Ordering::Release);
+
+    let mut runtime = fixture.start()?;
+
+    // Run 1 emits `tool_schema`, hits `ReplaceContext` on its result without any
+    // `memory_create` receipt, commits `(call, result)` into Archive, settles with
+    // `exit_code == [0]` + `TAG_CONTEXT_FULL_RUN`, and placement automatically
+    // launches Run 2 carrying `previous_context == [run1]` and the resumed result.
+    wait(&runtime, || {
+        model.0.queries[0].load(Ordering::Acquire) >= 2
+            && !model.0.resumed_results.lock().unwrap().is_empty()
+    });
+    let view = spawn.show(NAMES[0])?;
+    assert_eq!(view.runs.len(), 2, "expected exact two-run rollover chain: {view:?}");
+    let run1 = &view.runs[0];
+    let run2 = &view.runs[1];
+    assert!(run1.ended(), "run 1 must have settled cleanly");
+    assert_eq!(run1.exit_code, [0], "context-full rollover must exit 0");
+    assert!(run1.context_full, "run 1 must carry TAG_CONTEXT_FULL_RUN");
+    assert_eq!(
+        run2.previous_context,
+        vec![run1.id],
+        "run 2 must link run 1 as its previous_context"
+    );
+    assert!(
+        !run2.resumes.is_empty(),
+        "run 2 must resume from run 1's archived tail"
+    );
+    let resumed_results = model.0.resumed_results.lock().unwrap().clone();
+    assert!(
+        resumed_results
+            .iter()
+            .any(|(idx, _, cmds)| *idx == 0 && cmds.iter().any(|c| c.contains("tool_schema"))),
+        "run 2 must receive run 1's committed model tool result without loss, got {resumed_results:?}"
+    );
+    assert_eq!(
+        model.0.binds.load(Ordering::Acquire),
+        1,
+        "shared bound model must stay loaded across context rollover"
+    );
+
+    runtime.begin_shutdown();
+    runtime.finish()?;
+    Ok(())
+}
+
+#[test]
+fn embedded_resident_rapid_context_full_loop_stops_at_spawn_guard() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let model = Model::new(1);
+    model.0.always_exhaust.store(true, Ordering::Release);
+    let (fixture, spawn) = declared(&temp, &model, &[NAMES[0]])?;
+    model.0.permits[0].store(10, Ordering::Release);
+
+    let mut runtime = fixture.start()?;
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let problem = loop {
+        let status = runtime.status();
+        assert!(!status.zooid_placement_provision_lost, "{status:?}");
+        if let Some(problem) = &status.zooid_placement_problem {
+            if problem.contains("context-limit rollover stopped") {
+                break problem.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "rapid-loop guard deadline: {status:?}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        problem.contains("ended within"),
+        "expected Spawn rapid-context guard reason, got: {problem}"
+    );
+    let view = spawn.show(NAMES[0])?;
+    assert_eq!(
+        view.runs.len(),
+        3,
+        "rapid context-full loop must stop at QUICK_CONTEXTS (3), got {} runs",
+        view.runs.len()
+    );
+    assert!(view.runs.iter().all(|r| r.ended() && r.exit_code == [0] && r.context_full));
+    assert_eq!(view.runs[1].previous_context, vec![view.runs[0].id]);
+    assert_eq!(view.runs[2].previous_context, vec![view.runs[1].id]);
+    assert_eq!(
+        model.0.queries[0].load(Ordering::Acquire),
+        3,
+        "each of the 3 rapid context-full runs must complete exactly 1 turn before the guard stops run 4"
+    );
+
+    runtime.begin_shutdown();
+    runtime.finish()?;
     Ok(())
 }
