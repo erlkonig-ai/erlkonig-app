@@ -51,9 +51,12 @@ const REJECTED_UPDATES_FILE: &str = "rejected-updates.toml";
 const DEFERRED_UPDATES_FILE: &str = "deferred-updates.toml";
 const LAST_UPDATE_FILE: &str = "last-update.toml";
 const STAGED_SUBDIR: &str = "staged";
+const STAGING_TMP_SUBDIR: &str = "staging-tmp";
 const STAGED_MANIFEST_FILE: &str = "manifest.toml";
 const STAGED_CANDIDATE_NAME: &str = "candidate";
 const TRUSTED_KEYS_FILE: &str = "trusted-keys.txt";
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 const EXCHANGE_DIR: &str = "exchange";
 const EXCHANGE_SLOT_NAME: &str = "previous";
 
@@ -528,8 +531,10 @@ pub fn sign_artifact(
 /// Verify an update candidate against trusted signing keys, target triple,
 /// canonical BLAKE3 artifact tree, executable entrypoint, rollback-schema boundary,
 /// and rejected-update history — strictly read-only, before draining any owner.
-pub fn verify_candidate(
-    candidate: &Path,
+/// Verify a manifest's format, trusted publisher signature, target triple,
+/// rollback schema, and rejected-update history before touching or downloading
+/// any artifact bytes.
+pub fn verify_manifest_pre_download(
     manifest: &UpdateManifest,
     trusted_keys: &[PublicKey],
     expected_target: &str,
@@ -537,7 +542,7 @@ pub fn verify_candidate(
     allow_irreversible: bool,
     rejected_store: Option<&RejectedUpdatesStore>,
     retry_rejected: bool,
-) -> Result<VerifiedCandidate> {
+) -> Result<()> {
     if manifest.manifest_version != MANIFEST_FORMAT_VERSION {
         bail!(
             "unsupported update manifest version {} (expected {})",
@@ -574,6 +579,43 @@ pub fn verify_candidate(
             current_rollback_schema
         );
     }
+    if !retry_rejected
+        && let Some(store) = rejected_store
+        && let Some(prev) = store
+            .rejected
+            .iter()
+            .find(|r| r.artifact_blake3.eq_ignore_ascii_case(&manifest.artifact_blake3))
+    {
+        bail!(
+            "refusing previously failed update {} ({}): {} (recorded {}; pass --retry-rejected to override)",
+            prev.version,
+            &prev.artifact_blake3[..12.min(prev.artifact_blake3.len())],
+            prev.reason,
+            prev.recorded_at_tai
+        );
+    }
+    Ok(())
+}
+
+pub fn verify_candidate(
+    candidate: &Path,
+    manifest: &UpdateManifest,
+    trusted_keys: &[PublicKey],
+    expected_target: &str,
+    current_rollback_schema: u32,
+    allow_irreversible: bool,
+    rejected_store: Option<&RejectedUpdatesStore>,
+    retry_rejected: bool,
+) -> Result<VerifiedCandidate> {
+    verify_manifest_pre_download(
+        manifest,
+        trusted_keys,
+        expected_target,
+        current_rollback_schema,
+        allow_irreversible,
+        rejected_store,
+        retry_rejected,
+    )?;
     let actual_blake3 = hex::encode(hash_artifact_tree(candidate)?);
     if actual_blake3 != manifest.artifact_blake3.to_ascii_lowercase() {
         bail!(
@@ -590,23 +632,6 @@ pub fn verify_candidate(
             "refusing update: candidate entrypoint {} is not executable",
             entry_path.display()
         );
-    }
-    if !retry_rejected {
-        if let Some(store) = rejected_store {
-            if let Some(prev) = store
-                .rejected
-                .iter()
-                .find(|r| r.artifact_blake3 == actual_blake3)
-            {
-                bail!(
-                    "refusing previously failed update {} ({}): {} (recorded {}; pass --retry-rejected to override)",
-                    prev.version,
-                    &prev.artifact_blake3[..12],
-                    prev.reason,
-                    prev.recorded_at_tai
-                );
-            }
-        }
     }
     Ok(VerifiedCandidate {
         version: manifest.version.clone(),
@@ -1057,6 +1082,295 @@ pub fn build_recover_args(state_dir: &Path, data_dir: &Path, mcp_url: &str) -> V
         mcp_url.to_owned(),
         "--".to_owned(),
     ]
+}
+
+/// Atomically publish a complete verified staging directory into `<state_dir>/staged`,
+/// leaving zero half-written window where `manifest.toml` and `candidate` can disagree.
+fn publish_staged_dir(staging_tmp: &Path, final_staged: &Path) -> Result<()> {
+    if final_staged.exists() {
+        atomic_exchange(staging_tmp, final_staged)?;
+        let _ = fs::remove_dir_all(staging_tmp);
+    } else {
+        fs::rename(staging_tmp, final_staged).with_context(|| {
+            format!(
+                "rename {} -> {}",
+                staging_tmp.display(),
+                final_staged.display()
+            )
+        })?;
+        sync_parent_dir(final_staged);
+    }
+    Ok(())
+}
+
+/// Verify and atomically stage a local signed update artifact (single executable or
+/// directory bundle such as `.app`) into `<state_dir>/staged/{manifest.toml, candidate}`.
+pub fn stage_local_candidate(
+    state_dir: &Path,
+    candidate_src: &Path,
+    manifest: &UpdateManifest,
+    trusted_keys: &[PublicKey],
+    expected_target: &str,
+    current_rollback_schema: u32,
+    allow_irreversible: bool,
+    retry_rejected: bool,
+) -> Result<VerifiedCandidate> {
+    paths::ensure_private_dir(state_dir)
+        .with_context(|| format!("ensure private state_dir {}", state_dir.display()))?;
+    let rejected = load_rejected_store(state_dir)?;
+    let _pre = verify_candidate(
+        candidate_src,
+        manifest,
+        trusted_keys,
+        expected_target,
+        current_rollback_schema,
+        allow_irreversible,
+        Some(&rejected),
+        retry_rejected,
+    )?;
+
+    let tmp_dir = state_dir.join(STAGING_TMP_SUBDIR);
+    if tmp_dir.exists() {
+        fs::remove_dir_all(&tmp_dir)
+            .with_context(|| format!("clean stale staging dir {}", tmp_dir.display()))?;
+    }
+    paths::ensure_private_dir(&tmp_dir)
+        .with_context(|| format!("create private staging dir {}", tmp_dir.display()))?;
+
+    let staged_result = (|| -> Result<VerifiedCandidate> {
+        let tmp_candidate = tmp_dir.join(STAGED_CANDIDATE_NAME);
+        copy_artifact_tree(candidate_src, &tmp_candidate)?;
+        let verified = verify_candidate(
+            &tmp_candidate,
+            manifest,
+            trusted_keys,
+            expected_target,
+            current_rollback_schema,
+            allow_irreversible,
+            Some(&rejected),
+            retry_rejected,
+        )?;
+        let tmp_manifest = tmp_dir.join(STAGED_MANIFEST_FILE);
+        write_atomic_toml(&tmp_manifest, manifest)?;
+        publish_staged_dir(&tmp_dir, &staged_dir(state_dir))?;
+        Ok(verified)
+    })();
+
+    if staged_result.is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    staged_result
+}
+
+/// Options for bounded, signature-first HTTPS download and atomic staging of a release.
+#[derive(Clone, Debug)]
+pub struct FetchStageOptions {
+    pub state_dir: PathBuf,
+    pub manifest_url: String,
+    pub artifact_url: String,
+    pub trusted_keys: Vec<PublicKey>,
+    pub expected_target: String,
+    pub current_rollback_schema: u32,
+    pub current_blake3: Option<String>,
+    pub allow_irreversible: bool,
+    pub retry_rejected: bool,
+    pub max_artifact_bytes: u64,
+    pub connect_timeout: Duration,
+    pub transfer_timeout: Duration,
+    /// Only for tests against a local loopback server; non-loopback HTTP is always refused.
+    pub allow_loopback_http: bool,
+}
+
+fn validate_fetch_url(url: &str, allow_loopback_http: bool) -> Result<()> {
+    if url.starts_with("https://") {
+        return Ok(());
+    }
+    if allow_loopback_http
+        && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:"))
+    {
+        return Ok(());
+    }
+    bail!("refusing non-HTTPS update URL `{url}`");
+}
+
+/// Download a signed manifest (bounded to `MAX_MANIFEST_BYTES`), verify its publisher
+/// signature, target triple, rollback schema, and rejected-update history *before*
+/// fetching the artifact, stream the artifact directly to disk under `max_artifact_bytes`,
+/// verify its exact canonical BLAKE3 digest, and atomically publish `<state_dir>/staged/`.
+pub fn fetch_and_stage_candidate(opts: &FetchStageOptions) -> Result<VerifiedCandidate> {
+    validate_fetch_url(&opts.manifest_url, opts.allow_loopback_http)?;
+    validate_fetch_url(&opts.artifact_url, opts.allow_loopback_http)?;
+    paths::ensure_private_dir(&opts.state_dir)
+        .with_context(|| format!("ensure private state_dir {}", opts.state_dir.display()))?;
+    let rejected = load_rejected_store(&opts.state_dir)?;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("create tokio runtime for update fetch")?;
+
+    let client = reqwest::Client::builder()
+        .https_only(!opts.allow_loopback_http)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(opts.connect_timeout)
+        .timeout(opts.transfer_timeout)
+        .build()
+        .context("build HTTP client for update fetch")?;
+
+    // Step 1: fetch and strictly bound manifest BEFORE touching artifact_url.
+    let manifest_bytes: Vec<u8> = runtime.block_on(async {
+        let mut resp = client
+            .get(&opts.manifest_url)
+            .send()
+            .await
+            .with_context(|| format!("fetch manifest {}", opts.manifest_url))?;
+        if resp.status() != reqwest::StatusCode::OK {
+            bail!(
+                "manifest fetch {} returned HTTP {}",
+                opts.manifest_url,
+                resp.status()
+            );
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_MANIFEST_BYTES as u64)
+        {
+            bail!(
+                "manifest {} exceeds maximum allowed size of {} bytes",
+                opts.manifest_url,
+                MAX_MANIFEST_BYTES
+            );
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.context("read manifest chunk")? {
+            if buf
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|n| n > MAX_MANIFEST_BYTES)
+            {
+                bail!(
+                    "manifest {} exceeded maximum allowed size of {} bytes",
+                    opts.manifest_url,
+                    MAX_MANIFEST_BYTES
+                );
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    })?;
+
+    let manifest_text =
+        String::from_utf8(manifest_bytes).context("manifest body is not valid UTF-8")?;
+    let manifest = UpdateManifest::parse_toml(&manifest_text)?;
+
+    // Verify signature, target, schema, and rejected history BEFORE requesting artifact_url.
+    verify_manifest_pre_download(
+        &manifest,
+        &opts.trusted_keys,
+        &opts.expected_target,
+        opts.current_rollback_schema,
+        opts.allow_irreversible,
+        Some(&rejected),
+        opts.retry_rejected,
+    )?;
+    if let Some(current) = &opts.current_blake3
+        && current.eq_ignore_ascii_case(&manifest.artifact_blake3)
+    {
+        bail!(
+            "candidate {} ({}) matches the currently installed digest; skipping download",
+            manifest.version,
+            &manifest.artifact_blake3[..12.min(manifest.artifact_blake3.len())]
+        );
+    }
+    if !manifest.entrypoint.is_empty() {
+        bail!(
+            "direct single-file HTTP fetch requires empty manifest entrypoint (got `{}`); stage directory bundles with `erlkonig update stage`",
+            manifest.entrypoint
+        );
+    }
+
+    // Step 2: stream artifact directly to a private temporary file under max_artifact_bytes.
+    let tmp_dir = opts.state_dir.join(STAGING_TMP_SUBDIR);
+    if tmp_dir.exists() {
+        fs::remove_dir_all(&tmp_dir)
+            .with_context(|| format!("clean stale staging dir {}", tmp_dir.display()))?;
+    }
+    paths::ensure_private_dir(&tmp_dir)
+        .with_context(|| format!("create private staging dir {}", tmp_dir.display()))?;
+
+    let staged_result = (|| -> Result<VerifiedCandidate> {
+        let tmp_candidate = tmp_dir.join(STAGED_CANDIDATE_NAME);
+        runtime.block_on(async {
+            let mut resp = client
+                .get(&opts.artifact_url)
+                .send()
+                .await
+                .with_context(|| format!("fetch artifact {}", opts.artifact_url))?;
+            if resp.status() != reqwest::StatusCode::OK {
+                bail!(
+                    "artifact fetch {} returned HTTP {}",
+                    opts.artifact_url,
+                    resp.status()
+                );
+            }
+            if resp
+                .content_length()
+                .is_some_and(|n| n > opts.max_artifact_bytes)
+            {
+                bail!(
+                    "artifact {} exceeds maximum allowed size of {} bytes",
+                    opts.artifact_url,
+                    opts.max_artifact_bytes
+                );
+            }
+            let mut file = fs::File::create(&tmp_candidate)
+                .with_context(|| format!("create {}", tmp_candidate.display()))?;
+            let mut written: u64 = 0;
+            while let Some(chunk) = resp.chunk().await.context("read artifact chunk")? {
+                written = written
+                    .checked_add(chunk.len() as u64)
+                    .filter(|&n| n <= opts.max_artifact_bytes)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "artifact {} exceeded maximum allowed size of {} bytes",
+                            opts.artifact_url,
+                            opts.max_artifact_bytes
+                        )
+                    })?;
+                use std::io::Write;
+                file.write_all(&chunk)
+                    .with_context(|| format!("write {}", tmp_candidate.display()))?;
+            }
+            file.sync_all()
+                .with_context(|| format!("fsync {}", tmp_candidate.display()))?;
+            Ok::<(), anyhow::Error>(())
+        })?;
+        fs::set_permissions(&tmp_candidate, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("chmod 0755 {}", tmp_candidate.display()))?;
+
+        // Step 3: full cryptographic + canonical BLAKE3 + entrypoint check BEFORE publishing staged/.
+        let verified = verify_candidate(
+            &tmp_candidate,
+            &manifest,
+            &opts.trusted_keys,
+            &opts.expected_target,
+            opts.current_rollback_schema,
+            opts.allow_irreversible,
+            Some(&rejected),
+            opts.retry_rejected,
+        )?;
+        let tmp_manifest = tmp_dir.join(STAGED_MANIFEST_FILE);
+        write_atomic_toml(&tmp_manifest, &manifest)?;
+        publish_staged_dir(&tmp_dir, &staged_dir(&opts.state_dir))?;
+        Ok(verified)
+    })();
+
+    runtime.shutdown_background();
+    if staged_result.is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+    staged_result
 }
 
 fn now_tai_string() -> String {
@@ -1705,6 +2019,11 @@ Commands:
   recover  --state-dir DIR --data-dir PATH --url URL [--pid-file PATH]
            -- <launch-args...>
   defer    --state-dir DIR (--blake3 HEX --version VER | --clear [--blake3 HEX])
+  stage    --state-dir DIR --artifact PATH --manifest MANIFEST.toml --trust-key HEX...
+           [--target TRIPLE] [--schema N] [--allow-irreversible] [--retry-rejected]
+  fetch    --state-dir DIR --manifest-url HTTPS_URL --artifact-url HTTPS_URL --trust-key HEX...
+           [--target TRIPLE] [--schema N] [--max-bytes N]
+           [--allow-irreversible] [--retry-rejected]
 ";
 
 /// CLI entrypoint shared by `erlkonig-cli`, `erlkonig-linux`, and `erlkonig-mac`.
@@ -1730,6 +2049,8 @@ where
         "apply" => cli_apply(&rest),
         "recover" => cli_recover(&rest),
         "defer" => cli_defer(&rest),
+        "stage" => cli_stage(&rest),
+        "fetch" => cli_fetch(&rest),
         other => bail!("unknown update command `{other}`; run `erlkonig update --help`"),
     }
 }
@@ -1947,6 +2268,126 @@ fn cli_defer(args: &[OsString]) -> Result<()> {
     let version = version.context("--version is required unless --clear is set")?;
     defer_candidate(&state_dir, &blake3, &version)?;
     println!("deferred: version={version} blake3={}", &blake3[..12.min(blake3.len())]);
+    Ok(())
+}
+
+fn cli_stage(args: &[OsString]) -> Result<()> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut artifact: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut trusted_keys = Vec::new();
+    let mut target = HOST_TARGET.to_owned();
+    let mut schema = CURRENT_ROLLBACK_SCHEMA;
+    let mut allow_irreversible = false;
+    let mut retry_rejected = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_string_lossy().as_ref() {
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_val(args, &mut i, "--state-dir")?))
+            }
+            "--artifact" => artifact = Some(PathBuf::from(next_val(args, &mut i, "--artifact")?)),
+            "--manifest" => {
+                manifest_path = Some(PathBuf::from(next_val(args, &mut i, "--manifest")?))
+            }
+            "--trust-key" => {
+                trusted_keys.push(parse_public_key_hex(&next_str(
+                    args,
+                    &mut i,
+                    "--trust-key",
+                )?)?)
+            }
+            "--target" => target = next_str(args, &mut i, "--target")?,
+            "--schema" => schema = next_str(args, &mut i, "--schema")?.parse()?,
+            "--allow-irreversible" => allow_irreversible = true,
+            "--retry-rejected" => retry_rejected = true,
+            other => bail!("unknown flag `{other}` for `erlkonig update stage`"),
+        }
+        i += 1;
+    }
+
+    let state_dir = state_dir.context("--state-dir is required")?;
+    let artifact = artifact.context("--artifact is required")?;
+    let manifest_path = manifest_path.context("--manifest is required")?;
+    let manifest = UpdateManifest::parse_toml(&fs::read_to_string(&manifest_path)?)?;
+    let verified = stage_local_candidate(
+        &state_dir,
+        &artifact,
+        &manifest,
+        &trusted_keys,
+        &target,
+        schema,
+        allow_irreversible,
+        retry_rejected,
+    )?;
+    println!(
+        "staged: version={} target={} blake3={}",
+        verified.version,
+        verified.target,
+        &verified.artifact_blake3[..12.min(verified.artifact_blake3.len())]
+    );
+    Ok(())
+}
+
+fn cli_fetch(args: &[OsString]) -> Result<()> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut manifest_url: Option<String> = None;
+    let mut artifact_url: Option<String> = None;
+    let mut trusted_keys = Vec::new();
+    let mut target = HOST_TARGET.to_owned();
+    let mut schema = CURRENT_ROLLBACK_SCHEMA;
+    let mut max_artifact_bytes = DEFAULT_MAX_ARTIFACT_BYTES;
+    let mut allow_irreversible = false;
+    let mut retry_rejected = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_string_lossy().as_ref() {
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_val(args, &mut i, "--state-dir")?))
+            }
+            "--manifest-url" => manifest_url = Some(next_str(args, &mut i, "--manifest-url")?),
+            "--artifact-url" => artifact_url = Some(next_str(args, &mut i, "--artifact-url")?),
+            "--trust-key" => {
+                trusted_keys.push(parse_public_key_hex(&next_str(
+                    args,
+                    &mut i,
+                    "--trust-key",
+                )?)?)
+            }
+            "--target" => target = next_str(args, &mut i, "--target")?,
+            "--schema" => schema = next_str(args, &mut i, "--schema")?.parse()?,
+            "--max-bytes" => max_artifact_bytes = next_str(args, &mut i, "--max-bytes")?.parse()?,
+            "--allow-irreversible" => allow_irreversible = true,
+            "--retry-rejected" => retry_rejected = true,
+            other => bail!("unknown flag `{other}` for `erlkonig update fetch`"),
+        }
+        i += 1;
+    }
+
+    let opts = FetchStageOptions {
+        state_dir: state_dir.context("--state-dir is required")?,
+        manifest_url: manifest_url.context("--manifest-url is required")?,
+        artifact_url: artifact_url.context("--artifact-url is required")?,
+        trusted_keys,
+        expected_target: target,
+        current_rollback_schema: schema,
+        current_blake3: None,
+        allow_irreversible,
+        retry_rejected,
+        max_artifact_bytes,
+        connect_timeout: Duration::from_secs(10),
+        transfer_timeout: Duration::from_secs(300),
+        allow_loopback_http: false,
+    };
+    let verified = fetch_and_stage_candidate(&opts)?;
+    println!(
+        "fetched_and_staged: version={} target={} blake3={}",
+        verified.version,
+        verified.target,
+        &verified.artifact_blake3[..12.min(verified.artifact_blake3.len())]
+    );
     Ok(())
 }
 
@@ -2990,9 +3431,7 @@ s.close()
         let staged = staged_dir(&state_dir);
         fs::create_dir_all(&staged).unwrap();
         let cand_path = staged.join(STAGED_CANDIDATE_NAME);
-        make_exec(&cand_path, "#!/bin/sh
-echo v2
-");
+        make_exec(&cand_path, "#!/bin/sh\necho v2\n");
         let manifest = sign_artifact(
             &cand_path,
             "0.9.0",
@@ -3019,8 +3458,7 @@ echo v2
         assert_eq!(inspect_local_update(&state_dir, None), LocalUpdateState::None);
 
         // Matching trusted key -> Ready.
-        fs::write(trusted_keys_path(&state_dir), format!("{key_hex}
-")).unwrap();
+        fs::write(trusted_keys_path(&state_dir), format!("{key_hex}\n")).unwrap();
         match inspect_local_update(&state_dir, None) {
             LocalUpdateState::Ready(s) => {
                 assert_eq!(s.verified.version, "0.9.0");
@@ -3141,5 +3579,275 @@ echo v2.1
         let recover = build_recover_args(dir.path(), Path::new("/tmp/data"), "http://127.0.0.1:41234/");
         assert_eq!(&recover[..2], &["update", "recover"]);
         assert_eq!(recover.last().map(String::as_str), Some("--"));
+    }
+
+    #[test]
+    fn stage_local_candidate_copies_and_atomically_replaces_bundle_preserving_verification() {
+        let dir = tempdir().unwrap();
+        let state_dir = default_state_dir(dir.path());
+        let (signer, pk) = pq_signer(31);
+        let key_hex = encode_public_key_hex(&signer.public_key());
+
+        // Stage a directory bundle (.app style) v1, then replace atomically with v2.
+        let bundle_v1 = dir.path().join("Erlkonig-v1.app");
+        make_exec(&bundle_v1.join("Contents/MacOS/erlkonig"), "#!/bin/sh\necho v1\n");
+        fs::write(bundle_v1.join("Contents/Info.plist"), "<plist>v1</plist>").unwrap();
+        let m1 = sign_artifact(
+            &bundle_v1,
+            "0.8.0",
+            HOST_TARGET,
+            "Contents/MacOS/erlkonig",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+        let v1 = stage_local_candidate(
+            &state_dir,
+            &bundle_v1,
+            &m1,
+            &[pk.clone()],
+            HOST_TARGET,
+            CURRENT_ROLLBACK_SCHEMA,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(v1.version, "0.8.0");
+        fs::write(trusted_keys_path(&state_dir), format!("{key_hex}\n")).unwrap();
+        assert!(matches!(
+            inspect_local_update(&state_dir, None),
+            LocalUpdateState::Ready(s) if s.verified.version == "0.8.0"
+        ));
+
+        // Now atomically replace with v2 bundle and verify staging-tmp is cleaned up.
+        let bundle_v2 = dir.path().join("Erlkonig-v2.app");
+        make_exec(&bundle_v2.join("Contents/MacOS/erlkonig"), "#!/bin/sh\necho v2\n");
+        fs::write(bundle_v2.join("Contents/Info.plist"), "<plist>v2</plist>").unwrap();
+        let m2 = sign_artifact(
+            &bundle_v2,
+            "0.9.0",
+            HOST_TARGET,
+            "Contents/MacOS/erlkonig",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+        stage_local_candidate(
+            &state_dir,
+            &bundle_v2,
+            &m2,
+            &[pk],
+            HOST_TARGET,
+            CURRENT_ROLLBACK_SCHEMA,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!state_dir.join(STAGING_TMP_SUBDIR).exists());
+        assert!(matches!(
+            inspect_local_update(&state_dir, None),
+            LocalUpdateState::Ready(s) if s.verified.version == "0.9.0" && s.verified.artifact_blake3 == m2.artifact_blake3
+        ));
+    }
+
+    #[test]
+    fn fetch_and_stage_verifies_manifest_before_download_bounds_size_rejects_tamper_and_stages_valid() {
+        use std::io::Write;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let dir = tempdir().unwrap();
+        let state_dir = default_state_dir(dir.path());
+        let (signer, pk) = pq_signer(41);
+        let (untrusted_signer, _) = pq_signer(42);
+        let key_hex = encode_public_key_hex(&signer.public_key());
+
+        let good_bin = dir.path().join("good_bin");
+        let good_bytes = b"#!/bin/sh\necho signed-v0.9.5\n".to_vec();
+        make_exec(&good_bin, std::str::from_utf8(&good_bytes).unwrap());
+
+        let good_manifest = sign_artifact(
+            &good_bin,
+            "0.9.5",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+        let untrusted_manifest = sign_artifact(
+            &good_bin,
+            "0.9.5",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA,
+            &untrusted_signer,
+        )
+        .unwrap();
+
+        let good_manifest_bytes = good_manifest.to_toml_string().unwrap().into_bytes();
+        let untrusted_manifest_bytes = untrusted_manifest.to_toml_string().unwrap().into_bytes();
+        let tampered_bytes = b"#!/bin/sh\necho TAMPERED\n".to_vec();
+        let big_bytes = vec![b'A'; 2048];
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let artifact_hits = Arc::new(AtomicUsize::new(0));
+        let stop_s = Arc::clone(&stop);
+        let hits_s = Arc::clone(&artifact_hits);
+        let gm = good_manifest_bytes.clone();
+        let um = untrusted_manifest_bytes.clone();
+        let gb = good_bytes.clone();
+        let tb = tampered_bytes.clone();
+        let bb = big_bytes.clone();
+
+        let server = std::thread::spawn(move || {
+            while !stop_s.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(&mut stream);
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let mut hdr = String::new();
+                        while reader.read_line(&mut hdr).unwrap_or(0) > 0 {
+                            if hdr == "\r\n" || hdr == "\n" {
+                                break;
+                            }
+                            hdr.clear();
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                        let (status, body): (&str, &[u8]) = match path {
+                            "/manifest-good.toml" => ("200 OK", &gm),
+                            "/manifest-untrusted.toml" => ("200 OK", &um),
+                            "/artifact-good" => {
+                                hits_s.fetch_add(1, Ordering::SeqCst);
+                                ("200 OK", &gb)
+                            }
+                            "/artifact-tampered" => {
+                                hits_s.fetch_add(1, Ordering::SeqCst);
+                                ("200 OK", &tb)
+                            }
+                            "/artifact-big" => {
+                                hits_s.fetch_add(1, Ordering::SeqCst);
+                                ("200 OK", &bb)
+                            }
+                            _ => ("404 Not Found", b"not found"),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let base_opts = |m_path: &str, a_path: &str, max_bytes: u64| FetchStageOptions {
+            state_dir: state_dir.clone(),
+            manifest_url: format!("http://{addr}{m_path}"),
+            artifact_url: format!("http://{addr}{a_path}"),
+            trusted_keys: vec![pk.clone()],
+            expected_target: HOST_TARGET.to_owned(),
+            current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+            current_blake3: None,
+            allow_irreversible: false,
+            retry_rejected: false,
+            max_artifact_bytes: max_bytes,
+            connect_timeout: Duration::from_secs(5),
+            transfer_timeout: Duration::from_secs(10),
+            allow_loopback_http: true,
+        };
+
+        // 0. Production HTTPS-only guard refuses HTTP URLs (even loopback when flag is false).
+        let mut https_only = base_opts("/manifest-good.toml", "/artifact-good", 64 * 1024);
+        https_only.allow_loopback_http = false;
+        assert!(fetch_and_stage_candidate(&https_only).is_err());
+        assert_eq!(artifact_hits.load(Ordering::SeqCst), 0);
+
+        // 1. Untrusted manifest -> refused BEFORE touching artifact_url (0 artifact hits).
+        let err = fetch_and_stage_candidate(&base_opts(
+            "/manifest-untrusted.toml",
+            "/artifact-good",
+            64 * 1024,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("untrusted"), "{err}");
+        assert_eq!(artifact_hits.load(Ordering::SeqCst), 0);
+        assert!(!staged_dir(&state_dir).exists());
+
+        // 2. Oversize artifact -> aborted cleanly, staged/ untouched, staging-tmp removed.
+        let err = fetch_and_stage_candidate(&base_opts(
+            "/manifest-good.toml",
+            "/artifact-big",
+            512,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("maximum allowed size"), "{err}");
+        assert!(!staged_dir(&state_dir).exists());
+        assert!(!state_dir.join(STAGING_TMP_SUBDIR).exists());
+
+        // 3. Tampered artifact bytes -> BLAKE3 mismatch refused, staged/ untouched.
+        let err = fetch_and_stage_candidate(&base_opts(
+            "/manifest-good.toml",
+            "/artifact-tampered",
+            64 * 1024,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("tampered"), "{err}");
+        assert!(!staged_dir(&state_dir).exists());
+        assert!(!state_dir.join(STAGING_TMP_SUBDIR).exists());
+
+        // 4. Valid signed manifest + matching artifact -> atomically staged & Ready for GUI!
+        let verified = fetch_and_stage_candidate(&base_opts(
+            "/manifest-good.toml",
+            "/artifact-good",
+            64 * 1024,
+        ))
+        .unwrap();
+        assert_eq!(verified.version, "0.9.5");
+        assert_eq!(verified.artifact_blake3, good_manifest.artifact_blake3);
+        assert!(!state_dir.join(STAGING_TMP_SUBDIR).exists());
+
+        fs::write(trusted_keys_path(&state_dir), format!("{key_hex}\n")).unwrap();
+        assert!(matches!(
+            inspect_local_update(&state_dir, None),
+            LocalUpdateState::Ready(s) if s.verified.version == "0.9.5" && s.verified.artifact_blake3 == good_manifest.artifact_blake3
+        ));
+
+        // 5. Rejected digest -> refused BEFORE requesting artifact_url on repeat fetch!
+        record_rejected_update(&state_dir, &good_manifest.artifact_blake3, "0.9.5", "boot fail")
+            .unwrap();
+        let hits_before = artifact_hits.load(Ordering::SeqCst);
+        let err = fetch_and_stage_candidate(&base_opts(
+            "/manifest-good.toml",
+            "/artifact-good",
+            64 * 1024,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("previously failed update"), "{err}");
+        assert_eq!(artifact_hits.load(Ordering::SeqCst), hits_before);
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
     }
 }
