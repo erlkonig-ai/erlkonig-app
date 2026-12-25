@@ -1,0 +1,2322 @@
+//! Single-machine self-update, atomic swap, crash recovery, and automatic
+//! rollback for the Erlkonig executable and desktop bundle.
+//!
+//! Design (goal `c74076e7`, JP 15 Dec 2026):
+//! - A second short-lived invocation (`erlkonig update apply|recover|verify|status|sign`)
+//!   performs handover with zero external scripts, terminals, network, or peers.
+//! - Cryptographic verification (ML-DSA-44 / Ed25519 via `triblespace::core::signing`),
+//!   target triple check, canonical BLAKE3 artifact-tree digest check, rollback-schema
+//!   compatibility check, and rejected-digest loop suppression all run BEFORE draining
+//!   the running owner.
+//! - File and bundle replacement uses an atomic kernel exchange (`renameat2` with
+//!   `RENAME_EXCHANGE` on Linux; `renamex_np` with `RENAME_SWAP` on macOS) so the
+//!   installed path is never absent and the previous healthy artifact stays intact
+//!   for immediate rollback.
+//! - Any startup failure, crash, timeout, or workspace/identity mismatch rolls back
+//!   automatically, restores and verifies the previous owner, and records the failed
+//!   digest in `rejected-updates.toml` so the bad version is never retried in a loop.
+
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsString};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use hifitime::Epoch;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use triblespace::core::blob::{Blob, Bytes, TryFromBlob};
+use triblespace::core::signing::{PublicKey, Signer, SigningPublicKey, verify};
+
+use crate::HOST_TARGET;
+use crate::paths::Layout;
+use crate::transport::client::Client;
+
+/// Current canonical update manifest format version.
+pub const MANIFEST_FORMAT_VERSION: u32 = 1;
+
+/// Current rollback-compatible on-disk data schema version.
+/// Increment only when an upgrade writes data that the previous release cannot read.
+pub const CURRENT_ROLLBACK_SCHEMA: u32 = 1;
+
+const SIGNING_DOMAIN: &[u8] = b"erlkonig-update-v1\0";
+const PENDING_HANDOVER_FILE: &str = "pending-handover.toml";
+const REJECTED_UPDATES_FILE: &str = "rejected-updates.toml";
+const LAST_UPDATE_FILE: &str = "last-update.toml";
+const EXCHANGE_DIR: &str = "exchange";
+const EXCHANGE_SLOT_NAME: &str = "previous";
+
+/// Signed update manifest written beside a candidate binary or bundle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UpdateManifest {
+    pub manifest_version: u32,
+    pub version: String,
+    pub target: String,
+    /// Relative path to the executable inside a directory bundle, or empty for a single-file binary.
+    pub entrypoint: String,
+    pub artifact_blake3: String,
+    pub compatible_rollback_schema: u32,
+    /// Hex-encoded `triblespace::core::signing::SigningPublicKey` blob (16-byte scheme ID + key bytes).
+    pub public_key: String,
+    /// Hex-encoded raw signature over [`UpdateManifest::signing_payload`].
+    pub signature: String,
+}
+
+impl UpdateManifest {
+    /// Canonical domain-separated bytes covered by `self.signature`.
+    pub fn signing_payload(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(SIGNING_DOMAIN);
+        out.extend_from_slice(&self.manifest_version.to_le_bytes());
+        out.push(0);
+        out.extend_from_slice(self.version.as_bytes());
+        out.push(0);
+        out.extend_from_slice(self.target.as_bytes());
+        out.push(0);
+        out.extend_from_slice(self.entrypoint.as_bytes());
+        out.push(0);
+        out.extend_from_slice(self.artifact_blake3.as_bytes());
+        out.push(0);
+        out.extend_from_slice(&self.compatible_rollback_schema.to_le_bytes());
+        out
+    }
+
+    pub fn parse_toml(text: &str) -> Result<Self> {
+        toml::from_str(text).context("parse update manifest TOML")
+    }
+
+    pub fn to_toml_string(&self) -> Result<String> {
+        toml::to_string_pretty(self).context("encode update manifest TOML")
+    }
+}
+
+/// Verified candidate metadata ready for handover.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedCandidate {
+    pub version: String,
+    pub target: String,
+    pub entrypoint: String,
+    pub artifact_blake3: String,
+    pub compatible_rollback_schema: u32,
+    pub signer_key_hex: String,
+}
+
+/// Snapshot of a healthy running Erlkonig owner used to confirm identity and
+/// workspace continuity across an update or rollback.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnerSnapshot {
+    pub pid: u32,
+    pub node_id: String,
+    /// Map of `workspace_id -> (label, sorted (role, root))`.
+    pub workspaces: BTreeMap<String, (String, Vec<(String, String)>)>,
+    pub services_running: bool,
+}
+
+/// Persistent record of a candidate that failed startup and must not be retried automatically.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RejectedUpdate {
+    pub artifact_blake3: String,
+    pub version: String,
+    pub reason: String,
+    pub recorded_at_tai: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RejectedUpdatesStore {
+    #[serde(default)]
+    pub rejected: Vec<RejectedUpdate>,
+}
+
+/// Phase of an in-flight atomic handover, persisted to `<state_dir>/pending-handover.toml`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoverPhase {
+    Staged,
+    Swapped,
+    Launching,
+}
+
+/// Crash-recovery journal for a single-machine handover.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingHandover {
+    pub phase: HandoverPhase,
+    pub installed_path: String,
+    pub exchange_path: String,
+    pub entrypoint: String,
+    pub old_blake3: String,
+    pub new_blake3: String,
+    pub new_version: String,
+    pub expected_node_id: String,
+    pub rollback_compatible: bool,
+    pub started_at_tai: String,
+}
+
+/// Receipt recorded after a verified successful update.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LastUpdateReceipt {
+    pub version: String,
+    pub old_blake3: String,
+    pub new_blake3: String,
+    pub installed_path: String,
+    pub previous_backup_path: String,
+    pub node_id: String,
+    pub completed_at_tai: String,
+}
+
+/// Configuration for [`apply_update`].
+#[derive(Clone, Debug)]
+pub struct ApplyOptions {
+    pub installed_path: PathBuf,
+    pub candidate_path: PathBuf,
+    pub manifest: UpdateManifest,
+    pub trusted_keys: Vec<PublicKey>,
+    pub state_dir: PathBuf,
+    pub expected_target: String,
+    pub current_rollback_schema: u32,
+    pub allow_irreversible: bool,
+    pub retry_rejected: bool,
+    pub drain_timeout: Duration,
+    pub startup_timeout: Duration,
+    pub stability_hold: Duration,
+    pub poll_interval: Duration,
+}
+
+/// Outcome returned by [`apply_update`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UpdateOutcome {
+    Updated {
+        version: String,
+        old_blake3: String,
+        new_blake3: String,
+        new_pid: u32,
+        node_id: String,
+    },
+    RolledBack {
+        version: String,
+        rejected_blake3: String,
+        reason: String,
+        restored_pid: u32,
+        node_id: String,
+    },
+}
+
+/// Outcome returned by [`recover_handover`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RecoveryOutcome {
+    NothingPending,
+    RestoredPrevious {
+        rejected_version: String,
+        rejected_blake3: String,
+        restored_pid: u32,
+        node_id: String,
+    },
+    CleanedPreSwap {
+        restored_pid: u32,
+        node_id: String,
+    },
+}
+
+/// Minimal seam controlling the local Erlkonig owner process during handover.
+pub trait OwnerController {
+    /// Inspect the currently running owner via local control transport.
+    fn inspect_owner(&self) -> Result<OwnerSnapshot>;
+    /// Cleanly drain the exact PID (never by process pattern) and wait until it exits.
+    fn stop_owner(&self, pid: u32, timeout: Duration) -> Result<()>;
+    /// Start the installed executable and return the spawned child PID.
+    fn start_owner(&self, installed_entrypoint: &Path) -> Result<u32>;
+    /// Non-blocking liveness check for a specific PID.
+    fn is_pid_alive(&self, pid: u32) -> bool;
+}
+
+/// Parse a hex-encoded `SigningPublicKey` blob (16-byte scheme id + raw key bytes)
+/// and validate it under `triblespace::core::signing`.
+pub fn parse_public_key_hex(hex_str: &str) -> Result<PublicKey> {
+    let raw = hex::decode(hex_str.trim()).context("decode hex signing public key")?;
+    let blob: Blob<SigningPublicKey> = Blob::new(Bytes::from_source(raw));
+    let key = PublicKey::try_from_blob(blob).map_err(|e| anyhow!("malformed public key: {e}"))?;
+    key.validate()
+        .map_err(|e| anyhow!("invalid signing public key: {e}"))?;
+    Ok(key)
+}
+
+/// Encode a `SigningPublicKey` blob as lowercase hex.
+pub fn encode_public_key_hex(blob: &Blob<SigningPublicKey>) -> String {
+    hex::encode(blob.bytes.as_ref())
+}
+
+/// Deterministic canonical BLAKE3 digest of a single executable file or directory bundle.
+/// Refuses symlinks escaping outside the root directory and non-regular special files.
+pub fn hash_artifact_tree(root: &Path) -> Result<[u8; 32]> {
+    let meta = fs::symlink_metadata(root)
+        .with_context(|| format!("stat update artifact {}", root.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "update artifact root {} must not be a symlink",
+            root.display()
+        );
+    }
+    let mut hasher = blake3::Hasher::new();
+    if meta.is_file() {
+        hash_regular_file(&mut hasher, b"", root, &meta)?;
+        return Ok(*hasher.finalize().as_bytes());
+    }
+    if !meta.is_dir() {
+        bail!(
+            "update artifact {} must be a regular file or directory bundle",
+            root.display()
+        );
+    }
+    let mut entries = Vec::new();
+    collect_tree_entries(root, Path::new(""), &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    hasher.update(b"DIR\0");
+    for (rel, full, entry_meta) in entries {
+        let rel_bytes = rel.as_os_str().as_bytes();
+        let ft = entry_meta.file_type();
+        if ft.is_dir() {
+            hasher.update(b"D\0");
+            hasher.update(rel_bytes);
+            hasher.update(b"\0");
+        } else if ft.is_file() {
+            hash_regular_file(&mut hasher, rel_bytes, &full, &entry_meta)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(&full)
+                .with_context(|| format!("read symlink {}", full.display()))?;
+            validate_internal_symlink(root, &rel, &target)?;
+            hasher.update(b"L\0");
+            hasher.update(rel_bytes);
+            hasher.update(b"\0");
+            hasher.update(target.as_os_str().as_bytes());
+            hasher.update(b"\0");
+        } else {
+            bail!(
+                "unsupported non-regular entry inside artifact bundle: {}",
+                full.display()
+            );
+        }
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn hash_regular_file(
+    hasher: &mut blake3::Hasher,
+    rel_bytes: &[u8],
+    path: &Path,
+    meta: &fs::Metadata,
+) -> Result<()> {
+    hasher.update(b"F\0");
+    hasher.update(rel_bytes);
+    hasher.update(b"\0");
+    let exec_bit: u8 = if (meta.permissions().mode() & 0o111) != 0 {
+        1
+    } else {
+        0
+    };
+    hasher.update(&[exec_bit]);
+    hasher.update(&meta.len().to_le_bytes());
+    let mut file =
+        File::open(path).with_context(|| format!("open artifact file {}", path.display()))?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("read artifact file {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+fn collect_tree_entries(
+    root: &Path,
+    rel: &Path,
+    out: &mut Vec<(PathBuf, PathBuf, fs::Metadata)>,
+) -> Result<()> {
+    let dir_path = if rel.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    let mut children = Vec::new();
+    for entry in
+        fs::read_dir(&dir_path).with_context(|| format!("read directory {}", dir_path.display()))?
+    {
+        let entry = entry?;
+        children.push(entry.file_name());
+    }
+    children.sort();
+    for name in children {
+        let child_rel = rel.join(&name);
+        let child_full = root.join(&child_rel);
+        let meta = fs::symlink_metadata(&child_full)
+            .with_context(|| format!("stat {}", child_full.display()))?;
+        let is_dir = meta.file_type().is_dir();
+        out.push((child_rel.clone(), child_full, meta));
+        if is_dir {
+            collect_tree_entries(root, &child_rel, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_internal_symlink(root: &Path, rel: &Path, target: &Path) -> Result<()> {
+    if target.is_absolute() {
+        bail!(
+            "refusing absolute symlink inside update bundle: {} -> {}",
+            rel.display(),
+            target.display()
+        );
+    }
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let mut depth: isize = 0;
+    for comp in parent.components().chain(target.components()) {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    bail!(
+                        "refusing symlink escaping update bundle {}: {} -> {}",
+                        root.display(),
+                        rel.display(),
+                        target.display()
+                    );
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "refusing absolute symlink inside update bundle: {} -> {}",
+                    rel.display(),
+                    target.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the executable entrypoint inside an installed file or directory bundle.
+pub fn resolve_entrypoint(artifact_root: &Path, entrypoint: &str) -> Result<PathBuf> {
+    if entrypoint.is_empty() {
+        return Ok(artifact_root.to_path_buf());
+    }
+    let rel = Path::new(entrypoint);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        bail!("invalid relative update entrypoint: {entrypoint}");
+    }
+    Ok(artifact_root.join(rel))
+}
+
+/// Sign an update artifact file or bundle with a post-quantum ML-DSA-44 (or Ed25519) [`Signer`].
+pub fn sign_artifact(
+    artifact: &Path,
+    version: &str,
+    target: &str,
+    entrypoint: &str,
+    compatible_rollback_schema: u32,
+    signer: &Signer,
+) -> Result<UpdateManifest> {
+    if version.trim().is_empty() {
+        bail!("update version must not be empty");
+    }
+    if target.trim().is_empty() {
+        bail!("update target must not be empty");
+    }
+    let entry_path = resolve_entrypoint(artifact, entrypoint)?;
+    let entry_meta = fs::metadata(&entry_path)
+        .with_context(|| format!("entrypoint {} missing", entry_path.display()))?;
+    if !entry_meta.is_file() || (entry_meta.permissions().mode() & 0o111) == 0 {
+        bail!(
+            "entrypoint {} must be an executable regular file",
+            entry_path.display()
+        );
+    }
+    let digest = hash_artifact_tree(artifact)?;
+    let pk_blob = signer.public_key();
+    let mut manifest = UpdateManifest {
+        manifest_version: MANIFEST_FORMAT_VERSION,
+        version: version.to_owned(),
+        target: target.to_owned(),
+        entrypoint: entrypoint.to_owned(),
+        artifact_blake3: hex::encode(digest),
+        compatible_rollback_schema,
+        public_key: encode_public_key_hex(&pk_blob),
+        signature: String::new(),
+    };
+    let sig = signer
+        .sign(&manifest.signing_payload())
+        .map_err(|_| anyhow!("signing update manifest failed"))?;
+    manifest.signature = hex::encode(sig.bytes.as_ref());
+    Ok(manifest)
+}
+
+/// Verify an update candidate against trusted signing keys, target triple,
+/// canonical BLAKE3 artifact tree, executable entrypoint, rollback-schema boundary,
+/// and rejected-update history — strictly read-only, before draining any owner.
+pub fn verify_candidate(
+    candidate: &Path,
+    manifest: &UpdateManifest,
+    trusted_keys: &[PublicKey],
+    expected_target: &str,
+    current_rollback_schema: u32,
+    allow_irreversible: bool,
+    rejected_store: Option<&RejectedUpdatesStore>,
+    retry_rejected: bool,
+) -> Result<VerifiedCandidate> {
+    if manifest.manifest_version != MANIFEST_FORMAT_VERSION {
+        bail!(
+            "unsupported update manifest version {} (expected {})",
+            manifest.manifest_version,
+            MANIFEST_FORMAT_VERSION
+        );
+    }
+    if trusted_keys.is_empty() {
+        bail!("refusing update: no trusted publisher signing keys configured");
+    }
+    let manifest_key = parse_public_key_hex(&manifest.public_key)?;
+    if !trusted_keys.iter().any(|k| k == &manifest_key) {
+        bail!("refusing untrusted update: manifest signing key is not in trusted publisher keys");
+    }
+    let sig_bytes = hex::decode(manifest.signature.trim()).context("decode manifest signature")?;
+    verify(&manifest_key, &manifest.signing_payload(), &sig_bytes)
+        .map_err(|e| anyhow!("refusing update: invalid cryptographic signature ({e})"))?;
+
+    if manifest.target != expected_target {
+        bail!(
+            "refusing update: candidate target '{}' does not match host target '{}'",
+            manifest.target,
+            expected_target
+        );
+    }
+    if !allow_irreversible && manifest.compatible_rollback_schema != current_rollback_schema {
+        bail!(
+            "refusing update: candidate rollback schema {} is incompatible with current schema {} (pass --allow-irreversible only if automatic rollback is not required)",
+            manifest.compatible_rollback_schema,
+            current_rollback_schema
+        );
+    }
+    let actual_blake3 = hex::encode(hash_artifact_tree(candidate)?);
+    if actual_blake3 != manifest.artifact_blake3.to_ascii_lowercase() {
+        bail!(
+            "refusing tampered update: artifact BLAKE3 {} does not match signed manifest {}",
+            actual_blake3,
+            manifest.artifact_blake3
+        );
+    }
+    let entry_path = resolve_entrypoint(candidate, &manifest.entrypoint)?;
+    let entry_meta = fs::metadata(&entry_path)
+        .with_context(|| format!("candidate entrypoint {} missing", entry_path.display()))?;
+    if !entry_meta.is_file() || (entry_meta.permissions().mode() & 0o111) == 0 {
+        bail!(
+            "refusing update: candidate entrypoint {} is not executable",
+            entry_path.display()
+        );
+    }
+    if !retry_rejected {
+        if let Some(store) = rejected_store {
+            if let Some(prev) = store
+                .rejected
+                .iter()
+                .find(|r| r.artifact_blake3 == actual_blake3)
+            {
+                bail!(
+                    "refusing previously failed update {} ({}): {} (recorded {}; pass --retry-rejected to override)",
+                    prev.version,
+                    &prev.artifact_blake3[..12],
+                    prev.reason,
+                    prev.recorded_at_tai
+                );
+            }
+        }
+    }
+    Ok(VerifiedCandidate {
+        version: manifest.version.clone(),
+        target: manifest.target.clone(),
+        entrypoint: manifest.entrypoint.clone(),
+        artifact_blake3: actual_blake3,
+        compatible_rollback_schema: manifest.compatible_rollback_schema,
+        signer_key_hex: manifest.public_key.clone(),
+    })
+}
+
+/// Recursively copy an executable file or directory bundle without following
+/// symlinks outside the bundle.
+pub fn copy_artifact_tree(src: &Path, dst: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(src)
+        .with_context(|| format!("stat source artifact {}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("source artifact root {} must not be a symlink", src.display());
+    }
+    if dst.exists() || fs::symlink_metadata(dst).is_ok() {
+        remove_path_any(dst)?;
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create staging parent {}", parent.display()))?;
+    }
+    if meta.is_file() {
+        fs::copy(src, dst)
+            .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
+        fs::set_permissions(dst, meta.permissions())?;
+        return Ok(());
+    }
+    if !meta.is_dir() {
+        bail!("unsupported artifact type at {}", src.display());
+    }
+    fs::create_dir_all(dst)?;
+    fs::set_permissions(dst, meta.permissions())?;
+    let mut entries = Vec::new();
+    collect_tree_entries(src, Path::new(""), &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, full, entry_meta) in entries {
+        let target_dst = dst.join(&rel);
+        let ft = entry_meta.file_type();
+        if ft.is_dir() {
+            fs::create_dir_all(&target_dst)?;
+            fs::set_permissions(&target_dst, entry_meta.permissions())?;
+        } else if ft.is_file() {
+            if let Some(p) = target_dst.parent() {
+                fs::create_dir_all(p)?;
+            }
+            fs::copy(&full, &target_dst)?;
+            fs::set_permissions(&target_dst, entry_meta.permissions())?;
+        } else if ft.is_symlink() {
+            let link_target = fs::read_link(&full)?;
+            validate_internal_symlink(src, &rel, &link_target)?;
+            if let Some(p) = target_dst.parent() {
+                fs::create_dir_all(p)?;
+            }
+            std::os::unix::fs::symlink(&link_target, &target_dst)?;
+        } else {
+            bail!("unsupported non-regular entry {}", full.display());
+        }
+    }
+    Ok(())
+}
+
+fn remove_path_any(path: &Path) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path).with_context(|| format!("remove directory {}", path.display()))?;
+    } else {
+        fs::remove_file(path).with_context(|| format!("remove file {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Atomically exchange two files or two directory bundles on the same filesystem.
+/// Neither path is ever absent during the swap.
+pub fn atomic_exchange(a: &Path, b: &Path) -> Result<()> {
+    let ma = fs::symlink_metadata(a).with_context(|| format!("stat {}", a.display()))?;
+    let mb = fs::symlink_metadata(b).with_context(|| format!("stat {}", b.display()))?;
+    if ma.dev() != mb.dev() {
+        bail!(
+            "cannot atomically exchange across different filesystems ({} dev={} vs {} dev={})",
+            a.display(),
+            ma.dev(),
+            b.display(),
+            mb.dev()
+        );
+    }
+    let ca = CString::new(a.as_os_str().as_bytes()).context("nul byte in path a")?;
+    let cb = CString::new(b.as_os_str().as_bytes()).context("nul byte in path b")?;
+
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            ca.as_ptr(),
+            libc::AT_FDCWD,
+            cb.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+
+    #[cfg(target_os = "macos")]
+    let rc = {
+        unsafe extern "C" {
+            fn renamex_np(
+                from: *const libc::c_char,
+                to: *const libc::c_char,
+                flags: libc::c_uint,
+            ) -> libc::c_int;
+        }
+        const RENAME_SWAP: libc::c_uint = 2;
+        unsafe { renamex_np(ca.as_ptr(), cb.as_ptr(), RENAME_SWAP) as libc::c_long }
+    };
+
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        bail!(
+            "atomic exchange {} <-> {} failed: {err}",
+            a.display(),
+            b.display()
+        );
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("chmod 0700 {}", dir.display()))?;
+    Ok(())
+}
+
+fn write_atomic_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let text = toml::to_string_pretty(value).context("serialize TOML state")?;
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        let mut f = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+pub fn load_rejected_store(state_dir: &Path) -> Result<RejectedUpdatesStore> {
+    let path = state_dir.join(REJECTED_UPDATES_FILE);
+    if !path.exists() {
+        return Ok(RejectedUpdatesStore::default());
+    }
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+}
+
+fn record_rejected_update(
+    state_dir: &Path,
+    artifact_blake3: &str,
+    version: &str,
+    reason: &str,
+) -> Result<()> {
+    let mut store = load_rejected_store(state_dir)?;
+    store
+        .rejected
+        .retain(|entry| entry.artifact_blake3 != artifact_blake3);
+    store.rejected.push(RejectedUpdate {
+        artifact_blake3: artifact_blake3.to_owned(),
+        version: version.to_owned(),
+        reason: reason.to_owned(),
+        recorded_at_tai: now_tai_string(),
+    });
+    write_atomic_toml(&state_dir.join(REJECTED_UPDATES_FILE), &store)
+}
+
+pub fn load_pending_handover(state_dir: &Path) -> Result<Option<PendingHandover>> {
+    let path = state_dir.join(PENDING_HANDOVER_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let parsed: PendingHandover =
+        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some(parsed))
+}
+
+pub fn load_last_update(state_dir: &Path) -> Result<Option<LastUpdateReceipt>> {
+    let path = state_dir.join(LAST_UPDATE_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let parsed: LastUpdateReceipt =
+        toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some(parsed))
+}
+
+fn now_tai_string() -> String {
+    Epoch::now()
+        .map(|e| format!("{e}"))
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+fn wait_owner_healthy<C: OwnerController>(
+    controller: &C,
+    expected_pid: u32,
+    expected_node_id: &str,
+    expected_workspaces: Option<&BTreeMap<String, (String, Vec<(String, String)>)>>,
+    timeout: Duration,
+    stability_hold: Duration,
+    poll_interval: Duration,
+) -> Result<OwnerSnapshot> {
+    let deadline = Instant::now() + timeout;
+    let mut last_err;
+    loop {
+        if !controller.is_pid_alive(expected_pid) {
+            bail!("owner process {expected_pid} exited before becoming healthy");
+        }
+        match controller.inspect_owner() {
+            Ok(snap) => {
+                if snap.pid != expected_pid {
+                    last_err = format!(
+                        "owner PID mismatch (expected {}, observed {})",
+                        expected_pid, snap.pid
+                    );
+                } else if !snap.services_running {
+                    last_err = "owner services are not yet running".to_owned();
+                } else if snap.node_id != expected_node_id {
+                    bail!(
+                        "owner identity mismatch after start (expected node {}, observed {})",
+                        expected_node_id,
+                        snap.node_id
+                    );
+                } else if let Some(exp_ws) = expected_workspaces
+                    && &snap.workspaces != exp_ws
+                {
+                    bail!("owner workspace/role set changed unexpectedly across handover");
+                } else {
+                    if !stability_hold.is_zero() {
+                        std::thread::sleep(stability_hold);
+                    }
+                    if !controller.is_pid_alive(expected_pid) {
+                        bail!("owner process {expected_pid} exited during stability hold");
+                    }
+                    let snap2 = controller
+                        .inspect_owner()
+                        .context("re-verify owner after stability hold")?;
+                    if snap2.pid != expected_pid
+                        || !snap2.services_running
+                        || snap2.node_id != expected_node_id
+                        || expected_workspaces.is_some_and(|exp| &snap2.workspaces != exp)
+                    {
+                        bail!("owner failed stability re-verification");
+                    }
+                    return Ok(snap2);
+                }
+            }
+            Err(e) => {
+                last_err = format!("{e:#}");
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for healthy owner: {last_err}");
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
+
+/// Execute a verified, crash-safe, single-machine self-update with automatic
+/// rollback and rejected-digest loop suppression.
+pub fn apply_update<C: OwnerController>(
+    opts: &ApplyOptions,
+    controller: &C,
+) -> Result<UpdateOutcome> {
+    ensure_private_dir(&opts.state_dir)?;
+    if let Some(pending) = load_pending_handover(&opts.state_dir)? {
+        bail!(
+            "refusing update: unfinished handover ({:?}, version {}) is pending in {}; run `erlkonig update recover` first",
+            pending.phase,
+            pending.new_version,
+            opts.state_dir.display()
+        );
+    }
+    let rejected_store = load_rejected_store(&opts.state_dir)?;
+    let verified = verify_candidate(
+        &opts.candidate_path,
+        &opts.manifest,
+        &opts.trusted_keys,
+        &opts.expected_target,
+        opts.current_rollback_schema,
+        opts.allow_irreversible,
+        Some(&rejected_store),
+        opts.retry_rejected,
+    )?;
+
+    // Confirm live owner is healthy BEFORE staging or draining anything.
+    let before = controller
+        .inspect_owner()
+        .context("inspect live owner before update")?;
+    if !before.services_running {
+        bail!("refusing update: current owner is not healthy (`services_running == false`)");
+    }
+
+    let exchange_dir = opts.state_dir.join(EXCHANGE_DIR);
+    ensure_private_dir(&exchange_dir)?;
+    let installed_meta = fs::symlink_metadata(&opts.installed_path)
+        .with_context(|| format!("stat installed artifact {}", opts.installed_path.display()))?;
+    let exchange_dir_meta = fs::metadata(&exchange_dir)?;
+    if installed_meta.dev() != exchange_dir_meta.dev() {
+        bail!(
+            "state-dir {} must reside on the same filesystem as installed path {} for atomic swap",
+            opts.state_dir.display(),
+            opts.installed_path.display()
+        );
+    }
+    let old_blake3 = hex::encode(hash_artifact_tree(&opts.installed_path)?);
+    let exchange_slot = exchange_dir.join(EXCHANGE_SLOT_NAME);
+
+    // Stage candidate copy into exchange slot on same filesystem and re-verify its digest.
+    copy_artifact_tree(&opts.candidate_path, &exchange_slot)?;
+    let staged_blake3 = hex::encode(hash_artifact_tree(&exchange_slot)?);
+    if staged_blake3 != verified.artifact_blake3 {
+        let _ = remove_path_any(&exchange_slot);
+        bail!(
+            "staged candidate digest changed during copy ({} vs {})",
+            staged_blake3,
+            verified.artifact_blake3
+        );
+    }
+
+    let pending_path = opts.state_dir.join(PENDING_HANDOVER_FILE);
+    let mut journal = PendingHandover {
+        phase: HandoverPhase::Staged,
+        installed_path: opts.installed_path.to_string_lossy().into_owned(),
+        exchange_path: exchange_slot.to_string_lossy().into_owned(),
+        entrypoint: verified.entrypoint.clone(),
+        old_blake3: old_blake3.clone(),
+        new_blake3: verified.artifact_blake3.clone(),
+        new_version: verified.version.clone(),
+        expected_node_id: before.node_id.clone(),
+        rollback_compatible: verified.compatible_rollback_schema == opts.current_rollback_schema,
+        started_at_tai: now_tai_string(),
+    };
+    write_atomic_toml(&pending_path, &journal)?;
+
+    // Drain running owner cleanly.
+    if let Err(drain_err) = controller.stop_owner(before.pid, opts.drain_timeout) {
+        let _ = remove_path_any(&exchange_slot);
+        let _ = fs::remove_file(&pending_path);
+        return Err(drain_err).context("drain current owner before swap (no swap performed)");
+    }
+
+    // Atomic exchange: installed now holds new_blake3; exchange_slot holds intact old_blake3.
+    journal.phase = HandoverPhase::Swapped;
+    write_atomic_toml(&pending_path, &journal)?;
+    if let Err(swap_err) = atomic_exchange(&opts.installed_path, &exchange_slot) {
+        let _ = remove_path_any(&exchange_slot);
+        let _ = fs::remove_file(&pending_path);
+        let old_entry = resolve_entrypoint(&opts.installed_path, &verified.entrypoint)?;
+        let _ = controller.start_owner(&old_entry);
+        return Err(swap_err).context("atomic swap failed; attempted restart of previous owner");
+    }
+
+    // Launch new candidate and verify health + identity + workspaces + stability.
+    journal.phase = HandoverPhase::Launching;
+    write_atomic_toml(&pending_path, &journal)?;
+    let new_entry = resolve_entrypoint(&opts.installed_path, &verified.entrypoint)?;
+    let mut started_new_pid: Option<u32> = None;
+    let launch_result: Result<OwnerSnapshot> = (|| {
+        let pid = controller
+            .start_owner(&new_entry)
+            .context("start updated owner")?;
+        started_new_pid = Some(pid);
+        wait_owner_healthy(
+            controller,
+            pid,
+            &before.node_id,
+            Some(&before.workspaces),
+            opts.startup_timeout,
+            opts.stability_hold,
+            opts.poll_interval,
+        )
+    })();
+
+    match launch_result {
+        Ok(after) => {
+            let receipt = LastUpdateReceipt {
+                version: verified.version.clone(),
+                old_blake3: old_blake3.clone(),
+                new_blake3: verified.artifact_blake3.clone(),
+                installed_path: opts.installed_path.to_string_lossy().into_owned(),
+                previous_backup_path: exchange_slot.to_string_lossy().into_owned(),
+                node_id: after.node_id.clone(),
+                completed_at_tai: now_tai_string(),
+            };
+            write_atomic_toml(&opts.state_dir.join(LAST_UPDATE_FILE), &receipt)?;
+            let _ = fs::remove_file(&pending_path);
+            Ok(UpdateOutcome::Updated {
+                version: verified.version,
+                old_blake3,
+                new_blake3: verified.artifact_blake3,
+                new_pid: after.pid,
+                node_id: after.node_id,
+            })
+        }
+        Err(fail_err) => {
+            let reason = format!("{fail_err:#}");
+            if let Some(bad_pid) = started_new_pid
+                && controller.is_pid_alive(bad_pid)
+            {
+                let _ = controller.stop_owner(bad_pid, opts.drain_timeout);
+            }
+            if !journal.rollback_compatible {
+                let _ = record_rejected_update(
+                    &opts.state_dir,
+                    &verified.artifact_blake3,
+                    &verified.version,
+                    &reason,
+                );
+                bail!(
+                    "updated owner failed ({reason}) and automatic rollback was disabled by --allow-irreversible"
+                );
+            }
+            let backup_blake3 = hex::encode(hash_artifact_tree(&exchange_slot)?);
+            if backup_blake3 != old_blake3 {
+                bail!(
+                    "automatic rollback aborted: preserved backup digest mismatch ({} vs {})",
+                    backup_blake3,
+                    old_blake3
+                );
+            }
+            atomic_exchange(&opts.installed_path, &exchange_slot)
+                .context("atomic rollback exchange failed")?;
+            let _ = remove_path_any(&exchange_slot);
+            record_rejected_update(
+                &opts.state_dir,
+                &verified.artifact_blake3,
+                &verified.version,
+                &reason,
+            )?;
+
+            let old_entry = resolve_entrypoint(&opts.installed_path, &verified.entrypoint)?;
+            let restored_pid = controller
+                .start_owner(&old_entry)
+                .context("restart previous healthy owner after rollback")?;
+            let restored = wait_owner_healthy(
+                controller,
+                restored_pid,
+                &before.node_id,
+                Some(&before.workspaces),
+                opts.startup_timeout,
+                opts.stability_hold,
+                opts.poll_interval,
+            )
+            .context("verify restored owner after automatic rollback")?;
+            let _ = fs::remove_file(&pending_path);
+            Ok(UpdateOutcome::RolledBack {
+                version: verified.version,
+                rejected_blake3: verified.artifact_blake3,
+                reason,
+                restored_pid: restored.pid,
+                node_id: restored.node_id,
+            })
+        }
+    }
+}
+
+/// Recover a single machine after a crash or power loss during an in-flight handover.
+/// Requires no terminal interaction, network, or peer.
+pub fn recover_handover<C: OwnerController>(
+    state_dir: &Path,
+    controller: &C,
+    drain_timeout: Duration,
+    startup_timeout: Duration,
+    stability_hold: Duration,
+    poll_interval: Duration,
+) -> Result<RecoveryOutcome> {
+    let Some(journal) = load_pending_handover(state_dir)? else {
+        return Ok(RecoveryOutcome::NothingPending);
+    };
+    let pending_path = state_dir.join(PENDING_HANDOVER_FILE);
+    let installed = PathBuf::from(&journal.installed_path);
+    let exchange = PathBuf::from(&journal.exchange_path);
+
+    // If an owner happens to be running during recovery, inspect or drain it safely.
+    let running_pid = controller.inspect_owner().ok().map(|s| s.pid);
+    let installed_blake3 = hex::encode(hash_artifact_tree(&installed)?);
+
+    if installed_blake3 == journal.new_blake3 {
+        if !journal.rollback_compatible {
+            bail!(
+                "pending handover for {} was marked irreversible; refusing automatic rollback",
+                journal.new_version
+            );
+        }
+        let backup_blake3 = hex::encode(hash_artifact_tree(&exchange)?);
+        if backup_blake3 != journal.old_blake3 {
+            bail!(
+                "cannot recover pending handover: backup digest {} != expected old digest {}",
+                backup_blake3,
+                journal.old_blake3
+            );
+        }
+        if let Some(pid) = running_pid {
+            controller.stop_owner(pid, drain_timeout)?;
+        }
+        atomic_exchange(&installed, &exchange).context("swap back during crash recovery")?;
+        let _ = remove_path_any(&exchange);
+        record_rejected_update(
+            state_dir,
+            &journal.new_blake3,
+            &journal.new_version,
+            "interrupted handover recovered by automatic rollback",
+        )?;
+        let entry = resolve_entrypoint(&installed, &journal.entrypoint)?;
+        let restored_pid = controller.start_owner(&entry)?;
+        let snap = wait_owner_healthy(
+            controller,
+            restored_pid,
+            &journal.expected_node_id,
+            None,
+            startup_timeout,
+            stability_hold,
+            poll_interval,
+        )?;
+        let _ = fs::remove_file(&pending_path);
+        return Ok(RecoveryOutcome::RestoredPrevious {
+            rejected_version: journal.new_version,
+            rejected_blake3: journal.new_blake3,
+            restored_pid: snap.pid,
+            node_id: snap.node_id,
+        });
+    }
+
+    if installed_blake3 == journal.old_blake3 {
+        let _ = remove_path_any(&exchange);
+        let snap = match controller.inspect_owner() {
+            Ok(s) if s.services_running && s.node_id == journal.expected_node_id => s,
+            _ => {
+                let entry = resolve_entrypoint(&installed, &journal.entrypoint)?;
+                let pid = controller.start_owner(&entry)?;
+                wait_owner_healthy(
+                    controller,
+                    pid,
+                    &journal.expected_node_id,
+                    None,
+                    startup_timeout,
+                    stability_hold,
+                    poll_interval,
+                )?
+            }
+        };
+        let _ = fs::remove_file(&pending_path);
+        return Ok(RecoveryOutcome::CleanedPreSwap {
+            restored_pid: snap.pid,
+            node_id: snap.node_id,
+        });
+    }
+
+    bail!(
+        "cannot recover pending handover: installed digest {} matches neither old ({}) nor new ({})",
+        installed_blake3,
+        journal.old_blake3,
+        journal.new_blake3
+    )
+}
+
+/// Real local OS + local HTTP MCP controller for production single-machine handovers.
+#[derive(Clone, Debug)]
+pub struct LocalMcpOwnerController {
+    pub data_dir: PathBuf,
+    pub url: String,
+    pub launch_args: Vec<OsString>,
+    pub owner_pid_file: PathBuf,
+}
+
+impl LocalMcpOwnerController {
+    fn read_pid_hint(&self) -> Result<u32> {
+        let text = fs::read_to_string(&self.owner_pid_file)
+            .with_context(|| format!("read owner pid file {}", self.owner_pid_file.display()))?;
+        let pid: u32 = text.trim().parse().context("parse owner pid")?;
+        if pid <= 1 {
+            bail!("refusing invalid owner pid {pid}");
+        }
+        Ok(pid)
+    }
+
+    fn write_pid_hint(&self, pid: u32) -> Result<()> {
+        if let Some(parent) = self.owner_pid_file.parent() {
+            ensure_private_dir(parent)?;
+        }
+        fs::write(&self.owner_pid_file, format!("{pid}\n"))?;
+        Ok(())
+    }
+}
+
+impl OwnerController for LocalMcpOwnerController {
+    fn inspect_owner(&self) -> Result<OwnerSnapshot> {
+        let layout = Layout::new(self.data_dir.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let doc: Value = runtime.block_on(async {
+            let mut client = Client::connect(&layout, &self.url).await?;
+            let result = client.call("config_inspect", json!({})).await?;
+            client.close().await;
+            if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                bail!("config_inspect returned error");
+            }
+            let text = result
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+                .context("missing text body in config_inspect response")?;
+            serde_json::from_str(text).context("parse config_inspect JSON")
+        })?;
+        let node_id = doc["node_id"]
+            .as_str()
+            .context("missing node_id in config_inspect")?
+            .to_owned();
+        let rt = &doc["runtime"];
+        let services_running = rt["services"].as_str() == Some("running")
+            && rt["sync_running"].as_bool() == Some(true)
+            && rt["maintenance_running"].as_bool() == Some(true)
+            && rt["session_failed"].as_bool() != Some(true)
+            && rt["zooid_placement_failed"].as_bool() != Some(true)
+            && rt["zooid_placement_provision_lost"].as_bool() != Some(true)
+            && rt["zooid_placement_lost_runs"].as_u64().unwrap_or(0) == 0;
+        let mut workspaces = BTreeMap::new();
+        if let Some(ws_list) = doc["workspaces"].as_array() {
+            for ws in ws_list {
+                let id = ws["workspace"].as_str().unwrap_or_default().to_owned();
+                let label = ws["label"].as_str().unwrap_or_default().to_owned();
+                let mut roles = Vec::new();
+                if let Some(role_list) = ws["roles"].as_array() {
+                    for r in role_list {
+                        let role = r["role"].as_str().unwrap_or_default().to_owned();
+                        let root = r["root"].as_str().unwrap_or_default().to_owned();
+                        roles.push((role, root));
+                    }
+                }
+                roles.sort();
+                workspaces.insert(id, (label, roles));
+            }
+        }
+        let pid = self.read_pid_hint()?;
+        Ok(OwnerSnapshot {
+            pid,
+            node_id,
+            workspaces,
+            services_running,
+        })
+    }
+
+    fn stop_owner(&self, pid: u32, timeout: Duration) -> Result<()> {
+        if pid <= 1 {
+            bail!("refusing to stop pid {pid}");
+        }
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                bail!("SIGTERM pid {pid} failed: {err}");
+            }
+            return Ok(());
+        }
+        let deadline = Instant::now() + timeout;
+        while self.is_pid_alive(pid) {
+            if Instant::now() >= deadline {
+                bail!("timed out draining owner pid {pid} (no forced kill)");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    fn start_owner(&self, installed_entrypoint: &Path) -> Result<u32> {
+        let child = Command::new(installed_entrypoint)
+            .args(&self.launch_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("spawn updated owner {}", installed_entrypoint.display()))?;
+        let pid = child.id();
+        self.write_pid_hint(pid)?;
+        Ok(pid)
+    }
+
+    fn is_pid_alive(&self, pid: u32) -> bool {
+        if pid <= 1 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        )
+    }
+}
+
+const UPDATE_HELP: &str = "\
+usage: erlkonig update <command> [options]
+
+Commands:
+  sign     --artifact PATH --version VER [--target TRIPLE] [--entrypoint REL]
+           [--schema N] --seed-file PATH --out MANIFEST.toml
+  verify   --artifact PATH --manifest MANIFEST.toml --trust-key HEX...
+           [--target TRIPLE] [--schema N] [--state-dir DIR]
+           [--allow-irreversible] [--retry-rejected]
+  status   --state-dir DIR
+  apply    --installed PATH --artifact PATH --manifest MANIFEST.toml
+           --trust-key HEX... --state-dir DIR --data-dir PATH --url URL
+           --pid-file PATH [--allow-irreversible] [--retry-rejected]
+           -- <launch-args...>
+  recover  --state-dir DIR --data-dir PATH --url URL --pid-file PATH
+           -- <launch-args...>
+";
+
+/// CLI entrypoint shared by `erlkonig-cli`, `erlkonig-linux`, and `erlkonig-mac`.
+pub fn run_update_command<I>(args: I) -> Result<()>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut it = args.into_iter();
+    let Some(sub) = it.next() else {
+        print!("{UPDATE_HELP}");
+        return Ok(());
+    };
+    let sub_str = sub.to_string_lossy();
+    if sub_str == "--help" || sub_str == "-h" || sub_str == "help" {
+        print!("{UPDATE_HELP}");
+        return Ok(());
+    }
+    let rest: Vec<OsString> = it.collect();
+    match sub_str.as_ref() {
+        "sign" => cli_sign(&rest),
+        "verify" => cli_verify(&rest),
+        "status" => cli_status(&rest),
+        "apply" => cli_apply(&rest),
+        "recover" => cli_recover(&rest),
+        other => bail!("unknown update command `{other}`; run `erlkonig update --help`"),
+    }
+}
+
+fn next_val(args: &[OsString], idx: &mut usize, flag: &str) -> Result<OsString> {
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| anyhow!("missing value for {flag}"))
+}
+
+fn next_str(args: &[OsString], idx: &mut usize, flag: &str) -> Result<String> {
+    Ok(next_val(args, idx, flag)?.to_string_lossy().into_owned())
+}
+
+fn load_seed_signer(path: &Path) -> Result<Signer> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read 32-byte hex ML-DSA-44 seed {}", path.display()))?;
+    let bytes = hex::decode(raw.trim()).context("decode hex ML-DSA-44 seed")?;
+    let seed: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow!("ML-DSA-44 seed file must hold exactly 32 bytes (64 hex chars)"))?;
+    Signer::ml_dsa_44_from_seed(&seed).map_err(|_| anyhow!("derive ML-DSA-44 signer from seed"))
+}
+
+fn cli_sign(args: &[OsString]) -> Result<()> {
+    let mut artifact: Option<PathBuf> = None;
+    let mut version: Option<String> = None;
+    let mut target = HOST_TARGET.to_owned();
+    let mut entrypoint = String::new();
+    let mut schema = CURRENT_ROLLBACK_SCHEMA;
+    let mut seed_file: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_string_lossy().as_ref() {
+            "--artifact" => artifact = Some(PathBuf::from(next_val(args, &mut i, "--artifact")?)),
+            "--version" => version = Some(next_str(args, &mut i, "--version")?),
+            "--target" => target = next_str(args, &mut i, "--target")?,
+            "--entrypoint" => entrypoint = next_str(args, &mut i, "--entrypoint")?,
+            "--schema" => schema = next_str(args, &mut i, "--schema")?.parse()?,
+            "--seed-file" => {
+                seed_file = Some(PathBuf::from(next_val(args, &mut i, "--seed-file")?))
+            }
+            "--out" => out_path = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            other => bail!("unknown flag `{other}` for `erlkonig update sign`"),
+        }
+        i += 1;
+    }
+
+    let artifact = artifact.context("--artifact is required")?;
+    let version = version.context("--version is required")?;
+    let seed_file = seed_file.context("--seed-file is required")?;
+    let out_path = out_path.context("--out is required")?;
+    let signer = load_seed_signer(&seed_file)?;
+    let manifest = sign_artifact(&artifact, &version, &target, &entrypoint, schema, &signer)?;
+    let toml_text = manifest.to_toml_string()?;
+    fs::write(&out_path, toml_text)
+        .with_context(|| format!("write manifest {}", out_path.display()))?;
+    println!(
+        "signed {} ({}) blake3={} key={}",
+        manifest.version, manifest.target, manifest.artifact_blake3, manifest.public_key
+    );
+    Ok(())
+}
+
+fn cli_verify(args: &[OsString]) -> Result<()> {
+    let mut artifact: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut trusted_keys = Vec::new();
+    let mut target = HOST_TARGET.to_owned();
+    let mut schema = CURRENT_ROLLBACK_SCHEMA;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut allow_irreversible = false;
+    let mut retry_rejected = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_string_lossy().as_ref() {
+            "--artifact" => artifact = Some(PathBuf::from(next_val(args, &mut i, "--artifact")?)),
+            "--manifest" => {
+                manifest_path = Some(PathBuf::from(next_val(args, &mut i, "--manifest")?))
+            }
+            "--trust-key" => {
+                trusted_keys.push(parse_public_key_hex(&next_str(
+                    args,
+                    &mut i,
+                    "--trust-key",
+                )?)?)
+            }
+            "--target" => target = next_str(args, &mut i, "--target")?,
+            "--schema" => schema = next_str(args, &mut i, "--schema")?.parse()?,
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_val(args, &mut i, "--state-dir")?))
+            }
+            "--allow-irreversible" => allow_irreversible = true,
+            "--retry-rejected" => retry_rejected = true,
+            other => bail!("unknown flag `{other}` for `erlkonig update verify`"),
+        }
+        i += 1;
+    }
+
+    let artifact = artifact.context("--artifact is required")?;
+    let manifest_path = manifest_path.context("--manifest is required")?;
+    let manifest = UpdateManifest::parse_toml(&fs::read_to_string(&manifest_path)?)?;
+    let rejected = match &state_dir {
+        Some(dir) => Some(load_rejected_store(dir)?),
+        None => None,
+    };
+    let verified = verify_candidate(
+        &artifact,
+        &manifest,
+        &trusted_keys,
+        &target,
+        schema,
+        allow_irreversible,
+        rejected.as_ref(),
+        retry_rejected,
+    )?;
+    println!(
+        "verified {} ({}) blake3={}",
+        verified.version, verified.target, verified.artifact_blake3
+    );
+    Ok(())
+}
+
+fn cli_status(args: &[OsString]) -> Result<()> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_string_lossy().as_ref() {
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_val(args, &mut i, "--state-dir")?))
+            }
+            other => bail!("unknown flag `{other}` for `erlkonig update status`"),
+        }
+        i += 1;
+    }
+    let state_dir = state_dir.context("--state-dir is required")?;
+    match load_pending_handover(&state_dir)? {
+        Some(p) => println!(
+            "pending: phase={:?} version={} new={} old={}",
+            p.phase,
+            p.new_version,
+            &p.new_blake3[..12.min(p.new_blake3.len())],
+            &p.old_blake3[..12.min(p.old_blake3.len())]
+        ),
+        None => println!("pending: none"),
+    }
+    match load_last_update(&state_dir)? {
+        Some(last) => println!(
+            "last_update: version={} blake3={} completed_at={}",
+            last.version,
+            &last.new_blake3[..12.min(last.new_blake3.len())],
+            last.completed_at_tai
+        ),
+        None => println!("last_update: none"),
+    }
+    let rejected = load_rejected_store(&state_dir)?;
+    if rejected.rejected.is_empty() {
+        println!("rejected: none");
+    } else {
+        for r in rejected.rejected {
+            println!(
+                "rejected: version={} blake3={} at={} reason={}",
+                r.version,
+                &r.artifact_blake3[..12.min(r.artifact_blake3.len())],
+                r.recorded_at_tai,
+                r.reason
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cli_apply(args: &[OsString]) -> Result<()> {
+    let mut installed: Option<PathBuf> = None;
+    let mut artifact: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut trusted_keys = Vec::new();
+    let mut state_dir: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut url: Option<String> = None;
+    let mut pid_file: Option<PathBuf> = None;
+    let mut allow_irreversible = false;
+    let mut retry_rejected = false;
+    let mut launch_args = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].to_string_lossy();
+        if tok == "--" {
+            launch_args.extend_from_slice(&args[i + 1..]);
+            break;
+        }
+        match tok.as_ref() {
+            "--installed" => {
+                installed = Some(PathBuf::from(next_val(args, &mut i, "--installed")?))
+            }
+            "--artifact" => artifact = Some(PathBuf::from(next_val(args, &mut i, "--artifact")?)),
+            "--manifest" => {
+                manifest_path = Some(PathBuf::from(next_val(args, &mut i, "--manifest")?))
+            }
+            "--trust-key" => {
+                trusted_keys.push(parse_public_key_hex(&next_str(
+                    args,
+                    &mut i,
+                    "--trust-key",
+                )?)?)
+            }
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_val(args, &mut i, "--state-dir")?))
+            }
+            "--data-dir" => data_dir = Some(PathBuf::from(next_val(args, &mut i, "--data-dir")?)),
+            "--url" => url = Some(next_str(args, &mut i, "--url")?),
+            "--pid-file" => pid_file = Some(PathBuf::from(next_val(args, &mut i, "--pid-file")?)),
+            "--allow-irreversible" => allow_irreversible = true,
+            "--retry-rejected" => retry_rejected = true,
+            other => bail!("unknown flag `{other}` for `erlkonig update apply`"),
+        }
+        i += 1;
+    }
+
+    let manifest =
+        UpdateManifest::parse_toml(&fs::read_to_string(manifest_path.context("--manifest")?)?)?;
+    let opts = ApplyOptions {
+        installed_path: installed.context("--installed")?,
+        candidate_path: artifact.context("--artifact")?,
+        manifest,
+        trusted_keys,
+        state_dir: state_dir.context("--state-dir")?,
+        expected_target: HOST_TARGET.to_owned(),
+        current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+        allow_irreversible,
+        retry_rejected,
+        drain_timeout: Duration::from_secs(600),
+        startup_timeout: Duration::from_secs(600),
+        stability_hold: Duration::from_secs(10),
+        poll_interval: Duration::from_millis(250),
+    };
+    let controller = LocalMcpOwnerController {
+        data_dir: data_dir.context("--data-dir")?,
+        url: url.context("--url")?,
+        launch_args,
+        owner_pid_file: pid_file.context("--pid-file")?,
+    };
+    match apply_update(&opts, &controller)? {
+        UpdateOutcome::Updated {
+            version,
+            new_blake3,
+            new_pid,
+            node_id,
+            ..
+        } => {
+            println!(
+                "updated: version={version} pid={new_pid} node={node_id} blake3={}",
+                &new_blake3[..12]
+            );
+            Ok(())
+        }
+        UpdateOutcome::RolledBack {
+            version,
+            rejected_blake3,
+            reason,
+            restored_pid,
+            node_id,
+        } => {
+            bail!(
+                "update {version} ({}) failed and rolled back cleanly to pid={restored_pid} node={node_id}: {reason}",
+                &rejected_blake3[..12]
+            )
+        }
+    }
+}
+
+fn cli_recover(args: &[OsString]) -> Result<()> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut url: Option<String> = None;
+    let mut pid_file: Option<PathBuf> = None;
+    let mut launch_args = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].to_string_lossy();
+        if tok == "--" {
+            launch_args.extend_from_slice(&args[i + 1..]);
+            break;
+        }
+        match tok.as_ref() {
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_val(args, &mut i, "--state-dir")?))
+            }
+            "--data-dir" => data_dir = Some(PathBuf::from(next_val(args, &mut i, "--data-dir")?)),
+            "--url" => url = Some(next_str(args, &mut i, "--url")?),
+            "--pid-file" => pid_file = Some(PathBuf::from(next_val(args, &mut i, "--pid-file")?)),
+            other => bail!("unknown flag `{other}` for `erlkonig update recover`"),
+        }
+        i += 1;
+    }
+
+    let controller = LocalMcpOwnerController {
+        data_dir: data_dir.context("--data-dir")?,
+        url: url.context("--url")?,
+        launch_args,
+        owner_pid_file: pid_file.context("--pid-file")?,
+    };
+    let outcome = recover_handover(
+        &state_dir.context("--state-dir")?,
+        &controller,
+        Duration::from_secs(600),
+        Duration::from_secs(600),
+        Duration::from_secs(10),
+        Duration::from_millis(250),
+    )?;
+    println!("recover: {outcome:?}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use tempfile::tempdir;
+    use triblespace::core::repo::pile::Pile;
+    use triblespace::prelude::{BlobStorePut, blobencodings::UTF8String};
+
+    fn make_exec(path: &Path, body: &str) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn pq_signer(seed: u8) -> (Signer, PublicKey) {
+        let signer = Signer::ml_dsa_44_from_seed(&[seed; 32]).unwrap();
+        let pk = parse_public_key_hex(&encode_public_key_hex(&signer.public_key())).unwrap();
+        (signer, pk)
+    }
+
+    fn sample_workspaces() -> BTreeMap<String, (String, Vec<(String, String)>)> {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "27869C87".to_owned(),
+            (
+                "private".to_owned(),
+                vec![("goals".to_owned(), "blake3:aaaa".to_owned())],
+            ),
+        );
+        m
+    }
+
+    struct MockController {
+        running_pid: RefCell<Option<u32>>,
+        next_pid: RefCell<u32>,
+        node_id: String,
+        workspaces: BTreeMap<String, (String, Vec<(String, String)>)>,
+        stop_count: RefCell<usize>,
+        start_count: RefCell<usize>,
+        /// Predicate on installed file bytes: returns true if started binary stays healthy.
+        healthy_if: Box<dyn Fn(&[u8]) -> bool>,
+    }
+
+    impl MockController {
+        fn new(healthy_if: impl Fn(&[u8]) -> bool + 'static) -> Self {
+            Self {
+                running_pid: RefCell::new(Some(100)),
+                next_pid: RefCell::new(200),
+                node_id: "node-single-machine".to_owned(),
+                workspaces: sample_workspaces(),
+                stop_count: RefCell::new(0),
+                start_count: RefCell::new(0),
+                healthy_if: Box::new(healthy_if),
+            }
+        }
+    }
+
+    impl OwnerController for MockController {
+        fn inspect_owner(&self) -> Result<OwnerSnapshot> {
+            let pid = self
+                .running_pid
+                .borrow()
+                .ok_or_else(|| anyhow!("no owner running"))?;
+            Ok(OwnerSnapshot {
+                pid,
+                node_id: self.node_id.clone(),
+                workspaces: self.workspaces.clone(),
+                services_running: true,
+            })
+        }
+
+        fn stop_owner(&self, pid: u32, _timeout: Duration) -> Result<()> {
+            assert_eq!(*self.running_pid.borrow(), Some(pid));
+            *self.stop_count.borrow_mut() += 1;
+            *self.running_pid.borrow_mut() = None;
+            Ok(())
+        }
+
+        fn start_owner(&self, installed_entrypoint: &Path) -> Result<u32> {
+            *self.start_count.borrow_mut() += 1;
+            let bytes = fs::read(installed_entrypoint)?;
+            let pid = *self.next_pid.borrow();
+            *self.next_pid.borrow_mut() += 1;
+            if (self.healthy_if)(&bytes) {
+                *self.running_pid.borrow_mut() = Some(pid);
+            } else {
+                // Simulates an unhealthy candidate crashing immediately on first start.
+                *self.running_pid.borrow_mut() = None;
+            }
+            Ok(pid)
+        }
+
+        fn is_pid_alive(&self, pid: u32) -> bool {
+            *self.running_pid.borrow() == Some(pid)
+        }
+    }
+
+    #[test]
+    fn untrusted_or_tampered_candidate_is_refused_before_draining_owner() {
+        let tmp = tempdir().unwrap();
+        let installed = tmp.path().join("bin/erlkonig");
+        let candidate = tmp.path().join("stage/erlkonig-v2");
+        let state_dir = tmp.path().join("state");
+        make_exec(&installed, "#!/bin/sh\necho v1\n");
+        make_exec(&candidate, "#!/bin/sh\necho v2\n");
+
+        let (trusted_signer, trusted_pk) = pq_signer(11);
+        let (untrusted_signer, _) = pq_signer(22);
+
+        // 1. Untrusted publisher key -> refused before drain.
+        let untrusted_manifest = sign_artifact(
+            &candidate,
+            "0.2.0",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA,
+            &untrusted_signer,
+        )
+        .unwrap();
+        let ctl = MockController::new(|_| true);
+        let err = apply_update(
+            &ApplyOptions {
+                installed_path: installed.clone(),
+                candidate_path: candidate.clone(),
+                manifest: untrusted_manifest,
+                trusted_keys: vec![trusted_pk.clone()],
+                state_dir: state_dir.clone(),
+                expected_target: HOST_TARGET.to_owned(),
+                current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+                allow_irreversible: false,
+                retry_rejected: false,
+                drain_timeout: Duration::from_secs(2),
+                startup_timeout: Duration::from_secs(2),
+                stability_hold: Duration::ZERO,
+                poll_interval: Duration::from_millis(5),
+            },
+            &ctl,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("untrusted"), "{err:#}");
+        assert_eq!(*ctl.stop_count.borrow(), 0, "owner must never be drained");
+
+        // 2. Valid ML-DSA-44 signature, then 1-byte tamper -> refused before drain.
+        let valid_manifest = sign_artifact(
+            &candidate,
+            "0.2.0",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA,
+            &trusted_signer,
+        )
+        .unwrap();
+        make_exec(&candidate, "#!/bin/sh\necho v2-tampered\n");
+        let err = apply_update(
+            &ApplyOptions {
+                installed_path: installed.clone(),
+                candidate_path: candidate.clone(),
+                manifest: valid_manifest,
+                trusted_keys: vec![trusted_pk.clone()],
+                state_dir: state_dir.clone(),
+                expected_target: HOST_TARGET.to_owned(),
+                current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+                allow_irreversible: false,
+                retry_rejected: false,
+                drain_timeout: Duration::from_secs(2),
+                startup_timeout: Duration::from_secs(2),
+                stability_hold: Duration::ZERO,
+                poll_interval: Duration::from_millis(5),
+            },
+            &ctl,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("tampered"), "{err:#}");
+        assert_eq!(*ctl.stop_count.borrow(), 0);
+
+        // 3. Incompatible rollback schema -> refused before drain.
+        make_exec(&candidate, "#!/bin/sh\necho v2\n");
+        let incompatible_manifest = sign_artifact(
+            &candidate,
+            "0.3.0",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA + 1,
+            &trusted_signer,
+        )
+        .unwrap();
+        let err = apply_update(
+            &ApplyOptions {
+                installed_path: installed.clone(),
+                candidate_path: candidate.clone(),
+                manifest: incompatible_manifest,
+                trusted_keys: vec![trusted_pk],
+                state_dir,
+                expected_target: HOST_TARGET.to_owned(),
+                current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+                allow_irreversible: false,
+                retry_rejected: false,
+                drain_timeout: Duration::from_secs(2),
+                startup_timeout: Duration::from_secs(2),
+                stability_hold: Duration::ZERO,
+                poll_interval: Duration::from_millis(5),
+            },
+            &ctl,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("rollback schema"), "{err:#}");
+        assert_eq!(*ctl.stop_count.borrow(), 0);
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "#!/bin/sh\necho v1\n");
+    }
+
+    #[test]
+    fn unhealthy_signed_candidate_rolls_back_and_blocks_retry_loop() {
+        let tmp = tempdir().unwrap();
+        let installed = tmp.path().join("bin/erlkonig");
+        let candidate = tmp.path().join("stage/erlkonig-bad");
+        let state_dir = tmp.path().join("state");
+        make_exec(&installed, "#!/bin/sh\necho GOOD_V1\n");
+        make_exec(&candidate, "#!/bin/sh\necho BAD_V2\n");
+
+        let (signer, pk) = pq_signer(33);
+        let manifest = sign_artifact(
+            &candidate,
+            "0.2.0-bad",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+
+        let ctl = MockController::new(|bytes| bytes.windows(7).any(|w| w == b"GOOD_V1"));
+        let opts = ApplyOptions {
+            installed_path: installed.clone(),
+            candidate_path: candidate.clone(),
+            manifest: manifest.clone(),
+            trusted_keys: vec![pk],
+            state_dir: state_dir.clone(),
+            expected_target: HOST_TARGET.to_owned(),
+            current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+            allow_irreversible: false,
+            retry_rejected: false,
+            drain_timeout: Duration::from_secs(2),
+            startup_timeout: Duration::from_secs(2),
+            stability_hold: Duration::ZERO,
+            poll_interval: Duration::from_millis(5),
+        };
+
+        let outcome = apply_update(&opts, &ctl).unwrap();
+        match outcome {
+            UpdateOutcome::RolledBack {
+                version,
+                rejected_blake3,
+                restored_pid,
+                node_id,
+                ..
+            } => {
+                assert_eq!(version, "0.2.0-bad");
+                assert_eq!(rejected_blake3, manifest.artifact_blake3);
+                assert_eq!(restored_pid, 201);
+                assert_eq!(node_id, "node-single-machine");
+            }
+            other => panic!("expected RolledBack, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "#!/bin/sh\necho GOOD_V1\n");
+        assert!(load_pending_handover(&state_dir).unwrap().is_none());
+
+        // Second attempt with exact same bad candidate must refuse BEFORE draining!
+        let stops_before = *ctl.stop_count.borrow();
+        let err = apply_update(&opts, &ctl).unwrap_err();
+        assert!(format!("{err:#}").contains("previously failed update"), "{err:#}");
+        assert_eq!(*ctl.stop_count.borrow(), stops_before);
+    }
+
+    #[test]
+    fn interrupted_handover_after_swap_recovers_single_machine_without_peer() {
+        let tmp = tempdir().unwrap();
+        let installed = tmp.path().join("bin/erlkonig");
+        let state_dir = tmp.path().join("state");
+        let exchange_slot = state_dir.join(EXCHANGE_DIR).join(EXCHANGE_SLOT_NAME);
+        // Simulate crash right after atomic swap: BAD_V2 sits at installed, GOOD_V1 sits in exchange_slot.
+        make_exec(&installed, "#!/bin/sh\necho BAD_V2\n");
+        make_exec(&exchange_slot, "#!/bin/sh\necho GOOD_V1\n");
+        let old_blake3 = hex::encode(hash_artifact_tree(&exchange_slot).unwrap());
+        let new_blake3 = hex::encode(hash_artifact_tree(&installed).unwrap());
+
+        let journal = PendingHandover {
+            phase: HandoverPhase::Swapped,
+            installed_path: installed.to_string_lossy().into_owned(),
+            exchange_path: exchange_slot.to_string_lossy().into_owned(),
+            entrypoint: String::new(),
+            old_blake3,
+            new_blake3: new_blake3.clone(),
+            new_version: "0.2.0-interrupted".to_owned(),
+            expected_node_id: "node-single-machine".to_owned(),
+            rollback_compatible: true,
+            started_at_tai: now_tai_string(),
+        };
+        write_atomic_toml(&state_dir.join(PENDING_HANDOVER_FILE), &journal).unwrap();
+
+        let ctl = MockController::new(|bytes| bytes.windows(7).any(|w| w == b"GOOD_V1"));
+        *ctl.running_pid.borrow_mut() = None; // crashed with no owner alive
+
+        let outcome = recover_handover(
+            &state_dir,
+            &ctl,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::ZERO,
+            Duration::from_millis(5),
+        )
+        .unwrap();
+        match outcome {
+            RecoveryOutcome::RestoredPrevious {
+                rejected_version,
+                rejected_blake3,
+                restored_pid,
+                node_id,
+            } => {
+                assert_eq!(rejected_version, "0.2.0-interrupted");
+                assert_eq!(rejected_blake3, new_blake3);
+                assert_eq!(restored_pid, 200);
+                assert_eq!(node_id, "node-single-machine");
+            }
+            other => panic!("expected RestoredPrevious, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "#!/bin/sh\necho GOOD_V1\n");
+        assert!(load_pending_handover(&state_dir).unwrap().is_none());
+        let rejected = load_rejected_store(&state_dir).unwrap();
+        assert_eq!(rejected.rejected.len(), 1);
+        assert_eq!(rejected.rejected[0].artifact_blake3, new_blake3);
+    }
+
+    #[test]
+    fn directory_bundle_swaps_atomically_and_refuses_escaping_symlink() {
+        let tmp = tempdir().unwrap();
+        let bad_bundle = tmp.path().join("Bad.app");
+        fs::create_dir_all(bad_bundle.join("Contents/MacOS")).unwrap();
+        make_exec(&bad_bundle.join("Contents/MacOS/erlkonig"), "#!/bin/sh\necho ok\n");
+        std::os::unix::fs::symlink("../../../etc/passwd", bad_bundle.join("Contents/MacOS/escape"))
+            .unwrap();
+        let err = hash_artifact_tree(&bad_bundle).unwrap_err();
+        assert!(format!("{err:#}").contains("escaping update bundle"), "{err:#}");
+
+        // Valid bundle with internal relative symlink swaps atomically and updates cleanly.
+        let installed = tmp.path().join("Erlkonig.app");
+        let candidate = tmp.path().join("Candidate.app");
+        let state_dir = tmp.path().join("state");
+        make_exec(&installed.join("Contents/MacOS/erlkonig"), "#!/bin/sh\necho BUNDLE_V1\n");
+        make_exec(&candidate.join("Contents/MacOS/erlkonig"), "#!/bin/sh\necho BUNDLE_V2\n");
+        std::os::unix::fs::symlink("erlkonig", candidate.join("Contents/MacOS/erlkonig-link"))
+            .unwrap();
+
+        let (signer, pk) = pq_signer(44);
+        let manifest = sign_artifact(
+            &candidate,
+            "0.2.0-bundle",
+            HOST_TARGET,
+            "Contents/MacOS/erlkonig",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+
+        let ctl = MockController::new(|_| true);
+        let outcome = apply_update(
+            &ApplyOptions {
+                installed_path: installed.clone(),
+                candidate_path: candidate,
+                manifest,
+                trusted_keys: vec![pk],
+                state_dir: state_dir.clone(),
+                expected_target: HOST_TARGET.to_owned(),
+                current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+                allow_irreversible: false,
+                retry_rejected: false,
+                drain_timeout: Duration::from_secs(2),
+                startup_timeout: Duration::from_secs(2),
+                stability_hold: Duration::ZERO,
+                poll_interval: Duration::from_millis(5),
+            },
+            &ctl,
+        )
+        .unwrap();
+        assert!(matches!(outcome, UpdateOutcome::Updated { version, .. } if version == "0.2.0-bundle"));
+        assert_eq!(
+            fs::read_to_string(installed.join("Contents/MacOS/erlkonig")).unwrap(),
+            "#!/bin/sh\necho BUNDLE_V2\n"
+        );
+        // Retained rollback bundle holds exact v1.
+        assert_eq!(
+            fs::read_to_string(
+                state_dir
+                    .join(EXCHANGE_DIR)
+                    .join(EXCHANGE_SLOT_NAME)
+                    .join("Contents/MacOS/erlkonig")
+            )
+            .unwrap(),
+            "#!/bin/sh\necho BUNDLE_V1\n"
+        );
+    }
+
+    /// Real-process single-machine end-to-end test: spawns actual child OS processes
+    /// serving a live loopback status socket over a real TribleSpace `self.pile`,
+    /// proves automatic rollback of a signed crashing v2 without touching the pile,
+    /// blocks retry of the bad digest, then proves clean v1 -> v2 handover with preserved data.
+    #[test]
+    fn real_os_process_self_update_and_rollback_preserves_pile() {
+        let tmp = tempdir().unwrap();
+        let pile_path = tmp.path().join("self.pile");
+        {
+            File::create(&pile_path).unwrap();
+            let mut pile = Pile::open(&pile_path).unwrap();
+            let blob: Blob<UTF8String> =
+                Blob::new(Bytes::from_source(b"preserved-customer-note".to_vec()));
+            let _ = pile.put::<UTF8String, _>(blob).unwrap();
+            pile.flush().unwrap();
+            pile.close().unwrap();
+        }
+        let pile_len_before = fs::metadata(&pile_path).unwrap().len();
+        assert!(pile_len_before > 0);
+
+        // Allocate an ephemeral free loopback port.
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let installed = tmp.path().join("app/erlkonig");
+        let bad_v2 = tmp.path().join("stage/erlkonig-bad");
+        let good_v2 = tmp.path().join("stage/erlkonig-good");
+        let state_dir = tmp.path().join("state");
+
+        // Real executable scripts that bind the TCP port, verify the pile exists and is non-empty,
+        // print `PID NODE VERSION PILE_LEN`, and exit cleanly on SIGTERM.
+        let server_script = |ver: &str| {
+            r#"#!/usr/bin/env python3
+import os, signal, socket, sys
+port = int(sys.argv[1])
+pile = sys.argv[2]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', port))
+s.listen(8)
+s.settimeout(0.1)
+stop = False
+def on_term(*_):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, on_term)
+while not stop:
+    try:
+        c, _ = s.accept()
+        sz = os.path.getsize(pile)
+        c.sendall(f'{os.getpid()} node-real __VER__ {sz}\n'.encode())
+        c.close()
+    except socket.timeout:
+        pass
+s.close()
+"#
+            .replace("__VER__", ver)
+        };
+        make_exec(&installed, &server_script("v1"));
+        make_exec(&bad_v2, "#!/bin/sh\nexit 42\n");
+        make_exec(&good_v2, &server_script("v2"));
+
+        struct RealProcessController {
+            port: u16,
+            pile_path: PathBuf,
+            children: RefCell<Vec<std::process::Child>>,
+        }
+        impl Drop for RealProcessController {
+            fn drop(&mut self) {
+                for child in self.children.borrow_mut().iter_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        impl OwnerController for RealProcessController {
+            fn inspect_owner(&self) -> Result<OwnerSnapshot> {
+                let stream = std::net::TcpStream::connect(("127.0.0.1", self.port))?;
+                stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line)?;
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() != 4 {
+                    bail!("unexpected status line: {line:?}");
+                }
+                let pid: u32 = parts[0].parse()?;
+                let node_id = parts[1].to_owned();
+                let pile_sz = parts[3].to_owned();
+                let mut workspaces = BTreeMap::new();
+                workspaces.insert(
+                    "ws-customer".to_owned(),
+                    ("private".to_owned(), vec![("pile_bytes".to_owned(), pile_sz)]),
+                );
+                Ok(OwnerSnapshot {
+                    pid,
+                    node_id,
+                    workspaces,
+                    services_running: true,
+                })
+            }
+            fn stop_owner(&self, pid: u32, timeout: Duration) -> Result<()> {
+                let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                    bail!("SIGTERM failed");
+                }
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let exited = {
+                        let mut list = self.children.borrow_mut();
+                        let mut done = false;
+                        for child in list.iter_mut() {
+                            if child.id() == pid && child.try_wait()?.is_some() {
+                                done = true;
+                            }
+                        }
+                        done
+                    };
+                    if exited || !self.is_pid_alive(pid) {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        bail!("timed out stopping pid {pid}");
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+            fn start_owner(&self, installed_entrypoint: &Path) -> Result<u32> {
+                let child = Command::new(installed_entrypoint)
+                    .arg(self.port.to_string())
+                    .arg(&self.pile_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()?;
+                let pid = child.id();
+                self.children.borrow_mut().push(child);
+                Ok(pid)
+            }
+            fn is_pid_alive(&self, pid: u32) -> bool {
+                for child in self.children.borrow_mut().iter_mut() {
+                    if child.id() == pid {
+                        return matches!(child.try_wait(), Ok(None));
+                    }
+                }
+                unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+            }
+        }
+
+        let ctl = RealProcessController {
+            port,
+            pile_path: pile_path.clone(),
+            children: RefCell::new(Vec::new()),
+        };
+        let v1_pid = ctl.start_owner(&installed).unwrap();
+        let before = wait_owner_healthy(
+            &ctl,
+            v1_pid,
+            "node-real",
+            None,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            Duration::from_millis(25),
+        )
+        .unwrap();
+        assert_eq!(before.pid, v1_pid);
+
+        let (signer, pk) = pq_signer(55);
+        let bad_manifest = sign_artifact(
+            &bad_v2,
+            "0.2.0-crash",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+        let good_manifest = sign_artifact(
+            &good_v2,
+            "0.2.1-good",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+
+        // Step A: Signed crashing v2 rolls back automatically to v1 with pile preserved.
+        let bad_opts = ApplyOptions {
+            installed_path: installed.clone(),
+            candidate_path: bad_v2,
+            manifest: bad_manifest,
+            trusted_keys: vec![pk.clone()],
+            state_dir: state_dir.clone(),
+            expected_target: HOST_TARGET.to_owned(),
+            current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+            allow_irreversible: false,
+            retry_rejected: false,
+            drain_timeout: Duration::from_secs(5),
+            startup_timeout: Duration::from_secs(5),
+            stability_hold: Duration::from_millis(100),
+            poll_interval: Duration::from_millis(25),
+        };
+        let rolled = apply_update(&bad_opts, &ctl).unwrap();
+        assert!(matches!(rolled, UpdateOutcome::RolledBack { version, .. } if version == "0.2.0-crash"));
+        assert_eq!(fs::metadata(&pile_path).unwrap().len(), pile_len_before);
+        // Retry of exact same bad digest is blocked before draining.
+        assert!(apply_update(&bad_opts, &ctl).is_err());
+
+        // Step B: Signed healthy v2 updates cleanly, preserves pile, and retains v1 backup.
+        let good_opts = ApplyOptions {
+            installed_path: installed.clone(),
+            candidate_path: good_v2,
+            manifest: good_manifest,
+            trusted_keys: vec![pk],
+            state_dir: state_dir.clone(),
+            expected_target: HOST_TARGET.to_owned(),
+            current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+            allow_irreversible: false,
+            retry_rejected: false,
+            drain_timeout: Duration::from_secs(5),
+            startup_timeout: Duration::from_secs(5),
+            stability_hold: Duration::from_millis(100),
+            poll_interval: Duration::from_millis(25),
+        };
+        let updated = apply_update(&good_opts, &ctl).unwrap();
+        match updated {
+            UpdateOutcome::Updated {
+                version,
+                new_pid,
+                node_id,
+                ..
+            } => {
+                assert_eq!(version, "0.2.1-good");
+                assert_eq!(node_id, "node-real");
+                assert!(ctl.is_pid_alive(new_pid));
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+        assert_eq!(fs::metadata(&pile_path).unwrap().len(), pile_len_before);
+        let receipt = load_last_update(&state_dir).unwrap().unwrap();
+        assert_eq!(receipt.version, "0.2.1-good");
+        assert!(Path::new(&receipt.previous_backup_path).exists());
+    }
+
+    #[test]
+    fn cli_sign_verify_and_status_round_trip() {
+        let tmp = tempdir().unwrap();
+        let seed_file = tmp.path().join("pub.seed");
+        fs::write(&seed_file, hex::encode([0x42u8; 32])).unwrap();
+        let bin = tmp.path().join("erlkonig-cand");
+        make_exec(&bin, "#!/bin/sh\necho ok\n");
+        let manifest_path = tmp.path().join("manifest.toml");
+        let state_dir = tmp.path().join("state");
+
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        run_update_command(os(&[
+            "sign",
+            "--artifact",
+            bin.to_str().unwrap(),
+            "--version",
+            "0.2.5",
+            "--seed-file",
+            seed_file.to_str().unwrap(),
+            "--out",
+            manifest_path.to_str().unwrap(),
+        ]))
+        .unwrap();
+
+        let manifest = UpdateManifest::parse_toml(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        run_update_command(os(&[
+            "verify",
+            "--artifact",
+            bin.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--trust-key",
+            &manifest.public_key,
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+        ]))
+        .unwrap();
+
+        // Tamper 1 byte -> CLI verify refuses loudly.
+        make_exec(&bin, "#!/bin/sh\necho tampered\n");
+        let err = run_update_command(os(&[
+            "verify",
+            "--artifact",
+            bin.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--trust-key",
+            &manifest.public_key,
+        ]))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("tampered"), "{err:#}");
+
+        run_update_command(os(&["status", "--state-dir", state_dir.to_str().unwrap()])).unwrap();
+    }
+}

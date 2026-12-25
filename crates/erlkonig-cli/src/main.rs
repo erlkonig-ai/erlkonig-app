@@ -45,6 +45,10 @@ fn run() -> Result<bool> {
         erlkonig_core::rust_faculty::run_rust_kit_command(argv.skip(1))?;
         return Ok(true);
     }
+    if argv.peek().is_some_and(|arg| arg == "update") {
+        erlkonig_core::self_update::run_update_command(argv.skip(1))?;
+        return Ok(true);
+    }
     if argv.peek().is_some_and(|arg| arg == "mcp-stdio") {
         erlkonig_core::transport::stdio_command(&argv.collect::<Vec<_>>())
             .map_err(anyhow::Error::msg)?;

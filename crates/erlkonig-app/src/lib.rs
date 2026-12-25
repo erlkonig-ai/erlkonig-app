@@ -49,6 +49,11 @@ pub fn transport_command(args: &[std::ffi::OsString]) -> Result<bool, String> {
             .map_err(|error| format!("{error:#}"))?;
         return Ok(true);
     }
+    if args.first().is_some_and(|arg| arg == "update") {
+        erlkonig_core::self_update::run_update_command(args[1..].iter().cloned())
+            .map_err(|error| format!("{error:#}"))?;
+        return Ok(true);
+    }
     if erlkonig_core::node_cli::run(args).map_err(|error| format!("{error:#}"))? {
         return Ok(true);
     }
@@ -73,6 +78,13 @@ mod tests {
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn update_dispatches_help_and_unknown_subcommand() {
+        assert_eq!(transport_command(&args(&["update", "--help"])), Ok(true));
+        let err = transport_command(&args(&["update", "bogus"])).unwrap_err();
+        assert!(err.contains("unknown update command"), "{err}");
     }
 
     #[test]

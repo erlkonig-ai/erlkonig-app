@@ -49,4 +49,5 @@ mod workspace_sharing;
 
 pub mod faculties_browser;
 
+pub mod self_update;
 pub mod update_catalog;
