@@ -23,6 +23,7 @@ use crate::runtime::{ServiceControl, SharedNode};
 use crate::workspace::{self, Discovery, Workspace};
 
 mod audience;
+mod coverage;
 #[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
 mod local_turns;
 
@@ -85,8 +86,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "config_preflight_workspace_destination",
-        description: "Read-only local evidence for a proposed workspace destination. Name an exact current source revision and existing collection handle, never a label or 'new'. Reports saved source routes, distinct source handles, the exact proposed destination, and this node's native READ/WRITE standing plus its local audience census at each root. No copying, publication, grants, selection or apply mode. Compare destination handles across nodes; equal labels and independent local admission do not establish agreement. This is not an audience-equivalence or migration-authorization check and does not change the private-only migration contract. Missing evidence stays explicit. No network acquisition; local_snapshot_only, exhaustive=false.",
-        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"destination":{"type":"string"}},"required":["observation","source_workspace","destination"],"additionalProperties":false}"#,
+        description: "Read-only local evidence for a proposed workspace destination. Name an exact current source revision and existing collection handle, never a label or 'new'. Reports saved source routes, distinct source handles, the exact proposed destination, and this node's native READ/WRITE standing plus its local audience census at each root. Set include_coverage=true to also survey admitted (data, metadata) commit pairs across readable saved sources and destination-as-admitted-source, returning counts, canonical digests, missing pairs (S minus D), undecided/unavailable/unadmitted/invalid tallies, direct archive residency, and writer-only local_signer_outstanding without leaking data for unreadable roots. Across hosts, missing=0, zero undecided/unavailable/unresident archives and matching destination_admitted_digest establish (union S_h) subseteq D even with destination-only writes; live destination writes between host calls can shift the digest safely. No copying, publication, grants, selection or apply mode. Missing evidence stays explicit. No network acquisition; local_snapshot_only, exhaustive=false.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"destination":{"type":"string"},"include_coverage":{"type":"boolean","default":false}},"required":["observation","source_workspace","destination"],"additionalProperties":false}"#,
     },
     Tool {
         name: "config_migrate_workspace",
@@ -912,6 +913,8 @@ impl ConfigMcp {
                     observation: String,
                     source_workspace: String,
                     destination: String,
+                    #[serde(default)]
+                    include_coverage: bool,
                 }
                 let args: Preflight = mcp::decode_arguments(arguments)?;
                 current(&view, &args.observation)?;
@@ -927,9 +930,23 @@ impl ConfigMcp {
                 let signer = node.writer.id();
                 let observing_node_id = node.writer.node_id();
                 drop(guard);
-                let audience = audience::inspect_collections(&view, signer, observing_node_id,
+                let audience = audience::inspect_collections(&view, signer.clone(), observing_node_id,
                     audience::AudienceRequest { roots })?;
-                json!({
+                let mut not_established = vec![
+                    "cross-node destination agreement",
+                    "audience equivalence",
+                    "global privacy",
+                    "remote writer completion",
+                    "permission to migrate",
+                ];
+                let coverage = if args.include_coverage {
+                    not_established.push("live destination writes between host calls can shift destination_admitted_digest safely");
+                    not_established.push("nested payload blob residency and attached faculty index visibility (verify with an ordinary tool read and check for unread warnings)");
+                    Some(coverage::inspect_coverage(&view, &signer, &sources, destination, &audience)?)
+                } else {
+                    None
+                };
+                let mut out = json!({
                     "observation":args.observation,
                     "source_workspace":format!("{source_id:X}"),
                     "source_routes":source.routes.iter().map(|(&r,&h)| role_json(r,h)).collect::<Vec<_>>(),
@@ -938,9 +955,12 @@ impl ConfigMcp {
                     "destination":handle(destination),
                     "applied":false,
                     "audience":audience,
-                    "not_established":["cross-node destination agreement", "audience equivalence",
-                        "global privacy", "remote writer completion", "permission to migrate"],
-                })
+                    "not_established":not_established,
+                });
+                if let Some(coverage) = coverage {
+                    out["coverage"] = coverage;
+                }
+                out
             }
             "config_migrate_workspace" => {
                 let args: MigrateWorkspace = mcp::decode_arguments(arguments)?;

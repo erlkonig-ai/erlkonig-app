@@ -5695,3 +5695,255 @@ fn incremental_copy_keeps_old_routes_and_preserves_destination_writes() -> Resul
     assert!(!old.contains("destination only"));
     Ok(())
 }
+
+#[test]
+fn destination_preflight_coverage_checks_admitted_pairs_and_disclosure() -> Result<()> {
+    use faculties::storage::NodeId;
+    use triblespace::core::capability::capability_action;
+    use triblespace::core::collection::records::CollectionCommit;
+    use triblespace::core::collection::successor::quorum_binding;
+    use triblespace::core::collection::{
+        ACTION_READ, ACTION_WRITE, CollectionData, KeyedCommit, descriptor, read_capability,
+        write_capability,
+    };
+    use triblespace::core::repo::KeyedCommitStore;
+    use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+
+    for keyed in [false, true] {
+        let a = Fixture::with_keyed(keyed);
+        let b = Fixture::with_keyed(keyed);
+        let outsider = Fixture::with_keyed(keyed);
+        let root = shared_destination(&a, &b);
+        let dest_str = format!("blake3:{}", hex::encode(root.raw));
+
+        let sa = a.create("Source A");
+        let added_a = call(&a.dispatch, "goals_add", json!({"workspace": sa, "title": "Alpha"}))?;
+        assert!(added_a.contains("Added goal "));
+
+        // Default call omits coverage; bytes stay unchanged.
+        let bytes_a = std::fs::metadata(&a.config.binding.pile)?.len();
+        let plain = a.call("config_preflight_workspace_destination", json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": sa,
+            "destination": dest_str,
+        }))?;
+        assert!(plain.get("coverage").is_none());
+        assert_eq!(std::fs::metadata(&a.config.binding.pile)?.len(), bytes_a);
+
+        // With include_coverage=true before carry: A sees missing==1, outstanding==1.
+        let cov_a0 = a.call("config_preflight_workspace_destination", json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": sa,
+            "destination": dest_str,
+            "include_coverage": true,
+        }))?;
+        assert_eq!(std::fs::metadata(&a.config.binding.pile)?.len(), bytes_a);
+        assert_eq!(cov_a0["applied"], false);
+        assert_eq!(cov_a0["coverage"]["complete_for_local_sources"], true);
+        assert_eq!(cov_a0["coverage"]["destination_readable"], true);
+        assert_eq!(cov_a0["coverage"]["unreadable_source_roots"], json!([]));
+        let src_count = cov_a0["coverage"]["source_admitted_count"].as_u64().unwrap();
+        assert!(src_count >= 1);
+        assert_eq!(cov_a0["coverage"]["destination_admitted_count"], 0);
+        assert_eq!(cov_a0["coverage"]["missing_in_destination_count"], src_count);
+        assert_eq!(cov_a0["coverage"]["missing_in_destination_sample"].as_array().unwrap().len() as u64, src_count);
+        assert_eq!(cov_a0["coverage"]["local_signer_outstanding"], src_count);
+        assert_eq!(cov_a0["coverage"]["source_unavailable"], 0);
+        assert_eq!(cov_a0["coverage"]["source_undecided"], 0);
+        assert_eq!(cov_a0["coverage"]["destination_unavailable"], 0);
+        assert_eq!(cov_a0["coverage"]["destination_undecided"], 0);
+
+        // Read-only peer b owes no signature: local_signer_outstanding is null.
+        let sb = b.create("Source B");
+        let cov_b0 = b.call("config_preflight_workspace_destination", json!({
+            "observation": b.inspect()["observation"],
+            "source_workspace": sb,
+            "destination": dest_str,
+            "include_coverage": true,
+        }))?;
+        assert_eq!(cov_b0["coverage"]["complete_for_local_sources"], true);
+        assert_eq!(cov_b0["coverage"]["local_signer_outstanding"], Value::Null);
+        assert_eq!(cov_b0["coverage"]["local_signer_target_undecided"], Value::Null);
+
+        // Unauthorized validly-signed commit in destination by read-only peer b must NOT
+        // count as admitted or reduce missing_in_destination_count.
+        let sample_pair = &cov_a0["coverage"]["missing_in_destination_sample"][0];
+        let data_h = parse_handle(sample_pair["data"].as_str().unwrap())?;
+        let meta_h = parse_handle(sample_pair["metadata"].as_str().unwrap())?;
+        {
+            let mut guard_b = b.config.node.lock().unwrap();
+            let node_b = guard_b.as_mut().unwrap();
+            let mut guard_a = a.config.node.lock().unwrap();
+            let node_a = guard_a.as_mut().unwrap();
+            let data_hash: CollectionData = Inline::new(data_h.raw);
+            let meta_handle: Inline<inlineencodings::Handle<blobencodings::SimpleArchive>> =
+                Inline::new(meta_h.raw);
+            match &node_b.writer {
+                crate::node_keys::NodeWriter::Keyed(keyed_b) => {
+                    let (commit, pk_blob, sig_blob) =
+                        KeyedCommit::sign(keyed_b.signer(), root, data_hash, meta_handle)?;
+                    node_a.pile.put::<SigningPublicKey, _>(pk_blob)?;
+                    node_a.pile.put::<SigningSignature, _>(sig_blob)?;
+                    node_a.pile.insert_keyed_commit(&commit)?;
+                    node_a.pile.flush()?;
+                }
+                crate::node_keys::NodeWriter::Legacy(key_b) => {
+                    let commit = CollectionCommit::sign(key_b, root, data_hash, meta_handle);
+                    node_a.pile.insert(CollectionRecord::Commit(commit))?;
+                    node_a.pile.flush()?;
+                }
+            }
+        }
+        let cov_unadmitted = a.call("config_preflight_workspace_destination", json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": sa,
+            "destination": dest_str,
+            "include_coverage": true,
+        }))?;
+        assert_eq!(cov_unadmitted["coverage"]["destination_admitted_count"], 0);
+        assert_eq!(cov_unadmitted["coverage"]["destination_unadmitted"], 1);
+        assert_eq!(cov_unadmitted["coverage"]["missing_in_destination_count"], src_count);
+
+        // Disjoint-set protection: two isolated writers on the same agreed destination
+        // carry different goals -> both report missing==0 and identical counts, yet their
+        // destination_admitted_digest values differ.
+        let c = Fixture::with_keyed(keyed);
+        let shared_both_writers = {
+            let ids: Vec<_> = [&a, &c]
+                .into_iter()
+                .map(|f| f.config.node.lock().unwrap().as_ref().unwrap().writer.id())
+                .collect();
+            let read = entity! { capability_action: ACTION_READ };
+            let write = entity! { capability_action: ACTION_WRITE };
+            let policies = match (&ids[0], &ids[1]) {
+                (NodeId::Legacy(ka), NodeId::Legacy(kc)) => {
+                    triblespace::core::collection::AdmissionPolicy::quorum([*ka, *kc], 1, None)
+                        .unwrap()
+                        .binding(read_capability())
+                        + triblespace::core::collection::AdmissionPolicy::quorum([*ka, *kc], 1, None)
+                            .unwrap()
+                            .binding(write_capability())
+                }
+                (NodeId::Keyed { public: ka, .. }, NodeId::Keyed { public: kc, .. }) => {
+                    quorum_binding(read.clone(), [ka.clone(), kc.clone()], 1).unwrap()
+                        + quorum_binding(write.clone(), [ka.clone(), kc.clone()], 1).unwrap()
+                }
+                _ => unreachable!(),
+            };
+            let desc = descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+                "Agreed RW target",
+                policies,
+            );
+            let mut roots = Vec::new();
+            for f in [&a, &c] {
+                let mut guard = f.config.node.lock().unwrap();
+                let node = guard.as_mut().unwrap();
+                for id in &ids {
+                    if let NodeId::Keyed { public, .. } = id {
+                        node.pile.put::<SigningPublicKey, _>(public.clone()).unwrap();
+                    }
+                }
+                node.pile.put::<blobencodings::SimpleArchive, _>(read.facts().clone()).unwrap();
+                node.pile.put::<blobencodings::SimpleArchive, _>(write.facts().clone()).unwrap();
+                roots.push(
+                    node.pile
+                        .register_collection::<blobencodings::SimpleArchive>(desc.clone())
+                        .unwrap()
+                        .handle(),
+                );
+                node.pile.flush().unwrap();
+            }
+            assert_eq!(roots[0], roots[1]);
+            roots[0]
+        };
+        let shared_rw_str = format!("blake3:{}", hex::encode(shared_both_writers.raw));
+        let sc = c.create("Source C");
+        call(&c.dispatch, "goals_add", json!({"workspace": sc, "title": "Gamma"}))?;
+        for (node_f, ws_val) in [(&a, &sa), (&c, &sc)] {
+            let ws = node_f.workspace(ws_val);
+            let roles = ws.routes.iter().map(|(&r, &h)| (r, h)).collect();
+            let mut guard = node_f.config.node.lock().unwrap();
+            let node = guard.as_mut().unwrap();
+            let view = node.config()?;
+            let report = node.carry_workspace_sources(
+                &view,
+                &ws,
+                roles,
+                vec![],
+                Some(shared_both_writers),
+                true,
+            )?;
+            assert!(report.carried_net_new >= 1);
+        }
+        let cov_a_rw = a.call("config_preflight_workspace_destination", json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": sa,
+            "destination": shared_rw_str,
+            "include_coverage": true,
+        }))?;
+        let cov_c_rw = c.call("config_preflight_workspace_destination", json!({
+            "observation": c.inspect()["observation"],
+            "source_workspace": sc,
+            "destination": shared_rw_str,
+            "include_coverage": true,
+        }))?;
+        assert_eq!(cov_a_rw["coverage"]["missing_in_destination_count"], 0);
+        assert_eq!(cov_c_rw["coverage"]["missing_in_destination_count"], 0);
+        assert_eq!(
+            cov_a_rw["coverage"]["destination_admitted_count"],
+            cov_c_rw["coverage"]["destination_admitted_count"]
+        );
+        assert_ne!(
+            cov_a_rw["coverage"]["destination_admitted_digest"],
+            cov_c_rw["coverage"]["destination_admitted_digest"]
+        );
+        assert_eq!(cov_a_rw["coverage"]["local_signer_outstanding"], 0);
+        assert_eq!(cov_c_rw["coverage"]["local_signer_outstanding"], 0);
+        assert_eq!(cov_a_rw["coverage"]["unresident_destination_archives"], 0);
+
+        // Direct workspace preflighted against its own destination still counts admitted pairs
+        // (regression against `source == target` filtering in migration::survey).
+        let direct_ws = a.call("config_create_workspace", json!({
+            "observation": a.inspect()["observation"],
+            "label": "Direct Self",
+            "destination": shared_rw_str,
+        }))?["workspace"].clone();
+        let cov_self = a.call("config_preflight_workspace_destination", json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": direct_ws,
+            "destination": shared_rw_str,
+            "include_coverage": true,
+        }))?;
+        assert_eq!(cov_self["coverage"]["complete_for_local_sources"], true);
+        assert_eq!(
+            cov_self["coverage"]["source_admitted_count"],
+            cov_a_rw["coverage"]["destination_admitted_count"]
+        );
+        assert_eq!(
+            cov_self["coverage"]["destination_admitted_count"],
+            cov_a_rw["coverage"]["destination_admitted_count"]
+        );
+        assert_eq!(
+            cov_self["coverage"]["source_admitted_digest"],
+            cov_self["coverage"]["destination_admitted_digest"]
+        );
+        assert_eq!(cov_self["coverage"]["missing_in_destination_count"], 0);
+        assert_eq!(cov_self["coverage"]["local_signer_outstanding"], 0);
+
+        // Disclosure boundary: outsider lacking READ on destination gets null destination fields.
+        let s_out = outsider.create("Outsider");
+        let cov_out = outsider.call("config_preflight_workspace_destination", json!({
+            "observation": outsider.inspect()["observation"],
+            "source_workspace": s_out,
+            "destination": dest_str,
+            "include_coverage": true,
+        }))?;
+        assert_eq!(cov_out["coverage"]["destination_readable"], false);
+        assert_eq!(cov_out["coverage"]["complete_for_local_sources"], false);
+        assert_eq!(cov_out["coverage"]["destination_admitted_count"], Value::Null);
+        assert_eq!(cov_out["coverage"]["destination_admitted_digest"], Value::Null);
+        assert_eq!(cov_out["coverage"]["missing_in_destination_count"], Value::Null);
+        assert_eq!(cov_out["coverage"]["local_signer_outstanding"], Value::Null);
+    }
+    Ok(())
+}

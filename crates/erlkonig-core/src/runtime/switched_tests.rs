@@ -1964,6 +1964,24 @@ fn incremental_carry_syncs_over_keyed_transport_and_catches_delayed_peer_write()
         "unmet"
     );
 
+    let preflight_cov = |layout: &Layout, url: &str, source_ws: &str| -> Value {
+        let obs = mcp_json(layout, url, "config_inspect", json!({}))["observation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        mcp_json(
+            layout,
+            url,
+            "config_preflight_workspace_destination",
+            json!({
+                "observation": obs,
+                "source_workspace": source_ws,
+                "destination": dest_str,
+                "include_coverage": true,
+            }),
+        )
+    };
+
     // Stage 1: Writer creates a goal on old workspace, carries it once, and
     // replicates over real /39 sync while Peer B stays running.
     let added = strict_text(
@@ -1982,6 +2000,12 @@ fn incremental_carry_syncs_over_keyed_transport_and_catches_delayed_peer_write()
         .expect("goal receipt")
         .to_owned();
 
+    let cov_a_pre = preflight_cov(&layout_a, &url_a, &old_ws_a_str);
+    assert_eq!(cov_a_pre["coverage"]["source_admitted_count"], 1);
+    assert_eq!(cov_a_pre["coverage"]["destination_admitted_count"], 0);
+    assert_eq!(cov_a_pre["coverage"]["missing_in_destination_count"], 1);
+    assert_eq!(cov_a_pre["coverage"]["local_signer_outstanding"], 1);
+
     app_a.finish().unwrap();
     assert!(run_carry() > 0);
     assert_eq!(run_carry(), 0);
@@ -1994,6 +2018,21 @@ fn incremental_carry_syncs_over_keyed_transport_and_catches_delayed_peer_write()
     let _ = wait_goal_show(&layout_b, &url_b, &old_ws_b_str, &goal_id, &|t| {
         t.contains("Field notes")
     });
+    let cov_a_s1 = preflight_cov(&layout_a, &url_a, &old_ws_a_str);
+    let cov_b_s1 = preflight_cov(&layout_b, &url_b, &old_ws_b_str);
+    assert_eq!(cov_a_s1["coverage"]["missing_in_destination_count"], 0);
+    assert_eq!(cov_b_s1["coverage"]["missing_in_destination_count"], 0);
+    assert_eq!(cov_a_s1["coverage"]["source_admitted_count"], 1);
+    assert_eq!(cov_b_s1["coverage"]["source_admitted_count"], 1);
+    assert_eq!(cov_a_s1["coverage"]["destination_admitted_count"], 1);
+    assert_eq!(cov_b_s1["coverage"]["destination_admitted_count"], 1);
+    assert_eq!(
+        cov_a_s1["coverage"]["destination_admitted_digest"],
+        cov_b_s1["coverage"]["destination_admitted_digest"]
+    );
+    assert_eq!(cov_a_s1["coverage"]["local_signer_outstanding"], 0);
+    assert_eq!(cov_b_s1["coverage"]["local_signer_outstanding"], Value::Null);
+    assert_eq!(cov_b_s1["coverage"]["unresident_destination_archives"], 0);
 
     // Stage 2: Partition. Stop Peer B, write a destination-only note on Peer A,
     // and run a zero-carry pass on Peer A before Peer B writes its offline note.
@@ -2046,6 +2085,11 @@ fn incremental_carry_syncs_over_keyed_transport_and_catches_delayed_peer_write()
         &old_ws_b_str,
         "peer old write while partitioned",
     );
+    let cov_b_part = preflight_cov(&layout_b, &url_b, &old_ws_b_str);
+    assert_eq!(cov_b_part["coverage"]["source_admitted_count"], 2);
+    assert_eq!(cov_b_part["coverage"]["destination_admitted_count"], 1);
+    assert_eq!(cov_b_part["coverage"]["missing_in_destination_count"], 1);
+    assert_eq!(cov_b_part["coverage"]["local_signer_outstanding"], Value::Null);
 
     // Stage 3: Reconnect over real /39 transport and observe both delayed arrivals.
     set_peer_addrs(&layout_a, &addrs_b2);
@@ -2075,6 +2119,20 @@ fn incremental_carry_syncs_over_keyed_transport_and_catches_delayed_peer_write()
     .unwrap();
     assert!(a_dest_before_catchup.contains(&dest_note_id));
     assert!(!a_dest_before_catchup.contains(&remote_late_id));
+    let cov_a_reconn = preflight_cov(&layout_a, &url_a, &old_ws_a_str);
+    let cov_b_reconn = preflight_cov(&layout_b, &url_b, &old_ws_b_str);
+    assert_eq!(cov_a_reconn["coverage"]["source_admitted_count"], 2);
+    assert_eq!(cov_b_reconn["coverage"]["source_admitted_count"], 2);
+    assert_eq!(cov_a_reconn["coverage"]["destination_admitted_count"], 2);
+    assert_eq!(cov_b_reconn["coverage"]["destination_admitted_count"], 2);
+    assert_eq!(cov_a_reconn["coverage"]["missing_in_destination_count"], 1);
+    assert_eq!(cov_b_reconn["coverage"]["missing_in_destination_count"], 1);
+    assert_eq!(cov_a_reconn["coverage"]["local_signer_outstanding"], 1);
+    assert_eq!(cov_b_reconn["coverage"]["local_signer_outstanding"], Value::Null);
+    assert_eq!(
+        cov_a_reconn["coverage"]["destination_admitted_digest"],
+        cov_b_reconn["coverage"]["destination_admitted_digest"]
+    );
 
     // Catch-up carry picks up Peer B's delayed old-root write and replicates it
     // back over /39 while Peer B stays running.
@@ -2117,6 +2175,38 @@ fn incremental_carry_syncs_over_keyed_transport_and_catches_delayed_peer_write()
     .unwrap();
     assert!(a_old_final.contains(&remote_late_id));
     assert!(!a_old_final.contains(&dest_note_id));
+    let cov_a_final = preflight_cov(&layout_a, &url_a, &old_ws_a_str);
+    let cov_b_final = preflight_cov(&layout_b, &url_b, &old_ws_b_str);
+    assert_eq!(cov_a_final["coverage"]["missing_in_destination_count"], 0);
+    assert_eq!(cov_b_final["coverage"]["missing_in_destination_count"], 0);
+    assert_eq!(cov_a_final["coverage"]["source_admitted_count"], 2);
+    assert_eq!(cov_b_final["coverage"]["source_admitted_count"], 2);
+    assert_eq!(cov_a_final["coverage"]["destination_admitted_count"], 3);
+    assert_eq!(cov_b_final["coverage"]["destination_admitted_count"], 3);
+    assert_eq!(
+        cov_a_final["coverage"]["destination_admitted_digest"],
+        cov_b_final["coverage"]["destination_admitted_digest"]
+    );
+    assert_ne!(
+        cov_a_final["coverage"]["destination_admitted_digest"],
+        cov_a_reconn["coverage"]["destination_admitted_digest"]
+    );
+    for cov in [&cov_a_final["coverage"], &cov_b_final["coverage"]] {
+        assert_eq!(cov["source_unavailable"], 0);
+        assert_eq!(cov["source_undecided"], 0);
+        assert_eq!(cov["source_unadmitted"], 0);
+        assert_eq!(cov["source_invalid"], 0);
+        assert_eq!(cov["destination_unavailable"], 0);
+        assert_eq!(cov["destination_undecided"], 0);
+        assert_eq!(cov["destination_unadmitted"], 0);
+        assert_eq!(cov["destination_invalid"], 0);
+        assert_eq!(cov["unresident_destination_archives"], 0);
+        assert_eq!(cov["unresident_missing_archives"], 0);
+        assert_eq!(cov["legacy_keyed_sources"], 0);
+        assert_eq!(cov["legacy_keyed_destination"], 0);
+    }
+    assert_eq!(cov_a_final["coverage"]["local_signer_outstanding"], 0);
+    assert_eq!(cov_b_final["coverage"]["local_signer_outstanding"], Value::Null);
 
     // Cold reopen check on Peer B with Writer completely stopped.
     app_a.finish().unwrap();
