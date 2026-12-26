@@ -74,6 +74,33 @@ const OP_ATTR_VALUE_ENTITIES_REV: u32 = 24;
 const OP_ARG_LEN_PATH: u32 = 25;
 const OP_EMIT_BEFORE_COMMIT: u32 = 26;
 const OP_ATTR_VALUE_ENTITIES_FROM: u32 = 27;
+const OP_NODE_AUTHOR_KEY: u32 = 28;
+
+/// The calling node's public author identity, matching
+/// `faculties::storage::Storage::node_key()?.author()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeAuthor {
+    /// Legacy 32-byte Ed25519 verifying key bytes.
+    Legacy([u8; 32]),
+    /// Keyed 32-byte ML-DSA-44 `SigningPublicKey` blob handle bytes.
+    Keyed([u8; 32]),
+}
+
+fn decode_node_author(bytes: &[u8]) -> Result<NodeAuthor, String> {
+    if bytes.len() != 33 {
+        return Err(format!(
+            "OP_NODE_AUTHOR_KEY returned {} bytes, expected 33",
+            bytes.len()
+        ));
+    }
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(&bytes[1..33]);
+    match bytes[0] {
+        0 => Ok(NodeAuthor::Legacy(raw)),
+        1 => Ok(NodeAuthor::Keyed(raw)),
+        other => Err(format!("OP_NODE_AUTHOR_KEY invalid kind byte {other}")),
+    }
+}
 
 /// One call's host. Valid until the guest entry point that received it returns.
 pub struct Host {
@@ -246,6 +273,16 @@ impl Host {
         self.call(OP_EMIT_BEFORE_COMMIT, text.as_bytes())
             .map(|_| ())
             .ok_or_else(|| self.host_error())
+    }
+
+    /// Return the calling node's public author identity (`Legacy` Ed25519
+    /// 32-byte verifying key or `Keyed` ML-DSA-44 32-byte `SigningPublicKey`
+    /// blob handle), matching `faculties::storage::Storage::node_key()?.author()`.
+    pub fn node_author(&self) -> Result<NodeAuthor, String> {
+        let bytes = self
+            .call(OP_NODE_AUTHOR_KEY, &[])
+            .ok_or_else(|| self.host_error())?;
+        decode_node_author(&bytes)
     }
 
     pub fn now_tai(&self) -> Result<Inline<NsTAIInterval>, String> {
@@ -1311,4 +1348,25 @@ fn encode_arg_path(path: &[&str]) -> Result<Vec<u8>, String> {
         out.extend_from_slice(seg.as_bytes());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod node_author_tests {
+    use super::{NodeAuthor, decode_node_author};
+
+    #[test]
+    fn decode_node_author_handles_legacy_keyed_and_errors() {
+        let mut buf = [0u8; 33];
+        buf[0] = 0;
+        buf[1..33].copy_from_slice(&[0x11u8; 32]);
+        assert_eq!(decode_node_author(&buf).unwrap(), NodeAuthor::Legacy([0x11u8; 32]));
+
+        buf[0] = 1;
+        buf[1..33].copy_from_slice(&[0x22u8; 32]);
+        assert_eq!(decode_node_author(&buf).unwrap(), NodeAuthor::Keyed([0x22u8; 32]));
+
+        buf[0] = 2;
+        assert!(decode_node_author(&buf).is_err());
+        assert!(decode_node_author(&[0u8; 32]).is_err());
+    }
 }

@@ -266,6 +266,12 @@ impl ScopedWorkspaceHost {
         &self.allowed_write_roles
     }
 
+    /// Return the calling node's public author identity (`Author::Legacy`
+    /// Ed25519 verifying key or `Author::Keyed` ML-DSA-44 key handle).
+    pub fn node_author(&self) -> Result<faculties::storage::Author> {
+        Ok(self.scoped_storage.node_key()?.author())
+    }
+
     /// Return a `Storage` restricted strictly to one declared role in the
     /// calling workspace. Refuses any undeclared role.
     pub fn storage_for_role(&self, role: Id) -> Result<Storage> {

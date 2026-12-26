@@ -74,6 +74,22 @@ pub const OP_ATTR_VALUE_ENTITIES_REV: u32 = 24;
 pub const OP_ARG_LEN_PATH: u32 = 25;
 pub const OP_EMIT_BEFORE_COMMIT: u32 = 26;
 pub const OP_ATTR_VALUE_ENTITIES_FROM: u32 = 27;
+pub const OP_NODE_AUTHOR_KEY: u32 = 28;
+
+fn encode_node_author(author: faculties::storage::Author) -> [u8; 33] {
+    let mut out = [0u8; 33];
+    match author {
+        faculties::storage::Author::Legacy(key) => {
+            out[0] = 0;
+            out[1..33].copy_from_slice(key.as_bytes());
+        }
+        faculties::storage::Author::Keyed(handle) => {
+            out[0] = 1;
+            out[1..33].copy_from_slice(&handle.raw);
+        }
+    }
+    out
+}
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
@@ -1149,6 +1165,13 @@ pub(super) fn invoke_host_bytes(
                 }
                 Ok(resp)
             }
+            OP_NODE_AUTHOR_KEY => {
+                if !req.is_empty() {
+                    return Err("OP_NODE_AUTHOR_KEY takes no payload".into());
+                }
+                let author = host.node_author().map_err(|e| format!("{e:#}"))?;
+                Ok(encode_node_author(author).to_vec())
+            }
             other => Err(format!("unknown ABI v2 host op {other}")),
         });
 
@@ -1684,5 +1707,18 @@ mod tests {
         assert!(BlobStoreGet::get::<Bytes, _>(&c_snap, h_comb).is_ok());
         assert!(BlobStoreGet::get::<Bytes, _>(&c_snap, h_journal).is_err());
         assert!(BlobStoreGet::get::<Bytes, _>(&c_snap, _h_unused).is_err());
+    }
+
+    #[test]
+    fn encode_node_author_distinguishes_legacy_and_keyed_identities() {
+        let vk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).verifying_key();
+        let legacy = encode_node_author(faculties::storage::Author::Legacy(vk));
+        assert_eq!(legacy[0], 0);
+        assert_eq!(&legacy[1..33], vk.as_bytes());
+
+        let principal = triblespace::core::capability::keyed::Principal::new([0xABu8; 32]);
+        let keyed = encode_node_author(faculties::storage::Author::Keyed(principal));
+        assert_eq!(keyed[0], 1);
+        assert_eq!(&keyed[1..33], &[0xABu8; 32]);
     }
 }
