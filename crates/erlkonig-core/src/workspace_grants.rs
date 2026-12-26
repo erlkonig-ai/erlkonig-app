@@ -43,13 +43,20 @@ use triblespace::core::collection::{
 };
 use triblespace::core::metadata;
 use triblespace::core::query::register::{ObservationOrder, maximal};
-use triblespace::core::repo::{BlobStoreGet, BlobStoreList, CapabilityProofRead, SnapshotSource};
+use triblespace::core::capability::CapabilityHandle;
+use triblespace::core::capability::keyed::KeyedCapabilityProof;
+use triblespace::core::collection::successor;
+use triblespace::core::repo::{
+    BlobStoreGet, BlobStoreList, CapabilityProofRead, KeyedProofRead, SnapshotSource,
+};
 use triblespace::prelude::*;
 
 use crate::node_schema as attrs;
 use crate::node_store::{ConfigView, NodeStore};
 use crate::workspace::Workspace;
-use crate::workspace_sharing::{ActionAdmission, Enrolled, action_admission};
+use crate::workspace_sharing::{
+    ActionAdmission, Enrolled, action_admission, keyed_action_admission,
+};
 
 /// Hex of a collection handle, as the listing prints it.
 fn handle_hex(root: &CollectionHandle) -> String {
@@ -231,9 +238,10 @@ impl NodeStore {
         &mut self,
         expected: &ConfigView,
     ) -> Result<(Vec<GrantedCollection>, usize)> {
-        // Legacy grants name the legacy key: on a switched node its retained
-        // public half, the historical subject. Reading them signs nothing.
+        // Legacy grants name the legacy key (retained public half on switched
+        // nodes); keyed ML-DSA-44 grants name the node's typed key handle.
         let me = self.writer.place();
+        let me_keyed = self.writer.keyed().map(|keyed| keyed.handle());
         let mut local_routes: BTreeMap<CollectionHandle, Vec<LocalRoute>> = BTreeMap::new();
         for revision in expected.workspace_ids()? {
             if let Ok(Some((workspace, destination))) = expected.saved_workspace(revision) {
@@ -247,67 +255,107 @@ impl NodeStore {
         }
         self.pile.refresh().context("refresh node pile")?;
         let snapshot = self.pile.snapshot()?;
+        let record_claimed_edge = |row: &mut GrantedCollection,
+                                   issuer: [u8; 32],
+                                   capability: CapabilityHandle|
+         -> Result<()> {
+            row.issuers.insert(issuer);
+            // A definition that is not resident, or does not decode
+            // as facts, is unavailable for this edge: no claim is
+            // read from it, and nothing else is affected.
+            let definition: Option<TribleSet> = if snapshot.contains_blob(capability)? {
+                snapshot.get(capability).ok()
+            } else {
+                None
+            };
+            match definition {
+                Some(definition) => {
+                    row.claimed_read |=
+                        exists!(pattern!(&definition, [{ capability_action: ACTION_READ }]));
+                    row.claimed_write |=
+                        exists!(pattern!(&definition, [{ capability_action: ACTION_WRITE }]));
+                    row.claimed_delegate |=
+                        exists!(pattern!(&definition, [{ capability_delegate_action: _?action }]));
+                }
+                None => {
+                    row.definitions_pending += 1;
+                    if snapshot.contains_blob(capability)? {
+                        note(&mut row.reason, "a capability definition does not decode".to_owned());
+                    }
+                }
+            }
+            Ok(())
+        };
         // One row per granted root; proofs naming this node contribute the
         // edge that names it: its issuer and its definition's actions.
-        let mut rows = BTreeMap::new();
+        let mut rows: BTreeMap<
+            CollectionHandle,
+            (
+                GrantedCollection,
+                Vec<triblespace::core::capability::CapabilityProof>,
+                Vec<KeyedCapabilityProof>,
+            ),
+        > = BTreeMap::new();
+        let blank_row = |root: CollectionHandle| GrantedCollection {
+            root,
+            descriptor_resident: false,
+            name: None,
+            name_blob: None,
+            reason: None,
+            anchor: None,
+            role: None,
+            issuers: BTreeSet::new(),
+            claimed_read: false,
+            claimed_write: false,
+            claimed_delegate: false,
+            definitions_pending: 0,
+            admission: None,
+            routed_in: local_routes.get(&root).cloned().unwrap_or_default(),
+        };
         for proof in snapshot.proofs()? {
             let proof = proof?;
             let root = CollectionHandle::new(proof.resource().into_bytes());
             if !proof.delegated_keys().any(|key| key == me) {
                 continue;
             }
-            let (row, proofs) = rows.entry(root).or_insert_with(|| (GrantedCollection {
-                root,
-                descriptor_resident: false,
-                name: None,
-                name_blob: None,
-                reason: None,
-                anchor: None,
-                role: None,
-                issuers: BTreeSet::new(),
-                claimed_read: false,
-                claimed_write: false,
-                claimed_delegate: false,
-                definitions_pending: 0,
-                admission: None,
-                routed_in: local_routes.get(&root).cloned().unwrap_or_default(),
-            }, Vec::new()));
+            let (row, legacy_proofs, _) = rows
+                .entry(root)
+                .or_insert_with(|| (blank_row(root), Vec::new(), Vec::new()));
             let mut issuer = proof.root_key();
             for (delegate, capability) in proof.delegated_keys().zip(proof.capabilities()) {
                 if delegate == me {
-                    row.issuers.insert(issuer.to_bytes());
-                    // A definition that is not resident, or does not decode
-                    // as facts, is unavailable for this edge: no claim is
-                    // read from it, and nothing else is affected.
-                    let definition: Option<TribleSet> = if snapshot.contains_blob(capability)? {
-                        snapshot.get(capability).ok()
-                    } else {
-                        None
-                    };
-                    match definition {
-                        Some(definition) => {
-                            row.claimed_read |= exists!(pattern!(&definition, [{ capability_action: ACTION_READ }]));
-                            row.claimed_write |= exists!(pattern!(&definition, [{ capability_action: ACTION_WRITE }]));
-                            row.claimed_delegate |=
-                                exists!(pattern!(&definition, [{ capability_delegate_action: _?action }]));
-                        }
-                        None => {
-                            row.definitions_pending += 1;
-                            if snapshot.contains_blob(capability)? {
-                                note(&mut row.reason, "a capability definition does not decode".to_owned());
-                            }
-                        }
-                    }
+                    record_claimed_edge(row, issuer.to_bytes(), capability)?;
                 }
                 issuer = delegate;
             }
-            proofs.push(proof);
+            legacy_proofs.push(proof);
+        }
+        if let Some(me_keyed) = me_keyed {
+            for resource in snapshot.keyed_proof_resources()? {
+                let root = CollectionHandle::new(resource.into_bytes());
+                for proof in snapshot.keyed_proofs(resource)? {
+                    if !proof.delegates().any(|key| key == me_keyed) {
+                        continue;
+                    }
+                    let (row, _, keyed_proofs) = rows
+                        .entry(root)
+                        .or_insert_with(|| (blank_row(root), Vec::new(), Vec::new()));
+                    let mut issuer = proof.root();
+                    for (delegate, capability) in proof.delegates().zip(proof.capabilities()) {
+                        if delegate == me_keyed {
+                            record_claimed_edge(row, issuer.raw, capability)?;
+                        }
+                        issuer = delegate;
+                    }
+                    keyed_proofs.push(proof);
+                }
+            }
         }
         let mut skipped = 0;
         let known_roles: HashSet<Id> = crate::workspace::roles()
             .into_iter().map(|(role, _)| role).collect();
         let mut collections = Vec::with_capacity(rows.len());
-        for (root, (mut row, proofs)) in rows {
+        for (root, (mut row, legacy_proofs, keyed_proofs)) in rows {
             if !snapshot.contains_blob(root)? {
                 collections.push(row);
                 continue;
@@ -359,8 +407,16 @@ impl NodeStore {
                 _ => None,
             };
             if Collection::<blobencodings::SimpleArchive>::open(&snapshot, root).is_ok() {
-                let admission = |action| action_admission(&snapshot, root, &facts, me, action, &proofs);
-                row.admission = Some((admission(ACTION_READ), admission(ACTION_WRITE)));
+                row.admission = Some(match me_keyed {
+                    Some(subject) if successor::links_ml_dsa_44_quorum(&facts) => (
+                        keyed_action_admission(&snapshot, root, &facts, subject, ACTION_READ, &keyed_proofs),
+                        keyed_action_admission(&snapshot, root, &facts, subject, ACTION_WRITE, &keyed_proofs),
+                    ),
+                    _ => (
+                        action_admission(&snapshot, root, &facts, me, ACTION_READ, &legacy_proofs),
+                        action_admission(&snapshot, root, &facts, me, ACTION_WRITE, &legacy_proofs),
+                    ),
+                });
             }
             collections.push(row);
         }

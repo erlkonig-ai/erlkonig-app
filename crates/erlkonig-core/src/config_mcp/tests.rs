@@ -6122,3 +6122,333 @@ fn shared_destination_carry_and_switch_respect_coverage_and_readonly_peers() -> 
     }
     Ok(())
 }
+
+#[test]
+fn keyed_share_workspace_supports_direct_bundle_quorum_delegation_pending_and_enroll() -> Result<()> {
+    use triblespace::core::blob::Blob;
+    use triblespace::core::capability::CapabilityResource;
+    use triblespace::core::collection::{ACTION_READ, ACTION_WRITE, descriptor, successor};
+    use triblespace::core::repo::{
+        BlobStoreGet, BlobStorePut, KeyedProofRead, KeyedProofStore, SnapshotSource, StorageFlush,
+        transfer,
+    };
+    use triblespace::core::signing::SigningPublicKey;
+
+    let a = Fixture::with_keyed(true);
+    let b = Fixture::with_keyed(true);
+    let c = Fixture::with_keyed(true);
+
+    let pk_a: Blob<SigningPublicKey> = {
+        let g = a.config.node.lock().unwrap();
+        g.as_ref().unwrap().writer.keyed().unwrap().public_key().clone()
+    };
+    let pk_b: Blob<SigningPublicKey> = {
+        let g = b.config.node.lock().unwrap();
+        g.as_ref().unwrap().writer.keyed().unwrap().public_key().clone()
+    };
+    let pk_c: Blob<SigningPublicKey> = {
+        let g = c.config.node.lock().unwrap();
+        g.as_ref().unwrap().writer.keyed().unwrap().public_key().clone()
+    };
+    let id_b = hex::encode(pk_b.get_handle().raw);
+    let id_c = hex::encode(pk_c.get_handle().raw);
+
+    // 1. Create both a direct (role-less) workspace and a multi-role bundle workspace on switched node A.
+    let direct_ws = a.call("config_create_workspace", json!({
+        "observation": a.inspect()["observation"],
+        "label": "Keyed Direct",
+        "destination": "new",
+    }))?["workspace"].as_str().unwrap().to_owned();
+    let direct_dest_str = a.inspect()["workspaces"].as_array().unwrap().iter()
+        .find(|w| w["workspace"] == direct_ws).unwrap()["destination"].as_str().unwrap().to_owned();
+    let direct_dest = parse_handle(&direct_dest_str)?;
+
+    let bundle_ws = a.call("config_create_workspace", json!({
+        "observation": a.inspect()["observation"],
+        "label": "Keyed Bundle",
+    }))?["workspace"].as_str().unwrap().to_owned();
+    let bundle_anchor: Id = {
+        let mut g = a.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let v = n.config()?;
+        v.saved_workspace(Id::from_hex(&bundle_ws).unwrap())?.unwrap().0.anchor
+    };
+    let bundle_roots: Vec<CollectionHandle> = {
+        let mut g = a.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let v = n.config()?;
+        v.saved_workspace(Id::from_hex(&bundle_ws).unwrap())?.unwrap().0.routes.values().copied().collect()
+    };
+
+    // Refuses when recipient's ML-DSA-44 key blob is not yet resident, writing zero proofs.
+    let err_missing = a.call("config_share_workspace", json!({
+        "observation": a.inspect()["observation"],
+        "workspace": direct_ws,
+        "recipient": id_b,
+        "access": "read_only",
+    })).unwrap_err().to_string();
+    assert!(err_missing.contains("not resident"), "{err_missing}");
+    {
+        let mut g = a.config.node.lock().unwrap();
+        let snap = g.as_mut().unwrap().pile.snapshot()?;
+        assert!(snap.keyed_proofs(CapabilityResource::from(direct_dest))?.is_empty());
+    }
+
+    // Deliver B and C public key blobs to A, and A/B/C keys across peers as peer sync would.
+    for (node, pks) in [(&a, &[&pk_b, &pk_c][..]), (&b, &[&pk_a, &pk_c][..]), (&c, &[&pk_a, &pk_b][..])] {
+        let mut g = node.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        for pk in pks {
+            n.pile.put::<SigningPublicKey, _>((*pk).clone())?;
+        }
+        n.pile.flush()?;
+    }
+
+    // 2. Direct workspace share (read_write, delegate=false) + idempotent repeat mints zero extra proofs.
+    let shared_direct = a.call("config_share_workspace", json!({
+        "observation": a.inspect()["observation"],
+        "workspace": direct_ws,
+        "recipient": id_b,
+        "access": "read_write",
+        "delegate": false,
+    }))?;
+    assert_eq!(shared_direct["status"], "admitted");
+    assert_eq!(shared_direct["collections"].as_array().unwrap().len(), 1);
+    assert_eq!(shared_direct["collections"][0]["read"]["admitted"], true);
+    assert_eq!(shared_direct["collections"][0]["write"]["admitted"], true);
+    let direct_proofs_first = {
+        let mut g = a.config.node.lock().unwrap();
+        g.as_mut().unwrap().pile.snapshot()?.keyed_proofs(CapabilityResource::from(direct_dest))?.len()
+    };
+    assert_eq!(direct_proofs_first, 2);
+
+    let shared_direct_repeat = a.call("config_share_workspace", json!({
+        "observation": a.inspect()["observation"],
+        "workspace": direct_ws,
+        "recipient": id_b,
+        "access": "read_write",
+        "delegate": false,
+    }))?;
+    assert_eq!(shared_direct_repeat["status"], "admitted");
+    let direct_proofs_repeat = {
+        let mut g = a.config.node.lock().unwrap();
+        g.as_mut().unwrap().pile.snapshot()?.keyed_proofs(CapabilityResource::from(direct_dest))?.len()
+    };
+    assert_eq!(direct_proofs_repeat, direct_proofs_first, "idempotent repeat must not mint duplicate hedged proofs");
+
+    // 3. Bundle workspace share (read_write, delegate=true) so B can both enroll and delegate onward to C.
+    let shared_bundle = a.call("config_share_workspace", json!({
+        "observation": a.inspect()["observation"],
+        "workspace": bundle_ws,
+        "recipient": id_b,
+        "access": "read_write",
+        "delegate": true,
+    }))?;
+    assert_eq!(shared_bundle["status"], "admitted");
+
+    // Helper: copy all keyed proofs + referenced blobs + descriptors for given roots from src to dst.
+    let sync_roots = |src: &Fixture, dst: &Fixture, roots: &[CollectionHandle]| -> Result<()> {
+        let mut gs = src.config.node.lock().unwrap();
+        let snap = gs.as_mut().unwrap().pile.snapshot()?;
+        let mut gd = dst.config.node.lock().unwrap();
+        let dn = gd.as_mut().unwrap();
+        let mut blobs = BTreeSet::new();
+        let mut proofs = Vec::new();
+        for &r in roots {
+            blobs.insert(r.transmute());
+            if let Ok(facts) = snap.get::<TribleSet, blobencodings::SimpleArchive>(r) {
+                if let Ok(Some(name)) = descriptor::name(&facts) {
+                    blobs.insert(name.transmute());
+                }
+                for kb in successor::ml_dsa_44_bindings(&facts) {
+                    blobs.insert(kb.definition.transmute());
+                    if let Some(ks) = kb.roots {
+                        for k in ks {
+                            blobs.insert(k.transmute());
+                        }
+                    }
+                }
+            }
+            for p in snap.keyed_proofs(CapabilityResource::from(r))? {
+                for dep in p.blob_references() {
+                    blobs.insert(dep);
+                }
+                proofs.push(p);
+            }
+        }
+        for copied in transfer(&snap, &mut dn.pile, blobs) {
+            copied?;
+        }
+        for p in &proofs {
+            dn.pile.insert_keyed_proof(p)?;
+        }
+        dn.pile.flush()?;
+        Ok(())
+    };
+
+    let mut all_roots = bundle_roots.clone();
+    all_roots.push(direct_dest);
+    sync_roots(&a, &b, &all_roots)?;
+
+    // 4. B sees both the anchored role-less direct root (shares, role=null, enrollable=false)
+    // AND the role-carrying bundle (shares, enrollable=true).
+    let pending_b = b.call("config_list_pending_shares", json!({}))?;
+    let direct_share = pending_b["shares"].as_array().unwrap().iter()
+        .find(|s| s["collections"].as_array().unwrap().iter().any(|r| r["root"] == direct_dest_str))
+        .expect("direct share listed under its anchor");
+    assert_eq!(direct_share["admitted_access"], "read_write");
+    assert_eq!(direct_share["enrollable"], false);
+    let direct_row = direct_share["collections"].as_array().unwrap().iter()
+        .find(|r| r["root"] == direct_dest_str).unwrap();
+    assert!(direct_row["role"].is_null());
+    assert_eq!(direct_row["admitted"]["read"], true);
+    assert_eq!(direct_row["admitted"]["write"], true);
+
+    let anchor_hex = format!("{bundle_anchor:X}");
+    let share_b = pending_b["shares"].as_array().unwrap().iter()
+        .find(|s| s["anchor"] == anchor_hex).expect("bundle share listed");
+    assert_eq!(share_b["admitted_access"], "read_write");
+    assert_eq!(share_b["claimed_delegate"], true);
+    assert_eq!(share_b["enrollable"], true);
+    let enroll_roots: Vec<Value> = share_b["collections"].as_array().unwrap().iter()
+        .map(|c| c["root"].clone()).collect();
+
+    // B enrolls the keyed bundle share cleanly.
+    let enrolled = b.call("config_enroll_pending_share", json!({
+        "observation": b.inspect()["observation"],
+        "anchor": anchor_hex,
+        "roots": enroll_roots,
+        "label": "Enrolled Keyed Bundle",
+    }))?;
+    let b_bundle_ws = enrolled["workspace"]["workspace"].as_str().unwrap().to_owned();
+    assert_eq!(enrolled["access"], "read_write");
+    assert_eq!(enrolled["delegate"], true);
+
+    // Activate direct destination on B so we can verify delegate=false blocks B -> C sharing!
+    let b_direct_ws = b.call("config_create_workspace", json!({
+        "observation": b.inspect()["observation"],
+        "label": "B Direct",
+        "destination": direct_dest_str,
+    }))?["workspace"].as_str().unwrap().to_owned();
+    let err_no_delegate = b.call("config_share_workspace", json!({
+        "observation": b.inspect()["observation"],
+        "workspace": b_direct_ws,
+        "recipient": id_c,
+        "access": "read_only",
+    })).unwrap_err().to_string();
+    assert!(err_no_delegate.contains("cannot contribute"), "{err_no_delegate}");
+
+    // 5. B delegates the bundle workspace (which had delegate=true) onward to C, idempotently!
+    let delegated = b.call("config_share_workspace", json!({
+        "observation": b.inspect()["observation"],
+        "workspace": b_bundle_ws,
+        "recipient": id_c,
+        "access": "read_write",
+        "delegate": false,
+    }))?;
+    assert_eq!(delegated["status"], "admitted");
+    let first_bundle_root = bundle_roots[0];
+    let proofs_after_del1 = {
+        let mut g = b.config.node.lock().unwrap();
+        g.as_mut().unwrap().pile.snapshot()?.keyed_proofs(CapabilityResource::from(first_bundle_root))?.len()
+    };
+    let delegated_repeat = b.call("config_share_workspace", json!({
+        "observation": b.inspect()["observation"],
+        "workspace": b_bundle_ws,
+        "recipient": id_c,
+        "access": "read_write",
+        "delegate": false,
+    }))?;
+    assert_eq!(delegated_repeat["status"], "admitted");
+    let proofs_after_del2 = {
+        let mut g = b.config.node.lock().unwrap();
+        g.as_mut().unwrap().pile.snapshot()?.keyed_proofs(CapabilityResource::from(first_bundle_root))?.len()
+    };
+    assert_eq!(proofs_after_del2, proofs_after_del1, "delegated repeat must be idempotent");
+
+    sync_roots(&b, &c, &bundle_roots)?;
+    let pending_c = c.call("config_list_pending_shares", json!({}))?;
+    let share_c = pending_c["shares"].as_array().unwrap().iter()
+        .find(|s| s["anchor"] == anchor_hex).expect("delegated bundle share listed on C");
+    assert_eq!(share_c["admitted_access"], "read_write");
+    assert_eq!(share_c["claimed_delegate"], false);
+    assert_eq!(share_c["enrollable"], true);
+
+    // 6. 1-of-2 READ + 2-of-2 WRITE ML-DSA-44 quorum collection:
+    // A alone -> read admitted (1/1), write pending (1/2) => status "pending";
+    // A + B -> write admitted (2/2) => status "admitted"!
+    let read_cap = entity! { triblespace::core::capability::capability_action: ACTION_READ };
+    let write_cap = entity! { triblespace::core::capability::capability_action: ACTION_WRITE };
+    let quorum_policy = successor::quorum_binding(read_cap, [pk_a.clone(), pk_b.clone()], 1)?
+        + successor::quorum_binding(write_cap, [pk_a.clone(), pk_b.clone()], 2)?;
+    let quorum_desc = descriptor::named_with_policies::<blobencodings::SimpleArchive>(
+        "Two Of Two Keyed",
+        quorum_policy,
+    );
+    let quorum_root = {
+        use triblespace::core::collection::CollectionStoreExt;
+        let mut ga = a.config.node.lock().unwrap();
+        let col = ga.as_mut().unwrap().pile.register_collection::<blobencodings::SimpleArchive>(quorum_desc.clone())?;
+        ga.as_mut().unwrap().pile.flush()?;
+        let mut gb = b.config.node.lock().unwrap();
+        gb.as_mut().unwrap().pile.register_collection::<blobencodings::SimpleArchive>(quorum_desc)?;
+        gb.as_mut().unwrap().pile.flush()?;
+        col.handle()
+    };
+    let quorum_root_str = format!("blake3:{}", hex::encode(quorum_root.raw));
+    let ws_qa = a.call("config_create_workspace", json!({
+        "observation": a.inspect()["observation"],
+        "label": "Quorum A",
+        "destination": quorum_root_str,
+    }))?["workspace"].as_str().unwrap().to_owned();
+    let ws_qb = b.call("config_create_workspace", json!({
+        "observation": b.inspect()["observation"],
+        "label": "Quorum B",
+        "destination": quorum_root_str,
+    }))?["workspace"].as_str().unwrap().to_owned();
+
+    let share_q1 = a.call("config_share_workspace", json!({
+        "observation": a.inspect()["observation"],
+        "workspace": ws_qa,
+        "recipient": id_c,
+        "access": "read_write",
+    }))?;
+    assert_eq!(share_q1["status"], "pending");
+    assert_eq!(share_q1["collections"][0]["read"]["admitted"], true);
+    assert_eq!(share_q1["collections"][0]["write"]["admitted"], false);
+    assert_eq!(share_q1["collections"][0]["write"]["alternatives"][0]["have"], 1);
+    assert_eq!(share_q1["collections"][0]["write"]["alternatives"][0]["threshold"], 2);
+
+    // Before B contributes, C sees read=true, write=false in ungrouped pending shares!
+    sync_roots(&a, &c, &[quorum_root])?;
+    let pending_c_q1 = c.call("config_list_pending_shares", json!({}))?;
+    let q_row1 = pending_c_q1["ungrouped"].as_array().unwrap().iter()
+        .find(|r| r["root"] == quorum_root_str)
+        .expect("unanchored quorum share listed in ungrouped after A");
+    assert_eq!(q_row1["admitted"]["read"], true);
+    assert_eq!(q_row1["admitted"]["write"], false);
+
+    sync_roots(&a, &b, &[quorum_root])?;
+    let share_q2 = b.call("config_share_workspace", json!({
+        "observation": b.inspect()["observation"],
+        "workspace": ws_qb,
+        "recipient": id_c,
+        "access": "read_write",
+    }))?;
+    assert_eq!(share_q2["status"], "admitted");
+    assert_eq!(share_q2["collections"][0]["read"]["admitted"], true);
+    assert_eq!(share_q2["collections"][0]["write"]["admitted"], true);
+    assert_eq!(share_q2["collections"][0]["write"]["alternatives"][0]["have"], 2);
+    assert_eq!(share_q2["collections"][0]["write"]["alternatives"][0]["threshold"], 2);
+
+    // After B contributes, C sees admitted read=true, write=true in ungrouped!
+    sync_roots(&b, &c, &[quorum_root])?;
+    let pending_c_q2 = c.call("config_list_pending_shares", json!({}))?;
+    let q_row2 = pending_c_q2["ungrouped"].as_array().unwrap().iter()
+        .find(|r| r["root"] == quorum_root_str)
+        .expect("unanchored quorum share listed in ungrouped after B");
+    assert_eq!(q_row2["admitted"]["read"], true);
+    assert_eq!(q_row2["admitted"]["write"], true);
+
+    Ok(())
+}

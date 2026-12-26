@@ -1286,7 +1286,7 @@ impl ConfigMcp {
                 let args: Share = mcp::decode_arguments(arguments)?;
                 current(&view, &args.observation)?;
                 let workspace = revision(&args.workspace)?;
-                let recipient = crate::workspace_sharing::public_identity(&args.recipient)?;
+                let recipient = node.parse_share_recipient(&args.recipient)?;
                 let collections = node.share_workspace(
                     &view, workspace, recipient, args.access, args.delegate,
                 )?;
