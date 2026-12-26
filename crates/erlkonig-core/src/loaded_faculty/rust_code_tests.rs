@@ -1,7 +1,5 @@
-//! Pure-pile Code catalogue query and upward-structure tools (`code_find`,
-//! `code_uses`, `code_show`, `code_dup`, `code_stats`, `code_structure`) as a
-//! native Rust guest (`guests/code`), verified
-//! byte-for-byte against hosted `faculties::code::mcp::Code`, including:
+//! Pure-pile catalogue, structure and navigation tools as a native Rust guest,
+//! verified against hosted Code, including revision-scoped compiler bindings,
 //! - empty-pile provenance footer ("searched NOTHING"),
 //! - multi-repo and multi-revision selection (`main` ref-mark recency,
 //!   fallback "newest observed; no scan of this repository is marked main",
@@ -41,8 +39,7 @@ use triblespace::core::capability::CapabilityResource;
 use triblespace::core::collection::{private_policy, Collection, CollectionStoreExt};
 use triblespace::core::repo::StorageFlush;
 use triblespace::prelude::blobencodings::{SimpleArchive, UTF8String};
-use triblespace::prelude::inlineencodings::Handle;
-use triblespace::prelude::{genid, Fragment, Id, Inline, TryToInline};
+use triblespace::prelude::{genid, Fragment, Id, TryToInline};
 
 use super::*;
 use crate::faculty_artifact::{artifact_resource, FacultyExportSpec, LoadedFaculty};
@@ -59,14 +56,8 @@ const SYM_DUP: &str = "erlkonig_code_dup";
 const SYM_STATS: &str = "erlkonig_code_stats";
 const SYM_STRUCTURE: &str = "erlkonig_code_structure";
 
-const ALL_SYMBOLS: [&str; 6] = [
-    SYM_FIND,
-    SYM_USES,
-    SYM_SHOW,
-    SYM_DUP,
-    SYM_STATS,
-    SYM_STRUCTURE,
-];
+const SYM_DEF: &str = "erlkonig_code_definition";
+const SYM_REFS: &str = "erlkonig_code_references";
 
 /// Build the `erlkonig-code-guest` cdylib once per test binary.
 static CODE_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -755,45 +746,49 @@ fn code_guest_compiles_via_default_rust_dep_kit_and_runs() {
     )
     .expect("build default erlkonig-guest RustDepKit");
 
-    let code_src_dir = guests_dir.join("code/src");
-    let schemas_dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../faculties/src/schemas");
-    let lib_src = std::fs::read_to_string(code_src_dir.join("lib.rs"))
-        .unwrap()
-        .replace(
-            r#"#[path = "../../../../faculties/src/schemas/code.rs"]"#,
-            r#"#[path = "code_schema.rs"]"#,
-        );
-    let code_schema_src = std::fs::read_to_string(schemas_dir.join("code.rs")).unwrap();
-
-    let (h_lib, h_schema) = fx
+    // Compile the actual publish layout without rewriting any module paths.
+    let manifest = guest_manifest::parse_cargo_toml_manifest(
+        &std::fs::read_to_string(guests_dir.join("code/Cargo.toml")).unwrap(),
+    )
+    .unwrap();
+    let app = guests_dir.parent().unwrap();
+    let sources: Vec<_> = manifest
+        .files
+        .iter()
+        .map(|file| {
+            let root = match file.repo.as_str() {
+                "erlkonig-app" => app.to_owned(),
+                "faculties" => app.join("../faculties"),
+                repo => panic!("unexpected source repository {repo}"),
+            };
+            (
+                file.path.as_str(),
+                std::fs::read_to_string(root.join(&file.source_path)).unwrap(),
+            )
+        })
+        .collect();
+    let files = fx
         .storage
         .with_store(|store, _, _| {
-            let h_lib: Inline<Handle<UTF8String>> =
-                store.put(lib_src.clone()).map_err(|e| anyhow!("{e:?}"))?;
-            let h_schema: Inline<Handle<UTF8String>> = store
-                .put(code_schema_src.clone())
-                .map_err(|e| anyhow!("{e:?}"))?;
+            let mut files = Vec::new();
+            for &(path, ref text) in &sources {
+                files.push(RustSourceFile {
+                    path,
+                    blob_handle: store.put(text.clone()).map_err(|e| anyhow!("{e:?}"))?,
+                });
+            }
             store.flush().map_err(|e| anyhow!("{e:?}"))?;
-            Ok((h_lib, h_schema))
+            Ok(files)
         })
         .unwrap();
 
     let spec = RustBuildSpec {
-        crate_root: "lib.rs",
-        files: vec![
-            RustSourceFile {
-                path: "lib.rs",
-                blob_handle: h_lib,
-            },
-            RustSourceFile {
-                path: "code_schema.rs",
-                blob_handle: h_schema,
-            },
-        ],
-        exports: ALL_SYMBOLS
+        crate_root: &manifest.crate_root,
+        files,
+        exports: manifest
+            .tools
             .iter()
-            .map(|sym| FacultyExportSpec::host_bytes(*sym))
+            .map(|tool| FacultyExportSpec::host_bytes(tool.entry_symbol.as_str()))
             .collect(),
         kit: Some(&kit),
     };
@@ -804,7 +799,7 @@ fn code_guest_compiles_via_default_rust_dep_kit_and_runs() {
         &rust_tc,
         inputs,
         &spec,
-        &[("lib.rs", lib_src), ("code_schema.rs", code_schema_src)],
+        &sources,
         scratch.path(),
     )
     .expect("compile code guest via default erlkonig-guest RustDepKit");
@@ -827,6 +822,17 @@ fn code_guest_compiles_via_default_rust_dep_kit_and_runs() {
         SYM_STRUCTURE,
         &json!({"repo": "alpha", "holds": ["u64"], "uml": true}),
     );
+    let files = [(
+        "src/lib.rs",
+        "fn start() {}\nfn run() { start(); start(); }",
+    )];
+    fx.add_resolved_scan("kit", "aaaa1111", 1_700_000_000, "commit", &[], &files);
+    let mut pos = json!({"repo":"kit", "file":"src/lib.rs", "line":2, "column":12});
+    let def = fx.assert_parity("code_definition", SYM_DEF, &pos);
+    assert!(def.text.contains("fn start  src/lib.rs:1:4"));
+    pos["limit"] = json!(1);
+    let refs = fx.assert_parity("code_references", SYM_REFS, &pos);
+    assert!(refs.text.contains("more (raise --limit)"));
 }
 
 #[test]
@@ -1115,4 +1121,287 @@ pub fn inspect(t: &ShortestTest) -> &LeafMap {
         SYM_STRUCTURE,
         &json!({"repo": "legacy"}),
     );
+}
+
+#[test]
+fn navigation_rejects_bad_positions_and_requires_code_access() {
+    let fx = CodeFixture::new();
+    let files = [("src/lib.rs", "pub fn start() {}")];
+    fx.add_resolved_scan("demo", "aaaa1111", 1_700_000_000, "commit", &[], &files);
+    let pos = json!({"file":"src/lib.rs", "line":1, "column":8});
+    for (name, symbol) in [("code_definition", SYM_DEF), ("code_references", SYM_REFS)] {
+        fx.assert_parity(name, symbol, &pos);
+        let err = fx
+            .call_guest_roles(symbol, BTreeSet::new(), &pos)
+            .unwrap_err();
+        assert!(err.to_string().contains("unconfigured"), "{err}");
+        for (field, invalid) in [
+            ("file", json!("")),
+            ("line", json!(0)),
+            ("column", json!(-1)),
+            ("line", json!("1")),
+            ("bogus", json!(true)),
+            ("limit", json!(-2)),
+            ("file", json!("absent.rs")),
+            ("repo", json!("absent")),
+        ] {
+            let mut args = pos.clone();
+            args[field] = invalid;
+            assert!(fx.call_hosted(name, &args).is_err(), "{name} {args}");
+            assert!(fx.call_guest(symbol, &args).is_err(), "{symbol} {args}");
+        }
+        for field in ["file", "line", "column"] {
+            let mut args = pos.clone();
+            args.as_object_mut().unwrap().remove(field);
+            assert!(fx.call_hosted(name, &args).is_err());
+            assert!(fx.call_guest(symbol, &args).is_err());
+        }
+    }
+}
+
+#[test]
+fn navigation_keeps_syntactic_methods_in_covered_scans() {
+    use triblespace::prelude::{ExclusiveId, IntoInline, entity};
+    let fx = CodeFixture::new();
+    let caller =
+        "use crate::widget::Widget;\n\npub fn call_ping(w: Widget) -> usize {\n    w.ping()\n}\n";
+    let widget = "pub struct Widget;\n\nimpl Widget {\n    pub fn ping(&self) -> usize { 1 }\n}\n";
+    let files = [
+        ("src/lib.rs", "pub mod caller;\npub mod widget;\n"),
+        ("src/widget.rs", widget),
+        ("src/caller.rs", caller),
+    ];
+    let old = fx.add_scan("demo", "aaaa1111", 1_700_000_000, "commit", &[], &files);
+    let mut legacy = nav_store::resolution_core(old);
+    let call = nav_store::occurrence_core(
+        nav_unit("src/caller.rs", caller),
+        (4u64, 6u64, 4u64, 10u64).to_inline(),
+    );
+    let id = call.root().unwrap();
+    legacy += call;
+    let method = legacy.put::<UTF8String, _>("method".to_owned());
+    let ping = legacy.put::<UTF8String, _>("ping".to_owned());
+    legacy += entity! { ExclusiveId::force_ref(&id) @
+        code_attrs::role: method, code_attrs::mentions: ping, code_attrs::unresolved: method,
+    };
+    fx.commit_code(legacy);
+    fx.add_resolved_scan(
+        "demo",
+        "bbbb2222",
+        1_700_000_001,
+        "commit",
+        &[("main", 1_700_000_001)],
+        &files,
+    );
+
+    for (at, expected) in [
+        ("demo@aaaa1111", "UNRESOLVED (method)"),
+        ("demo@ref:main", "unique syntactic candidate"),
+    ] {
+        let call = json!({"at":at, "file":"src/caller.rs", "line":4, "column":7});
+        let def = fx.assert_parity("code_definition", SYM_DEF, &call);
+        assert!(def.text.contains(expected), "{}", def.text);
+        let decl = json!({"at":at, "file":"src/widget.rs", "line":4, "column":12});
+        let refs = fx.assert_parity("code_references", SYM_REFS, &decl);
+        assert_eq!(
+            refs.text.contains("src/caller.rs:4:7"),
+            at == "demo@ref:main",
+            "{}",
+            refs.text
+        );
+    }
+    // A cross-file path binding uses v1 name facts even under v2 coverage.
+    let pos = json!({"file":"src/caller.rs","line":3,"column":21});
+    let def = fx.assert_parity("code_definition", SYM_DEF, &pos);
+    assert!(def.text.contains("relies on"), "{}", def.text);
+    fx.assert_parity("code_references", SYM_REFS, &pos);
+}
+
+fn nav_unit(path: &str, source: &str) -> Id {
+    code::unit_core(
+        code::text_handle("demo"),
+        code::text_handle(path),
+        code::bytes_handle(source.as_bytes()),
+    )
+    .root()
+    .unwrap()
+}
+
+#[test]
+fn navigation_isolates_compiler_targets_and_reports_conflict() {
+    use nav_store::{CompilerResolution, CompilerSite, CompilerTarget};
+    let fx = CodeFixture::new();
+    let lib = "pub mod provider;\npub mod caller;\n";
+    let caller = concat!(
+        "use crate::provider::Carrier;\n",
+        "pub fn run() -> u32 {\n",
+        "    let x = crate::provider::make().take();\n",
+        "    x.play()\n",
+        "}\n",
+    );
+    let provider_r1 = concat!(
+        "pub struct Alpha;\n",
+        "impl Alpha {\n",
+        "    pub fn play(&self) -> u32 { 1 }\n",
+        "}\n",
+        "pub struct Beta;\n",
+        "impl Beta {\n",
+        "    pub fn play(&self) -> u32 { 2 }\n",
+        "}\n",
+        "pub trait Carrier {\n",
+        "    type Output;\n",
+        "    fn take(self) -> Self::Output;\n",
+        "}\n",
+        "pub struct Boxed;\n",
+        "impl Carrier for Boxed {\n",
+        "    type Output = Alpha;\n",
+        "    fn take(self) -> Self::Output { Alpha }\n",
+        "}\n",
+        "pub fn make() -> Boxed { Boxed }\n",
+    );
+    let provider_r2 = provider_r1
+        .replace("type Output = Alpha;", "type Output = Beta;")
+        .replace(
+            "fn take(self) -> Self::Output { Alpha }",
+            "fn take(self) -> Self::Output { Beta }",
+        );
+
+    let scan = |commit, time, provider: &str| {
+        fx.add_resolved_scan(
+            "demo",
+            commit,
+            time,
+            "commit",
+            &[],
+            &[
+                ("src/lib.rs", lib),
+                ("src/provider.rs", provider),
+                ("src/caller.rs", caller),
+            ],
+        )
+    };
+    let r1 = scan("aaaa1111", 1_700_000_001, provider_r1);
+    let r2 = scan("bbbb2222", 1_700_000_002, &provider_r2);
+    scan("cccc3333", 1_700_000_003, &provider_r2);
+
+    let bind = |scan, provider: &str, line, receiver: &str| {
+        let resolution = CompilerResolution {
+            site: CompilerSite {
+                unit: nav_unit("src/caller.rs", caller),
+                range: (4, 6, 4, 10),
+                role: "method".into(),
+                spelling: "play".into(),
+            },
+            target: CompilerTarget {
+                unit: nav_unit("src/provider.rs", provider),
+                range: (line, 11, line, 15),
+                kind: "method".into(),
+                name: "play".into(),
+                qualified: Some(format!("provider::{receiver}::play")),
+            },
+        };
+        let mut facts = Fragment::empty();
+        nav_store::stage_compiler_bindings(scan, &[resolution], |fragment| {
+            facts += fragment;
+            Ok(())
+        })
+        .unwrap();
+        fx.commit_code(facts);
+    };
+    bind(r1, provider_r1, 3, "Alpha");
+    bind(r2, &provider_r2, 7, "Beta");
+
+    let call = |at: &str| json!({"at":at,"file":"src/caller.rs","line":4,"column":7});
+    for (at, target, line) in [("aaaa1111", "Alpha", 3), ("bbbb2222", "Beta", 7)] {
+        let def = fx.assert_parity("code_definition", SYM_DEF, &call(at));
+        assert!(
+            def.text.contains(&format!(
+                "provider::{target}::play  src/provider.rs:{line}:12"
+            )),
+            "{}",
+            def.text
+        );
+        assert!(
+            def.text
+                .contains("compiler-checked in this revision (rustc-v1")
+        );
+        fx.assert_parity("code_references", SYM_REFS, &call(at));
+        for candidate in [3, 7] {
+            let decl = json!({"at":at,"file":"src/provider.rs","line":candidate,"column":12});
+            let refs = fx.assert_parity("code_references", SYM_REFS, &decl);
+            let hit = refs.text.lines().any(|row| {
+                row.trim_start().starts_with("src/caller.rs:4:7 ") && !row.contains(" -> ")
+            });
+            assert_eq!(hit, line == candidate, "{}", refs.text);
+        }
+    }
+
+    // Keep the second observation alongside the first one on R1 alone.
+    bind(r1, provider_r1, 7, "Beta");
+    for (at, verdict) in [
+        ("aaaa1111", "CONFLICTING stored answers (2)"),
+        ("cccc3333", "UNRESOLVED (method)"),
+    ] {
+        let def = fx.assert_parity("code_definition", SYM_DEF, &call(at));
+        assert!(def.text.contains(verdict), "{}", def.text);
+        let refs = fx.assert_parity("code_references", SYM_REFS, &call(at));
+        assert!(
+            refs.text
+                .contains("no references: the selection does not bind to one declaration")
+        );
+    }
+    let beta = fx.assert_parity("code_definition", SYM_DEF, &call("bbbb2222"));
+    assert!(beta.text.contains("provider::Beta::play"));
+}
+
+#[test]
+fn compiler_only_scan_reports_external_target_without_guessing_local_references() {
+    use nav_store::{CompilerExternalResolution, CompilerExternalTarget, CompilerSite};
+    let fx = CodeFixture::new();
+    let src = "fn go() { util::run(); }";
+    let scan = fx.add_scan(
+        "demo",
+        "aaaa1111",
+        1_700_000_000,
+        "commit",
+        &[],
+        &[("src/lib.rs", src)],
+    );
+    let pos = json!({"file":"src/lib.rs","line":1,"column":17});
+    for (name, symbol) in [("code_definition", SYM_DEF), ("code_references", SYM_REFS)] {
+        let hosted = fx.call_hosted(name, &pos).unwrap_err();
+        let guest = fx.call_guest(symbol, &pos).unwrap_err();
+        for err in [hosted, guest] {
+            assert!(
+                err.to_string().contains("has no stored Rust bindings"),
+                "{err}"
+            );
+        }
+    }
+
+    let unit = nav_unit("src/lib.rs", src);
+    let ext = CompilerExternalResolution {
+        site: CompilerSite {
+            unit,
+            range: (1, 16, 1, 19),
+            role: "call".into(),
+            spelling: "run".into(),
+        },
+        target: CompilerExternalTarget {
+            crate_name: "util".into(),
+            qualified: "util::run".into(),
+            kind: "fn".into(),
+        },
+    };
+    let mut facts = Fragment::empty();
+    nav_store::stage_compiler_facts(scan, &[unit], &[], &[ext], |fragment| {
+        facts += fragment;
+        Ok(())
+    })
+    .unwrap();
+    fx.commit_code(facts);
+    let def = fx.assert_parity("code_definition", SYM_DEF, &pos);
+    assert!(def.text.contains("EXTERNAL fn util::run"), "{}", def.text);
+    let refs = fx.assert_parity("code_references", SYM_REFS, &pos);
+    assert!(refs.text.contains("no references:"));
 }

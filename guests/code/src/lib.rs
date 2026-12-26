@@ -1,10 +1,5 @@
-//! Pure-pile Code catalogue query and upward-structure tools (`code_find`,
-//! `code_uses`, `code_show`, `code_dup`, `code_stats`, `code_structure`) as a
-//! native Rust guest.
-//!
-//! Leaves host-git `code_ingest`/`code_blame`, WeMM/BM25 `code_index`/
-//! `code_search`/`code_candidates`, Discord-coupled `code_share`, and
-//! Rust-resolver `code_definition`/`code_references` on built-in Rust.
+//! Pure-pile catalogue queries, structure and Rust navigation as a native guest.
+//! Git, indexing, search and sharing remain hosted.
 //!
 //! Compiles `faculties/src/schemas/code.rs` directly via `#[path]` (zero
 //! mirrored `code::*` pins, zero new `RustDepKit` crates) and preserves exact
@@ -38,7 +33,16 @@ use triblespace::prelude::{
 
 #[allow(dead_code)]
 #[path = "../../../../faculties/src/schemas/code.rs"]
-mod code_schema;
+pub(crate) mod code_schema;
+
+mod navigate;
+use navigate::{code_definition, code_references};
+
+// Module names expected by the shared navigation renderer.
+mod schemas {
+    pub(crate) use crate::code_schema as code;
+}
+use navigate::out;
 
 use code_schema::{
     attrs, ItemKind, Visibility, DEFAULT_SCOPE_ID as CODE_SCOPE_ID, EXTRACTOR_RUST_SYN_V2,
@@ -67,6 +71,8 @@ erlkonig_guest::export_faculty! {
     "erlkonig_code_dup" => code_dup,
     "erlkonig_code_stats" => code_stats,
     "erlkonig_code_structure" => code_structure,
+    "erlkonig_code_definition" => code_definition,
+    "erlkonig_code_references" => code_references,
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +283,19 @@ fn placement_count_in_scan<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> us
         ])
     )
     .count()
+}
+
+fn resolver_covered<P: TriblePattern + ?Sized>(facts: &P, scan: Id, resolver: Id) -> bool {
+    find!(
+        mark: Id,
+        pattern!(facts, [{ ?mark @
+            metadata::tag: &KIND_RESOLUTION,
+            attrs::scan: scan,
+            attrs::resolver: resolver,
+        }])
+    )
+    .next()
+    .is_some()
 }
 
 fn units_in_scan<P: TriblePattern + ?Sized>(facts: &P, scan: Id) -> Vec<Id> {
@@ -1496,16 +1515,7 @@ fn project_scan_inputs<P: TriblePattern + ?Sized>(
     let total_units = units.len();
     let mut v2_units = 0usize;
 
-    let nav_covered = find!(
-        mark: Id,
-        pattern!(facts, [{ ?mark @
-            metadata::tag: &KIND_RESOLUTION,
-            attrs::scan: scan,
-            attrs::resolver: &RESOLVER_RUST_NAV_V1,
-        }])
-    )
-    .next()
-    .is_some();
+    let nav_covered = resolver_covered(facts, scan, RESOLVER_RUST_NAV_V1);
 
     let mut scan_paths: BTreeSet<TextHandle> = BTreeSet::new();
     let mut all_declared: BTreeSet<Id> = BTreeSet::new();

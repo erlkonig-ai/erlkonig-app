@@ -1,6 +1,6 @@
 [package]
 name = "erlkonig-code-guest"
-description = "Pure-pile Code catalogue query and upward-structure tools (code_find, code_uses, code_show, code_dup, code_stats, code_structure) as a native Rust guest"
+description = "Pure-pile Code catalogue query, navigation and upward-structure tools (code_find, code_uses, code_show, code_dup, code_stats, code_structure, code_definition, code_references) as a native Rust guest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -29,6 +29,16 @@ source_path = "guests/code/src/lib.rs"
 path = "faculties/src/schemas/code.rs"
 repo = "faculties"
 source_path = "src/schemas/code.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/code/src/navigate.rs"
+repo = "erlkonig-app"
+source_path = "guests/code/src/navigate.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/code/navigate/render.rs"
+repo = "faculties"
+source_path = "src/code/navigate/render.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "code_find"
@@ -70,4 +80,18 @@ name = "code_structure"
 description = "Upward-compile ONE catalogued revision via stratified Avalanche rules: trace direct and transitive field/alias type containment (`holds`, e.g. [\"BTreeMap\",\"BTreeSet\"]) and/or derive a Mermaid UML classDiagram (`uml: true`). Reports exact rust-syn-v2 and rust-nav-v1 coverage denominators and refuses `holds` on v1-only scans rather than claiming zero hits."
 input_schema = "{\"type\":\"object\",\"properties\":{\"holds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Target type names to trace directly and transitively through struct/enum/union fields and type aliases.\"},\"path_prefix\":{\"type\":\"string\",\"description\":\"Optional repo-relative path prefix restricting displayed hits and UML edges.\"},\"uml\":{\"type\":\"boolean\",\"description\":\"Include a Mermaid classDiagram of derived UML composition and use edges.\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Maximum UML edges per relation (default 200; 0 means unlimited).\"},\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\",\"description\":\"Single revision to inspect: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>.\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_code_structure"
+required_roles = ["code"]
+
+[[package.metadata.erlkonig.tools]]
+name = "code_definition"
+description = "Go to definition at one source position in ONE catalogued revision (repo, at). Reads the stored file text, binds the spelling with syntactic Rust 2018 path rules (module items, use/alias/re-export, crate/self/super, local scopes), and prints the declaration's exact range, the import steps, and the catalogue item. Not compiler-checked: methods, macro bodies, associated items and other crates are reported UNRESOLVED with the reason."
+input_schema = "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\",\"description\":\"Repo-relative file path, as code_find prints it (not a path on any host).\"},\"line\":{\"type\":\"integer\",\"minimum\":1},\"column\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"1-based, in characters.\"},\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\"}},\"required\":[\"file\",\"line\",\"column\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_code_definition"
+required_roles = ["code"]
+
+[[package.metadata.erlkonig.tools]]
+name = "code_references"
+description = "Find references to the declaration the occurrence at one source position binds to, in the same single revision: exact ranges with role and enclosing declaration. The same spelling that binds elsewhere or not at all (methods, macro tokens, locals) is listed separately by reason, with the units searched as denominator. Syntactic, not compiler-checked."
+input_schema = "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\",\"description\":\"Repo-relative file path, as code_find prints it (not a path on any host).\"},\"line\":{\"type\":\"integer\",\"minimum\":1},\"column\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"1-based, in characters.\"},\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"file\",\"line\",\"column\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_code_references"
 required_roles = ["code"]
