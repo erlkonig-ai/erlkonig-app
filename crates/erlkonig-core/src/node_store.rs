@@ -51,6 +51,8 @@ pub(crate) struct WorkspaceConsolidationReport {
     pub(crate) source_undecided: usize,
     pub(crate) target_undecided: usize,
     pub(crate) unresident_commit_archives: usize,
+    pub(crate) target_unavailable: usize,
+    pub(crate) target_unresident_archives: usize,
     pub(crate) missing_after: Option<usize>,
     pub(crate) outstanding_after: Option<usize>,
     pub(crate) blockers: Vec<String>,
@@ -240,9 +242,6 @@ pub struct ConfigView {
     pub(crate) observed: CollectionSnapshot<PileSnapshot, blobencodings::SimpleArchive>,
     // Exact read interests, including failed text reads, never copied values.
     text_reads: Arc<Mutex<StoreDependencies>>,
-    // Host-local in-memory override for `models::COLLECTION_SCOPE_ID` (never
-    // persisted to Config or reflected in `saved_workspace` / migration).
-    host_models_collection: Option<CollectionHandle>,
 }
 
 impl ConfigView {
@@ -286,7 +285,6 @@ impl ConfigView {
         Ok(Self {
             observed: snapshot.collection_acquiring(collection)?,
             text_reads: Default::default(),
-            host_models_collection: None,
         })
     }
     pub(crate) fn text(
@@ -630,11 +628,6 @@ impl ConfigView {
                 workspace.routes = crate::workspace::roles().into_iter()
                     .map(|(role, _)| (role, root)).collect();
             }
-            if let Some(models) = self.host_models_collection {
-                workspace
-                    .routes
-                    .insert(faculties::schemas::models::COLLECTION_SCOPE_ID, models);
-            }
             workspace
         }))
     }
@@ -769,12 +762,15 @@ impl NodeStore {
         })
     }
 
-    /// Set a host-local in-memory `models` collection handle projected into
-    /// `ConfigView::runtime_workspace` (never persisted to Config or carried
-    /// into workspace destinations).
+    /// Set a host-local in-memory `models` collection handle attached to
+    /// host `Storage` instances (never persisted to Config, never injected
+    /// into `Workspace.routes`, and never carried into workspace destinations).
     pub(crate) fn set_host_models_collection(&mut self, root: Option<CollectionHandle>) {
         self.host_models_collection = root;
-        self.last_config = None;
+    }
+
+    pub(crate) fn host_models_collection(&self) -> Option<CollectionHandle> {
+        self.host_models_collection
     }
 
     pub fn config(&mut self) -> Result<ConfigView> {
@@ -783,7 +779,6 @@ impl NodeStore {
         let view = ConfigView {
             observed: snapshot.collection_acquiring(self.config)?,
             text_reads: Default::default(),
-            host_models_collection: self.host_models_collection,
         };
         // Demand the native facts now, so an unavailable observation never
         // looks like an empty-but-valid configuration to the controller.
@@ -840,7 +835,6 @@ impl NodeStore {
         let view = ConfigView {
             observed: snapshot.collection_acquiring(self.config)?,
             text_reads: Default::default(),
-            host_models_collection: self.host_models_collection,
         };
         view.facts()?;
         self.last_config = Some(view.clone());
@@ -1282,6 +1276,49 @@ impl NodeStore {
         let unresident_commit_archives = migration::unresident(&snapshot, &net_new)
             .map_err(|error| anyhow::anyhow!("check direct commit archive residency: {error:?}"))?;
 
+        // Check existing commits already in `target` BEFORE appending a single
+        // commit, so a commit-before-blob race on the destination refuses cleanly
+        // without leaving partial carries or failing only at post-carry validation.
+        let (target_unavailable, target_existing_undecided, target_unresident_archives) =
+            if let Some(target_handle) = target {
+                let mut sentinel_byte = 0u8;
+                let sentinel = loop {
+                    let candidate = CollectionHandle::new([sentinel_byte; 32]);
+                    if candidate != target_handle {
+                        break candidate;
+                    }
+                    sentinel_byte = sentinel_byte.wrapping_add(1);
+                };
+                let target_survey = match &self.writer {
+                    NodeWriter::Keyed(_) => migration::survey_keyed(
+                        &snapshot,
+                        &[target_handle],
+                        sentinel,
+                        None,
+                    )
+                    .map_err(|error| anyhow::anyhow!("survey existing keyed target: {error}"))?,
+                    NodeWriter::Legacy(_) => migration::survey(
+                        &snapshot,
+                        &[target_handle],
+                        sentinel,
+                        None,
+                    )
+                    .map_err(|error| anyhow::anyhow!("survey existing legacy target: {error:?}"))?,
+                };
+                let dest_admitted = target_survey.carried(Scope::Admitted);
+                let dest_unresident = migration::unresident(&snapshot, &dest_admitted)
+                    .map_err(|error| {
+                        anyhow::anyhow!("check existing target commit archive residency: {error:?}")
+                    })?;
+                (
+                    target_survey.source_unavailable(),
+                    target_survey.source_undecided().len(),
+                    dest_unresident,
+                )
+            } else {
+                (0, 0, 0)
+            };
+
         let mut blockers = Vec::new();
         if legacy_keyed_sources > 0 {
             blockers.push(format!(
@@ -1314,6 +1351,21 @@ impl NodeStore {
                 "{unresident_commit_archives} direct commit archive blob(s) to carry are not resident locally"
             ));
         }
+        if target_unavailable > 0 {
+            blockers.push(format!(
+                "{target_unavailable} existing target commit(s) await detached key/signature blobs"
+            ));
+        }
+        if target_existing_undecided > 0 {
+            blockers.push(format!(
+                "{target_existing_undecided} existing target pair(s) have undecided writer admission"
+            ));
+        }
+        if target_unresident_archives > 0 {
+            blockers.push(format!(
+                "{target_unresident_archives} existing target commit archive blob(s) are not resident locally"
+            ));
+        }
         drop(snapshot);
 
         if !apply {
@@ -1334,6 +1386,8 @@ impl NodeStore {
                 source_undecided,
                 target_undecided,
                 unresident_commit_archives,
+                target_unavailable,
+                target_unresident_archives,
                 missing_after: None,
                 outstanding_after: None,
                 blockers,
@@ -1611,6 +1665,8 @@ impl NodeStore {
             source_undecided,
             target_undecided,
             unresident_commit_archives,
+            target_unavailable,
+            target_unresident_archives,
             missing_after: Some(missing_after),
             outstanding_after: Some(outstanding_after),
             blockers,

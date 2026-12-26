@@ -350,24 +350,33 @@ impl PlacementExecutor {
     /// path the node writes as (the typed self.key on a switched node), pinned
     /// to the node's identity and exact workspace revision.
     fn sessions(&self, node: &SharedNode, binding: &NodeBinding) -> Result<impl Fn() -> Storage + use<>> {
-        let (workspace, shared_pile, id) = with_node(node, |node| {
+        let (workspace, shared_pile, id, host_models) = with_node(node, |node| {
             let workspace = node
                 .config()?
                 .runtime_workspace(self.workspace)?
                 .with_context(|| format!("zooid workspace {:X} is unavailable", self.workspace))?;
-            Ok((workspace, node.pile.clone(), node.writer.id()))
+            Ok((
+                workspace,
+                node.pile.clone(),
+                node.writer.id(),
+                node.host_models_collection(),
+            ))
         })?;
         let pile = binding.pile.clone();
         let key = binding.storage_key()?;
         // Pin once. Each call borrows the same open pile with its own session mutex.
         Ok(move || {
-            Storage::shared_local_from_pile(
+            let mut storage = Storage::shared_local_from_pile(
                 pile.clone(),
                 Some(key.clone()),
                 shared_pile.clone(),
                 id.host(),
             )
-            .with_workspace(workspace.clone(), id.clone())
+            .with_workspace(workspace.clone(), id.clone());
+            if let Some(models) = host_models {
+                storage = storage.with_host_models_collection(models);
+            }
+            storage
         })
     }
 

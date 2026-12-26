@@ -957,6 +957,8 @@ impl ConfigMcp {
                     "source_undecided": report.source_undecided,
                     "target_undecided": report.target_undecided,
                     "unresident_commit_archives": report.unresident_commit_archives,
+                    "target_unavailable": report.target_unavailable,
+                    "target_unresident_archives": report.target_unresident_archives,
                     "missing_after": report.missing_after,
                     "outstanding_after": report.outstanding_after,
                 })
@@ -1061,6 +1063,8 @@ impl ConfigMcp {
                         "source_undecided": c.source_undecided,
                         "target_undecided": c.target_undecided,
                         "unresident_commit_archives": c.unresident_commit_archives,
+                        "target_unavailable": c.target_unavailable,
+                        "target_unresident_archives": c.target_unresident_archives,
                         "missing_after": c.missing_after,
                         "outstanding_after": c.outstanding_after,
                     })),

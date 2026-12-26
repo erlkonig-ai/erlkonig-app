@@ -425,12 +425,15 @@ impl Runtime {
             // switched node faculties gets the typed self.key, so a moved
             // faculty writes as H. A miss asks this pile's owner (this
             // process's sync owner, when it runs), never an endpoint of its own.
-            let shared_storage = faculties::storage::Storage::shared_from_pile(
+            let mut shared_storage = faculties::storage::Storage::shared_from_pile(
                 binding.pile.clone(),
                 Some(binding.storage_key()?),
                 shared_pile.clone(),
                 writer.host(),
             );
+            if let Some(models_collection) = control.models_collection() {
+                shared_storage = shared_storage.with_host_models_collection(models_collection);
+            }
             let tool_list_changes = faculties::mcp::notifications::ToolListChanges::new();
             let mut hosted_mcp = hosted_mcp::HostedMcpAuthority::new(
                 layout.dir.join("hosted-mcp"),
@@ -553,12 +556,15 @@ impl Runtime {
                         return Err(crate::node_store::with_close_error(error, pile_closed));
                     }
                 };
-                let wemm_storage = faculties::storage::Storage::shared_from_pile(
+                let mut wemm_storage = faculties::storage::Storage::shared_from_pile(
                     binding.pile.clone(),
                     Some(wemm_key),
                     shared_pile.clone(),
                     writer.host(),
                 );
+                if let Some(models_collection) = control.models_collection() {
+                    wemm_storage = wemm_storage.with_host_models_collection(models_collection);
+                }
                 match wemm_upkeep::PreparedWemmUpkeep::prepare(wemm_storage.clone(), &config) {
                     Ok(prepared) => (Some(wemm_storage), Some(prepared)),
                     Err(error) => {

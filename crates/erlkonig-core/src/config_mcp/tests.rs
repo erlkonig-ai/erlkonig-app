@@ -7039,24 +7039,58 @@ fn host_models_collection_overrides_runtime_without_polluting_saved_or_carried_w
         g.as_mut().unwrap().set_host_models_collection(Some(models_root));
     }
 
-    // 1. Saved workspace & config_inspect NEVER see models_root; runtime_workspace & select_workspace DO!
+    // 1. Neither saved_workspace nor runtime_workspace mutates Workspace.routes;
+    // instead Storage::with_host_models_collection resolves models while keeping
+    // Storage::validate_workspace_in + Goals + discord::live::prepare green!
+    let make_host_storage = |node: &crate::node_store::NodeStore| -> Result<faculties::storage::Storage> {
+        let base = faculties::storage::Storage::shared_local_from_pile(
+            f.config.binding.pile.clone(),
+            Some(f.config.binding.storage_key()?),
+            node.pile.clone(),
+            node.writer.host(),
+        );
+        Ok(match node.host_models_collection() {
+            Some(m) => base.with_host_models_collection(m),
+            None => base,
+        })
+    };
     {
         let mut g = f.config.node.lock().unwrap();
-        let view = g.as_mut().unwrap().config()?;
+        let n = g.as_mut().unwrap();
+        let view = n.config()?;
         let priv_id = Id::from_hex(&priv_unrouted).unwrap();
         let (saved, dest) = view.saved_workspace(priv_id)?.unwrap();
         assert!(dest.is_none());
         assert!(!saved.routes.contains_key(&faculties::schemas::models::COLLECTION_SCOPE_ID));
         let runtime = view.runtime_workspace(priv_id)?.unwrap();
-        assert_eq!(
-            runtime.routes.get(&faculties::schemas::models::COLLECTION_SCOPE_ID),
-            Some(&models_root)
+        assert!(
+            !runtime.routes.contains_key(&faculties::schemas::models::COLLECTION_SCOPE_ID),
+            "runtime_workspace must NOT inject host models_collection into Workspace.routes"
         );
         let selected = view.select_workspace("private")?;
+        assert!(!selected.routes.contains_key(&faculties::schemas::models::COLLECTION_SCOPE_ID));
+
+        let pinned = make_host_storage(n)?.with_workspace(selected, n.writer.id());
+        let snap = n.pile.snapshot()?;
+        pinned.validate_workspace_in(&snap)?;
+        assert_eq!(pinned.models_collection(), Some(models_root));
         assert_eq!(
-            selected.routes.get(&faculties::schemas::models::COLLECTION_SCOPE_ID),
-            Some(&models_root)
+            pinned.collection_handle(faculties::schemas::models::COLLECTION_SCOPE_ID)?,
+            Some(models_root)
         );
+        let _goals = faculties::goals::Goals::with_storage(pinned.clone()).list(Default::default())?;
+        let live_state = f._dir.path().join("discord-live-33");
+        let live = faculties::discord::live::prepare(
+            Some(pinned.clone()),
+            Some("synthetic-token".to_owned()),
+            faculties::discord::live::LiveOptions {
+                state_dir: Some(live_state),
+                intake_channels: vec![std::num::NonZeroU64::new(100000000000000001).unwrap()],
+                ..Default::default()
+            },
+        )?;
+        assert!(live.intake.is_some());
+        pinned.close()?;
     }
     let inspect_roles = f.inspect()["workspaces"]
         .as_array()
@@ -7118,12 +7152,163 @@ fn host_models_collection_overrides_runtime_without_polluting_saved_or_carried_w
         let runtime = view.runtime_workspace(new_id)?.unwrap();
         assert_eq!(
             runtime.routes.get(&faculties::schemas::models::COLLECTION_SCOPE_ID),
-            Some(&models_root)
+            Some(&dpriv),
+            "direct D_private Workspace.routes stays uniform so matches_revision succeeds"
         );
         assert_eq!(
             runtime.routes.get(&faculties::schemas::compass::DEFAULT_SCOPE_ID),
             Some(&dpriv)
         );
+
+        let pinned = make_host_storage(n)?.with_workspace(runtime, n.writer.id());
+        pinned.validate_workspace_in(&snap)?;
+        assert_eq!(pinned.models_collection(), Some(models_root));
+        assert_eq!(
+            pinned.collection_handle(faculties::schemas::models::COLLECTION_SCOPE_ID)?,
+            Some(models_root)
+        );
+        assert_eq!(
+            pinned.collection_handle(faculties::schemas::compass::DEFAULT_SCOPE_ID)?,
+            Some(dpriv)
+        );
+        let _goals = faculties::goals::Goals::with_storage(pinned.clone()).list(Default::default())?;
+        let live_state = f._dir.path().join("discord-live-direct");
+        let live = faculties::discord::live::prepare(
+            Some(pinned.clone()),
+            Some("synthetic-token".to_owned()),
+            faculties::discord::live::LiveOptions {
+                state_dir: Some(live_state),
+                intake_channels: vec![std::num::NonZeroU64::new(100000000000000001).unwrap()],
+                ..Default::default()
+            },
+        )?;
+        assert!(live.intake.is_some());
+        pinned.close()?;
     }
+    Ok(())
+}
+
+#[test]
+fn carry_workspace_sources_blocks_before_appending_when_existing_target_archive_is_unresident() -> Result<()> {
+    use triblespace::core::collection::records::KeyedCommit;
+    use triblespace::core::repo::{BlobStorePut, KeyedCommitRead, KeyedCommitStore};
+    use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+
+    let f = Fixture::with_keyed(true);
+    let priv_ws = f.call(
+        "config_create_workspace",
+        json!({"observation": f.inspect()["observation"], "label": "private"}),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed one valid source commit in private goals collection.
+    {
+        let mut g = f.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let view = n.config()?;
+        let ws = view.runtime_workspace(Id::from_hex(&priv_ws).unwrap())?.unwrap();
+        let goals_root = ws.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID];
+        let snap = n.pile.snapshot()?;
+        let goals_col = Collection::<blobencodings::SimpleArchive>::open(&snap, goals_root)?;
+        let facts = entity! { _ @ metadata::name: "source-goal-record" };
+        n.writer.commit(&mut n.pile, goals_col, facts)?;
+    }
+
+    // Mint destination D_private, then inject one admitted keyed commit into
+    // D_private whose data archive blob is NOT resident locally (simulating a
+    // commit-before-blob sync frame arriving just before offline carry).
+    let dpriv_stage = f.call(
+        "config_create_workspace",
+        json!({"observation": f.inspect()["observation"], "label": "dpriv-stage", "destination": "new"}),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dpriv_str = f.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == dpriv_stage)
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dpriv = parse_handle(&dpriv_str)?;
+    f.call(
+        "config_remove_workspace",
+        json!({"observation": f.inspect()["observation"], "workspace": dpriv_stage}),
+    )?;
+
+    let commits_before = {
+        let mut g = f.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let crate::node_keys::NodeWriter::Keyed(keyed) = &n.writer else {
+            unreachable!()
+        };
+        let signer = keyed.signer().clone();
+        n.pile.put::<SigningPublicKey, _>(signer.public_key())?;
+        let missing_data = Inline::new([0x5a; 32]);
+        let missing_meta = Inline::new([0x6b; 32]);
+        let (commit, _, sig) = KeyedCommit::sign(&signer, dpriv, missing_data, missing_meta)?;
+        n.pile.put::<SigningSignature, _>(sig)?;
+        n.pile.insert_keyed_commit(&commit)?;
+        n.pile.flush()?;
+        n.pile.snapshot()?.keyed_commits(dpriv)?.len()
+    };
+    assert_eq!(commits_before, 1);
+
+    // Dry-run reports the existing-target residency blocker cleanly.
+    let preview = f.call(
+        "config_carry_workspace_sources",
+        json!({
+            "observation": f.inspect()["observation"],
+            "source_workspace": priv_ws,
+            "destination": dpriv_str,
+            "scope": "all_workspace_roles",
+            "apply": false,
+        }),
+    )?;
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["carry"]["target_unresident_archives"], 1);
+    let blockers: Vec<String> = preview["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        blockers.iter().any(|b| b.contains("existing target commit archive blob")),
+        "expected existing-target residency blocker, got {blockers:?}"
+    );
+
+    // Apply MUST refuse BEFORE appending a single source commit!
+    let err = f
+        .call(
+            "config_carry_workspace_sources",
+            json!({
+                "observation": f.inspect()["observation"],
+                "source_workspace": priv_ws,
+                "destination": dpriv_str,
+                "scope": "all_workspace_roles",
+                "apply": true,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("existing target commit archive blob"),
+        "unexpected error: {err:#}"
+    );
+
+    let commits_after = {
+        let mut g = f.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        n.pile.snapshot()?.keyed_commits(dpriv)?.len()
+    };
+    assert_eq!(
+        commits_after, commits_before,
+        "apply must not append any commits when existing target has unresident archive blobs"
+    );
     Ok(())
 }
