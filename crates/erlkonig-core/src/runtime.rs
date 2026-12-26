@@ -103,6 +103,7 @@ pub struct Runtime {
     node: SharedNode,
     shared_pile: Option<shared_pile::SharedPile>,
     shared_storage: faculties::storage::Storage,
+    discord_storage: Option<faculties::storage::Storage>,
     #[cfg(feature = "wemm")]
     wemm_storage: Option<faculties::storage::Storage>,
     hosted_mcp: Arc<hosted_mcp::HostedMcpAuthority>,
@@ -601,36 +602,71 @@ impl Runtime {
             let error = crate::node_store::with_close_error(error, shared_closed);
             return Err(crate::node_store::with_close_error(error, pile_closed));
         }
-        let prepared_discord_live = match control.discord_live() {
-            Some(config) => match discord_live::prepare_session(
-                &config,
-                &node,
-                &shared_storage,
-                writer.id(),
-            ) {
-                Ok(live) => Some((config, live)),
-                Err(error) => {
-                    let closed = node
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                        .map_or(Ok(()), NodeStore::close);
-                    #[cfg(feature = "wemm")]
-                    let wemm_closed = {
-                        drop(prepared_wemm);
-                        wemm_storage.map_or(Ok(()), |storage| storage.close())
-                    };
-                    let shared_closed = shared_storage.close();
-                    drop((authority, channel, hosted_mcp, endpoint));
-                    let pile_closed = shared_pile.close().context("close node pile");
-                    let error = crate::node_store::with_close_error(error, closed);
-                    #[cfg(feature = "wemm")]
-                    let error = crate::node_store::with_close_error(error, wemm_closed);
-                    let error = crate::node_store::with_close_error(error, shared_closed);
-                    return Err(crate::node_store::with_close_error(error, pile_closed));
+        let (discord_storage, prepared_discord_live) = match control.discord_live() {
+            Some(config) => {
+                let discord_key = match binding.storage_key() {
+                    Ok(key) => key,
+                    Err(error) => {
+                        let closed = node
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .map_or(Ok(()), NodeStore::close);
+                        #[cfg(feature = "wemm")]
+                        let wemm_closed = {
+                            drop(prepared_wemm);
+                            wemm_storage.map_or(Ok(()), |storage| storage.close())
+                        };
+                        let shared_closed = shared_storage.close();
+                        drop((authority, channel, hosted_mcp, endpoint));
+                        let pile_closed = shared_pile.close().context("close node pile");
+                        let error = crate::node_store::with_close_error(error, closed);
+                        #[cfg(feature = "wemm")]
+                        let error = crate::node_store::with_close_error(error, wemm_closed);
+                        let error = crate::node_store::with_close_error(error, shared_closed);
+                        return Err(crate::node_store::with_close_error(error, pile_closed));
+                    }
+                };
+                // Dedicated SharedPile-backed Storage handle (matching wemm_storage)
+                // so discord-intake commits/upkeep never contend on shared_storage's
+                // mutex with the loopback MCP server (:41773).
+                let mut discord_storage = faculties::storage::Storage::shared_from_pile(
+                    binding.pile.clone(),
+                    Some(discord_key),
+                    shared_pile.clone(),
+                    writer.host(),
+                );
+                if let Some(models_collection) = control.models_collection() {
+                    discord_storage =
+                        discord_storage.with_host_models_collection(models_collection);
                 }
-            },
-            None => None,
+                match discord_live::prepare_session(&config, &node, &discord_storage, writer.id()) {
+                    Ok(live) => (Some(discord_storage), Some((config, live))),
+                    Err(error) => {
+                        let closed = node
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .map_or(Ok(()), NodeStore::close);
+                        let discord_closed = discord_storage.close();
+                        #[cfg(feature = "wemm")]
+                        let wemm_closed = {
+                            drop(prepared_wemm);
+                            wemm_storage.map_or(Ok(()), |storage| storage.close())
+                        };
+                        let shared_closed = shared_storage.close();
+                        drop((authority, channel, hosted_mcp, endpoint));
+                        let pile_closed = shared_pile.close().context("close node pile");
+                        let error = crate::node_store::with_close_error(error, closed);
+                        let error = crate::node_store::with_close_error(error, discord_closed);
+                        #[cfg(feature = "wemm")]
+                        let error = crate::node_store::with_close_error(error, wemm_closed);
+                        let error = crate::node_store::with_close_error(error, shared_closed);
+                        return Err(crate::node_store::with_close_error(error, pile_closed));
+                    }
+                }
+            }
+            None => (None, None),
         };
         let (stop, _) = watch::channel(false);
         let (placement_drain, mut placement_drain_rx) = match &placement_executor {
@@ -671,10 +707,12 @@ impl Runtime {
                 wemm_storage.map_or(Ok(()), |storage| storage.close())
             };
             drop(prepared_discord_live);
+            let discord_closed = discord_storage.map_or(Ok(()), |storage| storage.close());
             let shared_closed = shared_storage.close();
             drop((authority, channel, hosted_mcp, endpoint));
             let pile_closed = shared_pile.close().context("close node pile");
             let error = crate::node_store::with_close_error(error, closed);
+            let error = crate::node_store::with_close_error(error, discord_closed);
             #[cfg(feature = "wemm")]
             let error = crate::node_store::with_close_error(error, wemm_closed);
             let error = crate::node_store::with_close_error(error, shared_closed);
@@ -687,6 +725,7 @@ impl Runtime {
             node,
             shared_pile: Some(shared_pile),
             shared_storage: shared_storage.clone(),
+            discord_storage,
             #[cfg(feature = "wemm")]
             wemm_storage,
             hosted_mcp: hosted_mcp.clone(),
@@ -1236,6 +1275,11 @@ impl Runtime {
             }
         }
         self.hosted_mcp.revoke_all();
+        if let Some(discord_storage) = self.discord_storage.take() {
+            if let Err(e) = discord_storage.close() {
+                failures.push(format!("close Discord storage: {e:#}"));
+            }
+        }
         #[cfg(feature = "wemm")]
         if let Some(wemm_storage) = self.wemm_storage.take() {
             if let Err(e) = wemm_storage.close() {
@@ -3176,6 +3220,7 @@ mod tests {
             ).unwrap()),
             shared_pile: None,
             shared_storage, hosted_mcp,
+            discord_storage: None,
             #[cfg(feature = "wemm")]
             wemm_storage: None,
             binding, status, activity: ActiveWork::default(), node: node.clone(), stop, services,
@@ -3861,6 +3906,52 @@ mod tests {
                 && s.discord_live_running
         });
         let url = app.status().mcp_url.unwrap();
+
+        // Holding discord_storage's mutex must NOT block shared_storage or loopback MCP
+        // (regression guard for Sky D_private discord-intake serializing :41773).
+        let discord_storage = app
+            .discord_storage
+            .as_ref()
+            .expect("discord_live must use its own SharedPile-backed Storage")
+            .clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            discord_storage
+                .with_store(|_store, _signer, _rt| {
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let probe_token = std::fs::read_to_string(layout.dir.join("mcp.token"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let init_resp = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .post(&url)
+            .bearer_auth(&probe_token)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "discord-isolation-test", "version": "0.1"}
+                }
+            }))
+            .send()
+            .expect("MCP initialize must not block while discord_storage lock is held");
+        assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
 
         // Verify the removed /internal/discord-live HTTP bridge is genuinely gone (404).
         let token = std::fs::read_to_string(layout.dir.join("mcp.token"))
