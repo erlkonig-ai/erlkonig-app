@@ -4449,6 +4449,7 @@ fn probe(_host: &erlkonig_guest::Host) -> Result<String, String> {
         );
         let voice_schema_src = fs::read_to_string(schemas_dir.join("voice.rs")).unwrap();
 
+        let relations_src = fs::read_to_string(schemas_dir.join("relations.rs")).unwrap();
         let spec = RustBuildSpec {
             crate_root: "erlkonig_app/guests/voice/src/lib.rs",
             files: vec![
@@ -4459,6 +4460,10 @@ fn probe(_host: &erlkonig_guest::Host) -> Result<String, String> {
                 RustSourceFile {
                     path: "faculties/src/schemas/voice.rs",
                     blob_handle: source_handle(&voice_schema_src),
+                },
+                RustSourceFile {
+                    path: "faculties/src/schemas/relations.rs",
+                    blob_handle: source_handle(&relations_src),
                 },
             ],
             exports: vec![
@@ -4477,6 +4482,7 @@ fn probe(_host: &erlkonig_guest::Host) -> Result<String, String> {
             &[
                 ("erlkonig_app/guests/voice/src/lib.rs", lib_src),
                 ("faculties/src/schemas/voice.rs", voice_schema_src),
+                ("faculties/src/schemas/relations.rs", relations_src),
             ],
             &spaced_scratch,
         )

@@ -1,4 +1,4 @@
-//! Pure-pile Voice routing tools (`voice_route`, `voice_route_set`) as a native
+//! Pure-pile Voice routing and voiceprint tools as a native
 //! Rust guest (`guests/voice`), verified byte-for-byte against hosted
 //! `faculties::voice::mcp::Voice`.
 
@@ -10,17 +10,19 @@ use std::sync::{Arc, LazyLock};
 use anyhow::{anyhow, Result};
 use faculties::mcp::{Bytes, Faculty};
 use faculties::out::{Out, Part};
+use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS;
 use faculties::schemas::voice::{
     route, CHANNEL_SAY, CHANNEL_SHOUT, COLLECTION_SCOPE_ID as VOICE, KIND_LIVE_RECORD, KIND_ROUTE,
 };
 use faculties::storage::Storage;
 use faculties::voice::mcp as hosted_mcp;
+use faculties::voice::{voiceprint_fragment, voiceprint_head_ids, voiceprint_retire_fragment};
 use serde_json::{json, Value};
 use triblespace::core::capability::CapabilityResource;
 use triblespace::core::collection::{private_policy, Collection, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::StorageFlush;
-use triblespace::macros::entity;
+use triblespace::macros::{entity, find, pattern};
 use triblespace::prelude::blobencodings::{SimpleArchive, UTF8String};
 use triblespace::prelude::inlineencodings::{Handle, NsTAIInterval, U256BE};
 use triblespace::prelude::{genid, Fragment, Id, Inline, IntoInline, TryToInline};
@@ -36,7 +38,9 @@ use crate::rust_faculty::{
 const SYM_ROUTE: &str = "erlkonig_voice_route";
 const SYM_ROUTE_SET: &str = "erlkonig_voice_route_set";
 
-const ALL_SYMBOLS: [&str; 2] = [SYM_ROUTE, SYM_ROUTE_SET];
+const SYM_LIST: &str = "erlkonig_voice_voiceprint_list";
+const SYM_RETIRE: &str = "erlkonig_voice_voiceprint_retire";
+const ALL_SYMBOLS: [&str; 4] = [SYM_ROUTE, SYM_ROUTE_SET, SYM_LIST, SYM_RETIRE];
 
 static VOICE_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
@@ -86,23 +90,34 @@ struct VoiceFixture {
 
 impl VoiceFixture {
     fn new() -> Self {
+        Self::with_relations(false)
+    }
+
+    fn with_relations(include: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let layout = crate::paths::Layout::new(dir.path().join("data"));
         std::fs::create_dir_all(&layout.dir).unwrap();
         crate::init::prepare(&layout.bootstrap()).unwrap();
         let pile_path = layout.default_pile();
         let storage = Storage::shared_local(pile_path, Some(layout.default_key()));
-        let voice_source: Collection<SimpleArchive> = storage
-            .with_store(|store, signer, _| {
-                let c = store
-                    .collection("voice-test", private_policy(signer.verifying_key()))
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                store.flush().map_err(|e| anyhow!("{e:?}"))?;
-                Ok(c)
-            })
-            .unwrap();
-
-        let scoped = storage.with_collections(BTreeMap::from([(VOICE, voice_source.into())]));
+        let collection = |name: &str| -> Collection<SimpleArchive> {
+            storage
+                .with_store(|store, signer, _| {
+                    let c = store
+                        .collection(name, private_policy(signer.verifying_key()))
+                        .map_err(|e| anyhow!("{e:?}"))?;
+                    store.flush().map_err(|e| anyhow!("{e:?}"))?;
+                    Ok(c)
+                })
+                .unwrap()
+        };
+        let voice_source = collection("voice-test");
+        let mut routes = BTreeMap::from([(VOICE, voice_source.into())]);
+        if include {
+            routes.insert(RELATIONS, collection("relations-test").into());
+        }
+        let allowed_roles = routes.keys().copied().collect();
+        let scoped = storage.with_collections(routes);
         let hosted = hosted_mcp::Voice::with_storage(scoped.clone());
         let inputs = CapabilityResource::new([0xF2; 32]);
         let guest = LoadedFaculty::load_verified_bytes(
@@ -119,7 +134,7 @@ impl VoiceFixture {
             hosted,
             guest_host: ScopedWorkspaceHost {
                 workspace_id: genid().id,
-                allowed_roles: BTreeSet::from([VOICE]),
+                allowed_roles,
                 allowed_write_roles: BTreeSet::from([VOICE]),
                 scoped_storage: scoped,
             },
@@ -404,6 +419,14 @@ fn voice_guest_partial_cover_refusals_and_read_only_pin() {
     let unread_hash = fx.raw_commit_voice(extra);
     let prefix = &unread_hash[..12];
 
+    // Even a seemingly empty bank cannot justify a retirement decision
+    // when an unindexed foundation might hold a concurrent enrollment.
+    let before_retire = fx.voice_foundation_count();
+    let args = json!({"person": format!("{:x}", genid().id)});
+    assert!(fx.call_guest(SYM_RETIRE, &args).is_err());
+    assert!(fx.call_hosted("voice_voiceprint_retire", &args).is_err());
+    assert_eq!(fx.voice_foundation_count(), before_retire);
+
     let rev = fx.call_guest(SYM_ROUTE, &json!({})).unwrap();
     assert!(
         rev.notes.iter().any(|n| n.contains(prefix)),
@@ -443,42 +466,32 @@ fn voice_guest_compiles_with_default_rust_dep_kit_and_runs() {
     )
     .expect("build default erlkonig-guest RustDepKit");
 
-    let voice_src_dir = guests_dir.join("voice/src");
     let schemas_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../faculties/src/schemas");
-    let lib_src = std::fs::read_to_string(voice_src_dir.join("lib.rs"))
-        .unwrap()
-        .replace(
-            r#"#[path = "../../../../faculties/src/schemas/voice.rs"]"#,
-            r#"#[path = "voice_schema.rs"]"#,
-        );
-    let voice_schema_src = std::fs::read_to_string(schemas_dir.join("voice.rs")).unwrap();
-
-    let (h_lib, h_voice) = fx
-        .storage
-        .with_store(|store, _, _| {
-            let h_lib: Inline<Handle<UTF8String>> =
-                store.put(lib_src.clone()).map_err(|e| anyhow!("{e:?}"))?;
-            let h_voice: Inline<Handle<UTF8String>> = store
-                .put(voice_schema_src.clone())
-                .map_err(|e| anyhow!("{e:?}"))?;
-            store.flush().map_err(|e| anyhow!("{e:?}"))?;
-            Ok((h_lib, h_voice))
-        })
-        .unwrap();
-
+    let sources = [
+        (
+            "erlkonig_app/guests/voice/src/lib.rs",
+            std::fs::read_to_string(guests_dir.join("voice/src/lib.rs")).unwrap(),
+        ),
+        (
+            "faculties/src/schemas/voice.rs",
+            std::fs::read_to_string(schemas_dir.join("voice.rs")).unwrap(),
+        ),
+        (
+            "faculties/src/schemas/relations.rs",
+            std::fs::read_to_string(schemas_dir.join("relations.rs")).unwrap(),
+        ),
+    ];
     let spec = RustBuildSpec {
-        crate_root: "lib.rs",
-        files: vec![
-            RustSourceFile {
-                path: "lib.rs",
-                blob_handle: h_lib,
-            },
-            RustSourceFile {
-                path: "voice_schema.rs",
-                blob_handle: h_voice,
-            },
-        ],
+        crate_root: sources[0].0,
+        files: sources
+            .iter()
+            .map(|(path, text)| RustSourceFile {
+                path,
+                blob_handle: triblespace::prelude::IntoBlob::<UTF8String>::to_blob(text.clone())
+                    .get_handle(),
+            })
+            .collect(),
         exports: ALL_SYMBOLS
             .iter()
             .map(|sym| FacultyExportSpec::host_bytes(*sym))
@@ -488,14 +501,8 @@ fn voice_guest_compiles_with_default_rust_dep_kit_and_runs() {
     let inputs =
         rust_build_input_resource(&rust_tc.version, &rust_tc.target_triple, &spec).unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let compiled = compile_verified_sources(
-        &rust_tc,
-        inputs,
-        &spec,
-        &[("lib.rs", lib_src), ("voice_schema.rs", voice_schema_src)],
-        scratch.path(),
-    )
-    .expect("compile voice guest via default erlkonig-guest RustDepKit");
+    let compiled = compile_verified_sources(&rust_tc, inputs, &spec, &sources, scratch.path())
+        .expect("compile voice guest via default erlkonig-guest RustDepKit");
 
     fx.guest =
         LoadedFaculty::load_verified_bytes(inputs, compiled.artifact_resource, &compiled.bytes)
@@ -512,4 +519,216 @@ fn voice_guest_compiles_with_default_rust_dep_kit_and_runs() {
     assert!(route_out
         .text
         .contains("say policy (priority order): AirPods Max → Headphones"));
+    fx.assert_parity(SYM_LIST, "voice_voiceprint_list", &json!({}));
+    fx.assert_parity(
+        SYM_RETIRE,
+        "voice_voiceprint_retire",
+        &json!({"person":format!("{:x}",genid().id)}),
+    );
+}
+
+fn seed_voiceprint(fx: &VoiceFixture, person: Id, seed: u8, parents: &[Id]) -> Id {
+    let fragment = voiceprint_fragment(
+        person,
+        vec![seed; 13],
+        0.1196,
+        "test",
+        parents,
+        tai_point(3_900_000_037_123_456_789 + seed as i128),
+    )
+    .unwrap();
+    let id = fragment.root().unwrap();
+    fx.commit_voice(fragment);
+    id
+}
+
+#[test]
+fn voiceprint_concurrent_heads_retire_and_repeat_match_hosted() {
+    let person = genid().id;
+    let other = genid().id;
+    for selector in ["Robin".into(), "  FiNcH ".into(), format!("{person:X}")] {
+        let args = json!({"person":selector});
+        let mut replies = Vec::new();
+        for guest in [true, false] {
+            let fx = VoiceFixture::with_relations(true);
+            let relations = faculties::relations::Relations::with_storage(fx.storage.clone());
+            relations
+                .add(
+                    faculties::relations::ProfileInput {
+                        label: "Robin".into(),
+                        aliases: vec!["Finch".into()],
+                        ..Default::default()
+                    },
+                    Some(person),
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(
+                fx.assert_parity(SYM_LIST, "voice_voiceprint_list", &json!({}))
+                    .text,
+                "No active voiceprints enrolled.\n"
+            );
+            let first = seed_voiceprint(&fx, person, 1, &[]);
+            let single = fx.assert_parity(SYM_LIST, "voice_voiceprint_list", &json!({}));
+            assert!(single
+                .text
+                .contains("(Robin)  format=test  min_score=0.1196  bytes=13  created_at="));
+            let left = seed_voiceprint(&fx, person, 2, &[first]);
+            let right = seed_voiceprint(&fx, person, 3, &[first]);
+            let retired = voiceprint_retire_fragment(person, &[first], tai_point(100)).unwrap();
+            let marker = retired.root().unwrap();
+            fx.commit_voice(retired);
+            let survivor = seed_voiceprint(&fx, other, 4, &[]);
+            let list = fx.assert_parity(SYM_LIST, "voice_voiceprint_list", &json!({}));
+            assert_eq!(list.text.lines().count(), 3);
+            assert!(!list.text.contains(&format!("{first:x}")));
+            if selector == "Robin" {
+                relations.retire("Robin").unwrap();
+            }
+            let before = fx.voice_foundation_count();
+            let mut reply = if guest {
+                fx.call_guest(SYM_RETIRE, &args)
+            } else {
+                fx.call_hosted("voice_voiceprint_retire", &args)
+            }
+            .unwrap();
+            assert_eq!(fx.voice_foundation_count(), before + 1);
+            let facts = fx.guest_host.read_role_facts(VOICE).unwrap();
+            let ids = voiceprint_head_ids(&facts, person);
+            assert_eq!(ids.len(), 1);
+            let id = ids[0];
+            let parents: BTreeSet<_> =
+                find!(p: Id, pattern!(&facts, [{ id @ metadata::supersedes: ?p }])).collect();
+            assert_eq!(parents, BTreeSet::from([left, right, marker]));
+            let timestamp = find!(
+                t: Inline<NsTAIInterval>,
+                pattern!(&facts, [{ id @ metadata::created_at: ?t }])
+            )
+            .next()
+            .unwrap();
+            let canonical =
+                voiceprint_retire_fragment(person, &[left, right, marker], timestamp).unwrap();
+            assert_eq!(canonical.root(), Some(id));
+            // Each invocation has its own clock. Validate the complete receipt
+            // against its persisted head before comparing with the other call.
+            assert_eq!(
+                reply.text,
+                format!("Retired voiceprint heads for {person:x} (Robin) via {id:x}\n")
+            );
+            reply.text = reply.text.replace(&format!("{id:x}"), "<head>");
+            replies.push(reply);
+            let remaining = fx.assert_parity(SYM_LIST, "voice_voiceprint_list", &json!({}));
+            assert_eq!(remaining.text.lines().count(), 1);
+            assert!(remaining.text.starts_with(&format!("{survivor:x} ")));
+            let repeat = fx.assert_parity(SYM_RETIRE, "voice_voiceprint_retire", &args);
+            assert!(repeat.text.starts_with("No active voiceprint found"));
+            assert_eq!(fx.voice_foundation_count(), before + 1);
+        }
+        assert_eq!(replies[0], replies[1]);
+    }
+}
+
+#[test]
+fn voiceprint_without_relations_refusals_and_id_fallback() {
+    let fx = VoiceFixture::new();
+    let person = genid().id;
+    let mut vp = b"VP03".to_vec();
+    vp.extend_from_slice(&1u32.to_le_bytes());
+    vp.extend_from_slice(&[0; 16]);
+    faculties::voice::Voice::with_storage(fx.storage.clone())
+        .enroll_voiceprint(person, vp, 0.35, faculties::voice::VOICEPRINT_FORMAT_VP03)
+        .unwrap();
+    let list = fx.assert_parity(SYM_LIST, "voice_voiceprint_list", &json!({}));
+    assert!(list
+        .text
+        .contains(&format!("person={person:x} ({person:x})")));
+    let args = json!({"person":format!("{person:x}")});
+    let before = fx.voice_foundation_count();
+    for invalid in [
+        json!({}),
+        json!({"person":false}),
+        json!({"person":" "}),
+        json!({"person":"Robin"}),
+        json!({"person":format!("{person:x}"),"other":true}),
+    ] {
+        assert!(fx.call_guest(SYM_RETIRE, &invalid).is_err());
+        assert!(fx.call_hosted("voice_voiceprint_retire", &invalid).is_err());
+    }
+    assert!(fx.call_guest(SYM_LIST, &args).is_err());
+    assert!(fx.call_hosted("voice_voiceprint_list", &args).is_err());
+    assert!(fx
+        .call_guest_scoped(SYM_RETIRE, BTreeSet::from([VOICE]), BTreeSet::new(), &args)
+        .is_err());
+    assert_eq!(fx.voice_foundation_count(), before);
+    assert!(fx
+        .call_guest(SYM_RETIRE, &args)
+        .unwrap()
+        .text
+        .contains(&format!("for {person:x} ({person:x}) via ")));
+    fx.assert_parity(SYM_RETIRE, "voice_voiceprint_retire", &args);
+    assert_eq!(fx.voice_foundation_count(), before + 1);
+}
+
+#[test]
+fn voiceprint_missing_blobs_are_noted_and_do_not_hide_other_heads() {
+    use faculties::schemas::voice::{voiceprint, KIND_VOICEPRINT};
+    use triblespace::prelude::{blobencodings::RawBytes, IntoBlob};
+    let fx = VoiceFixture::new();
+    let person = genid().id;
+    let valid = seed_voiceprint(&fx, person, 1, &[]);
+    let data = IntoBlob::<RawBytes>::to_blob(vec![1u8; 13]).get_handle();
+    let missing = IntoBlob::<RawBytes>::to_blob(vec![2u8; 13]).get_handle();
+    let mut invalid = Fragment::empty();
+    let raw = invalid.put::<RawBytes, _>(vec![0xffu8]);
+    let invalid_format = Inline::<Handle<UTF8String>>::new(raw.raw);
+    // Publish the raw bytes under their real type. The voiceprint below
+    // references them as UTF-8 to exercise a decoding error.
+    invalid += entity! { voiceprint::data: raw };
+    fx.commit_voice(invalid);
+    for (payload, format) in [
+        (data, faculties::voice::text_handle("missing-format")),
+        (missing, faculties::voice::text_handle("test")),
+        (data, invalid_format),
+    ] {
+        fx.commit_voice(entity! {
+            metadata::tag: &KIND_LIVE_RECORD,
+            metadata::tag: &KIND_VOICEPRINT,
+            voiceprint::person: &person,
+            voiceprint::data: payload,
+            voiceprint::format: format,
+            voiceprint::min_score: 0.1f64,
+            metadata::created_at: tai_point(100),
+        });
+    }
+    let out = fx.assert_parity(SYM_LIST, "voice_voiceprint_list", &json!({}));
+    assert_eq!(out.notes.len(), 3);
+    assert!(out.text.starts_with(&format!("{valid:x} ")));
+}
+
+#[test]
+fn voiceprint_ambiguous_or_missing_person_refuses_without_writing() {
+    let fx = VoiceFixture::with_relations(true);
+    let rel = faculties::relations::Relations::with_storage(fx.storage.clone());
+    for label in ["Robin", "Wren"] {
+        let person = rel
+            .add(
+                faculties::relations::ProfileInput {
+                    label: label.into(),
+                    aliases: vec!["Bird".into()],
+                    ..Default::default()
+                },
+                None,
+                &[],
+            )
+            .unwrap()
+            .person;
+        seed_voiceprint(&fx, person, 1, &[]);
+    }
+    let before = fx.voice_foundation_count();
+    for selector in ["bird".into(), "missing".into(), format!("{:x}", genid().id)] {
+        let args = json!({"person":selector});
+        assert!(fx.call_hosted("voice_voiceprint_retire", &args).is_err());
+        assert!(fx.call_guest(SYM_RETIRE, &args).is_err());
+    }
+    assert_eq!(fx.voice_foundation_count(), before);
 }

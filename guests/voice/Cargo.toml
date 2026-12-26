@@ -1,6 +1,6 @@
 [package]
 name = "erlkonig-voice-guest"
-description = "Pure-pile Voice routing tools (voice_route, voice_route_set) as a native Rust guest"
+description = "Pure-pile Voice routing and voiceprint tools as a native Rust guest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -30,6 +30,11 @@ path = "faculties/src/schemas/voice.rs"
 repo = "faculties"
 source_path = "src/schemas/voice.rs"
 
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/relations.rs"
+repo = "faculties"
+source_path = "src/schemas/relations.rs"
+
 [[package.metadata.erlkonig.tools]]
 name = "voice_route"
 description = "Read the latest stored private say and public shout routing policies (or built-in defaults). Metadata only: no device enumeration, Reachy probe, synthesis, or playback. Private say routing still rejects public devices even if its policy lists them."
@@ -43,4 +48,21 @@ description = "Publish an ordered device-name preference list for local say or s
 input_schema = "{\"type\":\"object\",\"properties\":{\"channel\":{\"type\":\"string\",\"enum\":[\"say\",\"shout\"]},\"devices\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\",\"minLength\":1}}},\"required\":[\"channel\",\"devices\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_voice_route_set"
 required_roles = ["voice"]
+write_roles = ["voice"]
+
+[[package.metadata.erlkonig.tools]]
+name = "voice_voiceprint_list"
+description = "List all active (unretired) speaker voiceprints enrolled in the Voice collection, with person IDs, Relations display labels when available, format, min_score, byte length, and timestamps. Read-only."
+input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
+entry_symbol = "erlkonig_voice_voiceprint_list"
+required_roles = ["voice"]
+optional_roles = ["relations"]
+
+[[package.metadata.erlkonig.tools]]
+name = "voice_voiceprint_retire"
+description = "Monotonically retire a Relations person's active speaker voiceprint heads in the Voice collection so live hearing stops attributing speech to them."
+input_schema = "{\"type\":\"object\",\"properties\":{\"person\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Relations person label, alias, or 32-hex anchor ID.\"}},\"required\":[\"person\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_voice_voiceprint_retire"
+required_roles = ["voice"]
+optional_roles = ["relations"]
 write_roles = ["voice"]
