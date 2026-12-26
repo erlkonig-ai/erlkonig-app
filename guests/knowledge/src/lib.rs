@@ -1,14 +1,5 @@
-//! Pure-pile Knowledge faculty tools (`knowledge_show`, `knowledge_list`,
-//! `knowledge_history`, `knowledge_diff`, `knowledge_tag_list`,
-//! `knowledge_tag_mint`, `knowledge_links`, `knowledge_check`,
-//! `knowledge_fix_truncated`) as a native Rust guest, complementing
-//! `guests/knowledge_health`'s 6 tools (15/15 pure-pile Knowledge tools total).
-//!
-//! Leaves Typst/signer-authored writes (`knowledge_create`, `knowledge_edit`,
-//! `knowledge_archive`, `knowledge_restore`, `knowledge_revert`,
-//! `knowledge_tag_add`, `knowledge_tag_remove`, `knowledge_lint`,
-//! `knowledge_import`), binary blob export (`knowledge_export`), BM25
-//! (`knowledge_search`), and WeMM (`knowledge_similar`) on built-in Rust.
+//! Pure-pile Knowledge queries, tags and revision mutations.
+//! Typst validation, indexed search and filesystem operations stay hosted.
 //!
 //! Preserves exact open-world TribleSpace revision-DAG semantics: native +
 //! legacy `KIND_VERSION_ID` revisions, fork banners vs `--exact`, supersedes
@@ -17,12 +8,12 @@
 //! `knowledge_history` (falling back to hex IDs when `RELATIONS` is absent),
 //! `FrontierModel` link audits and legacy-anchor diagnostics, `knowledge_check`
 //! observations via `Host::note`, tolerant reads with unread-foundation notes,
-//! and strict complete-read `knowledge_tag_mint` via `Host::require_complete`.
+//! and strict complete-read writes via `Host::require_complete`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use erlkonig_guest::{Host, HostTexts};
+use erlkonig_guest::{Host, HostTexts, NodeAuthor};
 use triblespace::core::attestation;
 use triblespace::core::id::Id;
 use triblespace::core::metadata;
@@ -118,6 +109,11 @@ erlkonig_guest::export_faculty! {
     "erlkonig_knowledge_links" => tool_links,
     "erlkonig_knowledge_check" => tool_check,
     "erlkonig_knowledge_fix_truncated" => tool_fix_truncated,
+    "erlkonig_knowledge_archive" => tool_archive,
+    "erlkonig_knowledge_restore" => tool_restore,
+    "erlkonig_knowledge_revert" => tool_revert,
+    "erlkonig_knowledge_tag_add" => tool_tag_add,
+    "erlkonig_knowledge_tag_remove" => tool_tag_remove,
 }
 
 // ── Text, hex, and link helpers ─────────────────────────────────────────────
@@ -2056,4 +2052,146 @@ fn tool_fix_truncated(host: &Host) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+// A successor joins every observed head. Its timestamp belongs to the
+// authorship observation, so independent writes of the same revision converge.
+fn publish_successor(
+    host: &Host,
+    entry: &EntryRecord,
+    source: &RevisionRecord,
+    mut tags: BTreeSet<Id>,
+    mut fragment: Fragment,
+) -> Result<String, String> {
+    let texts = host.texts();
+    let title = read_text(&texts, source.title)?;
+    let content = read_text(&texts, source.content)?;
+    if title.trim().is_empty() {
+        return Err("Knowledge title must not be empty".into());
+    }
+    for reserved in [KIND_VERSION_ID, KIND_REVISION, KIND_AUTHORSHIP] {
+        if tags.contains(&reserved) {
+            return Err(format!(
+                "Knowledge user tags cannot use reserved record kind {reserved:x}"
+            ));
+        }
+    }
+    let author_record = match host.node_author()? {
+        NodeAuthor::Legacy(raw) => {
+            let key = Inline::<inlineencodings::ED25519PublicKey>::new(raw);
+            entity! { attestation::signed_by: key }
+        }
+        NodeAuthor::Keyed(raw) => {
+            let key = Inline::<Handle<triblespace::core::signing::SigningPublicKey>>::new(raw);
+            entity! { attrs::author_key: key }
+        }
+    };
+    let author = author_record.root().expect("intrinsic Knowledge author");
+    fragment += author_record;
+    let title: TextHandle = fragment.put(title);
+    let content: TextHandle = fragment.put(content);
+    let parents: BTreeSet<_> = entry.frontier.iter().map(|head| head.id).collect();
+    tags.insert(KIND_REVISION);
+    let record = entity! {
+        attrs::author: author,
+        attrs::title: title,
+        attrs::content: content,
+        metadata::tag*: tags.iter(),
+        metadata::supersedes*: parents.iter(),
+    };
+    let revision = record.root().expect("intrinsic Knowledge revision");
+    let now = host.now_tai()?;
+    fragment += record;
+    fragment += entity! {
+        attrs::revision: revision,
+        attrs::author: author,
+        metadata::created_at: now,
+        metadata::tag: KIND_AUTHORSHIP,
+    };
+    host.stage_fragment(DEFAULT_SCOPE_ID, &fragment)?;
+    Ok(format!("revision {revision:x}\n"))
+}
+
+fn tool_revert(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["id", "to"])?;
+    let raw = require_string(host, "id")?;
+    let to = host.integer("to")?.ok_or("missing required argument `to`")?;
+    if to <= 0 {
+        return Err("Invalid tool arguments: revision positions are one-based".into());
+    }
+    host.require_complete(DEFAULT_SCOPE_ID)?;
+    let facts = host.facts(DEFAULT_SCOPE_ID);
+    let entry = mutation_entry(&facts, &raw)?;
+    let rows = entry_history(&facts, &entry);
+    let chosen = usize::try_from(to - 1)
+        .ok()
+        .and_then(|index| rows.get(index))
+        .ok_or("revision index out of range")?;
+    publish_successor(host, &entry, chosen, chosen.tags.clone(), Fragment::empty())
+}
+
+fn tool_archive(host: &Host) -> Result<String, String> {
+    mutate_tags(host, Some("archived"), true)
+}
+
+fn tool_restore(host: &Host) -> Result<String, String> {
+    mutate_tags(host, Some("archived"), false)
+}
+
+fn tool_tag_add(host: &Host) -> Result<String, String> {
+    mutate_tags(host, None, true)
+}
+
+fn tool_tag_remove(host: &Host) -> Result<String, String> {
+    mutate_tags(host, None, false)
+}
+
+fn mutate_tags(host: &Host, fixed: Option<&str>, add: bool) -> Result<String, String> {
+    host.only_arguments(if fixed.is_some() { &["id"] } else { &["id", "name"] })?;
+    let raw = require_string(host, "id")?;
+    let name = match fixed {
+        Some(name) => name.to_owned(),
+        None => require_string(host, "name")?.trim().to_ascii_lowercase(),
+    };
+    if name.is_empty() {
+        return Err("tag name cannot be empty".into());
+    }
+    host.require_complete(DEFAULT_SCOPE_ID)?;
+    let facts = host.facts(DEFAULT_SCOPE_ID);
+    let entry = mutation_entry(&facts, &raw)?;
+    let head = entry.frontier.first().ok_or("entry has no current revision")?;
+    let conflict = |field: &str| {
+        format!("entry frontier disagrees on {field}; supply a complete resolution explicitly")
+    };
+    if entry.frontier.iter().any(|other| other.tags != head.tags) {
+        return Err(conflict("tags"));
+    }
+    let mut ids = tag_ids_named(&facts, &host.texts(), &name)?;
+    let mut fragment = Fragment::empty();
+    if ids.is_empty() {
+        if !add {
+            return Err(format!("unknown tag '{name}'"));
+        }
+        let (record, id, _) = tag_record(&name)?;
+        fragment += record;
+        ids.insert(id);
+    }
+    let mut tags = head.tags.clone();
+    if add {
+        tags.extend(ids);
+    } else {
+        tags.retain(|id| !ids.contains(id));
+    }
+    // A no-op needs no decision about divergent text.
+    if tags == head.tags {
+        let state = if add { "tagged" } else { "untagged" };
+        return Ok(format!("already {state} #{name}\n"));
+    }
+    if entry.frontier.iter().any(|other| other.title != head.title) {
+        return Err(conflict("title"));
+    }
+    if entry.frontier.iter().any(|other| other.content != head.content) {
+        return Err(conflict("content"));
+    }
+    publish_successor(host, &entry, head, tags, fragment)
 }

@@ -1,8 +1,4 @@
-//! Pure-pile Knowledge faculty tools (`knowledge_show`, `knowledge_list`,
-//! `knowledge_history`, `knowledge_diff`, `knowledge_tag_list`,
-//! `knowledge_tag_mint`, `knowledge_links`, `knowledge_check`,
-//! `knowledge_fix_truncated`) as a native
-//! Rust guest (`guests/knowledge`), verified byte-for-byte against hosted
+//! Knowledge guest queries and successor writes, compared with hosted
 //! `faculties::knowledge::mcp::Knowledge`.
 //!
 //! Covers:
@@ -21,7 +17,8 @@
 //! 3. Invalid arguments, read-only pin refusal on `knowledge_tag_mint` (while
 //!    idempotent existing-tag lookup & reads still succeed), and selector
 //!    diagnostics (`explain_selector` for legacy anchors / tags / unwritten).
-//! 4. Compilation + execution of all 8 tools via the default `RustDepKit`.
+//! 4. Fork reconciliation and no-op writes on independent piles with matching signers.
+//! 5. Compilation + execution of all exports via the default `RustDepKit`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -41,7 +38,7 @@ use faculties::schemas::wiki::{
     DEFAULT_SCOPE_ID as WIKI, KIND_SOURCE_PROVENANCE, KIND_VERSION_ID, TAG_ARCHIVED_ID,
     attrs as wiki_attrs, authorship_fragment,
 };
-use faculties::storage::Storage;
+use faculties::storage::{Author, NodeKey, Storage};
 use serde_json::{Value, json};
 use triblespace::core::capability::CapabilityResource;
 use triblespace::core::collection::latest::latest_states;
@@ -71,7 +68,7 @@ const SYM_LINKS: &str = "erlkonig_knowledge_links";
 const SYM_CHECK: &str = "erlkonig_knowledge_check";
 const SYM_FIX_TRUNCATED: &str = "erlkonig_knowledge_fix_truncated";
 
-const ALL_SYMBOLS: [&str; 9] = [
+const ALL_SYMBOLS: [&str; 14] = [
     SYM_SHOW,
     SYM_LIST,
     SYM_HISTORY,
@@ -81,6 +78,11 @@ const ALL_SYMBOLS: [&str; 9] = [
     SYM_LINKS,
     SYM_CHECK,
     SYM_FIX_TRUNCATED,
+    "erlkonig_knowledge_archive",
+    "erlkonig_knowledge_restore",
+    "erlkonig_knowledge_revert",
+    "erlkonig_knowledge_tag_add",
+    "erlkonig_knowledge_tag_remove",
 ];
 
 static KNOWLEDGE_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -92,6 +94,7 @@ static KNOWLEDGE_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
             "build",
             "--release",
             "--locked",
+            "--offline",
             "-p",
             "erlkonig-knowledge-guest",
         ])
@@ -141,34 +144,44 @@ struct KnowledgeFixture {
     guest: Arc<LoadedFaculty>,
 }
 
+fn test_collection(storage: &Storage, name: &str) -> Collection<SimpleArchive> {
+    storage
+        .with_authored(|writer, _| match writer.key() {
+            NodeKey::Legacy(signer) => writer
+                .store()
+                .collection(name, private_policy(signer.verifying_key()))
+                .map_err(|e| anyhow!("{e:?}")),
+            NodeKey::Keyed(node) => {
+                Storage::register_keyed_private_named(writer.store(), name, node.public_key())
+            }
+        })
+        .unwrap()
+}
+
 impl KnowledgeFixture {
     fn new() -> Self {
+        Self::with_key(None)
+    }
+
+    fn with_key(test_key: Option<PathBuf>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let layout = crate::paths::Layout::new(dir.path().join("data"));
         std::fs::create_dir_all(&layout.dir).unwrap();
-        crate::init::prepare(&layout.bootstrap()).unwrap();
         let pile_path = layout.default_pile();
-        let storage = Storage::shared_local(pile_path.clone(), Some(layout.default_key()));
-        let (wiki_source, relations_source, files_source) = storage
-            .with_store(|store, signer, _| {
-                let w: Collection<SimpleArchive> = store
-                    .collection("knowledge-guest", private_policy(signer.verifying_key()))
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                let _ = store.attach(w, latest_states(metadata::supersedes.id()))?;
-                let r: Collection<SimpleArchive> = store
-                    .collection(
-                        "knowledge-relations",
-                        private_policy(signer.verifying_key()),
-                    )
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                let f: Collection<SimpleArchive> = store
-                    .collection(
-                        "knowledge-files",
-                        private_policy(signer.verifying_key()),
-                    )
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                store.flush().map_err(|e| anyhow!("{e:?}"))?;
-                Ok((w, r, f))
+        let key = test_key.unwrap_or_else(|| {
+            crate::init::prepare(&layout.bootstrap()).unwrap();
+            layout.default_key()
+        });
+        crate::init::ensure_pile(&pile_path, true).unwrap();
+        let storage = Storage::shared_local(pile_path.clone(), Some(key));
+        let wiki_source = test_collection(&storage, "knowledge-guest");
+        let relations_source = test_collection(&storage, "knowledge-relations");
+        let files_source = test_collection(&storage, "knowledge-files");
+        storage
+            .with_authored(|writer, _| {
+                let store = writer.store();
+                store.attach(wiki_source, latest_states(metadata::supersedes.id()))?;
+                store.flush().map_err(|e| anyhow!("{e:?}"))
             })
             .unwrap();
 
@@ -277,8 +290,8 @@ impl KnowledgeFixture {
 
     fn wiki_foundation_count(&self) -> usize {
         self.storage
-            .with_store(|store, _, _| {
-                let snap = store.snapshot()?;
+            .with_authored(|writer, _| {
+                let snap = writer.store().snapshot()?;
                 let admitted = self.wiki_source.admitted(&snap)?;
                 Ok(admitted.len())
             })
@@ -715,9 +728,14 @@ fn knowledge_guest_partial_cover_strict_mint_refuses_and_reads_stay_tolerant() {
         );
     }
 
-    // Strict `knowledge_tag_mint` refuses with 0 foundations and 0 pile bytes appended.
+    // Every write must refuse the partial cover before staging any blobs.
     let before_foundations = fx.wiki_foundation_count();
     let before_bytes = fx.pile_len();
+    for (symbol, args) in mutation_calls(&format!("{rev_id:x}")) {
+        let err = fx.call_guest(symbol, true, &args).unwrap_err();
+        assert!(format!("{err:#}").contains(&unread_hash), "{symbol}: {err:#}");
+    }
+
     let err = fx
         .call_guest(SYM_TAG_MINT, true, &json!({"name": "blocked-tag"}))
         .expect_err("knowledge_tag_mint must refuse on partial cover");
@@ -931,6 +949,11 @@ fn knowledge_guest_compiles_with_default_rust_dep_kit_and_runs() {
     fx.commit_wiki(r2_frag);
 
     let r1_prefix = format!("{r1:x}")[..8].to_owned();
+    for (symbol, args) in mutation_calls(&r1_prefix) {
+        let output = fx.call_guest(symbol, true, &args).unwrap();
+        assert!(output.text.starts_with("revision "), "{symbol}: {output:?}");
+        fx.maintain_wiki_latest();
+    }
     fx.assert_parity(SYM_SHOW, "knowledge_show", false, &json!({"id": r1_prefix}));
     fx.assert_parity(SYM_LIST, "knowledge_list", false, &json!({}));
     fx.assert_parity(
@@ -1170,4 +1193,219 @@ fn knowledge_fix_truncated_guest_matches_hosted_across_all_edge_cases() {
     assert!(fx_k
         .call_guest(SYM_FIX_TRUNCATED, false, &json!({"input": "wiki:deadbeef"}))
         .is_err());
+}
+
+fn mutation_calls(id: &str) -> [(&'static str, Value); 5] {
+    [
+        ("erlkonig_knowledge_archive", json!({"id": id})),
+        ("erlkonig_knowledge_restore", json!({"id": id})),
+        ("erlkonig_knowledge_tag_add", json!({"id": id, "name": "  TeST  "})),
+        ("erlkonig_knowledge_tag_remove", json!({"id": id, "name": "TEST"})),
+        ("erlkonig_knowledge_revert", json!({"id": id, "to": 1})),
+    ]
+}
+
+fn seed_fork(fx: &KnowledgeFixture, divergent: bool) -> (Id, BTreeSet<Id>) {
+    let (tag, kept, _) = knowledge_model::tag_record("kept").unwrap();
+    let mut fragment = tag;
+    let mut parents = BTreeSet::new();
+    let mut root = None;
+    for i in 0..3 {
+        let (record, id) = knowledge_model::revision_record(RevisionDraft {
+            title: if i == 0 { "Original" } else { "Current" }.into(),
+            content: match i {
+                0 => "First body.\n",
+                2 if divergent => "Other body.\n",
+                _ => "Second body.\n",
+            }
+            .into(),
+            tags: BTreeSet::from([kept]),
+            predecessors: root.into_iter().collect(),
+            author: Id::new([10 + i; 16]).unwrap(),
+            authored_at: tai_point(1_700_000_000 + i64::from(i)),
+        })
+        .unwrap();
+        fragment += record;
+        if i == 0 {
+            root = Some(id);
+        } else {
+            parents.insert(id);
+        }
+    }
+    fx.commit_wiki(fragment);
+    (root.unwrap(), parents)
+}
+
+#[test]
+fn knowledge_successors_match_hosted_and_join_both_heads() {
+    use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    // Independent piles, same signer. The timestamp may differ, the revision ID may not.
+    let keys = tempfile::tempdir().unwrap();
+    let legacy = keys.path().join("legacy.key");
+    let keyed = keys.path().join("typed.key");
+    signing_key_file::init(&legacy).unwrap();
+    signing_key_file::init_typed(&keyed, SCHEME_ML_DSA_44).unwrap();
+    for key in [legacy, keyed] {
+        let guest = KnowledgeFixture::with_key(Some(key.clone()));
+        let hosted = KnowledgeFixture::with_key(Some(key));
+        check_successors(&guest, &hosted);
+    }
+}
+
+fn check_successors(guest: &KnowledgeFixture, hosted: &KnowledgeFixture) {
+    let (root, mut parents) = seed_fork(guest, false);
+    assert_eq!(seed_fork(hosted, false), (root, parents.clone()));
+    let kept = knowledge_model::tag_record("kept").unwrap().1;
+    let test = knowledge_model::tag_record("test").unwrap().1;
+    let calls = mutation_calls(&format!("{root:x}")[..12]);
+    for (symbol, args) in calls {
+        let tool = symbol.strip_prefix("erlkonig_").unwrap();
+        let before = guest.wiki_foundation_count();
+        let start = faculties::clock::point_now().unwrap();
+        let reply = guest.call_guest(symbol, true, &args).unwrap();
+        assert_eq!(reply, hosted.call_hosted(tool, &args).unwrap());
+        let end = faculties::clock::point_now().unwrap();
+        assert_eq!(guest.wiki_foundation_count(), before + 1);
+        let id = Id::from_hex(reply.text.trim().strip_prefix("revision ").unwrap()).unwrap();
+        let mut tags = BTreeSet::from([kept]);
+        if tool == "knowledge_archive" {
+            tags.insert(TAG_ARCHIVED_ID);
+        } else if tool == "knowledge_tag_add" {
+            tags.insert(test);
+        }
+        let (title, content) = if tool == "knowledge_revert" {
+            ("Original", "First body.\n")
+        } else {
+            ("Current", "Second body.\n")
+        };
+        for fx in [guest, hosted] {
+            fx.storage
+                .with_authored(|writer, _| {
+                    let snap = writer.store().snapshot()?;
+                    let author = match writer.author() {
+                        Author::Legacy(key) => knowledge_model::author_record(&key).1,
+                        Author::Keyed(key) => entity! { wiki_attrs::author_key: key }.root().unwrap(),
+                    };
+                    let facts = faculties::storage::stored_facts_complete(&snap, fx.wiki_source)?;
+                    let rows = knowledge_model::revision_records(&facts, id);
+                    assert_eq!(rows.len(), 1);
+                    let row = &rows[0];
+                    assert_eq!(row.supersedes, parents);
+                    assert_eq!(row.tags, tags);
+                    assert_eq!(row.author, Some(author));
+                    assert_eq!(row.authorships.len(), 1);
+                    let authored_at = row.authored_at().unwrap();
+                    assert!((start.raw..=end.raw).contains(&authored_at.raw));
+                    let (expected, expected_id) = knowledge_model::revision_record(RevisionDraft {
+                        title: title.into(),
+                        content: content.into(),
+                        tags: tags.clone(),
+                        predecessors: parents.clone(),
+                        author,
+                        authored_at,
+                    })?;
+                    assert_eq!(expected_id, id);
+                    assert_eq!(rows, knowledge_model::revision_records(expected.facts(), id));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        parents = BTreeSet::from([id]);
+        if tool != "knowledge_revert" {
+            let before = guest.wiki_foundation_count();
+            let repeated = guest.call_guest(symbol, true, &args).unwrap();
+            assert_eq!(repeated, hosted.call_hosted(tool, &args).unwrap());
+            assert!(repeated.text.starts_with("already "));
+            assert_eq!(guest.wiki_foundation_count(), before);
+        }
+    }
+    assert_eq!(
+        guest.call_guest(SYM_TAG_LIST, false, &json!({})).unwrap(),
+        hosted.call_hosted("knowledge_tag_list", &json!({})).unwrap(),
+    );
+}
+
+#[test]
+fn knowledge_mutations_refuse_invalid_inputs_and_resolve_divergent_fork_by_revert() {
+    let fx = KnowledgeFixture::new();
+    let (root, parents) = seed_fork(&fx, true);
+    let id = format!("{root:x}");
+    let before = fx.wiki_foundation_count();
+    for (symbol, mut args) in mutation_calls(&id) {
+        let tool = symbol.strip_prefix("erlkonig_").unwrap();
+        args["extra"] = json!(true);
+        assert!(fx.call_guest(symbol, true, &args).is_err());
+        assert!(fx.call_hosted(tool, &args).is_err());
+        args.as_object_mut().unwrap().remove("extra");
+        args.as_object_mut().unwrap().remove("id");
+        assert!(fx.call_guest(symbol, true, &args).is_err());
+        assert!(fx.call_hosted(tool, &args).is_err());
+    }
+    for (symbol, args, reason) in [
+        ("erlkonig_knowledge_archive", json!({"id": id}), "disagrees on content"),
+        ("erlkonig_knowledge_tag_remove", json!({"id": id, "name": "gone"}), "unknown tag"),
+        ("erlkonig_knowledge_restore", json!({"id": "invalid"}), "invalid Knowledge selector"),
+        ("erlkonig_knowledge_tag_add", json!({"id": id, "name": "  "}), "tag name cannot be empty"),
+        ("erlkonig_knowledge_revert", json!({"id": id, "to": 0}), "one-based"),
+        ("erlkonig_knowledge_revert", json!({"id": id, "to": 4}), "out of range"),
+    ] {
+        let guest = fx.call_guest(symbol, true, &args).unwrap_err();
+        let hosted = fx
+            .call_hosted(symbol.strip_prefix("erlkonig_").unwrap(), &args)
+            .unwrap_err();
+        assert!(format!("{guest:#}").contains(&hosted.to_string()), "{guest:#} vs {hosted:#}");
+        for err in [guest, hosted] {
+            assert!(format!("{err:#}").contains(reason), "{symbol}: {err:#}");
+        }
+    }
+    fx.assert_parity(
+        "erlkonig_knowledge_tag_add",
+        "knowledge_tag_add",
+        true,
+        &json!({"id": id, "name": "KEPT"}),
+    );
+    assert_eq!(fx.wiki_foundation_count(), before);
+    let reply = fx
+        .call_guest("erlkonig_knowledge_revert", true, &json!({"id": id, "to": 3}))
+        .unwrap();
+    fx.maintain_wiki_latest();
+    let new = Id::from_hex(reply.text.trim().strip_prefix("revision ").unwrap()).unwrap();
+    fx.storage
+        .with_store(|store, _, _| {
+            let snap = store.snapshot()?;
+            let facts = faculties::storage::stored_facts_complete(&snap, fx.wiki_source)?;
+            let rows = knowledge_model::revision_records(&facts, new);
+            assert_eq!(rows[0].supersedes, parents);
+            assert_eq!(knowledge_model::read_text(&snap, rows[0].content)?, "Other body.\n");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn knowledge_mutations_require_wiki_and_write_access() {
+    let fx = KnowledgeFixture::new();
+    let (root, _) = seed_fork(&fx, false);
+    let version = json!({"id": format!("{root:x}"), "name": "Version"});
+    let err = fx.call_guest("erlkonig_knowledge_tag_add", true, &version).unwrap_err();
+    assert!(format!("{err:#}").contains("reserved record kind"), "{err:#}");
+    let archive = json!({"id": format!("{root:x}")});
+    for (symbol, mut args) in mutation_calls(&format!("{root:x}")) {
+        if symbol.ends_with("_restore") {
+            fx.call_guest("erlkonig_knowledge_archive", true, &archive).unwrap();
+            fx.maintain_wiki_latest();
+        }
+        let before = fx.wiki_foundation_count();
+        if symbol.ends_with("_remove") {
+            args["name"] = json!("kept");
+        }
+        let missing = fx
+            .call_guest_with_roles(symbol, BTreeSet::new(), true, &args)
+            .unwrap_err();
+        assert!(format!("{missing:#}").contains("not admitted"), "{symbol}: {missing:#}");
+        let err = fx.call_guest(symbol, false, &args).unwrap_err();
+        assert!(format!("{err:#}").contains("write"), "{symbol}: {err:#}");
+        assert_eq!(fx.wiki_foundation_count(), before);
+    }
 }

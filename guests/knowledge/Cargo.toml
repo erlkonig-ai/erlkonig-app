@@ -1,6 +1,6 @@
 [package]
 name = "erlkonig-knowledge-guest"
-description = "Pure-pile Knowledge faculty tools (knowledge_show, knowledge_list, knowledge_history, knowledge_diff, knowledge_tag_list, knowledge_tag_mint, knowledge_links, knowledge_check, knowledge_fix_truncated) as a native Rust guest"
+description = "Pure-pile Knowledge queries, tags and revision mutations as a native Rust guest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -94,3 +94,43 @@ description = "Resolve literal scheme:prefix lines and report expansions/errors.
 input_schema = "{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\"}},\"required\":[\"input\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_knowledge_fix_truncated"
 required_roles = ["wiki", "files"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_archive"
+description = "Publish an archived-tag successor without deleting history."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Revision id or unambiguous prefix\"}},\"required\":[\"id\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_knowledge_archive"
+required_roles = ["wiki"]
+write_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_restore"
+description = "Publish a successor without the archived tag."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Revision id or unambiguous prefix\"}},\"required\":[\"id\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_knowledge_restore"
+required_roles = ["wiki"]
+write_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_revert"
+description = "Publish a successor using a one-based historical revision; never rewrites old content."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"to\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"id\",\"to\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_knowledge_revert"
+required_roles = ["wiki"]
+write_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_tag_add"
+description = "Add a tag by publishing a successor when necessary."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"id\",\"name\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_knowledge_tag_add"
+required_roles = ["wiki"]
+write_roles = ["wiki"]
+
+[[package.metadata.erlkonig.tools]]
+name = "knowledge_tag_remove"
+description = "Remove a tag by publishing a successor when necessary."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"id\",\"name\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_knowledge_tag_remove"
+required_roles = ["wiki"]
+write_roles = ["wiki"]
