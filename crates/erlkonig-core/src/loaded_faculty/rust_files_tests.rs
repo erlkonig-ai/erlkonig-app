@@ -8,30 +8,30 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, LazyLock};
 
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use faculties::files::{self as files_model, mcp as hosted_mcp};
 use faculties::mcp::{Bytes, Faculty};
 use faculties::out::{Out, Part};
 use faculties::schemas::files::{
-    DEFAULT_SCOPE_ID as FILES, KIND_DIRECTORY, KIND_FILE, KIND_IMPORT, file as file_attrs,
+    file as file_attrs, DEFAULT_SCOPE_ID as FILES, KIND_DIRECTORY, KIND_FILE, KIND_IMPORT,
 };
 use faculties::storage::Storage;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use triblespace::core::capability::CapabilityResource;
-use triblespace::core::collection::{Collection, CollectionStoreExt, private_policy};
+use triblespace::core::collection::{private_policy, Collection, CollectionStoreExt};
 use triblespace::core::metadata;
 use triblespace::core::repo::StorageFlush;
 use triblespace::macros::entity;
 use triblespace::prelude::blobencodings::{RawBytes, SimpleArchive, UTF8String};
 use triblespace::prelude::inlineencodings::{Handle, NsTAIInterval};
-use triblespace::prelude::{ExclusiveId, Fragment, Id, Inline, genid};
+use triblespace::prelude::{genid, ExclusiveId, Fragment, Id, Inline};
 
 use super::*;
-use crate::faculty_artifact::{FacultyExportSpec, LoadedFaculty, artifact_resource};
+use crate::faculty_artifact::{artifact_resource, FacultyExportSpec, LoadedFaculty};
 use crate::rust_faculty::{
-    DEFAULT_RUST_GUEST_DIRECT_CRATES, DEFAULT_RUST_GUEST_PACKAGE, RustBuildSpec, RustDepKit,
-    RustSourceFile, RustToolchain, build_input_resource as rust_build_input_resource,
-    compile_verified_sources,
+    build_input_resource as rust_build_input_resource, compile_verified_sources, RustBuildSpec,
+    RustDepKit, RustSourceFile, RustToolchain, DEFAULT_RUST_GUEST_DIRECT_CRATES,
+    DEFAULT_RUST_GUEST_PACKAGE,
 };
 
 const SYM_LIST: &str = "erlkonig_files_list";
@@ -369,13 +369,54 @@ fn files_guest_all_8_tools_match_hosted_byte_for_byte() {
         "idempotent files_tag must not append a commit"
     );
 
-    // 4. `files_list`: unfiltered, tag-filtered, MIME-prefix-filtered.
-    fx.assert_parity(SYM_LIST, "files_list", false, &json!({}));
+    // Tag an ancestor directory (`sub_a`) to cover directory-tag propagation too.
+    let dir_tag_out = fx
+        .call_guest(
+            SYM_TAG,
+            true,
+            &json!({"id": format!("{sub_a:x}")[..10], "name": "docs-dir"}),
+        )
+        .unwrap();
+    assert_eq!(dir_tag_out.text, "Tagged docs with 'docs-dir'\n");
+
+    // 4. `files_list`: unfiltered, direct/import/directory tag-filtered, AND across
+    //    file + directory + import tags, and MIME-prefix-filtered.
+    let all_listed = fx.assert_parity(SYM_LIST, "files_list", false, &json!({}));
+    assert!(
+        all_listed.text.contains("[docs-dir, important, release]"),
+        "{}",
+        all_listed.text
+    );
+    assert!(all_listed.text.contains("[latest]"), "{}", all_listed.text);
     fx.assert_parity(
         SYM_LIST,
         "files_list",
         false,
         &json!({"tags": ["important"]}),
+    );
+    let import_listed =
+        fx.assert_parity(SYM_LIST, "files_list", false, &json!({"tags": ["release"]}));
+    assert!(
+        import_listed.text.contains("README.md"),
+        "{}",
+        import_listed.text
+    );
+    assert!(
+        import_listed.text.contains("data.bin"),
+        "{}",
+        import_listed.text
+    );
+    let combo_listed = fx.assert_parity(
+        SYM_LIST,
+        "files_list",
+        false,
+        &json!({"tags": ["important", "docs-dir", "release"]}),
+    );
+    assert_eq!(
+        combo_listed.text.lines().count(),
+        1,
+        "{}",
+        combo_listed.text
     );
     fx.assert_parity(SYM_LIST, "files_list", false, &json!({"mime": "text/"}));
     fx.assert_parity(
@@ -446,6 +487,24 @@ fn files_guest_all_8_tools_match_hosted_byte_for_byte() {
         false,
         &json!({"query": "IMPORTANT"}),
     );
+    let release_search = fx.assert_parity(
+        SYM_SEARCH,
+        "files_search",
+        false,
+        &json!({"query": "release"}),
+    );
+    assert!(
+        release_search.text.contains("data.bin"),
+        "{}",
+        release_search.text
+    );
+    let dir_search = fx.assert_parity(
+        SYM_SEARCH,
+        "files_search",
+        false,
+        &json!({"query": "docs-dir"}),
+    );
+    assert!(dir_search.text.contains("README.md"), "{}", dir_search.text);
 
     // Two distinct holder IDs with identical content, name, MIME, and tags -> two identical lines!
     let h1 = Id::new([0xD1; 16]).unwrap();
@@ -519,7 +578,13 @@ fn files_guest_all_8_tools_match_hosted_byte_for_byte() {
         &json!({"id": format!("{root_a:x}")[..8], "depth": 1}),
     );
 
-    // Cyclic directory (`cyc_dir` lists itself as a child).
+    // Cyclic directory (`cyc_dir` lists itself and `cyc_file` as children, and carries a tag).
+    let (cyc_file, _) = fx.add_file(
+        "in-cycle.txt",
+        "text/plain",
+        b"inside cyclic dir
+",
+    );
     let cyc_dir = Id::new([0xC1; 16]).unwrap();
     let mut cyc_frag = Fragment::empty();
     let cyc_name: Inline<Handle<UTF8String>> = cyc_frag.put("loop".to_owned());
@@ -527,6 +592,8 @@ fn files_guest_all_8_tools_match_hosted_byte_for_byte() {
         metadata::tag: &KIND_DIRECTORY,
         file_attrs::name: cyc_name,
         file_attrs::children: &cyc_dir,
+        file_attrs::children: &cyc_file,
+        file_attrs::tag: "cyclic-tag",
     };
     fx.commit_files(cyc_frag);
     let cyc_tree = fx.assert_parity(
@@ -536,6 +603,35 @@ fn files_guest_all_8_tools_match_hosted_byte_for_byte() {
         &json!({"id": format!("{cyc_dir:x}")}),
     );
     assert!(cyc_tree.text.contains("(cycle)"), "{}", cyc_tree.text);
+    let cyc_list = fx.assert_parity(
+        SYM_LIST,
+        "files_list",
+        false,
+        &json!({"tags": ["cyclic-tag"]}),
+    );
+    assert!(cyc_list.text.contains("in-cycle.txt"), "{}", cyc_list.text);
+    let cyc_show = fx.assert_parity(
+        SYM_SHOW,
+        "files_show",
+        false,
+        &json!({"id": format!("{cyc_file:x}")[..8]}),
+    );
+    assert!(
+        cyc_show.text.contains("Tags:     cyclic-tag"),
+        "{}",
+        cyc_show.text
+    );
+    let cyc_search = fx.assert_parity(
+        SYM_SEARCH,
+        "files_search",
+        false,
+        &json!({"query": "cyclic-tag"}),
+    );
+    assert!(
+        cyc_search.text.contains("in-cycle.txt"),
+        "{}",
+        cyc_search.text
+    );
 
     // 9. `files_resolve`: batch mix of valid entity/content prefixes + unresolved/invalid.
     let resolved = fx.assert_parity(
@@ -554,12 +650,10 @@ fn files_guest_all_8_tools_match_hosted_byte_for_byte() {
     );
     assert!(resolved.text.contains(&format!("files:{f_readme:x}")));
     assert!(resolved.text.contains(&format!("files:{h_readme}")));
-    assert!(
-        resolved
-            .notes
-            .iter()
-            .any(|n| n.contains("3 resolved, 2 unresolved"))
-    );
+    assert!(resolved
+        .notes
+        .iter()
+        .any(|n| n.contains("3 resolved, 2 unresolved")));
 
     // 10. `files_diff`: identical shortcut, import-to-import tree diff, file-to-dir mismatch.
     let same = fx.assert_parity(
@@ -676,14 +770,13 @@ fn files_guest_refuses_invalid_args_and_read_only_pin() {
     assert_eq!(fx.files_foundation_count(), before);
 
     // Read-only pin refuses writing a NEW tag with 0 commits while existing tag & reads succeed.
-    assert!(
-        fx.call_guest(
+    assert!(fx
+        .call_guest(
             SYM_TAG,
             false,
             &json!({"id": format!("{fid:x}"), "name": "ro-blocked"})
         )
-        .is_err()
-    );
+        .is_err());
     assert_eq!(fx.files_foundation_count(), before);
     assert_eq!(
         fx.call_guest(

@@ -283,16 +283,59 @@ fn imported_at_of<P: TriblePattern>(space: &P, eid: Id) -> Vec<i128> {
     .collect()
 }
 
-/// Non-fatal tag reader matching `faculties::files::operations::tags_of`:
+/// Every entity whose tags apply to `eid`: `eid` itself, every ancestor
+/// directory reachable via `file::children`, and every `KIND_IMPORT` whose
+/// `file::root` is any of those entities. Cycle-safe via ephemeral local sets.
+fn tag_bearers_of<P: TriblePattern>(space: &P, eid: Id) -> Vec<Id> {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![eid];
+    while let Some(node) = stack.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        for (parent,) in find!(
+            (parent: Id),
+            pattern!(space, [{ ?parent @ file::children: node }])
+        ) {
+            if !visited.contains(&parent) {
+                stack.push(parent);
+            }
+        }
+    }
+    let mut bearers = visited.clone();
+    for &node in &visited {
+        for (imp,) in find!(
+            (imp: Id),
+            pattern!(space, [{ ?imp @ metadata::tag: &KIND_IMPORT, file::root: node }])
+        ) {
+            bearers.insert(imp);
+        }
+    }
+    bearers.into_iter().collect()
+}
+
+/// Distinct `file::tag` handles carried by any entity in `bearers`.
+fn tag_handles_of<P: TriblePattern>(space: &P, bearers: &[Id]) -> Vec<TextHandle> {
+    let mut handles = BTreeSet::new();
+    for &bearer in bearers {
+        for (t,) in find!((t: TextHandle), pattern!(space, [{ bearer @ file::tag: ?t }])) {
+            handles.insert(t);
+        }
+    }
+    handles.into_iter().collect()
+}
+
+/// Non-fatal tag reader matching `faculties::files::operations::tags_of_bearers`:
 /// uses `OP_TRY_GET_BLOB` so missing or non-UTF-8 tag blobs are skipped
 /// without poisoning `Host::failed`.
-fn tags_of<P: TriblePattern>(
+fn tags_of_bearers<P: TriblePattern>(
     space: &P,
     texts: &HostTexts<'_>,
-    eid: Id,
+    bearers: &[Id],
     known: &[String],
 ) -> Vec<String> {
-    find!(t: TextHandle, pattern!(space, [{ eid @ file::tag: ?t }]))
+    tag_handles_of(space, bearers)
+        .into_iter()
         .filter_map(|t| {
             if let Some(word) = known
                 .iter()
@@ -303,7 +346,21 @@ fn tags_of<P: TriblePattern>(
             let raw = texts.try_get_raw(t.raw).ok()??;
             std::str::from_utf8(raw.as_ref()).ok().map(str::to_owned)
         })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect()
+}
+
+/// The entity's effective tags (direct plus any enclosing directory or import)
+/// as sorted, deduplicated text.
+fn tags_of<P: TriblePattern>(
+    space: &P,
+    texts: &HostTexts<'_>,
+    eid: Id,
+    known: &[String],
+) -> Vec<String> {
+    let bearers = tag_bearers_of(space, eid);
+    tags_of_bearers(space, texts, &bearers, known)
 }
 
 // ── Selectors & references ──────────────────────────────────────────────────
@@ -713,10 +770,14 @@ fn tool_list(host: &Host) -> Result<String, String> {
         (eid: Id, h: FileHandle),
         pattern!(&space, [{ ?eid @ metadata::tag: &KIND_FILE, file::content: ?h }])
     ) {
-        if !filter_tags
-            .iter()
-            .all(|ft| exists!(pattern!(&space, [{ eid @ file::tag: ft.as_str() }])))
-        {
+        // Filter by content handle across the file, ancestor directories, and
+        // enclosing imports, so a file the filter drops costs no blob fetch.
+        let bearers = tag_bearers_of(&space, eid);
+        if !filter_tags.iter().all(|ft| {
+            bearers
+                .iter()
+                .any(|&bearer| exists!(pattern!(&space, [{ bearer @ file::tag: ft.as_str() }])))
+        }) {
             continue;
         }
         let mimes: Vec<String> = or_absent(media_types_of(&space, &texts, eid)?, "?")
@@ -731,7 +792,7 @@ fn tool_list(host: &Host) -> Result<String, String> {
             continue;
         }
         let names = or_absent(names_of(&space, &texts, eid)?, "?");
-        let tags = tags_of(&space, &texts, eid, &filter_tags);
+        let tags = tags_of_bearers(&space, &texts, &bearers, &filter_tags);
 
         let hash = content_hash_hex(h);
         for mime in &mimes {
@@ -884,9 +945,10 @@ fn tool_search(host: &Host) -> Result<String, String> {
     ) {
         let names = or_absent(names_of(&space, &texts, eid)?, "?");
         let mimes = or_absent(media_types_of(&space, &texts, eid)?, "?");
+        let bearers = tag_bearers_of(&space, eid);
         let tags = texts_of(
             &texts,
-            find!(tag: TextHandle, pattern!(&space, [{ eid @ file::tag: ?tag }])),
+            tag_handles_of(&space, &bearers),
             "read file search tag",
         )?;
         let tag_match = tags.iter().any(|t| t.to_lowercase().contains(&needle));
