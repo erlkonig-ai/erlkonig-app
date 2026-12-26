@@ -72,6 +72,7 @@ pub const OP_TRY_GET_BLOB: u32 = 22;
 pub const OP_DOMAIN_IN_RANGE: u32 = 23;
 pub const OP_ATTR_VALUE_ENTITIES_REV: u32 = 24;
 pub const OP_ARG_LEN_PATH: u32 = 25;
+pub const OP_EMIT_BEFORE_COMMIT: u32 = 26;
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
@@ -454,8 +455,9 @@ pub(super) fn invoke_host_bytes(
     let mut projected_blobs: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut queried_roles: BTreeSet<Id> = BTreeSet::new();
     let mut fallback_lww: BTreeMap<(Id, Id, Id), BTreeSet<[u8; 32]>> = BTreeMap::new();
-    let mut staged_write_role: Option<Id> = None;
-    let mut staged_fragment = Fragment::empty();
+    let mut staged_blobs = Fragment::empty();
+    let mut staged_writes: Vec<(Id, Fragment)> = Vec::new();
+    let mut pre_commit_outputs: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
     // Pass workspace ID (16 bytes) as the invocation input payload.
@@ -762,8 +764,8 @@ pub(super) fn invoke_host_bytes(
                 let handle = Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(raw);
                 // RawBytes decoding is infallible. A miss in this invocation's
                 // fragment may only fall through to a fact-projected handle.
-                if !staged_fragment.blobs().is_empty() {
-                    let staged = staged_fragment.blobs_mut().snapshot().unwrap();
+                if !staged_blobs.blobs().is_empty() {
+                    let staged = staged_blobs.blobs_mut().snapshot().unwrap();
                     if let Ok(bytes) = BlobStoreGet::get::<Bytes, _>(&staged, handle) {
                         return Ok(bytes.to_vec());
                     }
@@ -779,7 +781,7 @@ pub(super) fn invoke_host_bytes(
                 Ok(bytes.to_vec())
             }
             OP_PUT_BLOB => {
-                let handle = staged_fragment.put::<blobencodings::RawBytes, _>(req.to_vec());
+                let handle = staged_blobs.put::<blobencodings::RawBytes, _>(req.to_vec());
                 Ok(handle.raw.to_vec())
             }
             OP_STAGE_INTRINSIC => {
@@ -794,13 +796,6 @@ pub(super) fn invoke_host_bytes(
                         host.workspace_id()
                     ));
                 }
-                if let Some(prev) = staged_write_role
-                    && prev != role
-                {
-                    return Err(format!(
-                        "cannot commit to multiple destination roles ({prev:x} and {role:x}) in one invocation"
-                    ));
-                }
                 let count = read_u32_le(req, 16)?;
                 if req.len() != 20 + count * 48 {
                     return Err(format!("bad OP_STAGE_INTRINSIC len {}", req.len()));
@@ -813,8 +808,7 @@ pub(super) fn invoke_host_bytes(
                     rows.push(IntrinsicEntityRow::new(attr, val));
                 }
                 let (derived_id, entity_facts) = build_intrinsic_entity(rows);
-                staged_fragment += Fragment::rooted(derived_id, entity_facts);
-                staged_write_role = Some(role);
+                stage_role_fragment(&mut staged_writes, role, Fragment::rooted(derived_id, entity_facts));
                 let id_bytes: [u8; 16] = derived_id.into();
                 Ok(id_bytes.to_vec())
             }
@@ -830,13 +824,6 @@ pub(super) fn invoke_host_bytes(
                         host.workspace_id()
                     ));
                 }
-                if let Some(prev) = staged_write_role
-                    && prev != role
-                {
-                    return Err(format!(
-                        "cannot commit to multiple destination roles ({prev:x} and {role:x}) in one invocation"
-                    ));
-                }
                 let entity_id = read_id16(req, 16)?;
                 let count = read_u32_le(req, 32)?;
                 if req.len() != 36 + count * 48 {
@@ -850,8 +837,7 @@ pub(super) fn invoke_host_bytes(
                     let inline = Inline::<inlineencodings::R256>::new(val);
                     entity_facts.insert(&Trible::force(&entity_id, &attr, &inline));
                 }
-                staged_fragment += Fragment::rooted(entity_id, entity_facts);
-                staged_write_role = Some(role);
+                stage_role_fragment(&mut staged_writes, role, Fragment::rooted(entity_id, entity_facts));
                 Ok(Vec::new())
             }
             OP_NOW_TAI => Ok(now_tai.raw.to_vec()),
@@ -961,8 +947,8 @@ pub(super) fn invoke_host_bytes(
                 }
                 let raw: [u8; 32] = req.try_into().unwrap();
                 let handle = Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(raw);
-                if !staged_fragment.blobs().is_empty() {
-                    let staged = staged_fragment.blobs_mut().snapshot().unwrap();
+                if !staged_blobs.blobs().is_empty() {
+                    let staged = staged_blobs.blobs_mut().snapshot().unwrap();
                     if let Ok(bytes) = BlobStoreGet::get::<Bytes, _>(&staged, handle) {
                         let mut out = Vec::with_capacity(1 + bytes.len());
                         out.push(1u8);
@@ -1088,6 +1074,14 @@ pub(super) fn invoke_host_bytes(
                 }
                 Ok(resp)
             }
+            OP_EMIT_BEFORE_COMMIT => {
+                let text = std::str::from_utf8(req)
+                    .map_err(|_| "OP_EMIT_BEFORE_COMMIT payload must be UTF-8".to_owned())?;
+                if !text.is_empty() {
+                    pre_commit_outputs.push(text.to_owned());
+                }
+                Ok(Vec::new())
+            }
             other => Err(format!("unknown ABI v2 host op {other}")),
         });
 
@@ -1116,22 +1110,76 @@ pub(super) fn invoke_host_bytes(
 
     // Surface unread-foundation lag notes strictly for roles queried or written by this call.
     let mut observed_roles = queried_roles;
-    if let Some(role) = staged_write_role {
-        observed_roles.insert(role);
+    for (role, _) in &staged_writes {
+        observed_roles.insert(*role);
     }
     notes.extend(unread_notes_for(&observed_roles));
 
-    // 3. Publish staged writes atomically ONLY after Lean returns Ok.
-    if let Some(role) = staged_write_role {
-        host.commit_role_fragment(role, staged_fragment)?;
-    }
-    if !notes.is_empty() {
-        out.notes(&notes)?;
-    }
-    if !rendered.is_empty() {
-        out.text(rendered)?;
+    // 3. Publish staged writes in exact first-staged role order (attaching only
+    //    the staged blobs referenced by each role's facts). Guests that opt into
+    //    `OP_EMIT_BEFORE_COMMIT` (such as cursor-advancing replays) emit output
+    //    first so a rejected `Out` (e.g. response budget exceeded) leaves every
+    //    staged role uncommitted.
+    if !pre_commit_outputs.is_empty() {
+        if !notes.is_empty() {
+            out.notes(&notes)?;
+        }
+        for chunk in pre_commit_outputs {
+            out.text(chunk)?;
+        }
+        for (role, fragment) in finalize_staged_writes(staged_writes, &mut staged_blobs) {
+            host.commit_role_fragment(role, fragment)?;
+        }
+        if !rendered.is_empty() {
+            out.text(rendered)?;
+        }
+    } else {
+        for (role, fragment) in finalize_staged_writes(staged_writes, &mut staged_blobs) {
+            host.commit_role_fragment(role, fragment)?;
+        }
+        if !notes.is_empty() {
+            out.notes(&notes)?;
+        }
+        if !rendered.is_empty() {
+            out.text(rendered)?;
+        }
     }
     Ok(())
+}
+
+fn stage_role_fragment(staged_writes: &mut Vec<(Id, Fragment)>, role: Id, addition: Fragment) {
+    if let Some((_, existing)) = staged_writes.iter_mut().find(|(r, _)| *r == role) {
+        *existing += addition;
+    } else {
+        staged_writes.push((role, addition));
+    }
+}
+
+fn finalize_staged_writes(
+    staged_writes: Vec<(Id, Fragment)>,
+    staged_blobs: &mut Fragment,
+) -> Vec<(Id, Fragment)> {
+    if staged_blobs.blobs().is_empty() || staged_writes.is_empty() {
+        return staged_writes;
+    }
+    let blobs_snap = staged_blobs.blobs_mut().snapshot().unwrap();
+    staged_writes
+        .into_iter()
+        .map(|(role, mut fragment)| {
+            let mut referenced = BTreeSet::new();
+            for trible in fragment.facts().iter() {
+                referenced.insert(trible.v::<inlineencodings::R256>().raw);
+            }
+            for raw in referenced {
+                let handle =
+                    Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(raw);
+                if let Ok(bytes) = BlobStoreGet::get::<Bytes, _>(&blobs_snap, handle) {
+                    fragment.put::<blobencodings::RawBytes, _>(bytes);
+                }
+            }
+            (role, fragment)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1514,5 +1562,60 @@ mod tests {
         assert!(walk_arg_object(root, &["rules", "2"]).is_err());
         assert!(walk_arg_value(root, &["rules", "abc"]).is_err());
         assert!(walk_arg_value(root, &["scalar", "0"]).is_err());
+    }
+    #[test]
+    fn ordered_multi_role_staging_preserves_order_and_isolates_blobs_per_role() {
+        let role_journal = genid().id;
+        let role_comb = genid().id;
+
+        let mut staged_blobs = Fragment::empty();
+        let h_journal = staged_blobs.put::<blobencodings::RawBytes, _>(b"journal-text".to_vec());
+        let h_comb = staged_blobs.put::<blobencodings::RawBytes, _>(b"comb-cursor".to_vec());
+        let _h_unused = staged_blobs.put::<blobencodings::RawBytes, _>(b"orphan-blob".to_vec());
+
+        let e_j = genid().id;
+        let e_c = genid().id;
+        let attr = triblespace::core::metadata::description.id();
+
+        let mut j_facts = TribleSet::new();
+        j_facts.insert(&Trible::force(
+            &e_j,
+            &attr,
+            &Inline::<inlineencodings::R256>::new(h_journal.raw),
+        ));
+        let mut c_facts = TribleSet::new();
+        c_facts.insert(&Trible::force(
+            &e_c,
+            &attr,
+            &Inline::<inlineencodings::R256>::new(h_comb.raw),
+        ));
+
+        let mut writes = Vec::new();
+        stage_role_fragment(&mut writes, role_journal, Fragment::rooted(e_j, j_facts));
+        stage_role_fragment(&mut writes, role_comb, Fragment::rooted(e_c, c_facts));
+        // Staging a second fragment on the first role keeps first-staged role order.
+        let e_j2 = genid().id;
+        let mut j_facts2 = TribleSet::new();
+        j_facts2.insert(&Trible::force(
+            &e_j2,
+            &attr,
+            &Inline::<inlineencodings::R256>::new(h_journal.raw),
+        ));
+        stage_role_fragment(&mut writes, role_journal, Fragment::rooted(e_j2, j_facts2));
+
+        let mut finalized = finalize_staged_writes(writes, &mut staged_blobs);
+        assert_eq!(finalized.len(), 2);
+        assert_eq!(finalized[0].0, role_journal);
+        assert_eq!(finalized[1].0, role_comb);
+
+        let j_snap = finalized[0].1.blobs_mut().snapshot().unwrap();
+        assert!(BlobStoreGet::get::<Bytes, _>(&j_snap, h_journal).is_ok());
+        assert!(BlobStoreGet::get::<Bytes, _>(&j_snap, h_comb).is_err());
+        assert!(BlobStoreGet::get::<Bytes, _>(&j_snap, _h_unused).is_err());
+
+        let c_snap = finalized[1].1.blobs_mut().snapshot().unwrap();
+        assert!(BlobStoreGet::get::<Bytes, _>(&c_snap, h_comb).is_ok());
+        assert!(BlobStoreGet::get::<Bytes, _>(&c_snap, h_journal).is_err());
+        assert!(BlobStoreGet::get::<Bytes, _>(&c_snap, _h_unused).is_err());
     }
 }

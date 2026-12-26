@@ -72,6 +72,7 @@ const OP_TRY_GET_BLOB: u32 = 22;
 const OP_DOMAIN_IN_RANGE: u32 = 23;
 const OP_ATTR_VALUE_ENTITIES_REV: u32 = 24;
 const OP_ARG_LEN_PATH: u32 = 25;
+const OP_EMIT_BEFORE_COMMIT: u32 = 26;
 
 /// One call's host. Valid until the guest entry point that received it returns.
 pub struct Host {
@@ -236,6 +237,16 @@ impl Host {
     }
 
     /// The host's TAI point clock frozen for this invocation.
+    /// Queue a text chunk to be emitted into `Out` before committing staged
+    /// role fragments, so a rejected `Out` (for example, response-budget
+    /// overflow on a cursor-advancing replay) leaves every staged role
+    /// uncommitted while the returned `Ok(status)` text still emits after commit.
+    pub fn emit_before_commit(&self, text: &str) -> Result<(), String> {
+        self.call(OP_EMIT_BEFORE_COMMIT, text.as_bytes())
+            .map(|_| ())
+            .ok_or_else(|| self.host_error())
+    }
+
     pub fn now_tai(&self) -> Result<Inline<NsTAIInterval>, String> {
         self.ask(OP_NOW_TAI, &[], |reader| reader.value().map(Inline::new))
             .ok_or_else(|| self.host_error())
