@@ -70,6 +70,8 @@ pub const OP_ARG_GET_PATH: u32 = 20;
 pub const OP_REQUIRE_COMPLETE: u32 = 21;
 pub const OP_TRY_GET_BLOB: u32 = 22;
 pub const OP_DOMAIN_IN_RANGE: u32 = 23;
+pub const OP_ATTR_VALUE_ENTITIES_REV: u32 = 24;
+pub const OP_ARG_LEN_PATH: u32 = 25;
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
@@ -276,19 +278,53 @@ fn decode_arg_path(req: &[u8]) -> Result<Vec<&str>, String> {
     Ok(out)
 }
 
+fn walk_arg_value<'a>(
+    root: &'a serde_json::Map<String, serde_json::Value>,
+    segments: &[&str],
+) -> Result<Option<&'a serde_json::Value>, String> {
+    let Some((&first, rest)) = segments.split_first() else {
+        return Ok(None);
+    };
+    let mut current = match root.get(first) {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(value) => value,
+    };
+    for &seg in rest {
+        match current {
+            serde_json::Value::Object(map) => match map.get(seg) {
+                None | Some(serde_json::Value::Null) => return Ok(None),
+                Some(value) => current = value,
+            },
+            serde_json::Value::Array(items) => {
+                let idx = seg.parse::<usize>().map_err(|_| {
+                    format!("argument index '{seg}' must be a non-negative integer")
+                })?;
+                match items.get(idx) {
+                    None | Some(serde_json::Value::Null) => return Ok(None),
+                    Some(value) => current = value,
+                }
+            }
+            _ => return Err(format!("argument '{seg}' cannot traverse non-container value")),
+        }
+    }
+    Ok(Some(current))
+}
+
 fn walk_arg_object<'a>(
     root: &'a serde_json::Map<String, serde_json::Value>,
     segments: &[&str],
 ) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, String> {
-    let mut current = root;
-    for &seg in segments {
-        match current.get(seg) {
-            None | Some(serde_json::Value::Null) => return Ok(None),
-            Some(serde_json::Value::Object(map)) => current = map,
-            Some(_) => return Err(format!("argument '{seg}' must be an object")),
-        }
+    if segments.is_empty() {
+        return Ok(Some(root));
     }
-    Ok(Some(current))
+    match walk_arg_value(root, segments)? {
+        None => Ok(None),
+        Some(serde_json::Value::Object(map)) => Ok(Some(map)),
+        Some(_) => Err(format!(
+            "argument '{}' must be an object",
+            segments.last().copied().unwrap_or("")
+        )),
+    }
 }
 
 fn encode_mcp_arg(val: Option<&serde_json::Value>) -> Result<Vec<u8>, String> {
@@ -878,12 +914,28 @@ pub(super) fn invoke_host_bytes(
             }
             OP_ARG_GET_PATH => {
                 let segments = decode_arg_path(req)?;
-                let Some((&last, prefix)) = segments.split_last() else {
+                if segments.is_empty() {
                     return Err("OP_ARG_GET_PATH requires at least one path segment".to_owned());
-                };
-                match walk_arg_object(args_map, prefix)? {
+                }
+                encode_mcp_arg(walk_arg_value(args_map, &segments)?)
+            }
+            OP_ARG_LEN_PATH => {
+                let segments = decode_arg_path(req)?;
+                if segments.is_empty() {
+                    return Err("OP_ARG_LEN_PATH requires at least one path segment".to_owned());
+                }
+                match walk_arg_value(args_map, &segments)? {
                     None => Ok(vec![0u8]),
-                    Some(map) => encode_mcp_arg(map.get(last)),
+                    Some(serde_json::Value::Array(items)) => {
+                        let mut out = Vec::with_capacity(5);
+                        out.push(1u8);
+                        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                        Ok(out)
+                    }
+                    Some(_) => Err(format!(
+                        "argument '{}' must be an array",
+                        segments.last().copied().unwrap_or("")
+                    )),
                 }
             }
             OP_REQUIRE_COMPLETE => {
@@ -972,6 +1024,67 @@ pub(super) fn invoke_host_bytes(
                 resp.extend_from_slice(&(vals.len() as u32).to_le_bytes());
                 for raw in vals {
                     resp.extend_from_slice(&raw);
+                }
+                Ok(resp)
+            }
+            OP_ATTR_VALUE_ENTITIES_REV => {
+                if req.len() != 37 && req.len() != 85 {
+                    return Err(
+                        "OP_ATTR_VALUE_ENTITIES_REV requires 37 bytes (unbounded) or 85 bytes (with cursor)"
+                            .into(),
+                    );
+                }
+                let role = read_id16(req, 0)?;
+                let attribute = read_id16(req, 16)?;
+                let limit = (u32::from_le_bytes(req[32..36].try_into().unwrap()) as usize)
+                    .min(16_384);
+                let before = match req[36] {
+                    0 => {
+                        if req.len() != 37 {
+                            return Err("OP_ATTR_VALUE_ENTITIES_REV has_before=0 requires 37 bytes".into());
+                        }
+                        None
+                    }
+                    1 => {
+                        if req.len() != 85 {
+                            return Err("OP_ATTR_VALUE_ENTITIES_REV has_before=1 requires 85 bytes".into());
+                        }
+                        let mut val = [0u8; 32];
+                        val.copy_from_slice(&req[37..69]);
+                        let ent = read_id16(req, 69)?;
+                        Some((val, ent))
+                    }
+                    other => {
+                        return Err(format!(
+                            "OP_ATTR_VALUE_ENTITIES_REV invalid has_before byte {other}"
+                        ));
+                    }
+                };
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
+                let mut rows: Vec<([u8; 32], Id)> = Vec::new();
+                if limit > 0 {
+                    for (raw_val, ent) in view.facts.iter_attribute_value_entities_rev(&attribute) {
+                        if let Some((bv, be)) = before
+                            && (raw_val, ent) >= (bv, be)
+                        {
+                            continue;
+                        }
+                        projected_blobs.insert(raw_val);
+                        rows.push((raw_val, ent));
+                        if rows.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                let mut resp = Vec::with_capacity(4 + rows.len() * 48);
+                resp.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+                for (raw_val, ent) in rows {
+                    resp.extend_from_slice(&raw_val);
+                    resp.extend_from_slice(&ent[..]);
                 }
                 Ok(resp)
             }
@@ -1359,5 +1472,47 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("distinct LWW register identities"), "{err}");
         Ok(())
+    }
+    #[test]
+    fn walk_arg_value_and_object_traverse_arrays_of_objects() {
+        let json_val = serde_json::json!({
+            "rules": [
+                {"crate": "serde_json", "allow": ["src/import"], "transitive": false},
+                null,
+                "not-an-object"
+            ],
+            "scalar": 42
+        });
+        let root = json_val.as_object().unwrap();
+
+        // Array itself is reachable via walk_arg_value and rejected by walk_arg_object.
+        let arr = walk_arg_value(root, &["rules"]).unwrap().unwrap();
+        assert_eq!(arr.as_array().unwrap().len(), 3);
+        assert!(walk_arg_object(root, &["rules"]).is_err());
+
+        // Element 0 is an object whose nested fields decode cleanly.
+        let obj0 = walk_arg_object(root, &["rules", "0"]).unwrap().unwrap();
+        assert_eq!(obj0.len(), 3);
+        assert_eq!(
+            walk_arg_value(root, &["rules", "0", "crate"]).unwrap().unwrap().as_str(),
+            Some("serde_json")
+        );
+        assert_eq!(
+            walk_arg_value(root, &["rules", "0", "transitive"]).unwrap().unwrap().as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            walk_arg_value(root, &["rules", "0", "allow", "0"]).unwrap().unwrap().as_str(),
+            Some("src/import")
+        );
+
+        // Element 1 is null -> None; out-of-bounds -> None.
+        assert!(walk_arg_object(root, &["rules", "1"]).unwrap().is_none());
+        assert!(walk_arg_value(root, &["rules", "9"]).unwrap().is_none());
+
+        // Element 2 is string -> walk_arg_object errors; bad index -> errors; scalar traversal -> errors.
+        assert!(walk_arg_object(root, &["rules", "2"]).is_err());
+        assert!(walk_arg_value(root, &["rules", "abc"]).is_err());
+        assert!(walk_arg_value(root, &["scalar", "0"]).is_err());
     }
 }

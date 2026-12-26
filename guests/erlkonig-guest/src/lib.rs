@@ -70,6 +70,8 @@ const OP_ARG_GET_PATH: u32 = 20;
 const OP_REQUIRE_COMPLETE: u32 = 21;
 const OP_TRY_GET_BLOB: u32 = 22;
 const OP_DOMAIN_IN_RANGE: u32 = 23;
+const OP_ATTR_VALUE_ENTITIES_REV: u32 = 24;
+const OP_ARG_LEN_PATH: u32 = 25;
 
 /// One call's host. Valid until the guest entry point that received it returns.
 pub struct Host {
@@ -521,6 +523,27 @@ impl Host {
         Ok(self.optional_strings_at(path)?.unwrap_or_default())
     }
 
+    /// Length of a top-level JSON array argument: `Ok(None)` when absent or
+    /// `null`, `Ok(Some(len))` when a JSON array, or `Err` when present and not
+    /// an array. Individual elements can then be inspected with decimal index
+    /// segments in `only_arguments_at` and `*_at` (e.g. `&["rules", "0", "crate"]`).
+    pub fn array_len(&self, name: &str) -> Result<Option<usize>, String> {
+        self.array_len_at(&[name])
+    }
+
+    /// Length of a nested JSON array argument at `path`: `Ok(None)` when absent
+    /// or `null`, `Ok(Some(len))` when a JSON array, or `Err` when present and
+    /// not an array.
+    pub fn array_len_at(&self, path: &[&str]) -> Result<Option<usize>, String> {
+        let req = encode_arg_path(path)?;
+        self.ask(OP_ARG_LEN_PATH, &req, |reader| match reader.u8()? {
+            0 => Some(None),
+            1 => Some(Some(reader.u32()? as usize)),
+            _ => None,
+        })
+        .ok_or_else(|| self.host_error())
+    }
+
     fn argument_at<T>(
         &self,
         path: &[&str],
@@ -650,6 +673,99 @@ impl<'h> HostFacts<'h> {
             values,
             _host: std::marker::PhantomData,
         }
+    }
+
+    /// Iterate one fixed attribute in descending `(value, entity)` order over
+    /// this role's frozen `FactArchive`, backed by `OP_ATTR_VALUE_ENTITIES_REV`
+    /// in keyset-paginated chunks so newest-first queries stay O(limit).
+    pub fn iter_attribute_value_entities_rev(
+        &self,
+        attribute: Id,
+    ) -> HostRevAttrValueEntities<'h> {
+        HostRevAttrValueEntities {
+            host: self.host,
+            role: self.role,
+            attribute,
+            buffer: Vec::new(),
+            pos: 0,
+            last: None,
+            page_size: 64,
+            done: false,
+        }
+    }
+}
+
+/// Lazy reverse-order `(value, entity)` iterator over one attribute of a
+/// role's `FactArchive`, fetched in geometrically growing keyset pages.
+pub struct HostRevAttrValueEntities<'h> {
+    host: &'h Host,
+    role: Id,
+    attribute: Id,
+    buffer: Vec<(RawInline, Id)>,
+    pos: usize,
+    last: Option<(RawInline, Id)>,
+    page_size: u32,
+    done: bool,
+}
+
+impl<'h> HostRevAttrValueEntities<'h> {
+    fn refill(&mut self) {
+        if self.done {
+            return;
+        }
+        let mut request = Vec::with_capacity(if self.last.is_some() { 85 } else { 37 });
+        request.extend_from_slice(&self.role[..]);
+        request.extend_from_slice(&self.attribute[..]);
+        request.extend_from_slice(&self.page_size.to_le_bytes());
+        match self.last {
+            None => request.push(0),
+            Some((val, ent)) => {
+                request.push(1);
+                request.extend_from_slice(&val);
+                request.extend_from_slice(&ent[..]);
+            }
+        }
+        let rows = self
+            .host
+            .ask(OP_ATTR_VALUE_ENTITIES_REV, &request, |reader| {
+                let count = reader.u32()? as usize;
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let val = reader.value()?;
+                    let ent = reader.id()?;
+                    out.push((val, ent));
+                }
+                Some(out)
+            })
+            .unwrap_or_default();
+        if rows.len() < self.page_size as usize {
+            self.done = true;
+        }
+        if let Some(&tail) = rows.last() {
+            self.last = Some(tail);
+        }
+        self.buffer = rows;
+        self.pos = 0;
+        self.page_size = self.page_size.saturating_mul(2).min(1024);
+    }
+}
+
+impl Iterator for HostRevAttrValueEntities<'_> {
+    type Item = (RawInline, Id);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.buffer.len() {
+            if self.done {
+                return None;
+            }
+            self.refill();
+            if self.pos >= self.buffer.len() {
+                return None;
+            }
+        }
+        let item = self.buffer[self.pos];
+        self.pos += 1;
+        Some(item)
     }
 }
 

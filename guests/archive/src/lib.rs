@@ -1,18 +1,16 @@
-//! Pure-pile read-only Archive inspection tools (`archive_show`,
-//! `archive_thread`) as a native Rust guest.
+//! Pure-pile read-only Archive inspection tools (`archive_list`,
+//! `archive_show`, `archive_thread`) as a native Rust guest.
 //!
-//! Leaves `archive_list` (whose `newest_projections` relies on
-//! `FactArchive::iter_attribute_value_entities_rev` to stay O(limit) on a
-//! 750 GB Archive), `archive_import` (host paths/Files + 8 JSON importers),
-//! BM25 `archive_search`, `archive_index`, and `archive_replay` (`COMB` +
+//! Leaves `archive_import` (host paths/Files + 8 JSON importers), BM25
+//! `archive_search`, `archive_index`, and `archive_replay` (`COMB` +
 //! `Out::emit`-before-advance) on built-in Rust, while `archive_replay_start`
 //! and `archive_replay_stop` live in `guests/comb`.
 //!
 //! Compiles `faculties/src/schemas/blockdag.rs` and
 //! `faculties/src/schemas/archive_v3.rs` directly via `#[path]` (zero new
 //! `RustDepKit` crates, zero writes, backward-compatible `OP_DOMAIN_IN_RANGE`
-//! proposing range constraint) and preserves exact byte-for-byte parity with
-//! hosted `faculties::archive::mcp::Archive`:
+//! and `OP_ATTR_VALUE_ENTITIES_REV` host ops) and preserves exact byte-for-byte
+//! parity with hosted `faculties::archive::mcp::Archive`:
 //! - `ARCHIVE`-only read scoping with tolerant partial-cover notes,
 //! - O(log N) prefix resolution via `HostFacts::domain_in_range` (`GenId::encode` bounds)
 //!   across source projections, canonical blocks, and exact-ID library files,
@@ -32,6 +30,7 @@ use std::fmt::Write as _;
 use anybytes::{Bytes, View};
 use erlkonig_guest::{Host, HostFacts, HostTexts};
 use triblespace::core::id::{Id, RawId};
+use triblespace::core::inline::RawInline;
 use triblespace::core::inline::Encodes;
 use triblespace::core::metadata;
 use triblespace::core::query::sortedsliceconstraint::SortedSlice;
@@ -89,6 +88,7 @@ const SECS_PER_DAY: i128 = 86_400;
 const UNIX_DAYS_1900_01_01: i128 = -25_567;
 const SIGN_BIT: u128 = 1u128 << 127;
 
+const DEFAULT_LIST_LIMIT: usize = 50;
 const DEFAULT_THREAD_LIMIT: usize = 100;
 const DEFAULT_MAX_BYTES: usize = 32 * 1024;
 const MIN_MAX_BYTES: usize = 1024;
@@ -141,6 +141,7 @@ const LEAP_SECONDS: &[(i32, u8, u8, i128)] = &[
 ];
 
 erlkonig_guest::export_faculty! {
+    "erlkonig_archive_list" => archive_list,
     "erlkonig_archive_show" => archive_show,
     "erlkonig_archive_thread" => archive_thread,
 }
@@ -2174,6 +2175,290 @@ fn compact_thread<P: TriblePattern>(
 // ---------------------------------------------------------------------------
 // Tool entry points
 // ---------------------------------------------------------------------------
+
+fn short_id(id: Id) -> String {
+    format!("{id:X}").chars().take(8).collect()
+}
+
+fn snippet(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in text.chars().enumerate() {
+        if count == max {
+            out.push_str("...");
+            break;
+        }
+        out.push(if ch == '\n' || ch == '\r' { ' ' } else { ch });
+    }
+    out
+}
+
+fn interval_lower(raw: &RawInline) -> Option<i128> {
+    decode_interval(Inline::new(*raw)).map(|(lower, _)| lower)
+}
+
+fn projection_time<P: TriblePattern>(facts: &P, projection: Id) -> Option<i128> {
+    find!(
+        timestamp: IntervalValue,
+        pattern!(facts, [{
+            projection @ archive_schema::source_projection::source_timestamp: ?timestamp
+        }])
+    )
+    .filter_map(decode_interval)
+    .map(|(lower, _)| lower)
+    .min()
+    .or_else(|| {
+        find!(
+            timestamp: IntervalValue,
+            pattern!(facts, [
+                { projection @ archive_schema::source_projection::projects_to: _?block },
+                { _?block @ archive_schema::block::timestamp: ?timestamp },
+            ])
+        )
+        .filter_map(decode_interval)
+        .map(|(lower, _)| lower)
+        .min()
+    })
+}
+
+fn newest_projections(facts: &HostFacts<'_>, limit: usize) -> Vec<Id> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut receipts = facts
+        .iter_attribute_value_entities_rev(archive_schema::source_projection::source_timestamp.id())
+        .peekable();
+    let mut blocks = facts
+        .iter_attribute_value_entities_rev(archive_schema::block::timestamp.id())
+        .peekable();
+    let is_projection = |projection: Id| {
+        exists!(pattern!(facts, [{
+            projection @ metadata::tag: &archive_schema::source_projection::KIND
+        }]))
+    };
+    let mut listed = Vec::new();
+    while listed.len() < limit {
+        let Some(raw) = [receipts.peek(), blocks.peek()]
+            .into_iter()
+            .flatten()
+            .map(|(value, _)| *value)
+            .max()
+        else {
+            break;
+        };
+        let Some(lower) = interval_lower(&raw) else {
+            for stream in [&mut receipts, &mut blocks] {
+                if stream.peek().is_some_and(|(value, _)| *value == raw) {
+                    stream.next();
+                }
+            }
+            continue;
+        };
+        let at = |value: &(RawInline, Id)| interval_lower(&value.0) == Some(lower);
+        let mut candidates = BTreeSet::new();
+        while let Some((_, projection)) = receipts.next_if(at) {
+            candidates.insert(projection);
+        }
+        while let Some((_, block)) = blocks.next_if(at) {
+            candidates.extend(find!(
+                projection: Id,
+                pattern!(facts, [{
+                    ?projection @ archive_schema::source_projection::projects_to: block
+                }])
+            ));
+        }
+        listed.extend(
+            candidates
+                .into_iter()
+                .rev()
+                .filter(|projection| {
+                    is_projection(*projection) && projection_time(facts, *projection) == Some(lower)
+                })
+                .take(limit - listed.len()),
+        );
+    }
+    if listed.len() < limit {
+        let mut untimed: Vec<Id> = find!(
+            projection: Id,
+            pattern!(facts, [{
+                ?projection @ metadata::tag: &archive_schema::source_projection::KIND
+            }])
+        )
+        .filter(|projection| projection_time(facts, *projection).is_none())
+        .collect();
+        untimed.sort_unstable_by(|left, right| right.cmp(left));
+        untimed.dedup();
+        listed.extend(untimed.into_iter().take(limit - listed.len()));
+    }
+    listed
+}
+
+fn block_snippet<P: TriblePattern>(
+    facts: &P,
+    texts: &HostTexts<'_>,
+    block: Id,
+    reading: Reading<'_>,
+) -> Result<String, String> {
+    let note = match guard(facts, texts, block, reading)? {
+        Guard::Withhold(line) => return Ok(line),
+        Guard::Note(line) => format!(" [{line}]"),
+        Guard::Clear => String::new(),
+    };
+    let held: BTreeSet<Id> = find!(
+        fact: Id,
+        pattern!(facts, [{ block @ archive_schema::block::holds: ?fact }])
+    )
+    .collect();
+    let mut values = Vec::new();
+    for fact in held {
+        for text in find!(
+            text: TextHandle,
+            pattern!(facts, [{ fact @ archive_schema::content_fact::payload: ?text }])
+        ) {
+            values.push(read_text(texts, text)?);
+        }
+        for blob in find!(
+            blob: RawHandle,
+            pattern!(facts, [{ fact @ archive_schema::content_fact::blob: ?blob }])
+        ) {
+            values.push(format!("[resident {}]", hex_encode_upper(&blob.raw)));
+        }
+        for pointer in find!(
+            pointer: TextHandle,
+            pattern!(facts, [{ fact @ archive_schema::content_fact::asset_pointer: ?pointer }])
+        ) {
+            values.push(format!("[external {}]", read_text(texts, pointer)?));
+        }
+    }
+    Ok(snippet(&values.join(" "), 120) + &note)
+}
+
+fn render_projection_summary<P: TriblePattern>(
+    facts: &P,
+    texts: &HostTexts<'_>,
+    projection: Id,
+    reading: Reading<'_>,
+) -> Result<String, String> {
+    let timestamp = find!(
+        value: IntervalValue,
+        pattern!(facts, [{
+            projection @ archive_schema::source_projection::source_timestamp: ?value
+        }])
+    )
+    .filter_map(decode_interval)
+    .min()
+    .or_else(|| {
+        find!(
+            value: IntervalValue,
+            pattern!(facts, [
+                { projection @ archive_schema::source_projection::projects_to: _?block },
+                { _?block @ archive_schema::block::timestamp: ?value },
+            ])
+        )
+        .filter_map(decode_interval)
+        .min()
+    });
+    let blocks: BTreeSet<Id> = find!(
+        block: Id,
+        pattern!(facts, [{
+            projection @ archive_schema::source_projection::projects_to: ?block
+        }])
+    )
+    .collect();
+    let snippets = blocks
+        .into_iter()
+        .map(|block| block_snippet(facts, texts, block, reading))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(format!(
+        "{} {} {} {}",
+        short_id(projection),
+        format_interval(timestamp),
+        projection_actor(facts, texts, projection)?,
+        snippets.join(" / "),
+    ))
+}
+
+fn library_file_time<P: TriblePattern>(facts: &P, file: Id) -> Option<(i128, i128)> {
+    find!(
+        time: IntervalValue,
+        pattern!(facts, [{ file @ archive_schema::source_projection::source_timestamp: ?time }])
+    )
+    .filter_map(decode_interval)
+    .min()
+}
+
+fn run_list_library(
+    facts: &HostFacts<'_>,
+    texts: &HostTexts<'_>,
+    limit: usize,
+) -> Result<String, String> {
+    let held: BTreeSet<Id> = find!(
+        file: Id,
+        pattern!(facts, [{ ?file @ metadata::tag: &archive_schema::library_file::KIND }])
+    )
+    .collect();
+    let mut files = Vec::new();
+    for file in held {
+        let conversation = attr_texts(
+            facts,
+            texts,
+            file,
+            &archive_schema::source_projection::source_locator,
+        )?;
+        files.push((conversation, library_file_time(facts, file), file));
+    }
+    files.sort();
+    let total = files.len();
+    let mut out = String::new();
+    for (conversation, time, file) in files.into_iter().take(limit) {
+        writeln!(
+            out,
+            "{file:X} {} {} {} {}",
+            if conversation.is_empty() {
+                "<no conversation>".to_owned()
+            } else {
+                conversation.join(" / ")
+            },
+            format_interval(time),
+            library_media_types(facts, texts, file)?.join(" / "),
+            attr_texts(facts, texts, file, &metadata::name)?.join(" / "),
+        )
+        .unwrap();
+    }
+    if total > limit {
+        writeln!(out, "{limit} of {total} library files").unwrap();
+    }
+    Ok(out)
+}
+
+fn archive_list(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["limit", "library", "reader_provider"])?;
+    let limit = match host.integer("limit")? {
+        None => DEFAULT_LIST_LIMIT,
+        Some(v) if v < 0 => return Err("limit must be a non-negative integer".to_owned()),
+        Some(v) => usize::try_from(v).map_err(|_| "invalid limit".to_owned())?,
+    };
+    let library = host.flag("library")?.unwrap_or(false);
+    let reader_provider = host.string("reader_provider")?;
+    let facts = host.facts(ARCHIVE_SCOPE_ID);
+    let texts = host.texts();
+    if library {
+        return run_list_library(&facts, &texts, limit);
+    }
+    let reading = Reading {
+        force: false,
+        provider: reader_provider.as_deref(),
+    };
+    let mut out = String::new();
+    for projection in newest_projections(&facts, limit) {
+        writeln!(
+            out,
+            "{}",
+            render_projection_summary(&facts, &texts, projection, reading)?
+        )
+        .unwrap();
+    }
+    Ok(out)
+}
 
 fn required_string(host: &Host, key: &str) -> Result<String, String> {
     host.string(key)?

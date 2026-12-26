@@ -56,9 +56,10 @@ use crate::rust_faculty::{
     DEFAULT_RUST_GUEST_PACKAGE,
 };
 
+const SYM_LIST: &str = "erlkonig_archive_list";
 const SYM_SHOW: &str = "erlkonig_archive_show";
 const SYM_THREAD: &str = "erlkonig_archive_thread";
-const ALL_SYMBOLS: [&str; 2] = [SYM_SHOW, SYM_THREAD];
+const ALL_SYMBOLS: [&str; 3] = [SYM_LIST, SYM_SHOW, SYM_THREAD];
 
 const CLASSIFIER_STOP_TEXT: &str = "Your response above was stopped by a safety classifier \u{2014} this is not a tool or API error. The rest of it was withheld, and tool calls in it that had not finished did not run. Do not produce that content again, even reworded.";
 
@@ -872,6 +873,7 @@ fn archive_guest_compiles_via_default_rust_dep_kit_and_runs() {
         LoadedFaculty::load_verified_bytes(inputs, compiled.artifact_resource, &compiled.bytes)
             .unwrap();
 
+    fx.assert_parity("archive_list", SYM_LIST, &json!({"limit": 10}));
     fx.assert_parity("archive_show", SYM_SHOW, &json!({"id": format!("{b_id:x}")}));
     fx.assert_parity("archive_thread", SYM_THREAD, &json!({"id": format!("{b_id:x}")}));
     fx.assert_parity(
@@ -879,4 +881,203 @@ fn archive_guest_compiles_via_default_rust_dep_kit_and_runs() {
         SYM_THREAD,
         &json!({"id": format!("{b_id:x}"), "compact": true}),
     );
+}
+
+#[test]
+fn archive_list_matches_hosted_across_pagination_ties_withholding_and_library() {
+    let fx = ArchiveFixture::new();
+
+    // 72 timed projections (crossing HostRevAttrValueEntities's 64-row first page
+    // to exercise keyset cursor continuation), mixing receipt-timed, block-only-timed,
+    // same-timestamp ties, long snippet truncation (>120 chars), resident blob + external
+    // asset pointers, and untimed fallback projections.
+    let mut frag = Fragment::empty();
+    let base_epoch =
+        hifitime::Epoch::maybe_from_gregorian_utc(2026, 12, 20, 10, 0, 0, 0).unwrap();
+    let long_body = format!("{}\nsecond line {}", "A".repeat(115), "B".repeat(30));
+    let mut first_proj = None;
+    for i in 0..72u64 {
+        let b = genid();
+        let f = genid();
+        let p = genid();
+        if first_proj.is_none() {
+            first_proj = Some(p.id);
+        }
+        // Create explicit timestamp ties every 5th entry.
+        let sec_offset = (i / 5) * 5;
+        let ep = base_epoch + hifitime::Duration::from_seconds(sec_offset as f64);
+        let iv: Inline<NsTAIInterval> = (ep, ep).try_to_inline().unwrap();
+        let body = if i == 71 {
+            long_body.clone()
+        } else {
+            format!("turn #{i} payload")
+        };
+        frag += entity! { &f @
+            archive_schema::content_fact::payload: body.as_str(),
+        };
+        if i == 70 {
+            let blob_bytes: Bytes = b"inline-blob-bytes".as_slice().into();
+            let blob_handle: Inline<Handle<RawBytes>> = blob_bytes.to_blob().get_handle();
+            let f_blob = genid();
+            frag += entity! { &f_blob @
+                archive_schema::content_fact::blob: blob_handle,
+                archive_schema::content_fact::asset_pointer: "s3://bucket/item-70",
+            };
+            frag += entity! { &b @ archive_schema::block::holds: &f_blob };
+        }
+        if i % 2 == 0 {
+            // Receipt-timed projection.
+            frag += entity! { &b @ archive_schema::block::holds: &f };
+            frag += entity! { &p @
+                metadata::tag: archive_schema::source_projection::KIND,
+                archive_schema::source_projection::projects_to: &b,
+                archive_schema::source_projection::source_timestamp: iv,
+                archive_schema::source_projection::raw_author: "sol",
+                archive_schema::source_projection::raw_role: "assistant",
+            };
+        } else {
+            // Block-only-timed projection (no source_timestamp on receipt).
+            frag += entity! { &b @
+                archive_schema::block::holds: &f,
+                archive_schema::block::timestamp: iv,
+            };
+            frag += entity! { &p @
+                metadata::tag: archive_schema::source_projection::KIND,
+                archive_schema::source_projection::projects_to: &b,
+                archive_schema::source_projection::raw_model: "inkling-mini",
+            };
+        }
+    }
+
+    // Add 2 untimed projections (must sort after timed projections, descending by id).
+    for label in ["untimed-a", "untimed-b"] {
+        let b = genid();
+        let f = genid();
+        let p = genid();
+        frag += entity! { &f @ archive_schema::content_fact::payload: label };
+        frag += entity! { &b @ archive_schema::block::holds: &f };
+        frag += entity! { &p @
+            metadata::tag: archive_schema::source_projection::KIND,
+            archive_schema::source_projection::projects_to: &b,
+        };
+    }
+
+    // Add a safety-classifier-stopped projection at the newest timestamp so
+    // withholding in archive_list snippets is verified across all providers:
+    // `withheld_b` (OUT) is followed by `stop_b` (IN, CLASSIFIER_STOP_TEXT).
+    let withheld_b = genid();
+    let withheld_f = genid();
+    let withheld_p = genid();
+    let stop_b = genid();
+    let stop_f = genid();
+    let newest_ep = base_epoch + hifitime::Duration::from_seconds(10_000.0);
+    let newest_iv: Inline<NsTAIInterval> = (newest_ep, newest_ep).try_to_inline().unwrap();
+    let stop_ep = base_epoch + hifitime::Duration::from_seconds(10_001.0);
+    let stop_iv: Inline<NsTAIInterval> = (stop_ep, stop_ep).try_to_inline().unwrap();
+    frag += entity! { &withheld_f @
+        archive_schema::content_fact::modality: archive_schema::content_fact::modality::TEXT,
+        archive_schema::content_fact::direction: archive_schema::content_fact::direction::OUT,
+        archive_schema::content_fact::payload: "sensitive withheld line",
+    };
+    frag += entity! { &withheld_b @
+        archive_schema::block::holds: &withheld_f,
+        archive_schema::block::timestamp: newest_iv,
+    };
+    frag += entity! { &withheld_p @
+        metadata::tag: archive_schema::source_projection::KIND,
+        archive_schema::source_projection::projects_to: &withheld_b,
+        archive_schema::source_projection::source_timestamp: newest_iv,
+        archive_schema::source_projection::raw_role: "assistant",
+    };
+    frag += entity! { &stop_f @
+        archive_schema::content_fact::modality: archive_schema::content_fact::modality::TEXT,
+        archive_schema::content_fact::direction: archive_schema::content_fact::direction::IN,
+        archive_schema::content_fact::payload: CLASSIFIER_STOP_TEXT,
+    };
+    frag += entity! { &stop_b @
+        archive_schema::block::previous: &withheld_b,
+        archive_schema::block::holds: &stop_f,
+        archive_schema::block::timestamp: stop_iv,
+    };
+
+    // Add 4 library files (2 sharing a conversation, 1 in another, 1 without conversation).
+    let mt_png = genid();
+    frag += entity! { &mt_png @ metadata::name: "image/png" };
+    for (conv, name, secs) in [
+        (Some("session/conv-b"), "b-early.png", 200.0),
+        (Some("session/conv-a"), "a-second.png", 300.0),
+        (Some("session/conv-a"), "a-first.png", 100.0),
+        (None, "orphan.png", 50.0),
+    ] {
+        let lf = genid();
+        let ep = base_epoch + hifitime::Duration::from_seconds(secs);
+        let iv: Inline<NsTAIInterval> = (ep, ep).try_to_inline().unwrap();
+        frag += entity! { &lf @
+            metadata::tag: archive_schema::library_file::KIND,
+            metadata::name: name,
+            archive_schema::source_projection::source_timestamp: iv,
+            archive_schema::content_fact::media_type: &mt_png,
+        };
+        if let Some(loc) = conv {
+            frag += entity! { &lf @ archive_schema::source_projection::source_locator: loc };
+        }
+    }
+
+    fx.commit(frag);
+
+    // 1. Default limit (50), zero limit, small limit, and multi-page limit (80 > 64 + untimed).
+    for args in [
+        json!({}),
+        json!({"limit": 0}),
+        json!({"limit": 5}),
+        json!({"limit": 64}),
+        json!({"limit": 80}),
+    ] {
+        fx.assert_parity("archive_list", SYM_LIST, &args);
+        if args == json!({"limit": 80}) {
+            let rendered = fx.call_guest(SYM_LIST, &args).unwrap();
+            assert_eq!(rendered.text.lines().count(), 75, "72 timed + 1 withheld + 2 untimed");
+            assert!(rendered.text.contains("..."), "long snippet should truncate at 120 chars");
+            assert!(rendered.text.contains("untimed-a"));
+            assert!(rendered.text.contains("untimed-b"));
+        }
+    }
+
+    // 2. Safety-classifier withholding across reader_provider variants.
+    let args_def = json!({"limit": 3});
+    fx.assert_parity("archive_list", SYM_LIST, &args_def);
+    assert!(!fx.call_guest(SYM_LIST, &args_def).unwrap().text.contains("sensitive withheld line"));
+
+    let args_anth = json!({"limit": 3, "reader_provider": "anthropic"});
+    fx.assert_parity("archive_list", SYM_LIST, &args_anth);
+    assert!(!fx.call_guest(SYM_LIST, &args_anth).unwrap().text.contains("sensitive withheld line"));
+
+    let args_google = json!({"limit": 3, "reader_provider": "google"});
+    fx.assert_parity("archive_list", SYM_LIST, &args_google);
+    assert!(fx.call_guest(SYM_LIST, &args_google).unwrap().text.contains("sensitive withheld line"));
+
+    let args_openai = json!({"limit": 3, "reader_provider": "openai"});
+    fx.assert_parity("archive_list", SYM_LIST, &args_openai);
+    assert!(fx.call_guest(SYM_LIST, &args_openai).unwrap().text.contains("sensitive withheld line"));
+
+    // 3. Library file listing (truncated footer, full, zero).
+    let args_lib2 = json!({"library": true, "limit": 2});
+    fx.assert_parity("archive_list", SYM_LIST, &args_lib2);
+    let lib_trunc = fx.call_guest(SYM_LIST, &args_lib2).unwrap();
+    assert!(lib_trunc.text.contains("2 of 4 library files"));
+    assert!(lib_trunc.text.contains("<no conversation>"));
+
+    let args_lib10 = json!({"library": true, "limit": 10});
+    fx.assert_parity("archive_list", SYM_LIST, &args_lib10);
+    let lib_all = fx.call_guest(SYM_LIST, &args_lib10).unwrap();
+    assert!(!lib_all.text.contains("of 4 library files"));
+    assert_eq!(lib_all.text.lines().count(), 4);
+
+    fx.assert_parity("archive_list", SYM_LIST, &json!({"library": true, "limit": 0}));
+
+    // 4. Invalid arguments refused on both hosted and guest.
+    for bad in [json!({"limit": -1}), json!({"bogus": true})] {
+        fx.assert_parity("archive_list", SYM_LIST, &bad);
+        assert!(fx.call_guest(SYM_LIST, &bad).is_err(), "expected err for {bad}");
+    }
 }
