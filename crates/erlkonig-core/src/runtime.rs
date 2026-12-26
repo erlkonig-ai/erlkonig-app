@@ -1994,12 +1994,19 @@ fn sample(session: Id, role: &str, elapsed: Duration) -> Option<Sample> {
     Sample::now(None, "native", role, session, elapsed).ok()
 }
 
+/// Per-hop attached-view source-byte budget (also the per-node `never_fits`
+/// ceiling so multi-GB top merges still descend cleanly without OOM).
+pub(crate) const DEFAULT_ATTACHMENT_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
+
 // Discovery selects requested indexes. Their sources are driver dependencies.
 pub(crate) fn maintenance_driver<R: StoreSnapshot>(
     targets: impl IntoIterator<Item = Target>,
 ) -> Result<Driver<R, ((), faculties::maintenance::CpuMappings)>> {
     Ok(Driver::new(targets, true, SuccinctBackend::Cpu)?
         .without_census()
+        .with_attachment_limit(triblespace::core::budget::Budget::SourceBytes(
+            DEFAULT_ATTACHMENT_LIMIT_BYTES,
+        ))
         .with_registered(faculties::maintenance::cpu_mappings()))
 }
 

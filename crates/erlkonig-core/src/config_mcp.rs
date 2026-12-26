@@ -961,6 +961,7 @@ impl ConfigMcp {
                     "target_unresident_archives": report.target_unresident_archives,
                     "missing_after": report.missing_after,
                     "outstanding_after": report.outstanding_after,
+                    "attached_views_settled": report.attached_views_settled,
                 })
             }
             "config_preflight_workspace_destination" => {
@@ -1067,6 +1068,7 @@ impl ConfigMcp {
                         "target_unresident_archives": c.target_unresident_archives,
                         "missing_after": c.missing_after,
                         "outstanding_after": c.outstanding_after,
+                        "attached_views_settled": c.attached_views_settled,
                     })),
                 })
             }
@@ -1270,6 +1272,7 @@ impl ConfigMcp {
                         "admitted_pairs":c.admitted_pairs, "carried_net_new":c.carried_net_new,
                         "already_in_target":c.already_in_target, "unadmitted_skipped":c.unadmitted_skipped,
                         "missing_after":c.missing_after, "outstanding_after":c.outstanding_after,
+                        "attached_views_settled":c.attached_views_settled,
                     })),
                 })
             }
