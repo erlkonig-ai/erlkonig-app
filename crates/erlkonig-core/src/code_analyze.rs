@@ -24,7 +24,7 @@ use faculties::schemas::code::{
     KIND_RESOLUTION, KIND_SCAN, KIND_UNIT, RESOLVER_RUSTC_V1, attrs as code_attrs,
 };
 use faculties::schemas::files::file as file_attrs;
-use faculties::storage::{Storage, initialize_signer};
+use faculties::storage::{Storage, initialize_signer, stored_facts_with_residual};
 use serde::Deserialize;
 use serde_json::json;
 use triblespace::core::blob::Bytes as BlobBytes;
@@ -283,12 +283,8 @@ fn load_selected_scan_for_analysis(
             .open_collection_read_as(writer.store(), CODE_SCOPE_ID, &node, runtime)
             .context("open workspace code collection for read")?;
         let snapshot = writer.store().snapshot()?;
-        let observed = snapshot
-            .collection(read_col)
-            .map_err(|e| anyhow!("observe code collection: {e:?}"))?;
-        let facts: TribleSet = observed
-            .view::<TribleSet>()
-            .map_err(|e| anyhow!("materialize code collection facts: {e:?}"))?;
+        let facts = stored_facts_with_residual(&snapshot, read_col)
+            .context("read workspace code facts")?;
 
         let mut matched_scans: Vec<(Id, String)> = Vec::new();
         for (scan, repo_h, commit_h) in find!(
@@ -1212,6 +1208,73 @@ mod tests {
                 .expect("ingest repo");
             (repo, commit)
         }
+    }
+
+    #[test]
+    fn shared_workspace_reads_code_and_faculty_across_rank9_and_residual() -> Result<()> {
+        use crate::loaded_faculty::{
+            FACULTY_SELECTION_SCOPE_ID, active_workspace_tools, prepare_scoped_host,
+            publish_tool_revision, select_workspace_tool,
+        };
+        use faculties::storage::stored_facts_read;
+
+        let env = TestEnv::new();
+        let storage = env.shared_storage.clone().with_collections(BTreeMap::from([
+            (CODE_SCOPE_ID, env.faculty_handle),
+            (FACULTY_SCOPE_ID, env.faculty_handle),
+            (FACULTY_SELECTION_SCOPE_ID, env.faculty_handle),
+        ]));
+        let unit = entity! {
+            metadata::tag: KIND_UNIT,
+            code_attrs::repo: "tiny",
+            code_attrs::path: "lib.rs",
+            file_attrs::content: b"fn tiny() {}".to_vec(),
+        };
+        let unit_id = unit.root().unwrap();
+        let scan = entity! {
+            metadata::tag: KIND_SCAN,
+            code_attrs::repo: "tiny",
+            code_attrs::commit: "abcdef",
+            code_attrs::holds: unit_id,
+        };
+        let scan_id = scan.root().unwrap();
+        let col = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let col =
+                storage.open_collection_write_as(writer.store(), CODE_SCOPE_ID, &node, runtime)?;
+            writer.commit(col, scan)?;
+            writer.commit(col, entity! { metadata::name: "unrelated" })?;
+            Ok(col)
+        })?;
+        let revision = publish_tool_revision(
+            &storage, col, "probe", "Probe", "{}", &[CODE_SCOPE_ID], "probe", None, None, &[],
+        )?;
+        storage.with_authored(|writer, _| {
+            writer.ensure_downstream(col)?;
+            writer.commit(col, unit)?;
+            Ok(())
+        })?;
+        select_workspace_tool(&storage, col, "probe", Some(revision), &[])?;
+
+        // The two joins below must cross the actual Rank9 boundary.
+        let indexed = storage.with_authored(|writer, _| {
+            let (facts, pending) = stored_facts_read(&writer.store().snapshot()?, col)?;
+            assert_eq!(pending.members().len(), 2);
+            assert!(exists!(pattern!(&facts, [{ scan_id @ code_attrs::holds: unit_id }])));
+            Ok(facts.segment_count())
+        })?;
+        let active = active_workspace_tools(&storage)?;
+        assert_eq!(active["probe"].revision_id, revision);
+        let host = prepare_scoped_host(env.ws_id, &storage, &active["probe"])?;
+        assert_eq!(host.read_role_facts(CODE_SCOPE_ID)?.segment_count(), indexed + 1);
+        let source = crate::faculty_mcp::read_code_unit_source_by_parts(
+            &storage, "tiny", "abcdef", "lib.rs",
+        )?;
+        assert_eq!(source, "fn tiny() {}");
+        let export = load_selected_scan_for_analysis(&storage, "tiny", "abc", "lib.rs")?;
+        assert_eq!(export.scan_id, scan_id);
+        assert_eq!(export.units["lib.rs"], (unit_id, source.into_bytes()));
+        Ok(())
     }
 
     #[test]

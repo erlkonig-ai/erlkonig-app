@@ -594,7 +594,7 @@ fn undeclared_role_is_refused_and_unknown_domain_tool_runs_without_host_knowledg
             out.text(format!(
                 "custom_ok workspace={:X} fact_count={}",
                 host.workspace_id(),
-                facts.len()
+                facts.iter().count()
             ))
         }
     }
@@ -1949,7 +1949,7 @@ fn switched_keyed_node_publishes_selects_and_commits_loaded_faculty_with_zero_ed
     )
     .unwrap();
     let read_back = host.read_role_facts(GOALS_SCOPE).unwrap();
-    assert!(!read_back.is_empty());
+    assert!(read_back.iter().next().is_some());
 
     // Zero legacy Ed25519 commits across all three collections; every commit is ML-DSA-44.
     base_storage
