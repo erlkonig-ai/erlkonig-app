@@ -1,4 +1,4 @@
-//! Relations faculty (all 26 MCP tools) as a native Rust guest.
+//! Relations faculty (all 27 MCP tools) as a native Rust guest.
 //!
 //! Preserves exact open-world TribleSpace patterns, intrinsic snapshot DAGs
 //! (profiles, lifecycles, groups, identity verdicts, organisations, and ties),
@@ -42,6 +42,7 @@ mod schemas {
 #[path = "../../../../faculties/src/schemas/relations.rs"]
 mod relations_schema;
 
+use relations_schema::validity::{self, Bound};
 use relations_schema::{
     group, identity, lifecycle, profile, relations as legacy, tie, DEFAULT_SCOPE_ID, KIND_COLONY,
     KIND_GROUP, KIND_GROUP_SNAPSHOT, KIND_IDENTITY_VERDICT, KIND_ORGANISATION,
@@ -78,6 +79,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_relations_org_unretire" => org_unretire,
     "erlkonig_relations_tie_add" => tie_add,
     "erlkonig_relations_tie_end" => tie_end,
+    "erlkonig_relations_tie_correct" => tie_correct,
     "erlkonig_relations_ties" => ties,
 }
 
@@ -1728,20 +1730,6 @@ fn tie_roles<P: TriblePattern>(facts: &P, tie: Id) -> Vec<TextHandle> {
     sorted_handles(find!(v: TextHandle, pattern!(facts, [{ tie @ tie::role: ?v }])))
 }
 
-fn started_at<P: TriblePattern>(facts: &P, entity: Id) -> Vec<ObservedAt> {
-    sorted_observations(find!(
-        v: ObservedAt,
-        pattern!(facts, [{ entity @ metadata::started_at: ?v }])
-    ))
-}
-
-fn finished_at<P: TriblePattern>(facts: &P, entity: Id) -> Vec<ObservedAt> {
-    sorted_observations(find!(
-        v: ObservedAt,
-        pattern!(facts, [{ entity @ metadata::finished_at: ?v }])
-    ))
-}
-
 fn tie_authors<P: TriblePattern>(facts: &P, tie: Id) -> Vec<Id> {
     sorted_ids(find!(v: Id, pattern!(facts, [{ tie @ tie::author: ?v }])))
 }
@@ -2049,12 +2037,7 @@ fn print_ties<P: TriblePattern>(
         for role in tie_roles(facts, claim.id) {
             let _ = writeln!(output, "  role: {}", read_text(texts, role)?);
         }
-        for since in started_at(facts, claim.id) {
-            let _ = writeln!(output, "  since: {}", format_when(since));
-        }
-        for until in finished_at(facts, claim.id) {
-            let _ = writeln!(output, "  until: {}", format_when(until));
-        }
+        output.push_str(&validity::render(facts, claim.id, format_when));
         for source in sources_of(texts, facts, claim.id)? {
             let _ = writeln!(output, "  source: {source}");
         }
@@ -2799,14 +2782,18 @@ fn tie_add(host: &Host) -> Result<String, String> {
         .expect("tie fragment has one intrinsic root");
     let known = !tie_claims(&facts, tie).is_empty();
     let now = host.now_tai()?;
+    for (bound, date) in [(Bound::Since, since), (Bound::Until, until)] {
+        if let Some(date) = date {
+            fragment += bound.append(&facts, tie, date);
+        }
+    }
     fragment += tie_annotation_fragment(
         tie,
         TieAnnotation {
             sources,
-            started_at: since,
-            finished_at: until,
             created_at: Some(now),
             author,
+            ..TieAnnotation::default()
         },
     )?;
     host.stage_fragment(DEFAULT_SCOPE_ID, &fragment)?;
@@ -2832,17 +2819,46 @@ fn tie_end(host: &Host) -> Result<String, String> {
     let texts = host.texts();
     let tie = resolve_tie(&facts, &selector).require_unique("tie", &selector)?;
     let author = resolve_author(&texts, &facts, persona.as_deref())?;
-    let fragment = tie_annotation_fragment(
+    let mut fragment = Bound::Until.append(&facts, tie, finished);
+    fragment += tie_annotation_fragment(
         tie,
         TieAnnotation {
             sources,
-            finished_at: Some(finished),
             author,
             ..TieAnnotation::default()
         },
     )?;
-    host.stage_fragment(DEFAULT_SCOPE_ID, &fragment)?;
+    if !fragment.facts().is_empty() {
+        host.stage_fragment(DEFAULT_SCOPE_ID, &fragment)?;
+    }
     Ok(format!("tie: {tie:x} until {}\n", format_when(finished)))
+}
+
+fn tie_correct(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["tie", "since", "until", "sources", "persona"])?;
+    let selector = required_string(host, "tie")?;
+    let since = host.string("since")?;
+    let until = host.string("until")?;
+    if since.is_none() && until.is_none() {
+        return Err("provide since or until to correct a tie".into());
+    }
+    let sources = text_set(host.strings("sources")?, "source")?;
+    let persona = host.string("persona")?;
+    host.require_complete(DEFAULT_SCOPE_ID)?;
+    let facts = host.facts(DEFAULT_SCOPE_ID);
+    let tie = resolve_tie(&facts, &selector).require_unique("tie", &selector)?;
+    let author = resolve_author(&host.texts(), &facts, persona.as_deref())?;
+    let fragment = validity::correction(
+        &facts,
+        tie,
+        [since.as_deref(), until.as_deref()],
+        &sources,
+        author,
+        host.now_tai()?,
+        parse_when,
+    )?;
+    host.stage_fragment(DEFAULT_SCOPE_ID, &fragment)?;
+    Ok(format!("tie: {tie:x} validity corrected\n"))
 }
 
 fn ties(host: &Host) -> Result<String, String> {
