@@ -1,4 +1,4 @@
-//! Relations faculty (all 26 MCP tools) as a native Rust guest (`guests/relations`),
+//! Relations faculty (all 27 MCP tools) as a native Rust guest (`guests/relations`),
 //! verified byte-for-byte against hosted `faculties::relations::mcp::Relations`,
 //! including profile/lifecycle/group/identity forks, settled same-person group
 //! equivalence, organisations, ties, UTC calendar `when` parity, partial-cover
@@ -59,6 +59,7 @@ const SYM_ORG_RETIRE: &str = "erlkonig_relations_org_retire";
 const SYM_ORG_UNRETIRE: &str = "erlkonig_relations_org_unretire";
 const SYM_TIE_ADD: &str = "erlkonig_relations_tie_add";
 const SYM_TIE_END: &str = "erlkonig_relations_tie_end";
+const SYM_TIE_CORRECT: &str = "erlkonig_relations_tie_correct";
 const SYM_TIES: &str = "erlkonig_relations_ties";
 
 const ALL_SYMBOLS: &[&str] = &[
@@ -87,6 +88,7 @@ const ALL_SYMBOLS: &[&str] = &[
     SYM_ORG_UNRETIRE,
     SYM_TIE_ADD,
     SYM_TIE_END,
+    SYM_TIE_CORRECT,
     SYM_TIES,
 ];
 
@@ -955,6 +957,7 @@ fn relations_guest_partial_cover_strict_vs_noted_and_missing_blobs() {
     let before_foundations = fx.foundation_count();
     let before_bytes = fx.pile_len();
     let strict_calls: &[(&str, Value)] = &[
+        (SYM_TIE_CORRECT, json!({"tie":tie_hex,"since":"withdraw"})),
         (SYM_SET, json!({"person": "Ada", "patch": {"company": "X"}})),
         (SYM_RECONCILE, json!({"person": "Ada"})),
         (SYM_RETIRE, json!({"person": "Ada"})),
@@ -1142,6 +1145,110 @@ fn relations_guest_read_only_and_invalid_arguments() {
 }
 
 #[test]
+fn relations_guest_corrections_merge_and_match_hosted() {
+    use faculties::schemas::relations::validity::Bound;
+    let fx = RelationsFixture::new();
+    for label in ["Fern", "Ash"] {
+        fx.call_guest(SYM_ADD, true, &json!({"label": label}))
+            .unwrap();
+    }
+    let added = fx
+        .call_guest(
+            SYM_TIE_ADD,
+            true,
+            &json!({
+                "subject":"Fern","relation":"knows","object":"Ash","since":"2024","until":"2025"
+            }),
+        )
+        .unwrap();
+    let tie = parse_field(&added.text, "tie: ");
+    let id = Id::from_hex(tie).unwrap();
+    let read = || {
+        for (symbol, tool, args) in [
+            (SYM_SHOW, "relations_show", json!({"person":"Fern"})),
+            (SYM_TIES, "relations_ties", json!({"entry":"Ash"})),
+        ] {
+            assert_eq!(
+                fx.call_guest(symbol, false, &args).unwrap(),
+                fx.call_hosted(tool, &args).unwrap()
+            );
+        }
+        fx.call_guest(SYM_TIES, false, &json!({"entry":"Ash"}))
+            .unwrap()
+            .text
+    };
+    assert!(read().contains("since: 2024"));
+    // Build an independent correction before the guest withdraws the same date.
+    let concurrent = fx
+        .storage
+        .with_store(|store, _, _| {
+            let succinct = store.attach(fx.source, simple_to_succinct())?;
+            let rank9 = store.attach(fx.source, raw_to_rank9(succinct))?;
+            let snap = store.snapshot()?;
+            let obs = snap.attached(rank9)?;
+            let facts = obs.facts()?;
+            Bound::Since.correct(&facts, id, "2022", host_relations::parse_when)
+        })
+        .unwrap();
+    let args = json!({"tie":&tie[..10],"since":"withdraw","sources":["card"],"persona":"Ash"});
+    assert!(fx.call_guest(SYM_TIE_CORRECT, false, &args).is_err());
+    let receipt = fx.call_guest(SYM_TIE_CORRECT, true, &args).unwrap();
+    let text = read();
+    assert!(
+        !text.contains("since:")
+            && text.contains("until: 2025")
+            && text.contains("source: card")
+            && text.contains("by: Ash"),
+        "{text}"
+    );
+    fx.raw_commit(concurrent);
+    fx.maintain();
+    let text = read();
+    assert!(
+        text.contains("since conflict: 2 heads")
+            && text.contains("withdrawn")
+            && text.contains("2022"),
+        "{text}"
+    );
+    let settled = fx
+        .call_hosted(
+            "relations_tie_correct",
+            &json!({"tie":tie,"since":"2020-02","until":"withdraw"}),
+        )
+        .unwrap();
+    assert_eq!(receipt, settled);
+    let text = read();
+    assert!(
+        text.contains("since: 2020-02") && !text.contains("until:") && !text.contains("conflict"),
+        "{text}"
+    );
+    fx.call_guest(SYM_TIE_END, true, &json!({"tie":tie,"until":"2025"}))
+        .unwrap();
+    assert!(read().contains("until: 2025"));
+    fx.call_guest(
+        SYM_TIE_CORRECT,
+        true,
+        &json!({"tie":tie,"since":"restore","until":"2026"}),
+    )
+    .unwrap();
+    let text = read();
+    assert!(
+        text.contains("since: 2024")
+            && text.contains("until: 2026")
+            && !text.contains("until: 2025"),
+        "{text}"
+    );
+    for args in [
+        json!({"tie":tie}),
+        json!({"tie":tie,"since":"withdraw","until":"bad"}),
+    ] {
+        assert!(fx.call_guest(SYM_TIE_CORRECT, true, &args).is_err());
+        assert!(fx.call_hosted("relations_tie_correct", &args).is_err());
+    }
+    assert_eq!(read(), text);
+}
+
+#[test]
 fn relations_guest_compiles_with_default_rust_dep_kit_and_runs() {
     let rust_tc = RustToolchain::discover().expect("Rust toolchain must be installed");
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1244,18 +1351,31 @@ fn relations_guest_compiles_with_default_rust_dep_kit_and_runs() {
         &json!({"label": "Bremer Aufbau-Bank", "profile": {"aliases": ["BAB"]}}),
     )
     .unwrap();
+    let added = fx
+        .call_guest(
+            SYM_TIE_ADD,
+            true,
+            &json!({
+                "subject": "Ada",
+                "relation": "works at",
+                "object": "BAB",
+                "since": "2021-03",
+                "persona": "Ada"
+            }),
+        )
+        .unwrap();
+    let tie = parse_field(&added.text, "tie: ");
     fx.call_guest(
-        SYM_TIE_ADD,
+        SYM_TIE_CORRECT,
         true,
-        &json!({
-            "subject": "Ada",
-            "relation": "works at",
-            "object": "BAB",
-            "since": "2021-03",
-            "persona": "Ada"
-        }),
+        &json!({"tie":tie,"since":"withdraw"}),
     )
     .unwrap();
+    assert!(!fx
+        .call_guest(SYM_TIES, false, &json!({"entry":"BAB"}))
+        .unwrap()
+        .text
+        .contains("since:"));
     assert_eq!(
         fx.call_guest(SYM_SHOW, false, &json!({"person": "BAB"}))
             .unwrap(),
