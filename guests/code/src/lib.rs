@@ -1,5 +1,5 @@
-//! Pure-pile catalogue queries, structure and Rust navigation as a native guest.
-//! Git, indexing, search and sharing remain hosted.
+//! Pure-pile catalogue, structure, navigation, architecture and history queries.
+//! Git operations on a checkout, indexing, search and sharing remain hosted.
 //!
 //! Compiles `faculties/src/schemas/code.rs` directly via `#[path]` (zero
 //! mirrored `code::*` pins, zero new `RustDepKit` crates) and preserves exact
@@ -73,6 +73,8 @@ erlkonig_guest::export_faculty! {
     "erlkonig_code_structure" => code_structure,
     "erlkonig_code_definition" => code_definition,
     "erlkonig_code_references" => code_references,
+    "erlkonig_code_arch" => code_arch,
+    "erlkonig_code_history" => code_history,
 }
 
 // ---------------------------------------------------------------------------
@@ -2488,4 +2490,413 @@ fn code_structure(host: &Host) -> Result<String, String> {
 
     writeln!(out, "boundary: {UPWARD_BOUNDARY}").unwrap();
     Ok(out)
+}
+
+fn revision_filter(host: &Host, at: Option<&str>) -> Result<Filter, String> {
+    if !host.role_present(CODE_SCOPE_ID)? {
+        return Err("workspace collection role code is unconfigured".into());
+    }
+    Ok(Filter {
+        repo: host.string("repo")?,
+        revision: Revision::parse(at),
+        kind: None,
+    })
+}
+
+fn code_history(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["name", "repo", "at"])?;
+    let name = required_string(host, "name")?;
+    let at = required_string(host, "at")?;
+    let filter = revision_filter(host, Some(&at))?;
+    host.require_complete(CODE_SCOPE_ID)?;
+    history::trace(host, &name, &filter).map_err(|e| e.to_string())
+}
+
+// Adapt only the reader from code/operations/history.rs. The same file
+// contains the checkout walker and writer, neither available to this guest.
+mod history {
+    use super::*;
+    use crate::operations::{select_scans, Texts};
+    use anyhow::{bail, Result};
+    use erlkonig_guest::HostFacts;
+    use triblespace::prelude::entity;
+
+    pub(super) fn trace(host: &Host, name: &str, filter: &Filter) -> Result<String> {
+        let facts = host.facts(CODE_SCOPE_ID);
+        let mut texts = Texts::new(host.texts());
+        let scans = select_scans(&facts, &mut texts, filter)?;
+        let [tip] = scans.as_slice() else {
+            bail!("history needs one revision, selected {}", scans.len());
+        };
+        let roots: Vec<_> = find!(
+            tree: Id, pattern!(&facts, [{ ?tree @ attrs::git_scan: tip.id }])
+        )
+        .collect();
+        let [root] = roots.as_slice() else {
+            bail!(
+                "expected one imported Git tree at {}, found {}. Use code_git_import",
+                tip.label(),
+                roots.len()
+            );
+        };
+        let mut out = format!(
+            "Rust name {name:?}. Inferred by unique file/name/kind. No rename, scope or binding tracking.\n\
+             p1, p2, ... compare bodies in Git parent order. A gap means no match. \
+             A possible copy or move uses the sole candidate version.\n"
+        );
+        let name = text_handle(name);
+        let mut stack = vec![(*root, None)];
+        let mut visiting = BTreeSet::new();
+        let mut done = HashMap::new();
+        while let Some((tree, expanded)) = stack.pop() {
+            if done.contains_key(&tree) {
+                continue;
+            }
+            let Some(parents) = expanded else {
+                let parents = parents_of(&facts, tree)?;
+                if !visiting.insert(tree) {
+                    bail!("cycle in Git tree observations at {tree:x}");
+                }
+                stack.push((tree, Some(parents.clone())));
+                stack.extend(parents.into_iter().rev().map(|id| (id, None)));
+                continue;
+            };
+            visiting.remove(&tree);
+            let mut current = matches_in(&facts, &mut texts, tree, name)?;
+            let prior: Vec<&Matches> = parents.iter().map(|parent| &done[parent]).collect();
+            writeln!(
+                out,
+                "commit {} parents [{}] skipped={} parse_errors={} matches={}",
+                current.oid,
+                prior
+                    .iter()
+                    .map(|p| p.oid.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                current.skipped,
+                current.errors,
+                current.rows.len()
+            )?;
+            for i in 0..current.rows.len() {
+                let version = infer(&current, i, &prior, &mut out)?;
+                current.rows[i].version = version;
+            }
+            done.insert(tree, current);
+        }
+        writeln!(
+            out,
+            "{}@{}: {} reachable Git commits (parents first), rust-syn-v2",
+            tip.repo,
+            tip.commit,
+            done.len()
+        )?;
+        Ok(out)
+    }
+
+    fn parents_of(facts: &HostFacts<'_>, tree: Id) -> Result<Vec<Id>> {
+        let mut links: Vec<_> = find!(
+            (position: u64, parent: Id),
+            pattern!(facts, [
+                { tree @ attrs::parent_link: _?link },
+                { _?link @ attrs::parent_position: ?position, attrs::git_parent: ?parent },
+            ])
+        )
+        .collect();
+        links.sort();
+        let count =
+            find!(link: Id, pattern!(facts, [{ tree @ attrs::parent_link: ?link }])).count();
+        if links.len() != count
+            || links
+                .iter()
+                .enumerate()
+                .any(|(i, (pos, _))| *pos != i as u64)
+        {
+            bail!("missing or ambiguous Git parent link at {tree:x}");
+        }
+        Ok(links.into_iter().map(|(_, parent)| parent).collect())
+    }
+
+    // Scratch results for this name alone. An ambiguous row has no version.
+    struct Matches {
+        oid: String,
+        skipped: u64,
+        errors: usize,
+        rows: Vec<Declaration>,
+    }
+
+    struct Declaration {
+        path: String,
+        kind: String,
+        line: u64,
+        item: Id,
+        placement: Id,
+        version: Option<Id>,
+    }
+
+    fn matches_in(
+        facts: &HostFacts<'_>,
+        texts: &mut Texts<'_>,
+        tree: Id,
+        name: TextHandle,
+    ) -> Result<Matches> {
+        let commits: Vec<_> = find!(
+            (oid: TextHandle, skipped: u64),
+            pattern!(facts, [
+                { tree @ attrs::git_scan: _?scan, attrs::skipped_files: ?skipped },
+                { _?scan @ attrs::commit: ?oid },
+            ])
+        )
+        .collect();
+        let [(oid, skipped)] = commits.as_slice() else {
+            bail!("missing or ambiguous Git observation {tree:x}");
+        };
+        let mut rows = Vec::new();
+        for (path, kind, range, item, placement) in find!(
+            (path: TextHandle, kind: TextHandle, range: SpanValue, item: Id, placement: Id),
+            pattern!(facts, [
+                { tree @ attrs::holds: _?unit },
+                { _?unit @ attrs::path: ?path, attrs::language: "rust" },
+                { ?placement @ attrs::unit: _?unit, attrs::item: ?item, attrs::source_range: ?range },
+                { ?item @ metadata::name: name, attrs::kind: ?kind },
+            ])
+        ) {
+            rows.push(Declaration {
+                path: texts.get(path)?,
+                kind: texts.get(kind)?,
+                line: span_parts(range).0,
+                item,
+                placement,
+                version: None,
+            });
+        }
+        rows.sort_by(|a, b| (&a.path, a.line, a.placement).cmp(&(&b.path, b.line, b.placement)));
+        Ok(Matches {
+            oid: texts.get(*oid)?,
+            skipped: *skipped,
+            errors: parse_failures_in_scan(facts, tree).len(),
+            rows,
+        })
+    }
+
+    fn infer(
+        current: &Matches,
+        i: usize,
+        prior: &[&Matches],
+        out: &mut String,
+    ) -> Result<Option<Id>> {
+        let row = &current.rows[i];
+        let same_slot = |other: &&Declaration| row.path == other.path && row.kind == other.kind;
+        write!(
+            out,
+            "  {:?}:{} {} placement={:x} body={:x}",
+            row.path, row.line, row.kind, row.placement, row.item
+        )?;
+        if current.rows.iter().filter(same_slot).count() != 1 {
+            writeln!(out, " ambiguous current slot, version unknown")?;
+            return Ok(None);
+        }
+        let mut predecessors = BTreeSet::new();
+        let mut unchanged = true;
+        let mut ambiguous = false;
+        for (index, parent) in prior.iter().enumerate() {
+            write!(out, " p{}=", index + 1)?;
+            let mut matches = parent.rows.iter().filter(same_slot);
+            match (matches.next(), matches.next()) {
+                (Some(old), None) if old.version.is_some() => {
+                    let version = old.version.unwrap();
+                    predecessors.insert(version);
+                    let equal = old.item == row.item;
+                    unchanged &= equal;
+                    write!(
+                        out,
+                        "{}({version:x})",
+                        if equal { "same" } else { "different" }
+                    )?;
+                }
+                (None, _) => {
+                    let candidates: BTreeSet<_> = parent
+                        .rows
+                        .iter()
+                        .filter(|other| other.item == row.item)
+                        .map(|other| other.version)
+                        .collect();
+                    match (candidates.len(), candidates.first()) {
+                        (0, _) => write!(out, "gap")?,
+                        (1, Some(Some(version))) => {
+                            write!(out, "possible-copy-or-move({version:x})")?;
+                            predecessors.insert(*version);
+                        }
+                        _ => {
+                            write!(out, "ambiguous-copy")?;
+                            ambiguous = true;
+                        }
+                    }
+                }
+                _ => {
+                    write!(out, "ambiguous-parent")?;
+                    ambiguous = true;
+                }
+            }
+        }
+        if ambiguous {
+            writeln!(out, " version unknown")?;
+            return Ok(None);
+        }
+        // A merge joining distinct versions records both, even when its text
+        // matches one side. A sole unchanged version simply continues.
+        let version = if unchanged && predecessors.len() == 1 {
+            write!(out, " inherited")?;
+            *predecessors.first().unwrap()
+        } else {
+            write!(
+                out,
+                " predecessors=[{}]",
+                predecessors
+                    .iter()
+                    .map(|id| format!("{id:x}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )?;
+            entity! {
+                attrs::version_body: &row.item,
+                attrs::predecessor*: predecessors.iter(),
+            }
+            .root()
+            .expect("one version")
+        };
+        writeln!(out, " version={version:x}")?;
+        Ok(Some(version))
+    }
+}
+
+// Compile the hosted evaluator, including its Avalanche vocabulary and Lean
+// renderer, unchanged. Its storage interface below borrows this invocation's
+// frozen Code view and the same text cache used by the other guest queries.
+#[path = "../../../../faculties/src/code/arch.rs"]
+mod arch;
+
+mod code {
+    pub(super) use crate::{SpanValue, TextHandle};
+}
+
+mod storage {
+    pub(super) use erlkonig_guest::HostFacts as FactArchive;
+}
+
+mod operations {
+    use anyhow::Result;
+    use erlkonig_guest::{Host, HostFacts, HostTexts};
+
+    pub(super) use crate::{Filter, ScanSummary};
+    use crate::{TextHandle, CODE_SCOPE_ID};
+
+    // The shared evaluator implements its method on Code. Borrow the
+    // invocation as that receiver without owning or copying a Host.
+    pub(super) type Code = dyn Observe;
+    pub(super) trait Observe {
+        fn observe(&self) -> Result<Observed<'_>>;
+    }
+
+    impl Observe for Host {
+        fn observe(&self) -> Result<Observed<'_>> {
+            Ok(Observed(self))
+        }
+    }
+
+    impl Code {
+        pub(super) fn with_operation<T>(&self, body: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+            body(self)
+        }
+    }
+
+    pub(super) struct Observed<'a>(&'a Host);
+
+    impl Observed<'_> {
+        pub(super) fn snapshot(&self) -> HostTexts<'_> {
+            self.0.texts()
+        }
+    }
+
+    pub(super) fn read_facts<'a>(view: &Observed<'a>) -> Result<(HostFacts<'a>, ())> {
+        Ok((view.0.facts(CODE_SCOPE_ID), ()))
+    }
+
+    // The host attaches unread-foundation notes for every queried role.
+    pub(super) fn read_notes(_: &(), _: &[()]) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(super) struct Texts<'a>(crate::Texts<'a>);
+
+    impl<'a> Texts<'a> {
+        pub(super) fn new(reader: HostTexts<'a>) -> Self {
+            Self(crate::Texts::new(reader))
+        }
+
+        pub(super) fn get(&mut self, handle: TextHandle) -> Result<String> {
+            self.0.get(handle).map_err(anyhow::Error::msg)
+        }
+    }
+
+    pub(super) fn select_scans(
+        facts: &HostFacts<'_>,
+        texts: &mut Texts<'_>,
+        filter: &Filter,
+    ) -> Result<Vec<ScanSummary>> {
+        crate::select_scans(facts, &mut texts.0, filter).map_err(anyhow::Error::msg)
+    }
+}
+
+fn code_arch(host: &Host) -> Result<String, String> {
+    // Typed ABI reads conflate null with absence. Only permit a key with
+    // a non-nullable default when its typed value was actually supplied.
+    let lean_certificate = host.flag("lean_certificate")?;
+    let mut keys = vec!["rules", "repo", "at"];
+    if lean_certificate.is_some() {
+        keys.push("lean_certificate");
+    }
+    host.only_arguments(&keys)?;
+    let count = host
+        .array_len("rules")?
+        .ok_or("missing required array argument 'rules'")?;
+    let mut rules = Vec::with_capacity(count);
+    for i in 0..count {
+        let idx = i.to_string();
+        let allow = host.optional_strings_at(&["rules", &idx, "allow"])?;
+        let roles = host.optional_strings_at(&["rules", &idx, "roles"])?;
+        let transitive = host.flag_at(&["rules", &idx, "transitive"])?;
+        let mut keys = vec!["crate", "symbol_prefix"];
+        if allow.is_some() {
+            keys.push("allow");
+        }
+        if roles.is_some() {
+            keys.push("roles");
+        }
+        if transitive.is_some() {
+            keys.push("transitive");
+        }
+        host.only_arguments_at(&["rules", &idx], &keys)?;
+        rules.push(arch::ArchRule {
+            crate_name: host
+                .string_at(&["rules", &idx, "crate"])?
+                .ok_or_else(|| format!("missing crate in rule #{i}"))?,
+            symbol_prefix: host.string_at(&["rules", &idx, "symbol_prefix"])?,
+            allow: allow.unwrap_or_default(),
+            roles: roles.unwrap_or_default(),
+            transitive: transitive.unwrap_or(true),
+        });
+    }
+    let request = arch::ArchRequest {
+        filter: revision_filter(host, host.string("at")?.as_deref())?,
+        rules,
+        lean_certificate: lean_certificate.unwrap_or(false),
+    };
+    let code: &operations::Code = host;
+    let report = code.arch(&request).map_err(|e| e.to_string())?;
+    let mut out = out::Out {
+        host,
+        text: String::new(),
+    };
+    arch::render_arch(&report, &mut out).map_err(|e| e.to_string())?;
+    Ok(out.text)
 }

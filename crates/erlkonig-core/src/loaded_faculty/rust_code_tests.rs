@@ -1,5 +1,6 @@
-//! Pure-pile catalogue, structure and navigation tools as a native Rust guest,
+//! Pure-pile Code tools as a native Rust guest,
 //! verified against hosted Code, including revision-scoped compiler bindings,
+//! - compiler-backed architecture rules, Lean certificates and ordered Git history,
 //! - empty-pile provenance footer ("searched NOTHING"),
 //! - multi-repo and multi-revision selection (`main` ref-mark recency,
 //!   fallback "newest observed; no scan of this repository is marked main",
@@ -58,6 +59,8 @@ const SYM_STRUCTURE: &str = "erlkonig_code_structure";
 
 const SYM_DEF: &str = "erlkonig_code_definition";
 const SYM_REFS: &str = "erlkonig_code_references";
+const SYM_ARCH: &str = "erlkonig_code_arch";
+const SYM_HISTORY: &str = "erlkonig_code_history";
 
 /// Build the `erlkonig-code-guest` cdylib once per test binary.
 static CODE_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -655,6 +658,12 @@ fn code_guest_tolerates_partial_cover_and_reports_unread_notes() {
     extra += code::scan_annotation(scan, tai_point(1_700_000_500), "commit");
     fx.raw_commit_code(extra);
 
+    let history = json!({"name":"value","at":"alpha@ref:main"});
+    let hosted = fx.call_hosted("code_history", &history).unwrap_err();
+    let guest = fx.call_guest(SYM_HISTORY, &history).unwrap_err();
+    assert!(hosted.to_string().contains("cannot infer history from partial facts"), "{hosted}");
+    assert!(guest.to_string().contains("selected foundation"), "{guest}");
+
     let hosted = fx
         .call_hosted("code_stats", &json!({}))
         .expect("hosted tolerant stats");
@@ -833,6 +842,8 @@ fn code_guest_compiles_via_default_rust_dep_kit_and_runs() {
     pos["limit"] = json!(1);
     let refs = fx.assert_parity("code_references", SYM_REFS, &pos);
     assert!(refs.text.contains("more (raise --limit)"));
+    check_history(&fx);
+    check_arch(&fx);
 }
 
 #[test]
@@ -1404,4 +1415,212 @@ fn compiler_only_scan_reports_external_target_without_guessing_local_references(
     assert!(def.text.contains("EXTERNAL fn util::run"), "{}", def.text);
     let refs = fx.assert_parity("code_references", SYM_REFS, &pos);
     assert!(refs.text.contains("no references:"));
+}
+
+fn check_history(fx: &CodeFixture) {
+    use triblespace::prelude::entity;
+
+    // A diamond with one unchanged branch. The merge takes the second
+    // parent's body, but the new version must still remember both parents.
+    let tree = |oid: &str, body: &str, parents: &[Id]| {
+        let path = "src/history.rs";
+        let scan = fx.add_scan("demo", oid, 1_700_000_000, "commit", &[], &[(path, body)]);
+        let unit = nav_unit(path, body);
+        let mut links = Fragment::empty();
+        for (i, parent) in parents.iter().enumerate() {
+            links += entity! {
+                code_attrs::git_parent: parent,
+                code_attrs::parent_position: i as u64,
+            };
+        }
+        let observation = entity! {
+            code_attrs::git_scan: &scan,
+            code_attrs::parent_link*: links,
+            code_attrs::holds: &unit,
+            code_attrs::skipped_files: 0u64,
+        };
+        let id = observation.root().unwrap();
+        fx.commit_code(observation);
+        id
+    };
+    let old = "fn value() -> u8 { 1 }";
+    let new = "fn value() -> u8 { 2 }";
+    let root = tree("aa001111", old, &[]);
+    let same = tree("aa002222", old, &[root]);
+    let changed = tree("bb003333", new, &[root]);
+    tree("cc004444", new, &[same, changed]);
+    let args = json!({"name":"value","at":"demo@cc004444"});
+    let report = fx.assert_parity("code_history", SYM_HISTORY, &args).text;
+    assert!(report.contains("4 reachable Git commits"), "{report}");
+    assert!(report.contains("commit cc004444 parents [aa002222,bb003333]"));
+    assert!(report.contains(" inherited version="));
+    assert!(report.lines().any(|line| line.contains(" p1=different(")
+        && line.contains(" p2=same(")
+        && line.contains(" predecessors=[")));
+    fx.assert_parity(
+        "code_history",
+        SYM_HISTORY,
+        &json!({"name":"absent","at":"demo@bb00"}),
+    );
+}
+
+#[test]
+fn code_history_follows_ordered_parents_and_refuses_uncertain_tips() {
+    let fx = CodeFixture::new();
+    check_history(&fx);
+    fx.add_scan("demo", "ff005555", 1_700_000_001, "commit", &[], &[]);
+    for (at, reason) in [
+        ("aa00", "history needs one revision, selected 2"),
+        ("deadbeef", "history needs one revision, selected 0"),
+        ("ff005555", "expected one imported Git tree"),
+    ] {
+        let args = json!({"name":"value","at":at});
+        let hosted = fx
+            .call_hosted("code_history", &args)
+            .unwrap_err()
+            .to_string();
+        let guest = fx.call_guest(SYM_HISTORY, &args).unwrap_err().to_string();
+        assert!(hosted.contains(reason), "{hosted}");
+        assert!(guest.contains(&hosted), "{guest}");
+    }
+    for args in [
+        json!({"name":"value"}),
+        json!({"at":"aa001111"}),
+        json!({"name":"value","at":1}),
+        json!({"name":"value","at":"aa001111","extra":false}),
+    ] {
+        assert!(fx.call_hosted("code_history", &args).is_err());
+        assert!(fx.call_guest(SYM_HISTORY, &args).is_err());
+    }
+}
+
+fn check_arch(fx: &CodeFixture) {
+    use nav_store::{
+        CompilerExternalResolution, CompilerExternalTarget, CompilerResolution, CompilerSite,
+        CompilerTarget,
+    };
+    let files = [
+        ("src/main.rs", "fn top() { bridge(); }"),
+        ("src/api/mod.rs", "fn bridge() { inner(); }"),
+        ("src/helper.rs", "fn inner() { alias::read(); }"),
+        ("src/unused.rs", "fn unused() {}"),
+    ];
+    let scan = fx.add_scan("demo", "ee001234", 1_700_000_001, "commit", &[], &files);
+    let at = "demo@ee001234";
+    let mut args = json!({"at":at,"rules":[{"crate":"canonical"}]});
+    for err in [
+        fx.call_hosted("code_arch", &args).unwrap_err(),
+        fx.call_guest(SYM_ARCH, &args).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("rustc-v1"), "{err}");
+    }
+    let units = files.map(|(path, src)| nav_unit(path, src));
+    let local = |i: usize, col: u64, name: &str| {
+        let len = name.len() as u64;
+        CompilerResolution {
+            site: CompilerSite {
+                unit: units[i],
+                range: (1, col, 1, col + len),
+                role: "call".into(),
+                spelling: name.into(),
+            },
+            target: CompilerTarget {
+                unit: units[i + 1],
+                range: (1, 3, 1, 3 + len),
+                kind: "fn".into(),
+                name: name.into(),
+                qualified: Some(format!("demo::{name}")),
+            },
+        }
+    };
+    // rustc resolves --extern alias=... to the canonical target.
+    let ext = CompilerExternalResolution {
+        site: CompilerSite {
+            unit: units[2],
+            range: (1, 20, 1, 24),
+            role: "call".into(),
+            spelling: "read".into(),
+        },
+        target: CompilerExternalTarget {
+            crate_name: "canonical".into(),
+            qualified: "canonical::read".into(),
+            kind: "fn".into(),
+        },
+    };
+    let mut facts = Fragment::empty();
+    nav_store::stage_compiler_facts(
+        scan,
+        &units[..3],
+        &[local(0, 11, "bridge"), local(1, 14, "inner")],
+        &[ext],
+        |fragment| {
+            facts += fragment;
+            Ok(())
+        },
+    )
+    .unwrap();
+    fx.commit_code(facts);
+    let report = fx.assert_parity("code_arch", SYM_ARCH, &args).text;
+    assert!(report.contains("coverage: 3/4 Rust units"), "{report}");
+    assert!(report.contains("uncovered Rust units (unknown, 1): src/unused.rs"));
+    assert!(
+        report.contains("1 direct violation(s), 2 transitive violation(s)"),
+        "{report}"
+    );
+    assert!(report.contains("canonical::read"));
+    args["lean_certificate"] = json!(true);
+    args["rules"] = json!([
+        {"crate":"canonical"},
+        {"crate":"canonical","allow":["src/api"],"roles":["call"],"symbol_prefix":"canonical::read"},
+        {"crate":"canonical","transitive":false},
+        {"crate":"canonical","allow":["src/helper.rs"]},
+        {"crate":"alias"},
+        {"crate":"canonical","roles":["type"]},
+        {"crate":"canonical","symbol_prefix":"canonical::rea"}
+    ]);
+    let report = fx.assert_parity("code_arch", SYM_ARCH, &args).text;
+    assert!(report.contains("1 direct violation(s), 2 transitive violation(s)"));
+    assert_eq!(
+        report
+            .matches("1 direct violation(s), 0 transitive violation(s)")
+            .count(),
+        2
+    );
+    assert_eq!(report.matches("1 allowed use(s)").count(), 1);
+    assert_eq!(
+        report
+            .matches("0 allowed use(s), 0 direct violation(s)")
+            .count(),
+        3
+    );
+    assert!(report.contains("import CodeArchCert\n"));
+}
+
+#[test]
+fn code_arch_checks_canonical_targets_boundaries_and_certificates() {
+    let fx = CodeFixture::new();
+    check_arch(&fx);
+    for (symbol, args) in [
+        (SYM_ARCH, json!({"rules":[{"crate":"canonical"}]})),
+        (SYM_HISTORY, json!({"name":"value","at":"main"})),
+    ] {
+        let err = fx
+            .call_guest_roles(symbol, BTreeSet::new(), &args)
+            .unwrap_err();
+        assert!(err.to_string().contains("unconfigured"), "{err}");
+    }
+    for rules in [
+        json!([]),
+        json!([{}]),
+        json!([null]),
+        json!({"crate":"canonical"}),
+        json!([{"crate":"canonical","bad":1}]),
+        json!([{"crate":"canonical","allow":1}]),
+        json!([{"crate":"canonical","allow":null}]),
+        json!([{"crate":"canonical","transitive":null}]),
+    ] {
+        let args = json!({"rules":rules});
+        assert!(fx.call_hosted("code_arch", &args).is_err());
+        assert!(fx.call_guest(SYM_ARCH, &args).is_err());
+    }
 }

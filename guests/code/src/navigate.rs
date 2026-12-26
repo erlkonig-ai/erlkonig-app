@@ -1374,7 +1374,7 @@ fn navigate(host: &Host, references: bool) -> Result<String, String> {
         texts,
         scan: scan.id,
         v2_covered: code::resolver_covered(&facts, scan.id, RESOLVER_RUST_NAV_V2),
-        rustc_covered: code::resolver_covered(&facts, scan.id, RESOLVER_RUSTC_V1),
+        rustc_covered: covered_rustc(&facts, scan.id),
     };
     // The host ABI attaches unread foundation notes for queried roles.
     let definition =
@@ -1403,4 +1403,21 @@ fn navigate(host: &Host, references: bool) -> Result<String, String> {
     }
     .map_err(|e| e.to_string())?;
     Ok(out.text)
+}
+
+pub(crate) fn covered_rustc(facts: &HostFacts<'_>, scan: Id) -> bool {
+    code::resolver_covered(facts, scan, RESOLVER_RUSTC_V1)
+}
+
+pub(crate) fn covered_rustc_units(facts: &HostFacts<'_>, scan: Id) -> BTreeSet<Id> {
+    find!(
+        unit: Id,
+        pattern!(facts, [{ _?mark @
+            metadata::tag: &code::KIND_RESOLUTION,
+            attrs::scan: scan,
+            attrs::resolver: &RESOLVER_RUSTC_V1,
+            attrs::holds: ?unit,
+        }])
+    )
+    .collect()
 }
