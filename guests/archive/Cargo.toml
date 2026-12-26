@@ -1,6 +1,6 @@
 [package]
 name = "erlkonig-archive-guest"
-description = "Pure-pile Archive inspection tools (archive_list, archive_show, archive_thread) as a native Rust guest"
+description = "Pure-pile Archive inspection & replay tools (archive_list, archive_show, archive_thread, archive_replay) as a native Rust guest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -55,3 +55,11 @@ description = "Inspect the full canonical ancestor DAG of one projection (receip
 input_schema = "{\"type\":\"object\",\"properties\":{\"reader_provider\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"default\":100},\"tail\":{\"type\":\"integer\",\"minimum\":1},\"compact\":{\"type\":\"boolean\",\"default\":false},\"max_bytes\":{\"type\":\"integer\",\"minimum\":1024},\"force\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"id\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_archive_thread"
 required_roles = ["archive"]
+
+[[package.metadata.erlkonig.tools]]
+name = "archive_replay"
+description = "Deliver the next canonical block batch then advance its exact block cursor only after output acceptance. Equal timestamps may split safely. Media stays diagnostic metadata, not synthesized content. Content a recorded safety-classifier stop followed is withheld and named in its place, for a reader of the stopped provider or one that declares none; reader_provider (anthropic, google or openai; any other value counts as none) is the caller's own advisory declaration, and another provider's reader gets the content after a note; force prints it."
+input_schema = "{\"type\":\"object\",\"properties\":{\"reader_provider\":{\"type\":\"string\"},\"persona\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"default\":20},\"with_tools\":{\"type\":\"boolean\",\"default\":false},\"force\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"persona\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_archive_replay"
+required_roles = ["archive", "memory-comb"]
+write_roles = ["memory-comb"]

@@ -1,15 +1,15 @@
-//! Pure-pile read-only Archive inspection tools (`archive_list`,
-//! `archive_show`, `archive_thread`) as a native Rust guest.
+//! Pure-pile Archive inspection and replay tools (`archive_list`,
+//! `archive_show`, `archive_thread`, `archive_replay`) as a native Rust guest.
 //!
 //! Leaves `archive_import` (host paths/Files + 8 JSON importers), BM25
-//! `archive_search`, `archive_index`, and `archive_replay` (`COMB` +
-//! `Out::emit`-before-advance) on built-in Rust, while `archive_replay_start`
-//! and `archive_replay_stop` live in `guests/comb`.
+//! `archive_search`, and `archive_index` on built-in Rust, while
+//! `archive_replay_start` and `archive_replay_stop` live in `guests/comb`.
 //!
 //! Compiles `faculties/src/schemas/blockdag.rs` and
 //! `faculties/src/schemas/archive_v3.rs` directly via `#[path]` (zero new
-//! `RustDepKit` crates, zero writes, backward-compatible `OP_DOMAIN_IN_RANGE`
-//! and `OP_ATTR_VALUE_ENTITIES_REV` host ops) and preserves exact byte-for-byte
+//! `RustDepKit` crates, backward-compatible `OP_DOMAIN_IN_RANGE`,
+//! `OP_ATTR_VALUE_ENTITIES_REV`, `OP_ATTR_VALUE_ENTITIES_FROM`, and
+//! `OP_EMIT_BEFORE_COMMIT` host ops) and preserves exact byte-for-byte
 //! parity with hosted `faculties::archive::mcp::Archive`:
 //! - `ARCHIVE`-only read scoping with tolerant partial-cover notes,
 //! - O(log N) prefix resolution via `HostFacts::domain_in_range` (`GenId::encode` bounds)
@@ -24,7 +24,7 @@
 //! - safety-classifier withholding (`guard`, `classifier_stop`,
 //!   `classifier_stopped`, `reader_provider`, and `force`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use anybytes::{Bytes, View};
@@ -36,12 +36,12 @@ use triblespace::core::metadata;
 use triblespace::core::query::sortedsliceconstraint::SortedSlice;
 use triblespace::core::query::{temp, TriblePattern};
 use triblespace::core::repo::BlobStoreGet;
-use triblespace::macros::{exists, find, pattern};
+use triblespace::macros::{entity, exists, find, id_hex, pattern};
 use triblespace::prelude::{
     and,
     blobencodings::{RawBytes, UTF8String},
     inlineencodings::{GenId, Handle, NsTAIInterval, U256BE},
-    ContainsConstraint, Fragment, Inline, IntoBlob,
+    attributes, ContainsConstraint, Fragment, Inline, IntoBlob, TryFromInline,
 };
 
 #[allow(dead_code, unused_imports)]
@@ -78,6 +78,30 @@ mod schemas {
 mod v3;
 
 use archive_schema::DEFAULT_SCOPE_ID as ARCHIVE_SCOPE_ID;
+
+mod comb_schema {
+    use super::*;
+
+    pub const DEFAULT_COMB_SCOPE_ID: Id = id_hex!("6CB9F473105A56504531486F14382F78");
+    #[allow(non_upper_case_globals)]
+    pub const kind_comb_cursor: Id = id_hex!("9CB7D5FDC1255FCB3ADC73A5BDEE7337");
+
+    attributes! {
+        "E095C3752346D4FC73841BC8A975368F" as pub cursor_stream: Handle<UTF8String>;
+        "E5BB54261818A75DB8DA622450EAC97E" as pub cursor_persona: Handle<UTF8String>;
+        "79F4E916807654A5A8DDFAE5F402D21D" unsafe as pub cursor_position: NsTAIInterval;
+        "AEF10362CC939FA43CBED29D84CCAC13" as pub cursor_grain: Handle<UTF8String>;
+        "C87DAFECBAA04E7B217C17877EA74839" as pub cursor_anchor: GenId;
+    }
+}
+
+use comb_schema::{
+    cursor_anchor, cursor_grain, cursor_persona, cursor_position, cursor_stream, kind_comb_cursor,
+    DEFAULT_COMB_SCOPE_ID as COMB_SCOPE_ID,
+};
+
+const REPLAY_STREAM: &str = "archive-replay";
+const DEFAULT_REPLAY_LIMIT: usize = 20;
 
 type TextHandle = Inline<Handle<UTF8String>>;
 type RawHandle = Inline<Handle<RawBytes>>;
@@ -144,6 +168,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_archive_list" => archive_list,
     "erlkonig_archive_show" => archive_show,
     "erlkonig_archive_thread" => archive_thread,
+    "erlkonig_archive_replay" => archive_replay,
 }
 
 // ---------------------------------------------------------------------------
@@ -2635,4 +2660,656 @@ fn archive_thread(host: &Host) -> Result<String, String> {
         out.push_str(&render_block(&facts, &texts, block, true, reading)?);
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Archive replay (causal-temporal timeline + Comb cursor + emit-before-commit)
+// ---------------------------------------------------------------------------
+
+fn i128_to_ordered_be(v: i128) -> [u8; 16] {
+    ((v as u128) ^ SIGN_BIT).to_be_bytes()
+}
+
+fn tai_point(tai_ns: i128) -> IntervalValue {
+    let be = i128_to_ordered_be(tai_ns);
+    let mut raw = [0u8; 32];
+    raw[0..16].copy_from_slice(&be);
+    raw[16..32].copy_from_slice(&be);
+    Inline::new(raw)
+}
+
+fn interval_floor(lower: i128) -> RawInline {
+    let mut raw = [0u8; 32];
+    raw[0..16].copy_from_slice(&i128_to_ordered_be(lower));
+    raw
+}
+
+fn validate_persona(persona: &str) -> Result<(), String> {
+    if persona.is_empty() || persona.trim() != persona {
+        return Err("persona must be non-empty and have no surrounding whitespace".to_owned());
+    }
+    if persona.as_bytes().contains(&0) {
+        return Err("persona contains a NUL byte".to_owned());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CursorState {
+    position: Option<IntervalValue>,
+    anchor: Option<Id>,
+    grain: Option<TextHandle>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CursorRow {
+    id: Id,
+    state: CursorState,
+    predecessors: BTreeSet<Id>,
+}
+
+enum CursorResolution {
+    Unique(CursorRow),
+    Agreed(Vec<CursorRow>),
+    Forked(Vec<CursorRow>),
+}
+
+impl CursorResolution {
+    fn head_ids(&self) -> Vec<Id> {
+        match self {
+            Self::Unique(row) => vec![row.id],
+            Self::Agreed(rows) | Self::Forked(rows) => rows.iter().map(|row| row.id).collect(),
+        }
+    }
+
+    fn settled_state(&self, stream: &str, persona: &str) -> Result<CursorState, String> {
+        match self {
+            Self::Unique(row) => Ok(row.state.clone()),
+            Self::Agreed(rows) => Ok(rows[0].state.clone()),
+            Self::Forked(rows) => {
+                let ids: Vec<String> = rows.iter().map(|r| format!("{:x}", r.id)).collect();
+                Err(format!(
+                    "Comb cursor track ({stream}, {persona}) is forked across heads [{}]",
+                    ids.join(", ")
+                ))
+            }
+        }
+    }
+}
+
+fn resolve_cursor<P: TriblePattern>(
+    facts: &P,
+    stream: &str,
+    persona: &str,
+) -> Result<Option<CursorResolution>, String> {
+    let members: BTreeSet<Id> = find!(
+        id: Id,
+        pattern!(facts, [{
+            ?id @ metadata::tag: &kind_comb_cursor,
+            cursor_stream: stream,
+            cursor_persona: persona,
+        }])
+    )
+    .collect();
+    if members.is_empty() {
+        return Ok(None);
+    }
+
+    let mut rows = Vec::new();
+    for id in members {
+        let has_position = exists!(pattern!(facts, [{ id @ cursor_position: _?position }]));
+        let positions: BTreeSet<IntervalValue> = find!(
+            value: IntervalValue,
+            pattern!(facts, [{ id @ cursor_position: ?value }])
+        )
+        .filter(|value| {
+            value
+                .try_from_inline()
+                .is_ok_and(|(lower, upper): (i128, i128)| lower == upper)
+        })
+        .collect();
+        let has_anchor = exists!(pattern!(facts, [{ id @ cursor_anchor: _?anchor }]));
+        let anchors: BTreeSet<Id> =
+            find!(value: Id, pattern!(facts, [{ id @ cursor_anchor: ?value }])).collect();
+        let has_grain = exists!(pattern!(facts, [{ id @ cursor_grain: _?grain }]));
+        let grains: BTreeSet<TextHandle> =
+            find!(value: TextHandle, pattern!(facts, [{ id @ cursor_grain: ?value }])).collect();
+        let predecessors: BTreeSet<Id> = find!(
+            value: Id,
+            pattern!(facts, [{ id @ metadata::supersedes: ?value }])
+        )
+        .collect();
+
+        if positions.is_empty() {
+            if !has_position && !has_anchor && !has_grain {
+                rows.push(CursorRow {
+                    id,
+                    state: CursorState {
+                        position: None,
+                        anchor: None,
+                        grain: None,
+                    },
+                    predecessors,
+                });
+            }
+            continue;
+        }
+        if (has_anchor && anchors.is_empty()) || (has_grain && grains.is_empty()) {
+            continue;
+        }
+        let anchors: Vec<Option<Id>> = if anchors.is_empty() {
+            vec![None]
+        } else {
+            anchors.into_iter().map(Some).collect()
+        };
+        let grains: Vec<Option<TextHandle>> = if grains.is_empty() {
+            vec![None]
+        } else {
+            grains.into_iter().map(Some).collect()
+        };
+        for position in positions {
+            for anchor in &anchors {
+                for grain in &grains {
+                    rows.push(CursorRow {
+                        id,
+                        state: CursorState {
+                            position: Some(position),
+                            anchor: *anchor,
+                            grain: *grain,
+                        },
+                        predecessors: predecessors.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let typed_members: BTreeSet<Id> = rows.iter().map(|row| row.id).collect();
+    let replaced: BTreeSet<Id> = rows
+        .iter()
+        .flat_map(|row| row.predecessors.iter().copied())
+        .filter(|predecessor| typed_members.contains(predecessor))
+        .collect();
+    let mut heads: Vec<_> = rows
+        .into_iter()
+        .filter(|row| !replaced.contains(&row.id))
+        .collect();
+    heads.sort_by(|left, right| {
+        left.id
+            .cmp(&right.id)
+            .then_with(|| {
+                left.state
+                    .position
+                    .map(|value| value.raw)
+                    .cmp(&right.state.position.map(|value| value.raw))
+            })
+            .then_with(|| left.state.anchor.cmp(&right.state.anchor))
+            .then_with(|| {
+                left.state
+                    .grain
+                    .map(|value| value.raw)
+                    .cmp(&right.state.grain.map(|value| value.raw))
+            })
+    });
+    match heads.as_slice() {
+        [] => Err(format!(
+            "Comb cursor track ({stream}, {persona}) has no typed live head"
+        )),
+        [row] => Ok(Some(CursorResolution::Unique(row.clone()))),
+        rows if rows.iter().all(|row| row.state == rows[0].state) => {
+            Ok(Some(CursorResolution::Agreed(heads)))
+        }
+        _ => Ok(Some(CursorResolution::Forked(heads))),
+    }
+}
+
+enum ArchiveTimelineCursor {
+    AfterTime(i128),
+    AfterBlock(Id),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ArchiveTimelineBlock {
+    position: i128,
+    block: Id,
+}
+
+type TimestampStream<'a> = std::iter::Peekable<Box<dyn Iterator<Item = (RawInline, Id)> + 'a>>;
+
+fn empty_timestamps<'a>() -> TimestampStream<'a> {
+    let empty: Box<dyn Iterator<Item = (RawInline, Id)> + 'a> = Box::new(std::iter::empty());
+    empty.peekable()
+}
+
+struct ArchiveTimeline<'a> {
+    facts: &'a HostFacts<'a>,
+    canonical: TimestampStream<'a>,
+    receipts: TimestampStream<'a>,
+    timestamps: BTreeMap<Id, Option<i128>>,
+    predecessors: BTreeMap<Id, BTreeSet<Id>>,
+    positions: BTreeMap<Id, Option<i128>>,
+    blocks: BTreeMap<Id, bool>,
+    pending: VecDeque<ArchiveTimelineBlock>,
+    done: bool,
+}
+
+impl<'a> ArchiveTimeline<'a> {
+    fn open(facts: &'a HostFacts<'a>, cursor: ArchiveTimelineCursor) -> Result<Self, String> {
+        let mut timeline = Self {
+            facts,
+            canonical: empty_timestamps(),
+            receipts: empty_timestamps(),
+            timestamps: BTreeMap::new(),
+            predecessors: BTreeMap::new(),
+            positions: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+            pending: VecDeque::new(),
+            done: false,
+        };
+        let (floor, anchor) = match cursor {
+            ArchiveTimelineCursor::AfterTime(position) => match position.checked_add(1) {
+                Some(floor) => (floor, None),
+                None => {
+                    timeline.done = true;
+                    return Ok(timeline);
+                }
+            },
+            ArchiveTimelineCursor::AfterBlock(anchor) => {
+                let absent = || {
+                    format!("Archive timeline cursor block {anchor:X} is absent or has no timestamp")
+                };
+                if !timeline.is_block(anchor) || timeline.timestamp(anchor).is_none() {
+                    return Err(absent());
+                }
+                let position = timeline.position(anchor)?.ok_or_else(absent)?;
+                (position, Some((anchor, position)))
+            }
+        };
+        let from = interval_floor(floor);
+        let canonical: Box<dyn Iterator<Item = (RawInline, Id)> + 'a> = Box::new(
+            facts.iter_attribute_value_entities_from(archive_schema::block::timestamp.id(), from),
+        );
+        let receipts: Box<dyn Iterator<Item = (RawInline, Id)> + 'a> = Box::new(
+            facts.iter_attribute_value_entities_from(
+                archive_schema::source_projection::source_timestamp.id(),
+                from,
+            ),
+        );
+        timeline.canonical = canonical.peekable();
+        timeline.receipts = receipts.peekable();
+        if let Some((anchor, position)) = anchor {
+            let class = timeline.next_class()?;
+            let index = class
+                .iter()
+                .position(|item| item.block == anchor)
+                .filter(|_| class.first().map(|item| item.position) == Some(position))
+                .ok_or_else(|| {
+                    format!("Archive timeline cursor block {anchor:X} is absent or has no timestamp")
+                })?;
+            timeline.pending.extend(class.into_iter().skip(index + 1));
+        }
+        Ok(timeline)
+    }
+
+    fn is_block(&mut self, block: Id) -> bool {
+        let facts = self.facts;
+        *self.blocks.entry(block).or_insert_with(|| {
+            exists!(pattern!(facts, [{ block @ metadata::tag: &archive_schema::block::KIND }]))
+        })
+    }
+
+    fn timestamp(&mut self, block: Id) -> Option<i128> {
+        let facts = self.facts;
+        *self.timestamps.entry(block).or_insert_with(|| {
+            find!(
+                timestamp: IntervalValue,
+                pattern!(facts, [{ block @ archive_schema::block::timestamp: ?timestamp }])
+            )
+            .filter_map(decode_interval)
+            .map(|(lower, _)| lower)
+            .min()
+            .or_else(|| {
+                find!(
+                    timestamp: IntervalValue,
+                    pattern!(facts, [{
+                        _?projection @ archive_schema::source_projection::projects_to: block,
+                        archive_schema::source_projection::source_timestamp: ?timestamp
+                    }])
+                )
+                .filter_map(decode_interval)
+                .map(|(lower, _)| lower)
+                .min()
+            })
+        })
+    }
+
+    fn predecessors(&mut self, block: Id) -> BTreeSet<Id> {
+        if let Some(predecessors) = self.predecessors.get(&block) {
+            return predecessors.clone();
+        }
+        let facts = self.facts;
+        let named: BTreeSet<Id> = find!(
+            predecessor: Id,
+            pattern!(facts, [{ block @ archive_schema::block::previous: ?predecessor }])
+        )
+        .collect();
+        let predecessors: BTreeSet<Id> = named
+            .into_iter()
+            .filter(|predecessor| self.is_block(*predecessor))
+            .collect();
+        self.predecessors.insert(block, predecessors.clone());
+        predecessors
+    }
+
+    fn successors(&mut self, block: Id) -> BTreeSet<Id> {
+        let facts = self.facts;
+        let successors: BTreeSet<Id> = find!(
+            successor: Id,
+            pattern!(facts, [{ ?successor @ archive_schema::block::previous: block }])
+        )
+        .collect();
+        successors
+            .into_iter()
+            .filter(|successor| self.is_block(*successor))
+            .collect()
+    }
+
+    fn position(&mut self, block: Id) -> Result<Option<i128>, String> {
+        if let Some(position) = self.positions.get(&block) {
+            return Ok(*position);
+        }
+        let mut open = BTreeSet::new();
+        let mut stack = vec![(block, false)];
+        while let Some((node, expanded)) = stack.pop() {
+            if self.positions.contains_key(&node) {
+                continue;
+            }
+            let predecessors = self.predecessors(node);
+            if !expanded {
+                if !open.insert(node) {
+                    return Err("Archive timeline has a cyclic predecessor graph".to_owned());
+                }
+                stack.push((node, true));
+                for predecessor in predecessors {
+                    if self.positions.contains_key(&predecessor) {
+                        continue;
+                    }
+                    if open.contains(&predecessor) {
+                        return Err("Archive timeline has a cyclic predecessor graph".to_owned());
+                    }
+                    stack.push((predecessor, false));
+                }
+                continue;
+            }
+            let inherited = predecessors
+                .iter()
+                .map(|predecessor| self.positions[predecessor])
+                .max()
+                .flatten();
+            let position = match self.timestamp(node) {
+                Some(timestamp) => Some(inherited.map_or(timestamp, |value| value.max(timestamp))),
+                None => inherited,
+            };
+            open.remove(&node);
+            self.positions.insert(node, position);
+        }
+        Ok(self.positions[&block])
+    }
+
+    fn next_value(&mut self) -> Option<(i128, BTreeSet<Id>)> {
+        loop {
+            let raw_min = [self.canonical.peek(), self.receipts.peek()]
+                .into_iter()
+                .flatten()
+                .map(|(value, _)| *value)
+                .min()?;
+            let Some(lower) = interval_lower(&raw_min) else {
+                for stream in [&mut self.canonical, &mut self.receipts] {
+                    if stream.peek().is_some_and(|(value, _)| *value == raw_min) {
+                        stream.next();
+                    }
+                }
+                continue;
+            };
+            let mut blocks = BTreeSet::new();
+            while let Some((_, block)) = self
+                .canonical
+                .next_if(|(value, _)| interval_lower(value) == Some(lower))
+            {
+                blocks.insert(block);
+            }
+            let facts = self.facts;
+            while let Some((_, projection)) = self
+                .receipts
+                .next_if(|(value, _)| interval_lower(value) == Some(lower))
+            {
+                blocks.extend(find!(
+                    block: Id,
+                    pattern!(facts, [{
+                        projection @ archive_schema::source_projection::projects_to: ?block
+                    }])
+                ));
+            }
+            return Some((lower, blocks));
+        }
+    }
+
+    fn next_class(&mut self) -> Result<Vec<ArchiveTimelineBlock>, String> {
+        let (position, seeds) = loop {
+            let Some((value, candidates)) = self.next_value() else {
+                return Ok(Vec::new());
+            };
+            let mut seeds = BTreeSet::new();
+            for block in candidates {
+                if self.is_block(block)
+                    && self.timestamp(block) == Some(value)
+                    && self.position(block)? == Some(value)
+                {
+                    seeds.insert(block);
+                }
+            }
+            if !seeds.is_empty() {
+                break (value, seeds);
+            }
+        };
+        let mut members = seeds.clone();
+        let mut frontier: Vec<Id> = seeds.into_iter().collect();
+        while let Some(block) = frontier.pop() {
+            for successor in self.successors(block) {
+                if !members.contains(&successor) && self.position(successor)? == Some(position) {
+                    members.insert(successor);
+                    frontier.push(successor);
+                }
+            }
+        }
+        let mut remaining = BTreeMap::new();
+        let mut successors = BTreeMap::<Id, Vec<Id>>::new();
+        for block in &members {
+            let inside: Vec<Id> = self
+                .predecessors(*block)
+                .into_iter()
+                .filter(|predecessor| members.contains(predecessor))
+                .collect();
+            for predecessor in &inside {
+                successors.entry(*predecessor).or_default().push(*block);
+            }
+            remaining.insert(*block, inside.len());
+        }
+        let mut ready_untimed = BTreeSet::new();
+        let mut ready_timed = BTreeSet::new();
+        for (block, count) in &remaining {
+            if *count == 0 {
+                if self.timestamp(*block).is_some() {
+                    ready_timed.insert(*block);
+                } else {
+                    ready_untimed.insert(*block);
+                }
+            }
+        }
+        let mut class = Vec::new();
+        let mut visited = 0usize;
+        while visited < members.len() {
+            let block = if let Some(block) = ready_untimed.pop_first() {
+                block
+            } else if let Some(block) = ready_timed.pop_first() {
+                class.push(ArchiveTimelineBlock { position, block });
+                block
+            } else {
+                return Err("Archive timeline has a cyclic predecessor graph".to_owned());
+            };
+            visited += 1;
+            for successor in successors.get(&block).into_iter().flatten() {
+                let count = remaining
+                    .get_mut(successor)
+                    .expect("every successor belongs to the class");
+                *count -= 1;
+                if *count == 0 {
+                    if self.timestamp(*successor).is_some() {
+                        ready_timed.insert(*successor);
+                    } else {
+                        ready_untimed.insert(*successor);
+                    }
+                }
+            }
+        }
+        Ok(class)
+    }
+
+    fn next_block(&mut self) -> Option<Result<ArchiveTimelineBlock, String>> {
+        if self.done {
+            return None;
+        }
+        while self.pending.is_empty() {
+            match self.next_class() {
+                Ok(class) if class.is_empty() => {
+                    self.done = true;
+                    return None;
+                }
+                Ok(class) => self.pending.extend(class),
+                Err(error) => {
+                    self.done = true;
+                    return Some(Err(error));
+                }
+            }
+        }
+        self.pending.pop_front().map(Ok)
+    }
+}
+
+fn archive_replay(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["persona", "limit", "with_tools", "force", "reader_provider"])?;
+    let persona = required_string(host, "persona")?;
+    validate_persona(&persona)?;
+    let limit = match host.integer("limit")? {
+        None => DEFAULT_REPLAY_LIMIT,
+        Some(v) if v <= 0 => return Err("replay limit must be at least 1".to_owned()),
+        Some(v) => usize::try_from(v).map_err(|_| "invalid replay limit".to_owned())?,
+    };
+    let with_tools = host.flag("with_tools")?.unwrap_or(false);
+    let force = host.flag("force")?.unwrap_or(false);
+    let reader_provider = host.string("reader_provider")?;
+    let reading = Reading {
+        force,
+        provider: reader_provider.as_deref(),
+    };
+
+    host.require_complete(COMB_SCOPE_ID)?;
+    host.require_complete(ARCHIVE_SCOPE_ID)?;
+    let comb_facts = host.facts(COMB_SCOPE_ID);
+    let archive_facts = host.facts(ARCHIVE_SCOPE_ID);
+    let texts = host.texts();
+
+    let resolution = resolve_cursor(&comb_facts, REPLAY_STREAM, &persona)?.ok_or_else(|| {
+        format!("no active replay for persona {persona}: use `archive replay start <from>`")
+    })?;
+    let state = resolution.settled_state(REPLAY_STREAM, &persona)?;
+    let position = state.position.ok_or_else(|| {
+        format!("no active replay for persona {persona}: use `archive replay start <from>`")
+    })?;
+    let (lower, upper): (i128, i128) = position
+        .try_from_inline()
+        .map_err(|error| format!("decode archive replay cursor: {error:?}"))?;
+    if lower != upper {
+        return Err("archive replay cursor is not a point interval".to_owned());
+    }
+    let cursor = state.anchor.map_or(
+        ArchiveTimelineCursor::AfterTime(lower),
+        ArchiveTimelineCursor::AfterBlock,
+    );
+
+    let mut timeline = ArchiveTimeline::open(&archive_facts, cursor)?;
+    let mut selected = Vec::new();
+    let mut more = false;
+    while let Some(item) = timeline.next_block() {
+        let item = item?;
+        if !with_tools
+            && !exists!(pattern!(&archive_facts, [
+                { item.block @ archive_schema::block::holds: _?fact },
+                { _?fact @ archive_schema::content_fact::modality:
+                    &archive_schema::content_fact::modality::TEXT },
+            ]))
+        {
+            continue;
+        }
+        if selected.len() == limit {
+            more = true;
+            break;
+        }
+        selected.push(item);
+    }
+
+    if selected.is_empty() {
+        return Ok("replay complete: nothing after the cursor. The past is read.
+".to_owned());
+    }
+
+    let mut batch_text = String::new();
+    for item in &selected {
+        batch_text.push_str(&render_block(
+            &archive_facts,
+            &texts,
+            item.block,
+            with_tools,
+            reading,
+        )?);
+        batch_text.push_str("---
+");
+    }
+    host.emit_before_commit(&batch_text)?;
+
+    let last = selected.last().expect("selected is nonempty");
+    let new_pos = tai_point(last.position);
+    let new_state = CursorState {
+        position: Some(new_pos),
+        anchor: Some(last.block),
+        grain: None,
+    };
+    let should_stage = match &resolution {
+        CursorResolution::Unique(row) if row.state == new_state => false,
+        _ => true,
+    };
+    if !should_stage {
+        return Err("replay emitted blocks without advancing its cursor".to_owned());
+    }
+    let predecessors: BTreeSet<Id> = resolution.head_ids().into_iter().collect();
+    let fragment = entity! {
+        metadata::tag: &kind_comb_cursor,
+        cursor_stream: REPLAY_STREAM,
+        cursor_persona: persona.as_str(),
+        cursor_position: new_pos,
+        cursor_anchor: last.block,
+        metadata::supersedes*: predecessors.iter(),
+    };
+    host.stage_fragment(COMB_SCOPE_ID, &fragment)?;
+
+    Ok(format!(
+        "batch: {} block(s); cursor -> {}; {}
+",
+        selected.len(),
+        format_tai_epoch(last.position),
+        if more { "more remain" } else { "nothing remains" },
+    ))
 }

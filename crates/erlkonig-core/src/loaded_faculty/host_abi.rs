@@ -73,6 +73,7 @@ pub const OP_DOMAIN_IN_RANGE: u32 = 23;
 pub const OP_ATTR_VALUE_ENTITIES_REV: u32 = 24;
 pub const OP_ARG_LEN_PATH: u32 = 25;
 pub const OP_EMIT_BEFORE_COMMIT: u32 = 26;
+pub const OP_ATTR_VALUE_ENTITIES_FROM: u32 = 27;
 
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
@@ -1081,6 +1082,72 @@ pub(super) fn invoke_host_bytes(
                     pre_commit_outputs.push(text.to_owned());
                 }
                 Ok(Vec::new())
+            }
+            OP_ATTR_VALUE_ENTITIES_FROM => {
+                if req.len() != 69 && req.len() != 117 {
+                    return Err(
+                        "OP_ATTR_VALUE_ENTITIES_FROM requires 69 bytes (unbounded) or 117 bytes (with cursor)"
+                            .into(),
+                    );
+                }
+                let role = read_id16(req, 0)?;
+                let attribute = read_id16(req, 16)?;
+                let mut from = [0u8; 32];
+                from.copy_from_slice(&req[32..64]);
+                let limit = (u32::from_le_bytes(req[64..68].try_into().unwrap()) as usize)
+                    .min(16_384);
+                let after = match req[68] {
+                    0 => {
+                        if req.len() != 69 {
+                            return Err("OP_ATTR_VALUE_ENTITIES_FROM has_after=0 requires 69 bytes".into());
+                        }
+                        None
+                    }
+                    1 => {
+                        if req.len() != 117 {
+                            return Err("OP_ATTR_VALUE_ENTITIES_FROM has_after=1 requires 117 bytes".into());
+                        }
+                        let mut val = [0u8; 32];
+                        val.copy_from_slice(&req[69..101]);
+                        let ent = read_id16(req, 101)?;
+                        Some((val, ent))
+                    }
+                    other => {
+                        return Err(format!(
+                            "OP_ATTR_VALUE_ENTITIES_FROM invalid has_after byte {other}"
+                        ));
+                    }
+                };
+                let view = frozen
+                    .roles
+                    .get(&role)
+                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
+                queried_roles.insert(role);
+                let mut rows: Vec<([u8; 32], Id)> = Vec::new();
+                if limit > 0 {
+                    for (raw_val, ent) in view
+                        .facts
+                        .iter_attribute_value_entities_from(&attribute, &from)
+                    {
+                        if let Some((av, ae)) = after
+                            && (raw_val, ent) <= (av, ae)
+                        {
+                            continue;
+                        }
+                        projected_blobs.insert(raw_val);
+                        rows.push((raw_val, ent));
+                        if rows.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                let mut resp = Vec::with_capacity(4 + rows.len() * 48);
+                resp.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+                for (raw_val, ent) in rows {
+                    resp.extend_from_slice(&raw_val);
+                    resp.extend_from_slice(&ent[..]);
+                }
+                Ok(resp)
             }
             other => Err(format!("unknown ABI v2 host op {other}")),
         });

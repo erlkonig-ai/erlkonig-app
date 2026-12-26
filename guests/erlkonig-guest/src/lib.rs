@@ -73,6 +73,7 @@ const OP_DOMAIN_IN_RANGE: u32 = 23;
 const OP_ATTR_VALUE_ENTITIES_REV: u32 = 24;
 const OP_ARG_LEN_PATH: u32 = 25;
 const OP_EMIT_BEFORE_COMMIT: u32 = 26;
+const OP_ATTR_VALUE_ENTITIES_FROM: u32 = 27;
 
 /// One call's host. Valid until the guest entry point that received it returns.
 pub struct Host {
@@ -703,6 +704,105 @@ impl<'h> HostFacts<'h> {
             page_size: 64,
             done: false,
         }
+    }
+
+    /// Iterate one fixed attribute in ascending `(value, entity)` order starting
+    /// at the first value `>= from`, backed by `OP_ATTR_VALUE_ENTITIES_FROM`
+    /// in keyset-paginated chunks so forward timeline reads seek in O(log n)
+    /// per shard and stay O(limit).
+    pub fn iter_attribute_value_entities_from(
+        &self,
+        attribute: Id,
+        from: RawInline,
+    ) -> HostFwdAttrValueEntities<'h> {
+        HostFwdAttrValueEntities {
+            host: self.host,
+            role: self.role,
+            attribute,
+            from,
+            buffer: Vec::new(),
+            pos: 0,
+            last: None,
+            page_size: 64,
+            done: false,
+        }
+    }
+}
+
+/// Lazy ascending `(value, entity)` iterator from `from` over one attribute of
+/// a role's `FactArchive`, fetched in geometrically growing keyset pages.
+pub struct HostFwdAttrValueEntities<'h> {
+    host: &'h Host,
+    role: Id,
+    attribute: Id,
+    from: RawInline,
+    buffer: Vec<(RawInline, Id)>,
+    pos: usize,
+    last: Option<(RawInline, Id)>,
+    page_size: u32,
+    done: bool,
+}
+
+impl<'h> HostFwdAttrValueEntities<'h> {
+    fn refill(&mut self) {
+        if self.done {
+            return;
+        }
+        let seek_from = self.last.map_or(self.from, |(val, _)| val);
+        let mut request = Vec::with_capacity(if self.last.is_some() { 117 } else { 69 });
+        request.extend_from_slice(&self.role[..]);
+        request.extend_from_slice(&self.attribute[..]);
+        request.extend_from_slice(&seek_from);
+        request.extend_from_slice(&self.page_size.to_le_bytes());
+        match self.last {
+            None => request.push(0),
+            Some((val, ent)) => {
+                request.push(1);
+                request.extend_from_slice(&val);
+                request.extend_from_slice(&ent[..]);
+            }
+        }
+        let rows = self
+            .host
+            .ask(OP_ATTR_VALUE_ENTITIES_FROM, &request, |reader| {
+                let count = reader.u32()? as usize;
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let val = reader.value()?;
+                    let ent = reader.id()?;
+                    out.push((val, ent));
+                }
+                Some(out)
+            })
+            .unwrap_or_default();
+        if rows.len() < self.page_size as usize {
+            self.done = true;
+        }
+        if let Some(&tail) = rows.last() {
+            self.last = Some(tail);
+        }
+        self.buffer = rows;
+        self.pos = 0;
+        self.page_size = self.page_size.saturating_mul(2).min(1024);
+    }
+}
+
+impl Iterator for HostFwdAttrValueEntities<'_> {
+    type Item = (RawInline, Id);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.buffer.len() {
+            if self.done {
+                return None;
+            }
+            self.refill();
+            if self.pos >= self.buffer.len() {
+                return None;
+            }
+        }
+        let item = self.buffer[self.pos];
+        self.pos += 1;
+        Some(item)
     }
 }
 

@@ -37,6 +37,7 @@ use faculties::schemas::archive_v3 as v3;
 use faculties::schemas::blockdag::{
     self as archive_schema, DEFAULT_SCOPE_ID as ARCHIVE,
 };
+use faculties::schemas::memory::DEFAULT_COMB_SCOPE_ID as COMB;
 use faculties::storage::Storage;
 use serde_json::{json, Value};
 use triblespace::core::capability::CapabilityResource;
@@ -59,7 +60,8 @@ use crate::rust_faculty::{
 const SYM_LIST: &str = "erlkonig_archive_list";
 const SYM_SHOW: &str = "erlkonig_archive_show";
 const SYM_THREAD: &str = "erlkonig_archive_thread";
-const ALL_SYMBOLS: [&str; 3] = [SYM_LIST, SYM_SHOW, SYM_THREAD];
+const SYM_REPLAY: &str = "erlkonig_archive_replay";
+const ALL_SYMBOLS: [&str; 4] = [SYM_LIST, SYM_SHOW, SYM_THREAD, SYM_REPLAY];
 
 const CLASSIFIER_STOP_TEXT: &str = "Your response above was stopped by a safety classifier \u{2014} this is not a tool or API error. The rest of it was withheld, and tool calls in it that had not finished did not run. Do not produce that content again, even reworded.";
 
@@ -125,6 +127,7 @@ struct ArchiveFixture {
     _dir: tempfile::TempDir,
     storage: Storage,
     archive_source: Collection<SimpleArchive>,
+    comb_source: Collection<SimpleArchive>,
     hosted: hosted_mcp::Archive,
     workspace_id: Id,
     guest: Arc<LoadedFaculty>,
@@ -138,18 +141,24 @@ impl ArchiveFixture {
         crate::init::prepare(&layout.bootstrap()).unwrap();
         let pile_path = layout.default_pile();
         let storage = Storage::shared_local(pile_path, Some(layout.default_key()));
-        let archive_source = storage
+        let (archive_source, comb_source) = storage
             .with_store(|store, signer, _| {
                 let policy = private_policy(signer.verifying_key());
                 let archive_source: Collection<SimpleArchive> = store
-                    .collection("archive", policy)
+                    .collection("archive", policy.clone())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                let comb_source: Collection<SimpleArchive> = store
+                    .collection("memory-comb", policy)
                     .map_err(|e| anyhow!("{e:?}"))?;
                 store.flush().map_err(|e| anyhow!("{e:?}"))?;
-                Ok(archive_source)
+                Ok((archive_source, comb_source))
             })
             .unwrap();
 
-        let scoped = storage.with_collections(BTreeMap::from([(ARCHIVE, archive_source.into())]));
+        let scoped = storage.with_collections(BTreeMap::from([
+            (ARCHIVE, archive_source.into()),
+            (COMB, comb_source.into()),
+        ]));
         let hosted = hosted_mcp::Archive::with_storage(scoped.clone());
         let inputs = CapabilityResource::new([0xD4; 32]);
         let guest = LoadedFaculty::load_verified_bytes(
@@ -163,6 +172,7 @@ impl ArchiveFixture {
             _dir: dir,
             storage: scoped,
             archive_source,
+            comb_source,
             hosted,
             workspace_id: genid().id,
             guest,
@@ -1079,5 +1089,205 @@ fn archive_list_matches_hosted_across_pagination_ties_withholding_and_library() 
     for bad in [json!({"limit": -1}), json!({"bogus": true})] {
         fx.assert_parity("archive_list", SYM_LIST, &bad);
         assert!(fx.call_guest(SYM_LIST, &bad).is_err(), "expected err for {bad}");
+    }
+}
+
+
+#[test]
+fn archive_replay_matches_hosted_across_batches_ties_withholding_and_out_rejection() {
+    let fx_hosted = ArchiveFixture::new();
+    let fx_guest = ArchiveFixture::new();
+
+    // Seed identical multi-block timeline (including equal-timestamp split,
+    // non-TEXT tool-call-only block filtered when with_tools=false, and a
+    // classifier-stopped block) into both isolated fixtures so cursor advances
+    // can be compared step by step byte-for-byte.
+    let base_epoch =
+        hifitime::Epoch::maybe_from_gregorian_utc(2026, 12, 20, 12, 0, 0, 0).unwrap();
+    let t1 = (base_epoch + hifitime::Duration::from_seconds(10.0), base_epoch + hifitime::Duration::from_seconds(10.0))
+        .try_to_inline()
+        .unwrap();
+    let t2 = (base_epoch + hifitime::Duration::from_seconds(20.0), base_epoch + hifitime::Duration::from_seconds(20.0))
+        .try_to_inline()
+        .unwrap();
+    let t3 = (base_epoch + hifitime::Duration::from_seconds(30.0), base_epoch + hifitime::Duration::from_seconds(30.0))
+        .try_to_inline()
+        .unwrap();
+    let t4 = (base_epoch + hifitime::Duration::from_seconds(31.0), base_epoch + hifitime::Duration::from_seconds(31.0))
+        .try_to_inline()
+        .unwrap();
+
+    let mut seed = Fragment::empty();
+    let f1 = genid();
+    let b1 = genid();
+    seed += entity! { &f1 @
+        archive_schema::content_fact::modality: archive_schema::content_fact::modality::TEXT,
+        archive_schema::content_fact::direction: archive_schema::content_fact::direction::IN,
+        archive_schema::content_fact::payload: "first replay message",
+    };
+    seed += entity! { &b1 @
+        metadata::tag: &archive_schema::block::KIND,
+        archive_schema::block::timestamp: t1,
+        archive_schema::block::holds: &f1,
+    };
+
+    // Equal-timestamp sibling b2 at t1 (follows b1 causally) -> split across limit=1 batches!
+    let f2 = genid();
+    let b2 = genid();
+    seed += entity! { &f2 @
+        archive_schema::content_fact::modality: archive_schema::content_fact::modality::TEXT,
+        archive_schema::content_fact::direction: archive_schema::content_fact::direction::OUT,
+        archive_schema::content_fact::payload: "second equal-timestamp message",
+    };
+    seed += entity! { &b2 @
+        metadata::tag: &archive_schema::block::KIND,
+        archive_schema::block::previous: &b1,
+        archive_schema::block::timestamp: t1,
+        archive_schema::block::holds: &f2,
+    };
+
+    // Non-TEXT tool-call-only block at t2 (skipped when with_tools=false, included when true).
+    let f_tool = genid();
+    let b_tool = genid();
+    seed += entity! { &f_tool @
+        archive_schema::content_fact::modality: archive_schema::content_fact::modality::TOOL_CALL,
+        archive_schema::content_fact::direction: archive_schema::content_fact::direction::OUT,
+        archive_schema::content_fact::payload: "{\"name\":\"ping\",\"arguments\":{}}",
+    };
+    seed += entity! { &b_tool @
+        metadata::tag: &archive_schema::block::KIND,
+        archive_schema::block::previous: &b2,
+        archive_schema::block::timestamp: t2,
+        archive_schema::block::holds: &f_tool,
+    };
+
+    // Classifier-stopped OUT block at t3 followed by stop IN block at t4.
+    let f_w = genid();
+    let b_w = genid();
+    seed += entity! { &f_w @
+        archive_schema::content_fact::modality: archive_schema::content_fact::modality::TEXT,
+        archive_schema::content_fact::direction: archive_schema::content_fact::direction::OUT,
+        archive_schema::content_fact::payload: "secret stopped replay line",
+    };
+    seed += entity! { &b_w @
+        metadata::tag: &archive_schema::block::KIND,
+        archive_schema::block::previous: &b_tool,
+        archive_schema::block::timestamp: t3,
+        archive_schema::block::holds: &f_w,
+    };
+    let f_s = genid();
+    let b_s = genid();
+    seed += entity! { &f_s @
+        archive_schema::content_fact::modality: archive_schema::content_fact::modality::TEXT,
+        archive_schema::content_fact::direction: archive_schema::content_fact::direction::IN,
+        archive_schema::content_fact::payload: CLASSIFIER_STOP_TEXT,
+    };
+    seed += entity! { &b_s @
+        metadata::tag: &archive_schema::block::KIND,
+        archive_schema::block::previous: &b_w,
+        archive_schema::block::timestamp: t4,
+        archive_schema::block::holds: &f_s,
+    };
+
+    fx_hosted.commit(seed.clone());
+    fx_guest.commit(seed);
+
+    let call_guest_replay = |fx: &ArchiveFixture, args: &Value| -> Result<Rendered> {
+        let host = ScopedWorkspaceHost {
+            workspace_id: fx.workspace_id,
+            allowed_roles: BTreeSet::from([ARCHIVE, COMB]),
+            allowed_write_roles: BTreeSet::from([COMB]),
+            scoped_storage: fx.storage.clone().with_collections(BTreeMap::from([
+                (ARCHIVE, fx.archive_source.into()),
+                (COMB, fx.comb_source.into()),
+            ])),
+        };
+        let mut rendered = Rendered {
+            text: String::new(),
+            notes: Vec::new(),
+        };
+        let mut emit = |part: Part| {
+            match part {
+                Part::Text { text } => rendered.text.push_str(&text),
+                Part::Note { text } => rendered.notes.push(text),
+                _ => {}
+            }
+            Ok(())
+        };
+        host_abi::invoke_host_bytes(
+            &fx.guest,
+            SYM_REPLAY,
+            &host,
+            args.as_object().unwrap(),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(rendered)
+    };
+
+    // 1. No active cursor yet -> both error.
+    let no_cur = json!({"persona": "sol", "limit": 1});
+    assert!(fx_hosted.call_hosted("archive_replay", &no_cur).is_err());
+    assert!(call_guest_replay(&fx_guest, &no_cur).is_err());
+
+    // Start replay cursor identically on both fixtures via hosted archive_replay_start.
+    let start_args = json!({"persona": "sol", "from": "2026-12-20T12:00:00"});
+    fx_hosted.call_hosted("archive_replay_start", &start_args).unwrap();
+    fx_guest.call_hosted("archive_replay_start", &start_args).unwrap();
+
+    // 2. Rejected Out on guest MUST fail BEFORE advancing cursor (retry then succeeds with b1!).
+    let host_reject = ScopedWorkspaceHost {
+        workspace_id: fx_guest.workspace_id,
+        allowed_roles: BTreeSet::from([ARCHIVE, COMB]),
+        allowed_write_roles: BTreeSet::from([COMB]),
+        scoped_storage: fx_guest.storage.clone().with_collections(BTreeMap::from([
+            (ARCHIVE, fx_guest.archive_source.into()),
+            (COMB, fx_guest.comb_source.into()),
+        ])),
+    };
+    let mut reject_emit = |_part: Part| -> Result<()> { Err(anyhow!("output budget exceeded")) };
+    let reject_res = host_abi::invoke_host_bytes(
+        &fx_guest.guest,
+        SYM_REPLAY,
+        &host_reject,
+        json!({"persona": "sol", "limit": 1}).as_object().unwrap(),
+        &mut Out::new(&mut reject_emit),
+    );
+    assert!(reject_res.is_err(), "rejected Out must fail archive_replay");
+
+    // 3. Step through equal-timestamp split (b1 then b2), skipping b_tool, hitting withheld b_w,
+    //    then b_s, then EOF — verifying byte-for-byte parity on every step!
+    for args in [
+        json!({"persona": "sol", "limit": 1}),
+        json!({"persona": "sol", "limit": 1}),
+        json!({"persona": "sol", "limit": 1, "reader_provider": "anthropic"}),
+        json!({"persona": "sol", "limit": 2}),
+        json!({"persona": "sol", "limit": 2}),
+    ] {
+        let h = fx_hosted.call_hosted("archive_replay", &args).unwrap();
+        let g = call_guest_replay(&fx_guest, &args).unwrap();
+        assert_eq!(g.text, h.text, "replay mismatch for args={args}");
+        assert_eq!(g.notes, h.notes, "replay notes mismatch for args={args}");
+    }
+
+    // 4. Separate persona with `with_tools: true` + `reader_provider: "google"` sees tool block and unwithheld line.
+    let start_t = json!({"persona": "sol-tools", "from": "2026-12-20T12:00:00"});
+    fx_hosted.call_hosted("archive_replay_start", &start_t).unwrap();
+    fx_guest.call_hosted("archive_replay_start", &start_t).unwrap();
+    let args_all = json!({"persona": "sol-tools", "limit": 10, "with_tools": true, "reader_provider": "google"});
+    let h = fx_hosted.call_hosted("archive_replay", &args_all).unwrap();
+    let g = call_guest_replay(&fx_guest, &args_all).unwrap();
+    assert_eq!(g.text, h.text);
+    assert!(g.text.contains("ping"));
+    assert!(g.text.contains("secret stopped replay line"));
+    assert!(g.text.contains("nothing remains"));
+
+    // 5. Invalid args refused on both.
+    for bad in [
+        json!({"persona": "", "limit": 1}),
+        json!({"persona": "sol", "limit": 0}),
+        json!({"persona": "sol", "bogus": true}),
+    ] {
+        assert!(fx_hosted.call_hosted("archive_replay", &bad).is_err());
+        assert!(call_guest_replay(&fx_guest, &bad).is_err());
     }
 }
