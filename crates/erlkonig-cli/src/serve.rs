@@ -21,6 +21,7 @@ pub fn run(
     wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
     tier1_watcher_socket: Option<PathBuf>,
     immune_tier2_config: Option<PathBuf>,
+    models_collection: Option<erlkonig_core::pile_upgrade::ModelsCollectionHandle>,
     discord_live_config: Option<PathBuf>,
     periodic_tools_config: Option<PathBuf>,
     rust_kits_dir: Option<PathBuf>,
@@ -33,6 +34,9 @@ pub fn run(
     }
     if let Some(analyzer) = rustc_analyzer {
         control = control.with_rustc_analyzer(analyzer);
+    }
+    if let Some(root) = models_collection {
+        control = control.with_models_collection(root);
     }
     if let Some(path) = discord_live_config {
         let cfg = erlkonig_core::runtime::DiscordLiveConfig::from_json_file(&path)?;

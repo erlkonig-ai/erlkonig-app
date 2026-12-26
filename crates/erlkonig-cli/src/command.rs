@@ -29,6 +29,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
        [--wemm-voice-yield-quiet SECS]]
       [--tier1-watcher-socket ABSOLUTE_PATH]
       [--immune-tier2-config ABSOLUTE_JSON_PATH]
+      [--models-collection blake3:HEX]
       [--discord-live-config ABSOLUTE_JSON_PATH]
       [--periodic-tools-config ABSOLUTE_JSON_PATH]
       [--rust-kits-dir ABSOLUTE_PATH]
@@ -68,6 +69,7 @@ pub struct Args {
     pub wemm: Option<erlkonig_core::runtime::WemmUpkeepConfig>,
     pub tier1_watcher_socket: Option<PathBuf>,
     pub immune_tier2_config: Option<PathBuf>,
+    pub models_collection: Option<erlkonig_core::pile_upgrade::ModelsCollectionHandle>,
     pub discord_live_config: Option<PathBuf>,
     pub periodic_tools_config: Option<PathBuf>,
     pub rust_kits_dir: Option<PathBuf>,
@@ -90,6 +92,7 @@ fn bare(command: Command) -> Args {
         wemm: None,
         tier1_watcher_socket: None,
         immune_tier2_config: None,
+        models_collection: None,
         discord_live_config: None,
         periodic_tools_config: None,
         rust_kits_dir: None,
@@ -175,6 +178,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                     | "--wemm-voice-yield-quiet"
                     | "--tier1-watcher-socket"
                     | "--immune-tier2-config"
+                    | "--models-collection"
                     | "--discord-live-config"
                     | "--periodic-tools-config"
                     | "--rust-kits-dir"
@@ -310,6 +314,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
             bail!("--immune-tier2-config must be an absolute path");
         }
     }
+    let models_collection = options
+        .remove("--models-collection")
+        .map(|raw| {
+            let s = raw
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("--models-collection must be valid UTF-8"))?;
+            erlkonig_core::pile_upgrade::parse_models_collection(s)
+        })
+        .transpose()?;
     let discord_live_config = options.remove("--discord-live-config").map(PathBuf::from);
     if let Some(path) = &discord_live_config {
         if !path.is_absolute() {
@@ -358,6 +371,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         wemm,
         tier1_watcher_socket,
         immune_tier2_config,
+        models_collection,
         discord_live_config,
         periodic_tools_config,
         rust_kits_dir,
@@ -518,6 +532,15 @@ mod tests {
             Some(PathBuf::from("/etc/erlkonig/periodic-tools.json"))
         );
         assert!(args(&["serve", "--periodic-tools-config", "relative.json"]).is_err());
+        let mc_hex = format!("blake3:{}", "ab".repeat(32));
+        let parsed_mc = args(&["serve", "--models-collection", &mc_hex])
+            .unwrap()
+            .models_collection
+            .unwrap();
+        assert_eq!(parsed_mc.raw, [0xab; 32]);
+        assert!(args(&["serve", "--models-collection", &"ab".repeat(32)]).is_err());
+        assert!(args(&["serve", "--models-collection", "blake3:abcd"]).is_err());
+        assert!(args(&["tools", "list", "--models-collection", &mc_hex]).is_err());
         assert!(args(&["tools", "list", "--periodic-tools-config", "/etc/periodic.json"]).is_err());
         assert_eq!(
             args(&["serve", "--rust-kits-dir", "/opt/erlkonig/rust-kits"])

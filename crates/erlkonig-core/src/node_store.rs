@@ -240,6 +240,9 @@ pub struct ConfigView {
     pub(crate) observed: CollectionSnapshot<PileSnapshot, blobencodings::SimpleArchive>,
     // Exact read interests, including failed text reads, never copied values.
     text_reads: Arc<Mutex<StoreDependencies>>,
+    // Host-local in-memory override for `models::COLLECTION_SCOPE_ID` (never
+    // persisted to Config or reflected in `saved_workspace` / migration).
+    host_models_collection: Option<CollectionHandle>,
 }
 
 impl ConfigView {
@@ -283,6 +286,7 @@ impl ConfigView {
         Ok(Self {
             observed: snapshot.collection_acquiring(collection)?,
             text_reads: Default::default(),
+            host_models_collection: None,
         })
     }
     pub(crate) fn text(
@@ -626,6 +630,11 @@ impl ConfigView {
                 workspace.routes = crate::workspace::roles().into_iter()
                     .map(|(role, _)| (role, root)).collect();
             }
+            if let Some(models) = self.host_models_collection {
+                workspace
+                    .routes
+                    .insert(faculties::schemas::models::COLLECTION_SCOPE_ID, models);
+            }
             workspace
         }))
     }
@@ -669,6 +678,7 @@ pub struct NodeStore {
     pub(crate) writer: NodeWriter,
     pub(crate) config: Collection<blobencodings::SimpleArchive>,
     pub(crate) metrics: Collection<blobencodings::SimpleArchive>,
+    host_models_collection: Option<CollectionHandle>,
     last_config: Option<ConfigView>,
 }
 
@@ -754,8 +764,17 @@ impl NodeStore {
             writer,
             config,
             metrics,
+            host_models_collection: None,
             last_config: None,
         })
+    }
+
+    /// Set a host-local in-memory `models` collection handle projected into
+    /// `ConfigView::runtime_workspace` (never persisted to Config or carried
+    /// into workspace destinations).
+    pub(crate) fn set_host_models_collection(&mut self, root: Option<CollectionHandle>) {
+        self.host_models_collection = root;
+        self.last_config = None;
     }
 
     pub fn config(&mut self) -> Result<ConfigView> {
@@ -764,6 +783,7 @@ impl NodeStore {
         let view = ConfigView {
             observed: snapshot.collection_acquiring(self.config)?,
             text_reads: Default::default(),
+            host_models_collection: self.host_models_collection,
         };
         // Demand the native facts now, so an unavailable observation never
         // looks like an empty-but-valid configuration to the controller.
@@ -820,6 +840,7 @@ impl NodeStore {
         let view = ConfigView {
             observed: snapshot.collection_acquiring(self.config)?,
             text_reads: Default::default(),
+            host_models_collection: self.host_models_collection,
         };
         view.facts()?;
         self.last_config = Some(view.clone());

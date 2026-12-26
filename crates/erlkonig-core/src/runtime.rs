@@ -373,6 +373,9 @@ impl Runtime {
                 ));
             }
         };
+        if let Some(models_collection) = control.models_collection() {
+            node.set_host_models_collection(Some(models_collection));
+        }
         let port = node.config().and_then(|view| view.mcp_port())
             .unwrap_or_else(|_| NodeSettings::default().mcp_port);
         let node = Arc::new(Mutex::new(Some(node)));

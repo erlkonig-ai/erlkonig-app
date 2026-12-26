@@ -69,6 +69,7 @@ pub struct StartupControl {
     cutover_manifest: Option<std::path::PathBuf>,
     rust_kits_dir: Option<std::path::PathBuf>,
     rustc_analyzer: Option<crate::code_analyze::RustcAnalyzerConfig>,
+    models_collection: Option<triblespace::core::collection::CollectionHandle>,
 }
 
 impl StartupControl {
@@ -96,6 +97,7 @@ impl StartupControl {
             cutover_manifest: None,
             rust_kits_dir: None,
             rustc_analyzer: None,
+            models_collection: None,
         }
     }
 
@@ -173,6 +175,20 @@ impl StartupControl {
 
     pub(crate) fn discord_live(&self) -> Option<crate::runtime::DiscordLiveConfig> {
         self.discord_live.clone()
+    }
+
+    pub fn with_models_collection(
+        mut self,
+        root: triblespace::core::collection::CollectionHandle,
+    ) -> Self {
+        self.models_collection = Some(root);
+        self
+    }
+
+    pub(crate) fn models_collection(
+        &self,
+    ) -> Option<triblespace::core::collection::CollectionHandle> {
+        self.models_collection
     }
 
     pub fn with_periodic_tools(mut self, config: crate::runtime::PeriodicToolsConfig) -> Self {
@@ -723,3 +739,17 @@ pub(crate) fn prepare(
 
 #[cfg(test)]
 mod tests;
+
+
+/// Parse an explicit `blake3:<64-hex>` host models collection handle.
+pub fn parse_models_collection(spec: &str) -> Result<triblespace::core::collection::CollectionHandle> {
+    let hex_part = spec
+        .strip_prefix("blake3:")
+        .with_context(|| format!("--models-collection must be blake3:<64-hex>, got {spec:?}"))?;
+    let mut raw = [0u8; 32];
+    hex::decode_to_slice(hex_part, &mut raw)
+        .with_context(|| format!("--models-collection must be blake3:<64-hex>, got {spec:?}"))?;
+    Ok(triblespace::core::collection::CollectionHandle::new(raw))
+}
+
+pub type ModelsCollectionHandle = triblespace::core::collection::CollectionHandle;

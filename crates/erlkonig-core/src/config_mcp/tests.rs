@@ -6930,3 +6930,200 @@ fn direct_migration_allows_health_reporting_at_destination_while_blocking_source
     );
     Ok(())
 }
+
+
+#[test]
+fn host_models_collection_overrides_runtime_without_polluting_saved_or_carried_workspaces() -> Result<()> {
+    let f = Fixture::with_keyed(true);
+
+    // Mint a standalone host models collection (a741de5e shape) and seed one record into it.
+    let models_stage = f.call(
+        "config_create_workspace",
+        json!({
+            "observation": f.inspect()["observation"],
+            "label": "models-stage",
+            "destination": "new",
+        }),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let models_root_str = f.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == models_stage)
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let models_root = parse_handle(&models_root_str)?;
+    f.call(
+        "config_remove_workspace",
+        json!({"observation": f.inspect()["observation"], "workspace": models_stage}),
+    )?;
+    {
+        let mut g = f.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let col = Collection::<blobencodings::SimpleArchive>::open(&n.pile.snapshot()?, models_root)?;
+        n.writer.commit(&mut n.pile, col, entity! { metadata::name: "spark-only-weight-blob" })?;
+    }
+
+    // Create a multi-role workspace (private shape) and unroute its `models` role.
+    let priv_ws = f.call(
+        "config_create_workspace",
+        json!({"observation": f.inspect()["observation"], "label": "private"}),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let kept_routes: Vec<Value> = f.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == priv_ws)
+        .unwrap()["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["role"] != "models")
+        .map(|r| json!({"role": r["role"], "root": r["root"]}))
+        .collect();
+    let priv_unrouted = f.call(
+        "config_edit_workspace",
+        json!({
+            "observation": f.inspect()["observation"],
+            "workspace": priv_ws,
+            "routes": kept_routes,
+        }),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    call(
+        &f.dispatch,
+        "goals_add",
+        json!({"workspace": priv_unrouted, "title": "private goal without models"}),
+    )?;
+
+    // Also mint a direct single-collection destination (D_private shape).
+    let dpriv_stage = f.call(
+        "config_create_workspace",
+        json!({
+            "observation": f.inspect()["observation"],
+            "label": "d-private-stage",
+            "destination": "new",
+        }),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dpriv_str = f.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == dpriv_stage)
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dpriv = parse_handle(&dpriv_str)?;
+    f.call(
+        "config_remove_workspace",
+        json!({"observation": f.inspect()["observation"], "workspace": dpriv_stage}),
+    )?;
+
+    // Enable the host-local --models-collection override in memory.
+    {
+        let mut g = f.config.node.lock().unwrap();
+        g.as_mut().unwrap().set_host_models_collection(Some(models_root));
+    }
+
+    // 1. Saved workspace & config_inspect NEVER see models_root; runtime_workspace & select_workspace DO!
+    {
+        let mut g = f.config.node.lock().unwrap();
+        let view = g.as_mut().unwrap().config()?;
+        let priv_id = Id::from_hex(&priv_unrouted).unwrap();
+        let (saved, dest) = view.saved_workspace(priv_id)?.unwrap();
+        assert!(dest.is_none());
+        assert!(!saved.routes.contains_key(&faculties::schemas::models::COLLECTION_SCOPE_ID));
+        let runtime = view.runtime_workspace(priv_id)?.unwrap();
+        assert_eq!(
+            runtime.routes.get(&faculties::schemas::models::COLLECTION_SCOPE_ID),
+            Some(&models_root)
+        );
+        let selected = view.select_workspace("private")?;
+        assert_eq!(
+            selected.routes.get(&faculties::schemas::models::COLLECTION_SCOPE_ID),
+            Some(&models_root)
+        );
+    }
+    let inspect_roles = f.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == priv_unrouted)
+        .unwrap()["roles"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!inspect_roles.iter().any(|r| r["role"] == "models"));
+
+    // 2. Carry & switch onto D_private MUST carry ZERO commits from models_root!
+    let carried = f.call(
+        "config_carry_workspace_sources",
+        json!({
+            "observation": f.inspect()["observation"],
+            "source_workspace": priv_unrouted,
+            "destination": dpriv_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    )?;
+    assert_eq!(carried["applied"], true);
+    assert_eq!(carried["blockers"], json!([]));
+
+    let switched = f.call(
+        "config_switch_workspace_destination",
+        json!({
+            "observation": f.inspect()["observation"],
+            "source_workspace": priv_unrouted,
+            "destination": dpriv_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    )?;
+    assert_eq!(switched["applied"], true);
+    let new_priv = switched["successor_workspace"].as_str().unwrap().to_owned();
+
+    // Verify D_private contains ZERO facts from models_root, while runtime_workspace
+    // on the direct D_private workspace STILL resolves models -> models_root and
+    // every other role (e.g. compass) -> dpriv!
+    {
+        let mut g = f.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let snap = n.pile.snapshot()?;
+        let dpriv_col = Collection::<blobencodings::SimpleArchive>::open(&snap, dpriv)?;
+        let facts: TribleSet = snap.collection_acquiring(dpriv_col)?.view()?;
+        let leaked = find!(v: Inline<inlineencodings::Handle<blobencodings::UTF8String>>, pattern!(&facts, [{ _?e @ metadata::name: ?v }]))
+            .filter_map(|h| snap.get::<View<str>, blobencodings::UTF8String>(h).ok())
+            .any(|s| s.as_ref() == "spark-only-weight-blob");
+        assert!(!leaked, "host models_collection must NEVER be carried into D_private!");
+
+        let view = n.config()?;
+        let new_id = Id::from_hex(&new_priv).unwrap();
+        let (saved, dest) = view.saved_workspace(new_id)?.unwrap();
+        assert_eq!(dest, Some(dpriv));
+        assert!(saved.routes.is_empty());
+        let runtime = view.runtime_workspace(new_id)?.unwrap();
+        assert_eq!(
+            runtime.routes.get(&faculties::schemas::models::COLLECTION_SCOPE_ID),
+            Some(&models_root)
+        );
+        assert_eq!(
+            runtime.routes.get(&faculties::schemas::compass::DEFAULT_SCOPE_ID),
+            Some(&dpriv)
+        );
+    }
+    Ok(())
+}
