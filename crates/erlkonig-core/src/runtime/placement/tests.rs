@@ -1133,6 +1133,128 @@ fn require_placement_write_observed_ignores_unrelated_message_and_archive_commit
 }
 
 #[test]
+fn unmounted_model_spec_local_declaration_arms_placement_watch_and_reuses_refusal() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let fixture = Scratch::configure_switched(
+        layout,
+        signer,
+        policy,
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+    let spawn = fixture.fixture_spawn()?;
+    let host = spawn.local_host()?;
+    let model_spec = genid().id;
+    let name = "local-model-absent";
+    seed_named_zooid(&spawn, name, "Needs a model not mounted on this node.")?;
+    let declared = spawn.spawn(&faculties::spawn::SpawnRequest {
+        name: Some(name.to_owned()),
+        brief: None,
+        place: PlaceWish::At(Place::Host(host)),
+        spawner: PUBLISHER.to_owned(),
+        occurrence: None,
+        declare: faculties::spawn::DeclareWish {
+            model_spec: Some(model_spec),
+            model_label: Some("nano".to_owned()),
+            launch: faculties::spawn::LaunchWish {
+                provider: Some(Provider::Local),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    })?;
+
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let state = Arc::new(Mutex::new(Status::default()));
+    let mut lost_runs = None;
+    let mut placement_watch = PlacementWatch::default();
+    #[cfg(unix)]
+    let mut children = hosted::Children::with_services(None, None);
+    #[cfg(feature = "embedded-drive")]
+    let mut residents = embedded::Residents::new(
+        embedded::Stops::new(crate::runtime::stop::Stop::default()),
+        Arc::new(crate::loaded_faculty::EmptyLoadedFaculties),
+    );
+    #[cfg(feature = "embedded-drive")]
+    let session = || spawn.storage().clone();
+
+    let first = observe(
+        &spawn,
+        &fixture.provision,
+        host,
+        &stop_rx,
+        &state,
+        &mut lost_runs,
+        &mut placement_watch,
+        #[cfg(unix)]
+        (&spawn, &mut children),
+        #[cfg(feature = "embedded-drive")]
+        (&mut residents, &session),
+    )
+    .expect_err("unmounted model_spec must report a standing refusal");
+    let first_msg = format!("{first:#}");
+    assert!(
+        first_msg.contains(&format!(
+            "declaration {:x} binds model {model_spec:x}",
+            declared.declaration()
+        )),
+        "unexpected refusal: {first_msg}"
+    );
+    assert!(
+        placement_watch.settled.is_some(),
+        "standing unmounted model_spec refusal must arm PlacementWatch instead of polling every 1 s"
+    );
+
+    // Second tick on the unchanged store must hit PlacementWatch and preserve
+    // the exact standing refusal without rescanning Spawn/Archive.
+    let second = observe(
+        &spawn,
+        &fixture.provision,
+        host,
+        &stop_rx,
+        &state,
+        &mut lost_runs,
+        &mut placement_watch,
+        #[cfg(unix)]
+        (&spawn, &mut children),
+        #[cfg(feature = "embedded-drive")]
+        (&mut residents, &session),
+    )
+    .expect_err("cached tick must preserve the standing refusal");
+    assert_eq!(format!("{second:#}"), first_msg);
+
+    // Positive control: resting the declaration invalidates PlacementWatch and
+    // clears the standing refusal cleanly.
+    spawn.declare(&faculties::spawn::DeclareRequest {
+        name: name.to_owned(),
+        place: PlaceWish::At(Place::Rest),
+        persona: PUBLISHER.to_owned(),
+        model_spec: None,
+        model_label: None,
+        reason: None,
+    })?;
+    observe(
+        &spawn,
+        &fixture.provision,
+        host,
+        &stop_rx,
+        &state,
+        &mut lost_runs,
+        &mut placement_watch,
+        #[cfg(unix)]
+        (&spawn, &mut children),
+        #[cfg(feature = "embedded-drive")]
+        (&mut residents, &session),
+    )?;
+    assert_eq!(placement_watch.settled, Some((0, None)));
+    spawn.storage().close()?;
+    Ok(())
+}
+
+#[test]
 fn mcp_server_name_sanitizes_and_rejects_reserved_or_empty() {
     assert_eq!(mcp_server_name_for_workspace("work").unwrap(), "work");
     assert_eq!(

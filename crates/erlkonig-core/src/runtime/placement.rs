@@ -1226,23 +1226,33 @@ fn observe(
         if placed.is_settled(placement.zooid) {
             continue;
         }
-        #[cfg(feature = "embedded-drive")]
-        if let (Some(model), Some(spec)) = (&provision.model, placement.model_spec) {
-            if model.spec() != spec {
-                problems.push(format!("{} binds model {spec:x}, absent from this node", placement.name));
-            } else {
-                match residents.start(spawn, placement, model.clone(), host, provision.launcher.clone(), session, state.clone()) {
-                    Ok(embedded::StartOutcome::Started) => started_any = true,
-                    Ok(embedded::StartOutcome::AlreadyRunning) => {}
-                    Ok(embedded::StartOutcome::CapacityFull) => {
-                        problems.push(format!("{}: all provisioned model sessions are occupied", placement.name));
-                    }
-                    Err(error) => {
-                        has_transient_error = true;
-                        problems.push(format!("{}: {error:#}", placement.name));
+        if let Some(spec) = placement.model_spec {
+            #[cfg(feature = "embedded-drive")]
+            if let Some(model) = &provision.model {
+                if model.spec() != spec {
+                    problems.push(format!("{} binds model {spec:x}, absent from this node", placement.name));
+                } else {
+                    match residents.start(spawn, placement, model.clone(), host, provision.launcher.clone(), session, state.clone()) {
+                        Ok(embedded::StartOutcome::Started) => started_any = true,
+                        Ok(embedded::StartOutcome::AlreadyRunning) => {}
+                        Ok(embedded::StartOutcome::CapacityFull) => {
+                            problems.push(format!("{}: all provisioned model sessions are occupied", placement.name));
+                        }
+                        Err(error) => {
+                            has_transient_error = true;
+                            problems.push(format!("{}: {error:#}", placement.name));
+                        }
                     }
                 }
+                continue;
             }
+            // No matching local model is mounted on this node: record the
+            // deterministic standing refusal without falling through into
+            // `Provider::Local` (which would leave `PlacementWatch` unarmed).
+            problems.push(format!(
+                "declaration {:x} binds model {spec:x}, which this provider executor cannot run",
+                placement.declaration,
+            ));
             continue;
         }
         let occurrence_workdir = match placement.pending {
@@ -1275,8 +1285,14 @@ fn observe(
         #[cfg(unix)]
         let (result, hosted_lost_run) =
             if placement.launch.provider.unwrap_or(provision.provider) == Provider::Local {
-                has_local_provider = true;
-                (spawn.realise(&request), None)
+                let res = spawn.realise(&request);
+                if !matches!(
+                    res,
+                    Ok(Realised::Refused(Refusal::BindsModel(_) | Refusal::NotPlacedHere(_)))
+                ) {
+                    has_local_provider = true;
+                }
+                (res, None)
             } else {
                 match children.realise(parent, provision, host, placement, request) {
                     Ok(outcome) => {
@@ -1288,10 +1304,16 @@ fn observe(
             };
         #[cfg(not(unix))]
         let (result, hosted_lost_run) = {
-            if placement.launch.provider.unwrap_or(provision.provider) == Provider::Local {
+            let res = spawn.realise(&request);
+            if placement.launch.provider.unwrap_or(provision.provider) == Provider::Local
+                && !matches!(
+                    res,
+                    Ok(Realised::Refused(Refusal::BindsModel(_) | Refusal::NotPlacedHere(_)))
+                )
+            {
                 has_local_provider = true;
             }
-            (spawn.realise(&request), None)
+            (res, None)
         };
         match result {
             Ok(Realised::Started(run)) => {
