@@ -1207,6 +1207,10 @@ fn unmounted_model_spec_local_declaration_arms_placement_watch_and_reuses_refusa
         placement_watch.settled.is_some(),
         "standing unmounted model_spec refusal must arm PlacementWatch instead of polling every 1 s"
     );
+    assert!(
+        placement_watch.retry_at.is_none(),
+        "standing refusal with all blobs resident must not arm a missing-blob retry timer"
+    );
 
     // Second tick on the unchanged store must hit PlacementWatch and preserve
     // the exact standing refusal without rescanning Spawn/Archive.
@@ -1250,6 +1254,216 @@ fn unmounted_model_spec_local_declaration_arms_placement_watch_and_reuses_refusa
         (&mut residents, &session),
     )?;
     assert_eq!(placement_watch.settled, Some((0, None)));
+    spawn.storage().close()?;
+    Ok(())
+}
+
+#[test]
+fn missing_name_blob_arms_bounded_retry_and_wakes_immediately_when_blob_arrives() -> Result<()> {
+    use std::time::{Duration, Instant};
+    use triblespace::core::repo::BlobStorePut;
+
+    let directory = tempfile::tempdir()?;
+    let (layout, signer) = scratch_identity(&directory.path().join("node"))?;
+    let policy = triblespace::core::collection::private_policy(signer.verifying_key());
+    let fixture = Scratch::configure_switched(
+        layout,
+        signer,
+        policy,
+        genid().id,
+        &Fragment::empty(),
+        false,
+    )?;
+    let spawn = fixture.fixture_spawn()?;
+    let host = spawn.local_host()?;
+    let model_spec = genid().id;
+    let name = "late-name-zooid";
+    let name_blob = name.to_blob();
+    let name_handle = name_blob.get_handle();
+    let (mut seeded, zooid, _) = faculties::spawn::spawn_core("Needs a late-arriving name blob.")?;
+    // Commit ONLY the name handle fact without putting `name_blob` into the
+    // pile, matching a cross-host `zooid_spawn` whose commit arrived ahead of
+    // its name text blob.
+    seeded += entity! { ExclusiveId::force_ref(&zooid) @ schema::spawn::name: &name_handle };
+    let provider_blob = "local".to_blob();
+    let provider_handle = provider_blob.get_handle();
+    let decl_id = genid();
+    seeded += entity! { &decl_id @
+        triblespace::core::metadata::tag: schema::KIND_DECLARATION,
+        schema::spawn::zooid: zooid,
+        schema::spawn::host: host,
+        schema::spawn::model_spec: model_spec,
+        schema::spawn::provider: &provider_handle,
+    };
+    spawn.storage().with_authored(|authored, runtime| {
+        let node = authored.key().id();
+        let collection = spawn.storage().open_collection_write_as(
+            authored.store(),
+            schema::DEFAULT_SCOPE_ID,
+            &node,
+            runtime,
+        )?;
+        authored.store().put::<triblespace::prelude::blobencodings::UTF8String, _>(provider_blob)?;
+        authored.commit(collection, seeded)?;
+        authored.ensure_downstream(collection)?;
+        Ok(())
+    })?;
+
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let state = Arc::new(Mutex::new(Status::default()));
+    let mut lost_runs = None;
+    let mut placement_watch = PlacementWatch::default();
+    #[cfg(unix)]
+    let mut children = hosted::Children::with_services(None, None);
+    #[cfg(feature = "embedded-drive")]
+    let mut residents = embedded::Residents::new(
+        embedded::Stops::new(crate::runtime::stop::Stop::default()),
+        Arc::new(crate::loaded_faculty::EmptyLoadedFaculties),
+    );
+    #[cfg(feature = "embedded-drive")]
+    let session = || spawn.storage().clone();
+
+    let t0 = Instant::now();
+    let first = observe_at(
+        &spawn,
+        &fixture.provision,
+        host,
+        &stop_rx,
+        &state,
+        &mut lost_runs,
+        &mut placement_watch,
+        t0,
+        #[cfg(unix)]
+        (&spawn, &mut children),
+        #[cfg(feature = "embedded-drive")]
+        (&mut residents, &session),
+    )
+    .expect_err("missing name blob must report a placement problem");
+    let first_msg = format!("{first:#}");
+    assert!(
+        first_msg.contains("its name is not here yet"),
+        "expected missing-name problem, got: {first_msg}"
+    );
+    assert_eq!(placement_watch.cache_hits, 0);
+
+    // 1 s later (before the 2 s backoff): unchanged store must hit cache.
+    let before_retry = observe_at(
+        &spawn,
+        &fixture.provision,
+        host,
+        &stop_rx,
+        &state,
+        &mut lost_runs,
+        &mut placement_watch,
+        t0 + Duration::from_secs(1),
+        #[cfg(unix)]
+        (&spawn, &mut children),
+        #[cfg(feature = "embedded-drive")]
+        (&mut residents, &session),
+    )
+    .expect_err("cached tick before backoff must preserve missing-name problem");
+    assert_eq!(format!("{before_retry:#}"), first_msg);
+    assert_eq!(placement_watch.cache_hits, 1);
+
+    // At t0 + 2 s: retry deadline must wake PlacementWatch to re-probe
+    // AcquiringReader instead of staying permanently asleep.
+    let at_retry = observe_at(
+        &spawn,
+        &fixture.provision,
+        host,
+        &stop_rx,
+        &state,
+        &mut lost_runs,
+        &mut placement_watch,
+        t0 + Duration::from_secs(2),
+        #[cfg(unix)]
+        (&spawn, &mut children),
+        #[cfg(feature = "embedded-drive")]
+        (&mut residents, &session),
+    )
+    .expect_err("blob is still missing on retry");
+    assert_eq!(format!("{at_retry:#}"), first_msg);
+    assert_eq!(
+        placement_watch.cache_hits, 1,
+        "retry deadline must bypass PlacementWatch cache and re-probe acquisition"
+    );
+
+    // Second backoff is 4 s (t0 + 6 s), so t0 + 5 s must stay cached.
+    let before_second_retry = observe_at(
+        &spawn,
+        &fixture.provision,
+        host,
+        &stop_rx,
+        &state,
+        &mut lost_runs,
+        &mut placement_watch,
+        t0 + Duration::from_secs(5),
+        #[cfg(unix)]
+        (&spawn, &mut children),
+        #[cfg(feature = "embedded-drive")]
+        (&mut residents, &session),
+    )
+    .expect_err("cached tick during 4 s backoff");
+    assert_eq!(format!("{before_second_retry:#}"), first_msg);
+    assert_eq!(placement_watch.cache_hits, 2);
+
+    // Now land ONLY the missing name blob (zero new Spawn commits).
+    spawn.storage().with_authored(|authored, _| {
+        authored.store().put::<triblespace::prelude::blobencodings::UTF8String, _>(name_blob)?;
+        Ok(())
+    })?;
+
+    // Even BEFORE the t0 + 6 s retry deadline (at t0 + 5.5 s), ScopeWatch must
+    // wake immediately on the blob arrival, resolve the name, and transition to
+    // the deterministic unmounted-model refusal with no further retry timer.
+    let after_blob = observe_at(
+        &spawn,
+        &fixture.provision,
+        host,
+        &stop_rx,
+        &state,
+        &mut lost_runs,
+        &mut placement_watch,
+        t0 + Duration::from_millis(5500),
+        #[cfg(unix)]
+        (&spawn, &mut children),
+        #[cfg(feature = "embedded-drive")]
+        (&mut residents, &session),
+    )
+    .expect_err("unmounted model_spec refusal after name blob arrives");
+    let after_msg = format!("{after_blob:#}");
+    assert!(
+        after_msg.contains(&format!("binds model {model_spec:x}")),
+        "expected model_spec refusal once name arrived, got: {after_msg}"
+    );
+    assert_eq!(
+        placement_watch.cache_hits, 2,
+        "blob arrival must invalidate ScopeWatch immediately before retry deadline"
+    );
+
+    // Long afterwards on the unchanged store, the permanent model_spec refusal
+    // must stay cached (no spurious retry timer once all watched blobs exist).
+    let long_after = observe_at(
+        &spawn,
+        &fixture.provision,
+        host,
+        &stop_rx,
+        &state,
+        &mut lost_runs,
+        &mut placement_watch,
+        t0 + Duration::from_secs(120),
+        #[cfg(unix)]
+        (&spawn, &mut children),
+        #[cfg(feature = "embedded-drive")]
+        (&mut residents, &session),
+    )
+    .expect_err("permanent refusal must stay cached");
+    assert_eq!(format!("{long_after:#}"), after_msg);
+    assert_eq!(
+        placement_watch.cache_hits, 3,
+        "permanent refusal with all blobs resident must stay cached indefinitely"
+    );
+
     spawn.storage().close()?;
     Ok(())
 }

@@ -793,6 +793,10 @@ pub(super) fn run(
                     LoopEvent::Refresh
                 }
             } else {
+                let retry_deadline = (!paused)
+                    .then_some(placement_watch.retry_at)
+                    .flatten()
+                    .map(tokio::time::Instant::from_std);
                 runtime.block_on(async {
                     if *stop.borrow() {
                         return LoopEvent::Stop;
@@ -811,6 +815,12 @@ pub(super) fn run(
                                 LoopEvent::Stop
                             }
                         }
+                        _ = async {
+                            match retry_deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                                None => std::future::pending().await,
+                            }
+                        }, if !paused && retry_deadline.is_some() => LoopEvent::Refresh,
                     }
                 })
             };
@@ -1084,6 +1094,20 @@ fn placement_fault(
     anyhow::Error::new(ProvisionLost(error))
 }
 
+/// Bounded exponential retry backoff when `PlacementWatch` settles with a
+/// problem whose watched blobs are still missing locally (e.g. a cross-host
+/// `zooid_spawn` commit arriving ahead of its name/brief text blob).
+/// `ScopeWatch` still wakes immediately on the next tick if background sync
+/// delivers the blob sooner; this timer guarantees periodic on-demand
+/// `AcquiringReader` re-attempts without 1 Hz CPU spin if the peer stays away.
+const MISSING_BLOB_RETRY_BACKOFF: [std::time::Duration; 5] = [
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(8),
+    std::time::Duration::from_secs(15),
+    std::time::Duration::from_secs(30),
+];
+
 #[derive(Default)]
 struct PlacementWatch {
     watch: faculties::storage::ScopeWatch,
@@ -1091,12 +1115,39 @@ struct PlacementWatch {
     /// the watched snapshot, so steady capacity/standing problems preserve
     /// their exact visible status without re-scanning Spawn/Archive every 1 s.
     settled: Option<(usize, Option<String>)>,
+    /// Earliest retry instant when a settled problem still depends on one or
+    /// more blobs missing from the local pile; `None` once all watched blobs
+    /// are resident (or no problem is standing).
+    retry_at: Option<std::time::Instant>,
+    /// Backoff step preserved across timer-triggered retries while blobs remain
+    /// missing, and reset on any store change or clean settlement.
+    retry_step: usize,
+    #[cfg(test)]
+    cache_hits: usize,
 }
 
 impl PlacementWatch {
     fn clear(&mut self) {
         self.watch.clear();
         self.settled = None;
+        self.retry_at = None;
+        self.retry_step = 0;
+    }
+
+    fn clear_for_retry(&mut self) {
+        self.watch.clear();
+        self.settled = None;
+        self.retry_at = None;
+    }
+
+    fn retry_due(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_some_and(|deadline| now >= deadline)
+    }
+
+    fn arm_missing_blob_retry(&mut self, now: std::time::Instant) {
+        let idx = self.retry_step.min(MISSING_BLOB_RETRY_BACKOFF.len() - 1);
+        self.retry_at = Some(now + MISSING_BLOB_RETRY_BACKOFF[idx]);
+        self.retry_step = (self.retry_step + 1).min(MISSING_BLOB_RETRY_BACKOFF.len() - 1);
     }
 }
 
@@ -1108,6 +1159,34 @@ fn observe(
     state: &Arc<Mutex<Status>>,
     lost_runs_out: &mut Option<usize>,
     placement_watch: &mut PlacementWatch,
+    #[cfg(unix)] hosted: (&Spawn, &mut hosted::Children),
+    #[cfg(feature = "embedded-drive")] embedded: (&mut embedded::Residents, &dyn Fn() -> Storage),
+) -> Result<()> {
+    observe_at(
+        spawn,
+        provision,
+        host,
+        stop,
+        state,
+        lost_runs_out,
+        placement_watch,
+        std::time::Instant::now(),
+        #[cfg(unix)]
+        hosted,
+        #[cfg(feature = "embedded-drive")]
+        embedded,
+    )
+}
+
+fn observe_at(
+    spawn: &Spawn,
+    provision: &PlacementExecutor,
+    host: faculties::spawn::HostKey,
+    stop: &watch::Receiver<bool>,
+    state: &Arc<Mutex<Status>>,
+    lost_runs_out: &mut Option<usize>,
+    placement_watch: &mut PlacementWatch,
+    now: std::time::Instant,
     #[cfg(unix)] hosted: (&Spawn, &mut hosted::Children),
     #[cfg(feature = "embedded-drive")] embedded: (&mut embedded::Residents, &dyn Fn() -> Storage),
 ) -> Result<()> {
@@ -1124,7 +1203,7 @@ fn observe(
     {
         local_attention |= residents.needs_attention();
     }
-    let unchanged = !local_attention
+    let store_unchanged = !local_attention
         && placement_watch.settled.is_some()
         && spawn
             .storage()
@@ -1134,14 +1213,26 @@ fn observe(
                 Ok(placement_watch.watch.is_unchanged(&sampled, host_id))
             })
             .unwrap_or(false);
-    if unchanged && let Some((lost_runs, ref problem)) = placement_watch.settled {
+    let retry_due = store_unchanged && placement_watch.retry_due(now);
+    if store_unchanged
+        && !retry_due
+        && let Some((lost_runs, ref problem)) = placement_watch.settled
+    {
+        #[cfg(test)]
+        {
+            placement_watch.cache_hits += 1;
+        }
         *lost_runs_out = Some(lost_runs);
         if let Some(problem) = problem {
             anyhow::bail!("{problem}");
         }
         return Ok(());
     }
-    placement_watch.clear();
+    if retry_due {
+        placement_watch.clear_for_retry();
+    } else {
+        placement_watch.clear();
+    }
     let placed = spawn.placed_observed(host);
     // A read that selects a foundation it cannot read is an incomplete
     // observation: it says nothing about who is placed here, so the running
@@ -1404,10 +1495,39 @@ fn observe(
         settle_ready &= !residents.needs_attention();
     }
     if settle_ready {
+        let has_missing_watched_blob = !problems.is_empty()
+            && spawn
+                .storage()
+                .with_authored(|authored, _| {
+                    let current = authored.store().snapshot()?;
+                    for data in watch_deps.blobs.iter() {
+                        let handle = triblespace::prelude::Inline::<
+                            triblespace::prelude::inlineencodings::Handle<
+                                triblespace::prelude::blobencodings::UnknownBlob,
+                            >,
+                        >::new(data.raw);
+                        if !matches!(
+                            triblespace::core::repo::BlobStoreList::contains_blob(&current, handle),
+                            Ok(true)
+                        ) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .unwrap_or(true);
         placement_watch
             .watch
             .record_dependencies(sampled_placed, host_id, watch_deps);
         placement_watch.settled = Some((lost_runs, problem_text.clone()));
+        if has_missing_watched_blob {
+            placement_watch.arm_missing_blob_retry(now);
+        } else {
+            placement_watch.retry_at = None;
+            placement_watch.retry_step = 0;
+        }
+    } else {
+        placement_watch.retry_step = 0;
     }
     if let Some(problem) = problem_text {
         anyhow::bail!("{problem}");

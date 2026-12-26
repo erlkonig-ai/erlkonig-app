@@ -26,7 +26,7 @@ use ed25519_dalek::VerifyingKey;
 use faculties::goals::{Goals, ListOptions};
 use faculties::mcp::{self, Bytes};
 use faculties::out::Out;
-use faculties::storage::{Storage, read_fact_collection};
+use faculties::storage::{FactArchive, Storage, stored_facts_with_residual};
 use serde::Deserialize;
 use triblespace::core::capability::CapabilityResource;
 use triblespace::core::collection::{Collection, CollectionHandle};
@@ -298,15 +298,14 @@ impl ScopedWorkspaceHost {
     }
 
     /// Read admitted facts from one declared role in the calling workspace.
-    pub fn read_role_facts(&self, role: Id) -> Result<TribleSet> {
+    pub fn read_role_facts(&self, role: Id) -> Result<FactArchive> {
         let storage = self.storage_for_role(role)?;
         storage.with_authored(|writer, runtime| {
             let node = writer.key().id();
             let collection =
                 storage.open_collection_read_as(writer.store(), role, &node, runtime)?;
             let snapshot = writer.store().snapshot()?;
-            let (facts, _support) = read_fact_collection(collection, &snapshot)?;
-            Ok(facts)
+            stored_facts_with_residual(&snapshot, collection)
         })
     }
 
@@ -792,7 +791,7 @@ fn unique_blob_field(
 
 fn parse_revision<R: BlobStoreGet>(
     snapshot: &R,
-    facts: &TribleSet,
+    facts: &FactArchive,
     faculty_collection: CollectionHandle,
     rev_id: Id,
     pinned_selection: Option<HostSelectionPin>,
@@ -1049,7 +1048,7 @@ pub fn publish_rust_dep_kit(
 /// this function (never link dependency `.rlib`s from an untrusted collection).
 pub(crate) fn find_pile_rust_dep_kit_in_facts<S: BlobStoreGet>(
     snapshot: &S,
-    def_facts: &TribleSet,
+    def_facts: &FactArchive,
     target_triple: &str,
     toolchain_version: &str,
     kit_name: Option<&str>,
@@ -1217,7 +1216,7 @@ pub(crate) fn find_pile_rust_dep_kit(
 ) -> Result<Option<(String, crate::rust_faculty::RustDepKit)>> {
     storage.with_authored(|writer, _runtime| {
         let snapshot = writer.store().snapshot()?;
-        let (def_facts, _) = read_fact_collection(faculty_col, &snapshot)?;
+        let def_facts = stored_facts_with_residual(&snapshot, faculty_col)?;
         find_pile_rust_dep_kit_in_facts(
             &snapshot,
             &def_facts,
@@ -1243,7 +1242,7 @@ pub(crate) fn list_pile_rust_dep_kits(storage: &Storage) -> Result<Vec<PileRustD
         let faculty_col =
             storage.open_collection_read_as(writer.store(), FACULTY_SCOPE_ID, &node, runtime)?;
         let snapshot = writer.store().snapshot()?;
-        let (def_facts, _) = read_fact_collection(faculty_col, &snapshot)?;
+        let def_facts = stored_facts_with_residual(&snapshot, faculty_col)?;
         let mut kit_ids: Vec<Id> = find!(
             kit_id: Id,
             pattern!(&def_facts, [{ ?kit_id @ metadata::tag: RUST_DEP_KIT_TAG }])
@@ -1373,7 +1372,7 @@ pub(crate) fn list_pile_rust_dep_kits(storage: &Storage) -> Result<Vec<PileRustD
 /// open-world partial sync or a stale/tampered entry falls through cleanly.
 pub(crate) fn find_reusable_compiled_artifact_in_facts<S, F>(
     snapshot: &S,
-    def_facts: &TribleSet,
+    def_facts: &FactArchive,
     build_inputs: CapabilityResource,
     target_triple: &str,
     toolchain_version: &str,
@@ -1543,7 +1542,7 @@ pub(crate) fn find_reusable_compiled_artifact(
 ) -> Result<Option<crate::faculty_artifact::CompiledArtifact>> {
     storage.with_authored(|writer, _runtime| {
         let snapshot = writer.store().snapshot()?;
-        let (def_facts, _) = read_fact_collection(faculty_col, &snapshot)?;
+        let def_facts = stored_facts_with_residual(&snapshot, faculty_col)?;
         find_reusable_compiled_artifact_in_facts(
             &snapshot,
             &def_facts,
@@ -1587,13 +1586,17 @@ pub fn active_workspace_tools(storage: &Storage) -> Result<BTreeMap<String, Facu
         };
 
         let snapshot = writer.store().snapshot()?;
-        let (def_facts, _) = read_fact_collection(faculty_col, &snapshot)?;
+        let def_facts = stored_facts_with_residual(&snapshot, faculty_col)?;
 
         if let Some(sel_col) = selection_col {
             // Explicit per-workspace selection register: each tool name's
             // maximal selection head either pins one exact revision ID from
             // `def_facts` or disables it (`enabled == false`).
-            let (sel_facts, _) = read_fact_collection(sel_col, &snapshot)?;
+            let sel_facts = if sel_col.handle() == faculty_handle {
+                def_facts.clone()
+            } else {
+                stored_facts_with_residual(&snapshot, sel_col)?
+            };
             let sel_order = ObservationOrder::new(&sel_facts, metadata::supersedes.id());
             let mut heads_by_name: BTreeMap<String, Vec<Id>> = BTreeMap::new();
             for (sel_id, name_h) in find!(
@@ -2792,7 +2795,7 @@ impl WorkspaceFacultyRuntime {
                                 runtime,
                             )?;
                             let snapshot = writer.store().snapshot()?;
-                            let (def_facts, _) = read_fact_collection(faculty_col, &snapshot)?;
+                            let def_facts = stored_facts_with_residual(&snapshot, faculty_col)?;
                             Ok(exists!(pattern!(&def_facts, [{ _?kit_id @
                                 metadata::tag: RUST_DEP_KIT_TAG,
                                 schema::source_digest: wanted_src_h
@@ -2811,8 +2814,8 @@ impl WorkspaceFacultyRuntime {
                                     runtime,
                                 )?;
                                 let snapshot = writer.store().snapshot()?;
-                                let (def_facts, _) =
-                                    read_fact_collection(faculty_col, &snapshot)?;
+                                let def_facts =
+                                    stored_facts_with_residual(&snapshot, faculty_col)?;
                                 find_pile_rust_dep_kit_in_facts(
                                     &snapshot,
                                     &def_facts,
@@ -2972,7 +2975,7 @@ impl WorkspaceFacultyRuntime {
                     FACULTY_SCOPE_ID,
                     &node,
                     runtime,
-                ) && let Ok((def_facts, _)) = read_fact_collection(faculty_col, &snapshot)
+                ) && let Ok(def_facts) = stored_facts_with_residual(&snapshot, faculty_col)
                 {
                     let reused = match &self.consent {
                         HostLoadConsent::HostTrustedCollections(_)
