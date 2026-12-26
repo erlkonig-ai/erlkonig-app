@@ -1,6 +1,6 @@
 [package]
 name = "erlkonig-memory-guest"
-description = "Core pure-pile Memory journal tools (memory_raw, memory_meta, memory_create, memory_correct, memory_respan, memory_respan_instants, memory_respan_seams, memory_tag, memory_list, memory_check, memory_density) as a native Rust guest"
+description = "Core pure-pile Memory journal tools (memory_raw, memory_meta, memory_create, memory_correct, memory_respan, memory_respan_instants, memory_respan_seams, memory_tag, memory_list, memory_check, memory_density, memory_provenance, memory_consolidate, memory_replay) as a native Rust guest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -34,6 +34,21 @@ source_path = "src/schemas/relations.rs"
 path = "faculties/src/schemas/blockdag.rs"
 repo = "faculties"
 source_path = "src/schemas/blockdag.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/cognition.rs"
+repo = "faculties"
+source_path = "src/schemas/cognition.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/schemas/triage.rs"
+repo = "faculties"
+source_path = "src/schemas/triage.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "faculties/src/comb.rs"
+repo = "faculties"
+source_path = "src/comb.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "memory_raw"
@@ -119,3 +134,26 @@ description = "Inspect stored density/containment, optionally at a diagnostic gr
 input_schema = "{\"type\":\"object\",\"properties\":{\"grain\":{\"type\":\"string\",\"description\":\"Positive duration such as 90m, 2h, 1d, 4w.\"}},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_memory_density"
 required_roles = ["memory-journal"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_provenance"
+description = "List cognition/archive events overlapping an episode."
+input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_memory_provenance"
+required_roles = ["memory-journal", "cognition", "archive"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_consolidate"
+description = "Journal literal text from the persona's open edge to until, then advance its cursor; interrupted Memory-then-Comb publication is retryable."
+input_schema = "{\"type\":\"object\",\"properties\":{\"persona\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Explicit session cursor identity; never inherited from the host.\"},\"until\":{\"type\":\"string\",\"description\":\"TAI YYYY-MM-DDTHH:MM:SS.\"},\"summary\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"persona\",\"until\",\"summary\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_memory_consolidate"
+required_roles = ["memory-journal", "memory-comb"]
+write_roles = ["memory-journal", "memory-comb"]
+
+[[package.metadata.erlkonig.tools]]
+name = "memory_replay"
+description = "Deliver a coordinate-complete journal batch and then advance that persona's cursor; same-start episodes may exceed count."
+input_schema = "{\"type\":\"object\",\"properties\":{\"persona\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Explicit session cursor identity; never inherited from the host.\"},\"count\":{\"type\":\"integer\",\"minimum\":1,\"default\":5}},\"required\":[\"persona\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_memory_replay"
+required_roles = ["memory-journal", "memory-comb"]
+write_roles = ["memory-comb"]

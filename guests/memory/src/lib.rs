@@ -1,21 +1,24 @@
 //! Core pure-pile Memory journal tools (`memory_raw`, `memory_meta`,
 //! `memory_create`, `memory_correct`, `memory_respan`,
 //! `memory_respan_instants`, `memory_respan_seams`, `memory_tag`,
-//! `memory_list`, `memory_check`, `memory_density`) as a native Rust guest.
+//! `memory_list`, `memory_check`, `memory_density`,
+//! `memory_provenance`, `memory_consolidate`, `memory_replay`) as a native Rust guest.
 //!
 //! Leaves image-transcoding `memory_show`/`memory_turn`, host-path
-//! `memory_image`, BM25 `memory_search`, WeMM `memory_similar`, cover-engine
-//! `memory_context`/`memory_churn`, Archive-scanning `memory_provenance`, and
-//! Comb-cursor `memory_consolidate`/`memory_replay` on built-in Rust. Note on
+//! `memory_image`, BM25 `memory_search`, WeMM `memory_similar`, and cover-engine
+//! `memory_context`/`memory_churn` on built-in Rust. Note on
 //! output-budget ordering: hosted `memory_respan_instants`/`memory_respan_seams`
 //! emit their bounded example lines (at most 3 per category / 12 seam lines)
 //! before `publish_memory` and the closing summary after, whereas `host_abi`
 //! commits staged fragments before emitting the guest's rendered text.
 //!
-//! Compiles `faculties/src/schemas/relations.rs` and
-//! `faculties/src/schemas/blockdag.rs` directly via `#[path]` (zero new
-//! `RustDepKit` crates, zero host-ABI changes) and preserves exact open-world
-//! TribleSpace Memory journal semantics: immutable chunks, intrinsic IDs,
+//! Compiles the Relations, Block DAG, Cognition and Triage schemas
+//! and the hosted Comb resolver via `#[path]` with the default `RustDepKit`.
+//! Both cursor tools require complete Memory and Comb views. Consolidation
+//! publishes the chunk before the cursor. Replay emits the batch before
+//! advancing and returns the status line after the commit.
+//!
+//! Preserves immutable chunks, intrinsic IDs,
 //! identical-text respanning, the DAG correction register, hard `[...](memory:<hex>)`
 //! cross-references, Relations persona attribution (`archive::author`),
 //! optional Files `image_file_id` lossless attachment, optional Archive
@@ -48,6 +51,17 @@ mod relations_schema;
 #[allow(dead_code)]
 #[path = "../../../../faculties/src/schemas/blockdag.rs"]
 mod blockdag_schema;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../../../../faculties/src/schemas/cognition.rs"]
+mod cognition_schema;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../../../../faculties/src/schemas/triage.rs"]
+mod triage_schema;
+
+#[path = "../../../../faculties/src/comb.rs"]
+mod comb_model;
 
 use blockdag_schema::{
     source_projection, DEFAULT_SCOPE_ID as ARCHIVE_SCOPE_ID,
@@ -90,10 +104,28 @@ mod memory_schema {
     }
 }
 
-/// Minimal legacy Archive attributes used for `archive::author` and `memory_meta`.
+/// Comb and legacy Archive attributes for the shared Faculties modules.
 /// Placed at `crate::schemas::archive::archive` so `relations.rs` and `blockdag.rs`
 /// compiled via `#[path]` resolve `crate::schemas::archive::archive::author` directly.
 mod schemas {
+    pub mod memory {
+        pub mod comb {
+            use crate::*;
+
+            pub const DEFAULT_COMB_SCOPE_ID: Id = id_hex!("6CB9F473105A56504531486F14382F78");
+            #[allow(non_upper_case_globals)]
+            pub const kind_comb_cursor: Id = id_hex!("9CB7D5FDC1255FCB3ADC73A5BDEE7337");
+
+            attributes! {
+                "E095C3752346D4FC73841BC8A975368F" as pub cursor_stream: Handle<UTF8String>;
+                "E5BB54261818A75DB8DA622450EAC97E" as pub cursor_persona: Handle<UTF8String>;
+                "79F4E916807654A5A8DDFAE5F402D21D" unsafe as pub cursor_position: NsTAIInterval;
+                "AEF10362CC939FA43CBED29D84CCAC13" as pub cursor_grain: Handle<UTF8String>;
+                "C87DAFECBAA04E7B217C17877EA74839" as pub cursor_anchor: GenId;
+            }
+        }
+    }
+
     pub mod archive {
         pub mod archive {
             use triblespace::prelude::blobencodings::UTF8String;
@@ -170,6 +202,9 @@ erlkonig_guest::export_faculty! {
     "erlkonig_memory_list" => memory_list,
     "erlkonig_memory_check" => memory_check,
     "erlkonig_memory_density" => memory_density,
+    "erlkonig_memory_provenance" => memory_provenance,
+    "erlkonig_memory_consolidate" => memory_consolidate,
+    "erlkonig_memory_replay" => memory_replay,
 }
 
 // ---------------------------------------------------------------------------
@@ -2409,4 +2444,234 @@ fn memory_density(host: &Host) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+fn memory_provenance(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["id"])?;
+    let raw = required_string(host, "id")?;
+    let memory = host.facts(MEMORY_SCOPE_ID);
+    let id =
+        resolve_chunk_id(&memory, &raw).map_err(|e| format!("resolve chunk id `{raw}`: {e}"))?;
+    let start =
+        chunk_start_at(&memory, id).ok_or_else(|| format!("chunk {id:x} has no start_at"))?;
+    let end = chunk_end_at(&memory, id).ok_or_else(|| format!("chunk {id:x} has no end_at"))?;
+    let range = interval_lower(start)..=interval_upper(end);
+    let mut out = format!(
+        "chunk: {id:x}\nrange: {}\n",
+        format_time_range(*range.start(), *range.end())
+    );
+
+    let cognition = host.facts(cognition_schema::DEFAULT_SCOPE_ID);
+    let execs = find!(
+        (result: Id, finished: IntervalValue),
+        pattern!(&cognition, [{
+            ?result @ metadata::tag: &triage_schema::KIND_EXEC_RESULT_ID,
+            metadata::finished_at: ?finished,
+        }])
+    );
+    append_events(&mut out, "cognition exec results", &range, execs);
+
+    // A projection's own time takes precedence even if it falls outside the range.
+    let archive = host.facts(ARCHIVE_SCOPE_ID);
+    let mut times = BTreeMap::new();
+    for (id, t) in find!(
+        (projection: Id, time: IntervalValue),
+        pattern!(&archive, [{
+            ?projection @ metadata::tag: &source_projection::KIND,
+            source_projection::source_timestamp: ?time,
+        }])
+    )
+    .chain(find!(
+        (projection: Id, time: IntervalValue),
+        pattern!(&archive, [
+            { ?projection @ metadata::tag: &source_projection::KIND,
+              source_projection::projects_to: _?block },
+            { _?block @ blockdag_schema::block::timestamp: ?time },
+        ])
+    )) {
+        times.entry(id).or_insert(t);
+    }
+    append_events(&mut out, "archive projections", &range, times);
+    Ok(out)
+}
+
+fn append_events(
+    out: &mut String,
+    label: &str,
+    range: &std::ops::RangeInclusive<i128>,
+    events: impl IntoIterator<Item = (Id, IntervalValue)>,
+) {
+    let mut rows: Vec<_> = events
+        .into_iter()
+        .map(|(id, t)| (interval_lower(t), id))
+        .filter(|(t, _)| range.contains(t))
+        .collect();
+    rows.sort_unstable();
+    writeln!(out, "\n{label} in range: {}", rows.len()).unwrap();
+    for (t, id) in rows {
+        writeln!(out, "  {id:x}  {}", fmt_tai_ns(t)).unwrap();
+    }
+}
+
+use schemas::memory::comb::DEFAULT_COMB_SCOPE_ID as COMB;
+const CONSOLIDATE: &str = "consolidate-edge";
+const REPLAY: &str = "memory-replay";
+
+fn cursor_persona(host: &Host) -> Result<String, String> {
+    let persona = required_string(host, "persona")?;
+    if persona.is_empty() {
+        return Err("persona must be explicit and nonempty".into());
+    }
+    Ok(persona)
+}
+
+fn cursor(
+    host: &Host,
+    stream: &str,
+    persona: &str,
+) -> Result<comb_model::CursorResolution, String> {
+    host.require_complete(MEMORY_SCOPE_ID)?;
+    host.require_complete(COMB)?;
+    comb_model::resolution(&host.facts(COMB), stream, persona)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| closed_cursor(stream, persona))
+}
+
+fn closed_cursor(stream: &str, persona: &str) -> String {
+    if stream == CONSOLIDATE {
+        format!(
+            "no open consolidation edge for persona {persona}: use `memory consolidate start <ts>`"
+        )
+    } else {
+        format!(
+            "no active memory replay for persona {persona}: use `memory replay start <grain> [<from>]`"
+        )
+    }
+}
+
+fn advance(
+    host: &Host,
+    cursor: &comb_model::CursorResolution,
+    stream: &str,
+    persona: String,
+    position: i128,
+    grain: Option<String>,
+) -> Result<(), String> {
+    let (fragment, _) = comb_model::cursor_fragment(comb_model::CursorDraft {
+        stream: stream.into(),
+        persona,
+        position: Some(point_interval(position)?),
+        anchor: None,
+        grain,
+        predecessors: cursor.head_ids().into_iter().collect(),
+        observed_at: BTreeSet::from([host.now_tai()?]),
+    })
+    .map_err(|e| e.to_string())?;
+    host.stage_fragment(COMB, &fragment)
+}
+
+fn memory_consolidate(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["persona", "until", "summary"])?;
+    let raw = required_string(host, "until")?;
+    let until = parse_tai_timestamp(&raw)?;
+    let persona = cursor_persona(host)?;
+    let summary = required_string(host, "summary")?;
+    if summary.is_empty() {
+        return Err("consolidation summary must not be empty".into());
+    }
+    let cursor = cursor(host, CONSOLIDATE, &persona)?;
+    let state = cursor.settled_state().map_err(|e| e.to_string())?;
+    let start = state
+        .position
+        .ok_or_else(|| closed_cursor(CONSOLIDATE, &persona))?;
+    let edge = interval_lower(start);
+    if until <= edge {
+        return Err(format!(
+            "consolidate target {} is not after the open edge {}",
+            fmt_tai_ns(until),
+            fmt_tai_ns(edge)
+        ));
+    }
+    // Like hosted create_chunk, persona selects a track, not a Relations author.
+    let references = resolve_hard_references(&host.facts(MEMORY_SCOPE_ID), &summary)?;
+    let (fragment, id) = build_text_chunk_fragment(
+        summary,
+        None,
+        start,
+        point_interval(until)?,
+        &BTreeSet::new(),
+        &references,
+        None,
+        None,
+        &BTreeSet::from([host.now_tai()?]),
+        None,
+    )?;
+    host.stage_fragment(MEMORY_SCOPE_ID, &fragment)?;
+    advance(host, &cursor, CONSOLIDATE, persona, until, None)?;
+    Ok(format!(
+        "range: {}\nid: {id:x}\nedge → {raw}\n",
+        format_time_range(edge, until)
+    ))
+}
+
+fn memory_replay(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["persona", "count"])?;
+    let persona = cursor_persona(host)?;
+    let count = host.integer("count")?.unwrap_or(5);
+    if count <= 0 {
+        return Err("memory replay batch count must be greater than zero".into());
+    }
+    let cursor = cursor(host, REPLAY, &persona)?;
+    let state = cursor.settled_state().map_err(|e| e.to_string())?;
+    let (Some(position), Some(grain)) = (state.position, state.grain) else {
+        return Err(closed_cursor(REPLAY, &persona));
+    };
+    let texts = host.texts();
+    let grain: View<str> = texts
+        .get(grain)
+        .map_err(|e| format!("read memory replay grain: {e:?}"))?;
+    let grain = grain.to_string();
+    let width = parse_grain(&grain)?;
+    let after = interval_lower(position);
+    let memory = host.facts(MEMORY_SCOPE_ID);
+    let fitting: Vec<_> = collect_chunk_spans(&memory)
+        .into_iter()
+        .filter(|(s, e, _)| e - s <= width)
+        .collect();
+    // Containment is evaluated before the cursor cut: an earlier arc can
+    // still hide a later leaf. Equal-span siblings remain separate readings.
+    let mut batch: Vec<_> = fitting
+        .iter()
+        .copied()
+        .filter(|(s, e, id)| {
+            *s > after
+                && !fitting
+                    .iter()
+                    .any(|(a, b, other)| other != id && a <= s && b >= e && b - a > e - s)
+        })
+        .collect();
+    batch.sort_by_key(|&(s, e, _)| (s, std::cmp::Reverse(e)));
+    if batch.is_empty() {
+        return Ok(format!(
+            "memory replay complete at grain {grain}: nothing after the cursor.\n"
+        ));
+    }
+    let last = batch[batch.len().min(count as usize) - 1].0;
+    let take = batch.partition_point(|(s, _, _)| *s <= last);
+    let mut out = String::new();
+    for &(s, e, id) in &batch[..take] {
+        writeln!(out, "── {} ({id:x})", format_time_range(s, e)).unwrap();
+        if let Some(handle) = chunk_summary_handle(&memory, id) {
+            let text: View<str> = texts.get(handle).map_err(|_| "read chunk summary")?;
+            out.push_str(text.trim_end());
+        }
+        out.push_str("\n\n");
+    }
+    host.emit_before_commit(&out)?;
+    let status = format!(
+        "— batch: {take} chunk(s) at grain {grain}; {} remaining\n",
+        batch.len() - take
+    );
+    advance(host, &cursor, REPLAY, persona, last, Some(grain))?;
+    Ok(status)
 }
