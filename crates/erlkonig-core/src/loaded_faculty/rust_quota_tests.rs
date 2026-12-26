@@ -223,8 +223,11 @@ impl QuotaFixture {
             }
             Ok(())
         };
-        self.hosted
-            .call(tool, Bytes::from(serde_json::to_vec(args)?), &mut Out::new(&mut emit))?;
+        self.hosted.call(
+            tool,
+            Bytes::from(serde_json::to_vec(args)?),
+            &mut Out::new(&mut emit),
+        )?;
         Ok(rendered)
     }
 
@@ -258,15 +261,21 @@ fn quota_guest_record_and_show_text_and_json_match_hosted_byte_for_byte() {
     let fx = QuotaFixture::new();
 
     // Empty collection parity (text, JSON, history).
-    let empty_json = fx.call_guest(SYM_SHOW, false, &json!({"json": true})).unwrap();
+    let empty_json = fx
+        .call_guest(SYM_SHOW, false, &json!({"json": true}))
+        .unwrap();
     let empty_doc: Value = serde_json::from_str(&empty_json.text).unwrap();
     let empty_now_tai = quota::unix_to_tai_ns(empty_doc["now"].as_i64().unwrap());
     assert_eq!(empty_json, fx.render_hosted_show_at(empty_now_tai, true));
     let empty_text = fx.call_guest(SYM_SHOW, false, &json!({})).unwrap();
     assert_eq!(empty_text, fx.render_hosted_show_at(empty_now_tai, false));
     assert_eq!(
-        fx.call_guest(SYM_HISTORY, false, &json!({"since": 1_700_000_000, "until": 1_800_000_000}))
-            .unwrap(),
+        fx.call_guest(
+            SYM_HISTORY,
+            false,
+            &json!({"since": 1_700_000_000, "until": 1_800_000_000})
+        )
+        .unwrap(),
         fx.call_hosted(
             "quota_history",
             &json!({"since": 1_700_000_000, "until": 1_800_000_000})
@@ -355,6 +364,29 @@ fn quota_guest_record_and_show_text_and_json_match_hosted_byte_for_byte() {
         fx.call_hosted("quota_record", &r5_args).unwrap()
     );
 
+    // 4b. Co-occurring 7d weekly + 5h burst window on the same account: verifies
+    //     longest-first display order, `burst cap (paced by 7d)` text, and
+    //     `burst_subwindow_of_secs` JSON parity between guest and hosted.
+    for (win, bucket, used, reset_delta) in [
+        (18_000u64, "gemini-5h", 5.0f64, 4 * 3_600i64),
+        (604_800u64, "gemini-weekly", 52.67f64, 21 * 3_600i64),
+    ] {
+        let args = json!({
+            "provider": "gemini",
+            "account": "acct0005burstpair",
+            "window_secs": win,
+            "used": used,
+            "resets_at": now_unix + reset_delta,
+            "observed_at": now_unix - 60,
+            "host": "node-a",
+            "bucket": bucket
+        });
+        assert_eq!(
+            fx.call_guest(SYM_RECORD, true, &args).unwrap(),
+            fx.call_hosted("quota_record", &args).unwrap()
+        );
+    }
+
     // 5. Record with omitted `observed_at` (uses host.now_tai()) and check it
     //    appears in hosted `quota_show`.
     let r6_guest = fx
@@ -437,7 +469,9 @@ fn quota_guest_record_and_show_text_and_json_match_hosted_byte_for_byte() {
     // Compare guest `quota_show --json` byte-for-byte against hosted rendered at
     // the exact sub-second `now_tai` instant the guest observed (recovered from
     // `acct0001aabbccdd`'s running 18,000 s window where `1.8e13 < 2^53`).
-    let guest_json = fx.call_guest(SYM_SHOW, false, &json!({"json": true})).unwrap();
+    let guest_json = fx
+        .call_guest(SYM_SHOW, false, &json!({"json": true}))
+        .unwrap();
     let doc: Value = serde_json::from_str(&guest_json.text).unwrap();
     let guest_now_unix = doc["now"].as_i64().unwrap();
     assert!((guest_now_unix - now_unix).abs() <= 10);
@@ -468,11 +502,10 @@ fn quota_guest_record_and_show_text_and_json_match_hosted_byte_for_byte() {
     // sub-second ns, which can shift `format_percent` by 0.01% or `left` by 1s
     // if compared at `.000`). Check exact parity against `guest_now_tai` or any
     // 10ms step across that tiny interval.
-    let matched = (0..=((after_now_unix - guest_now_unix + 1) * 100))
-        .any(|step| {
-            let t = quota::unix_to_tai_ns(guest_now_unix) + i128::from(step) * 10_000_000;
-            fx.render_hosted_show_at(t, false) == guest_text
-        });
+    let matched = (0..=((after_now_unix - guest_now_unix + 1) * 100)).any(|step| {
+        let t = quota::unix_to_tai_ns(guest_now_unix) + i128::from(step) * 10_000_000;
+        fx.render_hosted_show_at(t, false) == guest_text
+    });
     assert!(
         matched,
         "guest_text did not match hosted in {guest_now_unix}..={after_now_unix}:\n--- guest ---\n{}\n--- hosted ---\n{}",
@@ -583,10 +616,14 @@ fn quota_guest_status_missing_blob_isolates_to_status_error_and_partial_cover_st
     assert!(text_res.text.contains("claude 5h acct acct_resilie"));
     assert!(text_res.text.contains("provider status: unreadable:"));
 
-    let json_res = fx.call_guest(SYM_SHOW, false, &json!({"json": true})).unwrap();
+    let json_res = fx
+        .call_guest(SYM_SHOW, false, &json!({"json": true}))
+        .unwrap();
     let doc: Value = serde_json::from_str(&json_res.text).unwrap();
     assert_eq!(doc["shown"], 1);
-    assert!(doc["status_error"].as_str().is_some_and(|s| s.contains("status description")));
+    assert!(doc["status_error"]
+        .as_str()
+        .is_some_and(|s| s.contains("status description")));
     assert_eq!(doc["provider_status"].as_array().unwrap().len(), 0);
 
     // Commit an unindexed foundation in Quota (without updating Rank9) and verify
@@ -650,10 +687,18 @@ fn quota_guest_refuses_invalid_args_validation_errors_and_read_only_pin() {
     let before = fx.quota_foundation_count();
 
     // Unknown arguments refused across all 3 tools.
-    assert!(fx.call_guest(SYM_SHOW, false, &json!({"extra": 1})).is_err());
-    assert!(fx.call_guest(SYM_SHOW, false, &json!({"json": "yes"})).is_err());
     assert!(fx
-        .call_guest(SYM_HISTORY, false, &json!({"since": 100, "until": 200, "extra": 1}))
+        .call_guest(SYM_SHOW, false, &json!({"extra": 1}))
+        .is_err());
+    assert!(fx
+        .call_guest(SYM_SHOW, false, &json!({"json": "yes"}))
+        .is_err());
+    assert!(fx
+        .call_guest(
+            SYM_HISTORY,
+            false,
+            &json!({"since": 100, "until": 200, "extra": 1})
+        )
         .is_err());
     assert!(fx
         .call_guest(SYM_HISTORY, false, &json!({"since": 200, "until": 100}))
@@ -780,7 +825,8 @@ fn quota_guest_compiles_with_default_rust_dep_kit_and_runs() {
     .expect("build default erlkonig-guest RustDepKit");
 
     let quota_src_dir = guests_dir.join("quota/src");
-    let schemas_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../faculties/src/schemas");
+    let schemas_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../faculties/src/schemas");
     let lib_src = std::fs::read_to_string(quota_src_dir.join("lib.rs"))
         .unwrap()
         .replace(
@@ -855,7 +901,9 @@ fn quota_guest_compiles_with_default_rust_dep_kit_and_runs() {
         fx.call_hosted("quota_history", &hist_args).unwrap()
     );
 
-    let show_json = fx.call_guest(SYM_SHOW, false, &json!({"json": true})).unwrap();
+    let show_json = fx
+        .call_guest(SYM_SHOW, false, &json!({"json": true}))
+        .unwrap();
     let doc: Value = serde_json::from_str(&show_json.text).unwrap();
     let now_tai = quota::unix_to_tai_ns(doc["now"].as_i64().unwrap());
     assert_eq!(show_json, fx.render_hosted_show_at(now_tai, true));

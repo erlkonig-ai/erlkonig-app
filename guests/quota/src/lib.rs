@@ -11,6 +11,7 @@
 //! `Europe/Berlin` CET/CEST rendering, and byte-for-byte text/JSON parity
 //! with hosted `faculties::quota`.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -506,7 +507,12 @@ fn read_text(texts: &HostTexts<'_>, handle: TextHandle, what: &str) -> Result<St
     let raw = texts
         .try_get_raw(handle.raw)
         .map_err(|err| format!("read Quota {what} {}: {err}", hex_encode(&handle.raw)))?
-        .ok_or_else(|| format!("read Quota {what} {}: blob missing", hex_encode(&handle.raw)))?;
+        .ok_or_else(|| {
+            format!(
+                "read Quota {what} {}: blob missing",
+                hex_encode(&handle.raw)
+            )
+        })?;
     std::str::from_utf8(raw.as_ref())
         .map(str::to_owned)
         .map_err(|err| format!("read Quota {what} {}: {err}", hex_encode(&handle.raw)))
@@ -770,6 +776,69 @@ fn pace_summary(derived: &Derived) -> String {
         (Some(p), Some(delta)) => format!("{delta:+.2} pp vs even usage ({})", p.label()),
         (Some(p), None) => p.label().to_owned(),
         _ => "no verdict".to_owned(),
+    }
+}
+
+fn longest_window_per_account(groups: &[QuotaGroup]) -> BTreeMap<(Option<&str>, Id, &str), i64> {
+    let mut longest = BTreeMap::new();
+    for group in groups {
+        let key = (
+            group.provider_name.as_deref(),
+            group.provider,
+            group.account.as_str(),
+        );
+        longest
+            .entry(key)
+            .and_modify(|max: &mut i64| {
+                if group.window_secs > *max {
+                    *max = group.window_secs;
+                }
+            })
+            .or_insert(group.window_secs);
+    }
+    longest
+}
+
+fn burst_subwindow_of(
+    group: &QuotaGroup,
+    longest: &BTreeMap<(Option<&str>, Id, &str), i64>,
+) -> Option<i64> {
+    let key = (
+        group.provider_name.as_deref(),
+        group.provider,
+        group.account.as_str(),
+    );
+    longest
+        .get(&key)
+        .copied()
+        .filter(|&max_secs| group.window_secs < max_secs)
+}
+
+fn ordered_for_display(groups: &[QuotaGroup]) -> Vec<&QuotaGroup> {
+    let mut ordered: Vec<&QuotaGroup> = groups.iter().collect();
+    ordered.sort_by(|left, right| {
+        (
+            &left.provider_name,
+            left.provider,
+            &left.account,
+            Reverse(left.window_secs),
+            &left.bucket,
+        )
+            .cmp(&(
+                &right.provider_name,
+                right.provider,
+                &right.account,
+                Reverse(right.window_secs),
+                &right.bucket,
+            ))
+    });
+    ordered
+}
+
+fn pacing_field(derived: &Derived, burst_of: Option<i64>) -> String {
+    match burst_of {
+        Some(parent_secs) => format!("burst cap (paced by {})", format_window(parent_secs)),
+        None => format!("pace {}", pace_summary(derived)),
     }
 }
 
@@ -1145,19 +1214,21 @@ fn render_show_text(view: &QuotaView) -> String {
     if view.groups.is_empty() {
         let _ = writeln!(out, "- (no observations recorded)");
     }
-    for group in &view.groups {
+    let longest = longest_window_per_account(&view.groups);
+    for group in ordered_for_display(&view.groups) {
         let derived = derive(view.now, group);
+        let burst_of = burst_subwindow_of(group, &longest);
         let stale = if derived.stale { " STALE" } else { "" };
         let _ = writeln!(
             out,
-            "{} {}{} acct {}: quota {}; window {}; pace {}; age {}{}; resets {}; host {}",
+            "{} {}{} acct {}: quota {}; window {}; {}; age {}{}; resets {}; host {}",
             provider_label(&group.provider_name, group.provider),
             format_window(group.window_secs),
             bucket_label(group.bucket.as_deref()),
             short_account(&group.account),
             quota_summary(group),
             window_summary(&derived),
-            pace_summary(&derived),
+            pacing_field(&derived, burst_of),
             format_age(derived.age_seconds),
             stale,
             joined(&group.resets_at, |at| format_instant(tai_ns_to_unix(*at))),
@@ -1184,12 +1255,17 @@ fn render_show_text(view: &QuotaView) -> String {
 }
 
 fn render_show_json(view: &QuotaView) -> String {
-    let groups: Vec<JsonVal> = view
-        .groups
-        .iter()
+    let longest = longest_window_per_account(&view.groups);
+    let groups: Vec<JsonVal> = ordered_for_display(&view.groups)
+        .into_iter()
         .map(|group| {
             let derived = derive(view.now, group);
-            let resets: Vec<i64> = group.resets_at.iter().map(|at| tai_ns_to_unix(*at)).collect();
+            let burst_of = burst_subwindow_of(group, &longest);
+            let resets: Vec<i64> = group
+                .resets_at
+                .iter()
+                .map(|at| tai_ns_to_unix(*at))
+                .collect();
             let resets_text: Vec<String> = resets.iter().map(|at| format_instant(*at)).collect();
             let remaining: Vec<f64> = group
                 .used_percent
@@ -1201,6 +1277,7 @@ fn render_show_json(view: &QuotaView) -> String {
                 ("account", JsonVal::Str(group.account.clone())),
                 ("age_secs", JsonVal::Int(derived.age_seconds)),
                 ("bucket", JsonVal::from_opt_str(group.bucket.clone())),
+                ("burst_subwindow_of_secs", JsonVal::from_opt_i64(burst_of)),
                 ("elapsed_percent", JsonVal::from_opt_f64(derived.elapsed)),
                 ("event", JsonVal::Str(format!("{:x}", group.event))),
                 (
@@ -1208,7 +1285,10 @@ fn render_show_json(view: &QuotaView) -> String {
                     JsonVal::one_or_many(&group.host, |h| JsonVal::Str(h.clone())),
                 ),
                 ("observed_at", JsonVal::Int(tai_ns_to_unix(group.observed))),
-                ("pace", JsonVal::from_opt_static(derived.pace.map(Pace::label))),
+                (
+                    "pace",
+                    JsonVal::from_opt_static(derived.pace.map(Pace::label)),
+                ),
                 (
                     "pace_delta_points",
                     JsonVal::from_opt_f64(derived.pace_delta),
@@ -1269,10 +1349,7 @@ fn render_show_json(view: &QuotaView) -> String {
             let age = status_age_seconds(view.now, status);
             JsonVal::Object(vec![
                 ("age_secs", JsonVal::Int(age)),
-                (
-                    "components_not_operational",
-                    json_items(&status.components),
-                ),
+                ("components_not_operational", json_items(&status.components)),
                 (
                     "description",
                     JsonVal::one_or_many(&status.description, |s| JsonVal::Str(s.clone())),
@@ -1292,8 +1369,14 @@ fn render_show_json(view: &QuotaView) -> String {
                     "provider",
                     JsonVal::Str(provider_label(&status.provider_name, status.provider)),
                 ),
-                ("provider_id", JsonVal::Str(format!("{:x}", status.provider))),
-                ("source", JsonVal::Str("provider's own status page".to_owned())),
+                (
+                    "provider_id",
+                    JsonVal::Str(format!("{:x}", status.provider)),
+                ),
+                (
+                    "source",
+                    JsonVal::Str("provider's own status page".to_owned()),
+                ),
                 ("stale", JsonVal::Bool(age > STATUS_STALE_AFTER_SECONDS)),
             ])
         })
