@@ -14,13 +14,11 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use faculties::mcp::{self, Bytes, Tool};
 use faculties::out::Out;
-use faculties::storage::Storage;
+use faculties::storage::{Storage, stored_facts_with_residual};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use triblespace::core::blob::IntoBlob;
-use triblespace::core::collection::{
-    Collection, CollectionHandle, CollectionSnapshotExt,
-};
+use triblespace::core::collection::CollectionHandle;
 use triblespace::core::metadata;
 use triblespace::core::query::register::{ObservationOrder, maximal};
 use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
@@ -395,18 +393,6 @@ fn read_raw_bytes(
         .map_err(|error| anyhow!("read raw bytes blob: {error:?}"))
 }
 
-fn read_fact_collection(
-    collection: Collection<blobencodings::SimpleArchive>,
-    snapshot: &triblespace::core::repo::pile::PileSnapshot,
-) -> Result<TribleSet> {
-    let observed = snapshot
-        .collection(collection)
-        .map_err(|error| anyhow!("observe collection: {error:?}"))?;
-    observed
-        .view::<TribleSet>()
-        .map_err(|error| anyhow!("materialize collection facts: {error:?}"))
-}
-
 struct RevisionSummary {
     revision_id: Id,
     tool_name: String,
@@ -436,7 +422,7 @@ fn list_all_revisions(storage: &Storage) -> Result<Vec<RevisionSummary>> {
         let faculty_col =
             storage.open_collection_read_as(writer.store(), FACULTY_SCOPE_ID, &node, runtime)?;
         let snapshot = writer.store().snapshot()?;
-        let facts = read_fact_collection(faculty_col, &snapshot)?;
+        let facts = stored_facts_with_residual(&snapshot, faculty_col)?;
         let order = ObservationOrder::new(&facts, metadata::supersedes.id());
         let maximal_ids: BTreeSet<Id> = find!(
             rev_id: Id,
@@ -579,7 +565,7 @@ fn maximal_revision_heads_for_tool(storage: &Storage, tool_name: &str) -> Result
         let faculty_col =
             storage.open_collection_read_as(writer.store(), FACULTY_SCOPE_ID, &node, runtime)?;
         let snapshot = writer.store().snapshot()?;
-        let facts = read_fact_collection(faculty_col, &snapshot)?;
+        let facts = stored_facts_with_residual(&snapshot, faculty_col)?;
         let order = ObservationOrder::new(&facts, metadata::supersedes.id());
         let mut heads = Vec::new();
         for (rev_id, name_h) in find!(
@@ -612,7 +598,7 @@ fn maximal_selection_heads_for_tool(storage: &Storage, tool_name: &str) -> Resul
             runtime,
         )?;
         let snapshot = writer.store().snapshot()?;
-        let facts = read_fact_collection(sel_col, &snapshot)?;
+        let facts = stored_facts_with_residual(&snapshot, sel_col)?;
         let order = ObservationOrder::new(&facts, metadata::supersedes.id());
         let mut heads = Vec::new();
         for (sel_id, name_h) in find!(
@@ -684,7 +670,7 @@ fn read_code_unit_source(storage: &Storage, code_ref: &CodeSourceRef) -> Result<
         let code_col =
             storage.open_collection_read_as(writer.store(), CODE_SCOPE, &node, runtime)?;
         let snapshot = writer.store().snapshot()?;
-        let facts = read_fact_collection(code_col, &snapshot)?;
+        let facts = stored_facts_with_residual(&snapshot, code_col)?;
         let mut content_handles = BTreeSet::new();
         for content_h in find!(
             content_h: Inline<inlineencodings::Handle<blobencodings::RawBytes>>,
@@ -743,7 +729,7 @@ fn read_revision_detail(storage: &Storage, rev_id: Id) -> Result<(Option<String>
         let faculty_col =
             storage.open_collection_read_as(writer.store(), FACULTY_SCOPE_ID, &node, runtime)?;
         let snapshot = writer.store().snapshot()?;
-        let facts = read_fact_collection(faculty_col, &snapshot)?;
+        let facts = stored_facts_with_residual(&snapshot, faculty_col)?;
         let schema_text = match find!(
             h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
             pattern!(&facts, [{ rev_id @ loaded_faculty::schema::input_schema: ?h }])
