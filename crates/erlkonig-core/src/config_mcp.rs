@@ -66,8 +66,8 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "config_create_workspace",
-        description: "Create a named workspace in this node's one store with its existing identity. Pass destination as 'new' or an admitted source handle to use one collection for all workspace tools, including Memory, Archive and Secrets. Every reader has access to the whole collection. For a restricted project pass collection as 'new' for one fresh private source or an exact admitted root for one existing source. Project roles share that collection. This does not configure a resident home, private journal, archive, credentials or delivery receipts. READ access covers the entire collection. Choose at most one of destination, collection and routes. Otherwise omit routes to create a fresh private collection bundle, or supply a nonempty complete list of existing local role/root choices from config_list_collections. After successful workspace publication, newly requested roots are separately selected for native sync. A selection failure does not roll back publication: reinspect before retrying. No sharing grant, key, path, secret or global workspace default is changed. Pass the observation from config_inspect; returns the exact workspace revision for ordinary faculty calls.",
-        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"label":{"type":"string"},"destination":{"type":"string","minLength":1},"collection":{"type":"string","minLength":1},"routes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"role":{"type":"string"},"root":{"type":"string"}},"required":["role","root"],"additionalProperties":false}}},"required":["observation","label"],"additionalProperties":false}"#,
+        description: "Create a named workspace in this node's one store with its existing identity. Pass destination as 'new' or an admitted source handle to use one collection for all workspace tools, including Memory, Archive and Secrets. Every reader has access to the whole collection. For a restricted project pass collection as 'new' for one fresh private source or an exact admitted root for one existing source. Project roles share that collection. This does not configure a resident home, private journal, archive, credentials or delivery receipts. READ access covers the entire collection. When minting a fresh destination or collection ('new'), pass optional quorum {roots, threshold} to bind a multi-root READ/WRITE quorum policy (including this node's own public identity; on keyed nodes every root's ML-DSA-44 public key blob must already be resident locally). Choose at most one of destination, collection and routes. Otherwise omit routes to create a fresh private collection bundle, or supply a nonempty complete list of existing local role/root choices from config_list_collections. After successful workspace publication, newly requested roots are separately selected for native sync. A selection failure does not roll back publication: reinspect before retrying. No sharing grant, key, path, secret or global workspace default is changed. Pass the observation from config_inspect; returns the exact workspace revision for ordinary faculty calls.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"label":{"type":"string"},"destination":{"type":"string","minLength":1},"collection":{"type":"string","minLength":1},"quorum":{"type":"object","properties":{"roots":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"threshold":{"type":"integer","minimum":1}},"required":["roots","threshold"],"additionalProperties":false},"routes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"role":{"type":"string"},"root":{"type":"string"}},"required":["role","root"],"additionalProperties":false}}},"required":["observation","label"],"additionalProperties":false}"#,
     },
     Tool {
         name: "config_edit_workspace",
@@ -200,9 +200,17 @@ struct Route {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Quorum {
+    roots: Vec<String>,
+    threshold: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Create {
     destination: Option<String>,
     collection: Option<String>,
+    quorum: Option<Quorum>,
     observation: String,
     label: String,
     routes: Option<Vec<Route>>,
@@ -761,6 +769,10 @@ impl ConfigMcp {
                 if direct && args.collection.is_some() {
                     bail!("choose either a direct destination or a restricted project collection");
                 }
+                let quorum = args
+                    .quorum
+                    .as_ref()
+                    .map(|q| (q.roots.as_slice(), q.threshold));
                 let id = if let Some(source) = args.destination.or(args.collection) {
                     if args.routes.is_some() {
                         bail!("choose either one collection or explicit routes");
@@ -769,12 +781,18 @@ impl ConfigMcp {
                         "new" => None,
                         handle => Some(parse_handle(handle)?),
                     };
+                    if root.is_some() && quorum.is_some() {
+                        bail!("quorum policy applies only when minting a new destination or collection ('new')");
+                    }
                     if direct {
-                        node.create_direct_workspace(&view, &args.label, root)?
+                        node.create_direct_workspace_with_quorum(&view, &args.label, root, quorum)?
                     } else {
-                        node.create_project(&view, &args.label, root)?
+                        node.create_project_with_quorum(&view, &args.label, root, quorum)?
                     }
                 } else if let Some(choices) = args.routes {
+                    if quorum.is_some() {
+                        bail!("quorum policy applies only when minting a new destination or collection ('new')");
+                    }
                     let discovery = Discovery::from_snapshot(
                         view.observed.snapshot().clone(),
                         node.writer.id(),
@@ -783,6 +801,9 @@ impl ConfigMcp {
                     value.routes = routes(&discovery, choices)?;
                     node.put_workspace(&view, &value)?
                 } else {
+                    if quorum.is_some() {
+                        bail!("quorum policy applies only when minting a new destination or collection ('new')");
+                    }
                     node.create_workspace(&view, &args.label)?
                 };
                 json!({"workspace":format!("{id:X}")})

@@ -3718,7 +3718,7 @@ fn single_collection_workspace_activates_only_an_admitted_root() {
     assert_eq!(local.label, "Local");
     assert!(recipient.admission(&local).iter().all(|pair| *pair == (true, false)));
     assert!(call(&recipient.dispatch, "goals_add", json!({
-        "workspace":accepted["workspace"], "title":"denied"
+        "workspace":accepted["workspace"], "title":"read_denied"
     })).is_err());
 }
 
@@ -5495,7 +5495,7 @@ fn config_direct_workspace_admission_preserves_read_only_access() -> Result<()> 
     assert_eq!(recipient.inspect()["workspaces"][0]["destination"], handle);
     call(&recipient.dispatch, "goals_list", json!({"workspace":local}))?;
     assert!(call(&recipient.dispatch, "goals_add", json!({
-        "workspace":local,"title":"denied"
+        "workspace":local,"title":"read_denied"
     })).is_err());
     assert_eq!(recipient.proofs(), proofs);
     Ok(())
@@ -6450,5 +6450,483 @@ fn keyed_share_workspace_supports_direct_bundle_quorum_delegation_pending_and_en
     assert_eq!(q_row2["admitted"]["read"], true);
     assert_eq!(q_row2["admitted"]["write"], true);
 
+    Ok(())
+}
+
+
+#[test]
+fn config_create_workspace_supports_multi_root_quorum_keyed_and_legacy() -> Result<()> {
+    use triblespace::core::blob::Blob;
+    use triblespace::core::collection::{descriptor, successor};
+    use triblespace::core::repo::{BlobStoreGet, BlobStorePut, SnapshotSource, StorageFlush, transfer};
+    use triblespace::core::signing::SigningPublicKey;
+
+    let a = Fixture::with_keyed(true);
+    let b = Fixture::with_keyed(true);
+    let c = Fixture::with_keyed(true);
+
+    let pk_a: Blob<SigningPublicKey> = {
+        let g = a.config.node.lock().unwrap();
+        g.as_ref().unwrap().writer.keyed().unwrap().public_key().clone()
+    };
+    let pk_b: Blob<SigningPublicKey> = {
+        let g = b.config.node.lock().unwrap();
+        g.as_ref().unwrap().writer.keyed().unwrap().public_key().clone()
+    };
+    let pk_c: Blob<SigningPublicKey> = {
+        let g = c.config.node.lock().unwrap();
+        g.as_ref().unwrap().writer.keyed().unwrap().public_key().clone()
+    };
+    let id_a = hex::encode(pk_a.get_handle().raw);
+    let id_b = hex::encode(pk_b.get_handle().raw);
+    let id_c = hex::encode(pk_c.get_handle().raw);
+
+    let obs_before = a.inspect()["observation"].clone();
+    // Missing resident key blob for B must refuse without changing Config.
+    let err_missing = a
+        .call(
+            "config_create_workspace",
+            json!({
+                "observation": obs_before,
+                "label": "Quorum Missing Key",
+                "destination": "new",
+                "quorum": {"roots": [id_a, id_b, id_c], "threshold": 1},
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err_missing.contains("not resident"), "{err_missing}");
+    assert_eq!(a.inspect()["observation"], obs_before);
+
+    // Deliver B and C public key blobs to A, and A/C to B.
+    for (node, pks) in [(&a, &[&pk_b, &pk_c][..]), (&b, &[&pk_a, &pk_c][..])] {
+        let mut g = node.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        for pk in pks {
+            n.pile.put::<SigningPublicKey, _>((*pk).clone())?;
+        }
+        n.pile.flush()?;
+    }
+
+    // Negative controls: bare bundle, duplicate root, omitting self, invalid threshold.
+    for bad in [
+        json!({"observation": obs_before, "label": "Bare", "quorum": {"roots": [id_a, id_b], "threshold": 1}}),
+        json!({"observation": obs_before, "label": "Dup", "destination": "new", "quorum": {"roots": [id_a, id_a], "threshold": 1}}),
+        json!({"observation": obs_before, "label": "NoSelf", "destination": "new", "quorum": {"roots": [id_b, id_c], "threshold": 1}}),
+        json!({"observation": obs_before, "label": "ZeroThresh", "destination": "new", "quorum": {"roots": [id_a, id_b], "threshold": 0}}),
+        json!({"observation": obs_before, "label": "HighThresh", "destination": "new", "quorum": {"roots": [id_a, id_b], "threshold": 3}}),
+    ] {
+        assert!(a.call("config_create_workspace", bad).is_err());
+    }
+    assert_eq!(a.inspect()["observation"], obs_before);
+
+    // 1. Keyed 1-of-3 quorum direct destination (D_private shape).
+    let ws_id = a.call(
+        "config_create_workspace",
+        json!({
+            "observation": a.inspect()["observation"],
+            "label": "Colony Private Quorum",
+            "destination": "new",
+            "quorum": {"roots": [id_a, id_b, id_c], "threshold": 1},
+        }),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dest_str = a.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == ws_id)
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dest = parse_handle(&dest_str)?;
+
+    // Passing quorum against an existing handle must be refused.
+    assert!(
+        a.call(
+            "config_create_workspace",
+            json!({
+                "observation": a.inspect()["observation"],
+                "label": "Existing With Quorum",
+                "destination": dest_str,
+                "quorum": {"roots": [id_a, id_b], "threshold": 1},
+            }),
+        )
+        .is_err()
+    );
+
+    let aud = a.call("config_collection_audience", json!({"roots": [dest_str]}))?;
+    let col = &aud["collections"][&dest_str];
+    assert_eq!(col["status"], "ok");
+    assert_eq!(col["kind"], "keyed");
+    assert_eq!(col["proof_count"], 0);
+    assert_eq!(col["observed_subject_count"], 3);
+    for peer in [&id_a, &id_b, &id_c] {
+        let subj = &col["observed_subjects"][peer];
+        assert_eq!(subj["observed_as"]["policy_root"], true, "peer {peer}");
+        assert_eq!(subj["invocation"]["read"]["outcome"], "met", "peer {peer}");
+        assert_eq!(subj["invocation"]["keyed_write"]["outcome"], "met", "peer {peer}");
+        assert_eq!(subj["delegation"]["read"]["outcome"], "met", "peer {peer}");
+        assert_eq!(subj["delegation"]["write"]["outcome"], "met", "peer {peer}");
+    }
+
+    // Replicate only the descriptor + its referenced blobs to B (ZERO proofs) and verify B self-admits!
+    {
+        let mut ga = a.config.node.lock().unwrap();
+        let snap = ga.as_mut().unwrap().pile.snapshot()?;
+        let mut blobs = BTreeSet::from([dest.transmute()]);
+        let facts: TribleSet = snap.get(dest)?;
+        if let Ok(Some(name)) = descriptor::name(&facts) {
+            blobs.insert(name.transmute());
+        }
+        for kb in successor::ml_dsa_44_bindings(&facts) {
+            blobs.insert(kb.definition.transmute());
+            if let Some(ks) = kb.roots {
+                for k in ks {
+                    blobs.insert(k.transmute());
+                }
+            }
+        }
+        let mut gb = b.config.node.lock().unwrap();
+        let bn = gb.as_mut().unwrap();
+        for copied in transfer(&snap, &mut bn.pile, blobs) {
+            copied?;
+        }
+        bn.pile.flush()?;
+    }
+    let ws_b = b.call(
+        "config_create_workspace",
+        json!({
+            "observation": b.inspect()["observation"],
+            "label": "Colony Private on B",
+            "destination": dest_str,
+        }),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!ws_b.is_empty());
+
+    // 2. Keyed 2-of-2 quorum restricted project (collection: "new").
+    let proj_ws = a.call(
+        "config_create_workspace",
+        json!({
+            "observation": a.inspect()["observation"],
+            "label": "Quorum Project 2of2",
+            "collection": "new",
+            "quorum": {"roots": [id_a, id_b], "threshold": 2},
+        }),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let proj_root = a.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == proj_ws)
+        .unwrap()["roles"][0]["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Under a 2-of-2 quorum, A alone is not yet READ-admitted (1 < 2), so
+    // config_collection_audience rightly gates private descriptor fields, while
+    // the descriptor itself carries threshold=2 over {A, B} for READ and WRITE.
+    let proj_aud = a.call("config_collection_audience", json!({"roots": [proj_root]}))?;
+    assert_eq!(proj_aud["collections"][&proj_root]["status"], "read_denied");
+    {
+        let proj_handle = parse_handle(&proj_root)?;
+        let mut g = a.config.node.lock().unwrap();
+        let snap = g.as_mut().unwrap().pile.snapshot()?;
+        let facts: TribleSet = snap.get(proj_handle)?;
+        let bindings = successor::ml_dsa_44_bindings(&facts);
+        assert_eq!(bindings.len(), 2);
+        for kb in bindings {
+            assert_eq!(kb.threshold, 2);
+            let roots: BTreeSet<[u8; 32]> = kb.roots.unwrap().into_iter().map(|h| h.raw).collect();
+            assert_eq!(roots, BTreeSet::from([pk_a.get_handle().raw, pk_b.get_handle().raw]));
+        }
+    }
+
+    // 3. Legacy Ed25519 1-of-3 quorum direct destination.
+    let leg = Fixture::new();
+    let leg_a = leg.inspect()["node_id"].as_str().unwrap().to_owned();
+    let leg_b = hex::encode(ed25519_dalek::SigningKey::from_bytes(&[71; 32]).verifying_key().to_bytes());
+    let leg_c = hex::encode(ed25519_dalek::SigningKey::from_bytes(&[72; 32]).verifying_key().to_bytes());
+    let leg_ws = leg.call(
+        "config_create_workspace",
+        json!({
+            "observation": leg.inspect()["observation"],
+            "label": "Legacy 1of3",
+            "destination": "new",
+            "quorum": {"roots": [leg_a, leg_b, leg_c], "threshold": 1},
+        }),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let leg_dest = leg.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == leg_ws)
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let leg_aud = leg.call("config_collection_audience", json!({"roots": [leg_dest]}))?;
+    let leg_col = &leg_aud["collections"][&leg_dest];
+    assert_eq!(leg_col["status"], "ok");
+    assert_eq!(leg_col["kind"], "legacy");
+    assert_eq!(leg_col["observed_subject_count"], 3);
+    for peer in [&leg_a, &leg_b, &leg_c] {
+        let subj = &leg_col["observed_subjects"][peer];
+        assert_eq!(subj["observed_as"]["policy_root"], true, "legacy peer {peer}");
+        assert_eq!(subj["invocation"]["read"]["outcome"], "met", "legacy peer {peer}");
+        assert_eq!(subj["invocation"]["write"]["outcome"], "met", "legacy peer {peer}");
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_migration_allows_health_reporting_at_destination_while_blocking_source_overlap() -> Result<()> {
+    let a = Fixture::with_keyed(true);
+    let b = Fixture::with_keyed(true);
+    let pk_a = {
+        let g = a.config.node.lock().unwrap();
+        g.as_ref().unwrap().writer.keyed().unwrap().public_key().clone()
+    };
+    let pk_b = {
+        let g = b.config.node.lock().unwrap();
+        g.as_ref().unwrap().writer.keyed().unwrap().public_key().clone()
+    };
+    {
+        let mut g = a.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        n.pile.put::<triblespace::core::signing::SigningPublicKey, _>(pk_b.clone())?;
+        n.pile.flush()?;
+    }
+    let id_a = hex::encode(pk_a.get_handle().raw);
+    let id_b = hex::encode(pk_b.get_handle().raw);
+
+    // Create a multi-role workspace (private shape) and seed a Goal.
+    let old_ws = a.call(
+        "config_create_workspace",
+        json!({
+            "observation": a.inspect()["observation"],
+            "label": "private",
+        }),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_health_str = a.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == old_ws)
+        .unwrap()["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"] == "swarm-health")
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_compass_str = a.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == old_ws)
+        .unwrap()["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"] == "compass")
+        .unwrap()["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_compass = parse_handle(&old_compass_str)?;
+    call(
+        &a.dispatch,
+        "goals_add",
+        json!({"workspace": old_ws, "title": "before switch"}),
+    )?;
+
+    // Mint a 1-of-2 quorum destination and withdraw the staging alias.
+    let stage_ws = a.call(
+        "config_create_workspace",
+        json!({
+            "observation": a.inspect()["observation"],
+            "label": "private-dest-stage",
+            "destination": "new",
+            "quorum": {"roots": [id_a, id_b], "threshold": 1},
+        }),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dest_str = a.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == stage_ws)
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.call(
+        "config_remove_workspace",
+        json!({"observation": a.inspect()["observation"], "workspace": stage_ws}),
+    )?;
+
+    // Point health_reporting at old_swarm_health -> carry & switch MUST block!
+    a.call(
+        "config_set_health_reporting",
+        json!({"observation": a.inspect()["observation"], "root": old_health_str}),
+    )?;
+    let blocked_carry = a.call(
+        "config_carry_workspace_sources",
+        json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": old_ws,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": false,
+        }),
+    )?;
+    assert_eq!(blocked_carry["ready_to_apply"], false);
+    assert!(
+        blocked_carry["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap_or("").contains("reporting overlap")),
+        "{blocked_carry}"
+    );
+
+    // Move health_reporting straight onto dest and publish a live health report there!
+    a.call(
+        "config_set_health_reporting",
+        json!({"observation": a.inspect()["observation"], "root": dest_str}),
+    )?;
+    {
+        let mut reporter = crate::swarm_health::Reporter::default();
+        let mut g = a.config.node.lock().unwrap();
+        reporter.publish(g.as_mut().unwrap(), None)?;
+    }
+
+    // Carry + switch MUST succeed while health_reporting stays live on dest!
+    let carried = a.call(
+        "config_carry_workspace_sources",
+        json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": old_ws,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    )?;
+    assert_eq!(carried["applied"], true);
+    assert_eq!(carried["blockers"], json!([]));
+
+    let switched = a.call(
+        "config_switch_workspace_destination",
+        json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": old_ws,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    )?;
+    assert_eq!(switched["applied"], true);
+    assert_eq!(switched["blockers"], json!([]));
+    let new_ws = switched["successor_workspace"].as_str().unwrap().to_owned();
+    assert_eq!(a.inspect()["health_reporting"]["root"], dest_str);
+
+    // Late write to old compass root -> post-switch catch-up MUST succeed while health_reporting == dest!
+    {
+        let mut g = a.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let col = Collection::<blobencodings::SimpleArchive>::open(&n.pile.snapshot()?, old_compass)?;
+        let late = entity! {
+            metadata::name: "late post-switch record",
+        };
+        n.writer.commit(&mut n.pile, col, late)?;
+    }
+    let catchup = a.call(
+        "config_carry_workspace_sources",
+        json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": old_ws,
+            "successor_workspace": new_ws,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    )?;
+    assert_eq!(catchup["applied"], true);
+    assert_eq!(catchup["blockers"], json!([]));
+    assert!(catchup["carry"]["carried_net_new"].as_u64().unwrap() >= 1);
+
+    // Negative control: sync_telemetry set to dest MUST still block!
+    a.call(
+        "config_set_sync_telemetry",
+        json!({
+            "observation": a.inspect()["observation"],
+            "destination": {"root": dest_str, "worker": "test-sync"},
+        }),
+    )?;
+    let blocked_tel = a.call(
+        "config_carry_workspace_sources",
+        json!({
+            "observation": a.inspect()["observation"],
+            "source_workspace": old_ws,
+            "successor_workspace": new_ws,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": false,
+        }),
+    )?;
+    assert_eq!(blocked_tel["ready_to_apply"], false);
+    assert!(
+        blocked_tel["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap_or("").contains("reporting overlap")),
+        "{blocked_tel}"
+    );
+
+    // Negative control: restricted project consolidation targeting dest MUST still refuse!
+    a.call(
+        "config_set_sync_telemetry",
+        json!({"observation": a.inspect()["observation"], "destination": null}),
+    )?;
+    let other_ws = a.call(
+        "config_create_workspace",
+        json!({"observation": a.inspect()["observation"], "label": "other-project"}),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        a.call(
+            "config_consolidate_workspace",
+            json!({
+                "observation": a.inspect()["observation"],
+                "workspace": other_ws,
+                "target": dest_str,
+                "apply": false,
+            }),
+        )
+        .is_err()
+    );
     Ok(())
 }

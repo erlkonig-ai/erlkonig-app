@@ -549,6 +549,109 @@ impl NodeWriter {
         }
     }
 
+    /// Build READ and WRITE quorum bindings for a newly minted collection on
+    /// either a keyed ML-DSA-44 or legacy Ed25519 node.
+    ///
+    /// Rejects empty roots, duplicate roots, out-of-range thresholds, missing
+    /// resident public key blobs (keyed), or quorum sets omitting this node.
+    pub fn quorum_bindings<S>(&self, snapshot: &S, roots: &[String], threshold: u32) -> Result<Fragment>
+    where
+        S: BlobStoreGet,
+    {
+        if roots.is_empty() {
+            bail!("quorum requires at least one root identity");
+        }
+        match self {
+            Self::Legacy(key) => {
+                let own = key.verifying_key();
+                let mut seen = std::collections::BTreeSet::new();
+                let mut keys = Vec::with_capacity(roots.len());
+                for raw in roots {
+                    let vk = crate::workspace_sharing::public_identity(raw)
+                        .with_context(|| format!("invalid legacy quorum root {raw:?}"))?;
+                    if !seen.insert(vk.to_bytes()) {
+                        bail!("duplicate quorum root {raw}");
+                    }
+                    keys.push(vk);
+                }
+                if !seen.contains(&own.to_bytes()) {
+                    bail!(
+                        "quorum roots must include this node's own identity {}",
+                        hex::encode(own.to_bytes())
+                    );
+                }
+                let count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+                if threshold == 0 || threshold > count {
+                    bail!(
+                        "quorum threshold {threshold} must be between 1 and {}",
+                        keys.len()
+                    );
+                }
+                let read = triblespace::core::collection::AdmissionPolicy::quorum(
+                    keys.clone(),
+                    threshold,
+                    None,
+                )
+                .map_err(|error| anyhow!("legacy READ quorum policy: {error}"))?;
+                let write =
+                    triblespace::core::collection::AdmissionPolicy::quorum(keys, threshold, None)
+                        .map_err(|error| anyhow!("legacy WRITE quorum policy: {error}"))?;
+                Ok(triblespace::core::collection::CollectionPolicy::new(read, write).fragment())
+            }
+            Self::Keyed(keyed) => {
+                let own = keyed.handle();
+                let mut seen = std::collections::BTreeSet::new();
+                let mut blobs = Vec::with_capacity(roots.len());
+                for raw in roots {
+                    let principal = crate::workspace_sharing::keyed_principal(raw)
+                        .with_context(|| format!("invalid keyed quorum root {raw:?}"))?;
+                    if !seen.insert(principal.raw) {
+                        bail!("duplicate quorum root {raw}");
+                    }
+                    let blob = if principal == own {
+                        keyed.public.clone()
+                    } else {
+                        snapshot
+                            .get::<Blob<SigningPublicKey>, SigningPublicKey>(principal)
+                            .map_err(|error| {
+                                anyhow!(
+                                    "quorum root public key blob {} is not resident locally: {error:?}",
+                                    hex::encode(principal.raw)
+                                )
+                            })?
+                    };
+                    blobs.push(blob);
+                }
+                if !seen.contains(&own.raw) {
+                    bail!(
+                        "quorum roots must include this node's own identity {}",
+                        hex::encode(own.raw)
+                    );
+                }
+                let count = u32::try_from(blobs.len()).unwrap_or(u32::MAX);
+                if threshold == 0 || threshold > count {
+                    bail!(
+                        "quorum threshold {threshold} must be between 1 and {}",
+                        blobs.len()
+                    );
+                }
+                let read = quorum_binding(
+                    entity! { capability_action: ACTION_READ },
+                    blobs.iter().cloned(),
+                    threshold,
+                )
+                .map_err(|error| anyhow!("keyed READ quorum binding: {error}"))?;
+                let write = quorum_binding(
+                    entity! { capability_action: ACTION_WRITE },
+                    blobs,
+                    threshold,
+                )
+                .map_err(|error| anyhow!("keyed WRITE quorum binding: {error}"))?;
+                Ok(read + write)
+            }
+        }
+    }
+
     /// Open (registering it) the collection named `name` private to this node.
     pub fn private_collection(
         &self,

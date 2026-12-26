@@ -953,7 +953,18 @@ impl NodeStore {
         label: &str,
         collection: Option<CollectionHandle>,
     ) -> Result<Id> {
-        let (mut workspace, root, staging) = self.project_source(expected, label, collection)?;
+        self.create_project_with_quorum(expected, label, collection, None)
+    }
+
+    pub(crate) fn create_project_with_quorum(
+        &mut self,
+        expected: &ConfigView,
+        label: &str,
+        collection: Option<CollectionHandle>,
+        quorum: Option<(&[String], u32)>,
+    ) -> Result<Id> {
+        let (mut workspace, root, staging) =
+            self.project_source(expected, label, collection, quorum)?;
         workspace.routes = faculties::collection_names::table()
             .into_iter()
             .filter(|(role, _)| !crate::workspace::is_protected_role(*role))
@@ -968,7 +979,18 @@ impl NodeStore {
         label: &str,
         collection: Option<CollectionHandle>,
     ) -> Result<Id> {
-        let (workspace, root, staging) = self.project_source(expected, label, collection)?;
+        self.create_direct_workspace_with_quorum(expected, label, collection, None)
+    }
+
+    pub(crate) fn create_direct_workspace_with_quorum(
+        &mut self,
+        expected: &ConfigView,
+        label: &str,
+        collection: Option<CollectionHandle>,
+        quorum: Option<(&[String], u32)>,
+    ) -> Result<Id> {
+        let (workspace, root, staging) =
+            self.project_source(expected, label, collection, quorum)?;
         self.publish_selection(expected, &workspace, Some(root), staging)
     }
 
@@ -977,6 +999,7 @@ impl NodeStore {
         expected: &ConfigView,
         label: &str,
         collection: Option<CollectionHandle>,
+        quorum: Option<(&[String], u32)>,
     ) -> Result<(Workspace, CollectionHandle, triblespace::core::repo::memoryrepo::MemoryStore)> {
         use triblespace::core::capability::policy;
         use triblespace::core::collection::records;
@@ -984,16 +1007,26 @@ impl NodeStore {
         let workspace = Workspace::new(label.trim());
         let mut staging = triblespace::core::repo::memoryrepo::MemoryStore::default();
         let root = if let Some(handle) = collection {
+            if quorum.is_some() {
+                bail!("quorum policy applies only when minting a new destination or collection ('new')");
+            }
             let discovery = crate::workspace::Discovery::from_snapshot(
                 expected.observed.snapshot().clone(),
                 self.writer.id(),
             );
             discovery.select_root(handle)?.handle
         } else {
+            let bindings = match quorum {
+                Some((roots, threshold)) => {
+                    self.writer
+                        .quorum_bindings(expected.observed.snapshot(), roots, threshold)?
+                }
+                None => self.writer.private_bindings()?,
+            };
             let source: Collection<blobencodings::SimpleArchive> = staging.register_collection(entity! {
                 metadata::tag*: [records::KIND_COLLECTION_DESCRIPTOR, workspace.anchor],
                 records::collection_name: workspace.label.as_str(),
-                policy::resource_policy*: self.writer.private_bindings()?,
+                policy::resource_policy*: bindings,
                 records::collection_representation*: <blobencodings::SimpleArchive as MetaDescribe>::describe(),
             })?;
             source.handle()
@@ -1410,19 +1443,30 @@ impl NodeStore {
                         "consolidated target blake3:{target_hex} could not be opened as SimpleArchive ({pre_publish_note}): {error:?}"
                     )
                 })?;
-        let _ = post_snap
+        let (store, _support, cover) = post_snap
             .collection_acquiring(final_target_col)
             .with_context(|| {
                 format!(
                     "admitted reader could not open consolidated target blake3:{target_hex} ({pre_publish_note})"
                 )
             })?
-            .view::<TribleSet>()
+            .into_parts()
             .with_context(|| {
                 format!(
-                    "admitted reader could not materialize consolidated target blake3:{target_hex} ({pre_publish_note})"
+                    "admitted reader could not acquire consolidated target cover blake3:{target_hex} ({pre_publish_note})"
                 )
             })?;
+        for member in cover.members() {
+            let _: View<triblespace::core::blob::encodings::simplearchive::CanonicalTribles> = store
+                .get(member)
+                .with_context(|| {
+                    format!(
+                        "admitted reader could not validate consolidated target archive blake3:{} in blake3:{target_hex} ({pre_publish_note})",
+                        hex::encode(member.raw)
+                    )
+                })?;
+        }
+        drop(store);
         drop(post_snap);
 
         // Warm all attached faculty views (Succinct, Rank9, Goals LWW status

@@ -189,17 +189,28 @@ fn validate_direct_source(
             "role {role:X} is not exposed by the direct runtime projection"
         ));
     }
+    let source_roots: BTreeSet<_> = source.routes.values().copied().collect();
     let mut host_roots = BTreeSet::from([
         node.config.handle(),
         node.metrics.handle(),
         faculties::config::handle(node.writer.place()),
     ]);
-    host_roots.extend(expected.health_destination()?);
     host_roots.extend(expected.sync_telemetry()?.map(|d| d.root));
     for root in roots.intersection(&host_roots) {
         blockers.push(format!(
             "node Config or reporting overlap: blake3:{}",
             hex::encode(root.raw)
+        ));
+    }
+    // Health reporting may target the explicit direct destination (for example
+    // moving swarm-health onto D_private ahead of switch or during post-switch
+    // catch-up), but must never still target a saved source role being carried.
+    if let Some(health_root) = expected.health_destination()?
+        && source_roots.contains(&health_root)
+    {
+        blockers.push(format!(
+            "node Config or reporting overlap: blake3:{}",
+            hex::encode(health_root.raw)
         ));
     }
     for revision in expected.workspace_ids()? {
