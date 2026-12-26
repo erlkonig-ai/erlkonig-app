@@ -1,7 +1,7 @@
 //! Core pure-pile Memory journal tools (`memory_raw`, `memory_meta`,
 //! `memory_create`, `memory_correct`, `memory_respan`,
 //! `memory_respan_instants`, `memory_respan_seams`, `memory_tag`,
-//! `memory_list`, `memory_check`, `memory_density`) as a native Rust guest
+//! `memory_list`, `memory_check`, `memory_density`, `memory_provenance`) as a native Rust guest
 //! (`guests/memory`), verified byte-for-byte against hosted
 //! `faculties::memory::mcp::Memory`, including:
 //! - empty journal diagnostics (`memory_tag`, `memory_list`, `memory_check`, `memory_density`),
@@ -52,7 +52,7 @@ use triblespace::core::metadata;
 use triblespace::core::repo::StorageFlush;
 use triblespace::macros::entity;
 use triblespace::prelude::blobencodings::{RawBytes, SimpleArchive, UTF8String};
-use triblespace::prelude::inlineencodings::{Handle, NsTAIInterval};
+use triblespace::prelude::inlineencodings::NsTAIInterval;
 use triblespace::prelude::{genid, Fragment, Id, Inline, TryToInline};
 
 use super::*;
@@ -74,20 +74,7 @@ const SYM_TAG: &str = "erlkonig_memory_tag";
 const SYM_LIST: &str = "erlkonig_memory_list";
 const SYM_CHECK: &str = "erlkonig_memory_check";
 const SYM_DENSITY: &str = "erlkonig_memory_density";
-
-const ALL_SYMBOLS: [&str; 11] = [
-    SYM_RAW,
-    SYM_META,
-    SYM_CREATE,
-    SYM_CORRECT,
-    SYM_RESPAN,
-    SYM_RESPAN_INSTANTS,
-    SYM_RESPAN_SEAMS,
-    SYM_TAG,
-    SYM_LIST,
-    SYM_CHECK,
-    SYM_DENSITY,
-];
+const SYM_PROVENANCE: &str = "erlkonig_memory_provenance";
 
 /// Build the `erlkonig-memory-guest` cdylib once per test binary.
 static MEMORY_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -140,6 +127,7 @@ struct MemoryFixture {
     relations_source: Collection<SimpleArchive>,
     files_source: Collection<SimpleArchive>,
     archive_source: Collection<SimpleArchive>,
+    cognition_source: Collection<SimpleArchive>,
     hosted: hosted_mcp::Memory,
     relations: RelationsOps,
     workspace_id: Id,
@@ -207,6 +195,7 @@ impl MemoryFixture {
             relations_source,
             files_source,
             archive_source,
+            cognition_source,
             hosted,
             relations,
             workspace_id: genid().id,
@@ -291,6 +280,9 @@ impl MemoryFixture {
         if read_roles.contains(&ARCHIVE) {
             routes.insert(ARCHIVE, self.archive_source.into());
         }
+        if read_roles.contains(&COGNITION) {
+            routes.insert(COGNITION, self.cognition_source.into());
+        }
         let host = ScopedWorkspaceHost {
             workspace_id: self.workspace_id,
             allowed_roles: read_roles,
@@ -326,7 +318,11 @@ impl MemoryFixture {
     fn call_guest(&self, symbol: &str, writable: bool, args: &Value) -> Result<Rendered> {
         self.call_guest_roles(
             symbol,
-            BTreeSet::from([MEMORY, RELATIONS, FILES, ARCHIVE]),
+            if symbol == SYM_PROVENANCE {
+                BTreeSet::from([MEMORY, COGNITION, ARCHIVE])
+            } else {
+                BTreeSet::from([MEMORY, RELATIONS, FILES, ARCHIVE])
+            },
             writable,
             args,
         )
@@ -742,6 +738,18 @@ fn memory_guest_partial_cover_and_refusals() {
     fx.raw_commit_memory(extra_frag);
 
     // Tolerant reads succeed and emit unread-foundation notes.
+    let args = json!({"id": id1});
+    let guest = fx.call_guest(SYM_PROVENANCE, false, &args).unwrap();
+    let hosted = fx.call_hosted("memory_provenance", &args).unwrap();
+    assert_eq!(guest.text, hosted.text);
+    // The host ABI labels lag notes by role ID, the built-in by collection name.
+    assert_eq!(guest.notes.len(), 1);
+    assert_eq!(hosted.notes.len(), 1);
+    assert_eq!(
+        guest.notes[0].replace(&format!("role {MEMORY:X}"), "Memory"),
+        hosted.notes[0]
+    );
+
     let list_guest = fx.call_guest(SYM_LIST, false, &json!({})).unwrap();
     let list_hosted = fx.call_hosted("memory_list", &json!({})).unwrap();
     assert_eq!(list_guest.text, list_hosted.text);
@@ -844,75 +852,55 @@ fn memory_guest_compiles_via_default_rust_dep_kit_and_runs() {
     )
     .expect("build default erlkonig-guest RustDepKit");
 
-    let memory_src_dir = guests_dir.join("memory/src");
-    let schemas_dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../faculties/src/schemas");
-    let lib_src = std::fs::read_to_string(memory_src_dir.join("lib.rs"))
-        .unwrap()
-        .replace(
-            r#"#[path = "../../../../faculties/src/schemas/relations.rs"]"#,
-            r#"#[path = "relations_schema.rs"]"#,
-        )
-        .replace(
-            r#"#[path = "../../../../faculties/src/schemas/blockdag.rs"]"#,
-            r#"#[path = "blockdag_schema.rs"]"#,
-        );
-    let relations_schema_src = std::fs::read_to_string(schemas_dir.join("relations.rs")).unwrap();
-    let blockdag_schema_src = std::fs::read_to_string(schemas_dir.join("blockdag.rs")).unwrap();
-
-    let (h_lib, h_rel, h_bd) = fx
+    // Compile the actual manifest bundle, with the same relative paths as Cargo.
+    let manifest = guest_manifest::parse_cargo_toml_manifest(
+        &std::fs::read_to_string(guests_dir.join("memory/Cargo.toml")).unwrap(),
+    )
+    .unwrap();
+    let app = guests_dir.join("..");
+    let sources: Vec<_> = manifest
+        .files
+        .iter()
+        .map(|file| {
+            let repo = match file.repo.as_str() {
+                "erlkonig-app" => app.clone(),
+                "faculties" => app.join("../faculties"),
+                other => panic!("unexpected Memory source repository {other}"),
+            };
+            let path = repo.join(&file.source_path);
+            (file.path.as_str(), std::fs::read_to_string(path).unwrap())
+        })
+        .collect();
+    let files = fx
         .storage
         .with_store(|store, _, _| {
-            let h_lib: Inline<Handle<UTF8String>> =
-                store.put(lib_src.clone()).map_err(|e| anyhow!("{e:?}"))?;
-            let h_rel: Inline<Handle<UTF8String>> = store
-                .put(relations_schema_src.clone())
-                .map_err(|e| anyhow!("{e:?}"))?;
-            let h_bd: Inline<Handle<UTF8String>> = store
-                .put(blockdag_schema_src.clone())
-                .map_err(|e| anyhow!("{e:?}"))?;
+            let mut files = Vec::new();
+            for &(path, ref source) in &sources {
+                let blob_handle = store
+                    .put::<UTF8String, _>(source.clone())
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                files.push(RustSourceFile { path, blob_handle });
+            }
             store.flush().map_err(|e| anyhow!("{e:?}"))?;
-            Ok((h_lib, h_rel, h_bd))
+            Ok(files)
         })
         .unwrap();
 
     let spec = RustBuildSpec {
-        crate_root: "lib.rs",
-        files: vec![
-            RustSourceFile {
-                path: "lib.rs",
-                blob_handle: h_lib,
-            },
-            RustSourceFile {
-                path: "relations_schema.rs",
-                blob_handle: h_rel,
-            },
-            RustSourceFile {
-                path: "blockdag_schema.rs",
-                blob_handle: h_bd,
-            },
-        ],
-        exports: ALL_SYMBOLS
+        crate_root: &manifest.crate_root,
+        files,
+        exports: manifest
+            .tools
             .iter()
-            .map(|sym| FacultyExportSpec::host_bytes(*sym))
+            .map(|tool| FacultyExportSpec::host_bytes(&tool.entry_symbol))
             .collect(),
         kit: Some(&kit),
     };
     let inputs =
         rust_build_input_resource(&rust_tc.version, &rust_tc.target_triple, &spec).unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let compiled = compile_verified_sources(
-        &rust_tc,
-        inputs,
-        &spec,
-        &[
-            ("lib.rs", lib_src),
-            ("relations_schema.rs", relations_schema_src),
-            ("blockdag_schema.rs", blockdag_schema_src),
-        ],
-        scratch.path(),
-    )
-    .expect("compile memory guest via default erlkonig-guest RustDepKit");
+    let compiled = compile_verified_sources(&rust_tc, inputs, &spec, &sources, scratch.path())
+        .expect("compile memory guest via default erlkonig-guest RustDepKit");
 
     fx.guest =
         LoadedFaculty::load_verified_bytes(inputs, compiled.artifact_resource, &compiled.bytes)
@@ -931,6 +919,7 @@ fn memory_guest_compiles_via_default_rust_dep_kit_and_runs() {
         )
         .unwrap();
     let id = parse_created_id(&created.text);
+    fx.assert_parity("memory_provenance", SYM_PROVENANCE, &json!({"id": id}));
     fx.assert_parity("memory_raw", SYM_RAW, &json!({"id": id}));
     fx.assert_parity("memory_meta", SYM_META, &json!({"selector": id}));
     fx.assert_parity("memory_tag", SYM_TAG, &json!({}));
@@ -1352,4 +1341,98 @@ fn memory_guest_respan_seams_matches_hosted_and_preserves_image_atomicity() {
         fx_ih.call_hosted("memory_list", &json!({})).unwrap(),
         before_list
     );
+}
+
+#[test]
+fn memory_provenance_includes_both_boundaries_and_only_tagged_results() {
+    use faculties::schemas::triage::KIND_EXEC_RESULT_ID;
+    let fx = MemoryFixture::new();
+    let entry = fx
+        .call_hosted(
+            "memory_create",
+            &json!({
+                "summary": "Edges", "range": "2026-03-01T10:00:00..2026-03-01T11:00:00"
+            }),
+        )
+        .unwrap();
+    let id = parse_created_id(&entry.text);
+    let args = json!({"id": &id[..12]});
+    let empty = fx.assert_parity("memory_provenance", SYM_PROVENANCE, &args);
+    assert!(empty.text.contains("cognition exec results in range: 0"));
+    assert!(empty.text.contains("archive projections in range: 0"));
+
+    let mut events = Fragment::empty();
+    for hour in [11, 12, 10, 10, 9] {
+        let result = genid();
+        events += entity! { &result @
+            metadata::tag: &KIND_EXEC_RESULT_ID,
+            metadata::finished_at: tai_point(2026, 3, 1, hour, 0, 0),
+        };
+    }
+    events += entity! { _ @ metadata::finished_at: tai_point(2026, 3, 1, 10, 1, 0) };
+    fx.commit_to(fx.cognition_source, events);
+    let result = fx.assert_parity("memory_provenance", SYM_PROVENANCE, &args);
+    assert!(
+        result.text.contains("cognition exec results in range: 3"),
+        "{result:?}"
+    );
+    for missing in [MEMORY, COGNITION, ARCHIVE] {
+        let mut roles = BTreeSet::from([MEMORY, COGNITION, ARCHIVE]);
+        roles.remove(&missing);
+        assert!(
+            fx.call_guest_roles(SYM_PROVENANCE, roles, false, &args)
+                .is_err()
+        );
+    }
+    for bad in [
+        json!({}),
+        json!({"id": 13}),
+        json!({"id": ""}),
+        json!({"id": id, "extra": true}),
+    ] {
+        assert!(fx.call_hosted("memory_provenance", &bad).is_err());
+        assert!(fx.call_guest(SYM_PROVENANCE, false, &bad).is_err());
+    }
+}
+
+#[test]
+fn memory_provenance_prefers_source_time_before_filtering_by_range() {
+    use faculties::schemas::blockdag::block;
+    let fx = MemoryFixture::new();
+    let entry = fx
+        .call_hosted(
+            "memory_create",
+            &json!({
+                "summary": "Projection", "range": "2026-03-01T10:00:00..2026-03-01T11:00:00"
+            }),
+        )
+        .unwrap();
+    let args = json!({"id": parse_created_id(&entry.text)});
+    let inside = tai_point(2026, 3, 1, 10, 30, 0);
+    let outside = tai_point(2026, 3, 1, 12, 0, 0);
+    let mut archive = entity! { _ @ block::timestamp: inside };
+    let block_id = archive.root().unwrap();
+    let fallback = entity! { _ @
+        metadata::tag: &source_projection::KIND,
+        source_projection::projects_to: &block_id,
+    };
+    let fallback_id = fallback.root().unwrap();
+    archive += fallback;
+    archive += entity! { _ @
+        metadata::tag: &source_projection::KIND,
+        source_projection::projects_to: &block_id,
+        source_projection::source_timestamp: outside,
+    };
+    archive += entity! { _ @
+        metadata::tag: &source_projection::KIND,
+        source_projection::source_timestamp: inside,
+    };
+    archive += entity! { _ @ source_projection::projects_to: &block_id };
+    fx.commit_to(fx.archive_source, archive);
+    let result = fx.assert_parity("memory_provenance", SYM_PROVENANCE, &args);
+    assert!(
+        result.text.contains("archive projections in range: 2"),
+        "{result:?}"
+    );
+    assert!(result.text.contains(&format!("{fallback_id:x}")));
 }

@@ -1,20 +1,20 @@
 //! Core pure-pile Memory journal tools (`memory_raw`, `memory_meta`,
 //! `memory_create`, `memory_correct`, `memory_respan`,
 //! `memory_respan_instants`, `memory_respan_seams`, `memory_tag`,
-//! `memory_list`, `memory_check`, `memory_density`) as a native Rust guest.
+//! `memory_list`, `memory_check`, `memory_density`,
+//! `memory_provenance`) as a native Rust guest.
 //!
 //! Leaves image-transcoding `memory_show`/`memory_turn`, host-path
 //! `memory_image`, BM25 `memory_search`, WeMM `memory_similar`, cover-engine
-//! `memory_context`/`memory_churn`, Archive-scanning `memory_provenance`, and
-//! Comb-cursor `memory_consolidate`/`memory_replay` on built-in Rust. Note on
+//! `memory_context`/`memory_churn`, and Comb-cursor
+//! `memory_consolidate`/`memory_replay` on built-in Rust. Note on
 //! output-budget ordering: hosted `memory_respan_instants`/`memory_respan_seams`
 //! emit their bounded example lines (at most 3 per category / 12 seam lines)
 //! before `publish_memory` and the closing summary after, whereas `host_abi`
 //! commits staged fragments before emitting the guest's rendered text.
 //!
-//! Compiles `faculties/src/schemas/relations.rs` and
-//! `faculties/src/schemas/blockdag.rs` directly via `#[path]` (zero new
-//! `RustDepKit` crates, zero host-ABI changes) and preserves exact open-world
+//! Compiles the Relations, Block DAG, Cognition and Triage schemas
+//! directly via `#[path]` with the default `RustDepKit`. Preserves open-world
 //! TribleSpace Memory journal semantics: immutable chunks, intrinsic IDs,
 //! identical-text respanning, the DAG correction register, hard `[...](memory:<hex>)`
 //! cross-references, Relations persona attribution (`archive::author`),
@@ -48,6 +48,14 @@ mod relations_schema;
 #[allow(dead_code)]
 #[path = "../../../../faculties/src/schemas/blockdag.rs"]
 mod blockdag_schema;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../../../../faculties/src/schemas/cognition.rs"]
+mod cognition_schema;
+
+#[allow(dead_code, unused_imports)]
+#[path = "../../../../faculties/src/schemas/triage.rs"]
+mod triage_schema;
 
 use blockdag_schema::{
     source_projection, DEFAULT_SCOPE_ID as ARCHIVE_SCOPE_ID,
@@ -170,6 +178,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_memory_list" => memory_list,
     "erlkonig_memory_check" => memory_check,
     "erlkonig_memory_density" => memory_density,
+    "erlkonig_memory_provenance" => memory_provenance,
 }
 
 // ---------------------------------------------------------------------------
@@ -2409,4 +2418,71 @@ fn memory_density(host: &Host) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+fn memory_provenance(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["id"])?;
+    let raw = required_string(host, "id")?;
+    let memory = host.facts(MEMORY_SCOPE_ID);
+    let id =
+        resolve_chunk_id(&memory, &raw).map_err(|e| format!("resolve chunk id `{raw}`: {e}"))?;
+    let start =
+        chunk_start_at(&memory, id).ok_or_else(|| format!("chunk {id:x} has no start_at"))?;
+    let end = chunk_end_at(&memory, id).ok_or_else(|| format!("chunk {id:x} has no end_at"))?;
+    let range = interval_lower(start)..=interval_upper(end);
+    let mut out = format!(
+        "chunk: {id:x}\nrange: {}\n",
+        format_time_range(*range.start(), *range.end())
+    );
+
+    let cognition = host.facts(cognition_schema::DEFAULT_SCOPE_ID);
+    let execs = find!(
+        (result: Id, finished: IntervalValue),
+        pattern!(&cognition, [{
+            ?result @ metadata::tag: &triage_schema::KIND_EXEC_RESULT_ID,
+            metadata::finished_at: ?finished,
+        }])
+    );
+    append_events(&mut out, "cognition exec results", &range, execs);
+
+    // A projection's own time takes precedence even if it falls outside the range.
+    let archive = host.facts(ARCHIVE_SCOPE_ID);
+    let mut times = BTreeMap::new();
+    for (id, t) in find!(
+        (projection: Id, time: IntervalValue),
+        pattern!(&archive, [{
+            ?projection @ metadata::tag: &source_projection::KIND,
+            source_projection::source_timestamp: ?time,
+        }])
+    )
+    .chain(find!(
+        (projection: Id, time: IntervalValue),
+        pattern!(&archive, [
+            { ?projection @ metadata::tag: &source_projection::KIND,
+              source_projection::projects_to: _?block },
+            { _?block @ blockdag_schema::block::timestamp: ?time },
+        ])
+    )) {
+        times.entry(id).or_insert(t);
+    }
+    append_events(&mut out, "archive projections", &range, times);
+    Ok(out)
+}
+
+fn append_events(
+    out: &mut String,
+    label: &str,
+    range: &std::ops::RangeInclusive<i128>,
+    events: impl IntoIterator<Item = (Id, IntervalValue)>,
+) {
+    let mut rows: Vec<_> = events
+        .into_iter()
+        .map(|(id, t)| (interval_lower(t), id))
+        .filter(|(t, _)| range.contains(t))
+        .collect();
+    rows.sort_unstable();
+    writeln!(out, "\n{label} in range: {}", rows.len()).unwrap();
+    for (t, id) in rows {
+        writeln!(out, "  {id:x}  {}", fmt_tai_ns(t)).unwrap();
+    }
 }
