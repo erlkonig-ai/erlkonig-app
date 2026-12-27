@@ -927,26 +927,35 @@ pub(super) fn run(
             }
             let mut lost_runs_observed: Option<usize> = None;
             let outcome = (|| {
-                let workspace =
-                    with_node(&node, |node| node.config()?.runtime_workspace(provision.workspace));
-                let authority = workspace.and_then(|workspace| {
+                let workspace_and_maint = with_node(&node, |node| {
+                    let config = node.config()?;
+                    let workspace = config.runtime_workspace(provision.workspace)?;
+                    let maintenance_enabled = config
+                        .settings()
+                        .map(|settings| settings.maintenance_enabled)
+                        .unwrap_or(false);
+                    Ok((workspace, maintenance_enabled))
+                });
+                let maintenance_enabled = match workspace_and_maint.and_then(|(workspace, maint)| {
                     ensure!(
                         workspace.is_some(),
                         "the provisioned zooid workspace {:x} is no longer enrolled",
                         provision.workspace
                     );
-                    Ok(())
-                });
-                if let Err(error) = authority {
-                    placement_watch.clear();
-                    #[cfg(feature = "embedded-drive")]
-                    residents.cancel_sessions();
-                    #[cfg(unix)]
-                    let error = placement_fault(&hosted_spawn, &mut hosted_children, error);
-                    #[cfg(not(unix))]
-                    let error = anyhow::Error::new(ProvisionLost(error));
-                    return Err(error);
-                }
+                    Ok(maint)
+                }) {
+                    Ok(maint) => maint,
+                    Err(error) => {
+                        placement_watch.clear();
+                        #[cfg(feature = "embedded-drive")]
+                        residents.cancel_sessions();
+                        #[cfg(unix)]
+                        let error = placement_fault(&hosted_spawn, &mut hosted_children, error);
+                        #[cfg(not(unix))]
+                        let error = anyhow::Error::new(ProvisionLost(error));
+                        return Err(error);
+                    }
+                };
                 // Reuse the placement clock, including while Goals or Health is quiet.
                 // A failed observation must not suspend unrelated placement.
                 let idle_result = idle.as_mut().map_or(Ok(()), |observer| {
@@ -965,6 +974,7 @@ pub(super) fn run(
                     &spawn,
                     &provision,
                     signer.to_inline(),
+                    maintenance_enabled,
                     &stop,
                     &state,
                     &mut lost_runs_observed,
@@ -1078,11 +1088,70 @@ fn require_placement_write(spawn: &Spawn) -> Result<()> {
 
 /// Whether `error` is an observation that selected a foundation it could not
 /// read, rather than a failure of what this executor is allowed to do.
-#[cfg(unix)]
 fn incomplete_read(error: &anyhow::Error) -> bool {
     error
         .chain()
         .any(|cause| cause.is::<faculties::storage::IncompleteAttachedRead>())
+}
+
+const PLACEMENT_PREPARE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Explicit owning-caller bounded durable Succinct+Rank9 preparation for
+/// placement's strict scopes when background maintenance is enabled on this
+/// node. Keeps `observe_scope` and all ordinary reads completely free of
+/// maintenance, and never writes when `maintenance_enabled` is false (e.g. Mac).
+fn prepare_placement_fact_indexes(spawn: &Spawn) -> Result<()> {
+    use faculties::schemas::{blockdag, relations, spawn as spawn_schema};
+    let storage = spawn.storage();
+    storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        let mut seen = Vec::new();
+        let budget = triblespace::core::budget::Budget::SourceBytes(PLACEMENT_PREPARE_SOURCE_BYTES);
+        let mut prepared_any = false;
+        for scope in [
+            spawn_schema::DEFAULT_SCOPE_ID,
+            blockdag::DEFAULT_SCOPE_ID,
+            relations::DEFAULT_SCOPE_ID,
+        ] {
+            let Ok(source) = storage.open_collection_read_as(writer.store(), scope, &node, runtime)
+            else {
+                continue;
+            };
+            if seen.contains(&source.handle()) {
+                continue;
+            }
+            seen.push(source.handle());
+            writer.prepare_fact_indexes(source, budget)?;
+            prepared_any = true;
+        }
+        if prepared_any {
+            triblespace::core::repo::StorageFlush::flush(writer.store())?;
+        }
+        Ok(())
+    })
+}
+
+fn placed_observed_or_prepare(
+    spawn: &Spawn,
+    host: faculties::spawn::HostKey,
+    maintenance_enabled: bool,
+) -> Result<(
+    faculties::spawn::Placed,
+    faculties::storage::FacultySnapshot,
+    faculties::storage::Host,
+    triblespace::core::repo::StoreDependencies,
+)> {
+    match spawn.placed_observed(host) {
+        Ok(observed) => Ok(observed),
+        Err(error) if maintenance_enabled && incomplete_read(&error) => {
+            if let Err(prepare_err) = prepare_placement_fact_indexes(spawn) {
+                eprintln!("Zooid placement: bounded fact-index preparation failed: {prepare_err:#}");
+                return Err(error);
+            }
+            spawn.placed_observed(host)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// A loss of authority (the workspace is no longer enrolled or its binding
@@ -1164,6 +1233,7 @@ fn observe(
     spawn: &Spawn,
     provision: &PlacementExecutor,
     host: faculties::spawn::HostKey,
+    maintenance_enabled: bool,
     stop: &watch::Receiver<bool>,
     state: &Arc<Mutex<Status>>,
     lost_runs_out: &mut Option<usize>,
@@ -1175,6 +1245,7 @@ fn observe(
         spawn,
         provision,
         host,
+        maintenance_enabled,
         stop,
         state,
         lost_runs_out,
@@ -1191,6 +1262,7 @@ fn observe_at(
     spawn: &Spawn,
     provision: &PlacementExecutor,
     host: faculties::spawn::HostKey,
+    maintenance_enabled: bool,
     stop: &watch::Receiver<bool>,
     state: &Arc<Mutex<Status>>,
     lost_runs_out: &mut Option<usize>,
@@ -1242,7 +1314,7 @@ fn observe_at(
     } else {
         placement_watch.clear();
     }
-    let placed = spawn.placed_observed(host);
+    let placed = placed_observed_or_prepare(spawn, host, maintenance_enabled);
     // A read that selects a foundation it cannot read is an incomplete
     // observation: it says nothing about who is placed here, so the running
     // children stay as they are, nothing starts on it, and the next complete
@@ -1266,7 +1338,7 @@ fn observe_at(
             // An embedded resident settled ContextFull and was evicted after joining
             // its final Archive publication; re-sample `placed` so the start loop
             // below launches from the fresh tail rather than the pre-exit snapshot.
-            let refreshed = spawn.placed_observed(host);
+            let refreshed = placed_observed_or_prepare(spawn, host, maintenance_enabled);
             #[cfg(unix)]
             let refreshed = refreshed.map_err(|error| {
                 if incomplete_read(&error) {

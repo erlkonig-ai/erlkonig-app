@@ -119,6 +119,16 @@ fn one_pass(
     parent: &Spawn,
     children: &mut Children,
 ) -> Result<()> {
+    one_pass_with_maintenance(fixture, spawn, parent, children, false)
+}
+
+fn one_pass_with_maintenance(
+    fixture: &Scratch,
+    spawn: &Spawn,
+    parent: &Spawn,
+    children: &mut Children,
+    maintenance_enabled: bool,
+) -> Result<()> {
     let (_stop_sender, stop) = watch::channel(false);
     let state = Arc::new(Mutex::new(Status::default()));
     #[cfg(feature = "embedded-drive")]
@@ -132,6 +142,7 @@ fn one_pass(
         spawn,
         &fixture.provision,
         fixture.signer.verifying_key().to_inline(),
+        maintenance_enabled,
         &stop,
         &state,
         &mut lost_runs,
@@ -140,6 +151,70 @@ fn one_pass(
         #[cfg(feature = "embedded-drive")]
         (&mut residents, &|| unreachable!("no embedded placement in this fixture")),
     )
+}
+
+#[test]
+fn placement_prepares_uncovered_resident_commit_only_when_maintenance_enabled() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_scratch(directory.path())?;
+    let spawn = fixture.fixture_spawn()?;
+    let parent = parent_of(&fixture, &spawn);
+    let declared = publish(&spawn, NAME, PlaceWish::Here)?;
+    let mut children = Children::default();
+    let release = children.fixture_live(
+        &declared.name,
+        genid().id,
+        declared.declaring.declaration,
+        owner(&fixture)?,
+    )?;
+
+    // Commit a resident, unindexed foundation onto the Spawn root (simulating
+    // a newly synced health/message commit on unified D_private).
+    let root = spawn.storage().with_authored(|writer, runtime| {
+        let signer = writer.key().id();
+        let root = spawn.storage().open_collection_write_as(
+            writer.store(),
+            faculties::schemas::spawn::DEFAULT_SCOPE_ID,
+            &signer,
+            runtime,
+        )?;
+        writer.commit(
+            root,
+            entity! { triblespace::core::metadata::name: "fresh health report" },
+        )?;
+        writer.store().flush()?;
+        Ok(root)
+    })?;
+
+    // With maintenance_enabled = false (e.g. Mac), placement must NOT publish
+    // any index records and must fail closed with IncompleteAttachedRead.
+    let before_records = spawn
+        .storage()
+        .with_authored(|writer, _| Ok(writer.store().snapshot()?.records()?.count()))?;
+    let err = one_pass_with_maintenance(&fixture, &spawn, &parent, &mut children, false)
+        .expect_err("maintenance_enabled=false must fail closed without writing");
+    assert!(incomplete(&err), "{err:#}");
+    let after_disabled = spawn
+        .storage()
+        .with_authored(|writer, _| Ok(writer.store().snapshot()?.records()?.count()))?;
+    assert_eq!(after_disabled, before_records);
+
+    // With maintenance_enabled = true (Sparks), owning placement runs bounded
+    // durable prepare_fact_indexes and succeeds cleanly on the same pass.
+    one_pass_with_maintenance(&fixture, &spawn, &parent, &mut children, true)?;
+    assert_eq!(children.fixture_stopping(&declared.name), Some(false));
+
+    // Confirm the index publication persisted durably (0 residual on fresh read).
+    spawn.storage().with_authored(|writer, _| {
+        let _facts = faculties::storage::stored_canonical_facts_complete(
+            &writer.store().snapshot()?,
+            root,
+        )?;
+        Ok(())
+    })?;
+
+    let _ = release.send(());
+    Ok(())
 }
 
 fn incomplete(error: &anyhow::Error) -> bool {

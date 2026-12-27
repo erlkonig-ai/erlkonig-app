@@ -82,7 +82,13 @@ pub(super) fn prepare_with_limits(
             runtime,
         )?;
         let mut pending = [0; 2];
-        for (i, source) in [relations, messages].into_iter().enumerate() {
+        let shared = relations.handle() == messages.handle();
+        let sources: &[(usize, _)] = if shared {
+            &[(0, relations)]
+        } else {
+            &[(0, relations), (1, messages)]
+        };
+        for &(i, source) in sources {
             let store = writer.store();
             let (succinct, rank9) = faculties::storage::attach_fact_indexes(store, source)?;
             let before = store.snapshot()?;
@@ -118,6 +124,9 @@ pub(super) fn prepare_with_limits(
             let _ = writer.prepare_attached(succinct, budget)?;
             let _ = writer.prepare_attached(rank9, budget)?;
             pending[i] = writer.store().snapshot()?.attached(rank9)?.residual().len();
+        }
+        if shared {
+            pending[1] = pending[0];
         }
         Ok(Pending {
             relations: pending[0],
