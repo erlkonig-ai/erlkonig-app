@@ -1527,8 +1527,13 @@ impl<R> FacultyRouteObserver<R> {
     }
 }
 
-impl<R: triblespace::core::repo::StoreRead + triblespace::core::repo::KeyedCommitRead + Clone>
-    FacultyRouteObserver<R>
+impl<
+        R: triblespace::core::repo::StoreSnapshot
+            + triblespace::core::repo::BlobStoreGet
+            + triblespace::core::repo::BlobStoreMeta
+            + triblespace::core::collection::CollectionRead
+            + triblespace::core::repo::KeyedCommitRead,
+    > FacultyRouteObserver<R>
 {
     /// Update watched workspace faculty routes from `view`. After the initial
     /// baseline call, notifies any workspace whose faculty or faculty-selection
@@ -1605,11 +1610,11 @@ impl<R: triblespace::core::repo::StoreRead + triblespace::core::repo::KeyedCommi
         snapshot: &R,
         changes: &faculties::mcp::notifications::ToolListChanges,
     ) -> Vec<Id> {
-        use std::collections::BTreeSet;
         use triblespace::core::collection::{
-            CollectionData, CollectionRecord, CollectionRecordSelector,
+            CollectionData, CollectionRecord, CollectionRecordSelector, KeyedFoundation,
+            RecordViewChanges,
         };
-        use triblespace::core::repo::{StoreChanges, StoreDependencies};
+        use triblespace::core::repo::{KeyedFoundationChanges, StoreChanges, StoreDependencies};
 
         let mut notified = Vec::new();
         if let (Some(prev), Some(watched)) = (&self.previous, &mut self.watched) {
@@ -1635,51 +1640,57 @@ impl<R: triblespace::core::repo::StoreRead + triblespace::core::repo::KeyedCommi
                             continue;
                         }
 
-                        // Shared root: collect only newly arrived foundation commits.
+                        // Shared root: inspect only newly arrived foundation commits via
+                        // O(delta) PATCH differences rather than rescanning the full root.
                         let selector = [CollectionRecordSelector::Foundations(root)].into();
-                        match (
-                            prev.select_records(&selector),
-                            snapshot.select_records(&selector),
-                        ) {
-                            (Ok(prev_recs), Ok(curr_recs)) => {
-                                let prev_fps: BTreeSet<_> =
-                                    prev_recs.into_iter().map(|r| r.fingerprint()).collect();
-                                for rec in curr_recs {
-                                    if prev_fps.contains(&rec.fingerprint()) {
-                                        continue;
-                                    }
-                                    match rec {
-                                        CollectionRecord::Commit(c) => {
-                                            let data = c.data();
-                                            candidates.push((data, vec![data]));
-                                        }
-                                        _ => should_notify = true,
-                                    }
+                        let legacy_added = match snapshot.select_record_view_changes(prev, &selector) {
+                            Ok(RecordViewChanges::Append(added)) => added,
+                            Ok(RecordViewChanges::Delta { added, removed }) => {
+                                if !removed.is_empty() {
+                                    should_notify = true;
                                 }
+                                added
                             }
-                            _ => should_notify = true,
+                            Ok(RecordViewChanges::Rebuild) | Err(_) => {
+                                should_notify = true;
+                                Vec::new()
+                            }
+                        };
+                        for rec in legacy_added {
+                            match rec.to_record() {
+                                CollectionRecord::Commit(c) => {
+                                    let data = c.data();
+                                    candidates.push((data, vec![data]));
+                                }
+                                _ => should_notify = true,
+                            }
                         }
 
-                        match (prev.keyed_commits(root), snapshot.keyed_commits(root)) {
-                            (Ok(prev_kc), Ok(curr_kc)) => {
-                                let prev_fps: BTreeSet<_> =
-                                    prev_kc.into_iter().map(|c| c.fingerprint()).collect();
-                                for kc in curr_kc {
-                                    if prev_fps.contains(&kc.fingerprint()) {
-                                        continue;
-                                    }
-                                    let data = kc.data();
-                                    candidates.push((
-                                        data,
-                                        vec![
-                                            data,
-                                            kc.public_key().transmute(),
-                                            kc.signature().transmute(),
-                                        ],
-                                    ));
+                        let keyed_added = match snapshot.keyed_foundation_changes(prev, root) {
+                            Ok(KeyedFoundationChanges::Append(added)) => added,
+                            Ok(KeyedFoundationChanges::Delta { added, removed }) => {
+                                if !removed.is_empty() {
+                                    should_notify = true;
                                 }
+                                added
                             }
-                            _ => should_notify = true,
+                            Ok(KeyedFoundationChanges::Rebuild) | Err(_) => {
+                                should_notify = true;
+                                Vec::new()
+                            }
+                        };
+                        for claim in keyed_added {
+                            if let KeyedFoundation::Commit(kc) = claim {
+                                let data = kc.data();
+                                candidates.push((
+                                    data,
+                                    vec![
+                                        data,
+                                        kc.public_key().transmute(),
+                                        kc.signature().transmute(),
+                                    ],
+                                ));
+                            }
                         }
                     }
                 }
@@ -1808,7 +1819,10 @@ fn controller(
             }
             last_guard = Instant::now();
         }
-        match with_node(&node, |node| {
+        let mut observe_snapshot = None;
+        let mut observe_interest = None;
+        let mut observe_unavailable = false;
+        let config_outcome = with_node(&node, |node| {
             let config = node.poll_config();
             let interest = viewer_interests.lock().unwrap_or_else(|e| e.into_inner())
                 .as_ref().and_then(std::sync::Weak::upgrade);
@@ -1816,24 +1830,29 @@ fn controller(
                 let _ = faculty_observer.refresh_routes(view, &tool_list_changes);
             }
             if interest.is_some() || !faculty_observer.is_empty() {
-                // Reuse the existing owner refresh cycle. Native snapshots
-                // compare indexed roots; no second store or history rescan.
+                // Capture the immutable Arc-backed snapshot under the owner
+                // lock, then run change detection and any shared-root blob
+                // reads outside `with_node` so other callers never block on it.
                 let snapshot = node.pile.snapshot();
-                if let Some(interest) = interest {
-                    interest.check(snapshot.as_ref().ok(), config.is_err() || snapshot.is_err());
-                }
-                if !faculty_observer.is_empty() {
-                    if let Ok(ref snap) = snapshot {
-                        faculty_observer.check(snap, &tool_list_changes);
-                    }
-                }
+                observe_unavailable = config.is_err() || snapshot.is_err();
+                observe_snapshot = snapshot.ok();
+                observe_interest = interest;
             }
             config?.map(|view| {
                 let settings = view.settings()?;
                 node.initialize_workspace_sync()?;
                 Ok(settings)
             }).transpose()
-        }) {
+        });
+        if let Some(interest) = observe_interest {
+            interest.check(observe_snapshot.as_ref(), observe_unavailable);
+        }
+        if !faculty_observer.is_empty() {
+            if let Some(ref snap) = observe_snapshot {
+                faculty_observer.check(snap, &tool_list_changes);
+            }
+        }
+        match config_outcome {
             Ok(Some(next)) => {
                 // Workspaces select views: changing their facts must not reopen
                 // the node endpoint or alter what it is allowed to synchronize.

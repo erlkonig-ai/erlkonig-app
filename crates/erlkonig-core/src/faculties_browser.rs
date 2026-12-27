@@ -64,8 +64,8 @@ struct ReadInterest {
 }
 
 impl ViewerInterest {
-    /// Called under the owner borrow. The callback may only queue/flag work;
-    /// it must not acquire the owner again or invoke UI code.
+    /// Called from the controller loop on an immutable snapshot. The callback
+    /// may only queue/flag work; it must not acquire the owner again or invoke UI code.
     pub(crate) fn check(&self, snapshot: Option<&PileSnapshot>, unavailable: bool) {
         if self.stop.load(Ordering::Acquire) { return; }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());

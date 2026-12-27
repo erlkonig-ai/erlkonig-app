@@ -1621,6 +1621,266 @@ fn check_shared_observer(direct: bool) {
     node.close().unwrap();
 }
 
+/// On a shared single-collection root (such as unified `D_private`),
+/// `FacultyRouteObserver::check` must advance strictly via O(delta)
+/// `select_record_view_changes` and `keyed_foundation_changes` — never
+/// rescanning the full collection with `select_records` or `keyed_foundations`
+/// (`keyed_commits`) — and must fail-notify cleanly on `Rebuild` or removal.
+#[test]
+fn faculty_route_observer_uses_delta_changes_without_full_root_scans() {
+    use crate::loaded_faculty::TOOL_REVISION_TAG;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use triblespace::core::blob::{BlobEncoding, TryFromBlob};
+    use triblespace::core::collection::successor::keyed_private_descriptor;
+    use triblespace::core::collection::{
+        CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordSelector,
+        CollectionRecordView, CollectionStoreExt, KeyedCommit, KeyedCommitStoreExt,
+        KeyedFoundation, RecordViewChanges,
+    };
+    use triblespace::core::metadata;
+    use triblespace::core::repo::{
+        BlobMetadata, BlobStoreGet, BlobStoreMeta, KeyedCommitRead, KeyedCommitStore,
+        KeyedFoundationChanges, SnapshotSource, StorageFlush, StoreChanges, StoreDependencies,
+        StoreSnapshot,
+    };
+    use triblespace::prelude::inlineencodings::Handle;
+    use triblespace::prelude::{Inline, InlineEncoding};
+
+    #[derive(Default)]
+    struct Counts {
+        full_select_records: AtomicUsize,
+        full_select_record_views: AtomicUsize,
+        full_keyed_foundations: AtomicUsize,
+        delta_record_view_changes: AtomicUsize,
+        delta_keyed_foundation_changes: AtomicUsize,
+    }
+
+    #[derive(Clone)]
+    struct CountingSnapshot {
+        inner: PileSnapshot,
+        counts: Arc<Counts>,
+        force_keyed_rebuild: bool,
+        force_keyed_removal: Option<KeyedFoundation>,
+    }
+
+    impl StoreSnapshot for CountingSnapshot {
+        fn changes_since(&self, previous: &Self) -> StoreChanges {
+            self.inner.changes_since(&previous.inner)
+        }
+        fn changes_for(&self, previous: &Self, dependencies: &StoreDependencies) -> StoreChanges {
+            if self.force_keyed_rebuild || self.force_keyed_removal.is_some() {
+                return StoreChanges::COLLECTION_RECORDS;
+            }
+            self.inner.changes_for(&previous.inner, dependencies)
+        }
+    }
+
+    impl BlobStoreGet for CountingSnapshot {
+        type GetError<E: std::error::Error + Send + Sync + 'static> =
+            <PileSnapshot as BlobStoreGet>::GetError<E>;
+        fn get<T, S>(&self, handle: Inline<Handle<S>>) -> std::result::Result<T, Self::GetError<T::Error>>
+        where
+            S: BlobEncoding + 'static,
+            T: TryFromBlob<S>,
+            Handle<S>: InlineEncoding,
+        {
+            self.inner.get(handle)
+        }
+    }
+
+    impl BlobStoreMeta for CountingSnapshot {
+        type MetaError = <PileSnapshot as BlobStoreMeta>::MetaError;
+        fn metadata<S>(
+            &self,
+            handle: Inline<Handle<S>>,
+        ) -> std::result::Result<Option<BlobMetadata>, Self::MetaError>
+        where
+            S: BlobEncoding + 'static,
+            Handle<S>: InlineEncoding,
+        {
+            self.inner.metadata(handle)
+        }
+    }
+
+    impl CollectionRead for CountingSnapshot {
+        type RecordsError = <PileSnapshot as CollectionRead>::RecordsError;
+        type RecordIter<'a> = <PileSnapshot as CollectionRead>::RecordIter<'a>;
+        fn records(&self) -> std::result::Result<Self::RecordIter<'_>, Self::RecordsError> {
+            self.counts.full_select_records.fetch_add(1, Ordering::Relaxed);
+            self.inner.records()
+        }
+        fn collections(&self) -> std::result::Result<Vec<CollectionHandle>, Self::RecordsError> {
+            self.inner.collections()
+        }
+        fn select_records(
+            &self,
+            selectors: &BTreeSet<CollectionRecordSelector>,
+        ) -> std::result::Result<Vec<CollectionRecord>, Self::RecordsError> {
+            self.counts.full_select_records.fetch_add(1, Ordering::Relaxed);
+            self.inner.select_records(selectors)
+        }
+        fn select_record_views(
+            &self,
+            selectors: &BTreeSet<CollectionRecordSelector>,
+        ) -> std::result::Result<Vec<CollectionRecordView>, Self::RecordsError> {
+            self.counts.full_select_record_views.fetch_add(1, Ordering::Relaxed);
+            self.inner.select_record_views(selectors)
+        }
+        fn select_record_view_changes(
+            &self,
+            previous: &Self,
+            selectors: &BTreeSet<CollectionRecordSelector>,
+        ) -> std::result::Result<RecordViewChanges, Self::RecordsError> {
+            self.counts.delta_record_view_changes.fetch_add(1, Ordering::Relaxed);
+            self.inner.select_record_view_changes(&previous.inner, selectors)
+        }
+    }
+
+    impl KeyedCommitRead for CountingSnapshot {
+        type KeyedCommitsError = <PileSnapshot as KeyedCommitRead>::KeyedCommitsError;
+        fn keyed_foundations(
+            &self,
+            collection: CollectionHandle,
+        ) -> std::result::Result<Vec<KeyedFoundation>, Self::KeyedCommitsError> {
+            self.counts.full_keyed_foundations.fetch_add(1, Ordering::Relaxed);
+            self.inner.keyed_foundations(collection)
+        }
+        fn keyed_foundation_changes(
+            &self,
+            previous: &Self,
+            collection: CollectionHandle,
+        ) -> std::result::Result<KeyedFoundationChanges, Self::KeyedCommitsError> {
+            self.counts.delta_keyed_foundation_changes.fetch_add(1, Ordering::Relaxed);
+            if self.force_keyed_rebuild {
+                return Ok(KeyedFoundationChanges::Rebuild);
+            }
+            if let Some(removed) = self.force_keyed_removal {
+                return Ok(KeyedFoundationChanges::Delta {
+                    added: Vec::new(),
+                    removed: vec![removed],
+                });
+            }
+            self.inner.keyed_foundation_changes(&previous.inner, collection)
+        }
+        fn keyed_foundation_collections(
+            &self,
+        ) -> std::result::Result<Vec<CollectionHandle>, Self::KeyedCommitsError> {
+            self.inner.keyed_foundation_collections()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (layout, _, typed) = switched_node(dir.path());
+    let pk = typed.public_key();
+    let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+    let shared = node
+        .pile
+        .register_collection::<blobencodings::SimpleArchive>(
+            keyed_private_descriptor("shared-delta-root", &pk).unwrap(),
+        )
+        .unwrap();
+    use crate::node_schema as attrs;
+    use faculties::schemas::{config::config, workspace::PROJECT_DESTINATION};
+    let route = entity! { metadata::tag: PROJECT_DESTINATION, config::selects: shared.handle() };
+    let edit = entity! {
+        metadata::tag: attrs::WORKSPACE, config::anchor: genid().id,
+        metadata::name: "Shared Delta WS", attrs::enrolled: true,
+        attrs::workspace_route*: route,
+    };
+    let ws = edit.root().unwrap();
+    node.writer.commit(&mut node.pile, node.config, edit).unwrap();
+    for i in 0..8usize {
+        node.pile
+            .commit_keyed_fragment(shared, &typed, entity! { metadata::name: format!("seed-{i}") })
+            .unwrap();
+    }
+    node.pile.flush().unwrap();
+
+    let counts = Arc::new(Counts::default());
+    let wrap = |snap: PileSnapshot| CountingSnapshot {
+        inner: snap,
+        counts: counts.clone(),
+        force_keyed_rebuild: false,
+        force_keyed_removal: None,
+    };
+
+    let changes = faculties::mcp::notifications::ToolListChanges::new();
+    let mut obs: FacultyRouteObserver<CountingSnapshot> = FacultyRouteObserver::default();
+    let view = node.config().unwrap();
+    assert!(obs.refresh_routes(&view, &changes).unwrap().is_empty());
+    let snap0 = wrap(node.pile.snapshot().unwrap());
+    assert!(obs.check(&snap0, &changes).is_empty());
+
+    // 1. Ordinary commit on the shared root: zero full scans, exactly one delta call each.
+    node.pile
+        .commit_keyed_fragment(shared, &typed, entity! { metadata::name: "ordinary-after-seed" })
+        .unwrap();
+    node.pile.flush().unwrap();
+    let snap1 = wrap(node.pile.snapshot().unwrap());
+    assert!(obs.check(&snap1, &changes).is_empty());
+    assert_eq!(counts.full_select_records.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.full_select_record_views.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.full_keyed_foundations.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.delta_record_view_changes.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.delta_keyed_foundation_changes.load(Ordering::Relaxed), 1);
+
+    // 2. Faculty commit with withheld signature blob -> silent until blob arrives, still zero full scans.
+    let fac_frag: Fragment = entity! {
+        metadata::tag: TOOL_REVISION_TAG,
+        crate::loaded_faculty::schema::tool_name: "delta_tool",
+        crate::loaded_faculty::schema::enabled: true,
+    };
+    let data_h = node
+        .pile
+        .put::<blobencodings::SimpleArchive, _>(fac_frag.facts().to_blob())
+        .unwrap();
+    let meta_h = node
+        .pile
+        .put::<blobencodings::SimpleArchive, _>(TribleSet::new().to_blob())
+        .unwrap();
+    let (kc, pk_blob, sig_blob) =
+        KeyedCommit::sign(&typed, shared.handle(), data_h.transmute(), meta_h).unwrap();
+    node.pile
+        .put::<triblespace::core::signing::SigningPublicKey, _>(pk_blob)
+        .unwrap();
+    node.pile.insert_keyed_commit(&kc).unwrap();
+    node.pile.flush().unwrap();
+    let snap2 = wrap(node.pile.snapshot().unwrap());
+    assert!(obs.check(&snap2, &changes).is_empty());
+    node.pile
+        .put::<triblespace::core::signing::SigningSignature, _>(sig_blob)
+        .unwrap();
+    node.pile.flush().unwrap();
+    let snap3 = wrap(node.pile.snapshot().unwrap());
+    assert_eq!(obs.check(&snap3, &changes), vec![ws]);
+    assert_eq!(counts.full_select_records.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.full_select_record_views.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.full_keyed_foundations.load(Ordering::Relaxed), 0);
+
+    // 3. Rebuild and Delta removal both fail-safe notify without full scans.
+    let snap_rebuild = CountingSnapshot {
+        inner: snap3.inner.clone(),
+        counts: counts.clone(),
+        force_keyed_rebuild: true,
+        force_keyed_removal: None,
+    };
+    assert_eq!(obs.check(&snap_rebuild, &changes), vec![ws]);
+    let snap_removed = CountingSnapshot {
+        inner: snap3.inner.clone(),
+        counts: counts.clone(),
+        force_keyed_rebuild: false,
+        force_keyed_removal: Some(KeyedFoundation::Commit(kc)),
+    };
+    assert_eq!(obs.check(&snap_removed, &changes), vec![ws]);
+    assert_eq!(counts.full_select_records.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.full_select_record_views.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.full_keyed_foundations.load(Ordering::Relaxed), 0);
+
+    node.close().unwrap();
+}
+
 #[test]
 fn single_collection_workspace_reopens_with_one_keyed_selection() {
     use crate::node_schema as attrs;
