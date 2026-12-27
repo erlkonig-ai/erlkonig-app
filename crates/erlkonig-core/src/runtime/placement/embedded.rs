@@ -162,6 +162,12 @@ struct Worker {
 #[derive(Debug)]
 struct Opening;
 
+impl Opening {
+    fn incomplete(error: &anyhow::Error) -> bool {
+        error.is::<Self>() && error.is::<faculties::storage::IncompleteAttachedRead>()
+    }
+}
+
 impl std::fmt::Display for Opening {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("opening embedded resident")
@@ -251,9 +257,7 @@ impl Residents {
                         // Report the gap, then let the next placement observation
                         // reconsider the declaration and its current Archive tail.
                         // A finished life still occupies its declaration.
-                        if error.is::<Opening>()
-                            && error.is::<faculties::storage::IncompleteAttachedRead>()
-                        {
+                        if Opening::incomplete(&error) {
                             return false;
                         }
                     }
@@ -555,7 +559,7 @@ fn live(
     stop.reads().check()?;
     let view = spawn.show(&placement.name).context(Opening)?;
     let people = Relations::with_storage(storage.clone());
-    let existing = people.person_state(&placement.name)?;
+    let existing = people.person_state(&placement.name).context(Opening)?;
     let memory = model.memory_budget().map(|(budget, chars)| {
         let mut config = MemoryConfig::new(storage.path());
         config.budget = budget;
@@ -645,7 +649,7 @@ fn live(
     );
     stop.reads().check()?;
     hosted()?;
-    let (person, made_live) = match people.person_state(&placement.name)? {
+    let (person, made_live) = match people.person_state(&placement.name).context(Opening)? {
         Some(state) => {
             if state.retired {
                 people.unretire(&format!("{:x}", state.person))?;
@@ -762,7 +766,7 @@ fn live(
         }
         Ok(())
     })();
-    let retired = (|| -> Result<()> {
+    let retire = || -> Result<()> {
         if made_live || started.is_some() {
             let current = spawn.show(&placement.name)?;
             let successor = current.runs.iter().any(|r| {
@@ -776,7 +780,30 @@ fn live(
             }
         }
         Ok(())
-    })();
+    };
+    let mut retired = retire();
+    // A pre-start coverage gap is retryable once the person has been retired.
+    // Keep ownership of that cleanup until indexed reads can actually do it.
+    // Each attempt rechecks the successor and host unit before changing state.
+    if started.is_none() && result.as_ref().is_err_and(Opening::incomplete) {
+        let mut delay = std::time::Duration::from_millis(250);
+        while let Err(error) = &retired {
+            if !error.is::<faculties::storage::IncompleteAttachedRead>()
+                || stop.flag().load(Ordering::Acquire)
+            {
+                break;
+            }
+            if delay == std::time::Duration::from_millis(250) {
+                eprintln!(
+                    "{}: waiting for indexed retirement after incomplete opening: {error:#}",
+                    placement.name
+                );
+            }
+            std::thread::sleep(delay);
+            retired = retire();
+            delay = (delay * 2).min(std::time::Duration::from_secs(2));
+        }
+    }
     match (result, settled, retired) {
         (result, Ok(()), Ok(())) => result,
         (result, settled, retired) => anyhow::bail!(
