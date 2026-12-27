@@ -1125,6 +1125,7 @@ fn incomplete_read(error: &anyhow::Error) -> bool {
 }
 
 const PLACEMENT_PREPARE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+const PLACEMENT_PREPARE_MAX_ATTEMPTS: usize = 3;
 
 /// Explicit owning-caller bounded durable Succinct+Rank9 preparation for
 /// placement's strict scopes when background maintenance is enabled on this
@@ -1151,7 +1152,7 @@ fn prepare_placement_fact_indexes(spawn: &Spawn) -> Result<()> {
                 continue;
             }
             seen.push(source.handle());
-            writer.prepare_fact_indexes(source, budget)?;
+            let _progress = writer.prepare_fact_indexes(source, budget)?;
             prepared_any = true;
         }
         if prepared_any {
@@ -1159,6 +1160,44 @@ fn prepare_placement_fact_indexes(spawn: &Spawn) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Retry one pure strict owning-caller read when `maintenance_enabled` is true
+/// and it fails with `IncompleteAttachedRead`, running bounded durable
+/// Succinct+Rank9 preparation between attempts. Stops immediately if the exact
+/// same error repeats unchanged (for example, an unresident blob whose bytes
+/// have not synced yet), never retries writes, and never writes when
+/// `maintenance_enabled` is false.
+pub(super) fn retry_incomplete_with_prepare<T>(
+    spawn: &Spawn,
+    maintenance_enabled: bool,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut last_incomplete: Option<String> = None;
+    for attempt in 0..=PLACEMENT_PREPARE_MAX_ATTEMPTS {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if maintenance_enabled
+                    && attempt < PLACEMENT_PREPARE_MAX_ATTEMPTS
+                    && incomplete_read(&error) =>
+            {
+                let signature = format!("{error:#}");
+                if last_incomplete.as_deref() == Some(signature.as_str()) {
+                    return Err(error);
+                }
+                last_incomplete = Some(signature);
+                if let Err(prepare_err) = prepare_placement_fact_indexes(spawn) {
+                    eprintln!(
+                        "Zooid placement: bounded fact-index preparation failed: {prepare_err:#}"
+                    );
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
 }
 
 fn placed_observed_or_prepare(
@@ -1171,17 +1210,7 @@ fn placed_observed_or_prepare(
     faculties::storage::Host,
     triblespace::core::repo::StoreDependencies,
 )> {
-    match spawn.placed_observed(host) {
-        Ok(observed) => Ok(observed),
-        Err(error) if maintenance_enabled && incomplete_read(&error) => {
-            if let Err(prepare_err) = prepare_placement_fact_indexes(spawn) {
-                eprintln!("Zooid placement: bounded fact-index preparation failed: {prepare_err:#}");
-                return Err(error);
-            }
-            spawn.placed_observed(host)
-        }
-        Err(error) => Err(error),
-    }
+    retry_incomplete_with_prepare(spawn, maintenance_enabled, || spawn.placed_observed(host))
 }
 
 /// A loss of authority (the workspace is no longer enrolled or its binding
@@ -1361,9 +1390,11 @@ fn observe_at(
             placement_fault(parent, children, error)
         }
     });
+    #[cfg(not(feature = "embedded-drive"))]
     let (placed, sampled_placed, host_id, mut watch_deps) = placed?;
     #[cfg(feature = "embedded-drive")]
-    let (placed, sampled_placed, host_id, mut watch_deps) =
+    let (placed, sampled_placed, host_id, mut watch_deps) = {
+        let (placed, sampled_placed, host_id, watch_deps) = placed?;
         if residents.reconcile(&placed, spawn, host)? {
             // An embedded resident settled ContextFull and was evicted after joining
             // its final Archive publication; re-sample `placed` so the start loop
@@ -1381,7 +1412,8 @@ fn observe_at(
             refreshed?
         } else {
             (placed, sampled_placed, host_id, watch_deps)
-        };
+        }
+    };
     if placed.here().next().is_some() {
         let authority = require_placement_write_observed(spawn);
         #[cfg(unix)]
@@ -1398,7 +1430,7 @@ fn observe_at(
     }
     #[cfg(unix)]
     let mut problems = {
-        children.recover(parent, &provision.launch)?;
+        children.recover(parent, &provision.launch, maintenance_enabled)?;
         children.reconcile(parent, &placed.here().collect::<Vec<_>>())
     };
     #[cfg(not(unix))]
@@ -1434,7 +1466,16 @@ fn observe_at(
                 if model.spec() != spec {
                     problems.push(format!("{} binds model {spec:x}, absent from this node", placement.name));
                 } else {
-                    match residents.start(spawn, placement, model.clone(), host, provision.launcher.clone(), session, state.clone()) {
+                    match residents.start(
+                        spawn,
+                        placement,
+                        model.clone(),
+                        host,
+                        provision.launcher.clone(),
+                        session,
+                        state.clone(),
+                        maintenance_enabled,
+                    ) {
                         Ok(embedded::StartOutcome::Started) => started_any = true,
                         Ok(embedded::StartOutcome::AlreadyRunning) => {}
                         Ok(embedded::StartOutcome::CapacityFull) => {
@@ -1458,12 +1499,13 @@ fn observe_at(
             continue;
         }
         let occurrence_workdir = match placement.pending {
-            Some(id) => spawn
-                .occurrences(placement.zooid)?
-                .into_iter()
-                .find(|occurrence| occurrence.id == id)
-                .with_context(|| format!("pending occurrence {id:x} is no longer visible"))?
-                .workdir_on(host)?,
+            Some(id) => retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
+                spawn.occurrences(placement.zooid)
+            })?
+            .into_iter()
+            .find(|occurrence| occurrence.id == id)
+            .with_context(|| format!("pending occurrence {id:x} is no longer visible"))?
+            .workdir_on(host)?,
             None => None,
         };
         let request = RealiseRequest {
@@ -1496,7 +1538,14 @@ fn observe_at(
                 }
                 (res, None)
             } else {
-                match children.realise(parent, provision, host, placement, request) {
+                match children.realise(
+                    parent,
+                    provision,
+                    host,
+                    placement,
+                    request,
+                    maintenance_enabled,
+                ) {
                     Ok(outcome) => {
                         has_external_busy |= outcome.external_busy;
                         (Ok(outcome.realised), outcome.lost_run)

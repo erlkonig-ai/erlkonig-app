@@ -254,12 +254,19 @@ impl Children {
         }
     }
 
-    pub(super) fn recover(&mut self, spawn: &Spawn, launch: &LaunchConfig) -> Result<()> {
+    pub(super) fn recover(
+        &mut self,
+        spawn: &Spawn,
+        launch: &LaunchConfig,
+        maintenance_enabled: bool,
+    ) -> Result<()> {
         if self.recovered {
             return Ok(());
         }
         let mut waiting = false;
-        for ended in spawn.unfinished()? {
+        for ended in super::retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
+            spawn.unfinished()
+        })? {
             if self.busy(&ended.name) {
                 continue;
             }
@@ -362,6 +369,7 @@ impl Children {
         host: HostKey,
         placement: &Placement,
         request: RealiseRequest,
+        maintenance_enabled: bool,
     ) -> Result<RealiseOutcome> {
         let launch = &provision.launch;
         let unit = scope(&request.name)?;
@@ -392,7 +400,11 @@ impl Children {
         let rights = self
             .hosted_mcp
             .as_ref()
-            .map(|_| Rights::for_placement(spawn.storage(), placement))
+            .map(|_| {
+                super::retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
+                    Rights::for_placement(spawn.storage(), placement)
+                })
+            })
             .transpose()?;
         ensure!(
             rights.is_some() || placement.launch.rights.is_none(),
@@ -437,7 +449,9 @@ impl Children {
         };
         let committed = match spawn.commit(&LaunchRequest::Realise(request))? {
             Commit::Refused(refusal @ Refusal::AlreadyRealised { .. }) => {
-                let view = spawn.show(&placement.name)?;
+                let view = super::retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
+                    spawn.show(&placement.name)
+                })?;
                 let Some(previous) = view.runs.last() else {
                     return Ok(RealiseOutcome {
                         realised: Realised::Refused(refusal),

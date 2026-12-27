@@ -303,6 +303,7 @@ impl Residents {
         launcher: Arc<dyn Launcher>,
         session: &dyn Fn() -> Storage,
         state: Arc<Mutex<Status>>,
+        maintenance_enabled: bool,
     ) -> Result<StartOutcome> {
         if self.workers.iter().any(|w| w.zooid == placement.zooid) {
             return Ok(StartOutcome::AlreadyRunning);
@@ -343,6 +344,7 @@ impl Residents {
                     &life_stop,
                     host,
                     launcher.as_ref(),
+                    maintenance_enabled,
                 );
                 if let Some(unused) = visual_storage.take() {
                     visual_started.store(false, Ordering::Release);
@@ -534,6 +536,7 @@ fn live(
     stop: &ResidentStop,
     host: HostKey,
     launcher: &dyn Launcher,
+    maintenance_enabled: bool,
 ) -> Result<LifeEnd> {
     let storage = spawn.storage();
     let workspace = storage
@@ -543,8 +546,10 @@ fn live(
         .routes
         .get(&blockdag::DEFAULT_SCOPE_ID)
         .context("missing Archive route")?;
-    let rights = faculties::spawn::declaration::Rights::for_placement(storage, placement)
-        .context(Opening)?;
+    let rights = super::retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
+        faculties::spawn::declaration::Rights::for_placement(storage, placement)
+    })
+    .context(Opening)?;
     let access = rights
         .access(tools.collection_routes().context("missing tool routes")?)
         .context("no declared access to embedded tools")?;
@@ -553,14 +558,21 @@ fn live(
     let mut native =
         NativeFaculties::with_storage(tools.clone(), placement.name.clone(), destination)?
             .with_workspace_tools(binding.clone(), access.writable, access.delegate, guests)
-            .with_read_control(stop.reads().clone());
+            .with_read_control(stop.reads().clone())
+            .with_prepare_fact_indexes(maintenance_enabled);
     if let Some(tail) = placement.tip {
         native = native.resuming(tail);
     }
     stop.reads().check()?;
-    let view = spawn.show(&placement.name).context(Opening)?;
+    let view = super::retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
+        spawn.show(&placement.name)
+    })
+    .context(Opening)?;
     let people = Relations::with_storage(storage.clone());
-    let existing = people.person_state(&placement.name).context(Opening)?;
+    let existing = super::retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
+        people.person_state(&placement.name)
+    })
+    .context(Opening)?;
     let memory = model.memory_budget().map(|(budget, chars)| {
         let mut config = MemoryConfig::new(storage.path());
         config.budget = budget;
@@ -581,12 +593,13 @@ fn live(
         "the provisioned embedded model cannot satisfy this provider, effort or working directory"
     );
     if let Some(id) = placement.pending {
-        let occurrence = spawn
-            .occurrences(placement.zooid)
-            .context(Opening)?
-            .into_iter()
-            .find(|item| item.id == id)
-            .context("pending occurrence unavailable")?;
+        let occurrence = super::retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
+            spawn.occurrences(placement.zooid)
+        })
+        .context(Opening)?
+        .into_iter()
+        .find(|item| item.id == id)
+        .context("pending occurrence unavailable")?;
         ensure!(
             occurrence.workdir_on(host)?.is_none(),
             "the embedded session has no command working directory"
@@ -644,14 +657,23 @@ fn live(
         mind.archive_model().and_then(|f| f.root()) == placement.model_spec,
         "attached model differs from declaration"
     );
-    let current = spawn.placed(host).context(Opening)?;
+    let current = super::retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
+        spawn.placed(host)
+    })
+    .context(Opening)?;
     ensure!(
         current.here().any(|now| now == placement),
         "declaration or Archive tail changed during preparation"
     );
     stop.reads().check()?;
     hosted()?;
-    let (person, made_live) = match people.person_state(&placement.name).context(Opening)? {
+    let (person, made_live) = match super::retry_incomplete_with_prepare(
+        spawn,
+        maintenance_enabled,
+        || people.person_state(&placement.name),
+    )
+    .context(Opening)?
+    {
         Some(state) => {
             if state.retired {
                 people.unretire(&format!("{:x}", state.person))?;

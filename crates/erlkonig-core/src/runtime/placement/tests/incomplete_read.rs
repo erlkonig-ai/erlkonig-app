@@ -217,6 +217,118 @@ fn placement_prepares_uncovered_resident_commit_only_when_maintenance_enabled() 
     Ok(())
 }
 
+#[test]
+fn retry_incomplete_with_prepare_retries_on_progress_and_stops_on_unchanged_missing_blob() -> Result<()> {
+    use crate::runtime::placement::retry_incomplete_with_prepare;
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_scratch(directory.path())?;
+    let spawn = fixture.fixture_spawn()?;
+    let declared = publish(&spawn, NAME, PlaceWish::Here)?;
+    let host = fixture.signer.verifying_key().to_inline();
+
+    let commit_uncovered = |label: &str| -> Result<()> {
+        spawn.storage().with_authored(|writer, runtime| {
+            let signer = writer.key().id();
+            let root = spawn.storage().open_collection_write_as(
+                writer.store(),
+                faculties::schemas::spawn::DEFAULT_SCOPE_ID,
+                &signer,
+                runtime,
+            )?;
+            writer.commit(root, entity! { triblespace::core::metadata::name: label })?;
+            writer.store().flush()?;
+            Ok(())
+        })
+    };
+
+    // Arm A: maintenance_enabled = false never prepares and fails closed immediately.
+    commit_uncovered("burst-a")?;
+    let mut calls = 0usize;
+    let err = retry_incomplete_with_prepare(&spawn, false, || {
+        calls += 1;
+        spawn.placed(host)
+    })
+    .expect_err("maintenance_enabled=false must fail closed");
+    assert!(incomplete(&err), "{err:#}");
+    assert_eq!(calls, 1);
+
+    // Arm B: maintenance_enabled = true retries across consecutive distinct
+    // uncovered resident commits (burst-a, then burst-b arriving mid-retry)
+    // and succeeds once caught up.
+    let mut calls = 0usize;
+    let placed = retry_incomplete_with_prepare(&spawn, true, || {
+        calls += 1;
+        if calls == 2 {
+            commit_uncovered("burst-b")?;
+        }
+        spawn.placed(host)
+    })?;
+    assert_eq!(calls, 3, "expected attempt 1 (burst-a), attempt 2 (burst-b), attempt 3 (ok)");
+    assert!(placed.here().any(|p| p.zooid == declared.zooid));
+
+    // Arm C: a genuinely stranded unresident blob repeats the exact same
+    // IncompleteAttachedRead after one prepare and stops immediately without
+    // spinning through the remaining attempts.
+    let late = stranded_facts()?;
+    strand(spawn.storage(), &late)?;
+    let mut stranded_calls = 0usize;
+    let err = retry_incomplete_with_prepare(&spawn, true, || {
+        stranded_calls += 1;
+        spawn.placed(host)
+    })
+    .expect_err("unresident blob must still fail closed");
+    assert!(incomplete(&err), "{err:#}");
+    assert_eq!(
+        stranded_calls, 2,
+        "unchanged IncompleteAttachedRead must stop after 1 prepare instead of spinning"
+    );
+    Ok(())
+}
+
+#[test]
+fn hosted_and_embedded_reads_prepare_uncovered_commit_only_when_maintenance_enabled() -> Result<()> {
+    use crate::runtime::placement::retry_incomplete_with_prepare;
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_scratch(directory.path())?;
+    let spawn = fixture.fixture_spawn()?;
+    let declared = publish(&spawn, NAME, PlaceWish::Here)?;
+    let people = faculties::relations::Relations::with_storage(spawn.storage().clone());
+
+    let commit_uncovered = |label: &str| -> Result<()> {
+        spawn.storage().with_authored(|writer, runtime| {
+            let signer = writer.key().id();
+            let root = spawn.storage().open_collection_write_as(
+                writer.store(),
+                faculties::schemas::spawn::DEFAULT_SCOPE_ID,
+                &signer,
+                runtime,
+            )?;
+            writer.commit(root, entity! { triblespace::core::metadata::name: label })?;
+            writer.store().flush()?;
+            Ok(())
+        })
+    };
+
+    commit_uncovered("uncovered-for-show-and-occurrences")?;
+    let err = retry_incomplete_with_prepare(&spawn, false, || spawn.show(&declared.name))
+        .expect_err("maintenance_enabled=false must refuse unindexed spawn.show");
+    assert!(incomplete(&err), "{err:#}");
+    let view = retry_incomplete_with_prepare(&spawn, true, || spawn.show(&declared.name))?;
+    assert_eq!(view.id, declared.zooid);
+
+    commit_uncovered("uncovered-for-occurrences")?;
+    let err = retry_incomplete_with_prepare(&spawn, false, || spawn.occurrences(declared.zooid))
+        .expect_err("maintenance_enabled=false must refuse unindexed spawn.occurrences");
+    assert!(incomplete(&err), "{err:#}");
+    let _occs = retry_incomplete_with_prepare(&spawn, true, || spawn.occurrences(declared.zooid))?;
+
+    commit_uncovered("uncovered-for-person-state")?;
+    let _person = retry_incomplete_with_prepare(&spawn, true, || {
+        people.person_state(&declared.name)
+    })?;
+    Ok(())
+}
+
 fn incomplete(error: &anyhow::Error) -> bool {
     error
         .chain()

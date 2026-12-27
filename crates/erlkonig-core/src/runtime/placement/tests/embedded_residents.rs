@@ -773,6 +773,7 @@ fn incomplete_spawn_during_resident_authorization_releases_the_slot() -> Result<
         &publisher, placement, Arc::new(model.clone()), host, fixture.launcher.clone(),
         &|| fixture.fixture_spawn().unwrap().storage().clone(),
         Arc::new(Mutex::new(Status::default())),
+        false,
     )?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while !residents.needs_attention() {
@@ -792,6 +793,52 @@ fn incomplete_spawn_during_resident_authorization_releases_the_slot() -> Result<
     let mut runtime = fixture.start()?;
     wait(&runtime, || model.0.queries[0].load(Ordering::Acquire) > 0);
     runtime.finish()?;
+    assert_eq!(publisher.show(NAMES[0])?.runs.len(), 1);
+    storage.close()
+}
+
+#[test]
+fn incomplete_spawn_during_resident_authorization_prepares_when_maintenance_enabled() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let model = Model::new(1);
+    let (fixture, publisher) = declared(&temp, &model, &NAMES[..1])?;
+    let host = fixture.signer.verifying_key().to_inline();
+    let placed = publisher.placed(host)?;
+    let placement = placed.here().next().unwrap();
+    let storage = publisher.storage();
+    // A concurrent publication lands after placement was observed, before
+    // the embedded worker runs its pre-open and post-attach authority reads.
+    storage.with_authored(|writer, runtime| {
+        let signer = writer.key().id();
+        let root = storage.open_collection_write_as(
+            writer.store(), schema::DEFAULT_SCOPE_ID, &signer, runtime,
+        )?;
+        writer.commit(root, entity! { metadata::name: "concurrent publication" })?;
+        writer.store().flush()?;
+        Ok(())
+    })?;
+    let mut residents = super::super::embedded::Residents::new(
+        Default::default(),
+        Arc::new(crate::loaded_faculty::MigratedGoalsListRuntime::new()),
+    );
+    residents.start(
+        &publisher, placement, Arc::new(model.clone()), host, fixture.launcher.clone(),
+        &|| fixture.fixture_spawn().unwrap().storage().clone(),
+        Arc::new(Mutex::new(Status::default())),
+        true,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while model.0.queries[0].load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < deadline, "resident never reached live query");
+        assert!(
+            !residents.needs_attention(),
+            "resident exited early: {:?}",
+            residents.reconcile(&placed, &publisher, host)
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    residents.finish()?;
+    assert_eq!(model.0.binds.load(Ordering::Acquire), 1);
     assert_eq!(publisher.show(NAMES[0])?.runs.len(), 1);
     storage.close()
 }
