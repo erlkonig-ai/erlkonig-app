@@ -127,14 +127,28 @@ pub struct VerifiedCandidate {
 }
 
 /// Snapshot of a healthy running Erlkonig owner used to confirm identity and
+/// Observed configuration identity of a workspace across an update or rollback.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkspaceSnapshot {
+    pub label: String,
+    /// Single-collection workspace destination root (e.g. `blake3:...`), when configured.
+    pub destination: Option<String>,
+    /// Sorted legacy `(role, root)` pairs; empty on single-collection workspaces.
+    pub roles: Vec<(String, String)>,
+}
+
 /// workspace continuity across an update or rollback.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnerSnapshot {
     pub pid: u32,
     pub node_id: String,
-    /// Map of `workspace_id -> (label, sorted (role, root))`.
-    pub workspaces: BTreeMap<String, (String, Vec<(String, String)>)>,
+    /// Map of `workspace_id -> WorkspaceSnapshot` (label, destination, sorted roles).
+    pub workspaces: BTreeMap<String, WorkspaceSnapshot>,
     pub services_running: bool,
+    /// Whether `runtime.zooid_placement_failed` was observed. Tracked separately from
+    /// `services_running` so pre-existing invalid legacy declarations do not block updates,
+    /// while a new regression (`!before && after`) fails verification and triggers rollback.
+    pub placement_failed: bool,
 }
 
 /// Persistent record of a candidate that failed startup and must not be retried automatically.
@@ -218,6 +232,9 @@ pub struct PendingHandover {
     pub new_version: String,
     pub expected_node_id: String,
     pub rollback_compatible: bool,
+    /// Preserve pre-existing `zooid_placement_failed` tolerance across interrupted recovery.
+    #[serde(default)]
+    pub allow_placement_failed: bool,
     pub started_at_tai: String,
 }
 
@@ -298,6 +315,14 @@ pub trait OwnerController {
     fn start_owner(&self, installed_entrypoint: &Path) -> Result<u32>;
     /// Non-blocking liveness check for a specific PID.
     fn is_pid_alive(&self, pid: u32) -> bool;
+    /// Stop the managed owner if `pid` is still alive or the service manager has an
+    /// active/restarting unit (e.g. systemd `auto-restart` after a candidate crash).
+    fn stop_if_active(&self, pid: u32, timeout: Duration) -> Result<()> {
+        if pid > 1 && self.is_pid_alive(pid) {
+            self.stop_owner(pid, timeout)?;
+        }
+        Ok(())
+    }
 }
 
 /// Parse a hex-encoded `SigningPublicKey` blob (16-byte scheme id + raw key bytes)
@@ -1401,7 +1426,8 @@ fn wait_owner_healthy<C: OwnerController>(
     controller: &C,
     expected_pid: u32,
     expected_node_id: &str,
-    expected_workspaces: Option<&BTreeMap<String, (String, Vec<(String, String)>)>>,
+    expected_workspaces: Option<&BTreeMap<String, WorkspaceSnapshot>>,
+    allow_placement_failed: bool,
     timeout: Duration,
     stability_hold: Duration,
     poll_interval: Duration,
@@ -1421,6 +1447,8 @@ fn wait_owner_healthy<C: OwnerController>(
                     );
                 } else if !snap.services_running {
                     last_err = "owner services are not yet running".to_owned();
+                } else if !allow_placement_failed && snap.placement_failed {
+                    last_err = "owner reported zooid_placement_failed regression".to_owned();
                 } else if snap.node_id != expected_node_id {
                     bail!(
                         "owner identity mismatch after start (expected node {}, observed {})",
@@ -1430,7 +1458,7 @@ fn wait_owner_healthy<C: OwnerController>(
                 } else if let Some(exp_ws) = expected_workspaces
                     && &snap.workspaces != exp_ws
                 {
-                    bail!("owner workspace/role set changed unexpectedly across handover");
+                    bail!("owner workspace/destination/role set changed unexpectedly across handover");
                 } else {
                     if !stability_hold.is_zero() {
                         std::thread::sleep(stability_hold);
@@ -1443,6 +1471,7 @@ fn wait_owner_healthy<C: OwnerController>(
                         .context("re-verify owner after stability hold")?;
                     if snap2.pid != expected_pid
                         || !snap2.services_running
+                        || (!allow_placement_failed && snap2.placement_failed)
                         || snap2.node_id != expected_node_id
                         || expected_workspaces.is_some_and(|exp| &snap2.workspaces != exp)
                     {
@@ -1553,6 +1582,7 @@ pub fn apply_update<C: OwnerController>(
         new_version: verified.version.clone(),
         expected_node_id: before.node_id.clone(),
         rollback_compatible: verified.compatible_rollback_schema == opts.current_rollback_schema,
+        allow_placement_failed: before.placement_failed,
         started_at_tai: now_tai_string(),
     };
     write_atomic_toml(&pending_path, &journal)?;
@@ -1590,6 +1620,7 @@ pub fn apply_update<C: OwnerController>(
             pid,
             &before.node_id,
             Some(&before.workspaces),
+            before.placement_failed,
             opts.startup_timeout,
             opts.stability_hold,
             opts.poll_interval,
@@ -1628,11 +1659,7 @@ pub fn apply_update<C: OwnerController>(
         }
         Err(fail_err) => {
             let reason = format!("{fail_err:#}");
-            if let Some(bad_pid) = started_new_pid
-                && controller.is_pid_alive(bad_pid)
-            {
-                let _ = controller.stop_owner(bad_pid, opts.drain_timeout);
-            }
+            let _ = controller.stop_if_active(started_new_pid.unwrap_or(0), opts.drain_timeout);
             if !journal.rollback_compatible {
                 let _ = record_rejected_update(
                     &opts.state_dir,
@@ -1671,6 +1698,7 @@ pub fn apply_update<C: OwnerController>(
                 restored_pid,
                 &before.node_id,
                 Some(&before.workspaces),
+                before.placement_failed,
                 opts.startup_timeout,
                 opts.stability_hold,
                 opts.poll_interval,
@@ -1726,6 +1754,8 @@ pub fn recover_handover<C: OwnerController>(
         }
         if let Some(pid) = running_pid {
             controller.stop_owner(pid, drain_timeout)?;
+        } else {
+            controller.stop_if_active(0, drain_timeout)?;
         }
         atomic_exchange(&installed, &exchange).context("swap back during crash recovery")?;
         let _ = remove_path_any(&exchange);
@@ -1742,6 +1772,7 @@ pub fn recover_handover<C: OwnerController>(
             restored_pid,
             &journal.expected_node_id,
             None,
+            journal.allow_placement_failed,
             startup_timeout,
             stability_hold,
             poll_interval,
@@ -1767,6 +1798,7 @@ pub fn recover_handover<C: OwnerController>(
                     pid,
                     &journal.expected_node_id,
                     None,
+                    journal.allow_placement_failed,
                     startup_timeout,
                     stability_hold,
                     poll_interval,
@@ -1822,15 +1854,7 @@ impl LocalMcpOwnerController {
     /// first (so restarted ephemeral-port `mcp_port == 0` owners are discovered immediately),
     /// followed by any explicit `--url` fallback.
     pub(crate) fn candidate_urls(&self, layout: &Layout) -> Vec<String> {
-        let mut urls = Vec::with_capacity(2);
-        if let Some(live) = crate::paths::read_loopback_endpoint(&layout.endpoint()) {
-            urls.push(live);
-        }
-        let explicit = self.url.trim();
-        if !explicit.is_empty() && !urls.iter().any(|u| u == explicit) {
-            urls.push(explicit.to_owned());
-        }
-        urls
+        resolve_candidate_urls(layout, &self.url)
     }
 
     fn read_pid_hint(&self) -> Result<u32> {
@@ -1913,11 +1937,11 @@ pub fn parse_config_inspect_snapshot(doc: &Value, fallback_pid: Option<u32>) -> 
     let maintenance_expected = doc["settings"]["maintenance_enabled"]
         .as_bool()
         .unwrap_or(true);
+    let placement_failed = rt["zooid_placement_failed"].as_bool() == Some(true);
     let services_running = rt["services"].as_str() == Some("running")
         && rt["sync_running"].as_bool() == Some(true)
         && (!maintenance_expected || rt["maintenance_running"].as_bool() == Some(true))
         && rt["session_failed"].as_bool() != Some(true)
-        && rt["zooid_placement_failed"].as_bool() != Some(true)
         && rt["zooid_placement_provision_lost"].as_bool() != Some(true)
         && rt["zooid_placement_lost_runs"].as_u64().unwrap_or(0) == 0;
     let mut workspaces = BTreeMap::new();
@@ -1925,6 +1949,10 @@ pub fn parse_config_inspect_snapshot(doc: &Value, fallback_pid: Option<u32>) -> 
         for ws in ws_list {
             let id = ws["workspace"].as_str().unwrap_or_default().to_owned();
             let label = ws["label"].as_str().unwrap_or_default().to_owned();
+            let destination = ws
+                .get("destination")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let mut roles = Vec::new();
             if let Some(role_list) = ws["roles"].as_array() {
                 for r in role_list {
@@ -1939,7 +1967,14 @@ pub fn parse_config_inspect_snapshot(doc: &Value, fallback_pid: Option<u32>) -> 
                 }
             }
             roles.sort();
-            workspaces.insert(id, (label, roles));
+            workspaces.insert(
+                id,
+                WorkspaceSnapshot {
+                    label,
+                    destination,
+                    roles,
+                },
+            );
         }
     }
     Ok(OwnerSnapshot {
@@ -1947,55 +1982,313 @@ pub fn parse_config_inspect_snapshot(doc: &Value, fallback_pid: Option<u32>) -> 
         node_id,
         workspaces,
         services_running,
+        placement_failed,
     })
+}
+
+fn resolve_candidate_urls(layout: &Layout, fallback_url: &str) -> Vec<String> {
+    let mut urls = Vec::with_capacity(2);
+    if let Some(live) = crate::paths::read_loopback_endpoint(&layout.endpoint()) {
+        urls.push(live);
+    }
+    let explicit = fallback_url.trim();
+    if !explicit.is_empty() && !urls.iter().any(|u| u == explicit) {
+        urls.push(explicit.to_owned());
+    }
+    urls
+}
+
+fn fetch_config_inspect_json(data_dir: &Path, fallback_url: &str) -> Result<Value> {
+    let layout = Layout::new(data_dir.to_path_buf());
+    let candidates = resolve_candidate_urls(&layout, fallback_url);
+    if candidates.is_empty() {
+        bail!(
+            "no live loopback MCP endpoint found in {} and no --url fallback provided",
+            layout.endpoint().display()
+        );
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut last_err = None;
+    for candidate in &candidates {
+        let attempt: Result<Value> = runtime.block_on(async {
+            let mut client = Client::connect(&layout, candidate).await?;
+            let result = client.call("config_inspect", json!({})).await?;
+            client.close().await;
+            if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                bail!("config_inspect returned error");
+            }
+            let text = result
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+                .context("missing text body in config_inspect response")?;
+            serde_json::from_str(text).context("parse config_inspect JSON")
+        });
+        match attempt {
+            Ok(parsed) => return Ok(parsed),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("failed to inspect owner")))
+}
+
+fn pid_exists(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    )
+}
+
+/// Validate a `systemd --user` service unit name before passing it to `systemctl`.
+pub fn validate_systemd_unit_name(unit: &str) -> Result<()> {
+    if unit.is_empty()
+        || !unit.ends_with(".service")
+        || unit.starts_with('-')
+        || unit.contains("..")
+        || !unit
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
+    {
+        bail!("invalid systemd user service unit name `{unit}` (expected `<name>.service`)");
+    }
+    Ok(())
+}
+
+/// Service-manager [`OwnerController`] for `systemd --user` units (e.g. `erlkonig-owner.service`).
+///
+/// Honors the unit's configured `KillSignal`, environment, cgroups, and journald wiring by
+/// delegating lifecycle control to `systemctl --user stop/start`, while refusing to stop a
+/// unit whose live `MainPID` does not match the inspected owner PID.
+#[derive(Debug)]
+pub struct SystemdUserOwnerController {
+    pub data_dir: PathBuf,
+    pub url: String,
+    pub unit: String,
+    systemctl_bin: PathBuf,
+    poll_interval: Duration,
+}
+
+impl SystemdUserOwnerController {
+    pub fn new(data_dir: PathBuf, url: String, unit: String) -> Result<Self> {
+        validate_systemd_unit_name(&unit)?;
+        Ok(Self {
+            data_dir,
+            url,
+            unit,
+            systemctl_bin: PathBuf::from("systemctl"),
+            poll_interval: Duration::from_millis(100),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_systemctl(
+        data_dir: PathBuf,
+        url: String,
+        unit: String,
+        systemctl_bin: PathBuf,
+    ) -> Result<Self> {
+        let mut ctl = Self::new(data_dir, url, unit)?;
+        ctl.systemctl_bin = systemctl_bin;
+        ctl.poll_interval = Duration::from_millis(20);
+        Ok(ctl)
+    }
+
+    fn query_unit(&self) -> Result<(String, u32)> {
+        let out = Command::new(&self.systemctl_bin)
+            .args([
+                "--user",
+                "show",
+                "--property=ActiveState",
+                "--property=MainPID",
+                "--",
+                &self.unit,
+            ])
+            .output()
+            .with_context(|| {
+                format!(
+                    "run {} --user show {}",
+                    self.systemctl_bin.display(),
+                    self.unit
+                )
+            })?;
+        if !out.status.success() {
+            bail!(
+                "systemctl --user show {} failed ({}): {}",
+                self.unit,
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut active_state: Option<String> = None;
+        let mut main_pid: Option<u32> = None;
+        for line in stdout.lines() {
+            if let Some(val) = line.strip_prefix("ActiveState=") {
+                active_state = Some(val.trim().to_owned());
+            } else if let Some(val) = line.strip_prefix("MainPID=") {
+                main_pid = Some(
+                    val.trim()
+                        .parse::<u32>()
+                        .with_context(|| format!("parse MainPID from `{line}`"))?,
+                );
+            }
+        }
+        Ok((
+            active_state.context("systemctl show omitted ActiveState")?,
+            main_pid.context("systemctl show omitted MainPID")?,
+        ))
+    }
+
+    fn run_systemctl_action(&self, action: &str) -> Result<()> {
+        let out = Command::new(&self.systemctl_bin)
+            .args(["--user", action, "--", &self.unit])
+            .output()
+            .with_context(|| {
+                format!(
+                    "run {} --user {action} {}",
+                    self.systemctl_bin.display(),
+                    self.unit
+                )
+            })?;
+        if !out.status.success() {
+            bail!(
+                "systemctl --user {action} {} failed ({}): {}",
+                self.unit,
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    fn stop_unit_checked(&self, expected_pid: Option<u32>, timeout: Duration) -> Result<()> {
+        let (state, main_pid) = self.query_unit()?;
+        let is_stopped = |s: &str| matches!(s, "inactive" | "failed");
+        if is_stopped(&state) && expected_pid.is_none_or(|p| !pid_exists(p)) {
+            return Ok(());
+        }
+        if let Some(pid) = expected_pid
+            && main_pid > 1
+            && main_pid != pid
+        {
+            bail!(
+                "systemd unit {} owns MainPID {}, refusing to stop mismatched pid {}",
+                self.unit,
+                main_pid,
+                pid
+            );
+        }
+        self.run_systemctl_action("stop")?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (cur_state, cur_pid) = self.query_unit()?;
+            let pid_gone = expected_pid.is_none_or(|p| !pid_exists(p)) && cur_pid == 0;
+            if is_stopped(&cur_state) && pid_gone {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out waiting for systemd unit {} to stop (state={cur_state}, MainPID={cur_pid})",
+                    self.unit
+                );
+            }
+            std::thread::sleep(self.poll_interval);
+        }
+    }
+}
+
+impl OwnerController for SystemdUserOwnerController {
+    fn inspect_owner(&self) -> Result<OwnerSnapshot> {
+        let doc = fetch_config_inspect_json(&self.data_dir, &self.url)?;
+        let fallback_pid = if doc.get("owner_pid").and_then(Value::as_u64).is_some() {
+            None
+        } else {
+            let (_, main_pid) = self.query_unit()?;
+            if main_pid <= 1 {
+                bail!(
+                    "config_inspect omitted owner_pid and systemd unit {} has MainPID {main_pid}",
+                    self.unit
+                );
+            }
+            Some(main_pid)
+        };
+        parse_config_inspect_snapshot(&doc, fallback_pid)
+    }
+
+    fn stop_owner(&self, pid: u32, timeout: Duration) -> Result<()> {
+        if pid <= 1 {
+            bail!("refusing to stop pid {pid}");
+        }
+        self.stop_unit_checked(Some(pid), timeout)
+    }
+
+    fn stop_if_active(&self, pid: u32, timeout: Duration) -> Result<()> {
+        let (state, main_pid) = self.query_unit()?;
+        if matches!(state.as_str(), "inactive" | "failed")
+            && (pid <= 1 || !pid_exists(pid))
+        {
+            return Ok(());
+        }
+        let expected = if pid > 1 && state == "active" && main_pid > 1 {
+            Some(pid)
+        } else {
+            None
+        };
+        self.stop_unit_checked(expected, timeout)
+    }
+
+    fn start_owner(&self, _installed_entrypoint: &Path) -> Result<u32> {
+        self.run_systemctl_action("start")?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (state, main_pid) = self.query_unit()?;
+            if state == "active" && main_pid > 1 {
+                return Ok(main_pid);
+            }
+            if matches!(state.as_str(), "failed" | "inactive") {
+                bail!(
+                    "systemd unit {} entered `{state}` (MainPID={main_pid}) immediately after start",
+                    self.unit
+                );
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "timed out waiting for systemd unit {} to report active MainPID (state={state}, MainPID={main_pid})",
+                    self.unit
+                );
+            }
+            std::thread::sleep(self.poll_interval);
+        }
+    }
+
+    fn is_pid_alive(&self, pid: u32) -> bool {
+        if !pid_exists(pid) {
+            return false;
+        }
+        match self.query_unit() {
+            Ok((state, main_pid)) => {
+                matches!(state.as_str(), "active" | "activating" | "reloading")
+                    && main_pid == pid
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 impl OwnerController for LocalMcpOwnerController {
     fn inspect_owner(&self) -> Result<OwnerSnapshot> {
-        let layout = Layout::new(self.data_dir.clone());
-        let candidates = self.candidate_urls(&layout);
-        if candidates.is_empty() {
-            bail!(
-                "no live loopback MCP endpoint found in {} and no --url fallback provided",
-                layout.endpoint().display()
-            );
-        }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let mut last_err = None;
-        let mut doc = None;
-        for candidate in &candidates {
-            let attempt: Result<Value> = runtime.block_on(async {
-                let mut client = Client::connect(&layout, candidate).await?;
-                let result = client.call("config_inspect", json!({})).await?;
-                client.close().await;
-                if result.get("isError").and_then(Value::as_bool) == Some(true) {
-                    bail!("config_inspect returned error");
-                }
-                let text = result
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                    .and_then(|item| item.get("text"))
-                    .and_then(Value::as_str)
-                    .context("missing text body in config_inspect response")?;
-                serde_json::from_str(text).context("parse config_inspect JSON")
-            });
-            match attempt {
-                Ok(parsed) => {
-                    doc = Some(parsed);
-                    break;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                }
-            }
-        }
-        let doc = match doc {
-            Some(d) => d,
-            None => return Err(last_err.unwrap_or_else(|| anyhow!("failed to inspect owner"))),
-        };
+        let doc = fetch_config_inspect_json(&self.data_dir, &self.url)?;
         let fallback_pid = if doc.get("owner_pid").and_then(Value::as_u64).is_some() {
             None
         } else {
@@ -2091,12 +2384,13 @@ Commands:
            [--allow-irreversible] [--retry-rejected]
   status   --state-dir DIR
   apply    --installed PATH --artifact PATH --manifest MANIFEST.toml
-           --trust-key HEX... --state-dir DIR --data-dir PATH --url URL
-           [--old-entrypoint REL] [--pid-file PATH]
+           --trust-key HEX... --state-dir DIR --data-dir PATH [--url URL]
+           [--old-entrypoint REL] [--pid-file PATH | --systemd-user-unit UNIT]
            [--allow-irreversible] [--retry-rejected]
-           -- <launch-args...>
-  recover  --state-dir DIR --data-dir PATH --url URL [--pid-file PATH]
-           -- <launch-args...>
+           [-- <launch-args...>]
+  recover  --state-dir DIR --data-dir PATH [--url URL]
+           [--pid-file PATH | --systemd-user-unit UNIT]
+           [-- <launch-args...>]
   defer    --state-dir DIR (--blake3 HEX --version VER | --clear [--blake3 HEX])
   stage    --state-dir DIR --artifact PATH --manifest MANIFEST.toml --trust-key HEX...
            [--target TRIPLE] [--schema N] [--allow-irreversible] [--retry-rejected]
@@ -2480,6 +2774,7 @@ fn cli_apply(args: &[OsString]) -> Result<()> {
     let mut data_dir: Option<PathBuf> = None;
     let mut url: Option<String> = None;
     let mut pid_file: Option<PathBuf> = None;
+    let mut systemd_user_unit: Option<String> = None;
     let mut allow_irreversible = false;
     let mut retry_rejected = false;
     let mut launch_args = Vec::new();
@@ -2515,6 +2810,9 @@ fn cli_apply(args: &[OsString]) -> Result<()> {
             "--data-dir" => data_dir = Some(PathBuf::from(next_val(args, &mut i, "--data-dir")?)),
             "--url" => url = Some(next_str(args, &mut i, "--url")?),
             "--pid-file" => pid_file = Some(PathBuf::from(next_val(args, &mut i, "--pid-file")?)),
+            "--systemd-user-unit" => {
+                systemd_user_unit = Some(next_str(args, &mut i, "--systemd-user-unit")?)
+            }
             "--allow-irreversible" => allow_irreversible = true,
             "--retry-rejected" => retry_rejected = true,
             other => bail!("unknown flag `{other}` for `erlkonig update apply`"),
@@ -2522,6 +2820,9 @@ fn cli_apply(args: &[OsString]) -> Result<()> {
         i += 1;
     }
 
+    if systemd_user_unit.is_some() && (pid_file.is_some() || !launch_args.is_empty()) {
+        bail!("--systemd-user-unit cannot be combined with --pid-file or launch args after `--`");
+    }
     let manifest =
         UpdateManifest::parse_toml(&fs::read_to_string(manifest_path.context("--manifest")?)?)?;
     let resolved_old_entrypoint = old_entrypoint.unwrap_or_else(|| manifest.entrypoint.clone());
@@ -2541,13 +2842,26 @@ fn cli_apply(args: &[OsString]) -> Result<()> {
         stability_hold: Duration::from_secs(10),
         poll_interval: Duration::from_millis(250),
     };
-    let controller = LocalMcpOwnerController::new(
-        data_dir.context("--data-dir")?,
-        url.unwrap_or_default(),
-        launch_args,
-        pid_file,
-    );
-    match apply_update(&opts, &controller)? {
+    let outcome = if let Some(unit) = systemd_user_unit {
+        if pid_file.is_some() || !launch_args.is_empty() {
+            bail!("--systemd-user-unit cannot be combined with --pid-file or launch args after `--`");
+        }
+        let controller = SystemdUserOwnerController::new(
+            data_dir.context("--data-dir")?,
+            url.unwrap_or_default(),
+            unit,
+        )?;
+        apply_update(&opts, &controller)?
+    } else {
+        let controller = LocalMcpOwnerController::new(
+            data_dir.context("--data-dir")?,
+            url.unwrap_or_default(),
+            launch_args,
+            pid_file,
+        );
+        apply_update(&opts, &controller)?
+    };
+    match outcome {
         UpdateOutcome::Updated {
             version,
             new_blake3,
@@ -2581,6 +2895,7 @@ fn cli_recover(args: &[OsString]) -> Result<()> {
     let mut data_dir: Option<PathBuf> = None;
     let mut url: Option<String> = None;
     let mut pid_file: Option<PathBuf> = None;
+    let mut systemd_user_unit: Option<String> = None;
     let mut launch_args = Vec::new();
 
     let mut i = 0;
@@ -2597,25 +2912,47 @@ fn cli_recover(args: &[OsString]) -> Result<()> {
             "--data-dir" => data_dir = Some(PathBuf::from(next_val(args, &mut i, "--data-dir")?)),
             "--url" => url = Some(next_str(args, &mut i, "--url")?),
             "--pid-file" => pid_file = Some(PathBuf::from(next_val(args, &mut i, "--pid-file")?)),
+            "--systemd-user-unit" => {
+                systemd_user_unit = Some(next_str(args, &mut i, "--systemd-user-unit")?)
+            }
             other => bail!("unknown flag `{other}` for `erlkonig update recover`"),
         }
         i += 1;
     }
 
-    let controller = LocalMcpOwnerController::new(
-        data_dir.context("--data-dir")?,
-        url.unwrap_or_default(),
-        launch_args,
-        pid_file,
-    );
-    let outcome = recover_handover(
-        &state_dir.context("--state-dir")?,
-        &controller,
-        Duration::from_secs(600),
-        Duration::from_secs(600),
-        Duration::from_secs(10),
-        Duration::from_millis(250),
-    )?;
+    let outcome = if let Some(unit) = systemd_user_unit {
+        if pid_file.is_some() || !launch_args.is_empty() {
+            bail!("--systemd-user-unit cannot be combined with --pid-file or launch args after `--`");
+        }
+        let controller = SystemdUserOwnerController::new(
+            data_dir.context("--data-dir")?,
+            url.unwrap_or_default(),
+            unit,
+        )?;
+        recover_handover(
+            &state_dir.context("--state-dir")?,
+            &controller,
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(10),
+            Duration::from_millis(250),
+        )?
+    } else {
+        let controller = LocalMcpOwnerController::new(
+            data_dir.context("--data-dir")?,
+            url.unwrap_or_default(),
+            launch_args,
+            pid_file,
+        );
+        recover_handover(
+            &state_dir.context("--state-dir")?,
+            &controller,
+            Duration::from_secs(600),
+            Duration::from_secs(600),
+            Duration::from_secs(10),
+            Duration::from_millis(250),
+        )?
+    };
     println!("recover: {outcome:?}");
     Ok(())
 }
@@ -2644,14 +2981,15 @@ mod tests {
         (signer, pk)
     }
 
-    fn sample_workspaces() -> BTreeMap<String, (String, Vec<(String, String)>)> {
+    fn sample_workspaces() -> BTreeMap<String, WorkspaceSnapshot> {
         let mut m = BTreeMap::new();
         m.insert(
             "27869C87".to_owned(),
-            (
-                "private".to_owned(),
-                vec![("goals".to_owned(), "blake3:aaaa".to_owned())],
-            ),
+            WorkspaceSnapshot {
+                label: "private".to_owned(),
+                destination: Some("blake3:1111aaaa".to_owned()),
+                roles: vec![("goals".to_owned(), "blake3:aaaa".to_owned())],
+            },
         );
         m
     }
@@ -2660,7 +2998,8 @@ mod tests {
         running_pid: RefCell<Option<u32>>,
         next_pid: RefCell<u32>,
         node_id: String,
-        workspaces: BTreeMap<String, (String, Vec<(String, String)>)>,
+        workspaces: BTreeMap<String, WorkspaceSnapshot>,
+        placement_failed: RefCell<bool>,
         stop_count: RefCell<usize>,
         start_count: RefCell<usize>,
         /// Predicate on installed file bytes: returns true if started binary stays healthy.
@@ -2674,6 +3013,7 @@ mod tests {
                 next_pid: RefCell::new(200),
                 node_id: "node-single-machine".to_owned(),
                 workspaces: sample_workspaces(),
+                placement_failed: RefCell::new(false),
                 stop_count: RefCell::new(0),
                 start_count: RefCell::new(0),
                 healthy_if: Box::new(healthy_if),
@@ -2692,6 +3032,7 @@ mod tests {
                 node_id: self.node_id.clone(),
                 workspaces: self.workspaces.clone(),
                 services_running: true,
+                placement_failed: *self.placement_failed.borrow(),
             })
         }
 
@@ -2925,6 +3266,7 @@ mod tests {
             new_version: "0.2.0-interrupted".to_owned(),
             expected_node_id: "node-single-machine".to_owned(),
             rollback_compatible: true,
+            allow_placement_failed: false,
             started_at_tai: now_tai_string(),
         };
         write_atomic_toml(&state_dir.join(PENDING_HANDOVER_FILE), &journal).unwrap();
@@ -3125,13 +3467,18 @@ s.close()
                 let mut workspaces = BTreeMap::new();
                 workspaces.insert(
                     "ws-customer".to_owned(),
-                    ("private".to_owned(), vec![("pile_bytes".to_owned(), pile_sz)]),
+                    WorkspaceSnapshot {
+                        label: "private".to_owned(),
+                        destination: None,
+                        roles: vec![("pile_bytes".to_owned(), pile_sz)],
+                    },
                 );
                 Ok(OwnerSnapshot {
                     pid,
                     node_id,
                     workspaces,
                     services_running: true,
+                    placement_failed: false,
                 })
             }
             fn stop_owner(&self, pid: u32, timeout: Duration) -> Result<()> {
@@ -3193,6 +3540,7 @@ s.close()
             v1_pid,
             "node-real",
             None,
+            false,
             Duration::from_secs(5),
             Duration::from_millis(50),
             Duration::from_millis(25),
@@ -3461,9 +3809,9 @@ s.close()
         let snap = parse_config_inspect_snapshot(&doc, Some(9999)).unwrap();
         assert_eq!(snap.pid, 4242);
         // F5: opaque role_id keeps custom null-named roles distinct.
-        let (_, roles) = &snap.workspaces["WS1"];
+        let ws = &snap.workspaces["WS1"];
         assert_eq!(
-            roles,
+            &ws.roles,
             &vec![
                 ("CUSTOM_OPAQUE_A".to_owned(), "blake3:2222".to_owned()),
                 ("CUSTOM_OPAQUE_B".to_owned(), "blake3:3333".to_owned()),
@@ -3688,6 +4036,7 @@ echo v2.1
             new_version: "0.9.1".into(),
             expected_node_id: "node1".into(),
             rollback_compatible: true,
+            allow_placement_failed: false,
             started_at_tai: now_tai_string(),
         };
         write_atomic_toml(&state_dir.join(PENDING_HANDOVER_FILE), &pending).unwrap();
@@ -4075,5 +4424,296 @@ echo v2.1
             crate::paths::parse_loopback_http_url("http://[::1]:54321"),
             Some("http://[::1]:54321/".to_owned())
         );
+    }
+
+    #[test]
+    fn dprivate_destination_drift_rolls_back_and_preexisting_placement_failed_is_non_regression() {
+        let dir = tempdir().unwrap();
+        let installed = dir.path().join("erlkonig");
+        let candidate = dir.path().join("erlkonig-new");
+        let state_dir = dir.path().join("state");
+        make_exec(&installed, "#!/bin/sh\necho v1\n");
+        make_exec(&candidate, "#!/bin/sh\necho v2\n");
+        let (signer, pk) = pq_signer(77);
+        let manifest = sign_artifact(
+            &candidate,
+            "0.2.0",
+            HOST_TARGET,
+            "",
+            CURRENT_ROLLBACK_SCHEMA,
+            &signer,
+        )
+        .unwrap();
+
+        let dprivate_doc = json!({
+            "node_id": "node-single",
+            "owner_pid": 4242,
+            "settings": {"maintenance_enabled": true},
+            "runtime": {
+                "services": "running",
+                "sync_running": true,
+                "maintenance_running": true,
+                "session_failed": false,
+                "zooid_placement_failed": true,
+                "zooid_placement_provision_lost": false,
+                "zooid_placement_lost_runs": 0
+            },
+            "workspaces": [{
+                "workspace": "WS_SINGLE",
+                "label": "private",
+                "destination": "blake3:1111aaaa",
+                "roles": []
+            }]
+        });
+        let snap = parse_config_inspect_snapshot(&dprivate_doc, None).unwrap();
+        assert!(snap.services_running);
+        assert!(snap.placement_failed);
+        assert_eq!(
+            snap.workspaces["WS_SINGLE"].destination.as_deref(),
+            Some("blake3:1111aaaa")
+        );
+        assert!(snap.workspaces["WS_SINGLE"].roles.is_empty());
+
+        let mut lost_doc = dprivate_doc.clone();
+        lost_doc["runtime"]["zooid_placement_provision_lost"] = json!(true);
+        assert!(!parse_config_inspect_snapshot(&lost_doc, None).unwrap().services_running);
+        let mut lost_runs_doc = dprivate_doc.clone();
+        lost_runs_doc["runtime"]["zooid_placement_lost_runs"] = json!(1);
+        assert!(!parse_config_inspect_snapshot(&lost_runs_doc, None).unwrap().services_running);
+
+        struct DriftController {
+            running_pid: RefCell<Option<u32>>,
+            next_pid: RefCell<u32>,
+            drifted: RefCell<bool>,
+            placement_failed: RefCell<bool>,
+            regress_placement: bool,
+            drift_destination: bool,
+        }
+        impl OwnerController for DriftController {
+            fn inspect_owner(&self) -> Result<OwnerSnapshot> {
+                let pid = self
+                    .running_pid
+                    .borrow()
+                    .ok_or_else(|| anyhow!("no owner running"))?;
+                let mut workspaces = BTreeMap::new();
+                workspaces.insert(
+                    "WS_SINGLE".to_owned(),
+                    WorkspaceSnapshot {
+                        label: "private".to_owned(),
+                        destination: Some(if *self.drifted.borrow() {
+                            "blake3:WRONG_DEST".to_owned()
+                        } else {
+                            "blake3:1111aaaa".to_owned()
+                        }),
+                        roles: vec![],
+                    },
+                );
+                Ok(OwnerSnapshot {
+                    pid,
+                    node_id: "node-single".to_owned(),
+                    workspaces,
+                    services_running: true,
+                    placement_failed: *self.placement_failed.borrow(),
+                })
+            }
+            fn stop_owner(&self, pid: u32, _timeout: Duration) -> Result<()> {
+                assert_eq!(*self.running_pid.borrow(), Some(pid));
+                *self.running_pid.borrow_mut() = None;
+                Ok(())
+            }
+            fn start_owner(&self, installed_entrypoint: &Path) -> Result<u32> {
+                let bytes = fs::read(installed_entrypoint)?;
+                let is_v2 = String::from_utf8_lossy(&bytes).contains("v2");
+                *self.drifted.borrow_mut() = is_v2 && self.drift_destination;
+                if self.regress_placement {
+                    *self.placement_failed.borrow_mut() = is_v2;
+                }
+                let mut next = self.next_pid.borrow_mut();
+                let pid = *next;
+                *next += 1;
+                *self.running_pid.borrow_mut() = Some(pid);
+                Ok(pid)
+            }
+            fn is_pid_alive(&self, pid: u32) -> bool {
+                *self.running_pid.borrow() == Some(pid)
+            }
+        }
+
+        let opts = ApplyOptions {
+            installed_path: installed.clone(),
+            old_entrypoint: String::new(),
+            candidate_path: candidate.clone(),
+            manifest: manifest.clone(),
+            trusted_keys: vec![pk.clone()],
+            state_dir: state_dir.clone(),
+            expected_target: HOST_TARGET.to_owned(),
+            current_rollback_schema: CURRENT_ROLLBACK_SCHEMA,
+            allow_irreversible: false,
+            retry_rejected: true,
+            drain_timeout: Duration::from_secs(2),
+            startup_timeout: Duration::from_millis(120),
+            stability_hold: Duration::from_millis(10),
+            poll_interval: Duration::from_millis(10),
+        };
+
+        let drift_ctl = DriftController {
+            running_pid: RefCell::new(Some(100)),
+            next_pid: RefCell::new(200),
+            drifted: RefCell::new(false),
+            placement_failed: RefCell::new(false),
+            regress_placement: false,
+            drift_destination: true,
+        };
+        let out = apply_update(&opts, &drift_ctl).unwrap();
+        assert!(matches!(out, UpdateOutcome::RolledBack { .. }), "{out:?}");
+        assert!(fs::read_to_string(&installed).unwrap().contains("v1"));
+
+        let regress_ctl = DriftController {
+            running_pid: RefCell::new(Some(100)),
+            next_pid: RefCell::new(300),
+            drifted: RefCell::new(false),
+            placement_failed: RefCell::new(false),
+            regress_placement: true,
+            drift_destination: false,
+        };
+        let out = apply_update(&opts, &regress_ctl).unwrap();
+        assert!(matches!(out, UpdateOutcome::RolledBack { .. }), "{out:?}");
+        assert!(fs::read_to_string(&installed).unwrap().contains("v1"));
+
+        let preexisting_ctl = DriftController {
+            running_pid: RefCell::new(Some(100)),
+            next_pid: RefCell::new(400),
+            drifted: RefCell::new(false),
+            placement_failed: RefCell::new(true),
+            regress_placement: false,
+            drift_destination: false,
+        };
+        let out = apply_update(&opts, &preexisting_ctl).unwrap();
+        assert!(matches!(out, UpdateOutcome::Updated { .. }), "{out:?}");
+        assert!(fs::read_to_string(&installed).unwrap().contains("v2"));
+    }
+
+    #[test]
+    fn systemd_user_controller_validates_unit_stops_exact_pid_and_cancels_auto_restart() {
+        assert!(validate_systemd_unit_name("erlkonig-owner.service").is_ok());
+        assert!(validate_systemd_unit_name("erlkonig-owner@test.service").is_ok());
+        assert!(validate_systemd_unit_name("not-a-service").is_err());
+        assert!(validate_systemd_unit_name("../evil.service").is_err());
+        assert!(validate_systemd_unit_name("-bad.service").is_err());
+        assert!(validate_systemd_unit_name("").is_err());
+
+        let conflict = cli_apply(&[
+            OsString::from("--systemd-user-unit"),
+            OsString::from("erlkonig-owner.service"),
+            OsString::from("--pid-file"),
+            OsString::from("/tmp/x.pid"),
+            OsString::from("--installed"),
+            OsString::from("/tmp/x"),
+            OsString::from("--artifact"),
+            OsString::from("/tmp/y"),
+            OsString::from("--manifest"),
+            OsString::from("/tmp/missing.toml"),
+            OsString::from("--state-dir"),
+            OsString::from("/tmp/s"),
+            OsString::from("--data-dir"),
+            OsString::from("/tmp/d"),
+        ])
+        .unwrap_err();
+        assert!(conflict.to_string().contains("cannot be combined"), "{conflict:#}");
+
+        let dir = tempdir().unwrap();
+        let state_file = dir.path().join("unit.state");
+        let log_file = dir.path().join("systemctl.log");
+        let fake_systemctl = dir.path().join("fake-systemctl");
+
+        // Spawn detached so the subreaper/init reaps the process on SIGTERM,
+        // matching real systemd unit ownership rather than a direct child zombie.
+        let pid_out = Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 30 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .expect("spawn detached sleep");
+        assert!(pid_out.status.success());
+        let live_pid: u32 = String::from_utf8_lossy(&pid_out.stdout)
+            .trim()
+            .parse()
+            .expect("parse sleeper pid");
+        fs::write(&state_file, format!("active {live_pid}\n")).unwrap();
+
+        make_exec(
+            &fake_systemctl,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+STATE="{state}"
+LOG="{log}"
+echo "$*" >> "$LOG"
+if [ "$2" = "show" ]; then
+    read -r ST PID < "$STATE"
+    echo "ActiveState=$ST"
+    echo "MainPID=$PID"
+    exit 0
+fi
+if [ "$2" = "stop" ]; then
+    read -r ST PID < "$STATE"
+    if [ "$PID" -gt 1 ] 2>/dev/null; then
+        kill -TERM "$PID" 2>/dev/null || true
+    fi
+    echo "inactive 0" > "$STATE"
+    exit 0
+fi
+if [ "$2" = "start" ]; then
+    /bin/sleep 30 >/dev/null 2>&1 &
+    NEWPID=$!
+    echo "active $NEWPID" > "$STATE"
+    exit 0
+fi
+exit 1
+"#,
+                state = state_file.display(),
+                log = log_file.display()
+            ),
+        );
+
+        let ctl = SystemdUserOwnerController::with_systemctl(
+            dir.path().to_path_buf(),
+            String::new(),
+            "erlkonig-test.service".to_owned(),
+            fake_systemctl.clone(),
+        )
+        .unwrap();
+
+        assert!(ctl.is_pid_alive(live_pid));
+        let mismatch_err = ctl.stop_owner(live_pid + 1, Duration::from_secs(2)).unwrap_err();
+        assert!(mismatch_err.to_string().contains("refusing to stop mismatched pid"));
+        assert!(!fs::read_to_string(&log_file).unwrap().contains("--user stop"));
+
+        ctl.stop_owner(live_pid, Duration::from_secs(2)).unwrap();
+        assert!(!ctl.is_pid_alive(live_pid));
+
+        let started_pid = ctl.start_owner(Path::new("/unused")).unwrap();
+        assert!(started_pid > 1 && started_pid != live_pid);
+        assert!(ctl.is_pid_alive(started_pid));
+
+        let _ = unsafe { libc::kill(started_pid as libc::pid_t, libc::SIGTERM) };
+        fs::write(&state_file, "activating 0\n").unwrap();
+        assert!(!ctl.is_pid_alive(started_pid));
+        ctl.stop_if_active(started_pid, Duration::from_secs(2)).unwrap();
+        assert_eq!(fs::read_to_string(&state_file).unwrap().trim(), "inactive 0");
+
+        // Backward compatibility: an older pending-handover.toml without allow_placement_failed parses cleanly.
+        let legacy_toml = r#"
+phase = "swapped"
+installed_path = "/tmp/erlkonig"
+exchange_path = "/tmp/exchange"
+entrypoint = ""
+old_blake3 = "aaaa"
+new_blake3 = "bbbb"
+new_version = "0.2.0"
+expected_node_id = "node-1"
+rollback_compatible = true
+started_at_tai = "2026-12-27T07:00:00Z"
+"#;
+        let parsed: PendingHandover = toml::from_str(legacy_toml).unwrap();
+        assert!(!parsed.allow_placement_failed);
     }
 }
