@@ -829,6 +829,7 @@ pub(super) fn run(
         let mut paused = false;
         let mut observe_now = false;
         let mut placement_watch = PlacementWatch::default();
+        let mut rule_incomplete_gates = RuleIncompleteGates::default();
         enum LoopEvent {
             Stop,
             Drain(DrainCommand),
@@ -879,6 +880,7 @@ pub(super) fn run(
                 LoopEvent::Drain(DrainCommand::Drain { mode, reply }) => {
                     paused = true;
                     placement_watch.clear();
+                    rule_incomplete_gates.clear();
                     let mut stopped = Vec::new();
                     #[cfg(unix)]
                     let hosted_runs = hosted_children.runs();
@@ -956,6 +958,7 @@ pub(super) fn run(
                     paused = false;
                     observe_now = true;
                     placement_watch.clear();
+                    rule_incomplete_gates.clear();
                     last_problem = None;
                     super::update(&state, |status| {
                         status.zooid_placement_problem = None;
@@ -988,6 +991,7 @@ pub(super) fn run(
                     Ok(maint) => maint,
                     Err(error) => {
                         placement_watch.clear();
+                        rule_incomplete_gates.clear();
                         #[cfg(feature = "embedded-drive")]
                         residents.cancel_sessions();
                         #[cfg(unix)]
@@ -1016,17 +1020,41 @@ pub(super) fn run(
                     (&mut residents, &session),
                 );
                 // Reuse the placement clock, including while Goals or Health is quiet.
+                // When maintenance_enabled is false, gate each rule observer on O(1)
+                // changes to the uncovered collection's canonical Rank9 attachment so
+                // incoming raw commits do not trigger repeated full-collection scans.
                 let idle_result = idle.as_mut().map_or(Ok(()), |observer| {
-                    let now = faculties::clock::now()?;
-                    observer.observe(&spawn, signer.to_inline(), now)
+                    observe_rule_with_gate(
+                        &spawn,
+                        maintenance_enabled,
+                        &mut rule_incomplete_gates.idle,
+                        || {
+                            let now = faculties::clock::now()?;
+                            observer.observe(&spawn, signer.to_inline(), now)
+                        },
+                    )
                 });
                 let peer_silence_result = peer_silence.as_mut().map_or(Ok(()), |observer| {
-                    let now = faculties::clock::now()?;
-                    observer.observe(&spawn, signer.to_inline(), now)
+                    observe_rule_with_gate(
+                        &spawn,
+                        maintenance_enabled,
+                        &mut rule_incomplete_gates.peer_silence,
+                        || {
+                            let now = faculties::clock::now()?;
+                            observer.observe(&spawn, signer.to_inline(), now)
+                        },
+                    )
                 });
                 let schedule_result = schedule.as_mut().map_or(Ok(()), |observer| {
-                    let now = faculties::clock::now()?;
-                    observer.observe(&spawn, signer.to_inline(), now)
+                    observe_rule_with_gate(
+                        &spawn,
+                        maintenance_enabled,
+                        &mut rule_incomplete_gates.schedule,
+                        || {
+                            let now = faculties::clock::now()?;
+                            observer.observe(&spawn, signer.to_inline(), now)
+                        },
+                    )
                 });
                 combine_pass_outcomes(
                     observe_result,
@@ -1160,41 +1188,14 @@ fn prepare_placement_fact_indexes(
     >,
 ) -> Result<()> {
     use faculties::schemas::{blockdag, relations, spawn as spawn_schema};
-    use triblespace::core::blob::encodings::UnknownBlob;
-    use triblespace::core::inline::Inline;
-    use triblespace::core::inline::encodings::hash::Handle;
-    use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
-    use triblespace::core::repo::{BlobStoreList, SnapshotSource};
     let storage = spawn.storage();
     storage.with_authored(|writer, runtime| {
-        if writer.store().acquires_remotely()
-            && !unread.is_empty()
-            && unread.len() <= PLACEMENT_ACQUIRE_MAX_FOUNDATIONS
-        {
-            let snapshot = writer.store().snapshot()?;
-            let missing: Vec<Inline<Handle<UnknownBlob>>> = unread
-                .members()
-                .map(|handle| Inline::new(handle.raw))
-                .filter(|handle| !snapshot.contains_blob(*handle).unwrap_or(false))
-                .collect();
-            drop(snapshot);
-            if !missing.is_empty() {
-                let deadline = std::time::Instant::now() + PLACEMENT_ACQUIRE_DEADLINE;
-                for handle in missing {
-                    let Some(remaining) =
-                        deadline.checked_duration_since(std::time::Instant::now())
-                    else {
-                        break;
-                    };
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    let _ = runtime.block_on(async {
-                        tokio::time::timeout(remaining, writer.store().acquire(handle)).await
-                    });
-                }
-            }
-        }
+        let _ = writer.acquire_unread_foundations(
+            runtime,
+            unread,
+            PLACEMENT_ACQUIRE_MAX_FOUNDATIONS,
+            PLACEMENT_ACQUIRE_DEADLINE,
+        )?;
         let node = writer.key().id();
         let mut seen = Vec::new();
         let budget = triblespace::core::budget::Budget::SourceBytes(PLACEMENT_PREPARE_SOURCE_BYTES);
@@ -1307,9 +1308,153 @@ const MISSING_BLOB_RETRY_BACKOFF: [std::time::Duration; 5] = [
     std::time::Duration::from_secs(30),
 ];
 
+/// Pure in-memory derivation of the canonical Rank9 attachment handle
+/// (`simple_to_succinct` -> `raw_to_rank9`) for `source`, with zero pile writes.
+fn canonical_rank9_handle(
+    source: triblespace::core::collection::Collection<
+        triblespace::core::blob::encodings::simplearchive::SimpleArchive,
+    >,
+) -> triblespace::core::collection::CollectionHandle {
+    use triblespace::core::collection::CollectionStoreExt;
+    use triblespace::core::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
+    let mut scratch = triblespace::core::repo::memoryrepo::MemoryRepo::for_host(
+        ed25519_dalek::SigningKey::from_bytes(&[0u8; 32]).verifying_key(),
+    );
+    let succinct = scratch
+        .attach(source, simple_to_succinct())
+        .expect("canonical simple_to_succinct descriptor");
+    scratch
+        .attach(source, raw_to_rank9(succinct))
+        .expect("canonical raw_to_rank9 descriptor")
+        .handle()
+}
+
+fn snapshot_and_host(
+    spawn: &Spawn,
+) -> Option<(faculties::storage::FacultySnapshot, faculties::storage::Host)> {
+    use triblespace::core::repo::SnapshotSource;
+    spawn
+        .storage()
+        .with_authored(|authored, _| Ok((authored.store().snapshot()?, authored.key().id().host())))
+        .ok()
+}
+
+/// O(1) monotone gate for `maintenance_enabled == false` nodes when a strict
+/// Rank9 read fails with `IncompleteAttachedRead`.
+///
+/// While background maintenance is disabled, new commits arriving in the raw
+/// `SimpleArchive` collection can never close an existing Rank9 coverage gap
+/// (only enabling maintenance or a new local Rank9 attachment/merge record
+/// can). Recording a pre-read snapshot over ONLY the uncovered collection's
+/// canonical Rank9 attachment handle lets the worker skip redundant full scans
+/// across incoming raw commits while waking immediately on any Rank9 progress
+/// or when `maintenance_enabled` flips to `true`.
+#[derive(Default)]
+pub(super) struct IncompleteRank9Gate {
+    watch: faculties::storage::ScopeWatch,
+    problem: Option<String>,
+    #[cfg(test)]
+    pub(super) hits: usize,
+}
+
+impl IncompleteRank9Gate {
+    pub(super) fn clear(&mut self) {
+        self.watch.clear();
+        self.problem = None;
+    }
+
+    fn cached_if_unchanged(&mut self, spawn: &Spawn, maintenance_enabled: bool) -> Option<String> {
+        if maintenance_enabled {
+            self.clear();
+            return None;
+        }
+        self.problem.as_ref()?;
+        if let Some((sampled, host_id)) = snapshot_and_host(spawn)
+            && self.watch.is_unchanged(&sampled, host_id)
+        {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return self.problem.clone();
+        }
+        self.clear();
+        None
+    }
+
+    fn record_incomplete(
+        &mut self,
+        pre_snapshot: Option<(
+            faculties::storage::FacultySnapshot,
+            faculties::storage::Host,
+        )>,
+        error: &anyhow::Error,
+    ) {
+        let Some(unread) = incomplete_unread(error) else {
+            self.clear();
+            return;
+        };
+        let Some((snapshot, host_id)) = pre_snapshot else {
+            self.clear();
+            return;
+        };
+        let rank9 = canonical_rank9_handle(unread.collection());
+        let mut deps = triblespace::core::repo::StoreDependencies::default();
+        deps.records.insert(
+            triblespace::core::collection::CollectionRecordSelector::Collection(rank9),
+        );
+        self.watch.record_dependencies(snapshot, host_id, deps);
+        self.problem = Some(format!("{error:#}"));
+    }
+}
+
+#[derive(Default)]
+struct RuleIncompleteGates {
+    idle: IncompleteRank9Gate,
+    peer_silence: IncompleteRank9Gate,
+    schedule: IncompleteRank9Gate,
+}
+
+impl RuleIncompleteGates {
+    fn clear(&mut self) {
+        self.idle.clear();
+        self.peer_silence.clear();
+        self.schedule.clear();
+    }
+}
+
+pub(super) fn observe_rule_with_gate(
+    spawn: &Spawn,
+    maintenance_enabled: bool,
+    gate: &mut IncompleteRank9Gate,
+    observe_fn: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Some(problem) = gate.cached_if_unchanged(spawn, maintenance_enabled) {
+        anyhow::bail!("{problem}");
+    }
+    let pre_snapshot = (!maintenance_enabled).then(|| snapshot_and_host(spawn)).flatten();
+    match observe_fn() {
+        Ok(()) => {
+            gate.clear();
+            Ok(())
+        }
+        Err(error) => {
+            if !maintenance_enabled && incomplete_read(&error) {
+                gate.record_incomplete(pre_snapshot, &error);
+            } else {
+                gate.clear();
+            }
+            Err(error)
+        }
+    }
+}
+
 #[derive(Default)]
 struct PlacementWatch {
     watch: faculties::storage::ScopeWatch,
+    /// O(1) attached-Rank9 gate when `maintenance_enabled == false` and the
+    /// last placement read failed with `IncompleteAttachedRead`.
+    incomplete_rank9: IncompleteRank9Gate,
     /// Deterministic settled outcome `(lost_runs, optional problem text)` for
     /// the watched snapshot, so steady capacity/standing problems preserve
     /// their exact visible status without re-scanning Spawn/Archive every 1 s.
@@ -1328,6 +1473,7 @@ struct PlacementWatch {
 impl PlacementWatch {
     fn clear(&mut self) {
         self.watch.clear();
+        self.incomplete_rank9.clear();
         self.settled = None;
         self.retry_at = None;
         self.retry_step = 0;
@@ -1335,6 +1481,7 @@ impl PlacementWatch {
 
     fn clear_for_retry(&mut self) {
         self.watch.clear();
+        self.incomplete_rank9.clear();
         self.settled = None;
         self.retry_at = None;
     }
@@ -1396,6 +1543,14 @@ fn observe_at(
     let (parent, children) = hosted;
     #[cfg(feature = "embedded-drive")]
     let (residents, session) = embedded;
+    if let Some(problem) = placement_watch
+        .incomplete_rank9
+        .cached_if_unchanged(spawn, maintenance_enabled)
+    {
+        #[cfg(unix)]
+        children.set_incomplete(true);
+        anyhow::bail!("{problem}");
+    }
     let mut local_attention = false;
     #[cfg(unix)]
     {
@@ -1435,21 +1590,36 @@ fn observe_at(
     } else {
         placement_watch.clear();
     }
+    let pre_snapshot = (!maintenance_enabled)
+        .then(|| snapshot_and_host(spawn))
+        .flatten();
     let placed = placed_observed_or_prepare(spawn, host, maintenance_enabled);
     // A read that selects a foundation it cannot read is an incomplete
     // observation: it says nothing about who is placed here, so the running
     // children stay as they are, nothing starts on it, and the next complete
     // read reconciles. Any other failure (a changed workspace binding among
     // them) drains as a loss of authority.
-    #[cfg(unix)]
     let placed = placed.map_err(|error| {
         if incomplete_read(&error) {
+            if !maintenance_enabled {
+                placement_watch
+                    .incomplete_rank9
+                    .record_incomplete(pre_snapshot, &error);
+            }
             // Keep the process, but suspend tool authority until a complete
             // observation can fence obsolete runs before resuming the rest.
+            #[cfg(unix)]
             children.set_incomplete(true);
             error
         } else {
-            placement_fault(parent, children, error)
+            #[cfg(unix)]
+            {
+                placement_fault(parent, children, error)
+            }
+            #[cfg(not(unix))]
+            {
+                error
+            }
         }
     });
     #[cfg(not(feature = "embedded-drive"))]

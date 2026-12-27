@@ -634,3 +634,186 @@ fn placement_acquires_missing_remote_foundation_only_when_maintenance_enabled() 
     node.close()?;
     Ok(())
 }
+
+
+/// When `maintenance_enabled` is false (e.g. Mac with background maintenance off)
+/// and an uncovered foundation leaves the canonical Rank9 index incomplete:
+/// 1. Pass 1 fails closed (`IncompleteAttachedRead`) and arms the O(1) Rank9 gate,
+///    even on cold boot when `children.recovered == false`.
+/// 2. Subsequent raw commits into the source collection hit the O(1) gate with
+///    zero full re-scans across both `observe` and `observe_rule_with_gate`,
+///    keeping `IncompleteAttachedRead` status and fail-closed authority intact.
+/// 3. External maintenance publishing into Rank9 invalidates both gates on the
+///    very next pass even while `maintenance_enabled` remains false.
+/// 4. Flipping `maintenance_enabled` from false to true invalidates both gates
+///    immediately and prepares Rank9 on its own.
+#[test]
+fn maintenance_disabled_incomplete_gate_skips_raw_commits_and_wakes_on_rank9_or_enable()
+-> Result<()> {
+    use crate::runtime::placement::{
+        IncompleteRank9Gate, PlacementWatch, observe_rule_with_gate,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let fixture = hosted_scratch(dir.path())?;
+    let host = fixture.signer.verifying_key().to_inline();
+    let spawn = fixture.fixture_spawn()?;
+    let parent = parent_of(&fixture, &spawn);
+    let mut children = Children::default();
+    let mut watch = PlacementWatch::default();
+    let mut rule_gate = IncompleteRank9Gate::default();
+    let source = spawn_scope(spawn.storage())?;
+
+    let append_unindexed = |label: &str| -> Result<()> {
+        let (frag, _, _) = person_fragment(
+            genid().id,
+            ProfileInput {
+                label: label.into(),
+                ..Default::default()
+            },
+        )?;
+        spawn.storage().with_pile(|pile, signer| {
+            let mut elsewhere = MemoryRepo::default();
+            let rec = elsewhere.commit(source, signer, frag)?;
+            let snap = elsewhere.snapshot()?;
+            for blob in snap.blobs() {
+                let handle = blob?.handle;
+                pile.put::<UnknownBlob, _>(snap.get::<triblespace::core::blob::Bytes, _>(handle)?)?;
+            }
+            pile.insert(CollectionRecord::Commit(rec))?;
+            Ok(())
+        })
+    };
+
+    append_unindexed("unindexed-1")?;
+
+    let run_observe = |watch: &mut PlacementWatch,
+                       children: &mut Children,
+                       maint: bool|
+     -> Result<()> {
+        let (_stop_tx, stop) = watch::channel(false);
+        let state = Arc::new(Mutex::new(Status::default()));
+        let mut lost = None;
+        #[cfg(feature = "embedded-drive")]
+        let mut residents = embedded::Residents::new(
+            Default::default(),
+            Arc::new(crate::loaded_faculty::MigratedGoalsListRuntime::new()),
+        );
+        #[cfg(feature = "embedded-drive")]
+        let session = || unreachable!("no embedded placement in this fixture");
+        observe(
+            &spawn,
+            &fixture.provision,
+            host,
+            maint,
+            &stop,
+            &state,
+            &mut lost,
+            watch,
+            (&parent, children),
+            #[cfg(feature = "embedded-drive")]
+            (&mut residents, &session),
+        )
+    };
+
+    let mut rule_scans = 0usize;
+    let run_rule = |rule_gate: &mut IncompleteRank9Gate,
+                    rule_scans: &mut usize,
+                    maint: bool|
+     -> Result<()> {
+        observe_rule_with_gate(&spawn, maint, rule_gate, || {
+            *rule_scans += 1;
+            spawn.storage().with_authored(|writer, _| {
+                let _facts = faculties::storage::stored_canonical_facts_complete(
+                    &writer.store().snapshot()?,
+                    source,
+                )?;
+                Ok(())
+            })
+        })
+    };
+
+    // Pass 1 (cold boot, children.recovered == false, maintenance_enabled == false):
+    // both observe and rule observer fail closed and arm their O(1) Rank9 gates.
+    let err1 = run_observe(&mut watch, &mut children, false)
+        .expect_err("pass 1 must fail closed on unindexed foundation");
+    assert!(incomplete(&err1), "{err1:#}");
+    assert_eq!(watch.incomplete_rank9.hits, 0);
+
+    let rerr1 = run_rule(&mut rule_gate, &mut rule_scans, false)
+        .expect_err("rule pass 1 must fail closed on unindexed foundation");
+    assert!(incomplete(&rerr1), "{rerr1:#}");
+    assert_eq!(rule_scans, 1);
+    assert_eq!(rule_gate.hits, 0);
+
+    // Passes 2 & 3: append two more raw commits while maintenance_enabled == false.
+    // Both gates must hit in O(1) without re-scanning the collection.
+    for (idx, label) in ["unindexed-2", "unindexed-3"].iter().enumerate() {
+        append_unindexed(label)?;
+        let err = run_observe(&mut watch, &mut children, false)
+            .expect_err("raw commits must stay gated while Rank9 is unchanged");
+        assert!(
+            format!("{err:#}").contains("cannot read"),
+            "cached error must preserve IncompleteAttachedRead text: {err:#}"
+        );
+        assert_eq!(watch.incomplete_rank9.hits, idx + 1);
+
+        let rerr = run_rule(&mut rule_gate, &mut rule_scans, false)
+            .expect_err("rule gate must stay active across raw commits");
+        assert!(
+            format!("{rerr:#}").contains("cannot read"),
+            "cached rule error must preserve IncompleteAttachedRead text: {rerr:#}"
+        );
+        assert_eq!(rule_scans, 1, "rule observer must not re-scan while Rank9 is unchanged");
+        assert_eq!(rule_gate.hits, idx + 1);
+    }
+
+    // Pass 4: external maintenance publishes Rank9 while maintenance_enabled is STILL false.
+    // Both gates must invalidate immediately and succeed cleanly.
+    let upkeep = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    spawn.storage().with_pile(|pile, signer| {
+        upkeep.block_on(faculties::storage::ensure_downstream(pile, source, signer))?;
+        Ok(())
+    })?;
+
+    run_observe(&mut watch, &mut children, false)
+        .expect("external Rank9 publication must invalidate observe gate immediately");
+    assert_eq!(watch.incomplete_rank9.hits, 2);
+
+    run_rule(&mut rule_gate, &mut rule_scans, false)
+        .expect("external Rank9 publication must invalidate rule gate immediately");
+    assert_eq!(rule_scans, 2);
+    assert_eq!(rule_gate.hits, 2);
+
+    // Pass 5 & 6: append another unindexed commit while maintenance_enabled == false
+    // to re-arm both gates, then flip maintenance_enabled -> true (NO external upkeep)
+    // and confirm both gates immediately clear and observe self-prepares Rank9.
+    append_unindexed("unindexed-4")?;
+    assert!(run_observe(&mut watch, &mut children, false).is_err());
+    assert!(run_rule(&mut rule_gate, &mut rule_scans, false).is_err());
+    assert_eq!(rule_scans, 3);
+    // One gated hit while still disabled:
+    assert!(run_observe(&mut watch, &mut children, false).is_err());
+    assert_eq!(watch.incomplete_rank9.hits, 3);
+    assert!(run_rule(&mut rule_gate, &mut rule_scans, false).is_err());
+    assert_eq!(rule_gate.hits, 3);
+    assert_eq!(rule_scans, 3);
+
+    // Flip maintenance_enabled -> true: observe immediately clears its gate and
+    // prepares Rank9 durably, then rule observer immediately clears its gate and succeeds!
+    run_observe(&mut watch, &mut children, true)
+        .expect("enabling maintenance must immediately clear gate and prepare Rank9");
+    assert_eq!(watch.incomplete_rank9.hits, 3);
+    run_rule(&mut rule_gate, &mut rule_scans, true)
+        .expect("enabling maintenance must immediately clear rule gate");
+    assert_eq!(rule_scans, 4);
+    assert_eq!(rule_gate.hits, 3);
+
+    drop(children);
+    spawn.storage().close()?;
+    drop(spawn);
+    drop(parent);
+    Ok(())
+}
