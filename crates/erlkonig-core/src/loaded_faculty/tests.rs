@@ -1286,7 +1286,7 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
     let rev_pub = genid();
     let rev_pub_id = *rev_pub;
     f.storage
-        .with_store(|store, _signer, _runtime| {
+        .with_store(|store, signer, runtime| {
             let cap_l = IntoBlob::<blobencodings::SimpleArchive>::to_blob(
                 entity! { capability_action: ACTION_FACULTY_LOAD }
                     .facts()
@@ -1317,6 +1317,9 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
             store
                 .commit(shared_col, &k_pub, frag)
                 .map_err(|e| anyhow!("publisher commit rev_pub: {e:?}"))?;
+            runtime.block_on(faculties::storage::ensure_downstream(
+                store, shared_col, signer,
+            ))?;
             store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
             Ok(())
         })
@@ -1484,7 +1487,7 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
     // 4. Open-world tampering control: publisher attaches a second artifact_blob onto rev_pub ->
     // fails closed cleanly without loading the tampered bytes.
     f.storage
-        .with_store(|store, _signer, _runtime| {
+        .with_store(|store, signer, runtime| {
             let mut tampered = compiled.bytes.clone();
             tampered[0] ^= 0xFF;
             let frag = entity! { &rev_pub @
@@ -1493,6 +1496,9 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
             store
                 .commit(shared_col, &k_pub, frag)
                 .map_err(|e| anyhow!("commit second artifact_blob: {e:?}"))?;
+            runtime.block_on(faculties::storage::ensure_downstream(
+                store, shared_col, signer,
+            ))?;
             store.flush().map_err(|e| anyhow!("flush: {e:?}"))?;
             Ok(())
         })

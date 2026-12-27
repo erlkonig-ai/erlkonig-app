@@ -348,14 +348,16 @@ fn install(f: &Scratch, spawn: &Spawn, brief: &str) -> Result<()> {
 }
 
 fn install_rule(f: &Scratch, spawn: &Spawn, brief: &str) -> Result<()> {
-    faculties::rules::idle::install_brief(
-        spawn.storage(),
-        brief,
-        PUBLISHER,
-        f.signer.verifying_key().to_inline(),
-        1,
-    )?;
-    Ok(())
+    scheduled::observed(|| {
+        faculties::rules::idle::install_brief(
+            spawn.storage(),
+            brief,
+            PUBLISHER,
+            f.signer.verifying_key().to_inline(),
+            1,
+        )?;
+        Ok(Some(()))
+    })
 }
 
 fn rest(spawn: &Spawn, name: &str) -> Result<Id> {
@@ -745,7 +747,7 @@ fn migrate_pinned(fail: bool) -> Result<()> {
         fs::remove_file(dir.path().join("bin/fail-claude"))?;
         head.declaration
     } else {
-        rest(&spawn, name)?
+        scheduled::observed(|| rest(&spawn, name).map(Some))?
     };
     let baseline = sent(&spawn)?;
     install(&f, &spawn, &brief)?;

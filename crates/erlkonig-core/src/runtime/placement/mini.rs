@@ -987,7 +987,7 @@ pub(super) fn load_resident_overrides_from_storage(
         >::open(&snapshot, collection) else {
             return Ok(None);
         };
-        let facts = faculties::storage::stored_facts_with_residual(&snapshot, col)?;
+        let facts = faculties::storage::stored_canonical_facts_view(&snapshot, col)?;
         startup::load_latest_resident_expert_overrides(&facts, &snapshot, base_root, persona)
     })
 }
@@ -1030,6 +1030,7 @@ pub(super) fn persist_resident_overrides_to_storage(
             experts,
         )?;
         writer.commit(col, frag)?;
+        writer.ensure_downstream(col)?;
         writer.store().flush()?;
         Ok(Some((ov_root, leaf_count)))
     })

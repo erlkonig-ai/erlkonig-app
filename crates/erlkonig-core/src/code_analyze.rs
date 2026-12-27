@@ -24,7 +24,7 @@ use faculties::schemas::code::{
     KIND_RESOLUTION, KIND_SCAN, KIND_UNIT, RESOLVER_RUSTC_V1, attrs as code_attrs,
 };
 use faculties::schemas::files::file as file_attrs;
-use faculties::storage::{Storage, initialize_signer, stored_facts_with_residual};
+use faculties::storage::{Storage, initialize_signer, stored_canonical_facts_view};
 use serde::Deserialize;
 use serde_json::json;
 use triblespace::core::blob::Bytes as BlobBytes;
@@ -283,7 +283,7 @@ fn load_selected_scan_for_analysis(
             .open_collection_read_as(writer.store(), CODE_SCOPE_ID, &node, runtime)
             .context("open workspace code collection for read")?;
         let snapshot = writer.store().snapshot()?;
-        let facts = stored_facts_with_residual(&snapshot, read_col)
+        let facts = stored_canonical_facts_view(&snapshot, read_col)
             .context("read workspace code facts")?;
 
         let mut matched_scans: Vec<(Id, String)> = Vec::new();
@@ -1211,12 +1211,13 @@ mod tests {
     }
 
     #[test]
-    fn shared_workspace_reads_code_and_faculty_across_rank9_and_residual() -> Result<()> {
+    fn shared_workspace_reads_stored_rank9_only_until_bounded_durable_maintenance() -> Result<()> {
         use crate::loaded_faculty::{
             FACULTY_SELECTION_SCOPE_ID, active_workspace_tools, prepare_scoped_host,
             publish_tool_revision, select_workspace_tool,
         };
-        use faculties::storage::stored_facts_read;
+        use faculties::storage::{stored_canonical_facts, stored_canonical_facts_view};
+        use triblespace::core::budget::{Budget, Progress};
 
         let env = TestEnv::new();
         let storage = env.shared_storage.clone().with_collections(BTreeMap::from([
@@ -1249,24 +1250,47 @@ mod tests {
         let revision = publish_tool_revision(
             &storage, col, "probe", "Probe", "{}", &[CODE_SCOPE_ID], "probe", None, None, &[],
         )?;
+        select_workspace_tool(&storage, col, "probe", Some(revision), &[])?;
+        // Commit `unit` WITHOUT running durable maintenance yet: ordinary
+        // stored-only reads must NOT fold it transiently in memory.
         storage.with_authored(|writer, _| {
-            writer.ensure_downstream(col)?;
             writer.commit(col, unit)?;
             Ok(())
         })?;
-        select_workspace_tool(&storage, col, "probe", Some(revision), &[])?;
 
-        // The two joins below must cross the actual Rank9 boundary.
         let indexed = storage.with_authored(|writer, _| {
-            let (facts, pending) = stored_facts_read(&writer.store().snapshot()?, col)?;
-            assert_eq!(pending.members().len(), 2);
+            let snap = writer.store().snapshot()?;
+            let attached = stored_canonical_facts(&snap, col)?
+                .expect("canonical Rank9 attached");
+            assert_eq!(attached.residual().len(), 1);
+            let facts = stored_canonical_facts_view(&snap, col)?;
             assert!(exists!(pattern!(&facts, [{ scan_id @ code_attrs::holds: unit_id }])));
             Ok(facts.segment_count())
         })?;
         let active = active_workspace_tools(&storage)?;
         assert_eq!(active["probe"].revision_id, revision);
         let host = prepare_scoped_host(env.ws_id, &storage, &active["probe"])?;
-        assert_eq!(host.read_role_facts(CODE_SCOPE_ID)?.segment_count(), indexed + 1);
+        // Stored-only read returns the persisted Rank9 segments without adding a transient shard.
+        assert_eq!(host.read_role_facts(CODE_SCOPE_ID)?.segment_count(), indexed);
+        assert!(
+            crate::faculty_mcp::read_code_unit_source_by_parts(
+                &storage, "tiny", "abcdef", "lib.rs",
+            )
+            .is_err(),
+            "unindexed unit must not be read via transient residual folding"
+        );
+
+        // Explicit bounded durable maintenance indexes `unit` durably.
+        storage.with_authored(|writer, _| {
+            let progress = writer.prepare_fact_indexes(col, Budget::SourceBytes(16 * 1024 * 1024))?;
+            assert_eq!(progress, Progress::Complete);
+            let snap = writer.store().snapshot()?;
+            let attached = stored_canonical_facts(&snap, col)?
+                .expect("canonical Rank9 attached");
+            assert!(attached.residual().is_empty());
+            Ok(())
+        })?;
+
         let source = crate::faculty_mcp::read_code_unit_source_by_parts(
             &storage, "tiny", "abcdef", "lib.rs",
         )?;

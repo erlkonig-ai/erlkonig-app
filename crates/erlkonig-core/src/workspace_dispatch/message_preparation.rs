@@ -115,8 +115,8 @@ pub(super) fn prepare_with_limits(
             // side effect. Existing mappings and publication are reused; no
             // queryable ephemeral image escapes this explicit owner step.
             let budget = Budget::SourceBytes(source_bytes);
-            writer.prepare_attached(succinct, budget)?;
-            writer.prepare_attached(rank9, budget)?;
+            let _ = writer.prepare_attached(succinct, budget)?;
+            let _ = writer.prepare_attached(rank9, budget)?;
             pending[i] = writer.store().snapshot()?.attached(rank9)?.residual().len();
         }
         Ok(Pending {
