@@ -364,9 +364,11 @@ impl PlacementExecutor {
         })?;
         let pile = binding.pile.clone();
         let key = binding.storage_key()?;
-        // Pin once. Each call borrows the same open pile with its own session mutex.
+        // Pin once. Each call borrows the same open pile with its own session mutex
+        // and asks this pile's owner socket on a miss (matching `runtime.rs`), never
+        // opening a second pile FD or network endpoint.
         Ok(move || {
-            let mut storage = Storage::shared_local_from_pile(
+            let mut storage = Storage::shared_from_pile(
                 pile.clone(),
                 Some(key.clone()),
                 shared_pile.clone(),
@@ -995,20 +997,10 @@ pub(super) fn run(
                         return Err(error);
                     }
                 };
-                // Reuse the placement clock, including while Goals or Health is quiet.
+                // Run placement first so bounded acquisition/indexing prepares
+                // fresh D_private commits and keeps hosted MCP authority current
+                // before the three rule observers read the same collection.
                 // A failed observation must not suspend unrelated placement.
-                let idle_result = idle.as_mut().map_or(Ok(()), |observer| {
-                    let now = faculties::clock::now()?;
-                    observer.observe(&spawn, signer.to_inline(), now)
-                });
-                let peer_silence_result = peer_silence.as_mut().map_or(Ok(()), |observer| {
-                    let now = faculties::clock::now()?;
-                    observer.observe(&spawn, signer.to_inline(), now)
-                });
-                let schedule_result = schedule.as_mut().map_or(Ok(()), |observer| {
-                    let now = faculties::clock::now()?;
-                    observer.observe(&spawn, signer.to_inline(), now)
-                });
                 let observe_result = observe(
                     &spawn,
                     &provision,
@@ -1023,6 +1015,19 @@ pub(super) fn run(
                     #[cfg(feature = "embedded-drive")]
                     (&mut residents, &session),
                 );
+                // Reuse the placement clock, including while Goals or Health is quiet.
+                let idle_result = idle.as_mut().map_or(Ok(()), |observer| {
+                    let now = faculties::clock::now()?;
+                    observer.observe(&spawn, signer.to_inline(), now)
+                });
+                let peer_silence_result = peer_silence.as_mut().map_or(Ok(()), |observer| {
+                    let now = faculties::clock::now()?;
+                    observer.observe(&spawn, signer.to_inline(), now)
+                });
+                let schedule_result = schedule.as_mut().map_or(Ok(()), |observer| {
+                    let now = faculties::clock::now()?;
+                    observer.observe(&spawn, signer.to_inline(), now)
+                });
                 combine_pass_outcomes(
                     observe_result,
                     idle_result,
@@ -1119,22 +1124,77 @@ fn require_placement_write(spawn: &Spawn) -> Result<()> {
 /// Whether `error` is an observation that selected a foundation it could not
 /// read, rather than a failure of what this executor is allowed to do.
 fn incomplete_read(error: &anyhow::Error) -> bool {
+    incomplete_unread(error).is_some()
+}
+
+fn incomplete_unread(
+    error: &anyhow::Error,
+) -> Option<
+    &triblespace::core::collection::Support<
+        triblespace::core::blob::encodings::simplearchive::SimpleArchive,
+    >,
+> {
     error
         .chain()
-        .any(|cause| cause.is::<faculties::storage::IncompleteAttachedRead>())
+        .find_map(|cause| cause.downcast_ref::<faculties::storage::IncompleteAttachedRead>())
+        .map(|incomplete| &incomplete.unread)
 }
 
 const PLACEMENT_PREPARE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 const PLACEMENT_PREPARE_MAX_ATTEMPTS: usize = 3;
+const PLACEMENT_ACQUIRE_MAX_FOUNDATIONS: usize = 16;
+const PLACEMENT_ACQUIRE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Explicit owning-caller bounded durable Succinct+Rank9 preparation for
 /// placement's strict scopes when background maintenance is enabled on this
-/// node. Keeps `observe_scope` and all ordinary reads completely free of
-/// maintenance, and never writes when `maintenance_enabled` is false (e.g. Mac).
-fn prepare_placement_fact_indexes(spawn: &Spawn) -> Result<()> {
+/// node. When a small set of remote commit records arrived ahead of their
+/// `SimpleArchive` blobs, asks the pile's owner acquisition socket to pull
+/// those missing foundations within a short bounded deadline before indexing.
+/// Keeps `observe_scope` and all ordinary reads completely free of
+/// maintenance, and never writes or acquires when `maintenance_enabled` is
+/// false (e.g. Mac).
+fn prepare_placement_fact_indexes(
+    spawn: &Spawn,
+    unread: &triblespace::core::collection::Support<
+        triblespace::core::blob::encodings::simplearchive::SimpleArchive,
+    >,
+) -> Result<()> {
     use faculties::schemas::{blockdag, relations, spawn as spawn_schema};
+    use triblespace::core::blob::encodings::UnknownBlob;
+    use triblespace::core::inline::Inline;
+    use triblespace::core::inline::encodings::hash::Handle;
+    use triblespace::core::repo::async_store::AsyncBlobStoreAcquire;
+    use triblespace::core::repo::{BlobStoreList, SnapshotSource};
     let storage = spawn.storage();
     storage.with_authored(|writer, runtime| {
+        if writer.store().acquires_remotely()
+            && !unread.is_empty()
+            && unread.len() <= PLACEMENT_ACQUIRE_MAX_FOUNDATIONS
+        {
+            let snapshot = writer.store().snapshot()?;
+            let missing: Vec<Inline<Handle<UnknownBlob>>> = unread
+                .members()
+                .map(|handle| Inline::new(handle.raw))
+                .filter(|handle| !snapshot.contains_blob(*handle).unwrap_or(false))
+                .collect();
+            drop(snapshot);
+            if !missing.is_empty() {
+                let deadline = std::time::Instant::now() + PLACEMENT_ACQUIRE_DEADLINE;
+                for handle in missing {
+                    let Some(remaining) =
+                        deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let _ = runtime.block_on(async {
+                        tokio::time::timeout(remaining, writer.store().acquire(handle)).await
+                    });
+                }
+            }
+        }
         let node = writer.key().id();
         let mut seen = Vec::new();
         let budget = triblespace::core::budget::Budget::SourceBytes(PLACEMENT_PREPARE_SOURCE_BYTES);
@@ -1163,10 +1223,11 @@ fn prepare_placement_fact_indexes(spawn: &Spawn) -> Result<()> {
 }
 
 /// Retry one pure strict owning-caller read when `maintenance_enabled` is true
-/// and it fails with `IncompleteAttachedRead`, running bounded durable
+/// and it fails with `IncompleteAttachedRead`, running bounded remote
+/// acquisition (for small missing foundation batches) and durable
 /// Succinct+Rank9 preparation between attempts. Stops immediately if the exact
-/// same error repeats unchanged (for example, an unresident blob whose bytes
-/// have not synced yet), never retries writes, and never writes when
+/// same error repeats unchanged (for example, an unresident blob whose peer is
+/// unreachable), never retries writes, and never writes or acquires when
 /// `maintenance_enabled` is false.
 pub(super) fn retry_incomplete_with_prepare<T>(
     spawn: &Spawn,
@@ -1187,7 +1248,8 @@ pub(super) fn retry_incomplete_with_prepare<T>(
                     return Err(error);
                 }
                 last_incomplete = Some(signature);
-                if let Err(prepare_err) = prepare_placement_fact_indexes(spawn) {
+                let unread = incomplete_unread(&error).expect("incomplete_read matched");
+                if let Err(prepare_err) = prepare_placement_fact_indexes(spawn, unread) {
                     eprintln!(
                         "Zooid placement: bounded fact-index preparation failed: {prepare_err:#}"
                     );

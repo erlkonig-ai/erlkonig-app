@@ -483,3 +483,154 @@ fn a_binding_changed_under_the_same_id_still_fences_running_children() -> Result
     spawn.storage().close()?;
     Ok(())
 }
+
+#[test]
+fn placement_acquires_missing_remote_foundation_only_when_maintenance_enabled() -> Result<()> {
+    use crate::runtime::placement::retry_incomplete_with_prepare;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use triblespace::core::blob::Bytes;
+    use triblespace::core::repo::pile::Pile;
+    use triblespace::core::repo::StorageFlush;
+    use triblespace_net::owner::{OwnerAcquisition, OwnerAnswer};
+
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_scratch(directory.path())?;
+    let pile_path = fixture.layout.default_pile();
+    let socket_path = directory.path().join("owner").join("owner.sock");
+
+    let mut node = fixture.node()?;
+    let workspace = node
+        .config()?
+        .runtime_workspace(fixture.provision.workspace)?
+        .expect("workspace enrolled");
+    let shared_pile = node.pile.clone();
+
+    let delegating_storage = Storage::shared_from_pile(
+        pile_path.clone(),
+        Some(crate::node_keys::content_key(&fixture.layout.default_key())?),
+        shared_pile.clone(),
+        fixture.signer.verifying_key(),
+    )
+    .with_owner_socket(socket_path.clone())
+    .with_workspace(workspace, fixture.signer.verifying_key());
+
+    let spawn = Spawn::new(delegating_storage, fixture.provision.launch.clone())
+        .with_launcher(fixture.launcher.clone());
+    let parent = parent_of(&fixture, &spawn);
+    let declared = publish(&spawn, NAME, PlaceWish::Here)?;
+    let host = fixture.signer.verifying_key().to_inline();
+    let mut children = Children::default();
+    let release = children.fixture_live(
+        &declared.name,
+        genid().id,
+        declared.declaring.declaration,
+        owner(&fixture)?,
+    )?;
+
+    // Build two stranded remote commits whose bytes live only behind the
+    // owner acquisition socket, plus a third whose peer is offline.
+    let source = spawn_scope(spawn.storage())?;
+    let late_disabled = stranded_facts()?;
+    let late_enabled = stranded_facts()?;
+    let late_offline = stranded_facts()?;
+    let mut remote_blobs: HashMap<[u8; 32], Bytes> = HashMap::new();
+    for fragment in [&late_disabled, &late_enabled] {
+        let mut elsewhere = MemoryRepo::default();
+        elsewhere.commit(source, &fixture.signer, fragment.clone())?;
+        let carried = elsewhere.snapshot()?;
+        for blob in carried.blobs() {
+            let handle = blob?.handle;
+            let bytes = carried.get::<Bytes, UnknownBlob>(handle)?;
+            remote_blobs.insert(handle.raw, bytes);
+        }
+    }
+
+    let remote_blobs = Arc::new(remote_blobs);
+    let acquire_calls = Arc::new(AtomicUsize::new(0));
+    let serve_pile = shared_pile.clone();
+    let serve_blobs = Arc::clone(&remote_blobs);
+    let serve_calls = Arc::clone(&acquire_calls);
+    let owner_acq = OwnerAcquisition::serve_at(
+        &pile_path,
+        &socket_path,
+        move |hash| -> std::pin::Pin<Box<dyn std::future::Future<Output = OwnerAnswer> + Send>> {
+            let serve_pile = serve_pile.clone();
+            let serve_blobs = Arc::clone(&serve_blobs);
+            let serve_calls = Arc::clone(&serve_calls);
+            Box::pin(async move {
+                serve_calls.fetch_add(1, Ordering::SeqCst);
+                let Some(bytes) = serve_blobs.get(&hash).cloned() else {
+                    return OwnerAnswer::NoProvider { contacted: vec![] };
+                };
+                let put: Result<()> = serve_pile.with_pile(|pile: &mut Pile| {
+                    pile.put::<UnknownBlob, _>(bytes)?;
+                    pile.flush()?;
+                    Ok(())
+                });
+                match put {
+                    Ok(()) => OwnerAnswer::Readable,
+                    Err(error) => OwnerAnswer::Failed(format!("{error:#}")),
+                }
+            })
+        },
+    )?;
+
+    // Arm 1: maintenance_enabled = false must NOT call the owner socket or write.
+    strand(spawn.storage(), &late_disabled)?;
+    let before_records = spawn
+        .storage()
+        .with_authored(|writer, _| Ok(writer.store().snapshot()?.records()?.count()))?;
+    let err = one_pass_with_maintenance(&fixture, &spawn, &parent, &mut children, false)
+        .expect_err("maintenance_enabled=false must fail closed without acquiring");
+    assert!(incomplete(&err), "{err:#}");
+    assert_eq!(acquire_calls.load(Ordering::SeqCst), 0);
+    let after_disabled = spawn
+        .storage()
+        .with_authored(|writer, _| Ok(writer.store().snapshot()?.records()?.count()))?;
+    assert_eq!(after_disabled, before_records);
+
+    // Arm 2: maintenance_enabled = true acquires both stranded remote foundations
+    // through the owner socket, prepares durable Rank9, and succeeds on pass 1.
+    strand(spawn.storage(), &late_enabled)?;
+    one_pass_with_maintenance(&fixture, &spawn, &parent, &mut children, true)?;
+    assert!(
+        acquire_calls.load(Ordering::SeqCst) >= 2,
+        "expected owner acquisition for both stranded remote foundations"
+    );
+    assert_eq!(children.fixture_stopping(&declared.name), Some(false));
+    spawn.storage().with_authored(|writer, _| {
+        let _facts = faculties::storage::stored_canonical_facts_complete(
+            &writer.store().snapshot()?,
+            source,
+        )?;
+        Ok(())
+    })?;
+
+    // Arm 3: when the owner answers NoProvider (offline peer), placement asks
+    // once, stops on unchanged IncompleteAttachedRead, and still fails closed.
+    let calls_before_offline = acquire_calls.load(Ordering::SeqCst);
+    strand(spawn.storage(), &late_offline)?;
+    let mut attempts = 0usize;
+    let err = retry_incomplete_with_prepare(&spawn, true, || {
+        attempts += 1;
+        spawn.placed(host)
+    })
+    .expect_err("offline peer must still fail closed");
+    assert!(incomplete(&err), "{err:#}");
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        acquire_calls.load(Ordering::SeqCst),
+        calls_before_offline + 1
+    );
+
+    drop(release);
+    drop(children);
+    spawn.storage().close()?;
+    drop(spawn);
+    drop(parent);
+    owner_acq.stop_and_join();
+    drop(shared_pile);
+    node.close()?;
+    Ok(())
+}
