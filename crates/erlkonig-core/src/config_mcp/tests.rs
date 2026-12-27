@@ -7312,3 +7312,104 @@ fn carry_workspace_sources_blocks_before_appending_when_existing_target_archive_
     );
     Ok(())
 }
+
+#[test]
+fn carry_reports_attached_views_settled_and_existing_target_allows_partial_upkeep() -> Result<()> {
+    assert_eq!(crate::runtime::DEFAULT_ATTACHMENT_LIMIT_BYTES, 128 * 1024 * 1024);
+
+    let f = Fixture::new();
+    let src_ws = f.call(
+        "config_create_workspace",
+        json!({"observation": f.inspect()["observation"], "label": "partial-src"}),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    call(
+        &f.dispatch,
+        "goals_add",
+        json!({"workspace": src_ws, "title": "carry upkeep settlement check"}),
+    )?;
+    let dest_stage = f.call(
+        "config_create_workspace",
+        json!({"observation": f.inspect()["observation"], "label": "partial-dest-stage", "destination": "new"}),
+    )?["workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dest_str = f.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"] == dest_stage)
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dest_handle = parse_handle(&dest_str)?;
+    f.call(
+        "config_remove_workspace",
+        json!({"observation": f.inspect()["observation"], "workspace": dest_stage}),
+    )?;
+
+    // Preview carry leaves attached_views_settled null.
+    let prev = f.call(
+        "config_carry_workspace_sources",
+        json!({
+            "observation": f.inspect()["observation"],
+            "source_workspace": src_ws,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+        }),
+    )?;
+    assert!(prev["carry"]["attached_views_settled"].is_null());
+
+    // Applied carry on a small existing target settles within the 4-tick warm-up.
+    let applied = f.call(
+        "config_carry_workspace_sources",
+        json!({
+            "observation": f.inspect()["observation"],
+            "source_workspace": src_ws,
+            "destination": dest_str,
+            "scope": "all_workspace_roles",
+            "apply": true,
+        }),
+    )?;
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["carry"]["attached_views_settled"], true);
+
+    // Directly exercise the partial-upkeep boundary: require_settled=false returns
+    // Ok(false) when the tick budget is exhausted with zero failures, whereas
+    // require_settled=true (new single-collection consolidation) bails loudly.
+    let mut g = f.config.node.lock().unwrap();
+    let n = g.as_mut().unwrap();
+    let driver_partial = crate::runtime::maintenance_driver([trible::maintenance::Target::Handle(
+        dest_handle,
+    )])?;
+    let settled = crate::node_store::run_attached_view_upkeep(
+        &mut n.pile,
+        &n.writer,
+        driver_partial,
+        0,
+        false,
+        &hex::encode(dest_handle.raw),
+        "test partial",
+    )?;
+    assert!(!settled);
+
+    let driver_strict = crate::runtime::maintenance_driver([trible::maintenance::Target::Handle(
+        dest_handle,
+    )])?;
+    let err = crate::node_store::run_attached_view_upkeep(
+        &mut n.pile,
+        &n.writer,
+        driver_strict,
+        0,
+        true,
+        &hex::encode(dest_handle.raw),
+        "test strict",
+    )
+    .expect_err("require_settled=true must fail when tick budget is exhausted");
+    assert!(format!("{err:#}").contains("did not settle"), "{err:#}");
+    Ok(())
+}

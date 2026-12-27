@@ -55,7 +55,66 @@ pub(crate) struct WorkspaceConsolidationReport {
     pub(crate) target_unresident_archives: usize,
     pub(crate) missing_after: Option<usize>,
     pub(crate) outstanding_after: Option<usize>,
+    pub(crate) attached_views_settled: Option<bool>,
     pub(crate) blockers: Vec<String>,
+}
+
+pub(crate) fn run_attached_view_upkeep(
+    pile: &mut faculties::storage::SharedPile,
+    writer: &NodeWriter,
+    mut driver: trible::maintenance::Driver<
+        PileSnapshot,
+        ((), faculties::maintenance::CpuMappings),
+    >,
+    max_ticks: usize,
+    require_settled: bool,
+    target_hex: &str,
+    upkeep_note: &str,
+) -> Result<bool> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .with_context(|| {
+            format!("build temporary runtime for consolidation view upkeep ({upkeep_note})")
+        })?;
+    runtime.block_on(async {
+        for _ in 0..max_ticks {
+            let pass = match writer {
+                NodeWriter::Keyed(keyed) => driver
+                    .tick_keyed(pile, keyed.signer(), &mut |_| {})
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "attached view upkeep tick failed for consolidated target blake3:{target_hex} ({upkeep_note})"
+                        )
+                    })?,
+                NodeWriter::Legacy(signing_key) => driver
+                    .tick(pile, signing_key, &mut |_| {})
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "attached view upkeep tick failed for consolidated target blake3:{target_hex} ({upkeep_note})"
+                        )
+                    })?,
+            };
+            match pass {
+                Some(pass) if pass.failures > 0 => {
+                    bail!(
+                        "attached view upkeep for consolidated target blake3:{target_hex} reported {} failure(s) ({upkeep_note})",
+                        pass.failures
+                    );
+                }
+                Some(_) => continue,
+                None => return Ok(true),
+            }
+        }
+        if require_settled {
+            bail!(
+                "attached view upkeep for consolidated target blake3:{target_hex} did not settle ({upkeep_note})"
+            );
+        }
+        Ok(false)
+    })
 }
 
 /// The relays the shipped app's sync endpoint homes on while a node leaves
@@ -1390,6 +1449,7 @@ impl NodeStore {
                 target_unresident_archives,
                 missing_after: None,
                 outstanding_after: None,
+                attached_views_settled: None,
                 blockers,
             });
         }
@@ -1567,7 +1627,9 @@ impl NodeStore {
         crate::runtime::retain_maintained(&config_facts, &mut attached_targets);
         attached_targets.sort_unstable();
         attached_targets.dedup();
-        if !attached_targets.is_empty() {
+        let attached_views_settled = if attached_targets.is_empty() {
+            true
+        } else {
             let driver = crate::runtime::maintenance_driver(
                 attached_targets
                     .into_iter()
@@ -1578,56 +1640,29 @@ impl NodeStore {
                     "build attached view upkeep driver for consolidated target blake3:{target_hex} ({pre_publish_note})"
                 )
             })?;
+            // Explicit shared destinations (`target.is_some()`, e.g. multi-host
+            // `D_private`) carry and switch in separate steps while live node
+            // maintenance owns ongoing index catch-up; run a bounded warm-up
+            // (4 ticks covers Succinct -> Rank9 on small/pre-warmed targets)
+            // without failing carry on partial progress when failures == 0.
+            let max_ticks = if target.is_some() { 4 } else { 32 };
+            let require_settled = target.is_none();
             let upkeep_target_hex = target_hex.clone();
             let upkeep_note = pre_publish_note.clone();
-            let run_upkeep =
-                move |pile: &mut faculties::storage::SharedPile, writer: &NodeWriter| -> Result<()> {
-                    let mut driver = driver;
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .with_context(|| {
-                        format!(
-                            "build temporary runtime for consolidation view upkeep ({upkeep_note})"
-                        )
-                    })?;
-                runtime.block_on(async {
-                    for _ in 0..32 {
-                        let pass = match writer {
-                            NodeWriter::Keyed(keyed) => driver
-                                .tick_keyed(pile, keyed.signer(), &mut |_| {})
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "attached view upkeep tick failed for consolidated target blake3:{upkeep_target_hex} ({upkeep_note})"
-                                    )
-                                })?,
-                            NodeWriter::Legacy(signing_key) => driver
-                                .tick(pile, signing_key, &mut |_| {})
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                        "attached view upkeep tick failed for consolidated target blake3:{upkeep_target_hex} ({upkeep_note})"
-                                    )
-                                })?,
-                        };
-                        match pass {
-                            Some(pass) if pass.failures > 0 => {
-                                bail!(
-                                    "attached view upkeep for consolidated target blake3:{upkeep_target_hex} reported {} failure(s) ({upkeep_note})",
-                                    pass.failures
-                                );
-                            }
-                            Some(_) => continue,
-                            None => return Ok(()),
-                        }
-                    }
-                    bail!(
-                        "attached view upkeep for consolidated target blake3:{upkeep_target_hex} did not settle ({upkeep_note})"
-                    );
-                })
+            let run_upkeep = move |pile: &mut faculties::storage::SharedPile,
+                                   writer: &NodeWriter|
+                  -> Result<bool> {
+                run_attached_view_upkeep(
+                    pile,
+                    writer,
+                    driver,
+                    max_ticks,
+                    require_settled,
+                    &upkeep_target_hex,
+                    &upkeep_note,
+                )
             };
-            if tokio::runtime::Handle::try_current().is_ok() {
+            let settled = if tokio::runtime::Handle::try_current().is_ok() {
                 let pile = &mut self.pile;
                 let writer = &self.writer;
                 std::thread::scope(|scope| {
@@ -1639,14 +1674,15 @@ impl NodeStore {
                                 "consolidation view upkeep thread panicked ({pre_publish_note})"
                             )
                         })?
-                })?;
+                })?
             } else {
-                run_upkeep(&mut self.pile, &self.writer)?;
-            }
+                run_upkeep(&mut self.pile, &self.writer)?
+            };
             self.pile
                 .flush()
                 .with_context(|| format!("flush consolidated attached views ({pre_publish_note})"))?;
-        }
+            settled
+        };
 
         Ok(WorkspaceConsolidationReport {
             applied: true,
@@ -1669,6 +1705,7 @@ impl NodeStore {
             target_unresident_archives,
             missing_after: Some(missing_after),
             outstanding_after: Some(outstanding_after),
+            attached_views_settled: Some(attached_views_settled),
             blockers,
         })
     }
