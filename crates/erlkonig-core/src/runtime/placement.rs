@@ -641,6 +641,45 @@ fn is_provision_lost(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<ProvisionLost>())
 }
 
+/// Join placement and rule-observer outcomes from one pass so a non-fatal
+/// placement warning (such as a legacy declaration error) never swallows a
+/// quiet-goal, peer-silence, or scheduled-occurrence failure, while preserving
+/// `ProvisionLost` classification whenever any error carries it.
+fn combine_pass_outcomes(
+    observe_result: Result<()>,
+    idle_result: Result<()>,
+    peer_silence_result: Result<()>,
+    schedule_result: Result<()>,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    if let Err(err) = observe_result {
+        errors.push(err);
+    }
+    for res in [
+        idle_result.context("observing quiet goals"),
+        peer_silence_result.context("observing peer silence"),
+        schedule_result.context("observing scheduled occurrences"),
+    ] {
+        if let Err(err) = res {
+            errors.push(err);
+        }
+    }
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let provision_lost = errors.iter().any(is_provision_lost);
+    let joined = errors
+        .iter()
+        .map(|err| format!("{err:#}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if provision_lost {
+        Err(anyhow::Error::new(ProvisionLost(anyhow::anyhow!(joined))))
+    } else {
+        Err(anyhow::anyhow!(joined))
+    }
+}
+
 pub(super) fn run(
     provision: PlacementExecutor,
     binding: NodeBinding,
@@ -970,7 +1009,7 @@ pub(super) fn run(
                     let now = faculties::clock::now()?;
                     observer.observe(&spawn, signer.to_inline(), now)
                 });
-                observe(
+                let observe_result = observe(
                     &spawn,
                     &provision,
                     signer.to_inline(),
@@ -983,22 +1022,13 @@ pub(super) fn run(
                     (&hosted_spawn, &mut hosted_children),
                     #[cfg(feature = "embedded-drive")]
                     (&mut residents, &session),
-                )?;
-                let mut rule_errors = Vec::new();
-                for res in [
-                    idle_result.context("observing quiet goals"),
-                    peer_silence_result.context("observing peer silence"),
-                    schedule_result.context("observing scheduled occurrences"),
-                ] {
-                    if let Err(err) = res {
-                        rule_errors.push(format!("{err:#}"));
-                    }
-                }
-                if rule_errors.is_empty() {
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!("{}", rule_errors.join("; ")))
-                }
+                );
+                combine_pass_outcomes(
+                    observe_result,
+                    idle_result,
+                    peer_silence_result,
+                    schedule_result,
+                )
             })();
             let (problem, provision_lost) = match outcome {
                 Ok(()) => (None, false),
