@@ -746,6 +746,57 @@ fn first_embedded_wake_uses_the_revised_brief() -> Result<()> {
 }
 
 #[test]
+fn incomplete_spawn_during_resident_authorization_releases_the_slot() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let model = Model::new(1);
+    let (fixture, publisher) = declared(&temp, &model, &NAMES[..1])?;
+    let host = fixture.signer.verifying_key().to_inline();
+    let placed = publisher.placed(host)?;
+    let placement = placed.here().next().unwrap();
+    let storage = publisher.storage();
+    // A concurrent publication lands after placement was observed, before
+    // the embedded worker checks the declaration's signed rights.
+    let root = storage.with_authored(|writer, runtime| {
+        let signer = writer.key().id();
+        let root = storage.open_collection_write_as(
+            writer.store(), schema::DEFAULT_SCOPE_ID, &signer, runtime,
+        )?;
+        writer.commit(root, entity! { metadata::name: "concurrent publication" })?;
+        writer.store().flush()?;
+        Ok(root)
+    })?;
+    let mut residents = super::super::embedded::Residents::new(
+        Default::default(),
+        Arc::new(crate::loaded_faculty::MigratedGoalsListRuntime::new()),
+    );
+    residents.start(
+        &publisher, placement, Arc::new(model.clone()), host, fixture.launcher.clone(),
+        &|| fixture.fixture_spawn().unwrap().storage().clone(),
+        Arc::new(Mutex::new(Status::default())),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !residents.needs_attention() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let error = residents.reconcile(&placed, &publisher, host).unwrap_err();
+    assert!(format!("{error:#}").contains("read Spawn Rank9"), "{error:#}");
+    assert_eq!(model.0.binds.load(Ordering::Acquire), 0);
+    assert!(residents.names().is_empty(), "failed opening occupied the only slot");
+
+    storage.with_authored(|writer, _| {
+        let _ = writer.prepare_fact_indexes(root, triblespace::core::budget::Budget::SourceBytes(1 << 20))?;
+        Ok(writer.store().flush()?)
+    })?;
+    assert!(publisher.show(NAMES[0])?.runs.is_empty());
+    let mut runtime = fixture.start()?;
+    wait(&runtime, || model.0.queries[0].load(Ordering::Acquire) > 0);
+    runtime.finish()?;
+    assert_eq!(publisher.show(NAMES[0])?.runs.len(), 1);
+    storage.close()
+}
+
+#[test]
 fn incomplete_archive_open_retries_the_same_tail_without_a_second_declaration() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let model = Model::new(1);

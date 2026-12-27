@@ -1175,8 +1175,8 @@ fn unmounted_model_spec_local_declaration_arms_placement_watch_and_reuses_refusa
     let mut children = hosted::Children::with_services(None, None);
     #[cfg(feature = "embedded-drive")]
     let mut residents = embedded::Residents::new(
-        embedded::Stops::new(crate::runtime::stop::Stop::default()),
-        Arc::new(crate::loaded_faculty::EmptyLoadedFaculties),
+        embedded::Stops::default(),
+        Arc::new(crate::loaded_faculty::MigratedGoalsListRuntime::new()),
     );
     #[cfg(feature = "embedded-drive")]
     let session = || spawn.storage().clone();
@@ -1317,8 +1317,8 @@ fn missing_name_blob_arms_bounded_retry_and_wakes_immediately_when_blob_arrives(
     let mut children = hosted::Children::with_services(None, None);
     #[cfg(feature = "embedded-drive")]
     let mut residents = embedded::Residents::new(
-        embedded::Stops::new(crate::runtime::stop::Stop::default()),
-        Arc::new(crate::loaded_faculty::EmptyLoadedFaculties),
+        embedded::Stops::default(),
+        Arc::new(crate::loaded_faculty::MigratedGoalsListRuntime::new()),
     );
     #[cfg(feature = "embedded-drive")]
     let session = || spawn.storage().clone();

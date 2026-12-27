@@ -253,7 +253,7 @@ impl Residents {
                         }
                     }
                     Err(error) => {
-                        failures.push(format!("{error:#}"));
+                        failures.push(format!("{}: {error:#}", worker.name));
                         // Report the gap, then let the next placement observation
                         // reconsider the declaration and its current Archive tail.
                         // A finished life still occupies its declaration.
@@ -543,12 +543,13 @@ fn live(
         .routes
         .get(&blockdag::DEFAULT_SCOPE_ID)
         .context("missing Archive route")?;
-    let rights = faculties::spawn::declaration::Rights::for_placement(storage, placement)?;
+    let rights = faculties::spawn::declaration::Rights::for_placement(storage, placement)
+        .context(Opening)?;
     let access = rights
         .access(tools.collection_routes().context("missing tool routes")?)
         .context("no declared access to embedded tools")?;
     let binding = Arc::new(OnceLock::new());
-    let guests = ResidentGuests::prepare(tools, access, faculties)?;
+    let guests = ResidentGuests::prepare(tools, access, faculties).context(Opening)?;
     let mut native =
         NativeFaculties::with_storage(tools.clone(), placement.name.clone(), destination)?
             .with_workspace_tools(binding.clone(), access.writable, access.delegate, guests)
@@ -581,7 +582,8 @@ fn live(
     );
     if let Some(id) = placement.pending {
         let occurrence = spawn
-            .occurrences(placement.zooid)?
+            .occurrences(placement.zooid)
+            .context(Opening)?
             .into_iter()
             .find(|item| item.id == id)
             .context("pending occurrence unavailable")?;
