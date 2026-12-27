@@ -528,3 +528,33 @@ fn direct_workspace_needs_explicit_redeclaration_to_keep_a_reader() -> Result<()
     after.storage().close()?;
     Ok(())
 }
+
+
+#[test]
+fn combine_pass_outcomes_surfaces_rule_errors_beside_placement_warnings_and_preserves_provision_lost()
+{
+    let err = super::super::combine_pass_outcomes(
+        Err(anyhow::anyhow!("declaration abc: run has no READ")),
+        Ok(()),
+        Err(anyhow::anyhow!("forked Rules reading, peer-silence watch disabled")),
+        Err(anyhow::anyhow!("forked Rules reading, scheduled occurrences disabled")),
+    )
+    .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("declaration abc: run has no READ"), "{text}");
+    assert!(text.contains("observing peer silence"), "{text}");
+    assert!(text.contains("observing scheduled occurrences"), "{text}");
+    assert!(!super::super::is_provision_lost(&err));
+
+    let lost = super::super::combine_pass_outcomes(
+        Err(anyhow::Error::new(super::super::ProvisionLost(
+            anyhow::anyhow!("workspace gone"),
+        ))),
+        Ok(()),
+        Ok(()),
+        Err(anyhow::anyhow!("schedule err")),
+    )
+    .unwrap_err();
+    assert!(super::super::is_provision_lost(&lost));
+    assert!(format!("{lost:#}").contains("observing scheduled occurrences"));
+}
