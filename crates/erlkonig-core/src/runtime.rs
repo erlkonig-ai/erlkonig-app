@@ -841,6 +841,7 @@ impl Runtime {
                             hosted_authority,
                             move || with_node(&node, NodeStore::config),
                         )
+                        .with_excluded_builtin_tools(excluded.names())
                         .with_loaded_faculty_runtime(faculty_runtime);
                         let immune = tool_gate.as_ref().map(|gate| ImmuneMcp::new(gate.clone()));
                         if let Some(gate) = tool_gate {

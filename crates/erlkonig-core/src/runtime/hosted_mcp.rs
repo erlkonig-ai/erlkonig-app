@@ -1066,7 +1066,7 @@ impl ScopedFaculty for HostedDispatch {
             return Ok(None);
         }
         Self::reject_workspace_override(&arguments)?;
-        if name != "habit_add" {
+        if name != "habit_add" || !self.schema.schemas.contains_key(name) {
             return Ok(None);
         }
         let (_, _, access) = self.authority.scope(grant)?;
