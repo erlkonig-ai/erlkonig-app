@@ -1,4 +1,4 @@
-//! Pure-pile Microsoft Teams faculty tools (`teams_attachments_list`,
+//! Pure-pile Microsoft Teams faculty tools (`teams_read`, `teams_attachments_list`,
 //! `teams_context_show`, `teams_context_set`, `teams_auth_status`) as a native
 //! Rust guest (`guests/teams`), verified byte-for-byte against hosted
 //! `faculties::teams::mcp::Teams`.
@@ -36,12 +36,14 @@ use crate::rust_faculty::{
     compile_verified_sources,
 };
 
+const SYM_READ: &str = "erlkonig_teams_read";
 const SYM_ATTACHMENTS_LIST: &str = "erlkonig_teams_attachments_list";
 const SYM_CONTEXT_SHOW: &str = "erlkonig_teams_context_show";
 const SYM_CONTEXT_SET: &str = "erlkonig_teams_context_set";
 const SYM_AUTH_STATUS: &str = "erlkonig_teams_auth_status";
 
-const ALL_SYMBOLS: [&str; 4] = [
+const ALL_SYMBOLS: [&str; 5] = [
+    SYM_READ,
     SYM_ATTACHMENTS_LIST,
     SYM_CONTEXT_SHOW,
     SYM_CONTEXT_SET,
@@ -516,7 +518,25 @@ fn teams_guest_attachments_list_causal_state_and_alternatives_match_hosted() {
     let t2 = Epoch::from_gregorian_str("2026-12-22T18:05:00.250Z").unwrap();
     let t3 = Epoch::from_gregorian_str("2026-12-22T18:10:00Z").unwrap();
     let present_h = frag.put("present".to_owned());
-    let c1 = frag.put("body 1".to_owned());
+    let c1 = frag.put(r#"body 1 <attachment id="f" />"#.to_owned());
+    let raw = frag.put(
+        json!({
+            "attachments": [{
+                "id": "f",
+                "contentType": "forwardedMessageReference",
+                "content": json!({
+                    "originalSender": {"user": {"displayName": "Marie"}},
+                    "originalMessageContent": "<b>Café</b>"
+                }).to_string()
+            }, {
+                "contentType": "forwardedMessageReference",
+                "content": "plain"
+            }]
+        })
+        .to_string(),
+    );
+    let alice = frag.put("Alice".to_owned());
+    let bob = frag.put("Bob".to_owned());
     let c2 = frag.put("body 2".to_owned());
     let c3 = frag.put("body 3".to_owned());
 
@@ -527,6 +547,8 @@ fn teams_guest_attachments_list_causal_state_and_alternatives_match_hosted() {
         metadata::created_at: epoch_point(t1),
         teams::message_state: present_h,
         archive::content: c1,
+        teams::message_raw: raw,
+        teams::author_name*: [bob, alice],
         archive::attachment: att1_id,
     };
     let obs1_id = obs1.root().unwrap();
@@ -586,6 +608,34 @@ fn teams_guest_attachments_list_causal_state_and_alternatives_match_hosted() {
     frag += page2;
     fx.commit_teams(frag);
 
+    let read = fx.assert_parity(SYM_READ, "teams_read", &json!({}));
+    assert!(
+        read.text.contains(
+            "Alice / Bob: body 1 [forwarded from Marie: <b>Café</b>]\n[forwarded: plain]"
+        )
+    );
+    assert!(read.text.contains("unknown: body 2"));
+    assert!(!read.text.contains("body 3"));
+    for args in [
+        json!({"chat_id": "chat-1", "limit": 1}),
+        json!({"tenant": "tenant-work", "limit": 0, "descending": true}),
+        json!({"chat_id": "chat-2"}),
+        json!({"since": "2026-12-22T19:05:00.250+01:00"}),
+        json!({"since": "2026-12-22T18:05:00.2500001Z"}),
+    ] {
+        fx.assert_parity(SYM_READ, "teams_read", &args);
+    }
+    for args in [
+        json!({"since": "nope"}),
+        json!({"limit": -1}),
+        json!({"tenant": "common"}),
+        json!({"chat_id": "missing"}),
+        json!({"unknown": true}),
+    ] {
+        assert!(fx.call_guest(SYM_READ, &args).is_err());
+        assert!(fx.call_hosted("teams_read", &args).is_err());
+    }
+
     let all = fx.assert_parity(SYM_ATTACHMENTS_LIST, "teams_attachments_list", &json!({}));
     assert!(all.text.contains("TEAMS · PRESENT AS Worker"));
     assert!(all.text.contains("attachment=attachment:a-100"));
@@ -610,6 +660,36 @@ fn teams_guest_attachments_list_causal_state_and_alternatives_match_hosted() {
         "teams_attachments_list",
         &json!({"message_id": "msg-2"}),
     );
+
+    // A concurrent page removed msg-2 without observing its live version.
+    // The limit counts that message once and must show both readings.
+    let tomb = entity! { _ @
+        metadata::tag: teams::kind_message_tombstone,
+        teams::message: msg2,
+    };
+    let other = teams_model::coverage_fragment(
+        src,
+        3,
+        [],
+        "https://graph.example/side",
+        "https://graph.example/end",
+        "delta",
+        [tomb.root().unwrap()],
+    )
+    .unwrap();
+    let mut branch = tomb;
+    branch += other;
+    fx.commit_teams(branch);
+    let conflict = fx.assert_parity(SYM_READ, "teams_read", &json!({"limit": 1}));
+    assert!(
+        conflict.text.contains("CONFLICTING 1/2"),
+        "{}",
+        conflict.text
+    );
+    assert!(conflict.text.contains("CONFLICTING 2/2"));
+    assert!(conflict.text.contains("(deleted)"));
+    assert!(conflict.text.contains("body 2"));
+    assert!(!conflict.text.contains("body 1"));
 }
 
 #[test]
@@ -688,6 +768,7 @@ fn teams_guest_partial_cover_refusals_and_read_only_pin() {
     let prefix = &unread_hash[..12];
 
     for (sym, args) in [
+        (SYM_READ, json!({})),
         (SYM_ATTACHMENTS_LIST, json!({})),
         (SYM_CONTEXT_SHOW, json!({})),
         (SYM_AUTH_STATUS, json!({})),
@@ -800,4 +881,132 @@ fn teams_guest_compiles_with_default_rust_dep_kit_and_runs() {
     assert!(set.text.contains("present_as: Kit Worker"));
     let shown = fx.call_guest(SYM_CONTEXT_SHOW, &json!({})).unwrap();
     assert!(shown.text.contains("boundary: Kit boundary"));
+    fx.assert_parity(SYM_READ, "teams_read", &json!({}));
+}
+
+#[test]
+fn teams_read_and_files_list_need_no_builtins() -> Result<()> {
+    check_guest_dispatch(false)?;
+    check_guest_dispatch(true)
+}
+
+fn check_guest_dispatch(keyed: bool) -> Result<()> {
+    use crate::config::NodeBinding;
+    use crate::node_store::NodeStore;
+    use crate::workspace::Workspace;
+    use crate::workspace_dispatch::WorkspaceDispatch;
+    use faculties::schemas::files::DEFAULT_SCOPE_ID as FILES;
+    use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    let dir = tempfile::tempdir()?;
+    let layout = crate::paths::Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir)?;
+    let signer = crate::init::prepare(&layout.bootstrap()).map_err(anyhow::Error::msg)?;
+    let binding = NodeBinding {
+        pile: layout.default_pile(),
+        key: layout.default_key(),
+        signer: signer.verifying_key().to_bytes(),
+    };
+    let storage = Storage::shared_local(binding.pile.clone(), Some(binding.key.clone()));
+    if keyed {
+        std::fs::rename(
+            &binding.key,
+            binding
+                .key
+                .with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&binding.key, SCHEME_ML_DSA_44)?;
+    }
+    let mut node = NodeStore::open_node(&binding.pile, &binding.key)?;
+    let faculty = node.writer.private_collection(&mut node.pile, "faculty")?;
+    let teams = node.writer.private_collection(&mut node.pile, "teams")?;
+    let files = node.writer.private_collection(&mut node.pile, "files")?;
+    let secrets = node.writer.private_collection(&mut node.pile, "secrets")?;
+    let mut ws = Workspace::new("Reader parity");
+    ws.routes = BTreeMap::from([
+        (FACULTY_SCOPE_ID, faculty.handle()),
+        (TEAMS, teams.handle()),
+        (FILES, files.handle()),
+        (SECRETS, secrets.handle()),
+    ]);
+    let view = node.config()?;
+    let id = node.put_workspace(&view, &ws)?;
+    node.close()?;
+
+    let dispatch = || {
+        let node = binding.clone();
+        WorkspaceDispatch::with_shared_storage(binding.clone(), storage.clone(), move || {
+            let mut store = NodeStore::open_node(&node.pile, &node.key)?;
+            let view = store.config()?;
+            store.close()?;
+            Ok(view)
+        })
+    };
+    let native = dispatch()?;
+    let loaded = dispatch()?
+        .with_excluded_builtin_tools(["teams_read", "files_list"])
+        .with_loaded_faculty_runtime(Arc::new(
+            WorkspaceFacultyRuntime::with_host_trusted_collections([faculty.handle()]),
+        ));
+    let schemas = guest_manifest::builtin_tool_schemas()?;
+    for (name, role, image, args) in [
+        (
+            "teams_read",
+            TEAMS,
+            &*TEAMS_IMAGE,
+            json!({"workspace": format!("{id:X}"), "tenant": "reader"}),
+        ),
+        (
+            "files_list",
+            FILES,
+            &*super::rust_files_tests::FILES_IMAGE,
+            json!({"workspace": format!("{id:X}"), "limit": 1}),
+        ),
+    ] {
+        let call = |dispatch: &WorkspaceDispatch| -> Result<String> {
+            let mut text = String::new();
+            let mut emit = |part| {
+                if let Part::Text { text: part } = part {
+                    text.push_str(&part);
+                }
+                Ok(())
+            };
+            dispatch.call(
+                name,
+                Bytes::from_source(serde_json::to_vec(&args)?),
+                &mut Out::new(&mut emit),
+            )?;
+            Ok(text)
+        };
+        let expected = call(&native)?;
+        assert!(!expected.is_empty());
+        assert!(
+            call(&loaded)
+                .unwrap_err()
+                .to_string()
+                .contains("not enabled")
+        );
+        let tool = &schemas[name];
+        let input = CapabilityResource::new([0xE4; 32]);
+        publish_tool_revision(
+            &storage,
+            faculty,
+            name,
+            &tool.description,
+            &tool.input_schema,
+            &[role],
+            &format!("erlkonig_{name}"),
+            None,
+            Some(&ArtifactPublish {
+                bytes: image,
+                build_input_digest: &hex::encode(input.as_bytes()),
+                artifact_digest: &hex::encode(artifact_resource(input, image).as_bytes()),
+                target: crate::HOST_TARGET,
+                toolchain: None,
+            }),
+            &[],
+        )?;
+        assert_eq!(call(&loaded)?, expected);
+    }
+    Ok(())
 }

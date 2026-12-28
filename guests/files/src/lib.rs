@@ -758,7 +758,10 @@ fn require_string(host: &Host, name: &str) -> Result<String, String> {
 }
 
 fn tool_list(host: &Host) -> Result<String, String> {
-    host.only_arguments(&["tags", "mime"])?;
+    host.only_arguments(&["tags", "mime", "limit"])?;
+    let limit = usize::try_from(host.integer("limit")?.unwrap_or(100))
+        .map_err(|_| "limit must be non-negative")?;
+    let mut truncated = false;
     let filter_tags = host.strings("tags")?;
     let filter_mime = host.string("mime")?;
 
@@ -770,6 +773,12 @@ fn tool_list(host: &Host) -> Result<String, String> {
         (eid: Id, h: FileHandle),
         pattern!(&space, [{ ?eid @ metadata::tag: &KIND_FILE, file::content: ?h }])
     ) {
+        // Match cmd_list: stop before fetching the next file's blobs, keeping
+        // all name and media-type alternatives for the last selected file.
+        if limit > 0 && entries.len() >= limit {
+            truncated = true;
+            break;
+        }
         // Filter by content handle across the file, ancestor directories, and
         // enclosing imports, so a file the filter drops costs no blob fetch.
         let bearers = tag_bearers_of(&space, eid);
@@ -816,6 +825,13 @@ fn tool_list(host: &Host) -> Result<String, String> {
             format!("  [{}]", tags.join(", "))
         };
         let _ = writeln!(output, "{hash}  {fname}  {mime}{tag_str}");
+    }
+    if truncated {
+        let _ = writeln!(
+            output,
+            "(showing first {} matching file row(s); more exist — filter by tags/mime or pass limit=0 for all)",
+            entries.len()
+        );
     }
     Ok(output)
 }
