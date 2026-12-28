@@ -76,3 +76,10 @@ input_schema = "{\"type\":\"object\",\"properties\":{\"channel_id\":{\"type\":\"
 entry_symbol = "erlkonig_discord_exclusive_end"
 required_roles = ["discord", "relations"]
 write_roles = ["discord"]
+
+[[package.metadata.erlkonig.tools]]
+name = "discord_search"
+description = "Search resident live Discord messages by BM25 word tokens, or case-insensitive substring when literal is true (backed by attached BM25/trigram covers). Includes text messages, exclusive voice messages, and spoken utterance transcripts; excludes superseded pre-edit versions and empty presence notices. No network access."
+input_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"minLength\":1},\"channel_id\":{\"type\":\"string\",\"description\":\"Optional Discord channel snowflake to restrict hits to.\"},\"literal\":{\"type\":\"boolean\",\"default\":false},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20,\"description\":\"Maximum hits (0 = unlimited).\"}},\"required\":[\"query\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_discord_search"
+required_roles = ["discord"]

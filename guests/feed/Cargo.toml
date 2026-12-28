@@ -43,3 +43,10 @@ description = "A numbered source's ids in the pile: answered (items and nulls) a
 input_schema = "{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\",\"default\":\"hn\"},\"from\":{\"type\":\"integer\",\"minimum\":1,\"default\":1},\"to\":{\"type\":\"integer\",\"minimum\":1},\"gaps\":{\"type\":\"integer\",\"minimum\":0,\"default\":10}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_feed_coverage"
 required_roles = ["feed"]
+
+[[package.metadata.erlkonig.tools]]
+name = "feed_search"
+description = "BM25 over feed item titles (weight 1) and texts (weight 0.5), ranked per item. Needs the covers registered once with `feed index`."
+input_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"minLength\":1},\"top\":{\"type\":\"integer\",\"minimum\":1,\"default\":20}},\"required\":[\"query\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_feed_search"
+required_roles = ["feed"]

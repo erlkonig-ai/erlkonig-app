@@ -42,8 +42,10 @@ const SYM_CONTEXT_SHOW: &str = "erlkonig_teams_context_show";
 const SYM_CONTEXT_SET: &str = "erlkonig_teams_context_set";
 const SYM_AUTH_STATUS: &str = "erlkonig_teams_auth_status";
 
-const ALL_SYMBOLS: [&str; 5] = [
+const SYM_SEARCH: &str = "erlkonig_teams_search";
+const ALL_SYMBOLS: [&str; 6] = [
     SYM_READ,
+    SYM_SEARCH,
     SYM_ATTACHMENTS_LIST,
     SYM_CONTEXT_SHOW,
     SYM_CONTEXT_SET,
@@ -608,6 +610,28 @@ fn teams_guest_attachments_list_causal_state_and_alternatives_match_hosted() {
     frag += page2;
     fx.commit_teams(frag);
 
+    let search = |args: Value| fx.assert_parity(SYM_SEARCH, "teams_search", &args);
+    let absent = search(json!({"query":"body","literal":true}));
+    assert!(absent.text.is_empty() && !absent.notes.is_empty());
+    assert!(
+        search(json!({"query":"BO","literal":true}))
+            .text
+            .contains("body 2")
+    );
+    faculties::teams::index::index(&fx.storage).unwrap();
+    let ranked = search(json!({"query":"body","limit":0}));
+    assert!(ranked.notes.is_empty());
+    assert!(ranked.text.contains("Café") && !ranked.text.contains("body 3"));
+    for args in [
+        json!({"query":"body","limit":1,"tenant":"tenant-work"}),
+        json!({"query":"body","tenant":"other"}),
+        json!({"query":"bo","literal":true}),
+        json!({"query":"BODY 1","literal":true}),
+        json!({"query":"body 3","literal":true}),
+    ] {
+        search(args);
+    }
+
     let read = fx.assert_parity(SYM_READ, "teams_read", &json!({}));
     assert!(
         read.text.contains(
@@ -764,7 +788,17 @@ fn teams_guest_partial_cover_refusals_and_read_only_pin() {
     let mut extra = Fragment::empty();
     let extra_name = extra.put("unmaintained-teams".to_owned());
     extra += entity! { metadata::name: extra_name };
+    faculties::teams::index::index(&fx.storage).unwrap();
     let unread_hash = fx.raw_commit_teams(extra);
+    for literal in [true, false] {
+        let result = fx.assert_parity(
+            SYM_SEARCH,
+            "teams_search",
+            &json!({"query":"abcdef","literal":literal}),
+        );
+        assert_eq!(result.notes.len(), 2);
+        assert!(result.notes.iter().all(|note| note.contains(&unread_hash)));
+    }
     let prefix = &unread_hash[..12];
 
     for (sym, args) in [
@@ -882,10 +916,11 @@ fn teams_guest_compiles_with_default_rust_dep_kit_and_runs() {
     let shown = fx.call_guest(SYM_CONTEXT_SHOW, &json!({})).unwrap();
     assert!(shown.text.contains("boundary: Kit boundary"));
     fx.assert_parity(SYM_READ, "teams_read", &json!({}));
+    fx.assert_parity(SYM_SEARCH, "teams_search", &json!({"query":"kit"}));
 }
 
 #[test]
-fn teams_read_and_files_list_need_no_builtins() -> Result<()> {
+fn search_teams_read_and_files_list_need_no_builtins() -> Result<()> {
     check_guest_dispatch(false)?;
     check_guest_dispatch(true)
 }
@@ -895,6 +930,8 @@ fn check_guest_dispatch(keyed: bool) -> Result<()> {
     use crate::node_store::NodeStore;
     use crate::workspace::Workspace;
     use crate::workspace_dispatch::WorkspaceDispatch;
+    use faculties::schemas::discord::{DEFAULT_SCOPE_ID as DISCORD, discord};
+    use faculties::schemas::feed::DEFAULT_SCOPE_ID as FEED;
     use faculties::schemas::files::DEFAULT_SCOPE_ID as FILES;
     use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
 
@@ -920,18 +957,72 @@ fn check_guest_dispatch(keyed: bool) -> Result<()> {
     let mut node = NodeStore::open_node(&binding.pile, &binding.key)?;
     let faculty = node.writer.private_collection(&mut node.pile, "faculty")?;
     let teams = node.writer.private_collection(&mut node.pile, "teams")?;
+    let feed = node.writer.private_collection(&mut node.pile, "feed")?;
+    let discord_source = node.writer.private_collection(&mut node.pile, "discord")?;
     let files = node.writer.private_collection(&mut node.pile, "files")?;
     let secrets = node.writer.private_collection(&mut node.pile, "secrets")?;
     let mut ws = Workspace::new("Reader parity");
     ws.routes = BTreeMap::from([
         (FACULTY_SCOPE_ID, faculty.handle()),
         (TEAMS, teams.handle()),
+        (FEED, feed.handle()),
+        (DISCORD, discord_source.handle()),
         (FILES, files.handle()),
         (SECRETS, secrets.handle()),
     ]);
     let view = node.config()?;
     let id = node.put_workspace(&view, &ws)?;
     node.close()?;
+
+    // Exercise the same three nonempty covers under both signing schemes.
+    let scoped = storage.clone().with_collections(ws.routes.clone());
+    let at = epoch_point(Epoch::from_gregorian_str("2026-12-22T18:00:00Z")?);
+    let source = teams_model::source_fragment("reader");
+    let src = source.root().unwrap();
+    let chat = entity! { _ @ metadata::tag: teams::kind_chat, teams::source: src,
+        teams::chat_id: "chat-1" };
+    let msg = entity! { _ @ metadata::tag: archive::kind_message,
+        teams::chat: chat.root().unwrap(), teams::message_id: "msg-1" };
+    let obs = entity! { _ @ metadata::tag: teams::kind_message_observation,
+        teams::message: msg.root().unwrap(), teams::modified_at: at, metadata::created_at: at,
+        teams::message_state: "present", archive::content: "orchid" };
+    let page = teams_model::coverage_fragment(
+        src,
+        1,
+        [],
+        "https://graph.example/p1",
+        "https://graph.example/p2",
+        "next",
+        [obs.root().unwrap()],
+    )?;
+    let channel = faculties::discord::channel_fragment("1001")?;
+    let author = faculties::discord::user_fragment("7001")?;
+    let anchor = faculties::discord::message_anchor_fragment("9001")?;
+    let body = entity! { _ @ metadata::tag: archive::kind_message,
+        discord::message: anchor.root().unwrap(), discord::channel: channel.root().unwrap(),
+        archive::author: author.root().unwrap(), archive::content: "orchid", metadata::created_at: at };
+    let (story, _) = faculties::feed::version_fragment(
+        faculties::feed::HACKER_NEWS,
+        &faculties::feed::MappedItem {
+            external_id: "1".into(),
+            title: Some("orchid".into()),
+            ..Default::default()
+        },
+    )?;
+    scoped.with_authored(|writer, _| {
+        for (collection, fragment) in [
+            (teams, source + chat + msg + obs + page),
+            (discord_source, channel + author + anchor + body),
+            (feed, story),
+        ] {
+            writer.commit(collection, fragment)?;
+            writer.ensure_downstream(collection)?;
+        }
+        Ok(())
+    })?;
+    faculties::teams::index::index(&scoped)?;
+    faculties::discord::index::index(&scoped)?;
+    faculties::feed::Feed::new(scoped).index()?;
 
     let dispatch = || {
         let node = binding.clone();
@@ -944,12 +1035,32 @@ fn check_guest_dispatch(keyed: bool) -> Result<()> {
     };
     let native = dispatch()?;
     let loaded = dispatch()?
-        .with_excluded_builtin_tools(["teams_read", "files_list"])
+        .with_excluded_builtin_tools([
+            "teams_read",
+            "files_list",
+            "feed_search",
+            "discord_search",
+            "teams_search",
+        ])
         .with_loaded_faculty_runtime(Arc::new(
             WorkspaceFacultyRuntime::with_host_trusted_collections([faculty.handle()]),
         ));
     let schemas = guest_manifest::builtin_tool_schemas()?;
+    let search = json!({"workspace": format!("{id:X}"), "query":"orchid"});
     for (name, role, image, args) in [
+        (
+            "feed_search",
+            FEED,
+            &*super::rust_feed_tests::FEED_IMAGE,
+            search.clone(),
+        ),
+        (
+            "discord_search",
+            DISCORD,
+            &*super::rust_discord_tests::DISCORD_IMAGE,
+            json!({"workspace":format!("{id:X}"), "query":"ORCHID", "literal":true}),
+        ),
+        ("teams_search", TEAMS, &*TEAMS_IMAGE, search),
         (
             "teams_read",
             TEAMS,
@@ -980,6 +1091,12 @@ fn check_guest_dispatch(keyed: bool) -> Result<()> {
         };
         let expected = call(&native)?;
         assert!(!expected.is_empty());
+        if name.ends_with("_search") {
+            assert!(
+                expected.contains("orchid") && !expected.contains("no items"),
+                "{expected}"
+            );
+        }
         assert!(
             call(&loaded)
                 .unwrap_err()

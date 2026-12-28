@@ -65,3 +65,10 @@ description = "Inspect safe auth-profile metadata, exact encrypted Secrets versi
 input_schema = "{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"description\":\"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common.\"}},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_teams_auth_status"
 required_roles = ["teams"]
+
+[[package.metadata.erlkonig.tools]]
+name = "teams_search"
+description = "Search resident live Teams messages by BM25 word tokens, or case-insensitive substring when literal is true (backed by attached BM25/trigram covers). Does not sync with Graph."
+input_schema = "{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"description\":\"Concrete tenant selector. Omit to search across all resident sources.\"},\"query\":{\"type\":\"string\",\"minLength\":1},\"literal\":{\"type\":\"boolean\",\"default\":false},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20,\"description\":\"Maximum hits (0 = unlimited).\"}},\"required\":[\"query\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_teams_search"
+required_roles = ["teams"]

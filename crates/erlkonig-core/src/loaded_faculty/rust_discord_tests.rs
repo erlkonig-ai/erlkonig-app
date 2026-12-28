@@ -43,15 +43,17 @@ const SYM_SAY: &str = "erlkonig_discord_say";
 const SYM_EXCLUSIVE_STATUS: &str = "erlkonig_discord_exclusive_status";
 const SYM_EXCLUSIVE_END: &str = "erlkonig_discord_exclusive_end";
 
-const ALL_SYMBOLS: [&str; 5] = [
+const SYM_SEARCH: &str = "erlkonig_discord_search";
+const ALL_SYMBOLS: [&str; 6] = [
     SYM_AUTH_STATUS,
     SYM_READ,
+    SYM_SEARCH,
     SYM_SAY,
     SYM_EXCLUSIVE_STATUS,
     SYM_EXCLUSIVE_END,
 ];
 
-static DISCORD_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+pub(super) static DISCORD_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
     let target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
         .map_or_else(|| guests.join("target"), PathBuf::from);
@@ -813,7 +815,17 @@ fn discord_guest_partial_cover_refusals_and_read_only_pin() {
     let mut extra = Fragment::empty();
     let extra_name = extra.put("unmaintained-discord".to_owned());
     extra += entity! { metadata::name: extra_name };
+    faculties::discord::index::index(&fx.storage).unwrap();
     let unread_hash = fx.raw_commit_discord(extra);
+    for literal in [true, false] {
+        let result = fx.assert_parity(
+            SYM_SEARCH,
+            "discord_search",
+            &json!({"query":"abcdef","literal":literal}),
+        );
+        assert_eq!(result.notes.len(), 2);
+        assert!(result.notes.iter().all(|note| note.contains(&unread_hash)));
+    }
     let prefix = &unread_hash[..12];
 
     for (sym, args) in [
@@ -946,6 +958,7 @@ fn discord_guest_compiles_with_default_rust_dep_kit_and_runs() {
         LoadedFaculty::load_verified_bytes(inputs, compiled.artifact_resource, &compiled.bytes)
             .unwrap();
 
+    fx.assert_parity(SYM_SEARCH, "discord_search", &json!({"query":"kit"}));
     let status = fx.call_guest(SYM_AUTH_STATUS, &json!({})).unwrap();
     assert!(status.text.contains("Discord authentication: unset"));
     let said = fx
@@ -956,4 +969,84 @@ fn discord_guest_compiles_with_default_rust_dep_kit_and_runs() {
         .unwrap();
     assert!(said.text.starts_with("queued say request "));
     assert_eq!(fx.hosted_ops.unsettled_speech("3001").unwrap().len(), 1);
+}
+
+#[test]
+fn discord_search_distinguishes_unrestricted_from_no_candidates() {
+    let fx = DiscordFixture::new();
+    let mut seed = discord_model::channel_fragment("1001").unwrap();
+    let channel = seed.root().unwrap();
+    let user = discord_model::user_fragment("7001").unwrap();
+    let author = user.root().unwrap();
+    seed += user;
+    for (id, body, second) in [
+        ("9001", "CAT-dog a+b", 1),
+        ("9002", "cat dog", 2),
+        ("9003", "cat dog", 2),
+    ] {
+        let msg = discord_model::message_anchor_fragment(id).unwrap();
+        let anchor = msg.root().unwrap();
+        seed += msg;
+        let created = Epoch::from_gregorian_utc(2026, 12, 22, 20, 0, second, 0);
+        seed += entity! { _ @
+            metadata::tag: archive::kind_message,
+            discord::message: anchor,
+            discord::channel: channel,
+            archive::author: author,
+            archive::content: body.to_owned(),
+            metadata::created_at: epoch_point(created),
+        };
+    }
+    fx.commit_discord(seed);
+    let search = |args: Value| fx.assert_parity(SYM_SEARCH, "discord_search", &args);
+    for query in ["a+", "a+b"] {
+        let hit = search(json!({"query":query,"literal":true}));
+        assert!(hit.text.contains("9001") && !hit.notes.is_empty());
+    }
+    let uncovered = search(json!({"query":"cat","literal":true}));
+    assert_eq!(uncovered.text, "No matching Discord messages.\n");
+    assert_eq!(uncovered.notes.len(), 1);
+    faculties::discord::index::index(&fx.storage).unwrap();
+    let ranked = search(json!({"query":"cat","limit":0,"channel_id":"1001"}));
+    assert!(ranked.notes.is_empty());
+    // Word tokenization keeps CAT-dog whole. The other two messages tie.
+    assert_eq!(ranked.text.matches("score ").count(), 2);
+    assert!(ranked.text.contains("9002") && ranked.text.contains("9003"));
+    let one = search(json!({"query":"cat-dog","literal":true,"limit":1}));
+    assert!(one.text.contains("9001") && !one.text.contains("9002"));
+    for args in [
+        json!({"query":"cat","limit":1}),
+        json!({"query":"cat","channel_id":"2002"}),
+        json!({"query":"a+b","literal":true}),
+        json!({"query":"abcdef","literal":true}),
+    ] {
+        search(args);
+    }
+
+    // Move just the facts forward. The short query sees the new body,
+    // while the empty postings for a usable term must stay empty.
+    let mut extra = discord_model::message_anchor_fragment("9004").unwrap();
+    let anchor = extra.root().unwrap();
+    extra += entity! { _ @
+        metadata::tag: archive::kind_message,
+        discord::message: anchor,
+        discord::channel: channel,
+        archive::author: author,
+        archive::content: "abcdef",
+        metadata::created_at: epoch_point(Epoch::from_gregorian_utc(2026, 12, 22, 20, 0, 3, 0)),
+    };
+    let hash = fx.raw_commit_discord(extra);
+    let progress = fx
+        .storage
+        .with_authored(|writer, _| {
+            writer.prepare_fact_indexes(fx.discord_source, triblespace::core::budget::Budget::Full)
+        })
+        .unwrap();
+    assert!(progress.is_complete());
+    for (query, expected) in [("ab", true), ("abcdef", false)] {
+        let result = search(json!({"query":query,"literal":true}));
+        assert_eq!(result.text.contains("9004"), expected);
+        assert_eq!(result.notes.len(), 1);
+        assert!(result.notes[0].contains(&hash));
+    }
 }

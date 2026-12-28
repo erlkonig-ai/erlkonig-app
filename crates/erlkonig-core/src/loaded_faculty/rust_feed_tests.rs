@@ -42,10 +42,11 @@ use crate::rust_faculty::{
 const SYM_SHOW: &str = "erlkonig_feed_show";
 const SYM_COVERAGE: &str = "erlkonig_feed_coverage";
 
-const ALL_SYMBOLS: [&str; 2] = [SYM_SHOW, SYM_COVERAGE];
+const SYM_SEARCH: &str = "erlkonig_feed_search";
+const ALL_SYMBOLS: [&str; 3] = [SYM_SHOW, SYM_COVERAGE, SYM_SEARCH];
 
 /// Build the `erlkonig-feed-guest` cdylib once per test binary.
-static FEED_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+pub(super) static FEED_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
     let target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
         .map_or_else(|| guests.join("target"), PathBuf::from);
@@ -403,6 +404,22 @@ fn feed_guest_show_and_coverage_match_hosted_byte_for_byte() {
 
     fx.commit_feed(frag);
 
+    let search = |args: Value| {
+        let guest = fx.call_guest(SYM_SEARCH, &args).unwrap();
+        assert_eq!(guest, fx.call_hosted("feed_search", &args).unwrap());
+        guest.text
+    };
+    let absent = search(json!({"query":"title"}));
+    assert!(absent.contains("the Feed search index") && absent.contains("no lexical cover"));
+    feed::Feed::new(fx.storage.clone()).index().unwrap();
+    let ranked = search(json!({"query":"title comment body"}));
+    assert_eq!(ranked.lines().count(), 3);
+    assert_eq!(
+        search(json!({"query":"title comment body","top":1})).trim(),
+        ranked.lines().next().unwrap().trim()
+    );
+    assert!(search(json!({"query":"absent"})).contains("no items match"));
+
     // 3. `feed_show` byte-for-byte parity across every item, raw true/false, parent chains & replies.
     for args in [
         json!({"id": "5"}),
@@ -478,7 +495,17 @@ fn feed_guest_partial_cover_and_invalid_arguments() {
         },
     )
     .unwrap();
+    feed::Feed::new(fx.storage.clone()).index().unwrap();
     fx.raw_commit_feed(v2_frag);
+    let args = json!({"query":"story"});
+    let guest = fx.call_guest(SYM_SEARCH, &args).unwrap();
+    assert_eq!(guest, fx.call_hosted("feed_search", &args).unwrap());
+    assert_eq!(guest.text.matches("the Feed search index").count(), 2);
+    assert!(guest.text.contains("Indexed story") && !guest.text.contains("Unindexed story"));
+    assert!(
+        fx.call_guest_roles(SYM_SEARCH, BTreeSet::new(), &args)
+            .is_err()
+    );
 
     // Partial-cover reads stay tolerant over visible items and emit unread-foundation note.
     let show1 = fx.call_guest(SYM_SHOW, &json!({"id": "1"})).unwrap();
@@ -622,5 +649,11 @@ fn feed_guest_compiles_with_default_rust_dep_kit_and_runs() {
     assert_eq!(
         fx.call_guest(SYM_COVERAGE, &json!({})).unwrap(),
         fx.call_hosted("feed_coverage", &json!({})).unwrap()
+    );
+    feed::Feed::new(fx.storage.clone()).index().unwrap();
+    let args = json!({"query":"verified"});
+    assert_eq!(
+        fx.call_guest(SYM_SEARCH, &args).unwrap(),
+        fx.call_hosted("feed_search", &args).unwrap()
     );
 }

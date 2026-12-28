@@ -1,7 +1,5 @@
-//! Pure-pile read-only Feed faculty tools (`feed_show`, `feed_coverage`) as a
+//! Pure-pile read-only Feed faculty tools (`feed_search`, `feed_show`, `feed_coverage`) as a
 //! native Rust guest.
-//!
-//! Leaves `feed_search` (attached BM25 lexical cover query) on built-in Rust.
 //!
 //! Preserves exact open-world TribleSpace patterns, numbered vs external-ID
 //! anchor lookup, parent-chain traversal, multi-version & sighting ordering,
@@ -9,7 +7,7 @@
 //! coverage interval merging / gap calculation / updates.json outside-range
 //! accounting, and tolerant partial-cover reads of hosted `faculties::feed`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anybytes::{Bytes, View};
@@ -60,6 +58,7 @@ const UNIX_DAYS_1900_01_01: i128 = -25_567;
 erlkonig_guest::export_faculty! {
     "erlkonig_feed_show" => show,
     "erlkonig_feed_coverage" => coverage,
+    "erlkonig_feed_search" => search,
 }
 
 #[derive(Clone, Copy)]
@@ -592,6 +591,66 @@ fn coverage(host: &Host) -> Result<String, String> {
     }
     for (a, b) in holes.iter().take(max_gaps) {
         writeln!(out, "  unanswered {a}..={b}").unwrap();
+    }
+    Ok(out)
+}
+
+fn search(host: &Host) -> Result<String, String> {
+    use erlkonig_guest::TextSearchMode;
+    host.only_arguments(&["query", "top"])?;
+    let query = host.string("query")?.ok_or("missing query")?;
+    if query.trim().is_empty() {
+        return Err("feed search query is empty".into());
+    }
+    let top = usize::try_from(host.integer("top")?.unwrap_or(20))
+        .map_err(|_| "top must be non-negative")?
+        .max(1);
+    let mut out = String::new();
+    let mut texts = BTreeMap::<TextHandle, f32>::new();
+    for (attr, weight) in [(feed::title.id(), 1.0), (archive::content.id(), 0.5)] {
+        let mut result = host.text_search(FEED_SCOPE_ID, attr, TextSearchMode::Word, &query)?;
+        // Feed prints the shared fact warning once, then one per lagging index.
+        if attr != feed::title.id() {
+            result.fact_residual.clear();
+        }
+        for note in result.notes("Feed") {
+            writeln!(out, "note: {note}").unwrap();
+        }
+        for (handle, score) in result.hits {
+            *texts.entry(Inline::new(handle)).or_default() += score * weight;
+        }
+    }
+    if texts.is_empty() {
+        writeln!(
+            out,
+            "note: no lexical cover answered: if the collection holds items, run `feed index`"
+        )
+        .unwrap();
+    }
+    let facts = host.facts(FEED_SCOPE_ID);
+    let mut scores = BTreeMap::<Id, f32>::new();
+    for (text, score) in texts {
+        // Count a version once even if its title and body are identical.
+        let mut versions: BTreeSet<_> = find!(v: Id, pattern!(&facts, [{ ?v @
+            metadata::tag: KIND_VERSION, feed::title: text,
+        }]))
+        .collect();
+        versions.extend(find!(v: Id, pattern!(&facts, [{ ?v @
+            metadata::tag: KIND_VERSION, archive::content: text,
+        }])));
+        for version in versions {
+            for id in find!(id: Id, pattern!(&facts, [{ version @ feed::item: ?id }])) {
+                *scores.entry(id).or_default() += score;
+            }
+        }
+    }
+    let mut ranked: Vec<_> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    if ranked.is_empty() {
+        writeln!(out, "no items match {query:?}").unwrap();
+    }
+    for (id, score) in ranked.into_iter().take(top) {
+        writeln!(out, "{score:7.3}  {}", summary(&facts, &host.texts(), id)?).unwrap();
     }
     Ok(out)
 }

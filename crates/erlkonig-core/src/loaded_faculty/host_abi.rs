@@ -75,6 +75,7 @@ pub const OP_ARG_LEN_PATH: u32 = 25;
 pub const OP_EMIT_BEFORE_COMMIT: u32 = 26;
 pub const OP_ATTR_VALUE_ENTITIES_FROM: u32 = 27;
 pub const OP_NODE_AUTHOR_KEY: u32 = 28;
+pub const OP_TEXT_SEARCH: u32 = 29;
 
 fn encode_node_author(author: faculties::storage::Author) -> [u8; 33] {
     let mut out = [0u8; 33];
@@ -94,7 +95,7 @@ fn encode_node_author(author: faculties::storage::Author) -> [u8; 33] {
 type StoreSnap = <FacultyStore as SnapshotSource>::Snapshot;
 
 struct FrozenRoleView {
-    collection_handle: [u8; 32],
+    source: Collection<blobencodings::SimpleArchive>,
     facts: FactArchive,
     unread: Support<blobencodings::SimpleArchive>,
     lww_registers: BTreeMap<(Id, Id), FrozenRegister>,
@@ -127,6 +128,78 @@ impl FrozenRoleView {
 struct FrozenHostInvocation {
     snapshot: StoreSnap,
     roles: BTreeMap<Id, FrozenRoleView>,
+}
+
+impl FrozenHostInvocation {
+    // Request: admitted role, attribute, tokenizer byte, remaining UTF-8 query.
+    // Response: present, unrestricted, two u64-counted lists of 32-byte
+    // residuals (facts then index), then (handle, f32) pairs to EOF. LE.
+    // A hit is not a blob grant. Guests still join against projected facts.
+    fn text_search(&self, role: Id, req: &[u8]) -> Result<Vec<u8>> {
+        use triblespace::core::collection::descriptor::attachment_handle_to_read;
+        use triblespace::prelude::{blobencodings::UTF8String, inlineencodings::Handle};
+        use triblespace_search::portable_bm25::{PortableBM25Blob, PortableBM25View};
+        use triblespace_search::text_bm25::{Bm25Tokenizer, TextAttributeToBm25};
+        use triblespace_search::tokens::{NgramHash, WordHash, hash_tokens, ngram_tokens};
+
+        let view = self
+            .roles
+            .get(&role)
+            .ok_or_else(|| anyhow!("role {role:x} not admitted"))?;
+        let attribute = read_id16(req, 16).map_err(anyhow::Error::msg)?;
+        let tokenizer = match req.get(32) {
+            Some(0) => Bm25Tokenizer::Word,
+            Some(1) => Bm25Tokenizer::Trigram,
+            _ => return Err(anyhow!("invalid text search tokenizer")),
+        };
+        let query = std::str::from_utf8(&req[33..])?;
+        let handle = attachment_handle_to_read(
+            view.source.handle(),
+            &TextAttributeToBm25 {
+                attribute,
+                tokenizer,
+            },
+        );
+        let mut out = vec![0, 0];
+        let append = |out: &mut Vec<u8>, support: &Support<blobencodings::SimpleArchive>| {
+            out.extend_from_slice(&(support.len() as u64).to_le_bytes());
+            for member in support.members() {
+                out.extend_from_slice(&member.raw);
+            }
+        };
+        append(&mut out, &view.unread);
+        let grams = (tokenizer == Bm25Tokenizer::Trigram).then(|| ngram_tokens(query, 3));
+        let target = match Collection::<PortableBM25Blob>::open(&self.snapshot, handle) {
+            Ok(target) => target,
+            Err(error) if is_missing_blob(&error) => {
+                append(&mut out, &view.source.admitted(&self.snapshot)?);
+                out[1] = u8::from(grams.is_some_and(|terms| terms.is_empty()));
+                return Ok(out);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let attached = self.snapshot.attached(target)?;
+        out[0] = 1;
+        append(&mut out, attached.residual());
+        if let Some(grams) = grams {
+            let index = attached.view::<PortableBM25View<Handle<UTF8String>, NgramHash>>()?;
+            if let Some(found) = index.query()?.docs_with_all(&grams)? {
+                for doc in found {
+                    out.extend_from_slice(&doc.raw);
+                    out.extend_from_slice(&0f32.to_le_bytes());
+                }
+            } else {
+                out[1] = 1;
+            }
+        } else {
+            let index = attached.view::<PortableBM25View<Handle<UTF8String>, WordHash>>()?;
+            for (doc, score) in index.query()?.query_multi(&hash_tokens(query))? {
+                out.extend_from_slice(&doc.raw);
+                out.extend_from_slice(&score.to_le_bytes());
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation> {
@@ -198,7 +271,7 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
             roles.insert(
                 role,
                 FrozenRoleView {
-                    collection_handle: source.handle().raw,
+                    source,
                     facts,
                     unread,
                     lww_registers,
@@ -470,6 +543,7 @@ pub(super) fn invoke_host_bytes(
         faculties::clock::point_now().context("read TAI clock for HostBytes faculty")?;
 
     let mut projected_blobs: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut search_roles = BTreeSet::new();
     let mut queried_roles: BTreeSet<Id> = BTreeSet::new();
     let mut fallback_lww: BTreeMap<(Id, Id, Id), BTreeSet<[u8; 32]>> = BTreeMap::new();
     let mut staged_blobs = Fragment::empty();
@@ -889,13 +963,20 @@ pub(super) fn invoke_host_bytes(
                 }
                 Ok(out)
             }
+            OP_TEXT_SEARCH => {
+                let role = read_id16(req, 0)?;
+                queried_roles.insert(role);
+                let result = frozen.text_search(role, req).map_err(|e| format!("{e:#}"))?;
+                search_roles.insert(role);
+                Ok(result)
+            }
             OP_ROLE_COLLECTION => {
                 if req.len() != 16 {
                     return Err("OP_ROLE_COLLECTION requires 16-byte role".into());
                 }
                 let role = read_id16(req, 0)?;
                 match frozen.roles.get(&role) {
-                    Some(view) => Ok(view.collection_handle.to_vec()),
+                    Some(view) => Ok(view.source.handle().raw.to_vec()),
                     None => Ok(Vec::new()),
                 }
             }
@@ -1199,7 +1280,10 @@ pub(super) fn invoke_host_bytes(
         .context("HostBytes faculty returned non-UTF-8 output")?;
 
     // Surface unread-foundation lag notes strictly for roles queried or written by this call.
+    // Search readers receive both residuals explicitly and render them
+    // together in their own output format. Errors and writes keep host notes.
     let mut observed_roles = queried_roles;
+    observed_roles.retain(|role| !search_roles.contains(role));
     for (role, _) in &staged_writes {
         observed_roles.insert(*role);
     }
@@ -1286,6 +1370,63 @@ mod tests {
     use triblespace::core::repo::StorageFlush;
 
     use super::*;
+
+    #[test]
+    fn text_search_is_scoped_and_never_maintains_the_snapshot() -> Result<()> {
+        use triblespace::core::collection::descriptor::attachment_handle_to_read;
+        use triblespace::core::repo::BlobStoreMeta;
+        use triblespace_search::text_bm25::{Bm25Tokenizer, TextAttributeToBm25};
+
+        let dir = tempfile::tempdir()?;
+        let layout = crate::paths::Layout::new(dir.path().join("data"));
+        std::fs::create_dir_all(&layout.dir)?;
+        crate::init::prepare(&layout.bootstrap()).map_err(anyhow::Error::msg)?;
+        let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
+        let role = genid().id;
+        let attribute = triblespace::core::metadata::description.id();
+        let mapping = TextAttributeToBm25 {
+            attribute,
+            tokenizer: Bm25Tokenizer::Word,
+        };
+        let (source, foundation) = storage.with_store(|store, signer, _| {
+            let source = store.collection("texts", private_policy(signer.verifying_key()))?;
+            let row = entity! { triblespace::core::metadata::description: "orchid" };
+            let commit = store.commit(source, signer, row)?;
+            Ok((source, commit.data().raw))
+        })?;
+        let host = ScopedWorkspaceHost {
+            workspace_id: genid().id,
+            allowed_roles: BTreeSet::from([role]),
+            allowed_write_roles: BTreeSet::new(),
+            scoped_storage: storage
+                .clone()
+                .with_collections(BTreeMap::from([(role, source.handle())])),
+        };
+        let before = freeze_invocation(&host)?;
+        let mut req = role[..].to_vec();
+        req.extend_from_slice(&attribute[..]);
+        assert!(before.text_search(role, &req).is_err());
+        req.extend_from_slice(b"\0orchid");
+        assert!(before.text_search(genid().id, &req).is_err());
+        let absent = before.text_search(role, &req)?;
+        assert_eq!(&absent[..2], &[0, 0]);
+        assert_eq!(&absent[10..42], &foundation);
+        assert_eq!(&absent[50..], &foundation);
+        let handle = attachment_handle_to_read(source.handle(), &mapping);
+        storage.with_store(|store, signer, runtime| {
+            assert!(store.snapshot()?.metadata(handle)?.is_none());
+            let target = store.attach(source, mapping)?;
+            runtime.block_on(store.ensure_attached(target, signer))?;
+            Ok(())
+        })?;
+        assert_eq!(before.text_search(role, &req)?, absent);
+        let indexed = freeze_invocation(&host)?.text_search(role, &req)?;
+        assert_eq!(&indexed[..2], &[1, 0]);
+        assert_eq!(&indexed[10..42], &foundation);
+        assert_eq!(&indexed[42..50], &0u64.to_le_bytes());
+        assert_eq!(indexed.len(), 50 + 36);
+        Ok(())
+    }
 
     #[test]
     fn freeze_invocation_visibility_is_monotonic_across_zero_partial_and_full_rank9_cover() {

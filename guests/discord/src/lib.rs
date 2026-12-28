@@ -1,10 +1,10 @@
-//! Pure-pile Discord faculty tools (`discord_auth_status`, `discord_read`,
+//! Pure-pile Discord faculty tools (`discord_auth_status`, `discord_search`, `discord_read`,
 //! `discord_say`, `discord_exclusive_status`, `discord_exclusive_end`) as a
 //! native Rust guest.
 //!
 //! Leaves Discord REST/Gateway tools (`discord_pull`, `discord_send`,
 //! `discord_channels_list`), Secrets-opening `discord_auth_set`, wait-loop
-//! `discord_exclusive_request`, BM25/trigram `discord_search`, and WeMM
+//! `discord_exclusive_request`, and WeMM
 //! `discord_similar` on built-in Rust.
 //!
 //! Compiles `faculties/src/schemas/discord.rs`,
@@ -134,6 +134,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_discord_say" => say,
     "erlkonig_discord_exclusive_status" => exclusive_status,
     "erlkonig_discord_exclusive_end" => exclusive_end,
+    "erlkonig_discord_search" => search,
 }
 
 // ---------------------------------------------------------------------------
@@ -1962,4 +1963,75 @@ fn exclusive_end(host: &Host) -> Result<String, String> {
         })
         .collect();
     Ok(render_exclusive_voice(&views, now_ns))
+}
+
+fn search(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["query", "literal", "limit", "channel_id"])?;
+    require_role(host, DISCORD_SCOPE_ID, "discord")?;
+    let facts = host.facts(DISCORD_SCOPE_ID);
+    let texts = host.texts();
+    let allowed = if let Some(raw) = host.string("channel_id")? {
+        validate_snowflake(&raw)?;
+        let handle: TextHandle = raw.to_blob().get_handle();
+        Some(
+            find!(id: Id, pattern!(&facts, [{ ?id @ discord::channel_id: handle }]))
+                .collect::<BTreeSet<_>>(),
+        )
+    } else {
+        None
+    };
+    let versions = select_messages(&facts, None, None)
+        .into_iter()
+        .filter(|v| {
+            v.presence.is_none() && allowed.as_ref().is_none_or(|ids| ids.contains(&v.channel))
+        })
+        .map(|v| (v.content.raw, v));
+    let hits = host.search_versions(
+        DISCORD_SCOPE_ID,
+        archive::content.id(),
+        "Discord",
+        versions,
+        |v| {
+            (
+                std::cmp::Reverse(interval_key(v.created_at)),
+                v.anchor,
+                v.variant_index,
+            )
+        },
+    )?;
+    if hits.is_empty() {
+        return Ok("No matching Discord messages.\n".into());
+    }
+    let channels = channel_labels(&facts, &texts)?;
+    let authors = user_labels(&facts, &texts)?;
+    let mut lines = Vec::new();
+    for (v, score) in hits {
+        let anchor = v.anchor;
+        let ids: BTreeSet<_> =
+            find!(h: TextHandle, pattern!(&facts, [{ anchor @ discord::message_id: ?h }]))
+                .filter_map(|h| try_read_text(&texts, h).ok().flatten())
+                .collect();
+        let message = if ids.is_empty() {
+            format!("{anchor:x}")
+        } else {
+            ids.into_iter().collect::<Vec<_>>().join("/")
+        };
+        let channel = channels
+            .get(&v.channel)
+            .cloned()
+            .unwrap_or_else(|| format!("{:x}", v.channel));
+        let author = authors
+            .get(&v.author)
+            .cloned()
+            .unwrap_or_else(|| format!("{:x}", v.author));
+        let body = read_text(&texts, v.content, "Discord message content")?;
+        let score = score
+            .map(|s| format!(" (score {s:.3})"))
+            .unwrap_or_default();
+        let time = format_interval(v.created_at);
+        lines.push(format!(
+            "[{time}] #{channel} id={message} {author}: {body}{score}"
+        ));
+    }
+    Ok(finish_lines(lines))
 }

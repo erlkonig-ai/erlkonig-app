@@ -75,6 +75,58 @@ const OP_ARG_LEN_PATH: u32 = 25;
 const OP_EMIT_BEFORE_COMMIT: u32 = 26;
 const OP_ATTR_VALUE_ENTITIES_FROM: u32 = 27;
 const OP_NODE_AUTHOR_KEY: u32 = 28;
+const OP_TEXT_SEARCH: u32 = 29;
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum TextSearchMode {
+    Word = 0,
+    Trigram = 1,
+}
+
+/// Stored coverage only. Report both residuals, even on an empty answer.
+/// Trigram hits are candidates with zero score, requiring a substring check.
+pub struct TextSearchOutcome {
+    pub attached_present: bool,
+    /// No usable trigrams: check all eligible bodies, even without an index.
+    pub unrestricted: bool,
+    pub fact_residual: Vec<RawInline>,
+    pub residual_foundations: Vec<RawInline>,
+    pub hits: Vec<(RawInline, f32)>,
+}
+
+impl TextSearchOutcome {
+    pub fn notes(&self, label: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        for (name, missing) in [
+            (label.to_owned(), &self.fact_residual),
+            (
+                format!("the {label} search index"),
+                &self.residual_foundations,
+            ),
+        ] {
+            if missing.is_empty() {
+                continue;
+            }
+            let count = missing.len();
+            let mut note = format!("{count} foundation(s) of {name} could not be loaded, so this answer omits whatever they hold: ");
+            use std::fmt::Write;
+            for (i, handle) in missing.iter().take(8).enumerate() {
+                if i > 0 {
+                    note.push_str(", ");
+                }
+                for byte in handle {
+                    write!(note, "{byte:02x}").unwrap();
+                }
+            }
+            if count > 8 {
+                write!(note, " (+{} more)", count - 8).unwrap();
+            }
+            notes.push(note);
+        }
+        notes
+    }
+}
 
 /// The calling node's public author identity, matching
 /// `faculties::storage::Storage::node_key()?.author()`.
@@ -235,6 +287,107 @@ impl Host {
                 None
             }
         }
+    }
+
+    pub fn text_search(
+        &self,
+        role: Id,
+        attribute: Id,
+        mode: TextSearchMode,
+        query: &str,
+    ) -> Result<TextSearchOutcome, String> {
+        let mut req = role[..].to_vec();
+        req.extend_from_slice(&attribute[..]);
+        req.push(mode as u8);
+        req.extend_from_slice(query.as_bytes());
+        self.ask(OP_TEXT_SEARCH, &req, |r| {
+            let attached_present = r.u8()? != 0;
+            let unrestricted = r.u8()? != 0;
+            let mut residual = || {
+                (0..r.count()?)
+                    .map(|_| r.value())
+                    .collect::<Option<Vec<_>>>()
+            };
+            let fact_residual = residual()?;
+            let residual_foundations = residual()?;
+            let mut hits = Vec::new();
+            while !r.0.is_empty() {
+                hits.push((r.value()?, f32::from_bits(r.u32()?)));
+            }
+            Some(TextSearchOutcome {
+                attached_present,
+                unrestricted,
+                fact_residual,
+                residual_foundations,
+                hits,
+            })
+        })
+        .ok_or_else(|| self.host_error())
+    }
+
+    /// Join the cover to eligible versions. Confirm literal candidates once
+    /// per body before sorting by score and caller-defined tie key.
+    pub fn search_versions<T, K: Ord>(
+        &self,
+        role: Id,
+        attribute: Id,
+        label: &str,
+        versions: impl IntoIterator<Item = (RawInline, T)>,
+        order: impl Fn(&T) -> K,
+    ) -> Result<Vec<(T, Option<f32>)>, String> {
+        let query = self.string("query")?.ok_or("missing query")?;
+        if query.trim().is_empty() {
+            return Err("query must be non-empty".into());
+        }
+        let literal = self.flag("literal")?.unwrap_or(false);
+        let limit = usize::try_from(self.integer("limit")?.unwrap_or(20))
+            .map_err(|_| "limit must be non-negative")?;
+        let mode = if literal {
+            TextSearchMode::Trigram
+        } else {
+            TextSearchMode::Word
+        };
+        let outcome = self.text_search(role, attribute, mode, &query)?;
+        let mut notes = outcome.notes(label);
+        notes.sort();
+        for note in notes {
+            self.note(&note);
+        }
+        let scores: BTreeMap<_, _> = outcome.hits.into_iter().collect();
+        let mut eligible = BTreeMap::<_, Vec<_>>::new();
+        for (handle, version) in versions {
+            if outcome.unrestricted || scores.contains_key(&handle) {
+                eligible.entry(handle).or_default().push(version);
+            }
+        }
+        let needle = query.to_lowercase();
+        let mut hits = Vec::new();
+        for (handle, group) in eligible {
+            let score = if literal {
+                let bytes = self
+                    .texts()
+                    .try_get_raw(handle)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("missing candidate text")?;
+                let body = std::str::from_utf8(bytes.as_ref()).map_err(|e| e.to_string())?;
+                if !body.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                None
+            } else {
+                Some(scores[&handle])
+            };
+            hits.extend(group.into_iter().map(|version| (version, score)));
+        }
+        hits.sort_by(|(a, x), (b, y)| {
+            y.unwrap_or_default()
+                .total_cmp(&x.unwrap_or_default())
+                .then_with(|| order(a).cmp(&order(b)))
+        });
+        if limit > 0 {
+            hits.truncate(limit);
+        }
+        Ok(hits)
     }
 
     /// The facts of the collection filling `role`.

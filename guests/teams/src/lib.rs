@@ -1,11 +1,11 @@
-//! Pure-pile Microsoft Teams faculty tools (`teams_read`, `teams_attachments_list`,
+//! Pure-pile Microsoft Teams faculty tools (`teams_search`, `teams_read`, `teams_attachments_list`,
 //! `teams_context_show`, `teams_context_set`, `teams_auth_status`) as a native
 //! Rust guest.
 //!
 //! Leaves Graph HTTP tools (`teams_pull`, `teams_send`,
 //! `teams_users_list`, `teams_presence_*`, `teams_chat_*`), Secrets-checking
-//! `teams_auth_set`, binary-resource `teams_attachment_get`, BM25/trigram
-//! `teams_search`, and WeMM `teams_similar` on built-in Rust.
+//! `teams_auth_set`, binary-resource `teams_attachment_get`
+//! and WeMM `teams_similar` on built-in Rust.
 //!
 //! Compiles `faculties/src/schemas/teams.rs` directly via `#[path]` (zero new
 //! `RustDepKit` crates) and requires only the `TEAMS` collection role (never
@@ -116,6 +116,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_teams_context_show" => context_show,
     "erlkonig_teams_context_set" => context_set,
     "erlkonig_teams_auth_status" => auth_status,
+    "erlkonig_teams_search" => search,
 }
 
 // ---------------------------------------------------------------------------
@@ -851,12 +852,11 @@ fn read_message_observation<P: TriblePattern>(
     })
 }
 
-fn current_messages<P: TriblePattern>(
+fn message_chat_pairs<P: TriblePattern>(
     catalog: &P,
     source_id: Id,
-) -> Result<Vec<ReadMessage>, String> {
-    let mut message_chats = BTreeMap::<Id, Id>::new();
-    for (message, chat) in find!(
+) -> impl Iterator<Item = (Id, Id)> + '_ {
+    find!(
         (message: Id, chat: Id),
         pattern!(catalog, [
             {
@@ -871,7 +871,15 @@ fn current_messages<P: TriblePattern>(
                 teams::source: source_id,
             }
         ])
-    ) {
+    )
+}
+
+fn current_messages<P: TriblePattern>(
+    catalog: &P,
+    source_id: Id,
+) -> Result<Vec<ReadMessage>, String> {
+    let mut message_chats = BTreeMap::<Id, Id>::new();
+    for (message, chat) in message_chat_pairs(catalog, source_id) {
         message_chats
             .entry(message)
             .and_modify(|v| *v = (*v).min(chat))
@@ -1643,6 +1651,124 @@ fn read_messages(host: &Host) -> Result<String, String> {
             };
             let _ = writeln!(out, "[{created}]{conflict} ({chat}) {author}: {body}");
         }
+    }
+    Ok(out)
+}
+
+fn search(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["query", "literal", "limit", "tenant"])?;
+    require_role(host, TEAMS_SCOPE_ID, "teams")?;
+    let facts = host.facts(TEAMS_SCOPE_ID);
+    let texts = host.texts();
+    let sources = match host.string("tenant")? {
+        Some(tenant) => BTreeSet::from([source_id_for_tenant(&tenant)?]),
+        None => source_ids(&facts),
+    };
+    struct Entry {
+        message: Id,
+        chat: String,
+        author: String,
+        created: Option<Inline<NsTAIInterval>>,
+        content: TextHandle,
+        observation: Id,
+    }
+    let mut entries = Vec::new();
+    for source in sources {
+        let mut chats = BTreeMap::new();
+        for (chat, handle) in find!(
+            (chat: Id, h: TextHandle),
+            pattern!(&facts, [{ ?chat @ metadata::tag: teams::kind_chat,
+                teams::source: source, teams::chat_id: ?h }])
+        ) {
+            chats.entry(chat).or_insert_with(|| {
+                read_utf8string(&texts, handle, "Teams chat id").unwrap_or_default()
+            });
+        }
+        let mut messages = BTreeMap::new();
+        for (message, chat) in message_chat_pairs(&facts, source) {
+            messages.entry(message).or_insert(chat);
+        }
+        for (message, versions) in current_message_states(&facts, source) {
+            let Some(chat) = messages.get(&message) else {
+                continue;
+            };
+            let mut seen = BTreeSet::new();
+            for version in versions {
+                let MessageVersion::Present(observation) = version else {
+                    continue;
+                };
+                let Some(content) = find!(h: TextHandle,
+                    pattern!(&facts, [{ observation @ archive::content: ?h }]))
+                .min() else {
+                    continue;
+                };
+                let created = find!(t: Inline<NsTAIInterval>,
+                    pattern!(&facts, [{ observation @ metadata::created_at: ?t }]))
+                .min_by_key(|t| (interval_key(*t), *t))
+                .or_else(|| {
+                    find!(t: Inline<NsTAIInterval>,
+                        pattern!(&facts, [{ observation @ teams::modified_at: ?t }]))
+                    .min_by_key(|t| (interval_key(*t), *t))
+                });
+                let names: BTreeSet<_> = find!(h: TextHandle,
+                    pattern!(&facts, [{ observation @ teams::author_name: ?h }]))
+                .filter_map(|h| read_utf8string(&texts, h, "Teams author display name").ok())
+                .collect();
+                let author = if names.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    names.into_iter().collect::<Vec<_>>().join(" / ")
+                };
+                if seen.insert((content, author.clone(), created)) {
+                    entries.push((
+                        content.raw,
+                        Entry {
+                            message,
+                            observation,
+                            content,
+                            created,
+                            author,
+                            chat: chats
+                                .get(chat)
+                                .cloned()
+                                .unwrap_or_else(|| format!("{chat:x}")),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    let hits = host.search_versions(
+        TEAMS_SCOPE_ID,
+        archive::content.id(),
+        "Teams",
+        entries,
+        |v| {
+            (
+                std::cmp::Reverse(v.created.map_or(0, interval_key)),
+                v.message,
+            )
+        },
+    )?;
+    let mut out = String::new();
+    for (entry, score) in hits {
+        let mut body = read_utf8string(&texts, entry.content, "Teams message content")?;
+        let id = entry.observation;
+        let raw = find!(h: TextHandle, pattern!(&facts, [{ id @ teams::message_raw: ?h }])).min();
+        if let Some(bytes) = raw.and_then(|h| texts.try_get_raw(h.raw).ok().flatten()) {
+            body = with_forwards(body, bytes);
+        }
+        let time = entry
+            .created
+            .map(format_interval)
+            .unwrap_or_else(|| "time unknown".into());
+        let score = score.map(|s| format!("{s:.3}  ")).unwrap_or_default();
+        writeln!(
+            out,
+            "{score}[{time}] ({}) {}: {body}",
+            entry.chat, entry.author
+        )
+        .unwrap();
     }
     Ok(out)
 }
