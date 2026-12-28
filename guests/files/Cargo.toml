@@ -27,8 +27,8 @@ source_path = "guests/files/src/lib.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "files_list"
-description = "List imported files, optionally filtered by tags and MIME prefix."
-input_schema = "{\"type\":\"object\",\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"mime\":{\"type\":\"string\"}},\"additionalProperties\":false}"
+description = "List imported files, optionally filtered by tags and MIME prefix. Defaults to 100 matching rows; pass limit=0 for all."
+input_schema = "{\"type\":\"object\",\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"default\":[]},\"mime\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":100,\"description\":\"Maximum rows to return; 0 means unlimited.\"}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_files_list"
 required_roles = ["files"]
 
