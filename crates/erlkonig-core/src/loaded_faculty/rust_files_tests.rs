@@ -54,7 +54,7 @@ const ALL_SYMBOLS: [&str; 8] = [
     SYM_DIFF,
 ];
 
-static FILES_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+pub(super) static FILES_IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let guests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
     let target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
         .map_or_else(|| guests.join("target"), PathBuf::from);
@@ -300,6 +300,37 @@ impl FilesFixture {
         assert_eq!(g, h, "byte-for-byte mismatch for {tool}({args})");
         g
     }
+}
+
+#[test]
+fn files_list_limits_before_sorting_like_native() {
+    let fx = FilesFixture::new();
+    let mut frag = Fragment::empty();
+    for i in 0..101 {
+        let content: Inline<Handle<RawBytes>> = frag.put(vec![i]);
+        let name: Inline<Handle<UTF8String>> = frag.put(format!("{i:03}.txt"));
+        frag += entity! {
+            metadata::tag: &KIND_FILE,
+            file_attrs::content: content,
+            file_attrs::name: name,
+        };
+    }
+    fx.commit_files(frag);
+    for (args, count) in [
+        (json!({}), 100),
+        (json!({"limit": 2}), 2),
+        (json!({"limit": 0}), 101),
+    ] {
+        let result = fx.assert_parity(SYM_LIST, "files_list", false, &args);
+        assert_eq!(
+            result.text.lines().filter(|l| l.contains(".txt")).count(),
+            count
+        );
+        assert_eq!(result.text.contains("more exist"), count < 101);
+    }
+    assert!(fx
+        .call_guest(SYM_LIST, false, &json!({"limit": -1}))
+        .is_err());
 }
 
 #[test]

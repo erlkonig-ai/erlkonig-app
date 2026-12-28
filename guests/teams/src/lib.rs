@@ -1,9 +1,8 @@
-//! Pure-pile Microsoft Teams faculty tools (`teams_attachments_list`,
+//! Pure-pile Microsoft Teams faculty tools (`teams_read`, `teams_attachments_list`,
 //! `teams_context_show`, `teams_context_set`, `teams_auth_status`) as a native
 //! Rust guest.
 //!
-//! Leaves `teams_read` (Graph raw-JSON forwarded-message HTML extraction via
-//! `serde_json` + `html2text`), Graph HTTP tools (`teams_pull`, `teams_send`,
+//! Leaves Graph HTTP tools (`teams_pull`, `teams_send`,
 //! `teams_users_list`, `teams_presence_*`, `teams_chat_*`), Secrets-checking
 //! `teams_auth_set`, binary-resource `teams_attachment_get`, BM25/trigram
 //! `teams_search`, and WeMM `teams_similar` on built-in Rust.
@@ -19,18 +18,19 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use anybytes::View;
+use anybytes::{Bytes, View};
 use erlkonig_guest::{Host, HostTexts};
 use triblespace::core::blob::IntoBlob;
 use triblespace::core::id::Id;
+use triblespace::core::import::scanner;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
 use triblespace::core::repo::BlobStoreGet;
-use triblespace::macros::{entity, find, id_hex, pattern};
+use triblespace::macros::{entity, find, pattern};
 use triblespace::prelude::{
     blobencodings::UTF8String,
     inlineencodings::{Handle, NsTAIInterval, U256BE},
-    Fragment, Inline, TryFromInline,
+    Fragment, Inline,
 };
 
 #[allow(dead_code, unused_imports)]
@@ -41,6 +41,7 @@ mod archive_schema {
     use triblespace::macros::id_hex;
     use triblespace::prelude::*;
     attributes! {
+        "838CC157FFDD37C6AC7CC5A472E43ADB" unsafe as pub author: inlineencodings::GenId;
         "ACF09FF3D62B73983A222313FF0C52D2" unsafe as pub content: inlineencodings::Handle<blobencodings::UTF8String>;
         "8334E282F24A4C7779C8899191B29E00" unsafe as pub attachment: inlineencodings::GenId;
         "C9132D7400892F65B637BCBE92E230FB" unsafe as pub attachment_source_id: inlineencodings::Handle<blobencodings::UTF8String>;
@@ -110,6 +111,7 @@ const LEAP_SECONDS: &[(i32, u8, u8, i128)] = &[
 ];
 
 erlkonig_guest::export_faculty! {
+    "erlkonig_teams_read" => read_messages,
     "erlkonig_teams_attachments_list" => attachments_list,
     "erlkonig_teams_context_show" => context_show,
     "erlkonig_teams_context_set" => context_set,
@@ -769,6 +771,7 @@ fn current_message_states<P: TriblePattern>(
 
 #[derive(Clone, Eq, PartialEq)]
 struct ReadVersion {
+    author: Option<Id>,
     author_names: BTreeSet<TextHandle>,
     deleted: bool,
     created_at: Inline<NsTAIInterval>,
@@ -781,7 +784,7 @@ struct ReadVersion {
 struct ReadMessage {
     message_id: Id,
     chat_id: Id,
-    versions: Vec<Option<ReadVersion>>,
+    versions: Vec<Option<(ReadVersion, Id)>>,
 }
 
 impl ReadMessage {
@@ -789,6 +792,7 @@ impl ReadMessage {
         self.versions
             .iter()
             .flatten()
+            .map(|(version, _)| version)
             .filter(|version| !version.deleted)
     }
 }
@@ -830,7 +834,13 @@ fn read_message_observation<P: TriblePattern>(
         pattern!(catalog, [{ observation_id @ archive::attachment: ?attachment }])
     )
     .collect();
+    let author = find!(
+        value: Id,
+        pattern!(catalog, [{ observation_id @ archive::author: ?value }])
+    )
+    .min();
     Ok(ReadVersion {
+        author,
         author_names,
         deleted,
         created_at,
@@ -845,7 +855,8 @@ fn current_messages<P: TriblePattern>(
     catalog: &P,
     source_id: Id,
 ) -> Result<Vec<ReadMessage>, String> {
-    let message_chats: BTreeMap<Id, Id> = find!(
+    let mut message_chats = BTreeMap::<Id, Id>::new();
+    for (message, chat) in find!(
         (message: Id, chat: Id),
         pattern!(catalog, [
             {
@@ -860,26 +871,33 @@ fn current_messages<P: TriblePattern>(
                 teams::source: source_id,
             }
         ])
-    )
-    .collect();
+    ) {
+        message_chats
+            .entry(message)
+            .and_modify(|v| *v = (*v).min(chat))
+            .or_insert(chat);
+    }
     let mut result = Vec::new();
     for (message, versions) in current_message_states(catalog, source_id) {
         let chat = message_chats.get(&message).copied().ok_or_else(|| {
             format!("Teams causal state names message {message:x} outside source {source_id:x}")
         })?;
-        let mut distinct = Vec::new();
+        let mut distinct: Vec<Option<(ReadVersion, Id)>> = Vec::new();
         for version in versions {
-            let version = match version {
-                MessageVersion::Present(observation) => {
-                    read_message_observation(catalog, observation, false).map(Some)
+            // Keep the first observation for raw forward extraction. Raw JSON
+            // and observation identity do not distinguish visible versions.
+            let record = match version {
+                MessageVersion::Present(id) | MessageVersion::Deleted(id) => {
+                    let deleted = matches!(version, MessageVersion::Deleted(_));
+                    Some((read_message_observation(catalog, id, deleted)?, id))
                 }
-                MessageVersion::Deleted(observation) => {
-                    read_message_observation(catalog, observation, true).map(Some)
-                }
-                MessageVersion::Removed => Ok(None),
-            }?;
-            if !distinct.contains(&version) {
-                distinct.push(version);
+                MessageVersion::Removed => None,
+            };
+            if !distinct
+                .iter()
+                .any(|kept| kept.as_ref().map(|(v, _)| v) == record.as_ref().map(|(v, _)| v))
+            {
+                distinct.push(record);
             }
         }
         result.push(ReadMessage {
@@ -1354,6 +1372,276 @@ fn auth_status(host: &Host) -> Result<String, String> {
                         .unwrap_or_else(|| "(unset)".to_owned())
                 );
             }
+        }
+    }
+    Ok(out)
+}
+
+// Use the same Gregorian parser as the host. The kit exposes Epoch as
+// the clock's return type, without re-exporting hifitime. No clock read.
+fn since_key(value: &str) -> Result<i128, String> {
+    fn parse_as<T: std::str::FromStr>(_: fn() -> T, text: &str) -> Option<T> {
+        text.parse().ok()
+    }
+    let invalid = || format!("invalid timestamp: {value}");
+    if !["JD", "MJD", "SEC"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+    {
+        if let Some(epoch) = parse_as(triblespace::core::clock::epoch_now, value) {
+            return Ok(epoch.to_tai_duration().total_nanoseconds());
+        }
+    }
+    // Graph also accepts variable-width components and subsecond fields.
+    graph_time(value).ok_or_else(invalid)
+}
+
+fn graph_time(value: &str) -> Option<i128> {
+    let (date, time) = value.split_once('T')?;
+    let mut parts = date.splitn(3, '-');
+    let year = parts.next()?.parse::<i32>().ok()?;
+    let month = parts.next()?.parse::<u8>().ok()?;
+    let day = parts.next()?.parse::<u8>().ok()?;
+    let days = days_from_civil_unix(year, month, day);
+    if civil_from_unix_days(days) != (year, month, day) {
+        return None;
+    }
+    let time = time.trim();
+    let (time, offset) = if let Some(t) = time.strip_suffix('Z') {
+        (t, 0)
+    } else if let Some(i) = time.rfind(['+', '-']) {
+        let (hours, minutes) = time[i + 1..].split_once(':')?;
+        let sign = if time.as_bytes()[i] == b'-' { -1 } else { 1 };
+        let seconds = i128::from(hours.parse::<i32>().ok()?) * 3600
+            + i128::from(minutes.parse::<i32>().ok()?) * 60;
+        (&time[..i], sign * seconds)
+    } else {
+        (time, 0)
+    };
+    let (hms, fraction) = time.trim().split_once('.').unwrap_or((time.trim(), ""));
+    let mut parts = hms.splitn(3, ':');
+    let hour = parts.next()?.parse::<u8>().ok()?;
+    let minute = parts.next()?.parse::<u8>().ok()?;
+    let second = parts.next()?.parse::<u8>().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let nanos = fraction
+        .bytes()
+        .take(9)
+        .take_while(u8::is_ascii_digit)
+        .enumerate()
+        .map(|(i, b)| i128::from(b - b'0') * 10i128.pow(8 - i as u32))
+        .sum::<i128>();
+    let utc = (days - UNIX_DAYS_1900_01_01) * SECS_PER_DAY
+        + i128::from(hour) * 3600
+        + i128::from(minute) * 60
+        + i128::from(second);
+    let leap = LEAP_SECONDS
+        .iter()
+        .rev()
+        .find(|&&(y, m, d, _)| days_since_1900(y, m, d) * SECS_PER_DAY <= utc)
+        .map_or(0, |row| row.3);
+    Some((utc + leap - offset) * NANOS_PER_SECOND + nanos)
+}
+
+// Reject a malformed document as a whole, including unselected fields.
+// Match the native JSON reader's finite numbers and nesting limit.
+fn json_document(mut bytes: Bytes) -> Option<Bytes> {
+    fn check(cursor: &mut Bytes, depth: usize) -> Result<(), scanner::ScanError> {
+        match cursor.as_ref().first() {
+            Some(b'{' | b'[') if depth >= 127 => {
+                Err(scanner::ScanError::Syntax("nesting limit".into()))
+            }
+            Some(b'{') => scanner::object(cursor, (), |(), _, b| check(b, depth + 1)),
+            Some(b'[') => scanner::array(cursor, (), |(), b| check(b, depth + 1)),
+            Some(b'-' | b'0'..=b'9') => scanner::parse_f64(cursor).map(|_| ()),
+            _ => scanner::skip_value(cursor),
+        }
+    }
+    std::str::from_utf8(bytes.as_ref()).ok()?;
+    scanner::skip_ws(&mut bytes);
+    let mut cursor = bytes.clone();
+    check(&mut cursor, 0).ok()?;
+    scanner::skip_ws(&mut cursor);
+    cursor.is_empty().then_some(bytes)
+}
+
+fn field(mut object: Bytes, name: &str) -> Option<Bytes> {
+    scanner::object(&mut object, None, |old, key, cursor| {
+        if key.as_ref() == name.as_bytes() {
+            scanner::take_value(cursor).map(Some)
+        } else {
+            scanner::skip_value(cursor)?;
+            Ok(old)
+        }
+    })
+    .ok()
+    .flatten()
+}
+
+fn string(mut value: Bytes) -> Option<String> {
+    let bytes = scanner::parse_string(&mut value).ok()?;
+    let text = std::str::from_utf8(bytes.as_ref()).ok()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn forward(attachment: Bytes) -> Option<(Option<String>, String, String)> {
+    if !string(field(attachment.clone(), "contentType")?)?
+        .eq_ignore_ascii_case("forwardedMessageReference")
+    {
+        return None;
+    }
+    let id = field(attachment.clone(), "id").and_then(string);
+    let raw = string(field(attachment, "content")?)?;
+    let parsed = json_document(Bytes::from(raw.as_bytes().to_vec()));
+    let content = parsed
+        .clone()
+        .and_then(|v| field(v, "originalMessageContent"))
+        .and_then(string);
+    let (sender, text) = match (parsed, content) {
+        (Some(obj), Some(text)) => {
+            let sender = field(obj.clone(), "originalSender")
+                .or_else(|| field(obj, "originalMessageSender"))
+                .and_then(|s| {
+                    let display = field(s.clone(), "user")
+                        .and_then(|u| field(u, "displayName"))
+                        .or_else(|| field(s.clone(), "displayName"));
+                    string(display.unwrap_or(s))
+                });
+            (sender, text)
+        }
+        _ => (None, raw),
+    };
+    let label = match sender {
+        Some(sender) => format!("[forwarded from {sender}: {text}]"),
+        None => format!("[forwarded: {text}]"),
+    };
+    Some((id, text, label))
+}
+
+fn with_forwards(mut body: String, raw: Bytes) -> String {
+    let Some(mut array) = json_document(raw).and_then(|doc| field(doc, "attachments")) else {
+        return body;
+    };
+    let _ = scanner::array(&mut array, (), |(), cursor| {
+        if let Some((id, text, label)) = forward(scanner::take_value(cursor)?) {
+            if let Some(id) = id {
+                for suffix in ["></attachment>", "/>", " />"] {
+                    let placeholder = format!("<attachment id=\"{id}\"{suffix}");
+                    if body.contains(&placeholder) {
+                        body = body.replacen(&placeholder, &label, 1);
+                        return Ok(());
+                    }
+                }
+            }
+            if !body.contains(&text) {
+                if !body.trim().is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&label);
+            }
+        }
+        Ok(())
+    });
+    body
+}
+
+fn read_messages(host: &Host) -> Result<String, String> {
+    host.only_arguments(&["tenant", "chat_id", "since", "limit", "descending"])?;
+    let tenant = host.string("tenant")?;
+    let chat_id = host.string("chat_id")?;
+    let since = host
+        .string("since")?
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(since_key)
+        .transpose()?;
+    let limit = usize::try_from(host.integer("limit")?.unwrap_or(20))
+        .map_err(|_| "limit must be non-negative")?;
+    let descending = host.flag("descending")?.unwrap_or(false);
+    require_role(host, TEAMS_SCOPE_ID, "teams")?;
+    let facts = host.facts(TEAMS_SCOPE_ID);
+    let texts = host.texts();
+    let source = match tenant.as_deref() {
+        Some(t) => source_id_for_tenant(t)?,
+        None => sole(
+            source_ids(&facts),
+            "Teams archive source (select a tenant when more than one exists)",
+        )?,
+    };
+    let mut out = context_banner(&load_context(&texts, &facts, source)?);
+    let chats = load_chat_map(&texts, &facts, source)?;
+    let filter = filter_external_ids(chat_id.as_deref(), &chats, "chat")?;
+    // The limit counts logical messages, never their competing versions.
+    let mut rows = Vec::new();
+    for message in current_messages(&facts, source)? {
+        if filter
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&message.chat_id))
+        {
+            continue;
+        }
+        let Some(sent) = message.live().map(|v| v.created_at_key).min() else {
+            continue;
+        };
+        if since.is_none_or(|start| sent >= start) {
+            rows.push((sent, message));
+        }
+    }
+    rows.sort_by_key(|(sent, message)| (*sent, message.message_id));
+    if limit > 0 && rows.len() > limit {
+        rows = rows.split_off(rows.len() - limit);
+    }
+    if descending {
+        rows.reverse();
+    }
+    for (_, message) in rows {
+        let chat = chats
+            .get(&message.chat_id)
+            .cloned()
+            .unwrap_or_else(|| message.chat_id.to_string());
+        let count = message.versions.len();
+        for (index, version) in message.versions.into_iter().enumerate() {
+            let mut created = "time unknown".to_owned();
+            let mut modified = created.clone();
+            let mut names = BTreeSet::new();
+            let mut body = "(deleted)".to_owned();
+            if let Some((v, id)) = version {
+                created = format_interval(v.created_at);
+                modified = format_interval(v.modified_at);
+                if !v.deleted {
+                    if let Some(content) = v.content {
+                        body = read_utf8string(&texts, content, "Teams message content")?;
+                        let raw = find!(h: TextHandle, pattern!(&facts, [{ id @ teams::message_raw: ?h }])).min();
+                        if let Some(handle) = raw {
+                            if let Some(bytes) =
+                                texts.try_get_raw(handle.raw).map_err(|e| e.to_string())?
+                            {
+                                body = with_forwards(body, bytes);
+                            }
+                        }
+                    }
+                }
+                for name in v.author_names {
+                    names.insert(read_utf8string(&texts, name, "Teams author display name")?);
+                }
+            }
+            if names.is_empty() {
+                names.insert("unknown".to_owned());
+            }
+            let author = names.into_iter().collect::<Vec<_>>().join(" / ");
+            let conflict = if count > 1 {
+                format!(
+                    " [CONFLICTING {}/{count} of message {:x}, modified {modified}]",
+                    index + 1,
+                    message.message_id
+                )
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "[{created}]{conflict} ({chat}) {author}: {body}");
         }
     }
     Ok(out)

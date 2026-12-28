@@ -1,6 +1,6 @@
 [package]
 name = "erlkonig-teams-guest"
-description = "Pure-pile Teams faculty tools (teams_attachments_list, teams_context_show, teams_context_set, teams_auth_status) as a native Rust guest"
+description = "Pure-pile Teams faculty tools (teams_read, teams_attachments_list, teams_context_show, teams_context_set, teams_auth_status) as a native Rust guest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -29,6 +29,13 @@ source_path = "guests/teams/src/lib.rs"
 path = "faculties/src/schemas/teams.rs"
 repo = "faculties"
 source_path = "src/schemas/teams.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "teams_read"
+description = "Read resident, causally current Teams archive messages. Does not call Graph; use teams_pull explicitly for fresh data."
+input_schema = "{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"description\":\"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common.\"},\"chat_id\":{\"type\":\"string\"},\"since\":{\"type\":\"string\",\"description\":\"RFC3339 or Graph timestamp.\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20,\"description\":\"Newest N resident results; 0 means unlimited.\"},\"descending\":{\"type\":\"boolean\",\"default\":false}},\"required\":[],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_teams_read"
+required_roles = ["teams"]
 
 [[package.metadata.erlkonig.tools]]
 name = "teams_attachments_list"
