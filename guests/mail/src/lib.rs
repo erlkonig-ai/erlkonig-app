@@ -1,11 +1,10 @@
 //! Pure-pile Mail faculty tools (`mail_account_list`, `mail_outbox`,
-//! `mail_list`, `mail_read`, `mail_show`, `mail_attachments`) as a native Rust
+//! `mail_list`, `mail_read`, `mail_show`, `mail_attachments`, `mail_search`) as a native Rust
 //! guest.
 //!
 //! Leaves IMAP/SMTP transport (`mail_fetch`, `mail_send`), Secrets-checking
 //! account configuration (`mail_account_set`), multi-collection draft/reply
-//! publication (`mail_draft`, `mail_reply`), BM25/trigram search
-//! (`mail_search`), and WeMM semantic search (`mail_similar`) on built-in Rust.
+//! publication (`mail_draft`, `mail_reply`), and WeMM semantic search (`mail_similar`) on built-in Rust.
 //!
 //! Compiles `faculties/src/schemas/mail.rs` and
 //! `faculties/src/schemas/relations.rs` directly via `#[path]` (zero new
@@ -106,6 +105,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_mail_read" => read_message,
     "erlkonig_mail_show" => show,
     "erlkonig_mail_attachments" => attachments,
+    "erlkonig_mail_search" => search,
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,12 +1028,19 @@ struct ProjectionView {
     attachments: Vec<Id>,
 }
 
-fn projection_view<P: TriblePattern>(
-    texts: &HostTexts<'_>,
+struct ProjectionSummary {
+    source: Id,
+    wire: Id,
+    from_handle: Option<TextHandle>,
+    subject_handle: TextHandle,
+    spam: bool,
+}
+
+fn projection_summary<P: TriblePattern>(
     facts: &P,
     projection_id: Id,
-) -> Result<ProjectionView, String> {
-    if !ids_of_kind(facts, KIND_PARSED_PROJECTION).contains(&projection_id) {
+) -> Result<ProjectionSummary, String> {
+    if !exists!(pattern!(facts, [{ projection_id @ metadata::tag: &KIND_PARSED_PROJECTION }])) {
         return Err(format!("unknown Mail projection {projection_id:x}"));
     }
     let source = required(
@@ -1062,6 +1069,22 @@ fn projection_view<P: TriblePattern>(
         find!(v: bool, pattern!(facts, [{ projection_id @ projection::spam: ?v }])).collect(),
         "projection spam flag",
     )?;
+    Ok(ProjectionSummary {
+        source,
+        wire,
+        from_handle,
+        subject_handle,
+        spam,
+    })
+}
+
+fn projection_view<P: TriblePattern>(
+    texts: &HostTexts<'_>,
+    facts: &P,
+    projection_id: Id,
+) -> Result<ProjectionView, String> {
+    let ProjectionSummary { source, wire, from_handle, subject_handle, spam } =
+        projection_summary(facts, projection_id)?;
     let body_handle = required(
         find!(v: TextHandle, pattern!(facts, [{ projection_id @ projection::body: ?v }])).collect(),
         "projection body",
@@ -1530,6 +1553,91 @@ fn attachments(host: &Host) -> Result<String, String> {
     }
     if lines.is_empty() {
         return Ok("No attachments.\n".to_owned());
+    }
+    Ok(finish_lines(lines))
+}
+
+fn search(host: &Host) -> Result<String, String> {
+    use erlkonig_guest::TextSearchMode;
+    use triblespace::prelude::and;
+    host.only_arguments(&["query", "literal"])?;
+    let query = host.string("query")?.ok_or("missing query")?;
+    validate_text(&query, "query")?;
+    if query.trim().is_empty() {
+        return Err("mail search requires a query".into());
+    }
+    require_role(host, MAIL_SCOPE_ID, "mail")?;
+    let literal = host.flag("literal")?.unwrap_or(false);
+    let mode = if literal {
+        TextSearchMode::Trigram
+    } else {
+        TextSearchMode::Word
+    };
+    let needle = query.to_lowercase();
+    let facts = host.facts(MAIL_SCOPE_ID);
+    let texts = host.texts();
+    let mut notes = BTreeSet::new();
+    let mut scores = BTreeMap::<Id, f32>::new();
+    for (attr, weight) in [(&projection::subject, 1.0), (&projection::body, 0.5)] {
+        let cover = host.text_search(MAIL_SCOPE_ID, attr.id(), mode, &query)?;
+        notes.extend(cover.notes("Mail"));
+        // Only a query without trigrams permits scanning. A lagging index
+        // still filters Mail, and its residual is reported even on zero hits.
+        let candidates: BTreeMap<TextHandle, f32> = if cover.unrestricted {
+            find!(h: TextHandle, pattern!(&facts, [{ _?p @
+                metadata::tag: &KIND_PARSED_PROJECTION, attr: ?h
+            }]))
+            .map(|h| (h, 0.0))
+            .collect()
+        } else {
+            cover
+                .hits
+                .into_iter()
+                .map(|(raw, score)| (Inline::new(raw), score))
+                .collect()
+        };
+        for (handle, score) in candidates {
+            // The index names a candidate. Project its value through
+            // admitted Mail facts before requesting the literal text.
+            let mut holders = find!(
+                (p: Id, h: TextHandle),
+                and!(
+                    pattern!(&facts, [{ ?p @ metadata::tag: &KIND_PARSED_PROJECTION, attr: ?h }]),
+                    h.is(handle),
+                )
+            ).peekable();
+            let Some(&(_, text)) = holders.peek() else {
+                continue;
+            };
+            if literal && !read_text(&texts, text)?.to_lowercase().contains(&needle) {
+                continue;
+            }
+            for (p, _) in holders {
+                *scores.entry(p).or_default() += score * weight;
+            }
+        }
+    }
+    for note in notes {
+        host.note(&note);
+    }
+    // Literal candidates have zero scores, leaving projection ID order.
+    let mut ranked: Vec<_> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut lines = Vec::new();
+    for (id, score) in ranked {
+        let summary = projection_summary(&facts, id)?;
+        let from = summary
+            .from_handle
+            .map(|h| read_text(&texts, h))
+            .transpose()?
+            .unwrap_or_default();
+        let subject = read_text(&texts, summary.subject_handle)?;
+        let prefix = if literal {
+            String::new()
+        } else {
+            format!("{score:.3}  ")
+        };
+        lines.push(format!("{prefix}{:x}  {from}  {subject}", summary.wire));
     }
     Ok(finish_lines(lines))
 }

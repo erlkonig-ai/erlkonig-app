@@ -77,3 +77,10 @@ description = "List the attachments of one wire message: ordinal, original filen
 input_schema = "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}},\"required\":[\"message\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_mail_attachments"
 required_roles = ["mail", "files"]
+
+[[package.metadata.erlkonig.tools]]
+name = "mail_search"
+description = "Search resident projected subjects/bodies; does not fetch or mark read. By default ranks by BM25 word tokens (subject 1.0, body 0.5). literal=true instead returns every message whose subject or body contains the query as a case-insensitive substring (invoice numbers, address fragments, parts of compound words), unranked."
+input_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"literal\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"query\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_mail_search"
+required_roles = ["mail"]

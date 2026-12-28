@@ -1,5 +1,5 @@
 //! Pure-pile Mail faculty tools (`mail_account_list`, `mail_outbox`,
-//! `mail_list`, `mail_read`, `mail_show`, `mail_attachments`) as a native Rust
+//! `mail_list`, `mail_read`, `mail_show`, `mail_attachments`, `mail_search`) as a native Rust
 //! guest (`guests/mail`), verified byte-for-byte against hosted
 //! `faculties::mail::mcp::Mail`.
 
@@ -51,7 +51,10 @@ const SYM_READ: &str = "erlkonig_mail_read";
 const SYM_SHOW: &str = "erlkonig_mail_show";
 const SYM_ATTACHMENTS: &str = "erlkonig_mail_attachments";
 
-const ALL_SYMBOLS: [&str; 6] = [
+const SYM_SEARCH: &str = "erlkonig_mail_search";
+
+const ALL_SYMBOLS: [&str; 7] = [
+    SYM_SEARCH,
     SYM_ACCOUNT_LIST,
     SYM_OUTBOX,
     SYM_LIST,
@@ -1198,6 +1201,9 @@ fn mail_guest_compiles_with_default_rust_dep_kit_and_runs() {
 
     let accounts = fx.call_guest(SYM_ACCOUNT_LIST, &json!({})).unwrap();
     assert!(accounts.text.contains("inbox@example.test"));
+    mail_model::index::index(&fx.storage).unwrap();
+    let result = fx.assert_parity(SYM_SEARCH, "mail_search", &json!({"query":"Quarterly"}));
+    assert!(result.text.contains("Quarterly notes"));
     let listed = fx
         .call_guest(SYM_LIST, &json!({"persona": "Alice"}))
         .unwrap();
@@ -1213,4 +1219,205 @@ fn mail_guest_compiles_with_default_rust_dep_kit_and_runs() {
             .text
             .starts_with(&format!("Read {:x} (", seeded.wire_imap))
     );
+}
+
+fn search_projection(wire: Id, subject: &str, body: &str) -> Fragment {
+    let source = entity! { _ @ observation::wire: wire };
+    let parsed = entity! { _ @
+        metadata::tag: &KIND_PARSED_PROJECTION,
+        projection::source: source.root().unwrap(),
+        projection::subject: subject.to_owned(),
+        projection::body: body.to_owned(),
+        projection::spam: false,
+    };
+    source + parsed
+}
+
+#[test]
+fn mail_search_ranks_projections_and_reports_both_residuals() {
+    let fx = MailFixture::new(true);
+    fx.commit_mail(
+        search_projection(id_from_byte(1), "orchid", "CAT-dog a+b orchid")
+            + search_projection(id_from_byte(2), "other", "cat dog orchid")
+            + search_projection(id_from_byte(3), "other", "cat dog orchid")
+            + search_projection(id_from_byte(4), "orchid", "quiet"),
+    );
+    let search = |query: &str, literal: bool| {
+        fx.assert_parity(
+            SYM_SEARCH,
+            "mail_search",
+            &json!({"query":query,"literal":literal}),
+        )
+    };
+    let short = search("a+b", true);
+    assert_eq!(short.text.lines().count(), 1);
+    assert_eq!(short.notes.len(), 1);
+    assert!(search("cat", true).text.is_empty());
+    mail_model::index::index(&fx.storage).unwrap();
+    let ranked = search("orchid", false);
+    assert!(ranked.notes.is_empty());
+    assert_eq!(ranked.text.lines().count(), 4);
+    assert_eq!(search("cat", false).text.lines().count(), 2);
+    // Both "cat dog" and "CAT-dog" have all the trigrams.
+    let confirmed = search("cat-dog", true);
+    assert_eq!(confirmed.text, short.text);
+    assert!(confirmed.notes.is_empty());
+    assert_eq!(search("a+b", true), confirmed);
+    assert!(search("abcdef", true).text.is_empty());
+    let hash = fx.raw_commit_mail(search_projection(id_from_byte(5), "late", "abcdef"));
+    let missing = search("abcdef", true);
+    assert!(missing.text.is_empty());
+    assert_eq!(missing.notes.len(), 2);
+    assert!(missing.notes.iter().all(|note| note.contains(&hash)));
+    fx.storage
+        .with_authored(|writer, _| {
+            let progress = writer
+                .prepare_fact_indexes(fx.mail_source, triblespace::core::budget::Budget::Full)?;
+            assert!(progress.is_complete());
+            Ok(())
+        })
+        .unwrap();
+    for (query, literal, expected) in [
+        ("ab", true, true),
+        ("abcdef", true, false),
+        ("abcdef", false, false),
+    ] {
+        let result = search(query, literal);
+        assert_eq!(result.text.contains("late"), expected);
+        assert_eq!(result.notes.len(), 1);
+        assert!(result.notes[0].contains(&hash));
+    }
+    let args = json!({"query":"orchid"});
+    assert_eq!(
+        fx.call_guest_scoped(SYM_SEARCH, BTreeSet::from([MAIL]), BTreeSet::new(), &args)
+            .unwrap(),
+        search("orchid", false)
+    );
+    assert!(
+        fx.call_guest_scoped(SYM_SEARCH, BTreeSet::new(), BTreeSet::new(), &args)
+            .is_err()
+    );
+    for bad in [
+        json!({"query":" "}),
+        json!({"query":"a","limit":1}),
+        json!({"query":"a\0b"}),
+    ] {
+        assert!(fx.call_guest(SYM_SEARCH, &bad).is_err());
+        assert!(fx.call_hosted("mail_search", &bad).is_err());
+    }
+}
+
+#[test]
+fn mail_search_needs_no_builtin_on_legacy_or_switched_keys() -> Result<()> {
+    check_guest_dispatch(false)?;
+    check_guest_dispatch(true)
+}
+
+fn check_guest_dispatch(keyed: bool) -> Result<()> {
+    use crate::config::NodeBinding;
+    use crate::node_store::NodeStore;
+    use crate::workspace::Workspace;
+    use crate::workspace_dispatch::WorkspaceDispatch;
+    use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    let dir = tempfile::tempdir()?;
+    let layout = crate::paths::Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir)?;
+    let signer = crate::init::prepare(&layout.bootstrap()).map_err(anyhow::Error::msg)?;
+    let binding = NodeBinding {
+        pile: layout.default_pile(),
+        key: layout.default_key(),
+        signer: signer.verifying_key().to_bytes(),
+    };
+    let storage = Storage::shared_local(binding.pile.clone(), Some(binding.key.clone()));
+    if keyed {
+        std::fs::rename(
+            &binding.key,
+            binding
+                .key
+                .with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&binding.key, SCHEME_ML_DSA_44)?;
+    }
+    let mut node = NodeStore::open_node(&binding.pile, &binding.key)?;
+    let faculty = node.writer.private_collection(&mut node.pile, "faculty")?;
+    let mail = node.writer.private_collection(&mut node.pile, "mail")?;
+    let mut ws = Workspace::new("Mail search");
+    ws.routes = BTreeMap::from([(FACULTY_SCOPE_ID, faculty.handle()), (MAIL, mail.handle())]);
+    let view = node.config()?;
+    let id = node.put_workspace(&view, &ws)?;
+    node.close()?;
+
+    let scoped = storage.clone().with_collections(ws.routes.clone());
+    scoped.with_authored(|writer, _| {
+        writer.commit(mail, search_projection(genid().id, "orchid", "a+b"))?;
+        writer.ensure_downstream(mail)?;
+        Ok(())
+    })?;
+    mail_model::index::index(&scoped)?;
+
+    let dispatch = || {
+        let node = binding.clone();
+        WorkspaceDispatch::with_shared_storage(binding.clone(), storage.clone(), move || {
+            let mut store = NodeStore::open_node(&node.pile, &node.key)?;
+            let view = store.config()?;
+            store.close()?;
+            Ok(view)
+        })
+    };
+    let native = dispatch()?;
+    let loaded = dispatch()?
+        .with_excluded_builtin_tools(["mail_search"])
+        .with_loaded_faculty_runtime(Arc::new(
+            WorkspaceFacultyRuntime::with_host_trusted_collections([faculty.handle()]),
+        ));
+    let name = "mail_search";
+    let args = json!({"workspace": format!("{id:X}"), "query":"orchid"});
+    let call = |dispatch: &WorkspaceDispatch| -> Result<String> {
+        let mut text = String::new();
+        let mut emit = |part| {
+            match part {
+                Part::Text { text: part } => text.push_str(&part),
+                other => panic!("unexpected Mail output part: {other:?}"),
+            }
+            Ok(())
+        };
+        dispatch.call(
+            name,
+            Bytes::from_source(serde_json::to_vec(&args)?),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(text)
+    };
+    let expected = call(&native)?;
+    assert!(expected.contains("orchid"));
+    assert!(
+        call(&loaded)
+            .unwrap_err()
+            .to_string()
+            .contains("not enabled")
+    );
+    let schemas = guest_manifest::builtin_tool_schemas()?;
+    let tool = &schemas[name];
+    let input = CapabilityResource::new([0xE4; 32]);
+    publish_tool_revision(
+        &storage,
+        faculty,
+        name,
+        &tool.description,
+        &tool.input_schema,
+        &[MAIL],
+        SYM_SEARCH,
+        None,
+        Some(&ArtifactPublish {
+            bytes: &MAIL_IMAGE,
+            build_input_digest: &hex::encode(input.as_bytes()),
+            artifact_digest: &hex::encode(artifact_resource(input, &MAIL_IMAGE).as_bytes()),
+            target: crate::HOST_TARGET,
+            toolchain: None,
+        }),
+        &[],
+    )?;
+    assert_eq!(call(&loaded)?, expected);
+    Ok(())
 }
