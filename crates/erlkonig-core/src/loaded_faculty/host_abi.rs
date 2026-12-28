@@ -2,11 +2,11 @@
 //! [`super::FacultyToolHandler`] (`b246c8b1`).
 //!
 //! Lifecycle per invocation:
-//! 1. Acquire `Storage::with_store` ONCE before entering Lean to freeze one
+//! 1. Acquire `Storage::with_store` ONCE before entering the guest to freeze one
 //!    consistent `StoreSnapshot`, per-admitted-role `FactArchive`, and any
 //!    resident attached `LwwQuery` registers (discovered domain-agnostically
 //!    via `derived::attached_to` + `LwwRegisterBlob::bind`). Release the store
-//!    lock BEFORE invoking Lean.
+//!    lock BEFORE invoking the guest.
 //! 2. Invoke `LoadedFaculty::call_host` with opcodes `1..=16`:
 //!    - `1..=6`, `16`: batched `FactArchive` + `LwwQuery` leaf operations
 //!    - `7`: fact-projected `OP_GET_BLOB` (only handles returned by admitted
@@ -16,10 +16,10 @@
 //!      enforcement and immediate 16-byte intrinsic ID return (zero `$alias`)
 //!    - `11..=15`: typed host inputs (`OP_NOW_TAI`, `OP_FRESH_ID`,
 //!      `OP_ROLE_PRESENT`, `OP_ARG_GET`, `OP_EMIT_NOTE`) decoded once at the
-//!      outer MCP wire edge (zero `Lean.Data.Json` inside Lean).
-//! 3. Only if Lean returns `Ok(utf8_bytes)`, publish the staged single-role
+//!      outer MCP wire edge.
+//! 3. Only if the guest returns `Ok(utf8_bytes)`, publish the staged single-role
 //!    `Fragment` atomically via `ScopedWorkspaceHost::commit_role_fragment`
-//!    (which also runs `ensure_downstream` + `flush`). A Lean error drops
+//!    (which also runs `ensure_downstream` + `flush`). A guest error drops
 //!    staging. Upkeep and output can still fail after the commit.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,12 +146,12 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
         let snapshot = writer
             .store()
             .snapshot()
-            .context("freeze snapshot for HostBytes Lean faculty invocation")?;
+            .context("freeze snapshot for HostBytes faculty invocation")?;
 
         let mut roles = BTreeMap::new();
         for (role, source) in opened {
             let (facts, unread) = stored_facts_read(&snapshot, source)
-                .context("read stored Rank9 fact cover for HostBytes Lean faculty")?;
+                .context("read stored Rank9 fact cover for HostBytes faculty")?;
 
             let mut lww_registers = BTreeMap::new();
             if let Ok(parent_facts) = BlobStoreGet::get::<TribleSet, _>(&snapshot, source.handle())
@@ -178,13 +178,13 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
                     }
                     let attached_snap = snapshot
                         .attached(col)
-                        .context("read attached LWW register for HostBytes Lean faculty")?;
+                        .context("read attached LWW register for HostBytes faculty")?;
                     if !attached_snap.residual().is_empty() {
                         continue;
                     }
                     let index = attached_snap
                         .view::<LwwIndex>()
-                        .context("decode attached LWW index for HostBytes Lean faculty")?;
+                        .context("decode attached LWW index for HostBytes faculty")?;
                     lww_registers.insert(
                         (identity_attr, orders_attr),
                         FrozenRegister {
@@ -454,8 +454,8 @@ fn resolve_lww_from_facts(
         .collect())
 }
 
-/// Invoke one ABI v2 (`HostBytes`) Lean tool against a frozen admitted view of
-/// the calling workspace. Zero JSON crosses into Lean.
+/// Invoke one ABI v2 (`HostBytes`) guest tool against a frozen admitted view of
+/// the calling workspace. Zero JSON crosses into the guest.
 pub(super) fn invoke_host_bytes(
     loaded: &LoadedFaculty,
     entry_symbol: &str,
@@ -464,10 +464,10 @@ pub(super) fn invoke_host_bytes(
     out: &mut Out<'_>,
 ) -> Result<()> {
     // 1. Freeze one consistent snapshot + FactArchive + LwwIndex set and release
-    //    `Storage::with_store` BEFORE invoking Lean (Astra 63f39647).
+    //    `Storage::with_store` BEFORE invoking the guest (Astra 63f39647).
     let frozen = freeze_invocation(host)?;
     let now_tai =
-        faculties::clock::point_now().context("read TAI clock for HostBytes Lean faculty")?;
+        faculties::clock::point_now().context("read TAI clock for HostBytes faculty")?;
 
     let mut projected_blobs: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut queried_roles: BTreeSet<Id> = BTreeSet::new();
@@ -1196,7 +1196,7 @@ pub(super) fn invoke_host_bytes(
     };
 
     let rendered = String::from_utf8(output_bytes)
-        .context("HostBytes Lean faculty returned non-UTF-8 output")?;
+        .context("HostBytes faculty returned non-UTF-8 output")?;
 
     // Surface unread-foundation lag notes strictly for roles queried or written by this call.
     let mut observed_roles = queried_roles;

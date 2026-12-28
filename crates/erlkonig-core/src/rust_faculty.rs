@@ -1,7 +1,6 @@
 //! Capability-gated Rust "guest" faculty build step (Goal `b246c8b1`).
 //!
-//! The Rust sibling of the compile half of [`crate::lean_faculty`]: it compiles
-//! a single-crate Rust faculty from content-addressed `UTF8String` source blobs
+//! Compiles a single-crate Rust faculty from content-addressed `UTF8String` source blobs
 //! into a native shared library (`.dylib` on macOS, `.so` on Linux) that the
 //! existing faculty loader can stage and `dlopen`.
 //!
