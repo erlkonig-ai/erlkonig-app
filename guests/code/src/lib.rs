@@ -1,5 +1,5 @@
 //! Pure-pile catalogue, structure, navigation, architecture and history queries.
-//! Git operations on a checkout, indexing, search and sharing remain hosted.
+//! Git operations on a checkout, indexing, candidate resolution and sharing remain hosted.
 //!
 //! Compiles `faculties/src/schemas/code.rs` directly via `#[path]` (zero
 //! mirrored `code::*` pins, zero new `RustDepKit` crates) and preserves exact
@@ -75,6 +75,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_code_references" => code_references,
     "erlkonig_code_arch" => code_arch,
     "erlkonig_code_history" => code_history,
+    "erlkonig_code_search" => code_search,
 }
 
 // ---------------------------------------------------------------------------
@@ -2899,4 +2900,218 @@ fn code_arch(host: &Host) -> Result<String, String> {
     };
     arch::render_arch(&report, &mut out).map_err(|e| e.to_string())?;
     Ok(out.text)
+}
+
+// The two Code indexes score text handles. Only a holder of that exact
+// attribute gets its score, even if the other index contains the same text.
+fn search_scores<P: TriblePattern + ?Sized>(
+    host: &Host,
+    facts: &P,
+    query: &str,
+    tier: &str,
+    notes: &mut Vec<String>,
+) -> Result<BTreeMap<Id, [f32; 2]>, String> {
+    let mut scores = BTreeMap::<Id, [f32; 2]>::new();
+    for (field, (name, attr, weight)) in [
+        ("docs", &attrs::doc, 1.0),
+        ("text", &attrs::source_tokens, 0.5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if tier != "both" && tier != name {
+            continue;
+        }
+        let mut cover = host.text_search(
+            CODE_SCOPE_ID,
+            attr.id(),
+            erlkonig_guest::TextSearchMode::Code,
+            query,
+        )?;
+        // operations::read_notes reports facts once, then only indexes
+        // missing something beyond those facts, in docs/text order.
+        let unread: HashSet<_> = cover.fact_residual.iter().collect();
+        if cover
+            .residual_foundations
+            .iter()
+            .all(|h| unread.contains(h))
+        {
+            cover.residual_foundations.clear();
+        }
+        if field == 1 && tier == "both" {
+            cover.fact_residual.clear();
+        }
+        notes.extend(cover.notes("Code"));
+        // Add in handle order within each field, matching native f32 sums.
+        let hits: BTreeMap<_, _> = cover.hits.into_iter().collect();
+        for (raw, score) in hits {
+            let text = TextHandle::new(raw);
+            for entity in find!(entity: Id, pattern!(facts, [{ ?entity @ attr: text }])) {
+                scores.entry(entity).or_default()[field] += score * weight;
+            }
+        }
+    }
+    notes.dedup();
+    Ok(scores)
+}
+
+fn distinguishing_imports<P: TriblePattern + ?Sized>(
+    facts: &P,
+    texts: &mut Texts<'_>,
+    repo: &str,
+    path: &str,
+) -> Vec<String> {
+    const UBIQUITOUS: &[&str] = &["std", "crate", "super", "self", "core", "alloc"];
+    const DISTINGUISHING: usize = 3;
+    let mut roots = BTreeSet::new();
+    for handle in find!(
+        root: TextHandle,
+        pattern!(facts, [{ _?unit @
+            attrs::repo: text_handle(repo),
+            attrs::path: text_handle(path),
+            attrs::import_root: ?root }])
+    ) {
+        if let Some(text) = texts.try_get(handle) {
+            if !UBIQUITOUS.contains(&text.as_str()) {
+                roots.insert((import_root_frequency(facts, handle), text));
+            }
+        }
+    }
+    roots
+        .into_iter()
+        .take(DISTINGUISHING)
+        .map(|(_, s)| s)
+        .collect()
+}
+
+#[derive(Default)]
+struct SearchGroup {
+    score: f32,
+    members: Vec<Hit>,
+}
+
+fn code_search(host: &Host) -> Result<String, String> {
+    let names = host.checked_argument_names(&["query", "top", "in", "kind", "repo", "at"])?;
+    let query = required_string(host, "query")?;
+    let top = match host.integer("top")? {
+        None if !names.iter().any(|key| key == "top") => 8,
+        Some(n) if n >= 0 => n as usize,
+        _ => return Err("`top` must be a non-negative integer".into()),
+    };
+    let tier = host.string("in")?;
+    let tier = match tier.as_deref() {
+        None if !names.iter().any(|key| key == "in") => "both",
+        Some(name) => name,
+        None => return Err("`in` must be a string".into()),
+    };
+    if !matches!(tier, "docs" | "text" | "both") {
+        return Err("Code search tier must be one of: docs, text, both".into());
+    }
+    let mut filter = revision_filter(host, host.string("at")?.as_deref())?;
+    filter.kind = host.string("kind")?;
+    let facts = host.facts(CODE_SCOPE_ID);
+    let mut notes = Vec::new();
+    let scores = search_scores(host, &facts, &query, tier, &mut notes)?;
+    let mut texts = Texts::new(host.texts());
+    let scans = select_scans(&facts, &mut texts, &filter)?;
+    let provenance = build_provenance(&facts, &mut texts, &scans)?;
+    if scores.is_empty() {
+        // Native render::search returns before printing provenance or its notes.
+        return Ok(
+            "no lexical cover answered this query. If the catalogue holds facts, its BM25 \
+cover is behind them: run `code index`.\n"
+                .into(),
+        );
+    }
+
+    let mut ranked: Vec<_> = scores
+        .into_iter()
+        .map(|(id, [doc, tokens])| (id, doc + tokens))
+        .collect();
+    ranked.sort_by(|(a, x), (b, y)| y.total_cmp(x).then(a.cmp(b)));
+    ranked.truncate(top.saturating_mul(12).max(60));
+
+    let mut groups = BTreeMap::<(String, String), SearchGroup>::new();
+    for (entity, score) in ranked {
+        let mut placed = false;
+        for scan in &scans {
+            for located in placements_of_item(&facts, scan.id, entity) {
+                let hit = build_hit(&facts, &mut texts, scan, located)?;
+                if keeps(&hit, &filter) {
+                    let group = groups
+                        .entry((hit.repo.clone(), hit.path.clone()))
+                        .or_default();
+                    group.score += score;
+                    group.members.push(hit);
+                    placed = true;
+                }
+            }
+        }
+        // Unit prose contributes directly to a file, without a declaration.
+        if !placed {
+            for (repo, path) in unit_location(&facts, entity) {
+                let repo = texts.get(repo)?;
+                let path = texts.get(path)?;
+                if filter.repo.as_deref().is_none_or(|wanted| wanted == repo) {
+                    groups.entry((repo, path)).or_default().score += score;
+                }
+            }
+        }
+    }
+    let mut ordered: Vec<_> = groups.into_iter().collect();
+    ordered.sort_by(|(_, a), (_, b)| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ordered.truncate(top);
+    let mut out = String::new();
+    if ordered.is_empty() {
+        writeln!(out, "{query} — no lexical hits").unwrap();
+    }
+    let mut first = Vec::new();
+    for (rank, ((repo, path), mut group)) in ordered.into_iter().enumerate() {
+        writeln!(out, "{}. {repo}/{path:<50} {:.4}", rank + 1, group.score).unwrap();
+        let roots = distinguishing_imports(&facts, &mut texts, &repo, &path);
+        if !roots.is_empty() {
+            writeln!(out, "   distinguishing imports: {}", roots.join(" · ")).unwrap();
+        }
+        if rank == 0 {
+            first = roots;
+        } else if !first.is_empty() {
+            let shared = roots.iter().filter(|root| first.contains(root)).count();
+            writeln!(
+                out,
+                "   shares {shared}/{} distinguishing imports with #1",
+                first.len()
+            )
+            .unwrap();
+        }
+        group
+            .members
+            .sort_by_key(|hit| (hit.doc.is_none(), hit.line));
+        group
+            .members
+            .dedup_by(|a, b| a.line == b.line && a.name == b.name);
+        group.members.truncate(4);
+        for member in group.members {
+            let kind = member.kind.as_deref().unwrap_or("?");
+            let name = member.name.as_deref().unwrap_or("—");
+            let prose = member
+                .doc
+                .as_deref()
+                .map(|doc| format!("  \"{}\"", first_line(doc, 90)))
+                .unwrap_or_default();
+            writeln!(out, "   {kind:<7} {name:<30} :{:<6}{prose}", member.line).unwrap();
+        }
+    }
+    out.push_str(
+        "\nranking is lexical. It answers \"what do we have that is about this\"; it CANNOT \
+answer \"is this absent\" — use `code find` for that.\n",
+    );
+    for note in notes {
+        host.note(&note);
+    }
+    write_provenance(&provenance, &mut out);
+    Ok(out)
 }

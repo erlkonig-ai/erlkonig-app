@@ -50,6 +50,7 @@ use crate::rust_faculty::{
     DEFAULT_RUST_GUEST_PACKAGE,
 };
 
+const SYM_SEARCH: &str = "erlkonig_code_search";
 const SYM_FIND: &str = "erlkonig_code_find";
 const SYM_USES: &str = "erlkonig_code_uses";
 const SYM_SHOW: &str = "erlkonig_code_show";
@@ -844,6 +845,9 @@ fn code_guest_compiles_via_default_rust_dep_kit_and_runs() {
     assert!(refs.text.contains("more (raise --limit)"));
     check_history(&fx);
     check_arch(&fx);
+    fx.call_hosted("code_index", &json!({})).unwrap();
+    let result = fx.assert_parity("code_search", SYM_SEARCH, &json!({"query":"sharedLatticeStep"}));
+    assert!(result.text.contains("shared_lattice_step"));
 }
 
 #[test]
@@ -1623,4 +1627,313 @@ fn code_arch_checks_canonical_targets_boundaries_and_certificates() {
         assert!(fx.call_hosted("code_arch", &args).is_err());
         assert!(fx.call_guest(SYM_ARCH, &args).is_err());
     }
+}
+
+#[test]
+fn code_search_ranks_files_by_attribute_and_places_only_selected_items() {
+    let fx = CodeFixture::new();
+    populate_corpus(&fx);
+    let source = "pub fn crimsonFalcon() {}";
+    let tokens = extract::extract(source, Language::Rust)
+        .items
+        .remove(0)
+        .tokens;
+    fx.add_scan(
+        "gamma",
+        "44444444",
+        1_700_000_400,
+        "commit",
+        &[],
+        &[
+            ("readme.md", &tokens),
+            ("falcon.rs", source),
+            (
+                "extra.rs",
+                "use std::io; use rare::R; use alpha_crate::B; use third::C; use fourth::D;
+                /// Shared lattice step
+                fn shared_lattice_step() {}",
+            ),
+        ],
+    );
+    let search = |args: Value| fx.assert_parity("code_search", SYM_SEARCH, &args);
+    let stale = "no lexical cover answered this query. If the catalogue holds facts, its BM25 cover is behind them: run `code index`.\n";
+    // Try the guest before native even registers the descriptors.
+    let args = json!({"query":"crimson_falcon"});
+    let absent = fx.call_guest(SYM_SEARCH, &args).unwrap();
+    assert_eq!(absent.text, stale);
+    assert!(absent.notes.is_empty());
+    assert_eq!(absent, search(args.clone()));
+    assert!(
+        fx.call_guest_roles(SYM_SEARCH, BTreeSet::new(), &args)
+            .is_err()
+    );
+    fx.call_hosted("code_index", &json!({})).unwrap();
+
+    let docs = search(json!({"query":"crimson_falcon","in":"docs"}));
+    assert!(docs.text.contains("gamma/readme.md"));
+    assert!(!docs.text.contains("falcon.rs") && !docs.text.contains("crimsonFalcon"));
+    let tokens = search(json!({"query":"crimsonFalcon","in":"text"}));
+    assert!(tokens.text.contains("gamma/falcon.rs") && tokens.text.contains("crimsonFalcon"));
+    assert!(!tokens.text.contains("readme.md"));
+    let both = search(args);
+    assert_eq!(both, search(json!({"query":"crimsonFalcon","in":"both"})));
+    for single in [docs, tokens] {
+        let line = single
+            .text
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("1. ")
+            .unwrap();
+        assert!(both.text.contains(line), "independent score for {line}");
+    }
+    assert!(!both.text.contains("shares "));
+    let shared = search(json!({"query":"sharedLatticeStep"}));
+    assert!(shared.text.contains("distinguishing imports:"));
+    assert!(shared.text.contains("distinguishing imports with #1"));
+    let one = search(json!({"query":"shared_lattice_step","top":1}));
+    assert!(one.text.starts_with("1. ") && !one.text.contains("\n2. "));
+    let old =
+        search(json!({"query":"retiredProbe","repo":"alpha","at":"alpha@11111111","kind":"fn"}));
+    assert!(old.text.contains("retired_probe"), "{}", old.text);
+    let many = search(json!({"query":"commonToken","repo":"alpha","in":"text","kind":"fn"}));
+    assert_eq!(many.text.matches("use_common_").count(), 4);
+    for args in [
+        json!({"query":"crimson","kind":"struct","in":"text"}),
+        json!({"query":"crimson","repo":"alpha"}),
+        json!({"query":"shared","top":0}),
+    ] {
+        assert!(search(args).text.contains("— no lexical hits"));
+    }
+    for query in ["+++", "", "neveroccurs"] {
+        assert_eq!(search(json!({"query":query})).text, stale);
+    }
+    for bad in [
+        json!({"query":"foo","in":"source"}),
+        json!({"query":"foo","top":-1}),
+        json!({"query":"foo","top":null}),
+        json!({"query":"foo","in":null}),
+        json!({"query":"foo","extra":true}),
+        json!({}),
+    ] {
+        let native = fx.call_hosted("code_search", &bad).unwrap_err();
+        let guest = fx.call_guest(SYM_SEARCH, &bad).unwrap_err();
+        if bad["in"] == "source" {
+            let message = "Code search tier must be one of: docs, text, both";
+            assert!(native.to_string().contains(message) && format!("{guest:#}").contains(message));
+        }
+    }
+}
+
+#[test]
+fn code_search_reports_only_additional_index_gaps_in_provenance() {
+    let fx = CodeFixture::new();
+    fx.add_scan(
+        "alpha",
+        "11111111",
+        1_700_000_100,
+        "commit",
+        &[],
+        &[("lib.rs", SHARED_HELPER_SRC)],
+    );
+    fx.call_hosted("code_index", &json!({})).unwrap();
+    let append = |text: &str| {
+        let extracted = extract::extract(text, Language::Markdown);
+        let (fragment, _) = code::unit_fragment(
+            "alpha",
+            text,
+            Language::Markdown,
+            text.as_bytes(),
+            &extracted,
+        );
+        fx.raw_commit_code(fragment);
+    };
+    let search = |query: &str| fx.assert_parity("code_search", SYM_SEARCH, &json!({"query":query}));
+    let refresh_facts = || {
+        fx.storage
+            .with_authored(|writer, _| {
+                assert!(
+                    writer
+                        .prepare_fact_indexes(
+                            fx.code_source,
+                            triblespace::core::budget::Budget::Full
+                        )?
+                        .is_complete()
+                );
+                Ok(())
+            })
+            .unwrap()
+    };
+    append("orchid");
+    let partial = search("shared");
+    assert_eq!(partial.notes.len(), 1);
+    assert!(partial.notes[0].contains("of Code could not"));
+    refresh_facts();
+    let lagging = search("shared");
+    assert!(lagging.text.contains("shared_lattice_step"));
+    assert_eq!(lagging.notes.len(), 1);
+    assert!(lagging.notes[0].contains("of the Code search index"));
+    append("jasmine");
+    let mixed = search("shared");
+    assert_eq!(mixed.notes.len(), 2);
+    assert!(mixed.notes[0].contains("1 foundation(s) of Code"));
+    assert!(mixed.notes[1].contains("2 foundation(s) of the Code search index"));
+    let filtered = fx.assert_parity(
+        "code_search",
+        SYM_SEARCH,
+        &json!({"query":"shared","top":0}),
+    );
+    assert_eq!(filtered.notes, mixed.notes);
+    for query in ["orchid", "jasmine", "+++"] {
+        let stale = search(query);
+        assert!(stale.text.starts_with("no lexical cover answered"));
+        assert!(stale.notes.is_empty());
+    }
+    // Advance only the token index, then the facts. One further fact
+    // separates the two index notes and makes their ordering observable.
+    fx.storage
+        .with_authored(|writer, runtime| {
+            use triblespace_search::text_bm25::{Bm25Tokenizer, TextAttributeToBm25};
+            let tokens = writer.store().attach(
+                fx.code_source,
+                TextAttributeToBm25 {
+                    attribute: code_attrs::source_tokens.id(),
+                    tokenizer: Bm25Tokenizer::Code,
+                },
+            )?;
+            writer.maintain_attached(tokens, runtime)
+        })
+        .unwrap();
+    append("rose");
+    refresh_facts();
+    let distinct = search("shared");
+    assert_eq!(distinct.notes.len(), 2);
+    assert!(distinct.notes[0].starts_with("3 foundation(s) of the Code search index"));
+    assert!(distinct.notes[1].starts_with("1 foundation(s) of the Code search index"));
+    fx.call_hosted("code_index", &json!({})).unwrap();
+    assert!(search("orchid").text.contains("alpha/orchid"));
+}
+
+#[test]
+fn code_search_needs_no_builtin_on_legacy_or_switched_keys() -> Result<()> {
+    check_guest_dispatch(false)?;
+    check_guest_dispatch(true)
+}
+
+fn check_guest_dispatch(keyed: bool) -> Result<()> {
+    use crate::config::NodeBinding;
+    use crate::node_store::NodeStore;
+    use crate::workspace::Workspace;
+    use crate::workspace_dispatch::WorkspaceDispatch;
+    use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    let dir = tempfile::tempdir()?;
+    let layout = crate::paths::Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir)?;
+    let signer = crate::init::prepare(&layout.bootstrap()).map_err(anyhow::Error::msg)?;
+    let binding = NodeBinding {
+        pile: layout.default_pile(),
+        key: layout.default_key(),
+        signer: signer.verifying_key().to_bytes(),
+    };
+    let storage = Storage::shared_local(binding.pile.clone(), Some(binding.key.clone()));
+    if keyed {
+        std::fs::rename(
+            &binding.key,
+            binding
+                .key
+                .with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&binding.key, SCHEME_ML_DSA_44)?;
+    }
+    let mut node = NodeStore::open_node(&binding.pile, &binding.key)?;
+    let faculty = node.writer.private_collection(&mut node.pile, "faculty")?;
+    let code = node.writer.private_collection(&mut node.pile, "code")?;
+    let mut ws = Workspace::new("Code search");
+    ws.routes = BTreeMap::from([(FACULTY_SCOPE_ID, faculty.handle()), (CODE, code.handle())]);
+    let view = node.config()?;
+    let id = node.put_workspace(&view, &ws)?;
+    node.close()?;
+
+    let scoped = storage.clone().with_collections(ws.routes.clone());
+    scoped.with_authored(|writer, _| {
+        let doc = "rareOrchid";
+        let extracted = extract::extract(doc, Language::Markdown);
+        let (unit, _) = code::unit_fragment(
+            "plants",
+            "orchid.md",
+            Language::Markdown,
+            doc.as_bytes(),
+            &extracted,
+        );
+        writer.commit(code, unit)?;
+        writer.ensure_downstream(code)?;
+        Ok(())
+    })?;
+    code::operations::Code::with_storage(scoped).index()?;
+
+    let dispatch = || {
+        let node = binding.clone();
+        WorkspaceDispatch::with_shared_storage(binding.clone(), storage.clone(), move || {
+            let mut store = NodeStore::open_node(&node.pile, &node.key)?;
+            let view = store.config()?;
+            store.close()?;
+            Ok(view)
+        })
+    };
+    let native = dispatch()?;
+    let loaded = dispatch()?
+        .with_excluded_builtin_tools(["code_search"])
+        .with_loaded_faculty_runtime(Arc::new(
+            WorkspaceFacultyRuntime::with_host_trusted_collections([faculty.handle()]),
+        ));
+    let name = "code_search";
+    let args = json!({"workspace": format!("{id:X}"), "query":"orchid"});
+    let call = |dispatch: &WorkspaceDispatch| -> Result<String> {
+        let mut text = String::new();
+        let mut emit = |part| {
+            match part {
+                Part::Text { text: part } => text.push_str(&part),
+                other => panic!("unexpected Code output part: {other:?}"),
+            }
+            Ok(())
+        };
+        dispatch.call(
+            name,
+            Bytes::from_source(serde_json::to_vec(&args)?),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(text)
+    };
+    let expected = call(&native)?;
+    assert!(expected.contains("plants/orchid.md"));
+    assert!(
+        call(&loaded)
+            .unwrap_err()
+            .to_string()
+            .contains("not enabled")
+    );
+    let schemas = guest_manifest::builtin_tool_schemas()?;
+    let tool = &schemas[name];
+    let input = CapabilityResource::new([0xE4; 32]);
+    publish_tool_revision(
+        &storage,
+        faculty,
+        name,
+        &tool.description,
+        &tool.input_schema,
+        &[CODE],
+        SYM_SEARCH,
+        None,
+        Some(&ArtifactPublish {
+            bytes: &CODE_IMAGE,
+            build_input_digest: &hex::encode(input.as_bytes()),
+            artifact_digest: &hex::encode(artifact_resource(input, &CODE_IMAGE).as_bytes()),
+            target: crate::HOST_TARGET,
+            toolchain: None,
+        }),
+        &[],
+    )?;
+    assert_eq!(call(&loaded)?, expected);
+    Ok(())
 }

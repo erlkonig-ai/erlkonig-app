@@ -82,6 +82,7 @@ const OP_TEXT_SEARCH: u32 = 29;
 pub enum TextSearchMode {
     Word = 0,
     Trigram = 1,
+    Code = 2,
 }
 
 /// Stored coverage only. Report both residuals, even on an empty answer.
@@ -584,6 +585,11 @@ impl Host {
 
     /// Refuse an argument this faculty does not take.
     pub fn only_arguments(&self, known: &[&str]) -> Result<(), String> {
+        self.checked_argument_names(known).map(drop)
+    }
+
+    /// Keep the keys when a default applies to omission but not an explicit null.
+    pub fn checked_argument_names(&self, known: &[&str]) -> Result<Vec<String>, String> {
         let names = self
             .ask(OP_ARG_KEYS, &[], |reader| {
                 let count = reader.u32()?;
@@ -594,7 +600,7 @@ impl Host {
             .ok_or_else(|| self.host_error())?;
         match names.iter().find(|name| !known.contains(&name.as_str())) {
             Some(name) => Err(format!("unknown argument `{name}`")),
-            None => Ok(()),
+            None => Ok(names),
         }
     }
 

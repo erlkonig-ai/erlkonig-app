@@ -1,6 +1,6 @@
 [package]
 name = "erlkonig-code-guest"
-description = "Pure-pile Code catalogue query, navigation and upward-structure tools (code_find, code_uses, code_show, code_dup, code_stats, code_structure, code_definition, code_references, code_arch, code_history) as a native Rust guest"
+description = "Pure-pile Code catalogue query, navigation and upward-structure tools (code_find, code_uses, code_show, code_dup, code_stats, code_structure, code_definition, code_references, code_arch, code_history, code_search) as a native Rust guest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -113,4 +113,11 @@ name = "code_history"
 description = "Trace one exact Rust declaration name across all ancestors of one imported Git revision from Code alone. Reports placements and ordered parents. Versions inferred by unique file/name/kind or a single equal-body candidate version elsewhere. No proof of origin, renames, scope or binding continuity."
 input_schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1},\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\",\"description\":\"One revision, e.g. repo@ref:main or repo@commit.\"}},\"required\":[\"name\",\"at\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_code_history"
+required_roles = ["code"]
+
+[[package.metadata.erlkonig.tools]]
+name = "code_search"
+description = "The capability question: what do we already have that is about this? Ranks FILES rather than declarations and attaches derived evidence — the rarest 'use' roots of each file by corpus frequency, and the overlap with the top hit. Lexical: it cannot answer whether something is absent."
+input_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"in\":{\"type\":\"string\",\"enum\":[\"docs\",\"text\",\"both\"],\"description\":\"Rank over declaration prose, declaration tokens, or both.\"},\"kind\":{\"type\":\"string\"},\"repo\":{\"type\":\"string\"},\"at\":{\"type\":\"string\",\"description\":\"Revisions to answer at: <repo>@<commit prefix>, worktree, a bare commit prefix, or [<repo>@]ref:<name>. Default: the scan most recently marked main per repository, else its newest scan (the answer says which).\"}},\"required\":[\"query\"],\"additionalProperties\":false}"
+entry_symbol = "erlkonig_code_search"
 required_roles = ["code"]

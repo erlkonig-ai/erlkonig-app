@@ -140,7 +140,9 @@ impl FrozenHostInvocation {
         use triblespace::prelude::{blobencodings::UTF8String, inlineencodings::Handle};
         use triblespace_search::portable_bm25::{PortableBM25Blob, PortableBM25View};
         use triblespace_search::text_bm25::{Bm25Tokenizer, TextAttributeToBm25};
-        use triblespace_search::tokens::{NgramHash, WordHash, hash_tokens, ngram_tokens};
+        use triblespace_search::tokens::{
+            NgramHash, WordHash, code_tokens, hash_tokens, ngram_tokens,
+        };
 
         let view = self
             .roles
@@ -150,6 +152,7 @@ impl FrozenHostInvocation {
         let tokenizer = match req.get(32) {
             Some(0) => Bm25Tokenizer::Word,
             Some(1) => Bm25Tokenizer::Trigram,
+            Some(2) => Bm25Tokenizer::Code,
             _ => return Err(anyhow!("invalid text search tokenizer")),
         };
         let query = std::str::from_utf8(&req[33..])?;
@@ -193,7 +196,12 @@ impl FrozenHostInvocation {
             }
         } else {
             let index = attached.view::<PortableBM25View<Handle<UTF8String>, WordHash>>()?;
-            for (doc, score) in index.query()?.query_multi(&hash_tokens(query))? {
+            let terms = if tokenizer == Bm25Tokenizer::Code {
+                code_tokens(query)
+            } else {
+                hash_tokens(query)
+            };
+            for (doc, score) in index.query()?.query_multi(&terms)? {
                 out.extend_from_slice(&doc.raw);
                 out.extend_from_slice(&score.to_le_bytes());
             }
@@ -1425,6 +1433,41 @@ mod tests {
         assert_eq!(&indexed[10..42], &foundation);
         assert_eq!(&indexed[42..50], &0u64.to_le_bytes());
         assert_eq!(indexed.len(), 50 + 36);
+
+        // A Word descriptor cannot answer a Code query on the same attribute.
+        let code = |query: &str| {
+            let mut request = req[..32].to_vec();
+            request.push(2);
+            request.extend_from_slice(query.as_bytes());
+            request
+        };
+        let word_only = freeze_invocation(&host)?;
+        assert_eq!(word_only.text_search(role, &code("orchid"))?, absent);
+        let late = storage.with_store(|store, signer, runtime| {
+            let target = store.attach(
+                source,
+                TextAttributeToBm25 {
+                    attribute,
+                    tokenizer: Bm25Tokenizer::Code,
+                },
+            )?;
+            runtime.block_on(store.ensure_attached(target, signer))?;
+            let row = entity! { triblespace::core::metadata::description: "late" };
+            Ok(store.commit(source, signer, row)?.data().raw)
+        })?;
+        let lagging = freeze_invocation(&host)?;
+        let empty = lagging.text_search(role, &code("+++"))?;
+        assert_eq!(&empty[..2], &[1, 0]); // present, never unrestricted
+        assert_eq!(&empty[2..10], &2u64.to_le_bytes());
+        assert_eq!(&empty[74..82], &1u64.to_le_bytes());
+        assert_eq!(&empty[82..], &late);
+        assert_eq!(lagging.text_search(role, &code("late"))?, empty);
+        let hit = lagging.text_search(role, &code("orchid"))?;
+        assert_eq!(&hit[..empty.len()], &empty);
+        assert_eq!(hit.len(), empty.len() + 36);
+        for spelling in ["rareOrchid", "rare_orchid"] {
+            assert_eq!(lagging.text_search(role, &code(spelling))?, hit);
+        }
         Ok(())
     }
 
