@@ -1151,8 +1151,15 @@ fn require_placement_write(spawn: &Spawn) -> Result<()> {
 
 /// Whether `error` is an observation that selected a foundation it could not
 /// read, rather than a failure of what this executor is allowed to do.
-fn incomplete_read(error: &anyhow::Error) -> bool {
+pub(super) fn incomplete_read(error: &anyhow::Error) -> bool {
     incomplete_unread(error).is_some()
+}
+
+/// Whether `error` is an [`faculties::storage::IncompleteAttachedRead`]
+/// explicitly attested as [`faculties::spawn::PendingBeforeWrite`] (strictly
+/// before the called operation wrote anything).
+pub(super) fn prewrite_incomplete_read(error: &anyhow::Error) -> bool {
+    incomplete_read(error) && error.is::<faculties::spawn::PendingBeforeWrite>()
 }
 
 fn incomplete_unread(
@@ -1250,6 +1257,45 @@ pub(super) fn retry_incomplete_with_prepare<T>(
                 }
                 last_incomplete = Some(signature);
                 let unread = incomplete_unread(&error).expect("incomplete_read matched");
+                if let Err(prepare_err) = prepare_placement_fact_indexes(spawn, unread) {
+                    eprintln!(
+                        "Zooid placement: bounded fact-index preparation failed: {prepare_err:#}"
+                    );
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
+/// Retry an operation that may write only when `maintenance_enabled` is true
+/// and it fails with an [`faculties::storage::IncompleteAttachedRead`]
+/// explicitly attested as [`faculties::spawn::PendingBeforeWrite`]. Never
+/// retries unattested or post-write errors, stops immediately when the exact
+/// same error repeats unchanged, and never writes or acquires when
+/// `maintenance_enabled` is false.
+pub(super) fn retry_prewrite_incomplete_with_prepare<T>(
+    spawn: &Spawn,
+    maintenance_enabled: bool,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut last_incomplete: Option<String> = None;
+    for attempt in 0..=PLACEMENT_PREPARE_MAX_ATTEMPTS {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if maintenance_enabled
+                    && attempt < PLACEMENT_PREPARE_MAX_ATTEMPTS
+                    && prewrite_incomplete_read(&error) =>
+            {
+                let signature = format!("{error:#}");
+                if last_incomplete.as_deref() == Some(signature.as_str()) {
+                    return Err(error);
+                }
+                last_incomplete = Some(signature);
+                let unread = incomplete_unread(&error).expect("prewrite_incomplete_read matched");
                 if let Err(prepare_err) = prepare_placement_fact_indexes(spawn, unread) {
                     eprintln!(
                         "Zooid placement: bounded fact-index preparation failed: {prepare_err:#}"

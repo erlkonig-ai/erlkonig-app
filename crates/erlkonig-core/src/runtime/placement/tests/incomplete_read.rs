@@ -817,3 +817,64 @@ fn maintenance_disabled_incomplete_gate_skips_raw_commits_and_wakes_on_rank9_or_
     drop(parent);
     Ok(())
 }
+
+#[test]
+fn retry_prewrite_incomplete_with_prepare_only_retries_attested_prewrite_errors() -> Result<()> {
+    use crate::runtime::placement::{prewrite_incomplete_read, retry_prewrite_incomplete_with_prepare};
+    use faculties::spawn::PendingBeforeWrite;
+
+    let directory = tempfile::tempdir()?;
+    let fixture = hosted_scratch(directory.path())?;
+    let spawn = fixture.fixture_spawn()?;
+    let declared = publish(&spawn, NAME, PlaceWish::Here)?;
+    let host = fixture.signer.verifying_key().to_inline();
+
+    let commit_uncovered = |label: &str| -> Result<()> {
+        spawn.storage().with_authored(|writer, runtime| {
+            let signer = writer.key().id();
+            let root = spawn.storage().open_collection_write_as(
+                writer.store(),
+                faculties::schemas::spawn::DEFAULT_SCOPE_ID,
+                &signer,
+                runtime,
+            )?;
+            writer.commit(root, entity! { triblespace::core::metadata::name: label })?;
+            writer.store().flush()?;
+            Ok(())
+        })
+    };
+
+    // Negative control: a bare IncompleteAttachedRead WITHOUT PendingBeforeWrite
+    // (as a post-write failure would be) is NEVER retried even when maintenance_enabled=true.
+    commit_uncovered("unattested-burst")?;
+    let mut unattested_calls = 0usize;
+    let err = retry_prewrite_incomplete_with_prepare(&spawn, true, || {
+        unattested_calls += 1;
+        spawn.placed(host)
+    })
+    .expect_err("unattested IncompleteAttachedRead must not be retried");
+    assert!(incomplete(&err), "{err:#}");
+    assert!(!prewrite_incomplete_read(&err), "{err:#}");
+    assert_eq!(unattested_calls, 1);
+
+    // Positive control: an attested PendingBeforeWrite + IncompleteAttachedRead
+    // prepares Rank9 and retries cleanly when maintenance_enabled=true.
+    let mut attested_calls = 0usize;
+    let placed = retry_prewrite_incomplete_with_prepare(&spawn, true, || {
+        attested_calls += 1;
+        spawn.placed(host).map_err(|error| {
+            if incomplete(&error) {
+                error.context(PendingBeforeWrite {
+                    stage: "test prewrite read",
+                })
+            } else {
+                error
+            }
+        })
+    })?;
+    assert_eq!(attested_calls, 2);
+    assert!(placed.here().any(|p| p.zooid == declared.zooid));
+
+    spawn.storage().close()?;
+    Ok(())
+}

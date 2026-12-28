@@ -447,7 +447,11 @@ impl Children {
         } else {
             (spawn, launch)
         };
-        let committed = match spawn.commit(&LaunchRequest::Realise(request))? {
+        let committed = match super::retry_prewrite_incomplete_with_prepare(
+            spawn,
+            maintenance_enabled,
+            || spawn.commit(&LaunchRequest::Realise(request.clone())),
+        )? {
             Commit::Refused(refusal @ Refusal::AlreadyRealised { .. }) => {
                 let view = super::retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
                     spawn.show(&placement.name)
@@ -480,10 +484,28 @@ impl Children {
                         external_busy: false,
                     });
                 }
-                spawn.commit(&LaunchRequest::Next {
-                    name: placement.name.clone(),
-                    after: previous.id,
-                })?
+                match super::retry_prewrite_incomplete_with_prepare(
+                    spawn,
+                    maintenance_enabled,
+                    || {
+                        spawn.commit(&LaunchRequest::Next {
+                            name: placement.name.clone(),
+                            after: previous.id,
+                        })
+                    },
+                ) {
+                    Ok(committed) => committed,
+                    Err(error) => {
+                        if super::prewrite_incomplete_read(&error) {
+                            let _ = spawn.notify_next_context_error(
+                                &placement.name,
+                                previous.id,
+                                &error,
+                            );
+                        }
+                        return Err(error);
+                    }
+                }
             }
             committed => committed,
         };
