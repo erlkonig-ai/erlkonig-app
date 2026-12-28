@@ -697,6 +697,18 @@ impl HostedDispatch {
         self
     }
 
+    /// Exclusions apply to both discovery and fallback after withdrawal.
+    pub(super) fn with_excluded_builtin_tools<'a>(
+        mut self,
+        excluded: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let excluded: std::collections::BTreeSet<_> = excluded.into_iter().collect();
+        self.schema.tools.retain(|tool| !excluded.contains(tool.name));
+        self.schema.schemas.retain(|name, _| !excluded.contains(*name));
+        self.schema.required_roles.retain(|name, _| !excluded.contains(*name));
+        self
+    }
+
     fn subject_label(&self, grant: Id, workspace: &Workspace) -> String {
         match self.authority.identity_for(grant) {
             Some((name, _)) if !name.is_empty() => format!("{name} ({})", workspace.label),
@@ -975,10 +987,27 @@ impl ScopedFaculty for HostedDispatch {
                 matches!(name, "immune_status" | "immune_decide")
             })));
         }
-        let (workspace, _, access) = self.verify_grant(grant)?;
+        let (workspace, signer, access) = self.verify_grant(grant)?;
+        // A selected writer shadows even a normally readable builtin. Resolve
+        // once per request, only when the static catalog is actually queried.
+        let selected = std::cell::OnceCell::new();
         Ok(Some(Box::new(move |name: &str| {
-            allows_tool(access.writable, access.delegate, name)
-                && self.workspace_allows_tool(&workspace, name)
+            if !allows_tool(access.writable, access.delegate, name)
+                || !self.workspace_allows_tool(&workspace, name)
+            {
+                return false;
+            }
+            if access.delegate || self.loaded_faculty.is_none()
+                || !workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID)
+            {
+                return true;
+            }
+            selected.get_or_init(|| {
+                let owner = self.owner_for(grant, &workspace, signer.clone())?;
+                loaded_faculty::active_workspace_tools(&owner.storage)
+            }).as_ref().is_ok_and(|active| {
+                active.get(name).is_none_or(|rev| loaded_faculty::allows_loaded_tool(access, rev))
+            })
         })))
     }
 
@@ -1004,7 +1033,7 @@ impl ScopedFaculty for HostedDispatch {
         let active = loaded_faculty::active_workspace_tools(&storage)?;
         let mut tools = Vec::new();
         for (name, revision) in active {
-            if !revision.write_roles.is_empty() && (!access.writable || !access.delegate) {
+            if !loaded_faculty::allows_loaded_tool(access, &revision) {
                 continue;
             }
             if is_reserved_hosted_tool(&name) {
@@ -1012,7 +1041,10 @@ impl ScopedFaculty for HostedDispatch {
                     "loaded hosted workspace faculty tool {name:?} collides with reserved host tool"
                 );
             }
-            if self.schema.schemas.contains_key(name.as_str()) {
+            if self.schema.schemas.contains_key(name.as_str())
+                && allows_tool(access.writable, access.delegate, &name)
+                && self.workspace_allows_tool(&workspace, &name)
+            {
                 continue;
             }
             tools.push(mcp::DynamicTool {
@@ -1140,15 +1172,14 @@ impl ScopedFaculty for HostedDispatch {
                         "loaded hosted workspace faculty tool {name:?} collides with reserved host tool"
                     );
                 }
-                // A guest can emit arbitrary facts, including declarations
-                // in a unified workspace. Only a delegator can use that API.
-                if !revision.write_roles.is_empty() && (!access.writable || !access.delegate) {
+                if !loaded_faculty::allows_loaded_tool(access, revision) {
                     bail!("run lacks permission for loaded writer {name}");
                 }
-                let scoped_host = loaded_faculty::prepare_scoped_host(
+                let scoped_host = loaded_faculty::prepare_scoped_host_with_access(
                     workspace.id,
                     &workspace_storage,
                     revision,
+                    access.delegate,
                 )?;
                 let handler = runtime.load(revision, &workspace_storage)?;
                 return ToolBoundaryGate::run_watching_untrusted(
@@ -1163,7 +1194,7 @@ impl ScopedFaculty for HostedDispatch {
         if !allows_tool(access.writable, access.delegate, name) {
             bail!("run lacks permission for {name}");
         }
-        if !self.workspace_allows_tool(&workspace, name) {
+        if !self.schema.schemas.contains_key(name) || !self.workspace_allows_tool(&workspace, name) {
             return Err(mcp::invalid_arguments(format!(
                 "tool {name:?} is not available in hosted workspace {:?}",
                 workspace.label

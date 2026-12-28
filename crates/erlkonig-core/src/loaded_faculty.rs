@@ -26,6 +26,7 @@ use ed25519_dalek::VerifyingKey;
 use faculties::goals::{Goals, ListOptions};
 use faculties::mcp::{self, Bytes};
 use faculties::out::Out;
+use faculties::spawn::declaration::Access;
 use faculties::storage::{FactArchive, Storage, stored_canonical_facts_view};
 use serde::Deserialize;
 use triblespace::core::capability::CapabilityResource;
@@ -240,6 +241,155 @@ pub struct ArtifactPublish<'a> {
     pub toolchain: Option<&'a str>,
 }
 
+fn delegate_only(role: Id) -> bool {
+    matches!(
+        role,
+        faculties::schemas::spawn::DEFAULT_SCOPE_ID
+            | FACULTY_SCOPE_ID
+            | FACULTY_SELECTION_SCOPE_ID
+            | faculties::secrets::DEFAULT_SCOPE_ID
+    )
+}
+
+pub(crate) fn allows_loaded_tool(access: Access, revision: &FacultyToolRevision) -> bool {
+    revision.write_roles.is_empty()
+        || (access.writable
+            && (access.delegate || !revision.write_roles.iter().copied().any(delegate_only)))
+}
+
+fn protected_kind(kind: Id) -> bool {
+    use faculties::schemas::{secrets_import as import, spawn as life};
+    use faculties::secrets::schema as secret;
+
+    [
+        TOOL_REVISION_TAG,
+        TOOL_SELECTION_TAG,
+        RUST_DEP_KIT_TAG,
+        life::TAG_SCOPED,
+        life::KIND_SPAWN,
+        life::KIND_RUN,
+        life::KIND_REQUEST,
+        life::KIND_OUTCOME,
+        life::TAG_RESIDENT_RUN,
+        life::TAG_LIMIT_ENDED_RUN,
+        life::TAG_PROVIDER_ERROR_RUN,
+        life::TAG_COMPACTED_RUN,
+        life::TAG_CONTEXT_FULL_RUN,
+        life::TAG_STOPPED_UNEXITED_RUN,
+        life::TAG_HOOK_ENDED_TURN_RUN,
+        life::TAG_TASK_UNFINISHED_RUN,
+        life::TAG_PARENT_OWNED_RUN,
+        life::TAG_PARENT_STOPPED_RUN,
+        life::TAG_DESPAWN,
+        life::KIND_BRIEF,
+        life::KIND_OCCURRENCE,
+        life::KIND_DECLARATION,
+        life::TAG_SCHEDULED,
+        life::TAG_ADDRESSED_ONLY,
+        secret::KIND_SECRET,
+        secret::KIND_WRAP,
+        secret::KIND_SECRET_RESOURCE,
+        secret::KIND_SECRET_VAULT,
+        secret::KIND_ENCRYPTION_KEY_BINDING,
+        secret::KIND_KEY_BINDING_ATTESTATION,
+        secret::KIND_ITEM,
+        secret::KIND_ITEM_VERSION,
+        secret::KIND_REQUEST,
+        secret::KIND_REQUEST_DECLINE,
+        import::KIND_1PASSWORD_IMPORT,
+        import::KIND_PROTECTED_1PASSWORD_IMPORT,
+    ].contains(&kind)
+}
+
+// A rooted stage can extend an existing entity. Check individual attributes
+// even when the fragment contains no kind tag, and vice versa.
+fn requires_delegation(facts: &TribleSet) -> bool {
+    use faculties::schemas::{secrets_import as import, spawn as life};
+    use faculties::secrets::schema as secret;
+    use life::spawn as launch;
+
+    if is_faculty_fragment(facts) {
+        return true;
+    }
+    let attributes = [
+        launch::demand_event.id(),
+        launch::brief.id(),
+        launch::name.id(),
+        launch::of.id(),
+        launch::persona.id(),
+        launch::effort.id(),
+        launch::prompt.id(),
+        launch::goal.id(),
+        launch::goal_revision.id(),
+        launch::origin_colony.id(),
+        launch::goal_note.id(),
+        launch::provider.id(),
+        launch::model.id(),
+        launch::model_unset.id(),
+        launch::zooid.id(),
+        launch::host.id(),
+        launch::host_label.id(),
+        launch::previous.id(),
+        launch::request.id(),
+        launch::cover_percent.id(),
+        launch::window.id(),
+        launch::may_read.id(),
+        launch::may_write.id(),
+        launch::may_delegate.id(),
+        launch::place.id(),
+        launch::model_spec.id(),
+        launch::follows.id(),
+        launch::realises.id(),
+        launch::slot.id(),
+        launch::occurrence.id(),
+        launch::relative_workdir.id(),
+        launch::under.id(),
+        secret::request_reason.id(),
+        secret::request_requester.id(),
+        secret::request_recipient.id(),
+        secret::request_destination.id(),
+        secret::request_workspace.id(),
+        secret::request_field.id(),
+        secret::field_ordinal.id(),
+        secret::field_required.id(),
+        secret::field_concealed.id(),
+        secret::fulfils_request.id(),
+        secret::declines_request.id(),
+        secret::decided_by.id(),
+        secret::protected_envelope.id(),
+        secret::structured_body.id(),
+        secret::item_field.id(),
+        secret::item_attachment.id(),
+        secret::field_role.id(),
+        secret::field_text.id(),
+        secret::attachment_bytes.id(),
+        secret::private_name.id(),
+        secret::field_integer.id(),
+        secret::field_flag.id(),
+        secret::secret_body.id(),
+        secret::wrap_secret.id(),
+        secret::wrap_dek.id(),
+        secret::wrap_recipient_key.id(),
+        secret::resource_vault.id(),
+        secret::delivery_not_before.id(),
+        secret::delivery_expires_at.id(),
+        secret::key_binding_subject.id(),
+        secret::key_binding_recipient.id(),
+        secret::key_binding_supersedes.id(),
+        secret::key_binding_payload.id(),
+        secret::key_binding_signature.id(),
+        import::source_fingerprint.id(),
+        import::source_archive.id(),
+        import::import_item.id(),
+        import::item_ordinal.id(),
+        import::import_entry.id(),
+        import::imported_body.id(),
+    ];
+    facts.iter().any(|t| attributes.contains(t.a()))
+        || find!(kind: Id, pattern!(facts, [{ _?e @ metadata::tag: ?kind }]))
+            .any(protected_kind)
+}
+
 /// Scoped, workspace-isolated host view passed to one loaded faculty call.
 ///
 /// Holds a `Storage` restricted strictly to the calling workspace's routes for
@@ -311,23 +461,27 @@ impl ScopedWorkspaceHost {
     /// Commit a fragment atomically to one declared writable role in the calling
     /// workspace. Refuses any role not explicitly listed in `write_roles`.
     pub fn commit_role_fragment(&self, role: Id, fragment: Fragment) -> Result<()> {
-        // The guest ABI can submit arbitrary facts. A run may publish
-        // a rest, but only the node's declaration writer checks delegation.
-        if self.scoped_storage.run_scope().is_some() {
-            use faculties::schemas::spawn::{KIND_DECLARATION, PLACE_AT_REST, spawn as attrs};
-            let facts=fragment.facts();
-            for id in find!(id:Id,pattern!(facts,[{?id @ metadata::tag: KIND_DECLARATION}])) {
-                if !exists!(pattern!(facts,[{id @ attrs::place: PLACE_AT_REST}])) {
-                    bail!("a guest cannot issue a run declaration");
-                }
-            }
-        }
         if !self.allowed_write_roles.contains(&role) {
             bail!(
                 "loaded faculty attempted to write undeclared write_role {:X} in workspace {:X}",
                 role,
                 self.workspace_id
             );
+        }
+        if self.scoped_storage.run_scope().is_some() {
+            use faculties::schemas::spawn::{KIND_DECLARATION, PLACE_AT_REST, spawn as attrs};
+            let facts = fragment.facts();
+            // The grant is role-specific. Even a delegator's Compass guest
+            // cannot use the shared destination as a Spawn or Secrets writer.
+            if !delegate_only(role) && requires_delegation(facts) {
+                bail!("loaded faculty fragment requires a delegated write role");
+            }
+            // Only the node's declaration writer checks the new run's rights.
+            for id in find!(id: Id, pattern!(facts, [{ ?id @ metadata::tag: KIND_DECLARATION }])) {
+                if !exists!(pattern!(facts, [{ id @ attrs::place: PLACE_AT_REST }])) {
+                    bail!("a guest cannot issue a run declaration");
+                }
+            }
         }
         let handle = self
             .scoped_storage
@@ -346,6 +500,22 @@ impl ScopedWorkspaceHost {
             let node = writer.key().id();
             let collection =
                 storage.open_collection_write_as(writer.store(), role, &node, runtime)?;
+            // A bare supersedes edge can retire a selection without asserting
+            // any faculty attribute. Check its target under the writer lease.
+            let facts = fragment.facts();
+            if storage.run_scope().is_some() && !delegate_only(role)
+                && facts.iter().any(|t| *t.a() == metadata::supersedes.id())
+            {
+                let current = faculties::storage::stored_canonical_facts_complete(
+                    &writer.store().snapshot()?, collection,
+                )?;
+                if find!(kind: Id, temp!((old), and!(
+                    pattern!(facts, [{ _?new @ metadata::supersedes: ?old }]),
+                    pattern!(&current, [{ ?old @ metadata::tag: ?kind }])
+                ))).any(protected_kind) {
+                    bail!("loaded faculty fragment requires a delegated write role");
+                }
+            }
             writer
                 .commit(collection, fragment)
                 .map_err(|error| anyhow!("commit loaded faculty fragment: {error:?}"))?;
@@ -1753,6 +1923,20 @@ pub fn prepare_scoped_host(
     workspace_storage: &Storage,
     revision: &FacultyToolRevision,
 ) -> Result<ScopedWorkspaceHost> {
+    prepare_scoped_host_with_access(
+        workspace_id,
+        workspace_storage,
+        revision,
+        workspace_storage.run_scope().is_none(),
+    )
+}
+
+pub(crate) fn prepare_scoped_host_with_access(
+    workspace_id: Id,
+    workspace_storage: &Storage,
+    revision: &FacultyToolRevision,
+    allow_delegate: bool,
+) -> Result<ScopedWorkspaceHost> {
     let mut allowed_roles = BTreeSet::new();
     let mut allowed_write_roles = BTreeSet::new();
     let mut scoped_routes = BTreeMap::new();
@@ -1804,6 +1988,9 @@ pub fn prepare_scoped_host(
         }
     }
     for &role in &revision.write_roles {
+        if !allow_delegate && delegate_only(role) {
+            bail!("run lacks permission for delegated write role {role:X}");
+        }
         if let Some(pin) = &revision.pinned_selection
             && !pin.allowed_write_roles.contains(&role)
         {
@@ -1994,7 +2181,7 @@ pub enum HostLoadConsent {
 ///
 /// Each revision's compiled artifact bytes are verified against
 /// `build_input_digest`, `artifact_digest`, and the host's [`HostLoadConsent`]
-/// policy on EVERY `load()` before returning a cached or newly staged handler.
+/// policy on EVERY `load()` before sharing the image across exports.
 ///
 /// When a replicated revision carries a platform-independent
 /// `source_bundle_blob` (Rust `ERSB\x01`) and lacks a
@@ -2010,7 +2197,7 @@ pub struct WorkspaceFacultyRuntime {
     local_cache_dir: Option<std::path::PathBuf>,
     rust_toolchain: Mutex<Option<crate::rust_faculty::RustToolchain>>,
     rust_dep_kits: Arc<RwLock<BTreeMap<String, crate::rust_faculty::RustDepKit>>>,
-    cache: Mutex<BTreeMap<(Id, [u8; 32]), Arc<dyn LoadedToolHandler>>>,
+    artifacts: Mutex<BTreeMap<([u8; 32], [u8; 32]), Arc<LoadedFaculty>>>,
     loaded_modules: Mutex<BTreeMap<[u8; 32], (Arc<LoadedFaculty>, CapabilityResource)>>,
     #[cfg(test)]
     on_demand_compile_count: AtomicUsize,
@@ -2049,7 +2236,7 @@ impl WorkspaceFacultyRuntime {
             local_cache_dir: None,
             rust_toolchain: Mutex::new(None),
             rust_dep_kits: Arc::default(),
-            cache: Mutex::new(BTreeMap::new()),
+            artifacts: Mutex::new(BTreeMap::new()),
             loaded_modules: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             on_demand_compile_count: AtomicUsize::new(0),
@@ -2203,9 +2390,21 @@ fn parse_digest_resource(hex_str: &str, label: &str) -> Result<CapabilityResourc
 }
 
 struct FacultyToolHandler {
+    tool_name: String,
     revision_id: Id,
     entry_symbol: String,
     loaded: Arc<LoadedFaculty>,
+}
+
+impl FacultyToolHandler {
+    fn new(revision: &FacultyToolRevision, loaded: Arc<LoadedFaculty>) -> Self {
+        Self {
+            tool_name: revision.tool_name.clone(),
+            revision_id: revision.revision_id,
+            entry_symbol: revision.entry_symbol.clone(),
+            loaded,
+        }
+    }
 }
 
 impl LoadedToolHandler for FacultyToolHandler {
@@ -2234,7 +2433,8 @@ impl LoadedToolHandler for FacultyToolHandler {
 
         if self.loaded.export_kind(&self.entry_symbol) != Some(FacultyExportKind::HostBytes) {
             bail!(
-                "faculty export {:?} must use HostBytes ABI (found {:?})",
+                "faculty tool {:?} export {:?} must use HostBytes ABI (found {:?})",
+                self.tool_name,
                 self.entry_symbol,
                 self.loaded.export_kind(&self.entry_symbol)
             );
@@ -2367,7 +2567,7 @@ impl LoadedFacultyRuntime for WorkspaceFacultyRuntime {
             }
         }
 
-        let (loaded, actual_art) = storage.with_authored(|writer, _runtime| {
+        let loaded = storage.with_authored(|writer, _runtime| {
             let snapshot = writer.store().snapshot()?;
             let artifact_handle =
                 Inline::<inlineencodings::Handle<blobencodings::RawBytes>>::new(artifact_raw);
@@ -2398,7 +2598,7 @@ impl LoadedFacultyRuntime for WorkspaceFacultyRuntime {
                 }
             }
 
-            // Evaluate host consent BEFORE consulting the loaded-handler cache so
+            // Evaluate host consent BEFORE consulting the image cache so
             // live trust revocation takes effect immediately on the next call.
             if let Some(trusted) = &trusted_set {
                 let consented = match &revision.pinned_selection {
@@ -2419,100 +2619,52 @@ impl LoadedFacultyRuntime for WorkspaceFacultyRuntime {
                 }
             }
 
-            if let Some(existing) = self
-                .cache
-                .lock()
-                .unwrap()
-                .get(&(revision.revision_id, *actual.as_bytes()))
+            if let HostLoadConsent::CapabilityQuorum {
+                trust_roots,
+                threshold,
+            } = &self.consent
             {
-                if let HostLoadConsent::CapabilityQuorum {
+                let faculties::storage::NodeKey::Legacy(signer) = writer.key() else {
+                    bail!(
+                        "legacy Ed25519 capability-quorum faculty consent is not supported on a keyed node"
+                    );
+                };
+                let decision = crate::faculty_artifact::decide_capability_quorum(
+                    &snapshot,
                     trust_roots,
-                    threshold,
-                } = &self.consent
-                {
-                    let faculties::storage::NodeKey::Legacy(signer) = writer.key() else {
-                        bail!(
-                            "legacy Ed25519 capability-quorum faculty consent is not supported on a keyed node"
-                        );
-                    };
-                    let decision = crate::faculty_artifact::decide_capability_quorum(
-                        &snapshot,
-                        trust_roots,
-                        signer.verifying_key(),
-                        actual,
-                        crate::faculty_artifact::ACTION_FACULTY_LOAD,
-                        *threshold,
-                    )
-                    .map_err(|error| {
-                        anyhow!(
-                            "re-check capability quorum for faculty {:X}: {error}",
-                            revision.revision_id
-                        )
-                    })?;
-                    if decision != triblespace::core::capability::QuorumOutcome::Met {
-                        bail!(
-                            "authorize/load faculty {:X}: LoadRefused({decision:?})",
-                            revision.revision_id
-                        );
-                    }
-                }
-                return Ok((None, (Arc::clone(existing), actual)));
-            }
-
-            let loaded = match &self.consent {
-                HostLoadConsent::CapabilityQuorum {
-                    trust_roots,
-                    threshold,
-                } => {
-                    let faculties::storage::NodeKey::Legacy(signer) = writer.key() else {
-                        bail!(
-                            "legacy Ed25519 capability-quorum faculty consent is not supported on a keyed node"
-                        );
-                    };
-                    LoadedFaculty::load_authorized(
-                        &snapshot,
-                        trust_roots,
-                        signer.verifying_key(),
-                        *threshold,
-                        build_inputs,
-                        artifact_bytes.as_ref(),
-                    )
-                    .map_err(|error| {
-                        anyhow!(
-                            "authorize/load faculty {:X}: {error}",
-                            revision.revision_id
-                        )
-                    })?
-                }
-                HostLoadConsent::HostTrustedCollections(_)
-                | HostLoadConsent::DynamicHostTrusted(_) => LoadedFaculty::load_verified_bytes(
-                    build_inputs,
+                    signer.verifying_key(),
                     actual,
-                    artifact_bytes.as_ref(),
+                    crate::faculty_artifact::ACTION_FACULTY_LOAD,
+                    *threshold,
                 )
                 .map_err(|error| {
                     anyhow!(
-                        "stage/load host-consented faculty {:X}: {error}",
+                        "re-check capability quorum for faculty {:X}: {error}",
                         revision.revision_id
                     )
-                })?,
-            };
-            let handler: Arc<dyn LoadedToolHandler> = Arc::new(FacultyToolHandler {
-                revision_id: revision.revision_id,
-                entry_symbol: revision.entry_symbol.clone(),
-                loaded,
-            });
-            Ok((Some(()), (handler, actual)))
-        })?;
+                })?;
+                if decision != triblespace::core::capability::QuorumOutcome::Met {
+                    bail!(
+                        "authorize/load faculty {:X}: {}",
+                        revision.revision_id,
+                        crate::faculty_artifact::FacultyError::LoadRefused(decision)
+                    );
+                }
+            }
 
-        let (handler, actual) = actual_art;
-        if loaded.is_some() {
-            self.cache.lock().unwrap().insert(
-                (revision.revision_id, *actual.as_bytes()),
-                Arc::clone(&handler),
-            );
-        }
-        Ok(handler)
+            // The image stays pinned for process lifetime. Serialize even
+            // the first load so concurrent exports cannot leak a second fd.
+            let mut images = self.artifacts.lock().unwrap();
+            let key = (*build_inputs.as_bytes(), *actual.as_bytes());
+            if let Some(image) = images.get(&key) {
+                return Ok(Arc::clone(image));
+            }
+            let image = LoadedFaculty::load_verified_bytes(build_inputs, actual, &artifact_bytes)
+                .map_err(|error| anyhow!("stage/load faculty {:X}: {error}", revision.revision_id))?;
+            images.insert(key, Arc::clone(&image));
+            Ok(image)
+        })?;
+        Ok(Arc::new(FacultyToolHandler::new(revision, loaded)))
     }
 }
 
@@ -2712,11 +2864,7 @@ impl WorkspaceFacultyRuntime {
                     Ok(())
                 })?;
             }
-            return Ok(Arc::new(FacultyToolHandler {
-                revision_id: revision.revision_id,
-                entry_symbol: revision.entry_symbol.clone(),
-                loaded,
-            }));
+            return Ok(Arc::new(FacultyToolHandler::new(revision, loaded)));
         }
 
         // 4. Check the compile quorum, check the pile-backed `faculty`
@@ -2948,11 +3096,7 @@ impl WorkspaceFacultyRuntime {
             .lock()
             .unwrap()
             .insert(local_key, (Arc::clone(&loaded), local_build_inputs));
-        Ok(Arc::new(FacultyToolHandler {
-            revision_id: revision.revision_id,
-            entry_symbol: revision.entry_symbol.clone(),
-            loaded,
-        }))
+        Ok(Arc::new(FacultyToolHandler::new(revision, loaded)))
     }
 }
 
@@ -3018,4 +3162,4 @@ mod rust_voice_tests;
 #[cfg(test)]
 mod rust_zooid_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

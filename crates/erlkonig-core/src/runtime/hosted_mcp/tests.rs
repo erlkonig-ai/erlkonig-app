@@ -2700,3 +2700,126 @@ fn node_dispatch_replaces_same_place_zooid_rights_while_hosted_run_cannot() -> R
     );
     Ok(())
 }
+
+#[test]
+fn unified_workspace_confines_loaded_writers_at_commit() -> Result<()> {
+    use crate::loaded_faculty::{
+        ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, RUST_DEP_KIT_TAG,
+        TOOL_REVISION_TAG, TOOL_SELECTION_TAG, WorkspaceFacultyRuntime,
+        host_abi::{OP_STAGE_INTRINSIC, OP_STAGE_ROOTED},
+        publish_tool_revision_with_writes, select_workspace_tool,
+        select_workspace_tool_pinned_with_writes, tests::staging_guest,
+    };
+    use faculties::schemas::{compass::DEFAULT_SCOPE_ID as GOALS, spawn};
+    use faculties::secrets;
+    use triblespace::core::metadata;
+    use triblespace::prelude::*;
+
+    let (h, first, _) = Harness::start();
+    let ws = h.select_direct(&first)?;
+    let root = ws.routes[&GOALS];
+    assert!(ws.routes.values().all(|handle| *handle == root));
+    let storage = h.storage.clone().with_workspace(ws.clone(), h.storage.node_key()?.id());
+    let collection = storage.with_authored(|writer, runtime| {
+        let node = writer.key().id();
+        storage.open_collection_write_as(writer.store(), GOALS, &node, runtime)
+    })?;
+    let image = staging_guest(h.dir.path())?;
+    let inputs = hex::encode(image.build_inputs.as_bytes());
+    let digest = hex::encode(image.artifact_resource.as_bytes());
+    let publish = |name: &str, roles: &[Id]| {
+        let revision = publish_tool_revision_with_writes(
+            &storage, collection, name, name, r#"{"type":"object"}"#,
+            &[], roles, "erlkonig_rust_hello", None,
+            Some(&ArtifactPublish {
+                bytes: &image.bytes, build_input_digest: &inputs, artifact_digest: &digest,
+                target: crate::HOST_TARGET, toolchain: None,
+            }), &[],
+        )?;
+        select_workspace_tool_pinned_with_writes(
+            &storage, collection, name, revision, &inputs, &digest, roles, &[],
+        )
+    };
+    let pin = publish("goals_add", &[GOALS])?;
+    for (name, role) in [
+        ("goals_list", spawn::DEFAULT_SCOPE_ID),
+        ("delegate_faculty", FACULTY_SCOPE_ID),
+        ("delegate_selection", FACULTY_SELECTION_SCOPE_ID),
+        ("delegate_secrets", secrets::DEFAULT_SCOPE_ID),
+    ] {
+        publish(name, &[GOALS, role])?;
+    }
+
+    let node = h.node.clone();
+    let hosted = HostedDispatch::new(
+        h.binding.clone(), h.storage.clone(), h.authority.clone(),
+        move || node.lock().unwrap().as_mut().unwrap().config(),
+    )
+    .with_excluded_builtin_tools(["goals_add"])
+    .with_loaded_faculty_runtime(Arc::new(
+        WorkspaceFacultyRuntime::with_host_trusted_collections([root]),
+    ));
+    let grant = |writable, delegate| -> Result<Id> {
+        let run = *genid();
+        h.authority.provision_scoped(
+            "tester", *genid(), run, ws.clone(), Access { writable, delegate },
+        )?;
+        Ok(h.authority.grants_for_run(run)[0].0)
+    };
+    let reader = grant(false, false)?;
+    let writer = grant(true, false)?;
+    let admin = grant(true, true)?;
+    assert!(hosted.dynamic_tools(reader)?.is_empty());
+    let tools = hosted.dynamic_tools(writer)?;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "goals_add");
+    assert_eq!(hosted.dynamic_tools(admin)?.len(), 4);
+    assert!(hosted.tool_filter(admin)?.unwrap()("goals_list"));
+    assert!(!hosted.tool_filter(writer)?.unwrap()("goals_list"));
+    assert!(!hosted.tool_filter(reader)?.unwrap()("goals_list"));
+    let call = |grant, name: &str, op, row: Fragment| {
+        let fact = row.facts().iter().next().unwrap();
+        let mut req = GOALS.raw().to_vec();
+        if op == OP_STAGE_ROOTED {
+            req.extend(fact.e().raw());
+        }
+        req.extend(1u32.to_le_bytes());
+        req.extend(fact.a().raw());
+        req.extend(fact.v::<inlineencodings::R256>().raw);
+        let wire = req.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+        let args = json!({"row":format!("{op}:{wire}")});
+        hosted.call(
+            grant, name, Bytes::from(args.to_string().into_bytes()), &mut Out::new(&mut |_| Ok(())),
+        )
+    };
+    let ordinary = entity! { metadata::tag: GOALS };
+    call(writer, "goals_add", OP_STAGE_INTRINSIC, ordinary.clone())?;
+    for (grant, name) in [(reader, "goals_add"), (writer, "goals_list")] {
+        let err = call(grant, name, OP_STAGE_INTRINSIC, ordinary.clone()).unwrap_err();
+        assert!(format!("{err:#}").contains("lacks permission"), "{err:#}");
+    }
+    for op in [OP_STAGE_INTRINSIC, OP_STAGE_ROOTED] {
+        for tag in [
+            spawn::KIND_DECLARATION, spawn::KIND_OCCURRENCE, spawn::KIND_BRIEF,
+            TOOL_REVISION_TAG, TOOL_SELECTION_TAG, RUST_DEP_KIT_TAG, secrets::schema::KIND_SECRET,
+        ] {
+            let err = call(writer, "goals_add", op, entity! { metadata::tag: tag }).unwrap_err();
+            assert!(format!("{err:#}").contains("requires a delegated write role"), "{err:#}");
+        }
+        for row in [
+            entity! { spawn::spawn::slot: "slot" },
+            entity! { spawn::spawn::brief: "brief" },
+            entity! { loaded_faculty::schema::enabled: true },
+            entity! { metadata::supersedes: pin },
+            entity! { secrets::schema::field_required: true },
+        ] {
+            let err = call(writer, "goals_add", op, row).unwrap_err();
+            assert!(format!("{err:#}").contains("requires a delegated write role"), "{err:#}");
+        }
+    }
+    select_workspace_tool(&storage, collection, "goals_add", None, &[pin])?;
+    assert!(hosted.dynamic_tools(writer)?.is_empty());
+    let err = call(writer, "goals_add", OP_STAGE_INTRINSIC, ordinary).unwrap_err();
+    assert!(format!("{err:#}").contains("not available"), "{err:#}");
+    Ok(())
+}

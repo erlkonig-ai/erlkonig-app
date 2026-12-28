@@ -496,7 +496,7 @@ impl ResidentGuests {
             .into_iter()
             .filter(|(name, _)| Self::enabled(name))
             .map(|(name, rev)| {
-                let allowed = rev.write_roles.is_empty() || (access.writable && access.delegate);
+                let allowed = loaded_faculty::allows_loaded_tool(access, &rev);
                 let tool = mcp::DynamicTool {
                     name,
                     description: rev.description,
@@ -536,13 +536,15 @@ impl NativeTools for ResidentGuests {
         let Some(revision) = active.get(name) else {
             return Ok(None);
         };
-        // Same ceiling as hosted MCP: a loaded writer can emit arbitrary
-        // facts into a shared collection, so ordinary write alone is insufficient.
+        let mut access = self.access;
+        access.writable &= writable;
         ensure!(
-            revision.write_roles.is_empty() || (writable && self.access.delegate),
+            loaded_faculty::allows_loaded_tool(access, revision),
             "run lacks permission for loaded writer {name}"
         );
-        let host = loaded_faculty::prepare_scoped_host(workspace.id, storage, revision)?;
+        let host = loaded_faculty::prepare_scoped_host_with_access(
+            workspace.id, storage, revision, access.delegate,
+        )?;
         let handler = self.runtime.load(revision, storage)?;
         handler.invoke(&host, arguments.clone(), out)?;
         Ok(Some(()))

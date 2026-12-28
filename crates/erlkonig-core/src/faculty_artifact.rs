@@ -313,6 +313,9 @@ fn stage_immutable_artifact(
 ) -> Result<StagedArtifact, FacultyError> {
     use std::os::fd::FromRawFd;
 
+    #[cfg(test)]
+    let name = CString::new(format!("erlkonig-faculty-{}", hex::encode(expected_artifact.as_bytes()))).unwrap();
+    #[cfg(not(test))]
     let name = CString::new("erlkonig-faculty").unwrap();
     let raw_fd =
         unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };

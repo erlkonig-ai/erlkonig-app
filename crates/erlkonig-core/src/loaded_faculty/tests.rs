@@ -5062,3 +5062,102 @@ fn probe(host: &Host) -> Result<String, String> {
         Ok(())
     })
 }
+
+#[test]
+fn shared_goals_image_keeps_export_rights_and_selection_separate() -> Result<()> {
+    use super::rust_goals_tests::IMAGE;
+
+    let f = Fixture::new();
+    let root = f.private_collection("shared-image");
+    let routes = [GOALS_SCOPE, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID]
+        .map(|role| (role, root.handle()));
+    let ws = f.register_workspace("shared-image", routes);
+    let storage = f.storage.clone().with_collections(routes.into());
+    let inputs = CapabilityResource::new(*blake3::hash(b"multi-export Goals").as_bytes());
+    let artifact = crate::faculty_artifact::artifact_resource(inputs, &IMAGE);
+    let build = hex::encode(inputs.as_bytes());
+    let digest = hex::encode(artifact.as_bytes());
+    let publish = |name: &str, symbol: &str, roles: &[Id]| {
+        let rev = publish_tool_revision_with_writes(
+            &storage, root, name, name, r#"{"type":"object","properties":{"title":{"type":"string"}}}"#, &[GOALS_SCOPE], roles, symbol,
+            None, Some(&ArtifactPublish {
+                bytes: &IMAGE, build_input_digest: &build, artifact_digest: &digest,
+                target: HOST_TARGET, toolchain: None,
+            }), &[],
+        )?;
+        select_workspace_tool_pinned_with_writes(
+            &storage, root, name, rev, &build, &digest, roles, &[],
+        )
+    };
+    let add = publish("shared_add", "erlkonig_goals_add", &[GOALS_SCOPE])?;
+    publish("shared_list", "erlkonig_goals_list", &[])?;
+    let runtime = Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([root.handle()]));
+    let dispatch = f.dispatch(runtime.clone(), &[]);
+    let mut server = open_session(&dispatch);
+    let args = json!({"workspace": format!("{ws:X}")});
+    let write = json!({"workspace": format!("{ws:X}"), "title":"one shared image"});
+    assert!(call_text(&rpc_call(&mut server, 2, "shared_add", write.clone())).contains("Added goal"));
+    assert!(call_text(&rpc_call(&mut server, 3, "shared_list", args.clone())).contains("one shared image"));
+
+    let active = active_workspace_tools(&storage)?;
+    let writer = runtime.load(&active["shared_add"], &storage)?;
+    let reader = runtime.load(&active["shared_list"], &storage)?;
+    assert_ne!(writer.revision_id(), reader.revision_id());
+    let image = {
+        let images = runtime.artifacts.lock().unwrap();
+        assert_eq!(images.len(), 1);
+        let image = &images[&(*inputs.as_bytes(), *artifact.as_bytes())];
+        // One cache reference and one from each independently loaded handler.
+        assert_eq!(Arc::strong_count(image), 3);
+        Arc::clone(image)
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let name = format!("/memfd:erlkonig-faculty-{digest} (deleted)");
+        let count = std::fs::read_dir("/proc/self/fd")?
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|path| path.as_os_str() == name.as_str())
+            .count();
+        assert_eq!(count, 1);
+        eprintln!("Goals exports=2 loaded images=1 matching Linux memfds={count}");
+    }
+    let host = prepare_scoped_host(ws, &storage, &active["shared_list"])?;
+    let error = writer.invoke(
+        &host, Bytes::from(br#"{"title":"forbidden"}"#.to_vec()), &mut Out::new(&mut |_| Ok(())),
+    ).unwrap_err();
+    assert!(format!("{error:#}").contains("undeclared write_role"), "{error:#}");
+
+    select_workspace_tool(&storage, root, "shared_add", None, &[add])?;
+    let tools = list_tool_names(&mut server, 4);
+    assert!(!tools.iter().any(|t| t == "shared_add"));
+    assert!(rpc_call(&mut server, 5, "shared_add", write)["error"].is_object());
+    let text = call_text(&rpc_call(&mut server, 6, "shared_list", args));
+    assert!(text.contains("one shared image") && !text.contains("forbidden"), "{text}");
+    assert!(Arc::ptr_eq(&image, runtime.artifacts.lock().unwrap().values().next().unwrap()));
+    Ok(())
+}
+
+// Reuse the two-file test guest's ABI. A caller chooses one synthetic row
+// to stage through Compass, never a direct call to the host commit helper.
+pub(crate) fn staging_guest(scratch: &std::path::Path) -> Result<crate::faculty_artifact::CompiledArtifact> {
+    use crate::rust_faculty::{RustToolchain, build_input_resource, compile_verified_sources};
+    let mut source = RUST_PILE_GUEST_LIB_RS.split("fn hello(").next().unwrap()
+        .replace("__ERLKONIG_GUEST_VERSION__", "1");
+    source.push_str(r#"
+fn hello(host: &abi::Host) -> Result<String, String> {
+    let arg = host.arg_str("row")?.unwrap();
+    let (op, row) = arg.split_once(':').unwrap();
+    let req: Vec<u8> = row.split(',').map(|b| b.parse().unwrap()).collect();
+    host.op(op.parse().unwrap(), &req)?;
+    Ok("staged".to_string())
+}
+"#);
+    let bundle = rust_guest_bundle(&source);
+    let spec = bundle.as_spec(None)?;
+    let tc = RustToolchain::discover()?;
+    let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec)?;
+    Ok(compile_verified_sources(
+        &tc, inputs, &spec,
+        &[("lib.rs", source), ("abi.rs", RUST_PILE_GUEST_ABI_RS.into())], scratch,
+    )?)
+}

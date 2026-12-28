@@ -19,6 +19,7 @@ struct Measurements {
     binds: AtomicUsize,
     opening_error: Mutex<Option<anyhow::Error>>,
     goals: bool,
+    non_delegating: bool,
     replies: Mutex<Vec<(String, bool, String)>>,
     permits: [AtomicUsize; 2],
     queries: [AtomicUsize; 2],
@@ -105,8 +106,15 @@ impl ResidentSessions for Model {
                 .filter(|(t, _)| t.name.starts_with("goals_"))
                 .map(|(t, _)| t.name)
                 .collect::<Vec<_>>();
-            assert_eq!(tools.len(), 11, "ten tools plus the guest-only alias");
-            assert!(tools.contains(&"goals_guest_list"));
+            assert!(tools.contains(&"goals_list"));
+            assert!(tools.contains(&"goals_note"));
+            if self.0.non_delegating {
+                assert!(!tools.contains(&"goals_guest_list"));
+                assert!(native.catalog().hidden_native_names().any(|n| n == "goals_guest_list"));
+            } else {
+                assert_eq!(tools.len(), 11, "ten tools plus the guest-only alias");
+                assert!(tools.contains(&"goals_guest_list"));
+            }
             assert_eq!(tools.iter().filter(|t| **t == "goals_add").count(), 1);
         }
         let tail = native.resumes();
@@ -334,12 +342,14 @@ impl Mind for Script {
                     "goals_add",
                     serde_json::json!({"title":"local guest write"}),
                 ),
-                2 => ("goals_guest_list", serde_json::json!({})),
+                2 if !self.model.0.non_delegating => ("goals_guest_list", serde_json::json!({})),
+                2 => ("goals_list", serde_json::json!({})),
                 3 => (
                     "goals_add",
                     serde_json::json!({"title":"must not fall through"}),
                 ),
                 4 => ("goals_add", serde_json::json!({"title":"after withdrawal"})),
+                5 => ("goals_add", serde_json::json!({"title":"guest reselected"})),
                 _ => unreachable!(),
             }
         } else {
@@ -417,15 +427,21 @@ fn declared(temp: &tempfile::TempDir, model: &Model, names: &[&str]) -> Result<(
 fn declare_named(publisher: &Spawn, model: &Model, name: &str) -> Result<()> {
     let brief = format!("Brief for {name}");
     seed_named_zooid(publisher, name, &brief)?;
+    let mut declare = DeclareWish {
+        model_spec: Some(model.spec()),
+        ..Default::default()
+    };
+    if model.0.non_delegating {
+        declare.launch.rights = Some(faculties::spawn::declaration::Rights::requested(
+            publisher.storage(), &["read".into(), "write".into()],
+        )?);
+    }
     publisher.spawn(&SpawnRequest {
         name: Some(name.into()),
         brief: Some(brief),
         spawner: PUBLISHER.into(),
         place: PlaceWish::Here,
-        declare: DeclareWish {
-            model_spec: Some(model.spec()),
-            ..Default::default()
-        },
+        declare,
         occurrence: None,
     })?;
     let index = NAMES.iter().position(|&n| n == name).unwrap();
@@ -1265,6 +1281,15 @@ fn placement_and_two_residents_borrow_independently_on_one_node() -> Result<()> 
 /// must fail even when a built-in of the same name is present.
 #[test]
 fn resident_goals_guest_tracks_selection_and_live_trust() -> Result<()> {
+    check_resident_goals(false)
+}
+
+#[test]
+fn non_delegating_resident_can_use_reselected_goals_writer() -> Result<()> {
+    check_resident_goals(true)
+}
+
+fn check_resident_goals(non_delegating: bool) -> Result<()> {
     use crate::loaded_faculty::{
         ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID,
         guest_manifest::parse_cargo_toml_manifest, publish_tool_revision_with_roles,
@@ -1274,7 +1299,9 @@ fn resident_goals_guest_tracks_selection_and_live_trust() -> Result<()> {
 
     let temp = tempfile::tempdir()?;
     let mut model = Model::new(1);
-    Arc::get_mut(&mut model.0).unwrap().goals = true;
+    let measurements = Arc::get_mut(&mut model.0).unwrap();
+    measurements.goals = true;
+    measurements.non_delegating = non_delegating;
     let (mut fixture, original) = declared(&temp, &model, &[])?;
     original.storage().close()?;
     let mut node = fixture.node()?;
@@ -1381,10 +1408,10 @@ fn resident_goals_guest_tracks_selection_and_live_trust() -> Result<()> {
             &[],
         )?;
         if tool.name == "goals_add" {
-            add = Some(pin);
+            add = Some((pin, revision, optional, writes));
         }
     }
-    let add = add.context("missing Goals writer")?;
+    let (add, revision, optional, writes) = add.context("missing Goals writer")?;
     declare_named(&publisher, &model, NAMES[0])?;
     let mut runtime = fixture.start()?;
     let step = |n| {
@@ -1396,7 +1423,7 @@ fn resident_goals_guest_tracks_selection_and_live_trust() -> Result<()> {
     assert_eq!(name, "goals_add");
     assert!(!error && text.contains("Added goal"), "{text}");
     let (name, error, text) = step(2);
-    assert_eq!(name, "goals_guest_list");
+    assert_eq!(name, if non_delegating { "goals_list" } else { "goals_guest_list" });
     assert!(!error && text.contains("local guest write"), "{text}");
     with_node(&runtime.node, |node| {
         let view = node.config()?;
@@ -1405,8 +1432,18 @@ fn resident_goals_guest_tracks_selection_and_live_trust() -> Result<()> {
     })?;
     let (_, error, text) = step(3);
     assert!(error && text.contains("not consented"), "{text}");
-    select_workspace_tool(storage, selection, "goals_add", None, &[add])?;
+    let withdrawn = select_workspace_tool(storage, selection, "goals_add", None, &[add])?;
     let (_, error, text) = step(4);
+    assert!(!error && text.contains("Added goal"), "{text}");
+    with_node(&runtime.node, |node| {
+        let view = node.config()?;
+        node.set_trusted_faculty_collection(&view, selection.handle(), true)?;
+        Ok(())
+    })?;
+    select_workspace_tool_pinned_with_roles(
+        storage, selection, "goals_add", revision, &inputs, &digest, &optional, &writes, &[withdrawn],
+    )?;
+    let (_, error, text) = step(5);
     assert!(!error && text.contains("Added goal"), "{text}");
     runtime.finish()?;
     storage.close()
