@@ -1823,3 +1823,103 @@ fn local_mind_online_learning_provision_validates_and_persists_resident_dag_clea
     );
     Ok(())
 }
+
+#[test]
+fn unretire_opening_marks_only_prewrite_incomplete_and_recovers_retired_resident() -> Result<()> {
+    use faculties::relations::{ProfileInput, Relations};
+    use faculties::schemas::relations::DEFAULT_SCOPE_ID as RELATIONS_SCOPE;
+    use triblespace::core::blob::encodings::simplearchive::SimpleArchive;
+    use triblespace::core::blob::Blob;
+    use triblespace::core::collection::{empty_metadata_handle, KeyedCommit};
+    use triblespace::core::inline::Inline;
+    use triblespace::core::repo::{BlobStorePut, KeyedCommitStore, StorageFlush};
+    use triblespace::core::signing::{SigningPublicKey, SigningSignature};
+    use triblespace::core::signing_key_file::{self, LoadedKey};
+
+    let temp = tempfile::tempdir()?;
+    let model = Model::new(1);
+    let (fixture, publisher) = declared(&temp, &model, &NAMES[..1])?;
+    let storage = publisher.storage();
+    let people = Relations::with_storage(storage.clone());
+
+    // Add and retire the resident's persona, matching a dormant resident.
+    let added = people
+        .add(
+            ProfileInput {
+                label: NAMES[0].to_owned(),
+                ..Default::default()
+            },
+            None,
+            &[],
+        )?
+        .value;
+    people.retire(NAMES[0])?;
+    assert!(people.person_state(NAMES[0])?.unwrap().retired);
+
+    // Strand a keyed Relations commit whose payload blob has not arrived yet
+    // (reproducing a retired resident's `people.unretire` failure where
+    // `seed_attached_keyed` cannot fold the unresident foundation).
+    let LoadedKey::Typed(typed) = signing_key_file::load_any(&fixture.layout.default_key())?
+    else {
+        anyhow::bail!("expected keyed test fixture");
+    };
+    let late = entity! { metadata::name: "remote-relations-before-unretire" };
+    let late_blob: Blob<SimpleArchive> = late.facts().to_blob();
+    let late_handle = late_blob.get_handle();
+    storage.with_authored(|writer, runtime| {
+        let signer = writer.key().id();
+        let root = storage.open_collection_write_as(
+            writer.store(),
+            RELATIONS_SCOPE,
+            &signer,
+            runtime,
+        )?;
+        let (record, pub_blob, sig_blob) = KeyedCommit::sign(
+            &typed,
+            root.handle(),
+            Inline::new(late_handle.raw),
+            empty_metadata_handle(),
+        )?;
+        writer.store().put::<SigningPublicKey, _>(pub_blob)?;
+        writer.store().put::<SigningSignature, _>(sig_blob)?;
+        writer.store().insert_keyed_commit(&record)?;
+        writer.store().flush()?;
+        Ok(())
+    })?;
+
+    // With maintenance_enabled=false, unretire_opening fails with BOTH Opening
+    // and IncompleteAttachedRead (so embedded::Residents::reconcile evicts the
+    // dead worker instead of permanently stranding the slot), and writes nothing.
+    let err = super::super::embedded::unretire_opening(&publisher, &people, added.person, false)
+        .expect_err("unresident Relations commit must refuse unretire");
+    assert!(
+        super::super::embedded::Opening::incomplete(&err),
+        "expected Opening::incomplete on pre-write IncompleteAttachedRead: {err:#}"
+    );
+
+    // Once the missing payload blob arrives, unretire_opening with
+    // maintenance_enabled=true prepares Relations Rank9 and unretires cleanly.
+    storage.with_authored(|writer, _| {
+        writer.store().put::<SimpleArchive, _>(late_blob.clone())?;
+        writer.store().flush()?;
+        Ok(())
+    })?;
+    super::super::embedded::unretire_opening(&publisher, &people, added.person, true)?;
+    assert!(!people.person_state(NAMES[0])?.unwrap().retired);
+
+    // Negative control (on a complete store): a non-incomplete error (unknown
+    // person ID) must NEVER receive the Opening marker.
+    let unknown = triblespace::prelude::genid().id;
+    let non_incomplete =
+        super::super::embedded::unretire_opening(&publisher, &people, unknown, true)
+            .expect_err("unknown person must fail");
+    assert!(
+        !super::super::embedded::Opening::incomplete(&non_incomplete),
+        "non-incomplete error must not trigger Opening::incomplete: {non_incomplete:#}"
+    );
+    assert!(
+        !non_incomplete.is::<super::super::embedded::Opening>(),
+        "non-incomplete error must not carry Opening: {non_incomplete:#}"
+    );
+    storage.close()
+}

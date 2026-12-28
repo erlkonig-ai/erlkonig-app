@@ -160,10 +160,10 @@ struct Worker {
 
 /// Only reads made before attempting to publish a run can defer its opening.
 #[derive(Debug)]
-struct Opening;
+pub(super) struct Opening;
 
 impl Opening {
-    fn incomplete(error: &anyhow::Error) -> bool {
+    pub(super) fn incomplete(error: &anyhow::Error) -> bool {
         error.is::<Self>() && error.is::<faculties::storage::IncompleteAttachedRead>()
     }
 }
@@ -172,6 +172,31 @@ impl std::fmt::Display for Opening {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("opening embedded resident")
     }
+}
+
+pub(super) fn unretire_opening(
+    spawn: &Spawn,
+    people: &Relations,
+    person: Id,
+    maintenance_enabled: bool,
+) -> Result<()> {
+    // `Relations::unretire` loads its strict Rank9 view in
+    // `with_relations_view` before `RelationsStorage::update` runs; `commit`
+    // and `ensure_downstream` never return `IncompleteAttachedRead`, so a
+    // typed incomplete read here is strictly pre-write and safe to retry or
+    // evict via `Opening`. Any other (including post-write) error stays
+    // unmarked.
+    super::retry_incomplete_with_prepare(spawn, maintenance_enabled, || {
+        people.unretire(&format!("{person:x}"))
+    })
+    .map_err(|error| {
+        if super::incomplete_read(&error) {
+            error.context(Opening)
+        } else {
+            error
+        }
+    })?;
+    Ok(())
 }
 
 type Bound = Arc<OnceLock<Result<Arc<dyn ResidentSessions>, String>>>;
@@ -676,7 +701,7 @@ fn live(
     {
         Some(state) => {
             if state.retired {
-                people.unretire(&format!("{:x}", state.person))?;
+                unretire_opening(spawn, &people, state.person, maintenance_enabled)?;
             }
             (state.person, state.retired)
         }
