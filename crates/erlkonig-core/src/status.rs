@@ -46,6 +46,11 @@ pub struct NodeStatus {
     #[serde(default)]
     pub mesh_seeds: Vec<String>,
     pub sync_running: bool,
+    /// Elapsed since the controller first observed this sync outage.
+    #[serde(default)]
+    pub sync_off_secs: Option<u64>,
+    #[serde(default)]
+    pub sync_alert_active: bool,
     pub maintenance_running: bool,
     pub services: ServiceState,
     /// The initiating cancellation, kept independently of session/cleanup errors.

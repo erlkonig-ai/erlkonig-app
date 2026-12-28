@@ -66,6 +66,7 @@ pub struct StartupControl {
     immune_tier2: Option<crate::runtime::ImmuneTier2Config>,
     discord_live: Option<crate::runtime::DiscordLiveConfig>,
     periodic_tools: Option<crate::runtime::PeriodicToolsConfig>,
+    pub(crate) sync_alert_after: Duration,
     cutover_manifest: Option<std::path::PathBuf>,
     rust_kits_dir: Option<std::path::PathBuf>,
     rustc_analyzer: Option<crate::code_analyze::RustcAnalyzerConfig>,
@@ -94,6 +95,7 @@ impl StartupControl {
             immune_tier2: None,
             discord_live: None,
             periodic_tools: None,
+            sync_alert_after: Duration::from_secs(900),
             cutover_manifest: None,
             rust_kits_dir: None,
             rustc_analyzer: None,
@@ -189,6 +191,12 @@ impl StartupControl {
         &self,
     ) -> Option<triblespace::core::collection::CollectionHandle> {
         self.models_collection
+    }
+
+    /// How long sync may stay down before the controller warns.
+    pub fn with_sync_alert_after(mut self, after: Duration) -> Self {
+        self.sync_alert_after = after;
+        self
     }
 
     pub fn with_periodic_tools(mut self, config: crate::runtime::PeriodicToolsConfig) -> Self {
