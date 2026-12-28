@@ -1,14 +1,14 @@
 //! End-to-end integration test for `b246c8b1` wired into ordinary `Runtime`
 //! startup over real Streamable HTTP MCP:
-//! - Before trusting `F_A`, Workspace A's loaded Lean `goals_list` refuses
+//! - Before trusting `F_A`, Workspace A's loaded Rust `goals_list` refuses
 //!   while unmigrated Workspace B still runs built-in `goals_list`.
 //! - Trusting `F_A` live (`Runtime::set_trusted_faculty_collection`) enables
-//!   both Workspace A's per-workspace Lean `goals_list` override (with exact
+//!   both Workspace A's per-workspace Rust `goals_list` override (with exact
 //!   parity against built-in `Goals::board`) AND a brand-new unknown-domain
-//!   Lean tool appearing live in HTTP `tools/list` and executing via HTTP
+//!   Rust tool appearing live in HTTP `tools/list` and executing via HTTP
 //!   `tools/call` on the same open session.
 //! - Cold restart (`Runtime::finish()` -> `Runtime::start()`) preserves the
-//!   loaded Lean tools strictly from the pile with zero build directory on disk.
+//!   loaded Rust tools strictly from the pile with zero build directory on disk.
 //! - Revoking trust live immediately refuses the next HTTP `tools/call` even
 //!   though the loaded handler was already cached.
 
@@ -20,8 +20,9 @@ use erlkonig_core::{
     HOST_TARGET, credentials,
     faculty_artifact::{ACTION_FACULTY_COMPILE, FacultyExportSpec},
     init,
-    lean_faculty::{
-        LeanBuildSpec, LeanModuleSource, LeanToolchain, build_input_resource, compile_authorized,
+    rust_faculty::{
+        RustBuildSpec, RustSourceFile, RustDepKit, RustToolchain, build_input_resource,
+        compile_authorized,
     },
     loaded_faculty::{ArtifactPublish, FACULTY_SCOPE_ID, publish_tool_revision},
     node_store::{NodeSettings, NodeStore},
@@ -39,53 +40,31 @@ use triblespace::core::collection::{CollectionStoreExt, private_policy};
 use triblespace::core::repo::{BlobStorePut, CapabilityProofStore, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
-const ATREIDES_LEAN: &str = include_str!("../lean/Atreides.lean");
-const BLAKE3_LEAN: &str = include_str!("../lean/Blake3.lean");
-const TRIBLE_ID_LEAN: &str = include_str!("../lean/TribleId.lean");
-const ATREIDES_HOST_LEAN: &str = include_str!("../lean/AtreidesHost.lean");
-const GOALS_V2_LEAN: &str = include_str!("../lean/GoalsV2.lean");
+#[path = "fixtures/guest_spec.rs"]
+mod guest_spec;
+include!("fixtures/banner_source.rs");
 const GOALS_LIST_SCHEMA: &str = r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"tags":{"type":"array","items":{"type":"string"},"default":[]},"statuses":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#;
 
-const CUSTOM_LEAN: &str = r#"namespace CustomStatus
-def banner : String := "custom-lean-runtime-ok"
-theorem banner_nonempty : banner.length > 0 := by decide
+fn kiln_source(role: &str) -> String {
+    r#"
+use erlkonig_guest::Host;
+use triblespace::prelude::*;
+use triblespace::core::{metadata, repo::BlobStoreGet};
 
-@[export erlkonig_custom_status]
-def run (wsInput : ByteArray) : IO ByteArray :=
-  pure (banner ++ ":" ++ toString wsInput.size).toUTF8
-end CustomStatus
-"#;
+erlkonig_guest::export_faculty! { "erlkonig_kiln_status" => status, }
 
-fn kiln_lean_source(custom_role_hex: &str, desc_attr_hex: &str) -> String {
-    format!(
-        r#"import Atreides
-import AtreidesHost
-
-open Atreides
-open AtreidesHost
-
-namespace KilnStatus
-def KILN_ROLE : ByteArray := idBytes "{custom_role_hex}"
-def ATTR_DESC : ByteArray := idBytes "{desc_attr_hex}"
-
-@[export erlkonig_kiln_status]
-def run (_wsInput : ByteArray) : IO ByteArray := do
-  let vE : VarId := 0
-  let vD : VarId := 1
-  let rows ← solveBatchedIO (leafPattern KILN_ROLE (.var vE) (.const (genId32 ATTR_DESC)) (.var vD))
-  for row in rows do
-    match row.get? vD with
-    | some h32 =>
-      match ← getUtf8Blob? h32 with
-      | some txt =>
-        if txt == "Kiln Blue @ 1220C" then
-          return "kiln-read-verified:Kiln Blue @ 1220C".toUTF8
-      | none => pure ()
-    | none => pure ()
-  pure "kiln-missing-fact".toUTF8
-end KilnStatus
-"#
-    )
+fn status(host: &Host) -> Result<String, String> {
+    let facts = host.facts(id_hex!("ROLE"));
+    let texts = host.texts();
+    for (handle,) in find!((handle: Inline<_>), pattern!(&facts, [{metadata::description: ?handle}])) {
+        let text: anybytes::View<str> = texts.get(handle).map_err(|e| format!("{e:?}"))?;
+        if &*text == "Kiln Blue @ 1220C" {
+            return Ok(format!("kiln-read-verified:{}", &*text));
+        }
+    }
+    Err("kiln-missing-fact".to_owned())
+}
+"#.replace("ROLE", role)
 }
 
 struct McpHttpSession {
@@ -223,9 +202,8 @@ fn call_text(reply: &Value) -> String {
 }
 
 #[test]
-fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_live_revocation() {
-    let tc = LeanToolchain::discover()
-        .expect("Lean 4 toolchain must be installed for Runtime Lean faculty E2E test");
+fn runtime_serves_host_trusted_rust_faculties_over_http_across_cold_restart_and_live_revocation() {
+    let tc = RustToolchain::discover().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let layout = Layout::new(dir.path().join("data"));
     std::fs::create_dir_all(&layout.dir).unwrap();
@@ -264,7 +242,7 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
             .unwrap()
     };
 
-    let faculty_a = make_col("runtime-lean-faculties-a");
+    let faculty_a = make_col("runtime-rust-faculties-a");
     let goals_a = make_col("runtime-goals-a");
     let goals_b = make_col("runtime-goals-b");
 
@@ -285,7 +263,7 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
         )
         .unwrap();
     };
-    add_goal(goals_a.handle(), "Runtime Lean A goal", "doing");
+    add_goal(goals_a.handle(), "Runtime Rust A goal", "doing");
     add_goal(goals_b.handle(), "Runtime Builtin B goal", "todo");
 
     // Compute exact expected goals_list board for Workspace A from built-in Rust Goals::board.
@@ -302,7 +280,7 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
             .text
     };
 
-    // Compile real GoalsV2.lean and CustomStatus.lean into .dylib/.so (HostBytes ABI),
+    // Compile both Rust guests, then remove the build directories.
     // store into faculty_a, and delete both build directories before Runtime ever starts!
     let compile_into = |module_name: &str,
                         export_sym: &str,
@@ -310,54 +288,7 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
                         schema_str: &str,
                         roles: &[Id],
                         source: &str| {
-        let (atr_h, b3_h, tid_h, host_h, src_h) = storage
-            .with_store(|store, _, _| {
-                let atr_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                    .put(ATREIDES_LEAN.to_owned())
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                let b3_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                    .put(BLAKE3_LEAN.to_owned())
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                let tid_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                    .put(TRIBLE_ID_LEAN.to_owned())
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                let host_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                    .put(ATREIDES_HOST_LEAN.to_owned())
-                    .map_err(|e| anyhow!("{e:?}"))?;
-                let h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
-                    store.put(source.to_owned()).map_err(|e| anyhow!("{e:?}"))?;
-                store.flush().map_err(|e| anyhow!("{e:?}"))?;
-                Ok((atr_h, b3_h, tid_h, host_h, h))
-            })
-            .unwrap();
-        let mut modules = Vec::new();
-        if module_name == "GoalsV2" {
-            modules.push(LeanModuleSource {
-                module_name: "Atreides",
-                blob_handle: atr_h,
-            });
-            modules.push(LeanModuleSource {
-                module_name: "Blake3",
-                blob_handle: b3_h,
-            });
-            modules.push(LeanModuleSource {
-                module_name: "TribleId",
-                blob_handle: tid_h,
-            });
-            modules.push(LeanModuleSource {
-                module_name: "AtreidesHost",
-                blob_handle: host_h,
-            });
-        }
-        modules.push(LeanModuleSource {
-            module_name,
-            blob_handle: src_h,
-        });
-        let spec = LeanBuildSpec {
-            entry_module: module_name,
-            modules,
-            exports: vec![FacultyExportSpec::host_bytes(export_sym)],
-        };
+        let spec = guest_spec::spec(&storage, source, export_sym, tool_name == "goals_list");
         let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
         storage
             .with_store(|store, signer, _| {
@@ -388,7 +319,7 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
             &storage,
             faculty_a,
             tool_name,
-            &format!("Runtime Lean {module_name}"),
+            &format!("Runtime Rust {module_name}"),
             schema_str,
             roles,
             export_sym,
@@ -406,26 +337,26 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
     };
 
     compile_into(
-        "GoalsV2",
-        "erlkonig_goals_v2_list",
+        "Goals",
+        "erlkonig_goals_list",
         "goals_list",
         GOALS_LIST_SCHEMA,
         &[GOALS_SCOPE],
-        GOALS_V2_LEAN,
+        &guest_spec::goals(),
     );
     compile_into(
         "CustomStatus",
         "erlkonig_custom_status",
-        "custom_lean_status",
+        "custom_rust_status",
         r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         &[],
-        CUSTOM_LEAN,
+        &banner_source("erlkonig_custom_status", "custom-rust-runtime-ok"),
     );
 
     // Register Workspace A (routed to faculty_a + goals_a) and Workspace B (built-in goals_b only).
     let (ws_a, ws_b) = {
         let mut node = NodeStore::open(&layout.default_pile(), signer.clone()).unwrap();
-        let mut a = Workspace::new("Runtime WS A (Lean)");
+        let mut a = Workspace::new("Runtime WS A (Rust)");
         a.routes.insert(GOALS_SCOPE, goals_a.handle());
         a.routes.insert(FACULTY_SCOPE_ID, faculty_a.handle());
         let view = node.config().unwrap();
@@ -446,13 +377,13 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
 
     // Brand-new tool appears in live HTTP tools/list alongside built-in goals_list (no duplicate!).
     let names = http1.tool_names();
-    assert!(names.iter().any(|n| n == "custom_lean_status"), "{names:?}");
+    assert!(names.iter().any(|n| n == "custom_rust_status"), "{names:?}");
     assert_eq!(
         names.iter().filter(|n| n.as_str() == "goals_list").count(),
         1
     );
 
-    // Before trusting faculty_a: Workspace A's loaded Lean goals_list refuses; unmigrated B succeeds!
+    // Before trusting faculty_a: Workspace A's loaded Rust goals_list refuses; unmigrated B succeeds!
     let refused_a = http1.call("goals_list", json!({"workspace": format!("{ws_a:X}")}));
     assert_eq!(
         refused_a["result"]["isError"],
@@ -465,7 +396,7 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
     );
     let ok_b = call_text(&http1.call("goals_list", json!({"workspace": format!("{ws_b:X}")})));
     assert!(ok_b.contains("Runtime Builtin B goal"), "{ok_b}");
-    assert!(!ok_b.contains("Runtime Lean A goal"), "{ok_b}");
+    assert!(!ok_b.contains("Runtime Rust A goal"), "{ok_b}");
 
     // 2. Trust faculty_a LIVE on the running Runtime (zero restart!):
     let view = runtime1.config().unwrap();
@@ -476,14 +407,14 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
     let ok_a = call_text(&http1.call("goals_list", json!({"workspace": format!("{ws_a:X}")})));
     assert_eq!(
         ok_a, expected_a,
-        "Runtime Lean goals_list must match built-in Goals::board byte-for-byte"
+        "Runtime Rust goals_list must match built-in Goals::board byte-for-byte"
     );
     let ok_custom = call_text(&http1.call(
-        "custom_lean_status",
+        "custom_rust_status",
         json!({"workspace": format!("{ws_a:X}")}),
     ));
     assert!(
-        ok_custom.starts_with("custom-lean-runtime-ok:"),
+        ok_custom.starts_with("custom-rust-runtime-ok:"),
         "{ok_custom}"
     );
 
@@ -492,15 +423,15 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
     let mut runtime2 = Runtime::start(&layout).unwrap();
     let mut http2 = McpHttpSession::open(&runtime2, &layout);
 
-    assert!(http2.tool_names().iter().any(|n| n == "custom_lean_status"));
+    assert!(http2.tool_names().iter().any(|n| n == "custom_rust_status"));
     let cold_a = call_text(&http2.call("goals_list", json!({"workspace": format!("{ws_a:X}")})));
     assert_eq!(cold_a, expected_a);
     let cold_custom = call_text(&http2.call(
-        "custom_lean_status",
+        "custom_rust_status",
         json!({"workspace": format!("{ws_a:X}")}),
     ));
     assert!(
-        cold_custom.starts_with("custom-lean-runtime-ok:"),
+        cold_custom.starts_with("custom-rust-runtime-ok:"),
         "{cold_custom}"
     );
 
@@ -524,9 +455,8 @@ fn runtime_serves_host_trusted_lean_faculties_over_http_across_cold_restart_and_
 }
 
 #[test]
-fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() {
-    let tc = LeanToolchain::discover()
-        .expect("Lean 4 toolchain must be installed for Runtime ConfigMcp Lean E2E test");
+fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_rust_faculty_live() {
+    let tc = RustToolchain::discover().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let layout = Layout::new(dir.path().join("data"));
     std::fs::create_dir_all(&layout.dir).unwrap();
@@ -613,7 +543,7 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
         .unwrap()
         .to_owned();
 
-    // 2. Publish one brand-new Lean 4 tool reading the custom 32-hex domain role into the workspace's faculty collection.
+    // 2. Publish one brand-new Rust tool reading the custom 32-hex domain role into the workspace's faculty collection.
     let faculty_handle = erlkonig_core::config::parse_handle(&faculty_root_str).unwrap();
     let custom_handle = erlkonig_core::config::parse_handle(&custom_root_str).unwrap();
     let storage = Storage::shared_local(layout.default_pile(), Some(layout.default_key()));
@@ -654,40 +584,8 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
         })
         .unwrap();
 
-    let desc_attr_hex = format!("{:X}", triblespace::core::metadata::description.id());
-    let kiln_lean = kiln_lean_source(&custom_role_hex, &desc_attr_hex);
-    let (atr_h, host_h, src_h) = storage
-        .with_store(|store, _, _| {
-            let atr_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                .put(ATREIDES_LEAN.to_owned())
-                .map_err(|e| anyhow!("{e:?}"))?;
-            let host_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> = store
-                .put(ATREIDES_HOST_LEAN.to_owned())
-                .map_err(|e| anyhow!("{e:?}"))?;
-            let h: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
-                store.put(kiln_lean.clone()).map_err(|e| anyhow!("{e:?}"))?;
-            store.flush().map_err(|e| anyhow!("{e:?}"))?;
-            Ok((atr_h, host_h, h))
-        })
-        .unwrap();
-    let spec = LeanBuildSpec {
-        entry_module: "KilnStatus",
-        modules: vec![
-            LeanModuleSource {
-                module_name: "Atreides",
-                blob_handle: atr_h,
-            },
-            LeanModuleSource {
-                module_name: "AtreidesHost",
-                blob_handle: host_h,
-            },
-            LeanModuleSource {
-                module_name: "KilnStatus",
-                blob_handle: src_h,
-            },
-        ],
-        exports: vec![FacultyExportSpec::host_bytes("erlkonig_kiln_status")],
-    };
+    let kiln = kiln_source(&custom_role_hex);
+    let spec = guest_spec::spec(&storage, &kiln, "erlkonig_kiln_status", false);
     let inputs = build_input_resource(&tc.version, &tc.target_triple, &spec).unwrap();
     storage
         .with_store(|store, signer, _| {
@@ -722,7 +620,7 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
         r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         &[custom_role_id],
         "erlkonig_kiln_status",
-        Some(kiln_lean.as_bytes()),
+        Some(kiln.as_bytes()),
         Some(&ArtifactPublish {
             bytes: &compiled.bytes,
             build_input_digest: &hex::encode(compiled.build_inputs.as_bytes()),
@@ -775,9 +673,7 @@ fn runtime_config_mcp_trusts_custom_domain_role_and_revokes_lean_faculty_live() 
 }
 
 #[test]
-fn runtime_faculty_mcp_compiles_proves_hotswaps_rolls_back_and_withdraws_live() {
-    let _tc = LeanToolchain::discover()
-        .expect("Lean 4 toolchain must be installed for live faculty_mcp HTTP E2E test");
+fn runtime_faculty_mcp_compiles_hotswaps_rolls_back_and_withdraws_live() {
     let dir = tempfile::tempdir().unwrap();
     let layout = Layout::new(dir.path().join("data"));
     std::fs::create_dir_all(&layout.dir).unwrap();
@@ -806,7 +702,7 @@ fn runtime_faculty_mcp_compiles_proves_hotswaps_rolls_back_and_withdraws_live() 
     // 1. Create workspace with "faculty" + "faculty-selection" purely over HTTP ConfigMcp.
     let ws0 = http.call_config_mut(
         "config_create_workspace",
-        json!({"label": "Self-Hosted Lean Workshop"}),
+        json!({"label": "Self-Hosted Rust Workshop"}),
     )["workspace"]
         .as_str()
         .unwrap()
@@ -855,45 +751,21 @@ fn runtime_faculty_mcp_compiles_proves_hotswaps_rolls_back_and_withdraws_live() 
         .unwrap()
         .to_owned();
 
-    let lean_v1 = r#"namespace WorkshopCalc
-def tag : String := "calc-v1"
-theorem tag_ok : tag.length = 7 := by decide
-
-@[export erlkonig_calc]
-def run (wsInput : ByteArray) : IO ByteArray :=
-  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
-end WorkshopCalc
-"#;
-    let lean_broken = r#"namespace WorkshopCalc
-def tag : String := "calc-broken"
-theorem tag_ok : tag.length = 7 := by decide
-
-@[export erlkonig_calc]
-def run (_wsInput : ByteArray) : IO ByteArray :=
-  pure tag.toUTF8
-end WorkshopCalc
-"#;
-    let lean_v2 = r#"namespace WorkshopCalc
-def tag : String := "calc-v2"
-theorem tag_ok : tag.length = 7 := by decide
-
-@[export erlkonig_calc]
-def run (wsInput : ByteArray) : IO ByteArray :=
-  pure (tag ++ ":" ++ toString wsInput.size).toUTF8
-end WorkshopCalc
-"#;
+    let guest_v1 = banner_source("erlkonig_calc", "calc-v1");
+    let broken = "compile_error!(\"broken revision\");";
+    let guest_v2 = banner_source("erlkonig_calc", "calc-v2");
     let schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
 
-    // 2. Before host trust: faculty_compile_publish refuses BEFORE invoking Lean!
+    // 2. Before host trust: faculty_compile_publish refuses BEFORE invoking Rust!
     let untrusted_compile = http.call(
         "faculty_compile_publish",
         json!({
             "workspace": ws,
-            "entry_module": "WorkshopCalc",
-            "modules": [{"module_name": "WorkshopCalc", "source": lean_v1}],
+            "crate_root": "lib.rs",
+            "files": [{"path": "lib.rs", "source": guest_v1}],
             "tools": [{
                 "name": "workshop_calc",
-                "description": "Live Lean calculator v1",
+                "description": "Live Rust calculator v1",
                 "input_schema": schema,
                 "entry_symbol": "erlkonig_calc",
             }],
@@ -921,16 +793,16 @@ end WorkshopCalc
         json!({"root": selection_root, "trusted": true}),
     );
 
-    // 4. Broken Lean proof is rejected and publishes ZERO revisions.
+    // 4. Broken Rust source is rejected and publishes ZERO revisions.
     let broken_reply = http.call(
         "faculty_compile_publish",
         json!({
             "workspace": ws,
-            "entry_module": "WorkshopCalc",
-            "modules": [{"module_name": "WorkshopCalc", "source": lean_broken}],
+            "crate_root": "lib.rs",
+            "files": [{"path": "lib.rs", "source": broken}],
             "tools": [{
                 "name": "workshop_calc",
-                "description": "Broken Lean calculator",
+                "description": "Broken Rust calculator",
                 "input_schema": schema,
                 "entry_symbol": "erlkonig_calc",
             }],
@@ -942,9 +814,7 @@ end WorkshopCalc
         "{broken_reply}"
     );
     assert!(
-        broken_reply
-            .to_string()
-            .contains("Lean compile/proof failed"),
+        broken_reply.to_string().contains("Rust compile failed"),
         "{broken_reply}"
     );
     let listed_empty: Value = serde_json::from_str(&call_text(
@@ -954,16 +824,16 @@ end WorkshopCalc
     assert_eq!(listed_empty["revisions"], json!([]));
     assert_eq!(listed_empty["active_tools"], json!([]));
 
-    // 5. Compile & publish proved Lean v1 purely over HTTP MCP -> appears live and executes!
+    // 5. Compile & publish Rust v1 purely over HTTP MCP -> appears live and executes!
     let pub_v1: Value = serde_json::from_str(&call_text(&http.call(
         "faculty_compile_publish",
         json!({
             "workspace": ws,
-            "entry_module": "WorkshopCalc",
-            "modules": [{"module_name": "WorkshopCalc", "source": lean_v1}],
+            "crate_root": "lib.rs",
+            "files": [{"path": "lib.rs", "source": guest_v1}],
             "tools": [{
                 "name": "workshop_calc",
-                "description": "Live Lean calculator v1",
+                "description": "Live Rust calculator v1",
                 "input_schema": schema,
                 "entry_symbol": "erlkonig_calc",
             }],
@@ -981,16 +851,16 @@ end WorkshopCalc
     let out_v1 = call_text(&http.call("workshop_calc", json!({"workspace": ws})));
     assert!(out_v1.starts_with("calc-v1:"), "{out_v1}");
 
-    // 6. Hot-swap to proved Lean v2 on the exact same open HTTP session!
+    // 6. Hot-swap to Rust v2 on the exact same open HTTP session!
     let pub_v2: Value = serde_json::from_str(&call_text(&http.call(
         "faculty_compile_publish",
         json!({
             "workspace": ws,
-            "entry_module": "WorkshopCalc",
-            "modules": [{"module_name": "WorkshopCalc", "source": lean_v2}],
+            "crate_root": "lib.rs",
+            "files": [{"path": "lib.rs", "source": guest_v2}],
             "tools": [{
                 "name": "workshop_calc",
-                "description": "Live Lean calculator v2",
+                "description": "Live Rust calculator v2",
                 "input_schema": schema,
                 "entry_symbol": "erlkonig_calc",
             }],
@@ -1057,8 +927,6 @@ end WorkshopCalc
 
 #[test]
 fn runtime_faculty_mcp_compiles_from_code_collection_and_views_source_without_checkout() {
-    let _tc = LeanToolchain::discover()
-        .expect("Lean 4 toolchain must be installed for Code-backed faculty_mcp E2E test");
     let dir = tempfile::tempdir().unwrap();
     let layout = Layout::new(dir.path().join("data"));
     std::fs::create_dir_all(&layout.dir).unwrap();
@@ -1086,7 +954,7 @@ fn runtime_faculty_mcp_compiles_from_code_collection_and_views_source_without_ch
     // 1. Create workspace (which already includes a private `code` role) + add `faculty`.
     let ws0 = http.call_config_mut(
         "config_create_workspace",
-        json!({"label": "Code-Backed Lean"}),
+        json!({"label": "Code-Backed Rust"}),
     )["workspace"]
         .as_str()
         .unwrap()
@@ -1121,11 +989,11 @@ fn runtime_faculty_mcp_compiles_from_code_collection_and_views_source_without_ch
         json!({"root": faculty_root, "trusted": true}),
     );
 
-    // 2. Build a scratch git repo `demo-lean` with v1 & v2 of `lean/CodeCalc.lean`,
+    // 2. Build a scratch git repo `demo-rust` with v1 & v2 of `src/lib.rs`,
     //    ingest BOTH commits into `Code` purely over HTTP MCP (`code_ingest`), then
     //    DELETE the git repository completely from disk!
-    let repo_dir = dir.path().join("demo-lean");
-    std::fs::create_dir_all(repo_dir.join("lean")).unwrap();
+    let repo_dir = dir.path().join("demo-rust");
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
     let run_git = |args: &[&str]| -> String {
         let out = std::process::Command::new("git")
             .current_dir(&repo_dir)
@@ -1146,17 +1014,9 @@ fn runtime_faculty_mcp_compiles_from_code_collection_and_views_source_without_ch
     };
     run_git(&["init", "-b", "main"]);
 
-    let lean_v1 = r#"namespace CodeCalc
-def banner : String := "code-calc-v1"
-theorem banner_len : banner.length = 12 := by decide
-
-@[export erlkonig_code_calc]
-def run (wsInput : ByteArray) : IO ByteArray :=
-  pure (banner ++ ":" ++ toString wsInput.size).toUTF8
-end CodeCalc
-"#;
-    std::fs::write(repo_dir.join("lean/CodeCalc.lean"), lean_v1).unwrap();
-    run_git(&["add", "lean/CodeCalc.lean"]);
+    let guest_v1 = banner_source("erlkonig_code_calc", "code-calc-v1");
+    std::fs::write(repo_dir.join("src/lib.rs"), &guest_v1).unwrap();
+    run_git(&["add", "src/lib.rs"]);
     run_git(&["commit", "-m", "v1"]);
     let sha_v1 = run_git(&["rev-parse", "HEAD"]);
     call_text(&http.call(
@@ -1164,17 +1024,9 @@ end CodeCalc
         json!({"workspace": ws, "dirs": [repo_dir.to_str().unwrap()], "refs": ["main"]}),
     ));
 
-    let lean_v2 = r#"namespace CodeCalc
-def banner : String := "code-calc-v2"
-theorem banner_len : banner.length = 12 := by decide
-
-@[export erlkonig_code_calc]
-def run (wsInput : ByteArray) : IO ByteArray :=
-  pure (banner ++ ":" ++ toString wsInput.size).toUTF8
-end CodeCalc
-"#;
-    std::fs::write(repo_dir.join("lean/CodeCalc.lean"), lean_v2).unwrap();
-    run_git(&["add", "lean/CodeCalc.lean"]);
+    let guest_v2 = banner_source("erlkonig_code_calc", "code-calc-v2");
+    std::fs::write(repo_dir.join("src/lib.rs"), &guest_v2).unwrap();
+    run_git(&["add", "src/lib.rs"]);
     run_git(&["commit", "-m", "v2"]);
     let sha_v2 = run_git(&["rev-parse", "HEAD"]);
     call_text(&http.call(
@@ -1193,18 +1045,18 @@ end CodeCalc
         "faculty_compile_publish",
         json!({
             "workspace": ws,
-            "entry_module": "CodeCalc",
-            "modules": [{
-                "module_name": "CodeCalc",
+            "crate_root": "lib.rs",
+            "files": [{
+                "path": "lib.rs",
                 "code": {
-                    "repo": "demo-lean",
+                    "repo": "demo-rust",
                     "revision": sha_v1,
-                    "path": "lean/CodeCalc.lean",
+                    "path": "src/lib.rs",
                 }
             }],
             "tools": [{
                 "name": "code_calc",
-                "description": "Code-backed Lean calc v1",
+                "description": "Code-backed Rust calc v1",
                 "input_schema": schema,
                 "entry_symbol": "erlkonig_code_calc",
             }],
@@ -1216,12 +1068,12 @@ end CodeCalc
         .unwrap()
         .to_owned();
 
-    // 4. "View source" via faculty_list(revision: rev_v1) returns exact v1 Lean source & schema!
+    // 4. "View source" via faculty_list(revision: rev_v1) returns exact v1 Rust source & schema!
     let view_v1: Value = serde_json::from_str(&call_text(
         &http.call("faculty_list", json!({"workspace": ws, "revision": rev_v1})),
     ))
     .unwrap();
-    assert_eq!(view_v1["source"].as_str(), Some(lean_v1));
+    assert_eq!(view_v1["source"].as_str(), Some(guest_v1.as_str()));
     assert_eq!(view_v1["input_schema"].as_str(), Some(schema));
     assert_eq!(view_v1["active"], json!(true));
     assert_eq!(view_v1["consented"], json!(true));
@@ -1234,18 +1086,18 @@ end CodeCalc
         "faculty_compile_publish",
         json!({
             "workspace": ws,
-            "entry_module": "CodeCalc",
-            "modules": [{
-                "module_name": "CodeCalc",
+            "crate_root": "lib.rs",
+            "files": [{
+                "path": "lib.rs",
                 "code": {
-                    "repo": "demo-lean",
+                    "repo": "demo-rust",
                     "revision": sha_v2,
-                    "path": "lean/CodeCalc.lean",
+                    "path": "src/lib.rs",
                 }
             }],
             "tools": [{
                 "name": "code_calc",
-                "description": "Code-backed Lean calc v2",
+                "description": "Code-backed Rust calc v2",
                 "input_schema": schema,
                 "entry_symbol": "erlkonig_code_calc",
             }],
@@ -1262,7 +1114,7 @@ end CodeCalc
         &http.call("faculty_list", json!({"workspace": ws, "revision": rev_v2})),
     ))
     .unwrap();
-    assert_eq!(view_v2["source"].as_str(), Some(lean_v2));
+    assert_eq!(view_v2["source"].as_str(), Some(guest_v2.as_str()));
     assert_eq!(view_v2["active"], json!(true));
 
     let out_v2 = call_text(&http.call("code_calc", json!({"workspace": ws})));
@@ -1444,7 +1296,6 @@ fn runtime_controller_notifies_live_stdio_bridge_on_external_faculty_commit_with
 
 #[test]
 fn runtime_faculty_mcp_compiles_rust_guests_with_kit_code_and_hotswaps_live() {
-    use erlkonig_core::rust_faculty::{RustDepKit, RustToolchain};
     use std::path::PathBuf;
 
     let _tc = RustToolchain::discover()
@@ -1544,80 +1395,7 @@ fn runtime_faculty_mcp_compiles_rust_guests_with_kit_code_and_hotswaps_live() {
         "{builtin_board_all}"
     );
 
-    let zero_dep_lib = r#"mod msg;
-use std::ffi::{CStr, c_char, c_int, c_void};
-
-unsafe extern "C" {
-    fn malloc(size: usize) -> *mut u8;
-    fn free(ptr: *mut u8);
-}
-
-#[no_mangle]
-pub extern "C" fn erlkonig_faculty_abi_version() -> u32 { 2 }
-#[no_mangle]
-pub unsafe extern "C" fn erlkonig_faculty_export_kind(name: *const c_char) -> c_int {
-    if name.is_null() { return 0; }
-    let s = unsafe { CStr::from_ptr(name) }.to_bytes();
-    if s == b"erlkonig_rust_calc" { 3 } else { 0 }
-}
-#[no_mangle]
-pub extern "C" fn erlkonig_faculty_init(_: c_int) -> c_int { 0 }
-#[no_mangle]
-pub extern "C" fn erlkonig_faculty_thread_init() {}
-#[no_mangle]
-pub extern "C" fn erlkonig_faculty_thread_finalize() {}
-#[no_mangle]
-pub unsafe extern "C" fn erlkonig_faculty_free(ptr: *mut u8) {
-    if !ptr.is_null() {
-        unsafe { free(ptr); }
-    }
-}
-#[no_mangle]
-pub unsafe extern "C" fn erlkonig_faculty_call_utf8(
-    _: *const c_char,
-    _: *const u8,
-    _: usize,
-    out: *mut *mut u8,
-    len: *mut usize,
-) -> c_int {
-    if !out.is_null() { unsafe { *out = std::ptr::null_mut(); } }
-    if !len.is_null() { unsafe { *len = 0; } }
-    -2
-}
-#[no_mangle]
-pub unsafe extern "C" fn erlkonig_faculty_call_bytes(
-    _: *const c_char,
-    _: *const u8,
-    _: usize,
-    out: *mut *mut u8,
-    len: *mut usize,
-) -> c_int {
-    if !out.is_null() { unsafe { *out = std::ptr::null_mut(); } }
-    if !len.is_null() { unsafe { *len = 0; } }
-    -2
-}
-#[no_mangle]
-pub unsafe extern "C" fn erlkonig_faculty_call_host(
-    _name: *const c_char,
-    _op: *const c_void,
-    _host_free: *const c_void,
-    _ctx: *mut c_void,
-    _in_ptr: *const u8,
-    _in_len: usize,
-    out_ptr: *mut *mut u8,
-    out_len: *mut usize,
-) -> c_int {
-    let bytes = msg::banner().into_bytes();
-    let buf = unsafe { malloc(bytes.len().max(1)) };
-    if buf.is_null() { return -3; }
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
-        *out_ptr = buf;
-        *out_len = bytes.len();
-    }
-    0
-}
-"#;
+    let zero_dep_lib = include_str!("fixtures/banner.rs");
     let zero_dep_msg_v1 = "pub fn banner() -> String { \"rust-calc-v1\".to_owned() }\n";
     let empty_schema = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
 
@@ -1787,15 +1565,7 @@ pub unsafe extern "C" fn erlkonig_faculty_call_host(
     //    git checkout, and compile + publish `goals_list` strictly from `Code` + pinned kit!
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let guests_dir = manifest_dir.join("../../guests");
-    let kit_target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
-        .map_or_else(|| guests_dir.join("target"), PathBuf::from);
-    let kit = RustDepKit::from_cargo_build(
-        &guests_dir,
-        "erlkonig-goals-guest",
-        &["anybytes", "anyhow", "erlkonig_guest", "triblespace"],
-        &kit_target,
-    )
-    .expect("build pinned erlkonig-guest RustDepKit");
+    let kit = guest_spec::kit().clone();
     let expected_kit_digest = hex::encode(kit.digest().unwrap());
     let expected_kit_source_digest = hex::encode(kit.source_digest().unwrap());
     assert_ne!(expected_kit_source_digest, expected_kit_digest);
@@ -2014,7 +1784,6 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
     use std::path::PathBuf;
 
     use erlkonig_core::loaded_faculty::FACULTY_SELECTION_SCOPE_ID;
-    use erlkonig_core::rust_faculty::{RustDepKit, RustToolchain};
 
     let _tc = RustToolchain::discover()
         .expect("rustc must be installed for live Rust write-guest HTTP E2E test");
@@ -2177,15 +1946,7 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
     // Register pinned `erlkonig-guest` kit and ingest real `guests/goals` into `Code`.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let guests_dir = manifest_dir.join("../../guests");
-    let kit_target = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
-        .map_or_else(|| guests_dir.join("target"), PathBuf::from);
-    let kit = RustDepKit::from_cargo_build(
-        &guests_dir,
-        "erlkonig-goals-guest",
-        &["anybytes", "anyhow", "erlkonig_guest", "triblespace"],
-        &kit_target,
-    )
-    .expect("build pinned erlkonig-guest RustDepKit");
+    let kit = guest_spec::kit().clone();
     runtime
         .register_rust_dep_kit("erlkonig-guest", kit)
         .unwrap();

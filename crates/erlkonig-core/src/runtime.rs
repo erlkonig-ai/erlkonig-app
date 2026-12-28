@@ -792,7 +792,7 @@ impl Runtime {
         let hosted_mcp_url = mcp_url.clone();
         let hosted_storage = shared_storage.clone();
         let hosted_authority = hosted_mcp.clone();
-        let lean_cache_dir = layout.dir.join("lean-faculty-cache");
+        let faculty_cache_dir = layout.dir.join("faculty-cache");
         let mcp_tool_changes = tool_list_changes.clone();
         let controller_tool_changes = tool_list_changes;
         let node_trust = node.clone();
@@ -803,7 +803,7 @@ impl Runtime {
                         .trusted_faculty_collections()
                 }),
             )
-            .with_local_cache_dir(lean_cache_dir)
+            .with_local_cache_dir(faculty_cache_dir)
             .with_rust_dep_kits(rust_dep_kits.clone()),
         );
         #[cfg(feature = "embedded-drive")]

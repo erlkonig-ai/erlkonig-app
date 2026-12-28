@@ -1,10 +1,10 @@
 //! Host-owned workspace substrate MCP tools for inspecting, compiling,
-//! publishing, pinning, rolling back, and withdrawing loaded Lean 4 and native
+//! publishing, pinning, rolling back, and withdrawing loaded native
 //! Rust faculties over live Streamable HTTP MCP (`b246c8b1`).
 //!
 //! These tools belong strictly to the host substrate (never overridable by
 //! loaded faculties) and enforce host trust consent (`trusted_faculty_collections`)
-//! and collection WRITE admission BEFORE invoking `lean`, `rustc`, or `cc`.
+//! and collection WRITE admission BEFORE invoking `rustc`.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -25,10 +25,6 @@ use triblespace::core::repo::{BlobStoreGet, SnapshotSource, StorageFlush};
 use triblespace::prelude::*;
 
 use crate::faculty_artifact::FacultyExportSpec;
-use crate::lean_faculty::{
-    LeanBuildSpec, LeanModuleSource, LeanToolchain, OwnedLeanSourceBundle, build_input_resource,
-    compile_verified_sources, source_bundle_digest,
-};
 use crate::loaded_faculty::{
     self, ArtifactPublish, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, FacultyToolRevision,
     SourceBundlePublish, TOOL_REVISION_TAG, TOOL_SELECTION_TAG, active_workspace_tools,
@@ -68,8 +64,8 @@ pub(crate) const FACULTY_LIST: Tool = Tool {
 
 pub(crate) const FACULTY_COMPILE_PUBLISH: Tool = Tool {
     name: "faculty_compile_publish",
-    description: "Compile one or more Lean 4 modules (language='lean', default when modules/entry_module are given) OR a native Rust guest crate (either inline/Code crate_root+files+tools, OR manifest={repo,path}+revisions reading [package.metadata.erlkonig] from Code and resolving standard tool schemas from the running host's NativeFaculties) and publish the resulting content-addressed native faculty tool revision(s) into this workspace's faculty collection. Requires the workspace's faculty collection to be BOTH host-trusted (via config_set_trusted_faculty_collection) AND WRITE-admitted before reading Code or invoking Lean, rustc, or the C compiler. Failed proofs or compilation errors publish nothing and leave active revisions serving undisturbed. Omitted activate defaults to false in manifest mode (so optional/write roles are never silently pinned) and true in inline Lean/Rust mode. Publishing with activate=false requires a workspace faculty-selection role (without one, maximal published revisions in faculty are immediately active; add faculty-selection or pass activate=true explicitly); when activate=true and the workspace also routes a host-trusted writable faculty-selection collection, updates the workspace selection pin atomically after publication.",
-    input_schema: r#"{"type":"object","properties":{"language":{"type":"string","enum":["lean","rust"]},"entry_module":{"type":"string","minLength":1},"modules":{"type":"array","minItems":1,"items":{"type":"object","properties":{"module_name":{"type":"string","minLength":1},"source":{"type":"string","minLength":1},"code":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"revision":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","revision","path"],"additionalProperties":false}},"required":["module_name"],"additionalProperties":false}},"crate_root":{"type":"string","minLength":1},"files":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"source":{"type":"string","minLength":1},"code":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"revision":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","revision","path"],"additionalProperties":false}},"required":["path"],"additionalProperties":false}},"kit":{"type":"string","minLength":1},"manifest":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","path"],"additionalProperties":false},"revisions":{"type":"object","minProperties":1,"additionalProperties":{"type":"string","minLength":1}},"repo_names":{"type":"object","additionalProperties":{"type":"string","minLength":1}},"supersedes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}},"tools":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"description":{"type":"string","minLength":1},"input_schema":{"type":"string","minLength":1},"entry_symbol":{"type":"string","minLength":1},"required_roles":{"type":"array","items":{"type":"string"},"default":[]},"optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"write_roles":{"type":"array","items":{"type":"string"},"default":[]},"supersedes":{"type":"array","items":{"type":"string"}}},"required":["name","description","input_schema","entry_symbol"],"additionalProperties":false}},"activate":{"type":"boolean"}},"additionalProperties":false}"#,
+    description: "Compile a native Rust guest crate (either inline/Code crate_root+files+tools, OR manifest={repo,path}+revisions reading [package.metadata.erlkonig] from Code and resolving standard tool schemas from the running host's NativeFaculties) and publish the resulting content-addressed native faculty tool revision(s) into this workspace's faculty collection. Requires the workspace's faculty collection to be BOTH host-trusted (via config_set_trusted_faculty_collection) AND WRITE-admitted before reading Code or invoking rustc. Compilation errors publish nothing and leave active revisions serving undisturbed. Omitted activate defaults to false in manifest mode (so optional/write roles are never silently pinned) and true in inline Rust mode. Publishing with activate=false requires a workspace faculty-selection role (without one, maximal published revisions in faculty are immediately active; add faculty-selection or pass activate=true explicitly); when activate=true and the workspace also routes a host-trusted writable faculty-selection collection, updates the workspace selection pin atomically after publication.",
+    input_schema: r#"{"type":"object","properties":{"language":{"type":"string","enum":["rust"]},"crate_root":{"type":"string","minLength":1},"files":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"source":{"type":"string","minLength":1},"code":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"revision":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","revision","path"],"additionalProperties":false}},"required":["path"],"additionalProperties":false}},"kit":{"type":"string","minLength":1},"manifest":{"type":"object","properties":{"repo":{"type":"string","minLength":1},"path":{"type":"string","minLength":1}},"required":["repo","path"],"additionalProperties":false},"revisions":{"type":"object","minProperties":1,"additionalProperties":{"type":"string","minLength":1}},"repo_names":{"type":"object","additionalProperties":{"type":"string","minLength":1}},"supersedes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}},"tools":{"type":"array","minItems":1,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"description":{"type":"string","minLength":1},"input_schema":{"type":"string","minLength":1},"entry_symbol":{"type":"string","minLength":1},"required_roles":{"type":"array","items":{"type":"string"},"default":[]},"optional_roles":{"type":"array","items":{"type":"string"},"default":[]},"write_roles":{"type":"array","items":{"type":"string"},"default":[]},"supersedes":{"type":"array","items":{"type":"string"}}},"required":["name","description","input_schema","entry_symbol"],"additionalProperties":false}},"activate":{"type":"boolean"}},"additionalProperties":false}"#,
 };
 
 pub(crate) const FACULTY_SELECT: Tool = Tool {
@@ -107,14 +103,6 @@ struct CodeSourceRef {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModuleArg {
-    module_name: String,
-    source: Option<String>,
-    code: Option<CodeSourceRef>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RustFileArg {
     path: String,
     source: Option<String>,
@@ -148,8 +136,6 @@ struct ManifestArg {
 #[serde(deny_unknown_fields)]
 struct CompilePublishArgs {
     language: Option<String>,
-    entry_module: Option<String>,
-    modules: Option<Vec<ModuleArg>>,
     crate_root: Option<String>,
     files: Option<Vec<RustFileArg>>,
     kit: Option<String>,
@@ -161,30 +147,22 @@ struct CompilePublishArgs {
     activate: Option<bool>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CompileLanguage {
-    Lean,
-    Rust,
-}
-
-fn select_compile_language(args: &CompilePublishArgs) -> Result<CompileLanguage> {
-    let has_lean = args.entry_module.is_some() || args.modules.is_some();
+fn validate_compile_request(args: &CompilePublishArgs) -> Result<()> {
+    if let Some(lang) = args.language.as_deref()
+        && lang != "rust"
+    {
+        return Err(mcp::invalid_arguments(format!(
+            "unsupported faculty language {lang:?} (expected rust)"
+        )));
+    }
     let has_rust_inline = args.crate_root.is_some() || args.files.is_some() || args.kit.is_some();
-    let has_manifest = args.manifest.is_some();
     let has_manifest_only =
         args.revisions.is_some() || args.repo_names.is_some() || args.supersedes.is_some();
 
-    if has_manifest {
-        if let Some(lang) = args.language.as_deref()
-            && lang != "rust"
-        {
-            return Err(mcp::invalid_arguments(format!(
-                "manifest compile request requires language \"rust\" (got {lang:?})"
-            )));
-        }
-        if has_lean || has_rust_inline || args.tools.is_some() {
+    if let Some(m) = &args.manifest {
+        if has_rust_inline || args.tools.is_some() {
             return Err(mcp::invalid_arguments(
-                "manifest compile request cannot be combined with inline Lean/Rust fields (entry_module, modules, crate_root, files, kit, tools)",
+                "manifest compile request cannot be combined with inline Rust fields (crate_root, files, kit, tools)",
             ));
         }
         if args.revisions.as_ref().is_none_or(BTreeMap::is_empty) {
@@ -192,7 +170,6 @@ fn select_compile_language(args: &CompilePublishArgs) -> Result<CompileLanguage>
                 "manifest compile request requires non-empty revisions map",
             ));
         }
-        let m = args.manifest.as_ref().expect("checked above");
         if m.repo.trim().is_empty() || m.path.trim().is_empty() {
             return Err(mcp::invalid_arguments(
                 "manifest.repo and manifest.path must be non-empty",
@@ -208,7 +185,7 @@ fn select_compile_language(args: &CompilePublishArgs) -> Result<CompileLanguage>
                 m.repo
             )));
         }
-        return Ok(CompileLanguage::Rust);
+        return Ok(());
     }
 
     if has_manifest_only {
@@ -222,49 +199,12 @@ fn select_compile_language(args: &CompilePublishArgs) -> Result<CompileLanguage>
         ));
     }
 
-    let lang = match args.language.as_deref() {
-        Some("lean") => CompileLanguage::Lean,
-        Some("rust") => CompileLanguage::Rust,
-        Some(other) => {
-            return Err(mcp::invalid_arguments(format!(
-                "unsupported faculty language {other:?} (expected \"lean\" or \"rust\")"
-            )));
-        }
-        None => {
-            if has_rust_inline && !has_lean {
-                CompileLanguage::Rust
-            } else {
-                CompileLanguage::Lean
-            }
-        }
-    };
-    match lang {
-        CompileLanguage::Lean => {
-            if has_rust_inline {
-                return Err(mcp::invalid_arguments(
-                    "Lean compile request cannot include Rust fields (crate_root, files, kit)",
-                ));
-            }
-            if args.entry_module.is_none() || args.modules.is_none() {
-                return Err(mcp::invalid_arguments(
-                    "Lean compile request requires both entry_module and modules",
-                ));
-            }
-        }
-        CompileLanguage::Rust => {
-            if has_lean {
-                return Err(mcp::invalid_arguments(
-                    "Rust compile request cannot include Lean fields (entry_module, modules)",
-                ));
-            }
-            if args.crate_root.is_none() || args.files.is_none() {
-                return Err(mcp::invalid_arguments(
-                    "Rust compile request requires both crate_root and files",
-                ));
-            }
-        }
+    if args.crate_root.is_none() || args.files.is_none() {
+        return Err(mcp::invalid_arguments(
+            "Rust compile request requires both crate_root and files",
+        ));
     }
-    Ok(lang)
+    Ok(())
 }
 
 fn resolve_inline_or_code(
@@ -911,7 +851,7 @@ pub(crate) fn call_faculty_tool(
         }
         "faculty_compile_publish" => {
             let args: CompilePublishArgs = mcp::decode_arguments(arguments)?;
-            let language = select_compile_language(&args)?;
+            validate_compile_request(&args)?;
             let activate = args.activate.unwrap_or(args.manifest.is_none());
             let faculty_handle = storage
                 .collection_routes()
@@ -922,7 +862,7 @@ pub(crate) fn call_faculty_tool(
                     )
                 })?;
 
-            // Host consent gate BEFORE reading Code or invoking Lean, rustc, or C compiler (`c4bffb47`).
+            // Host consent gate BEFORE reading Code or invoking rustc (`c4bffb47`).
             if !trusted_collections.contains(&faculty_handle) {
                 bail!(
                     "host has not consented to compile or publish native faculties into untrusted collection {}; trust it first via config_set_trusted_faculty_collection",
@@ -1106,375 +1046,210 @@ pub(crate) fn call_faculty_tool(
                 });
             }
 
-            match language {
-                CompileLanguage::Lean => {
-                    let entry_module = args.entry_module.as_deref().expect("validated above");
-                    let modules = args.modules.as_deref().expect("validated above");
-                    let mut resolved_modules: Vec<(String, String)> =
-                        Vec::with_capacity(modules.len());
-                    for m in modules {
-                        let source_text = resolve_inline_or_code(
-                            storage,
-                            "module",
-                            &m.module_name,
-                            &m.source,
-                            &m.code,
-                        )?;
-                        resolved_modules.push((m.module_name.clone(), source_text));
-                    }
-                    let tc = LeanToolchain::discover()
-                        .map_err(|e| anyhow!("discover Lean 4 toolchain: {e}"))?;
-                    let mut module_specs = Vec::with_capacity(resolved_modules.len());
-                    let mut module_sources = Vec::with_capacity(resolved_modules.len());
-                    for (module_name, source_text) in &resolved_modules {
-                        let blob_handle: Inline<
-                            inlineencodings::Handle<blobencodings::UTF8String>,
-                        > = IntoBlob::<blobencodings::UTF8String>::to_blob(source_text.clone())
-                            .get_handle()
-                            .into();
-                        module_specs.push(LeanModuleSource {
-                            module_name: module_name.as_str(),
-                            blob_handle,
-                        });
-                        module_sources.push((module_name.as_str(), source_text.clone()));
-                    }
-                    let exports: Vec<FacultyExportSpec> = seen_exports
-                        .iter()
-                        .map(|sym| FacultyExportSpec::host_bytes(sym.as_str()))
-                        .collect();
-                    let spec = LeanBuildSpec {
-                        entry_module,
-                        modules: module_specs,
-                        exports,
-                    };
-                    let build_inputs = build_input_resource(&tc.version, &tc.target_triple, &spec)
-                        .map_err(|e| anyhow!("compute Lean build input digest: {e}"))?;
-
-                    let (compiled, reused_artifact) = if let Some(reused) =
-                        loaded_faculty::find_reusable_compiled_artifact(
+            let crate_root = effective_crate_root.as_deref().expect("validated above");
+            let files = effective_files.as_deref().expect("validated above");
+            let tc = RustToolchain::discover_for_host()
+                .map_err(|e| anyhow!("discover Rust toolchain: {e}"))?;
+            let selected_kit: Option<(&str, RustDepKit, String, String, &'static str)> =
+                match effective_kit.as_deref() {
+                    Some(kit_name) => {
+                        let (kit, kit_source) = if let Some(host_kit) = rust_dep_kits.get(kit_name)
+                        {
+                            (host_kit.clone(), "host")
+                        } else if let Some((_, pile_kit)) = loaded_faculty::find_pile_rust_dep_kit(
                             storage,
                             faculty_col,
-                            build_inputs,
                             &tc.target_triple,
                             &tc.version,
+                            Some(kit_name),
+                            None,
                         )? {
-                        (reused, true)
-                    } else {
-                        #[cfg(test)]
-                        record_compile_publish_invocation();
-                        let temp_dir = ScratchBuildDir::create("erlkonig-lean-build")?;
-                        let compiled = compile_verified_sources(
-                            &tc,
-                            build_inputs,
-                            &spec,
-                            &module_sources,
-                            &temp_dir.0,
-                        )
-                        .map_err(|e| anyhow!("Lean compile/proof failed (nothing published): {e}"))?;
-                        drop(temp_dir);
-                        (compiled, false)
-                    };
-
-                    let build_input_hex = hex::encode(compiled.build_inputs.as_bytes());
-                    let artifact_hex = hex::encode(compiled.artifact_resource.as_bytes());
-                    let owned_bundle = OwnedLeanSourceBundle::from_spec(&spec)
-                        .map_err(|e| anyhow!("encode Lean source bundle: {e}"))?;
-                    let bundle_bytes = owned_bundle.encode();
-                    let source_digest_hex = hex::encode(source_bundle_digest(&bundle_bytes));
-                    let module_source_refs: Vec<&str> = resolved_modules
-                        .iter()
-                        .map(|(_, src)| src.as_str())
-                        .collect();
-                    let source_bundle_publish = SourceBundlePublish {
-                        bundle_bytes: &bundle_bytes,
-                        module_sources: &module_source_refs,
-                        source_digest: &source_digest_hex,
-                    };
-                    let entry_source = resolved_modules
-                        .iter()
-                        .find(|(name, _)| name == entry_module)
-                        .map(|(_, src)| src.as_bytes())
-                        .unwrap_or_else(|| resolved_modules[0].1.as_bytes());
-
-                    let mut published = Vec::with_capacity(prepared_tools.len());
-                    for tool in prepared_tools {
-                        let supersedes = match tool.explicit_supersedes {
-                            Some(ids) => ids,
-                            None => maximal_revision_heads_for_tool(storage, &tool.name)?,
-                        };
-                        let rev_id = publish_tool_revision_with_bundle(
-                            storage,
-                            faculty_col,
-                            &tool.name,
-                            &tool.description,
-                            &tool.input_schema,
-                            &tool.required_roles,
-                            &tool.optional_roles,
-                            &tool.write_roles,
-                            &tool.entry_symbol,
-                            Some(entry_source),
-                            Some(&source_bundle_publish),
-                            Some(&ArtifactPublish {
-                                bytes: &compiled.bytes,
-                                build_input_digest: &build_input_hex,
-                                artifact_digest: &artifact_hex,
-                                target: &tc.target_triple,
-                                toolchain: Some(&tc.version),
-                            }),
-                            &supersedes,
-                        )?;
-                        let selection_id = if let Some(sel_col) = selection_col {
-                            let prev_sel = maximal_selection_heads_for_tool(storage, &tool.name)?;
-                            let sel = select_workspace_tool_pinned_with_source(
-                                storage,
-                                sel_col,
-                                &tool.name,
-                                rev_id,
-                                Some(&build_input_hex),
-                                Some(&artifact_hex),
-                                Some(&source_digest_hex),
-                                &tool.optional_roles,
-                                &tool.write_roles,
-                                &prev_sel,
-                            )?;
-                            Some(format!("{sel:X}"))
+                            (pile_kit, "pile")
                         } else {
-                            None
+                            bail!(
+                                "unknown Rust dependency kit {kit_name:?}; check faculty_list for host-registered rust_kits or pile_rust_kits"
+                            );
                         };
-                        published.push(json!({
-                            "tool": tool.name,
-                            "revision": format!("{rev_id:X}"),
-                            "superseded": supersedes.iter().map(|id| format!("{id:X}")).collect::<Vec<_>>(),
-                            "selection": selection_id,
-                        }));
+                        let digest = kit.digest().map_err(|e| {
+                            anyhow!("validate Rust dependency kit {kit_name:?}: {e}")
+                        })?;
+                        let source_digest = kit.source_digest().map_err(|e| {
+                            anyhow!("validate Rust dependency kit {kit_name:?}: {e}")
+                        })?;
+                        Some((
+                            kit_name,
+                            kit,
+                            hex::encode(digest),
+                            hex::encode(source_digest),
+                            kit_source,
+                        ))
                     }
+                    None => None,
+                };
 
-                    tools_changed = activate && !published.is_empty();
-                    json!({
-                        "language": "lean",
-                        "toolchain": tc.version,
-                        "target_triple": tc.target_triple,
-                        "source_digest": source_digest_hex,
-                        "module_count": resolved_modules.len(),
-                        "build_input_digest": build_input_hex,
-                        "artifact_digest": artifact_hex,
-                        "artifact_bytes": compiled.bytes.len(),
-                        "reused_artifact": reused_artifact,
-                        "activated": activate,
-                        "published": published,
-                    })
-                }
-                CompileLanguage::Rust => {
-                    let crate_root = effective_crate_root.as_deref().expect("validated above");
-                    let files = effective_files.as_deref().expect("validated above");
-                    let tc = RustToolchain::discover_for_host()
-                        .map_err(|e| anyhow!("discover Rust toolchain: {e}"))?;
-                    let selected_kit: Option<(&str, RustDepKit, String, String, &'static str)> =
-                        match effective_kit.as_deref() {
-                            Some(kit_name) => {
-                                let (kit, kit_source) = if let Some(host_kit) =
-                                    rust_dep_kits.get(kit_name)
-                                {
-                                    (host_kit.clone(), "host")
-                                } else if let Some((_, pile_kit)) =
-                                    loaded_faculty::find_pile_rust_dep_kit(
-                                        storage,
-                                        faculty_col,
-                                        &tc.target_triple,
-                                        &tc.version,
-                                        Some(kit_name),
-                                        None,
-                                    )?
-                                {
-                                    (pile_kit, "pile")
-                                } else {
-                                    bail!(
-                                        "unknown Rust dependency kit {kit_name:?}; check faculty_list for host-registered rust_kits or pile_rust_kits"
-                                    );
-                                };
-                                let digest = kit.digest().map_err(|e| {
-                                    anyhow!("validate Rust dependency kit {kit_name:?}: {e}")
-                                })?;
-                                let source_digest = kit.source_digest().map_err(|e| {
-                                    anyhow!("validate Rust dependency kit {kit_name:?}: {e}")
-                                })?;
-                                Some((
-                                    kit_name,
-                                    kit,
-                                    hex::encode(digest),
-                                    hex::encode(source_digest),
-                                    kit_source,
-                                ))
-                            }
-                            None => None,
-                        };
-
-                    let mut resolved_files: Vec<(String, String)> = Vec::with_capacity(files.len());
-                    for f in files {
-                        let source_text =
-                            resolve_inline_or_code(storage, "file", &f.path, &f.source, &f.code)?;
-                        resolved_files.push((f.path.clone(), source_text));
-                    }
-
-                    let mut file_specs = Vec::with_capacity(resolved_files.len());
-                    let mut file_sources = Vec::with_capacity(resolved_files.len());
-                    for (path, source_text) in &resolved_files {
-                        let blob_handle: Inline<
-                            inlineencodings::Handle<blobencodings::UTF8String>,
-                        > = IntoBlob::<blobencodings::UTF8String>::to_blob(source_text.clone())
-                            .get_handle()
-                            .into();
-                        file_specs.push(RustSourceFile {
-                            path: path.as_str(),
-                            blob_handle,
-                        });
-                        file_sources.push((path.as_str(), source_text.clone()));
-                    }
-                    let exports: Vec<FacultyExportSpec> = seen_exports
-                        .iter()
-                        .map(|sym| FacultyExportSpec::host_bytes(sym.as_str()))
-                        .collect();
-                    let spec = RustBuildSpec {
-                        crate_root,
-                        files: file_specs,
-                        exports,
-                        kit: selected_kit.as_ref().map(|(_, kit, _, _, _)| kit),
-                    };
-                    let build_inputs =
-                        rust_faculty::build_input_resource(&tc.version, &tc.target_triple, &spec)
-                            .map_err(|e| anyhow!("compute Rust build input digest: {e}"))?;
-
-                    let (compiled, reused_artifact) = if let Some(reused) =
-                        loaded_faculty::find_reusable_compiled_artifact(
-                            storage,
-                            faculty_col,
-                            build_inputs,
-                            &tc.target_triple,
-                            &tc.version,
-                        )? {
-                        (reused, true)
-                    } else {
-                        #[cfg(test)]
-                        record_compile_publish_invocation();
-                        let temp_dir = ScratchBuildDir::create("erlkonig-rust-build")?;
-                        let compiled = rust_faculty::compile_verified_sources(
-                            &tc,
-                            build_inputs,
-                            &spec,
-                            &file_sources,
-                            &temp_dir.0,
-                        )
-                        .map_err(|e| anyhow!("Rust compile failed (nothing published): {e}"))?;
-                        drop(temp_dir);
-                        (compiled, false)
-                    };
-
-                    let build_input_hex = hex::encode(compiled.build_inputs.as_bytes());
-                    let artifact_hex = hex::encode(compiled.artifact_resource.as_bytes());
-                    let bundle_bytes = OwnedRustSourceBundle::from_spec(
-                        &spec,
-                        selected_kit.as_ref().map(|(name, _, _, _, _)| *name),
-                    )
-                    .map_err(|e| anyhow!("encode Rust source bundle: {e}"))?
-                    .encode();
-                    let source_digest_hex = hex::encode(source_bundle_digest(&bundle_bytes));
-                    let file_source_refs: Vec<&str> =
-                        resolved_files.iter().map(|(_, src)| src.as_str()).collect();
-                    let source_bundle_publish = SourceBundlePublish {
-                        bundle_bytes: &bundle_bytes,
-                        module_sources: &file_source_refs,
-                        source_digest: &source_digest_hex,
-                    };
-                    let root_source = resolved_files
-                        .iter()
-                        .find(|(path, _)| path == crate_root)
-                        .map(|(_, src)| src.as_bytes())
-                        .unwrap_or_else(|| resolved_files[0].1.as_bytes());
-
-                    let mut published = Vec::with_capacity(prepared_tools.len());
-                    for tool in prepared_tools {
-                        let supersedes = match tool.explicit_supersedes {
-                            Some(ids) => ids,
-                            None => maximal_revision_heads_for_tool(storage, &tool.name)?,
-                        };
-                        let rev_id = publish_tool_revision_with_bundle(
-                            storage,
-                            faculty_col,
-                            &tool.name,
-                            &tool.description,
-                            &tool.input_schema,
-                            &tool.required_roles,
-                            &tool.optional_roles,
-                            &tool.write_roles,
-                            &tool.entry_symbol,
-                            Some(root_source),
-                            Some(&source_bundle_publish),
-                            Some(&ArtifactPublish {
-                                bytes: &compiled.bytes,
-                                build_input_digest: &build_input_hex,
-                                artifact_digest: &artifact_hex,
-                                target: &tc.target_triple,
-                                toolchain: Some(&tc.version),
-                            }),
-                            &supersedes,
-                        )?;
-                        let selection_id = if let Some(sel_col) = selection_col {
-                            let prev_sel = maximal_selection_heads_for_tool(storage, &tool.name)?;
-                            let sel = select_workspace_tool_pinned_with_source(
-                                storage,
-                                sel_col,
-                                &tool.name,
-                                rev_id,
-                                Some(&build_input_hex),
-                                Some(&artifact_hex),
-                                Some(&source_digest_hex),
-                                &tool.optional_roles,
-                                &tool.write_roles,
-                                &prev_sel,
-                            )?;
-                            Some(format!("{sel:X}"))
-                        } else {
-                            None
-                        };
-                        published.push(json!({
-                            "tool": tool.name,
-                            "revision": format!("{rev_id:X}"),
-                            "superseded": supersedes.iter().map(|id| format!("{id:X}")).collect::<Vec<_>>(),
-                            "selection": selection_id,
-                        }));
-                    }
-
-                    tools_changed = activate && !published.is_empty();
-                    let mut resp = json!({
-                        "language": "rust",
-                        "toolchain": tc.version,
-                        "target_triple": tc.target_triple,
-                        "source_digest": source_digest_hex,
-                        "file_count": resolved_files.len(),
-                        "kit": selected_kit.as_ref().map(|(name, _, _, _, _)| *name),
-                        "kit_source": selected_kit.as_ref().map(|(_, _, _, _, src)| *src),
-                        "kit_digest": selected_kit.as_ref().map(|(_, _, digest, _, _)| digest.as_str()),
-                        "kit_source_digest": selected_kit
-                            .as_ref()
-                            .map(|(_, _, _, source_digest, _)| source_digest.as_str()),
-                        "build_input_digest": build_input_hex,
-                        "artifact_digest": artifact_hex,
-                        "artifact_bytes": compiled.bytes.len(),
-                        "reused_artifact": reused_artifact,
-                        "activated": activate,
-                        "published": published,
-                    });
-                    if let Some(((m_repo, m_rev, m_path), schema_source)) = manifest_meta {
-                        resp["manifest_code_ref"] = json!({
-                            "repo": m_repo,
-                            "revision": m_rev,
-                            "path": m_path,
-                        });
-                        resp["schema_source"] = Value::String(schema_source);
-                    }
-                    resp
-                }
+            let mut resolved_files: Vec<(String, String)> = Vec::with_capacity(files.len());
+            for f in files {
+                let source_text =
+                    resolve_inline_or_code(storage, "file", &f.path, &f.source, &f.code)?;
+                resolved_files.push((f.path.clone(), source_text));
             }
+
+            let mut file_specs = Vec::with_capacity(resolved_files.len());
+            let mut file_sources = Vec::with_capacity(resolved_files.len());
+            for (path, source_text) in &resolved_files {
+                let blob_handle: Inline<inlineencodings::Handle<blobencodings::UTF8String>> =
+                    IntoBlob::<blobencodings::UTF8String>::to_blob(source_text.clone())
+                        .get_handle()
+                        .into();
+                file_specs.push(RustSourceFile {
+                    path: path.as_str(),
+                    blob_handle,
+                });
+                file_sources.push((path.as_str(), source_text.clone()));
+            }
+            let exports: Vec<FacultyExportSpec> = seen_exports
+                .iter()
+                .map(|sym| FacultyExportSpec::host_bytes(sym.as_str()))
+                .collect();
+            let spec = RustBuildSpec {
+                crate_root,
+                files: file_specs,
+                exports,
+                kit: selected_kit.as_ref().map(|(_, kit, _, _, _)| kit),
+            };
+            let build_inputs =
+                rust_faculty::build_input_resource(&tc.version, &tc.target_triple, &spec)
+                    .map_err(|e| anyhow!("compute Rust build input digest: {e}"))?;
+
+            let (compiled, reused_artifact) = if let Some(reused) =
+                loaded_faculty::find_reusable_compiled_artifact(
+                    storage,
+                    faculty_col,
+                    build_inputs,
+                    &tc.target_triple,
+                    &tc.version,
+                )? {
+                (reused, true)
+            } else {
+                #[cfg(test)]
+                record_compile_publish_invocation();
+                let temp_dir = ScratchBuildDir::create("erlkonig-rust-build")?;
+                let compiled = rust_faculty::compile_verified_sources(
+                    &tc,
+                    build_inputs,
+                    &spec,
+                    &file_sources,
+                    &temp_dir.0,
+                )
+                .map_err(|e| anyhow!("Rust compile failed (nothing published): {e}"))?;
+                drop(temp_dir);
+                (compiled, false)
+            };
+
+            let build_input_hex = hex::encode(compiled.build_inputs.as_bytes());
+            let artifact_hex = hex::encode(compiled.artifact_resource.as_bytes());
+            let bundle_bytes = OwnedRustSourceBundle::from_spec(
+                &spec,
+                selected_kit.as_ref().map(|(name, _, _, _, _)| *name),
+            )
+            .map_err(|e| anyhow!("encode Rust source bundle: {e}"))?
+            .encode();
+            let source_digest_hex = hex::encode(blake3::hash(&bundle_bytes).as_bytes());
+            let file_source_refs: Vec<&str> =
+                resolved_files.iter().map(|(_, src)| src.as_str()).collect();
+            let source_bundle_publish = SourceBundlePublish {
+                bundle_bytes: &bundle_bytes,
+                module_sources: &file_source_refs,
+                source_digest: &source_digest_hex,
+            };
+            let root_source = resolved_files
+                .iter()
+                .find(|(path, _)| path == crate_root)
+                .map(|(_, src)| src.as_bytes())
+                .unwrap_or_else(|| resolved_files[0].1.as_bytes());
+
+            let mut published = Vec::with_capacity(prepared_tools.len());
+            for tool in prepared_tools {
+                let supersedes = match tool.explicit_supersedes {
+                    Some(ids) => ids,
+                    None => maximal_revision_heads_for_tool(storage, &tool.name)?,
+                };
+                let rev_id = publish_tool_revision_with_bundle(
+                    storage,
+                    faculty_col,
+                    &tool.name,
+                    &tool.description,
+                    &tool.input_schema,
+                    &tool.required_roles,
+                    &tool.optional_roles,
+                    &tool.write_roles,
+                    &tool.entry_symbol,
+                    Some(root_source),
+                    Some(&source_bundle_publish),
+                    Some(&ArtifactPublish {
+                        bytes: &compiled.bytes,
+                        build_input_digest: &build_input_hex,
+                        artifact_digest: &artifact_hex,
+                        target: &tc.target_triple,
+                        toolchain: Some(&tc.version),
+                    }),
+                    &supersedes,
+                )?;
+                let selection_id = if let Some(sel_col) = selection_col {
+                    let prev_sel = maximal_selection_heads_for_tool(storage, &tool.name)?;
+                    let sel = select_workspace_tool_pinned_with_source(
+                        storage,
+                        sel_col,
+                        &tool.name,
+                        rev_id,
+                        Some(&build_input_hex),
+                        Some(&artifact_hex),
+                        Some(&source_digest_hex),
+                        &tool.optional_roles,
+                        &tool.write_roles,
+                        &prev_sel,
+                    )?;
+                    Some(format!("{sel:X}"))
+                } else {
+                    None
+                };
+                published.push(json!({
+                    "tool": tool.name,
+                    "revision": format!("{rev_id:X}"),
+                    "superseded": supersedes.iter().map(|id| format!("{id:X}")).collect::<Vec<_>>(),
+                    "selection": selection_id,
+                }));
+            }
+
+            tools_changed = activate && !published.is_empty();
+            let mut resp = json!({
+                "language": "rust",
+                "toolchain": tc.version,
+                "target_triple": tc.target_triple,
+                "source_digest": source_digest_hex,
+                "file_count": resolved_files.len(),
+                "kit": selected_kit.as_ref().map(|(name, _, _, _, _)| *name),
+                "kit_source": selected_kit.as_ref().map(|(_, _, _, _, src)| *src),
+                "kit_digest": selected_kit.as_ref().map(|(_, _, digest, _, _)| digest.as_str()),
+                "kit_source_digest": selected_kit
+                    .as_ref()
+                    .map(|(_, _, _, source_digest, _)| source_digest.as_str()),
+                "build_input_digest": build_input_hex,
+                "artifact_digest": artifact_hex,
+                "artifact_bytes": compiled.bytes.len(),
+                "reused_artifact": reused_artifact,
+                "activated": activate,
+                "published": published,
+            });
+            if let Some(((m_repo, m_rev, m_path), schema_source)) = manifest_meta {
+                resp["manifest_code_ref"] = json!({
+                    "repo": m_repo,
+                    "revision": m_rev,
+                    "path": m_path,
+                });
+                resp["schema_source"] = Value::String(schema_source);
+            }
+            resp
         }
         "faculty_publish_rust_kit" => {
             let args: PublishRustKitArgs = mcp::decode_arguments(arguments)?;
@@ -1783,4 +1558,33 @@ pub(crate) fn call_faculty_tool(
     };
     out.text(serde_json::to_string(&result)?)?;
     Ok(tools_changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compile_publish_advertises_and_accepts_only_rust() {
+        let schema: Value = serde_json::from_str(FACULTY_COMPILE_PUBLISH.input_schema).unwrap();
+        let properties = &schema["properties"];
+        assert_eq!(properties["language"]["enum"], json!(["rust"]));
+        for legacy in ["modules", "entry_module"] {
+            assert!(properties.get(legacy).is_none());
+            assert!(serde_json::from_value::<CompilePublishArgs>(json!({(legacy): null})).is_err());
+        }
+        let mut request = json!({
+            "crate_root": "lib.rs",
+            "files": [{"path":"lib.rs", "source":"fn main() {}"}],
+            "tools": [{"name":"x", "description":"x", "input_schema":"{}", "entry_symbol":"x"}]
+        });
+        for language in [Value::Null, json!("rust"), json!("lean"), json!("unknown")] {
+            request["language"] = language.clone();
+            let args = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(
+                validate_compile_request(&args).is_ok(),
+                language.is_null() || language == "rust"
+            );
+        }
+    }
 }

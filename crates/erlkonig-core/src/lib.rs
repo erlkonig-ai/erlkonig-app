@@ -18,7 +18,6 @@ mod fd_diagnostics;
 mod immune_mcp;
 pub mod init;
 pub mod install;
-pub mod lean_faculty;
 pub mod loaded_faculty;
 mod local_files;
 pub mod local_import;
