@@ -762,6 +762,7 @@ fn record_quota_batch(
     dedupe: &mut QuotaDedupeCache,
     refresh_secs: u64,
 ) -> Result<()> {
+    ensure!(!observations.is_empty(), "no valid quota observations");
     let mut grouped: BTreeMap<(String, String, String), Vec<&QuotaObservation>> = BTreeMap::new();
     for obs in observations {
         grouped
@@ -1613,6 +1614,9 @@ mod tests {
         // Prepare fake Codex & Gemini homes plus a broken Codex home (missing auth.json).
         let codex_home = root.join("codex-home");
         let broken_codex_home = root.join("broken-codex-home");
+        let empty_codex_home = root.join("empty-codex-home");
+        fs::create_dir(&empty_codex_home)?;
+        fs::write(empty_codex_home.join("auth.json"), "{}")?;
         let gemini_home = root.join("gemini-home");
         fs::create_dir_all(&codex_home)?;
         fs::create_dir_all(&broken_codex_home)?;
@@ -1637,6 +1641,10 @@ while IFS= read -r line; do
 '
       ;;
     *'"id":2'*)
+      if [ "$CODEX_HOME" = "{}" ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"accountId":"stub","rateLimits":{{}}}}}}'
+        exit 0
+      fi
       used=$(cat {})
       printf '{{"jsonrpc":"2.0","id":2,"result":{{"accountId":"stub-codex-acct","rateLimitsByLimitId":{{"codex":{{"limitId":"codex","primary":{{"usedPercent":%s,"windowDurationMins":300,"resetsAt":1893456000}}}}}}}}}}
 ' "$used"
@@ -1645,6 +1653,7 @@ while IFS= read -r line; do
   esac
 done
 "#,
+                empty_codex_home.display(),
                 codex_used_file.display()
             ),
         )?;
@@ -1712,6 +1721,19 @@ sleep 5
                 )
                 .with_durations(Duration::from_millis(120), Duration::ZERO),
                 PeriodicToolJob::account_quota_probe(
+                    "quota-empty",
+                    "private",
+                    "test-host-empty",
+                    Some(fake_codex.clone()),
+                    Some(fake_agy.clone()),
+                    vec![QuotaHomeTarget { path: empty_codex_home, account_file: None }],
+                    vec![QuotaHomeTarget { path: gemini_home.clone(), account_file: None }],
+                    3600,
+                    15,
+                    1,
+                )
+                .with_durations(Duration::from_millis(200), Duration::ZERO),
+                PeriodicToolJob::account_quota_probe(
                     "quota-partial",
                     "private",
                     "test-host-partial",
@@ -1744,11 +1766,19 @@ sleep 5
             let status = runtime.status();
             let healthy = status.periodic_tools.iter().find(|j| j.name == "quota-healthy");
             let partial = status.periodic_tools.iter().find(|j| j.name == "quota-partial");
-            if let (Some(h), Some(p)) = (healthy, partial)
+            let empty = status.periodic_tools.iter().find(|j| j.name == "quota-empty");
+            if let (Some(h), Some(p), Some(e)) = (healthy, partial, empty)
+                && e.runs >= 1
                 && h.ok >= 3
                 && p.errors >= 1
             {
                 assert_eq!(h.errors, 0, "healthy quota job should have 0 errors: {h:?}");
+                assert_eq!(e.errors, e.runs);
+                assert_eq!(e.ok, 0);
+                assert_eq!(
+                    e.last_error.as_deref(),
+                    Some("codex(empty-codex-home): no valid quota observations")
+                );
                 assert!(
                     p.last_error
                         .as_deref()
@@ -1799,6 +1829,9 @@ sleep 5
             codex_rows_before, 1,
             "dedupe must prevent redundant identical quota_record writes: {rows_before}"
         );
+        assert!(rows_before["rows"].as_array().unwrap().iter().any(|r|
+            r["provider"] == "gemini" && r["host"] == json!(["test-host-empty"])
+        ), "empty Codex result must not suppress the Gemini sibling: {rows_before}");
         let partial_gemini_rows = rows_before["rows"]
             .as_array()
             .unwrap()

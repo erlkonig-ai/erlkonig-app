@@ -961,6 +961,7 @@ impl Runtime {
         } else {
             None
         };
+        let sync_alert_after = control.sync_alert_after;
         app.workers.push(
             thread::Builder::new()
                 .name("erlkonig-controller".into())
@@ -980,6 +981,7 @@ impl Runtime {
                         viewer_interests,
                         placements,
                         controller_tool_changes,
+                        sync_alert_after,
                     );
                     if let Err(error) = &result {
                         update(&state, |s| {
@@ -1756,6 +1758,48 @@ impl<
     }
 }
 
+// Sync is wanted throughout the controller lifetime, including while
+// configuration is unavailable. Only shutdown intentionally disables it.
+fn sample_sync_off(
+    status: &mut Status,
+    since: &mut Instant,
+    now: Instant,
+    threshold: Duration,
+    waiting_for_footprint: bool,
+) -> Option<String> {
+    let node = &mut status.node;
+    if node.sync_running {
+        return None;
+    }
+    // Readiness clears the sample even if a session starts and ends between polls.
+    if node.sync_off_secs.is_none() {
+        *since = now;
+    }
+    let elapsed = now.duration_since(*since);
+    node.sync_off_secs = Some(elapsed.as_secs());
+    if node.sync_alert_active || elapsed < threshold {
+        return None;
+    }
+    node.sync_alert_active = true;
+    let reason = if status.config_problem.is_some() {
+        "configuration unavailable"
+    } else {
+        node.retry_stop_reason.as_deref().or(node.stop_reason.as_deref())
+            .unwrap_or(if node.problem.is_some() { "session failed" } else { "awaiting readiness" })
+    };
+    Some(format!(
+        "level=warn event=sync_off sync_off_secs={} services={:?} reason={reason:?} waiting_for_footprint={waiting_for_footprint}",
+        elapsed.as_secs(), node.services
+    ))
+}
+
+fn sync_started(node: &mut NodeStatus) -> Option<String> {
+    node.sync_running = true;
+    node.sync_off_secs = None;
+    std::mem::take(&mut node.sync_alert_active)
+        .then(|| format!("level=info event=sync_recovered services={:?}", node.services))
+}
+
 fn controller(
     binding: NodeBinding,
     writer: crate::node_keys::NodeWriter,
@@ -1771,7 +1815,9 @@ fn controller(
     viewer_interests: crate::faculties_browser::ViewerInterests,
     placements: Option<watch::Sender<()>>,
     tool_list_changes: faculties::mcp::notifications::ToolListChanges,
+    sync_alert_after: Duration,
 ) -> Result<()> {
+    let mut sync_off_since = Instant::now();
     let (reports, receiver) = mpsc::channel();
     let mut faculty_observer: FacultyRouteObserver<PileSnapshot> = FacultyRouteObserver::default();
     let mut last_fd_sample = Instant::now() - Duration::from_secs(1);
@@ -2000,9 +2046,18 @@ fn controller(
                 }
             }
         }
-        if retry {
-            update(&status, |s| s.node.retry_pending = false);
-        }
+        update(&status, |s| {
+            if retry {
+                s.node.retry_pending = false;
+            }
+            if !*stop.borrow()
+                && let Some(line) = sample_sync_off(
+                    s, &mut sync_off_since, Instant::now(), sync_alert_after, waiting_for_footprint,
+                )
+            {
+                eprintln!("{line}");
+            }
+        });
         for sample in receiver.try_iter() {
             if sample.error.is_some() {
                 failures.push(sample.clone());
@@ -2036,7 +2091,11 @@ fn controller(
         old.cancel(StopCause::new("application is shutting down", ServiceCode::ApplicationShutdown), &status, &node);
         join_task(old, &status, &node);
     }
-    update(&status, |s| s.node.retry_pending = false);
+    update(&status, |s| {
+        s.node.retry_pending = false;
+        s.node.sync_off_secs = None;
+        s.node.sync_alert_active = false;
+    });
     for sample in receiver.try_iter() {
         pending.insert((sample.session, sample.role.clone()), sample);
     }
@@ -2421,7 +2480,9 @@ fn node_session(
                 s.node.cleanup_failures.clear();
                 ServiceState::Running
             };
-            s.node.sync_running = true;
+            if let Some(line) = sync_started(&mut s.node) {
+                eprintln!("{line}");
+            }
             s.node.maintenance_running = settings.maintenance_enabled;
             if !settings.maintenance_enabled {
                 s.rule_roots = 0;
@@ -2638,6 +2699,37 @@ fn session_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_off_warns_once_per_sustained_outage_and_only_then_recovers() {
+        let mut status = Status::default();
+        status.node.services = ServiceState::Stopped;
+        status.node.stop_reason = Some("footprint limit".into());
+        let start = Instant::now();
+        let mut since = start;
+        let threshold = crate::pile_upgrade::StartupControl::new(false).sync_alert_after;
+        let sample = |s: &mut Status, since: &mut Instant, secs| {
+            sample_sync_off(s, since, start + Duration::from_secs(secs), threshold, true)
+        };
+        assert!(sample(&mut status, &mut since, 0).is_none());
+        assert!(sample(&mut status, &mut since, 899).is_none());
+        assert_eq!(status.node.sync_off_secs, Some(899));
+        assert!(sync_started(&mut status.node).is_none());
+        status.node.sync_running = false;
+        assert!(sample(&mut status, &mut since, 901).is_none());
+        assert_eq!(status.node.sync_off_secs, Some(0));
+        let warning = sample(&mut status, &mut since, 1801).unwrap();
+        assert!(warning.contains("sync_off_secs=900 services=Stopped"));
+        assert!(warning.contains("footprint limit"));
+        assert!(sample(&mut status, &mut since, 2000).is_none());
+        assert_eq!(status.node.sync_off_secs, Some(1099));
+        assert!(status.node.sync_alert_active);
+        assert!(sync_started(&mut status.node).unwrap().contains("sync_recovered"));
+        assert!(sync_started(&mut status.node).is_none());
+        assert!(sample(&mut status, &mut since, 3000).is_none());
+        assert_eq!(status.node.sync_off_secs, None);
+        assert!(!status.node.sync_alert_active);
+    }
 
     #[test]
     fn guard_stop_uses_the_platform_memory_vocabulary() {
@@ -3090,12 +3182,15 @@ mod tests {
 
         let pressure = Arc::new(AtomicBool::new(true));
         let check = pressure.clone();
-        let mut app = Runtime::start_with_guard(&layout, Arc::new(move || {
+        let control = crate::pile_upgrade::StartupControl::new(false)
+            .with_sync_alert_after(Duration::ZERO);
+        let mut app = Runtime::start_controlled_with_guard(&layout, &control, Arc::new(move || {
             let bytes = if check.load(Ordering::SeqCst) { 48 << 30 } else { 1024 };
             crate::resource_guard::check(bytes, None)
         })).unwrap();
         for previous in 0..2 {
             let stopped = wait_for(&app, |s| s.node.services == ServiceState::Stopped
+                && s.node.sync_alert_active
                 && s.node.stop_reason.as_deref().is_some_and(|r| r.contains("48 GiB")));
             assert_eq!(stopped.node.sessions_started, previous);
             assert!(!stopped.node.sync_running);
@@ -3103,6 +3198,8 @@ mod tests {
             pressure.store(false, Ordering::SeqCst);
             let resumed = wait_for(&app, |s| s.node.services == ServiceState::Running);
             assert_eq!(resumed.node.sessions_started, previous + 1);
+            assert!(!resumed.node.sync_alert_active);
+            assert_eq!(resumed.node.sync_off_secs, None);
             assert!(resumed.node.stop_reason.is_none());
             pressure.store(true, Ordering::SeqCst);
         }
@@ -3607,7 +3704,10 @@ mod tests {
             }).unwrap();
         }
         node.close().unwrap();
-        let mut app = Runtime::start(&layout).unwrap();
+        let control = crate::pile_upgrade::StartupControl::new(false)
+            .with_sync_alert_after(Duration::ZERO);
+        let mut app = Runtime::start_controlled(&layout, &control).unwrap();
+        wait_for(&app, |s| s.config_problem.is_some() && s.node.sync_alert_active);
         let url = app.status().mcp_url.unwrap();
         let token = credentials::load(&layout.dir.join("mcp.token")).unwrap();
         let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
@@ -3633,12 +3733,10 @@ mod tests {
             serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
         };
         let inspected = request("config_inspect",json!({}));
+        assert!(inspected["runtime"]["sync_off_secs"].is_u64());
+        assert_eq!(inspected["runtime"]["sync_alert_active"], true);
         assert!(inspected["settings"].is_null());
         assert_eq!(inspected["mcp_url"],url);
-        let deadline = Instant::now()+Duration::from_secs(5);
-        while app.status().config_problem.is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
         let status = app.status();
         assert!(status.config_problem.is_some());
         assert!(!status.node.sync_running && !status.node.maintenance_running);
@@ -3647,7 +3745,11 @@ mod tests {
             "mcp_port":0,"maintenance_enabled":false}));
         assert_eq!(saved["port_restart_required"],false);
         assert_eq!(saved["mcp_url"],url);
-        assert!(request("config_inspect",json!({}))["settings_problem"].is_null());
+        wait_for(&app, |s| s.node.sync_running);
+        let recovered = request("config_inspect",json!({}));
+        assert!(recovered["settings_problem"].is_null());
+        assert_eq!(recovered["runtime"]["sync_off_secs"], Value::Null);
+        assert_eq!(recovered["runtime"]["sync_alert_active"], false);
         app.finish().unwrap();
         let mut restarted = Runtime::start(&layout).unwrap();
         assert_eq!(restarted.config().unwrap().settings().unwrap().mcp_port,0);

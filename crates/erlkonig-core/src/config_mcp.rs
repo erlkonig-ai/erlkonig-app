@@ -665,6 +665,8 @@ impl ConfigMcp {
                     // Keep their details in the local UI, not MCP inspection.
                     "runtime":{"services":status.node.services,
                         "sync_running":status.node.sync_running,
+                        "sync_off_secs":status.node.sync_off_secs,
+                        "sync_alert_active":status.node.sync_alert_active,
                         "maintenance_running":status.node.maintenance_running,
                         "stop_reason":status.node.stop_reason,
                         "retry_stop_reason":status.node.retry_stop_reason,
