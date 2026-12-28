@@ -76,9 +76,13 @@ pub(super) fn prepare(
     let observed = ObservedStore::new(snapshot.clone());
     let config = Collection::open(&observed, signer.config_handle()?)?;
     let view = ConfigView::from_snapshot(snapshot, config)?;
-    crate::node_keys::config_facts(signer, &observed)?;
-    let mut next = AllAccessible::discover(&observed, signer.clone(), view.workspace_roots()?)?;
-    next.sync = crate::workspace::selected_sync_roots(&observed, signer.clone())?;
+    let sync = crate::workspace::selected_sync_roots(&observed, signer.clone())?;
+    let explicit = view
+        .workspace_roots()?
+        .into_iter()
+        .chain(sync.iter().copied());
+    let mut next = AllAccessible::discover(&observed, signer.clone(), explicit)?;
+    next.sync = sync;
     let mut demand = maintenance_worker::WorkerDemand::default();
     if maintenance {
         let mut store = ObservedStore::with_tracker(store, observed.tracker());

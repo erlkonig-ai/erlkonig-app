@@ -17,6 +17,42 @@ fn remember(store: &mut Pile, signer: ed25519_dalek::VerifyingKey) -> Discovery<
 }
 
 #[test]
+fn workspace_and_manual_sync_roots_require_descriptors_independently() {
+    use triblespace::prelude::blobencodings::SimpleArchive;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scope.pile");
+    std::fs::File::create(&path).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[70; 32]);
+    let mut node = NodeStore::open(&path, key.clone()).unwrap();
+    let routed = node.pile.put::<SimpleArchive, _>(TribleSet::new()).unwrap();
+    let manual = node
+        .pile
+        .put::<SimpleArchive, _>(entity! { metadata::tag: metadata::KIND_MULTI }.facts().clone())
+        .unwrap();
+    let mut workspace = Workspace::new("route only");
+    workspace.routes.insert(crate::workspace::roles()[0].0, routed);
+    let view = node.config().unwrap();
+    node.put_workspace(&view, &workspace).unwrap();
+    // Saving a workspace also selects its roots for sync. Separate the two paths.
+    selection::write_sync_selection(&mut node.pile, node.config, &key, routed, false).unwrap();
+    selection::write_sync_selection(&mut node.pile, node.config, &key, manual, true).unwrap();
+    assert_eq!(node.workspace_roots().unwrap(), [routed]);
+
+    let snapshot = node.pile.snapshot().unwrap();
+    let (next, _, _) = prepare(node.pile.clone(), snapshot, key.verifying_key(), false).unwrap();
+    assert_eq!(next.sync, [manual]);
+    assert_eq!(next.pending.len(), 2);
+    for root in [routed, manual] {
+        assert!(next.pending.contains(&format!(
+            "blake3:{}: collection record is missing metadata::tag",
+            hex::encode(root.raw)
+        )));
+    }
+    node.close().unwrap();
+}
+
+#[test]
 fn existing_attachments_merges_and_unrelated_blobs_do_not_change_scope() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::File::create(dir.path().join("scope.pile")).unwrap();

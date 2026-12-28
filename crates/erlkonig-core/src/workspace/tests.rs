@@ -271,40 +271,98 @@ fn all_accessible_uses_actual_read_and_revisits_new_record_and_proof_resources()
 }
 
 #[test]
-fn invitation_without_descriptor_or_definition_is_pending_not_permission() {
+fn passive_non_descriptors_are_inert_but_explicit_roots_still_warn() {
     use triblespace::core::capability::{CapabilityHandle, CapabilityProof, CapabilityResource};
-    use triblespace::core::repo::{CapabilityProofStore, SnapshotSource};
-    let host = SigningKey::from_bytes(&[21; 32]);
-    let owner = SigningKey::from_bytes(&[22; 32]);
+    use triblespace::core::collection::{CollectionCommit, CollectionStore, empty_metadata_handle};
+    use triblespace::core::repo::{BlobStorePut, CapabilityProofStore, SnapshotSource};
+    use triblespace::prelude::blobencodings::SimpleArchive;
+
+    let host = SigningKey::from_bytes(&[19; 32]);
+    let owner = SigningKey::from_bytes(&[20; 32]);
     let mut store = MemoryRepo::for_host(host.verifying_key());
-    let absent = CollectionHandle::new([23; 32]);
+    let resource = store
+        .put::<SimpleArchive, _>(entity! { metadata::tag: metadata::KIND_MULTI }.facts().clone())
+        .unwrap();
     store
         .insert_proof(CapabilityProof::new(
-            CapabilityResource::from(absent),
+            CapabilityResource::from(resource),
             &owner,
             CapabilityHandle::new([24; 32]),
             host.verifying_key(),
         ))
         .unwrap();
+    let legacy = store.put::<SimpleArchive, _>(TribleSet::new()).unwrap();
+    store
+        .insert(CollectionRecord::Commit(CollectionCommit::sign(
+            &owner,
+            legacy,
+            resource.into(),
+            empty_metadata_handle(),
+        )))
+        .unwrap();
+
+    let snapshot = store.snapshot().unwrap();
+    let mut roots = [resource, legacy];
+    roots.sort_unstable();
+    assert_eq!(candidates(&snapshot, []).unwrap(), roots);
+    let passive = AllAccessible::discover(&snapshot, host.verifying_key(), []).unwrap();
+    assert_eq!(passive, AllAccessible::default());
+    for root in roots {
+        let explicit = AllAccessible::discover(&snapshot, host.verifying_key(), [root]).unwrap();
+        assert_eq!(
+            explicit.pending,
+            [format!(
+                "blake3:{}: collection record is missing metadata::tag",
+                hex::encode(root.raw)
+            )]
+        );
+    }
+}
+
+#[test]
+fn invitation_without_descriptor_or_definition_is_pending_not_permission() {
+    use triblespace::core::capability::{CapabilityHandle, CapabilityProof, CapabilityResource};
+    use triblespace::core::collection::KIND_COLLECTION_DESCRIPTOR;
+    use triblespace::core::repo::{BlobStorePut, CapabilityProofStore, SnapshotSource};
+    let host = SigningKey::from_bytes(&[21; 32]);
+    let owner = SigningKey::from_bytes(&[22; 32]);
+    let mut store = MemoryRepo::for_host(host.verifying_key());
+    let absent = CollectionHandle::new([23; 32]);
     let descriptor = store
         .collection(
             "incomplete proof",
             faculties::collection_names::private_policy(owner.verifying_key()),
         )
         .unwrap();
-    store
-        .insert_proof(CapabilityProof::new(
-            CapabilityResource::from(descriptor.handle()),
-            &owner,
-            CapabilityHandle::new([25; 32]),
-            host.verifying_key(),
-        ))
+    let ambiguous = entity! { metadata::tag: KIND_COLLECTION_DESCRIPTOR }
+        + entity! { metadata::tag: KIND_COLLECTION_DESCRIPTOR, metadata::name: "second" };
+    let malformed = store
+        .put::<blobencodings::SimpleArchive, _>(ambiguous.facts().clone())
         .unwrap();
+    let cases = [
+        (absent, "descriptor unavailable"),
+        (descriptor.handle(), "invitation capability metadata pending"),
+        (malformed, "collection record contains repeated metadata::tag"),
+    ];
+    for (root, _) in cases {
+        store
+            .insert_proof(CapabilityProof::new(
+                CapabilityResource::from(root),
+                &owner,
+                CapabilityHandle::new([24; 32]),
+                host.verifying_key(),
+            ))
+            .unwrap();
+    }
     let selection =
         AllAccessible::discover(&store.snapshot().unwrap(), host.verifying_key(), []).unwrap();
     assert!(selection.sync.is_empty());
     assert!(selection.denied.is_empty());
-    assert_eq!(selection.pending.len(), 2);
+    assert_eq!(selection.pending.len(), cases.len());
+    for (root, reason) in cases {
+        let prefix = format!("blake3:{}: {reason}", hex::encode(root.raw));
+        assert!(selection.pending.iter().any(|line| line.starts_with(&prefix)));
+    }
 }
 
 #[test]

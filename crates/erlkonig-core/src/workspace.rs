@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result, bail};
 use triblespace::core::collection::{
     Collection, CollectionHandle, CollectionRead, CollectionRecord, CollectionRecordSelector,
-    descriptor,
+    RecordDecodeError, descriptor,
 };
 use triblespace::core::metadata;
 use triblespace::core::repo::pile::PileSnapshot;
@@ -536,14 +536,20 @@ impl AllAccessible {
         let proofs = snapshot
             .proofs()?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let explicit: BTreeSet<CollectionHandle> = extra.into_iter().collect();
         let mut selected = Self::default();
-        for handle in candidates(snapshot, extra)? {
+        for handle in candidates(snapshot, explicit.iter().copied())? {
             let result = (|| -> Result<Option<bool>> {
                 let facts: TribleSet = snapshot.get(handle).context("descriptor unavailable")?;
-                // Attachments have no READ/WRITE policy. Parent admission below
-                // determines which host-local maintenance to schedule.
-                if !descriptor::parents(&facts)?.is_empty() {
-                    return Ok(None);
+                match descriptor::parents(&facts) {
+                    // Proof resources and old records can name ordinary archives.
+                    // Only an explicit root requires one to be a descriptor.
+                    Err(RecordDecodeError::MissingField("metadata::tag"))
+                        if !explicit.contains(&handle) => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                    // Attachments have no READ/WRITE policy of their own.
+                    Ok(parents) if !parents.is_empty() => return Ok(None),
+                    Ok(_) => {}
                 }
                 match crate::node_keys::reads(&signer, snapshot, handle, &proofs)? {
                     Some(admitted) => Ok(Some(admitted)),
