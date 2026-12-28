@@ -68,6 +68,7 @@ pub struct StartupControl {
     periodic_tools: Option<crate::runtime::PeriodicToolsConfig>,
     pub(crate) sync_alert_after: Duration,
     cutover_manifest: Option<std::path::PathBuf>,
+    excluded_builtin_tools: crate::workspace_dispatch::BuiltinExclusions,
     rust_kits_dir: Option<std::path::PathBuf>,
     rustc_analyzer: Option<crate::code_analyze::RustcAnalyzerConfig>,
     models_collection: Option<triblespace::core::collection::CollectionHandle>,
@@ -97,6 +98,7 @@ impl StartupControl {
             periodic_tools: None,
             sync_alert_after: Duration::from_secs(900),
             cutover_manifest: None,
+            excluded_builtin_tools: Default::default(),
             rust_kits_dir: None,
             rustc_analyzer: None,
             models_collection: None,
@@ -206,6 +208,19 @@ impl StartupControl {
 
     pub(crate) fn periodic_tools(&self) -> Option<crate::runtime::PeriodicToolsConfig> {
         self.periodic_tools.clone()
+    }
+
+    /// Retire static handlers on the node's workspace MCP endpoint.
+    pub fn with_excluded_builtin_tools(
+        mut self,
+        excluded: crate::workspace_dispatch::BuiltinExclusions,
+    ) -> Self {
+        self.excluded_builtin_tools = excluded;
+        self
+    }
+
+    pub(crate) fn excluded_builtin_tools(&self) -> crate::workspace_dispatch::BuiltinExclusions {
+        self.excluded_builtin_tools.clone()
     }
 
     /// Host-owned directory of verified Rust dependency kits to register before

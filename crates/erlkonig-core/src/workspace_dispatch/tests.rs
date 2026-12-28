@@ -115,6 +115,30 @@ fn selection(workspace: &Workspace) -> Value {
     json!({"workspace": format!("{:X}", workspace.id)})
 }
 
+#[test]
+fn retiring_habit_add_also_retires_direct_host_script_publication() {
+    let f = Fixture::new();
+    let workspace = f.workspace("Habits");
+    let mut args = selection(&workspace);
+    args["label"] = json!("fixture");
+    args["when"] = json!("always");
+    args["nudge"] = json!("check");
+    args["script_path"] = json!("/fixture/script");
+    let bytes = Bytes::from(serde_json::to_vec(&args).unwrap());
+    assert!(f.dispatch.prepare_host_input("habit_add", bytes.clone()).unwrap().is_some());
+
+    let reader = f.node.clone();
+    let dispatch = WorkspaceDispatch::new(f.dispatch.node.clone(), move || {
+        reader.lock().unwrap().as_mut().unwrap().config()
+    })
+    .unwrap()
+    .with_loaded_faculty_runtime(Arc::new(
+        loaded_faculty::WorkspaceFacultyRuntime::with_host_trusted_collections([]),
+    ))
+    .with_excluded_builtin_tools(["habit_add"]);
+    assert!(dispatch.prepare_host_input("habit_add", bytes).unwrap().is_none());
+}
+
 fn local_entry_args(workspace: &Workspace) -> Value {
     json!({"workspace": format!("{:X}", workspace.id), "service": "Synthetic service", "name": "fixture login"})
 }

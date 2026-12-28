@@ -95,6 +95,7 @@ fn run() -> Result<bool> {
                 args.models_collection,
                 args.discord_live_config,
                 args.periodic_tools_config,
+                args.excluded_builtins,
                 args.rust_kits_dir,
                 args.rustc_analyzer,
             )?;

@@ -790,6 +790,7 @@ impl Runtime {
         crate::paths::write_loopback_endpoint(&app.endpoint_file, &mcp_url)
             .context("publish local MCP endpoint")?;
         let hosted_mcp_url = mcp_url.clone();
+        let excluded = control.excluded_builtin_tools();
         let hosted_storage = shared_storage.clone();
         let hosted_authority = hosted_mcp.clone();
         let faculty_cache_dir = layout.dir.join("faculty-cache");
@@ -826,6 +827,7 @@ impl Runtime {
                             hosted_storage.clone(),
                             move || with_node(&node_dispatch, NodeStore::config),
                         )?
+                        .with_excluded_builtin_tools(excluded.names())
                         .with_secret_entry(secret_entry)
                         .with_protected_access(protected_access)
                         .with_local_import(local_import)

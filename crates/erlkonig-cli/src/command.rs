@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use erlkonig_core::transport::client_cli::{self, ClientArgs, ClientCommand};
+use erlkonig_core::workspace_dispatch::BuiltinExclusions;
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
 pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
@@ -33,6 +34,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
       [--discord-live-config ABSOLUTE_JSON_PATH]
       [--periodic-tools-config ABSOLUTE_JSON_PATH]
       [--rust-kits-dir ABSOLUTE_PATH]
+      [--exclude-builtins NAME[,NAME...]]...
       [--rustc-analyzer ABSOLUTE_PATH [--rustc-sysroot ABSOLUTE_PATH]]
   erlkonig workspaces list --url http://127.0.0.1:PORT/ [--output json]
   erlkonig tools list --url http://127.0.0.1:PORT/ [--credential-file ABSOLUTE_PATH] [--output json]
@@ -45,6 +47,9 @@ Client commands require an already-running owner and its explicit URL.
 --workspace resolves one current label or revision; selection lasts one call.
 Without --workspace, an explicit JSON workspace argument is passed unchanged.
 Tools and schemas come from the owner; `tools list --output json` shows both.
+--exclude-builtins removes ordinary workspace MCP handlers until a guest is
+selected. Withdrawal leaves the name unavailable. Scoped zooid and resident
+catalogs are separate. Retiring habit_add disables host script_path input.
 serve stays in the foreground until Ctrl-C or SIGTERM. On Linux, SIGUSR1
 also requests a clean stop, including during CUDA compilation when NVRTC
 can temporarily take over SIGINT and SIGTERM. serve uses the same node,
@@ -72,6 +77,7 @@ pub struct Args {
     pub models_collection: Option<erlkonig_core::pile_upgrade::ModelsCollectionHandle>,
     pub discord_live_config: Option<PathBuf>,
     pub periodic_tools_config: Option<PathBuf>,
+    pub excluded_builtins: BuiltinExclusions,
     pub rust_kits_dir: Option<PathBuf>,
     pub rustc_analyzer: Option<erlkonig_core::code_analyze::RustcAnalyzerConfig>,
 }
@@ -95,6 +101,7 @@ fn bare(command: Command) -> Args {
         models_collection: None,
         discord_live_config: None,
         periodic_tools_config: None,
+        excluded_builtins: BuiltinExclusions::default(),
         rust_kits_dir: None,
         rustc_analyzer: None,
     }
@@ -136,6 +143,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
     let mut args = raw.into_iter();
     let mut words = Vec::new();
     let mut options = BTreeMap::new();
+    let mut excluded_builtins = Vec::new();
     let mut zooid_mcp_workspaces = Vec::new();
     while let Some(arg) = args.next() {
         let word = arg.to_str().context("command option is not UTF-8")?;
@@ -147,12 +155,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
             }));
         }
         if word.starts_with('-') {
-            if word == "--zooid-mcp-workspace" {
+            if matches!(word, "--zooid-mcp-workspace" | "--exclude-builtins") {
                 let value = args
                     .next()
                     .context("option requires a value")?
                     .into_string()
                     .map_err(|_| anyhow::anyhow!("option value must be UTF-8"))?;
+                if word == "--exclude-builtins" {
+                    excluded_builtins.extend(value.split(',').map(str::to_owned));
+                    continue;
+                }
                 if value.trim().is_empty() {
                     bail!("--zooid-mcp-workspace requires a non-empty workspace label or ID");
                 }
@@ -205,6 +217,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         ["serve"] => Command::Serve,
         _ => bail!("unknown command; use --help"),
     };
+    let excluded_builtins = BuiltinExclusions::try_from(excluded_builtins)
+        .context("--exclude-builtins")?;
     let data_dir = options.remove("--data-dir").map(PathBuf::from);
     let mut text = |name| -> Result<Option<String>> {
         options
@@ -374,6 +388,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         models_collection,
         discord_live_config,
         periodic_tools_config,
+        excluded_builtins,
         rust_kits_dir,
         rustc_analyzer,
     })
@@ -385,6 +400,35 @@ mod tests {
 
     fn args(text: &[&str]) -> Result<Args> {
         parse(text.iter().map(|word| OsString::from(*word)))
+    }
+
+    #[test]
+    fn serve_excludes_only_known_replaceable_builtins() {
+        let parsed = args(&[
+            "serve", "--exclude-builtins", "goals_list,goals_add",
+            "--exclude-builtins", "habit_add",
+        ]).unwrap();
+        assert_eq!(
+            parsed.excluded_builtins.names().collect::<Vec<_>>(),
+            ["goals_list", "goals_add", "habit_add"]
+        );
+        assert!(args(&["serve"]).unwrap().excluded_builtins.names().next().is_none());
+        assert!(args(&["serve", "--exclude-builtins"]).is_err());
+        assert!(args(&["tools", "list", "--exclude-builtins", "goals_list"]).is_err());
+        for value in [
+            "", ",goals_list", "goals_list,", "goals_list,,goals_add", "goals_list, goals_add",
+            "goals_list ", "goals list", "goals-*", "goals_list,goals_lsit",
+        ] {
+            assert!(args(&["serve", "--exclude-builtins", value]).is_err(), "{value:?}");
+        }
+        for name in [
+            "list_workspaces", "config_inspect", "faculty_select", "immune_status",
+            "code_analyze_rust", "orient_next", "zooid_spawn", "zooid_despawn",
+            "secrets_enter_local", "secrets_fulfil_request_local", "secrets_import_1password_local",
+        ] {
+            let error = args(&["serve", "--exclude-builtins", name]).err().unwrap();
+            assert!(format!("{error:#}").contains("reserved host tool"), "{name}: {error:#}");
+        }
     }
 
     #[test]
