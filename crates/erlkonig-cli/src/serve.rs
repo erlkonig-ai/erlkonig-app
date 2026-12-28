@@ -24,11 +24,12 @@ pub fn run(
     models_collection: Option<erlkonig_core::pile_upgrade::ModelsCollectionHandle>,
     discord_live_config: Option<PathBuf>,
     periodic_tools_config: Option<PathBuf>,
+    excluded_builtins: erlkonig_core::workspace_dispatch::BuiltinExclusions,
     rust_kits_dir: Option<PathBuf>,
     rustc_analyzer: Option<erlkonig_core::code_analyze::RustcAnalyzerConfig>,
 ) -> Result<()> {
     erlkonig_core::logging::init_owner_tracing();
-    let mut control = StartupControl::new(false);
+    let mut control = StartupControl::new(false).with_excluded_builtin_tools(excluded_builtins);
     if let Some(dir) = rust_kits_dir {
         control = control.with_rust_kits_dir(dir);
     }

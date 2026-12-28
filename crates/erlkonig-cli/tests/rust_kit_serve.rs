@@ -25,6 +25,7 @@ use erlkonig_core::{
     config::Bootstrap,
     init,
     node_store::{NodeSettings, NodeStore},
+    transport::client::Client,
 };
 use serde_json::{Value, json};
 
@@ -160,6 +161,44 @@ fn call_config_mut(bin: &Path, data: &Path, url: &str, tool: &str, mut args: Val
 
 #[test]
 fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampering() {
+    exercise_goals(false);
+}
+
+#[test]
+fn excluded_goals_require_selected_guests_and_never_fall_back() {
+    exercise_goals(true);
+}
+
+// Bypass the CLI catalog pre-check so negative calls actually reach tools/call.
+fn assert_guest_required(data: &Path, url: &str, unselected: &str, advertised: bool) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut client = Client::connect_with_credential_file(&data.join("mcp.token"), url)
+                .await
+                .unwrap();
+            let tools = client.tools().await.unwrap();
+            assert!(tools.iter().any(|t| t.name == "goals_show"));
+            for name in ["goals_list", "goals_add"] {
+                assert_eq!(
+                    tools.iter().filter(|t| t.name == name).count(),
+                    usize::from(advertised),
+                    "{name} advertised={advertised}"
+                );
+                let mut args = json!({"workspace": unselected});
+                if name == "goals_add" {
+                    args["title"] = json!("No fallback");
+                }
+                let error = client.call(name, args).await.unwrap_err();
+                assert!(error.to_string().contains("local MCP rejected"), "{name}: {error:#}");
+            }
+            client.close().await;
+        });
+}
+
+fn exercise_goals(retire: bool) {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let guests_dir = manifest_dir
         .join("../../guests")
@@ -213,6 +252,9 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(fs::File::create(&serve_log).unwrap());
+    if retire {
+        serve_cmd.args(["--exclude-builtins", "goals_list,goals_add"]);
+    }
     pass_toolchain_env(&mut serve_cmd);
     let mut child = ChildGuard(Some(serve_cmd.spawn().unwrap()));
 
@@ -297,14 +339,18 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
     let faculty_root = role_root("faculty");
     let selection_root = role_root("faculty-selection");
 
-    // Seed one baseline goal via built-in `goals_add` so the LWW register is attached.
-    call_text(&cli_call(
-        &staged_bin,
-        &data,
-        &url,
-        "goals_add",
-        &json!({"workspace": ws, "title": "Serve baseline goal", "status": "todo"}),
-    ));
+    if retire {
+        assert_guest_required(&data, &url, &ws, false);
+    } else {
+        // Seed one baseline goal via built-in `goals_add` so the LWW register is attached.
+        call_text(&cli_call(
+            &staged_bin,
+            &data,
+            &url,
+            "goals_add",
+            &json!({"workspace": ws, "title": "Serve baseline goal", "status": "todo"}),
+        ));
+    }
 
     call_config_mut(
         &staged_bin,
@@ -493,32 +539,52 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
     };
     let published_rev = rev_of("goals_list");
 
+    let call = |tool, args| call_text(&cli_call(&staged_bin, &data, &url, tool, &args));
+    let select = |tool: &str, writes: &[&str]| {
+        call("faculty_select", json!({
+            "workspace": ws,
+            "tool": tool,
+            "active": true,
+            "revision": rev_of(tool),
+            "build_input_digest": build_input_digest,
+            "artifact_digest": artifact_digest,
+            "allowed_write_roles": writes,
+        }));
+    };
+    if retire {
+        // Publication alone is insufficient. Selection advertises the name
+        // node-wide, but even then a different workspace has no fallback.
+        assert_guest_required(&data, &url, &ws, false);
+        select("goals_list", &[]);
+        select("goals_add", &["compass"]);
+        let other = call_config_mut(
+            &staged_bin,
+            &data,
+            &url,
+            "config_create_workspace",
+            json!({"label": "No guests"}),
+        );
+        assert_guest_required(&data, &url, other["workspace"].as_str().unwrap(), true);
+        let added = call("goals_add", json!({"workspace": ws, "title": "Guest only"}));
+        let id = added.lines().find_map(|line| line.strip_prefix("Added goal ")).unwrap();
+        assert_eq!(id.len(), 32);
+        let board = call("goals_list", json!({"workspace": ws}));
+        assert!(board.contains(id) && board.contains("Guest only"), "{board}");
+        for tool in ["goals_list", "goals_add"] {
+            call("faculty_select", json!({"workspace": ws, "tool": tool, "active": false}));
+        }
+        assert_guest_required(&data, &url, &ws, false);
+        return stop_serve(child, &serve_log);
+    }
+
     // Explicitly activate the 4 Goals tools exercised below. Start `goals_add`
     // read-only (`allowed_write_roles: []`) first to prove live HTTP dispatch
     // actually runs the compiled Rust guest (built-in fallback could never fail
     // with "undeclared write_role").
-    for (tool, writes) in [
-        ("goals_list", vec![]),
-        ("goals_add", vec![]),
-        ("goals_move", vec!["compass"]),
-        ("goals_tag", vec!["compass"]),
-    ] {
-        call_text(&cli_call(
-            &staged_bin,
-            &data,
-            &url,
-            "faculty_select",
-            &json!({
-                "workspace": ws,
-                "tool": tool,
-                "active": true,
-                "revision": rev_of(tool),
-                "build_input_digest": build_input_digest,
-                "artifact_digest": artifact_digest,
-                "allowed_write_roles": writes,
-            }),
-        ));
-    }
+    select("goals_list", &[]);
+    select("goals_add", &[]);
+    select("goals_move", &["compass"]);
+    select("goals_tag", &["compass"]);
     let listed_active: Value = serde_json::from_str(&call_text(&cli_call(
         &staged_bin,
         &data,
@@ -639,21 +705,7 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
 
     // Re-select the exact same `goals_add` revision with `compass` write authority,
     // then exercise live Rust guest writes + reads through the real `erlkonig serve` owner.
-    call_text(&cli_call(
-        &staged_bin,
-        &data,
-        &url,
-        "faculty_select",
-        &json!({
-            "workspace": ws,
-            "tool": "goals_add",
-            "active": true,
-            "revision": rev_of("goals_add"),
-            "build_input_digest": build_input_digest,
-            "artifact_digest": artifact_digest,
-            "allowed_write_roles": ["compass"],
-        }),
-    ));
+    select("goals_add", &["compass"]);
     let add_out = call_text(&cli_call(
         &staged_bin,
         &data,
@@ -750,16 +802,7 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
     ));
     assert_eq!(guest_board, hosted_board);
 
-    // 5. Clean SIGTERM shutdown.
-    let pid = child.0.as_ref().unwrap().id() as i32;
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-    let status = child.0.take().unwrap().wait().unwrap();
-    let final_log = fs::read_to_string(&serve_log).unwrap();
-    assert!(status.success(), "serve exit {status}:\n{final_log}");
-    assert!(
-        !final_log.contains("dropped without calling close()"),
-        "{final_log}"
-    );
+    stop_serve(child, &serve_log);
 
     // 6. Negative check: tamper 1 byte of one staged `.rlib` inside `<staged>/rust-kits/erlkonig-guest/`.
     //    `erlkonig serve` MUST refuse before opening the pile or holding `node.lock`.
@@ -796,4 +839,17 @@ fn staged_rust_kit_loads_at_serve_startup_compiles_goals_guest_and_rejects_tampe
         .open(data.join("node.lock"))
         .unwrap();
     lock.try_lock().expect("owner lock must remain unheld");
+}
+
+fn stop_serve(mut child: ChildGuard, serve_log: &Path) {
+    // 5. Clean SIGTERM shutdown.
+    let pid = child.0.as_ref().unwrap().id() as i32;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let status = child.0.take().unwrap().wait().unwrap();
+    let final_log = fs::read_to_string(serve_log).unwrap();
+    assert!(status.success(), "serve exit {status}:\n{final_log}");
+    assert!(
+        !final_log.contains("dropped without calling close()"),
+        "{final_log}"
+    );
 }

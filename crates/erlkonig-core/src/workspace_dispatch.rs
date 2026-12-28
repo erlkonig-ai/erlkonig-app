@@ -115,6 +115,57 @@ impl NativeFaculties {
 
 }
 
+fn is_reserved_host_tool(name: &str) -> bool {
+    name == LIST.name
+        || name == ENTER_LOCAL.name
+        || name == FULFIL_REQUEST_LOCAL.name
+        || name == IMPORT_LOCAL.name
+        || faculty_mcp::is_reserved_faculty_tool(name)
+        || crate::code_analyze::is_reserved_code_tool(name)
+}
+
+/// Names validated against the static workspace catalog before opening a node.
+#[derive(Clone, Debug, Default)]
+pub struct BuiltinExclusions(Vec<String>);
+
+impl BuiltinExclusions {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+}
+
+impl TryFrom<Vec<String>> for BuiltinExclusions {
+    type Error = anyhow::Error;
+
+    fn try_from(names: Vec<String>) -> Result<Self> {
+        if names.is_empty() {
+            return Ok(Self::default());
+        }
+        let builtins = loaded_faculty::guest_manifest::builtin_tool_schemas()?;
+        for name in names.iter().map(String::as_str) {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                bail!("invalid built-in tool name {name:?}");
+            }
+            if is_reserved_host_tool(name)
+                || ["config_", "faculty_", "immune_", "orient_"]
+                    .iter()
+                    .any(|p| name.starts_with(p))
+                || matches!(
+                    name,
+                    "zooid_spawn" | "zooid_goal" | "zooid_despawn" | "zooid_brief"
+                        | "relations_retire" | "relations_unretire"
+                )
+            {
+                bail!("cannot exclude reserved host tool {name:?}");
+            }
+            if !builtins.contains_key(name) {
+                bail!("unknown built-in tool {name:?}");
+            }
+        }
+        Ok(Self(names))
+    }
+}
+
 impl WorkspaceDispatch {
     pub fn new(
         node: NodeBinding,
@@ -489,13 +540,7 @@ impl Faculty for WorkspaceDispatch {
             };
             let active = loaded_faculty::active_workspace_tools(&storage)?;
             for (name, revision) in active {
-                if name == LIST.name
-                    || name == ENTER_LOCAL.name
-                    || name == FULFIL_REQUEST_LOCAL.name
-                    || name == IMPORT_LOCAL.name
-                    || faculty_mcp::is_reserved_faculty_tool(&name)
-                    || crate::code_analyze::is_reserved_code_tool(&name)
-                {
+                if is_reserved_host_tool(&name) {
                     bail!(
                         "loaded workspace faculty tool {name:?} collides with reserved host tool"
                     );
@@ -536,7 +581,12 @@ impl Faculty for WorkspaceDispatch {
     }
 
     fn prepare_host_input(&self, name: &str, arguments: Bytes) -> Result<Option<mcp::HostInput<'_>>> {
-        if name != "habit_add" { return Ok(None); }
+        // The script_path continuation publishes directly through native Habits,
+        // even with a guest selected. Retiring that built-in must retire this
+        // shortcut too. The guest accepts script or script_file_id instead.
+        if name != "habit_add" || !self.schemas.contains_key(name) {
+            return Ok(None);
+        }
         let selected: SelectedArguments = mcp::decode_arguments(arguments)?;
         let Some(add) =
             faculties::habits::mcp::ScriptPath::from_arguments(selected.arguments.clone())?
@@ -677,11 +727,6 @@ impl Faculty for WorkspaceDispatch {
                 selected.arguments.as_ref(),
             )?;
         }
-        let is_reserved_host_tool = name == ENTER_LOCAL.name
-            || name == FULFIL_REQUEST_LOCAL.name
-            || name == IMPORT_LOCAL.name
-            || faculty_mcp::is_reserved_faculty_tool(name)
-            || crate::code_analyze::is_reserved_code_tool(name);
         if crate::code_analyze::is_reserved_code_tool(name) {
             let workspace_storage = {
                 let owner = self.workspace_owner(&workspace)?;
@@ -755,7 +800,7 @@ impl Faculty for WorkspaceDispatch {
             }
             return Ok(());
         }
-        if !is_reserved_host_tool && let Some(runtime) = &self.loaded_faculty {
+        if !is_reserved_host_tool(name) && let Some(runtime) = &self.loaded_faculty {
             if workspace.routes.contains_key(&loaded_faculty::FACULTY_SCOPE_ID) {
                 // Clone workspace storage and drop `owner` borrow before invoking
                 // the loaded handler so concurrent calls / hot-swaps never collide
