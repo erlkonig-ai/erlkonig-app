@@ -4002,6 +4002,37 @@ mod tests {
         assert_eq!(inbox.entries.len(), 3);
         let text = format!("{:?}", inbox.entries);
         assert!(text.contains("table chatter") && text.contains("mixed reply") && text.contains("follow up"));
+        let url = app.status().mcp_url.unwrap();
+        let token = credentials::load(&layout.dir.join("mcp.token")).unwrap();
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let response = client.post(&url).bearer_auth(&token)
+            .header("Accept","application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"recovery-test","version":"1"}}}))
+            .send().unwrap();
+        assert!(response.status().is_success());
+        let session = response.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+        assert!(client.post(&url).bearer_auth(&token)
+            .header("Accept","application/json, text/event-stream")
+            .header("mcp-session-id",&session).header("mcp-protocol-version","2025-06-18")
+            .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .send().unwrap().status().is_success());
+        let request = |name: &str, arguments: Value| -> Value {
+            let response: Value = client.post(&url).bearer_auth(&token)
+                .header("Accept","application/json, text/event-stream")
+                .header("mcp-session-id",&session).header("mcp-protocol-version","2025-06-18")
+                .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
+                .send().unwrap().json().unwrap();
+            assert_ne!(response["result"]["isError"],true,"{response}");
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let inspected = request("config_inspect", json!({}));
+        assert_eq!(inspected["runtime"]["room_hearing_utterances"], 5);
+        assert_eq!(inspected["runtime"]["room_hearing_wakes"], 3);
+        assert_eq!(inspected["runtime"]["room_hearing_running"], true);
+        assert_eq!(inspected["runtime"]["room_hearing_state"], "listening");
+        assert_eq!(inspected["runtime"]["room_hearing_reconnects"], 0);
+        assert!(inspected["runtime"]["room_hearing_problem"].is_null());
         app.finish().unwrap(); release.send(()).unwrap(); handle.join().unwrap();
     }
 
