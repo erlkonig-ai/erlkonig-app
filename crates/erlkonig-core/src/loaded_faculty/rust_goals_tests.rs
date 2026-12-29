@@ -36,6 +36,7 @@ const SYMBOL_TAG: &str = "erlkonig_goals_tag";
 const SYMBOL_NOTE: &str = "erlkonig_goals_note";
 const SYMBOL_PRIORITIZE: &str = "erlkonig_goals_prioritize";
 const SYMBOL_DEPRIORITIZE: &str = "erlkonig_goals_deprioritize";
+const SYMBOL_PAIR: &str = "erlkonig_goals_priority_pair";
 
 /// The guest image, built once by cargo from this checkout.
 pub(crate) static IMAGE: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -1499,4 +1500,513 @@ fn the_cost_of_a_board_by_operation() {
         counts.values().sum::<usize>(),
         IMAGE.len()
     );
+}
+
+// --- goals_priority_pair -------------------------------------------------
+
+impl Fixture {
+    /// The hosted MCP tool over the same scoped storage, rendered like the
+    /// guest's output: text and notes.
+    fn hosted_mcp(&self, tool: &str, args: &Value) -> Result<Board> {
+        use faculties::mcp::{Bytes, Faculty};
+        let faculty = faculties::goals::mcp::Goals::with_storage(self.host.scoped_storage.clone());
+        let mut board = Board {
+            text: String::new(),
+            notes: Vec::new(),
+        };
+        let mut emit = |part| {
+            match part {
+                Part::Text { text } => board.text.push_str(&text),
+                Part::Note { text } => board.notes.push(text),
+                other => panic!("unexpected part: {other:?}"),
+            }
+            Ok(())
+        };
+        faculty.call(
+            tool,
+            Bytes::from(serde_json::to_vec(args)?),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(board)
+    }
+
+    /// One seeded pair through the guest, the hosted MCP tool and the hosted
+    /// operation, which must agree byte for byte.
+    fn pair(&self, args: &Value) -> Board {
+        let guest = self.guest_call(SYMBOL_PAIR, false, args).unwrap();
+        let mcp = self.hosted_mcp("goals_priority_pair", args).unwrap();
+        let skip: Vec<[String; 2]> = args
+            .get("skip")
+            .map(|v| serde_json::from_value(v.clone()).unwrap())
+            .unwrap_or_default();
+        let hosted = self
+            .goals
+            .priority_pair(args["seed"].as_u64().unwrap(), &skip)
+            .unwrap();
+        assert_eq!(guest.text, hosted.text, "pair text {args}");
+        assert_eq!(guest.notes, hosted.notes, "pair notes {args}");
+        assert_eq!(mcp.text, hosted.text, "hosted MCP text {args}");
+        assert_eq!(mcp.notes, hosted.notes, "hosted MCP notes {args}");
+        guest
+    }
+}
+
+/// The two goal ids an offer names, in display order.
+fn offered(board: &Board) -> Vec<String> {
+    board
+        .text
+        .lines()
+        .map(|line| line[1..33].to_owned())
+        .collect()
+}
+
+fn hex(id: Id) -> String {
+    format!("{id:x}")
+}
+
+#[test]
+fn rust_guest_priority_pair_matches_hosted_byte_for_byte() {
+    let ids = RefCell::new(BTreeMap::<&str, Id>::new());
+    let fixture = Fixture::new(|goals, commit| {
+        let mut named = ids.borrow_mut();
+        // Three or more tied, unranked goals in one layer.
+        named.insert("tie1", add(goals, "Tie one", "todo", None, &[]));
+        named.insert("tie2", add(goals, "Tie two", "doing", None, &[]));
+        named.insert("tie3", add(goals, "Tie three", "blocked", None, &["x"]));
+        // No status event at all: open.
+        let bare = genid().id;
+        commit(entity! { ExclusiveId::force_ref(&bare) @
+            metadata::tag: &KIND_GOAL_ID,
+            board::title: "No status yet",
+        });
+        named.insert("bare", bare);
+        // Never playable: unclear, recheck, done, a non-open status, no title.
+        let unclear = add(goals, "Unclear", "todo", None, &[]);
+        goals.mark_unclear(&hex(unclear), None).unwrap();
+        named.insert("unclear", unclear);
+        let recheck = add(goals, "Recheck", "todo", None, &[]);
+        goals.mark_recheck(&hex(recheck), None).unwrap();
+        named.insert("recheck", recheck);
+        named.insert("done", add(goals, "Finished", "done", None, &[]));
+        named.insert("review", add(goals, "Under review", "review", None, &[]));
+        let untitled = genid().id;
+        commit(entity! { ExclusiveId::force_ref(&untitled) @ metadata::tag: &KIND_GOAL_ID });
+        named.insert("untitled", untitled);
+        // A recheck answered by a superseding note is playable again.
+        let answered = add(goals, "Answered recheck", "todo", None, &[]);
+        let flag = goals.mark_recheck(&hex(answered), None).unwrap();
+        goals
+            .note(
+                &hex(answered),
+                "Still relevant.",
+                NoteOptions {
+                    tags: &[],
+                    references: &[],
+                    supersedes: &[hex(flag.note)],
+                    persona: None,
+                },
+            )
+            .unwrap();
+        named.insert("answered", answered);
+        // Ordered through a finished middle goal: top > middle > bottom.
+        let top = add(goals, "Path top", "todo", None, &[]);
+        let middle = add(goals, "Path middle", "todo", None, &[]);
+        let bottom = add(goals, "Path bottom", "todo", None, &[]);
+        goals.prioritize(&hex(top), &hex(middle), None).unwrap();
+        goals.prioritize(&hex(middle), &hex(bottom), None).unwrap();
+        goals.move_goal(&hex(middle), "done", None).unwrap();
+        named.extend([("top", top), ("middle", middle), ("bottom", bottom)]);
+        // A transitive explicit chain, all open.
+        let first = add(goals, "Chain first", "todo", None, &[]);
+        let second = add(goals, "Chain second", "doing", None, &[]);
+        let third = add(goals, "Chain third", "todo", None, &[]);
+        goals.prioritize(&hex(first), &hex(second), None).unwrap();
+        goals.prioritize(&hex(second), &hex(third), None).unwrap();
+        named.extend([("first", first), ("second", second), ("third", third)]);
+        // Child before parent, both open, grandchild below.
+        let parent = add(goals, "Parent", "todo", None, &[]);
+        let child = add(goals, "Child", "todo", Some(parent), &[]);
+        let grandchild = add(goals, "Grandchild", "todo", Some(child), &[]);
+        named.extend([
+            ("parent", parent),
+            ("child", child),
+            ("grandchild", grandchild),
+        ]);
+    });
+    let ids = ids.into_inner();
+    let name_of: BTreeMap<String, &str> = ids.iter().map(|(name, id)| (hex(*id), *name)).collect();
+    let never = ["unclear", "recheck", "done", "review", "untitled", "middle"];
+    let comparable = [
+        ("top", "bottom"),
+        ("first", "second"),
+        ("second", "third"),
+        ("first", "third"),
+        ("parent", "child"),
+        ("child", "grandchild"),
+        ("parent", "grandchild"),
+    ];
+
+    let mut pairs = BTreeSet::new();
+    let mut orders = BTreeSet::new();
+    let mut seen_goals = BTreeSet::new();
+    for seed in (0..48u64).chain([u64::from(u32::MAX), i64::MAX as u64]) {
+        let board = fixture.pair(&json!({"seed": seed}));
+        assert_eq!(board.text.lines().count(), 2, "{}", board.text);
+        // Repeatable for the same board and seed.
+        assert_eq!(fixture.pair(&json!({"seed": seed})).text, board.text);
+        let pair = offered(&board);
+        let names: Vec<&str> = pair
+            .iter()
+            .map(|id| name_of.get(id).copied().unwrap_or("last"))
+            .collect();
+        for name in &names {
+            assert!(!never.contains(name), "{name} offered:\n{}", board.text);
+        }
+        for (a, b) in comparable {
+            assert!(
+                !(names.contains(&a) && names.contains(&b)),
+                "comparable {a}/{b} offered"
+            );
+        }
+        seen_goals.extend(names.iter().map(|name| name.to_string()));
+        orders.insert(names.clone());
+        let mut sorted = names.clone();
+        sorted.sort();
+        pairs.insert(sorted);
+        for line in board.text.lines() {
+            let status = line[36..].split(')').next().unwrap();
+            assert!(["todo", "doing", "blocked"].contains(&status), "{line}");
+        }
+    }
+    // The seeds exercised the tie-break and both display orders.
+    assert!(pairs.len() >= 3, "{pairs:?}");
+    assert!(
+        orders
+            .iter()
+            .any(|order| orders.contains(&vec![order[1], order[0]])),
+        "{orders:?}"
+    );
+    for name in ["tie1", "tie2", "tie3", "bare", "answered"] {
+        // Unranked goals win the score; every one of them is reachable by seed.
+        assert!(
+            seen_goals.contains(name),
+            "{name} never offered: {seen_goals:?}"
+        );
+    }
+    let bare_line = format!("[{}] (todo) No status yet", hex(ids["bare"]));
+    let blocked_line = format!("[{}] (blocked) Tie three", hex(ids["tie3"]));
+    let mut lines = BTreeSet::new();
+    for seed in 0..48u64 {
+        lines.extend(
+            fixture
+                .pair(&json!({"seed": seed}))
+                .text
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert!(
+        lines.contains(&bare_line) && lines.contains(&blocked_line),
+        "{lines:?}"
+    );
+
+    // A skip is the same pair whichever way round it is written, and holds
+    // only for that call.
+    for seed in [3u64, 11, 29] {
+        let board = fixture.pair(&json!({"seed": seed}));
+        let [a, b] = <[String; 2]>::try_from(offered(&board)).unwrap();
+        let forward = fixture.pair(&json!({"seed": seed, "skip": [[a, b]]}));
+        let reversed = fixture.pair(&json!({"seed": seed, "skip": [[b, a]]}));
+        let upper = fixture.pair(&json!({"seed": seed, "skip": [[a.to_uppercase(), b]]}));
+        assert_eq!(forward, reversed);
+        assert_eq!(forward, upper);
+        let mut again = offered(&forward);
+        again.sort();
+        let mut skipped = vec![a.clone(), b.clone()];
+        skipped.sort();
+        assert_ne!(again, skipped);
+        assert_eq!(fixture.pair(&json!({"seed": seed})), board);
+        // Skipping a pair of unknown ids changes nothing.
+        let unknown =
+            fixture.pair(&json!({"seed": seed, "skip": [[hex(genid().id), hex(genid().id)]]}));
+        assert_eq!(unknown, board);
+    }
+
+    // Unseeded calls agree in shape, not necessarily in choice.
+    for args in [json!({}), json!({"seed": null})] {
+        let guest = fixture.guest_call(SYMBOL_PAIR, false, &args).unwrap();
+        let hosted = fixture.hosted_mcp("goals_priority_pair", &args).unwrap();
+        assert_eq!(guest.text.lines().count(), 2, "{}", guest.text);
+        assert_eq!(hosted.text.lines().count(), 2, "{}", hosted.text);
+    }
+}
+
+#[test]
+fn rust_guest_priority_pair_refuses_what_the_hosted_tool_refuses() {
+    let fixture = Fixture::new(|goals, _| {
+        add(goals, "One", "todo", None, &[]);
+        add(goals, "Two", "todo", None, &[]);
+    });
+    let a = "0123456789abcdef0123456789abcdef";
+    let b = "fedcba9876543210fedcba9876543210";
+    for args in [
+        json!({"extra": true}),
+        json!({"seed": 7, "skipped": []}),
+        json!({"seed": -1}),
+        json!({"seed": 1.5}),
+        json!({"seed": "7"}),
+        json!({"seed": true}),
+        json!({"skip": null}),
+        json!({"skip": "x"}),
+        json!({"skip": [a, b]}),
+        json!({"skip": [["only one"]]}),
+        json!({"skip": [[a]]}),
+        json!({"skip": [[a, b, a]]}),
+        json!({"skip": [[a, 1]]}),
+        json!({"skip": [null]}),
+        json!({"skip": [{"a": a}]}),
+        json!({"skip": [[a, "not hex at all, but 32 chars...."]]}),
+        json!({"skip": [[a, &b[..31]]]}),
+        json!({"skip": [[a, format!("{b}0")]]}),
+    ] {
+        let guest = fixture.guest_call(SYMBOL_PAIR, false, &args);
+        let hosted = fixture.hosted_mcp("goals_priority_pair", &args);
+        assert!(guest.is_err(), "guest accepted {args}: {guest:?}");
+        assert!(hosted.is_err(), "hosted accepted {args}: {hosted:?}");
+    }
+    let bad_id = json!({"seed": 1, "skip": [[a, "zz23456789abcdef0123456789abcdef"]]});
+    let guest = format!(
+        "{:#}",
+        fixture.guest_call(SYMBOL_PAIR, false, &bad_id).unwrap_err()
+    );
+    let hosted = format!(
+        "{:#}",
+        fixture
+            .hosted_mcp("goals_priority_pair", &bad_id)
+            .unwrap_err()
+    );
+    let says = "expected a full goal id in skip";
+    assert!(
+        guest.contains(says) && hosted.contains(says),
+        "{guest}\n{hosted}"
+    );
+    let unknown = format!(
+        "{:#}",
+        fixture
+            .guest_call(SYMBOL_PAIR, false, &json!({"x": 1}))
+            .unwrap_err()
+    );
+    assert!(unknown.contains("unknown argument `x`"), "{unknown}");
+    // Empty and repeated skips are fine.
+    fixture.pair(&json!({"seed": 5, "skip": []}));
+    fixture.pair(&json!({"seed": 5, "skip": [[a, b], [b, a]]}));
+}
+
+/// `top > middle > bottom` with the middle out of play: the path still
+/// orders top over bottom. With a third playable goal and both its pairs
+/// skipped (written reversed), nothing is left.
+fn exhausted_through(remove_middle: impl FnOnce(&Goals, Id)) {
+    let ids = RefCell::new(Vec::new());
+    let fixture = Fixture::new(|goals, _| {
+        let top = add(goals, "Top", "todo", None, &[]);
+        let middle = add(goals, "Middle", "doing", None, &[]);
+        let bottom = add(goals, "Bottom", "blocked", None, &[]);
+        goals.prioritize(&hex(top), &hex(middle), None).unwrap();
+        goals.prioritize(&hex(middle), &hex(bottom), None).unwrap();
+        ids.borrow_mut().extend([top, middle, bottom]);
+    });
+    let [top, middle, bottom] = <[Id; 3]>::try_from(ids.into_inner()).unwrap();
+    remove_middle(&fixture.goals, middle);
+    let mut ordered = vec![hex(top), hex(bottom)];
+    ordered.sort();
+    let mut others = BTreeSet::new();
+    for seed in 0..16u64 {
+        let board = fixture.pair(&json!({"seed": seed}));
+        let mut pair = offered(&board);
+        assert!(!pair.contains(&hex(middle)), "{}", board.text);
+        pair.sort();
+        assert_ne!(pair, ordered, "path through the middle ignored");
+        others.extend(pair.into_iter().filter(|id| !ordered.contains(id)));
+    }
+    // "The last goal" the fixture always adds is the third playable goal.
+    let [other] = <[String; 1]>::try_from(others.into_iter().collect::<Vec<_>>()).unwrap();
+    let args = json!({"seed": 9, "skip": [[other, hex(top)], [hex(bottom), other]]});
+    assert_eq!(
+        fixture.pair(&args).text,
+        "No unskipped incomparable pair among 3 playable goals in this view.\n"
+    );
+}
+
+#[test]
+fn rust_guest_priority_pair_follows_paths_through_goals_out_of_play() {
+    exhausted_through(|goals, middle| {
+        goals.move_goal(&hex(middle), "done", None).unwrap();
+    });
+    exhausted_through(|goals, middle| {
+        goals.mark_recheck(&hex(middle), None).unwrap();
+    });
+}
+
+#[test]
+fn rust_guest_priority_pair_on_a_board_with_one_goal() {
+    let fixture = Fixture::new(|_, _| ());
+    for seed in [0u64, 1, 7] {
+        assert_eq!(
+            fixture.pair(&json!({"seed": seed})).text,
+            "No unskipped incomparable pair among 1 playable goals in this view.\n"
+        );
+    }
+}
+
+#[test]
+fn rust_guest_priority_pair_needs_no_builtin_on_legacy_or_switched_keys() -> Result<()> {
+    check_pair_dispatch(false)?;
+    check_pair_dispatch(true)
+}
+
+fn check_pair_dispatch(keyed: bool) -> Result<()> {
+    use crate::config::NodeBinding;
+    use crate::node_store::NodeStore;
+    use crate::workspace::Workspace;
+    use crate::workspace_dispatch::WorkspaceDispatch;
+    use faculties::mcp::{Bytes, Faculty};
+    use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    let dir = tempfile::tempdir()?;
+    let layout = crate::paths::Layout::new(dir.path().join("data"));
+    std::fs::create_dir_all(&layout.dir)?;
+    let signer = crate::init::prepare(&layout.bootstrap()).map_err(anyhow::Error::msg)?;
+    let binding = NodeBinding {
+        pile: layout.default_pile(),
+        key: layout.default_key(),
+        signer: signer.verifying_key().to_bytes(),
+    };
+    let storage = Storage::shared_local(binding.pile.clone(), Some(binding.key.clone()));
+    if keyed {
+        std::fs::rename(
+            &binding.key,
+            binding
+                .key
+                .with_file_name(signing_key_file::switch::RETIRED_NAME),
+        )?;
+        signing_key_file::init_typed(&binding.key, SCHEME_ML_DSA_44)?;
+    }
+    let mut node = NodeStore::open_node(&binding.pile, &binding.key)?;
+    let faculty = node.writer.private_collection(&mut node.pile, "faculty")?;
+    let goals_collection = node.writer.private_collection(&mut node.pile, "goals")?;
+    let mut ws = Workspace::new("Priority pair");
+    ws.routes = BTreeMap::from([
+        (FACULTY_SCOPE_ID, faculty.handle()),
+        (GOALS, goals_collection.handle()),
+    ]);
+    let view = node.config()?;
+    let id = node.put_workspace(&view, &ws)?;
+    node.close()?;
+
+    let goals = Goals::with_storage(storage.clone().with_collections(ws.routes.clone()));
+    for (title, status) in [
+        ("Keyed one", "todo"),
+        ("Keyed two", "doing"),
+        ("Keyed three", "blocked"),
+        ("Keyed four", "todo"),
+        ("Keyed done", "done"),
+    ] {
+        add(&goals, title, status, None, &[]);
+    }
+    let one = add(&goals, "Keyed top", "todo", None, &[]);
+    let two = add(&goals, "Keyed bottom", "todo", None, &[]);
+    goals.prioritize(&hex(one), &hex(two), None)?;
+    let unclear = add(&goals, "Keyed unclear", "todo", None, &[]);
+    goals.mark_unclear(&hex(unclear), None)?;
+
+    let dispatch = || {
+        let node = binding.clone();
+        WorkspaceDispatch::with_shared_storage(binding.clone(), storage.clone(), move || {
+            let mut store = NodeStore::open_node(&node.pile, &node.key)?;
+            let view = store.config()?;
+            store.close()?;
+            Ok(view)
+        })
+    };
+    let native = dispatch()?;
+    let loaded = dispatch()?
+        .with_excluded_builtin_tools(["goals_priority_pair"])
+        .with_loaded_faculty_runtime(Arc::new(
+            WorkspaceFacultyRuntime::with_host_trusted_collections([faculty.handle()]),
+        ));
+    let name = "goals_priority_pair";
+    let call = |dispatch: &WorkspaceDispatch, args: &Value| -> Result<Board> {
+        let mut board = Board {
+            text: String::new(),
+            notes: Vec::new(),
+        };
+        let mut emit = |part| {
+            match part {
+                Part::Text { text } => board.text.push_str(&text),
+                Part::Note { text } => board.notes.push(text),
+                other => panic!("unexpected Goals output part: {other:?}"),
+            }
+            Ok(())
+        };
+        let mut args = args.clone();
+        args["workspace"] = json!(format!("{id:X}"));
+        dispatch.call(
+            name,
+            Bytes::from_source(serde_json::to_vec(&args)?),
+            &mut Out::new(&mut emit),
+        )?;
+        Ok(board)
+    };
+    let cases: Vec<Value> = (0..12u64)
+        .map(|seed| json!({"seed": seed}))
+        .chain([
+            json!({"seed": 4, "skip": [[hex(one), hex(two)]]}),
+            json!({"seed": 4, "skip": [[hex(two), hex(one)]]}),
+        ])
+        .collect();
+    let expected: Vec<Board> = cases
+        .iter()
+        .map(|args| call(&native, args))
+        .collect::<Result<_>>()?;
+    assert!(expected.iter().all(|board| board.text.lines().count() == 2));
+    assert!(
+        call(&loaded, &cases[0])
+            .unwrap_err()
+            .to_string()
+            .contains("not enabled")
+    );
+    let schemas = guest_manifest::builtin_tool_schemas()?;
+    let tool = &schemas[name];
+    let input = CapabilityResource::new([0xE5; 32]);
+    publish_tool_revision(
+        &storage,
+        faculty,
+        name,
+        &tool.description,
+        &tool.input_schema,
+        &[GOALS],
+        SYMBOL_PAIR,
+        None,
+        Some(&ArtifactPublish {
+            bytes: &IMAGE,
+            build_input_digest: &hex::encode(input.as_bytes()),
+            artifact_digest: &hex::encode(artifact_resource(input, &IMAGE).as_bytes()),
+            target: crate::HOST_TARGET,
+            toolchain: None,
+        }),
+        &[],
+    )?;
+    for (args, expected) in cases.iter().zip(&expected) {
+        assert_eq!(&call(&loaded, args)?, expected, "{keyed} {args}");
+    }
+    for bad in [
+        json!({"seed": -1}),
+        json!({"skip": [["x"]]}),
+        json!({"extra": 1}),
+    ] {
+        assert!(call(&native, &bad).is_err(), "native accepted {bad}");
+        assert!(call(&loaded, &bad).is_err(), "guest accepted {bad}");
+    }
+    Ok(())
 }

@@ -85,6 +85,7 @@ pub fn is_effectful_tool(name: &str) -> bool {
     if matches!(
         name,
         "list_workspaces"
+            | "goals_priority_pair"
             | "faculty_list"
             | "search"
             | "web_search"
@@ -1715,6 +1716,7 @@ mod tests {
             "list_workspaces",
             "goals_list",
             "goals_show",
+            "goals_priority_pair",
             "knowledge_show",
             "discord_read",
             "mail_read",

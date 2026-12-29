@@ -683,14 +683,14 @@ mod tests {
             "explicit manifest descriptions and schemas"
         );
         let tools = built.payload["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         for (spec, tool) in manifest.tools.iter().zip(tools) {
             assert_eq!(tool["name"], spec.name);
             assert_eq!(tool["description"].as_str(), spec.description.as_deref());
             assert_eq!(tool["input_schema"].as_str(), spec.input_schema.as_deref());
         }
 
-        // A missing pair would need the host even when the other nine are pinned.
+        // A missing pair would need the host even when the other ten are pinned.
         let first = &mut manifest.tools[0];
         first.description = None;
         first.input_schema = None;
@@ -838,10 +838,10 @@ mod tests {
             }
         }
 
-        assert!(
-            all_tool_names.len() >= 166,
-            "expected at least 166 standard guest tools across 30 guests, got {}",
-            all_tool_names.len()
+        assert_eq!(
+            all_tool_names.len(),
+            190,
+            "expected 190 standard guest tools across 30 guests"
         );
     }
 

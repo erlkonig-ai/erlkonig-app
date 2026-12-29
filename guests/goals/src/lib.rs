@@ -1,6 +1,7 @@
-//! Goals tools (`goals_list`, `goals_resolve`, `goals_priorities`, `goals_show`,
-//! `goals_add`, `goals_move`, `goals_tag`, `goals_note`, `goals_prioritize`,
-//! `goals_deprioritize`) as a native Rust guest — all 10 Goals MCP tools.
+//! Goals tools (`goals_list`, `goals_resolve`, `goals_priorities`,
+//! `goals_priority_pair`, `goals_show`, `goals_add`, `goals_move`, `goals_tag`,
+//! `goals_note`, `goals_prioritize`, `goals_deprioritize`) as a native Rust
+//! guest — all 11 Goals MCP tools.
 //!
 //! Read tools compile the hosted tool's own `read.rs` unchanged. Write tools
 //! stage the exact same Compass facts, intrinsic entity IDs, and Relations-
@@ -42,6 +43,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_goals_list" => list,
     "erlkonig_goals_resolve" => resolve,
     "erlkonig_goals_priorities" => priorities,
+    "erlkonig_goals_priority_pair" => priority_pair,
     "erlkonig_goals_show" => show,
     "erlkonig_goals_add" => add,
     "erlkonig_goals_move" => move_goal,
@@ -78,6 +80,39 @@ fn resolve(host: &Host) -> Result<String, String> {
         .ok_or_else(|| "missing required argument `prefix`".to_owned())?;
     let goal = resolve_goal_id(host, &prefix)?;
     Ok(format!("{goal:x}\n"))
+}
+
+/// The priority game's next pair, from the same picker the viewer and the
+/// hosted tool use. Skips hold only for this call; nothing is written.
+fn priority_pair(host: &Host) -> Result<String, String> {
+    let names = host.checked_argument_names(&["seed", "skip"])?;
+    let seed = match host.integer("seed")? {
+        Some(seed) => u64::try_from(seed)
+            .map_err(|_| "argument `seed` must be a non-negative integer".to_owned())?,
+        // Unseeded calls only need a fresh tie-break, not the hosted clock's.
+        None => interval_key(host.now_tai()?).unwrap_or_default() as u64,
+    };
+    // `skip` may be omitted, never null, and holds pairs of strings.
+    let mut skip = Vec::new();
+    if names.iter().any(|name| name == "skip") {
+        let shape = "argument `skip` must be an array of goal id pairs";
+        let len = host.array_len("skip")?.ok_or(shape)?;
+        for index in 0..len {
+            let index = index.to_string();
+            let pair = host.optional_strings_at(&["skip", &index])?.ok_or(shape)?;
+            skip.push(<[String; 2]>::try_from(pair).map_err(|_| shape.to_owned())?);
+        }
+    }
+    let seen = read::priority_pair_skips(&skip).map_err(|e| format!("{e:#}"))?;
+
+    let facts = host.facts(DEFAULT_SCOPE_ID);
+    let current = host.register(
+        DEFAULT_SCOPE_ID,
+        board::status_of.id(),
+        metadata::created_at.id(),
+    );
+    read::priority_pair(&host.texts(), &facts, current, seed, &seen)
+        .map_err(|error| format!("{error:#}"))
 }
 
 fn priorities(host: &Host) -> Result<String, String> {

@@ -1353,7 +1353,7 @@ fn check_resident_goals(non_delegating: bool) -> Result<()> {
         env!("CARGO_MANIFEST_DIR"),
         "/../../guests/goals/Cargo.toml"
     )))?;
-    assert_eq!(manifest.tools.len(), 10);
+    assert_eq!(manifest.tools.len(), 11);
     let mut alias = manifest
         .tools
         .iter()
