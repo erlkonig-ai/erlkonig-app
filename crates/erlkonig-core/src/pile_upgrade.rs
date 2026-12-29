@@ -65,6 +65,7 @@ pub struct StartupControl {
     tool_gate: Option<crate::tool_gate::ToolBoundaryGate>,
     immune_tier2: Option<crate::runtime::ImmuneTier2Config>,
     discord_live: Option<crate::runtime::DiscordLiveConfig>,
+    room_hearing: Option<crate::runtime::RoomHearingConfig>,
     periodic_tools: Option<crate::runtime::PeriodicToolsConfig>,
     pub(crate) sync_alert_after: Duration,
     cutover_manifest: Option<std::path::PathBuf>,
@@ -95,6 +96,7 @@ impl StartupControl {
             tool_gate: None,
             immune_tier2: None,
             discord_live: None,
+            room_hearing: None,
             periodic_tools: None,
             sync_alert_after: Duration::from_secs(900),
             cutover_manifest: None,
@@ -171,6 +173,11 @@ impl StartupControl {
     pub(crate) fn immune_tier2(&self) -> Option<crate::runtime::ImmuneTier2Config> {
         self.immune_tier2.clone()
     }
+
+    pub fn with_room_hearing(mut self, config: crate::runtime::RoomHearingConfig) -> Self {
+        self.room_hearing = Some(config); self
+    }
+    pub(crate) fn room_hearing(&self) -> Option<crate::runtime::RoomHearingConfig> { self.room_hearing.clone() }
 
     pub fn with_discord_live(mut self, config: crate::runtime::DiscordLiveConfig) -> Self {
         self.discord_live = Some(config);

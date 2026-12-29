@@ -23,6 +23,7 @@ pub fn run(
     immune_tier2_config: Option<PathBuf>,
     models_collection: Option<erlkonig_core::pile_upgrade::ModelsCollectionHandle>,
     discord_live_config: Option<PathBuf>,
+    room_hearing_config: Option<PathBuf>,
     periodic_tools_config: Option<PathBuf>,
     excluded_builtins: erlkonig_core::workspace_dispatch::BuiltinExclusions,
     rust_kits_dir: Option<PathBuf>,
@@ -38,6 +39,9 @@ pub fn run(
     }
     if let Some(root) = models_collection {
         control = control.with_models_collection(root);
+    }
+    if let Some(path) = room_hearing_config {
+        control = control.with_room_hearing(erlkonig_core::runtime::RoomHearingConfig::from_json_file(&path)?);
     }
     if let Some(path) = discord_live_config {
         let cfg = erlkonig_core::runtime::DiscordLiveConfig::from_json_file(&path)?;

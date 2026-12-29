@@ -32,6 +32,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
       [--immune-tier2-config ABSOLUTE_JSON_PATH]
       [--models-collection blake3:HEX]
       [--discord-live-config ABSOLUTE_JSON_PATH]
+      [--room-hearing-config ABSOLUTE_JSON_PATH]
       [--periodic-tools-config ABSOLUTE_JSON_PATH]
       [--rust-kits-dir ABSOLUTE_PATH]
       [--exclude-builtins NAME[,NAME...]]...
@@ -76,6 +77,7 @@ pub struct Args {
     pub immune_tier2_config: Option<PathBuf>,
     pub models_collection: Option<erlkonig_core::pile_upgrade::ModelsCollectionHandle>,
     pub discord_live_config: Option<PathBuf>,
+    pub room_hearing_config: Option<PathBuf>,
     pub periodic_tools_config: Option<PathBuf>,
     pub excluded_builtins: BuiltinExclusions,
     pub rust_kits_dir: Option<PathBuf>,
@@ -100,6 +102,7 @@ fn bare(command: Command) -> Args {
         immune_tier2_config: None,
         models_collection: None,
         discord_live_config: None,
+        room_hearing_config: None,
         periodic_tools_config: None,
         excluded_builtins: BuiltinExclusions::default(),
         rust_kits_dir: None,
@@ -192,6 +195,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                     | "--immune-tier2-config"
                     | "--models-collection"
                     | "--discord-live-config"
+                    | "--room-hearing-config"
                     | "--periodic-tools-config"
                     | "--rust-kits-dir"
                     | "--rustc-analyzer"
@@ -337,6 +341,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
             erlkonig_core::pile_upgrade::parse_models_collection(s)
         })
         .transpose()?;
+    let room_hearing_config = options.remove("--room-hearing-config").map(PathBuf::from);
+    if room_hearing_config.as_ref().is_some_and(|p| !p.is_absolute()) { bail!("--room-hearing-config must be an absolute path"); }
     let discord_live_config = options.remove("--discord-live-config").map(PathBuf::from);
     if let Some(path) = &discord_live_config {
         if !path.is_absolute() {
@@ -387,6 +393,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         immune_tier2_config,
         models_collection,
         discord_live_config,
+        room_hearing_config,
         periodic_tools_config,
         excluded_builtins,
         rust_kits_dir,

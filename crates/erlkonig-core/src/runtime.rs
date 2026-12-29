@@ -70,6 +70,8 @@ mod workspace_upkeep;
 mod wemm_upkeep;
 pub use wemm_upkeep::{DEFAULT_VOICE_YIELD_QUIET, WemmUpkeepConfig};
 mod discord_live;
+mod room_hearing;
+pub use room_hearing::RoomHearingConfig;
 mod account_quota;
 mod immune_tier2;
 mod periodic_tools;
@@ -880,6 +882,13 @@ impl Runtime {
             "erlkonig-endpoint-{}.lock",
             hex::encode(binding.signer)
         ));
+        if let Some(config) = control.room_hearing() {
+            let session = match room_hearing::prepare_session(&config, &app.node, &app.shared_storage, writer.id()) {
+                Ok(session) => session,
+                Err(error) => { let _ = app.finish(); return Err(error); }
+            };
+            app.workers.push(room_hearing::spawn(config, session, app.stop.subscribe(), app.status.clone())?);
+        }
         if let Some((discord_cfg, initial_live)) = prepared_discord_live {
             let discord_stop = app.stop.subscribe();
             let discord_status = app.status.clone();
@@ -3926,6 +3935,126 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_room_hearing_stream_publishes_to_workspace() {
+        use faculties::hear::room::{self, live};
+        fn runner(session: live::RoomHearingSession, stop: &std::sync::atomic::AtomicBool,
+            health: &mut dyn FnMut(&live::RoomHearingHealth)) -> anyhow::Result<()> {
+            struct Seg { n: usize }
+            impl room::RoomSegmenter for Seg {
+                fn in_speech(&self) -> bool { false }
+                fn push_24k(&mut self, _: &[f32], emit: &mut dyn FnMut(room::RoomVadSegment)) -> anyhow::Result<()> {
+                    let end = [1.0, 2.0, 9.5, 13.0, 14.0][self.n]; self.n += 1;
+                    emit(room::RoomVadSegment { samples: vec![0.1; 16000], rate: 16000, start_s: end-1.0, end_s: end, forced_split: false }); Ok(())
+                }
+                fn flush(&mut self, _: &mut dyn FnMut(room::RoomVadSegment)) -> anyhow::Result<()> { Ok(()) }
+            }
+            struct Backend { n: usize }
+            impl room::RoomHearBackend for Backend {
+                fn process_utterance(&mut self, _: &[f32], _: Option<room::AudioBearing>) -> anyhow::Result<room::RoomUtteranceAnalysis> {
+                    let guest = |id| room::RoomSpeakerLabel::Guest { guest_id: id, score: 0.9, is_new_guest: false };
+                    let n = self.n; self.n += 1;
+                    Ok(room::RoomUtteranceAnalysis { text: ["table chatter", "Ada", "mixed reply", "bystander", "follow up"][n].into(),
+                        speaker: guest(if n == 2 || n == 3 {2} else {1}),
+                        sub_turns: if n == 2 { vec![room::RoomSubTurn { start_s: 0.0, end_s: 4.0, speaker: guest(2), frames: 50 }, room::RoomSubTurn { start_s: 4.0, end_s: 5.5, speaker: guest(1), frames: 19 }] } else {vec![]} })
+                }
+            }
+            live::run_until_with_listener(session, room::RoomListener::with_segmenter(room::RoomHearConfig { poll_direction: false, ..Default::default() }, Seg { n: 0 }, Backend { n: 0 })?, stop, health)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data")); std::fs::create_dir(&layout.dir).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap(); crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(&view, &NodeSettings { mcp_port: 0, maintenance_enabled: true, relays: Some(Default::default()), mesh_seeds: Default::default() }).unwrap();
+        let view = node.config().unwrap(); let ws = node.create_workspace(&view, "Room").unwrap();
+        let workspace = node.config().unwrap().workspace(ws).unwrap().unwrap(); node.close().unwrap();
+        let storage = faculties::storage::Storage::new(layout.default_pile(), Some(layout.default_key())).with_collections(workspace.routes.clone());
+        for label in ["listener", "table"] {
+            faculties::relations::Relations::with_storage(storage.clone()).add(faculties::relations::ProfileInput { label: label.into(), ..Default::default() }, None, &[]).unwrap();
+        }
+        storage.close().unwrap(); drop(storage);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let addr = server.local_addr().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut socket, _) = server.accept().unwrap(); socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = [0; 1024]; socket.read(&mut request).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.soma.pcm-frames\r\nx-soma-frame-samples: 1920\r\nx-soma-frame-start: 0,0\r\nConnection: close\r\n\r\n").unwrap();
+            // Canonical Soma framing: two little-endian u64 indices then 1920 i16 samples.
+            for i in 0u64..5 {
+                socket.write_all(&i.to_le_bytes()).unwrap();
+                socket.write_all(&(i * 1920).to_le_bytes()).unwrap();
+                socket.write_all(&[0; 3840]).unwrap();
+            }
+            socket.flush().unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(30));
+        });
+        let mut config: RoomHearingConfig = serde_json::from_value(serde_json::json!({
+            "workspace":"Room", "soma_url":format!("http://{addr}"), "from":"listener", "to":"table",
+            "addressing":{"wake_names":["Ada"], "follow_up_window_s":10},
+            "silero_vad":{"PilePath":"/synthetic/vad.pile"}, "campplus":{"PilePath":"/synthetic/camp.pile"}
+        })).unwrap(); config.runner = Some(runner);
+        let mut app = Runtime::start_controlled(&layout, &StartupControl::new(false).with_room_hearing(config)).unwrap();
+        wait_for(&app, |s| s.room_hearing_utterances == 5);
+        assert_eq!(app.status().room_hearing_wakes, 3);
+        let inbox = faculties::message::Message::with_storage(app.shared_storage.clone().with_collections(workspace.routes)).list(&faculties::message::ListOptions { reader: "table", unread: true, limit: 10 }).unwrap();
+        assert_eq!(inbox.entries.len(), 3);
+        let text = format!("{:?}", inbox.entries);
+        assert!(text.contains("table chatter") && text.contains("mixed reply") && text.contains("follow up"));
+        app.finish().unwrap(); release.send(()).unwrap(); handle.join().unwrap();
+    }
+
+    #[test]
+    fn runtime_room_hearing_offline_is_optional_and_stops() {
+        use faculties::hear::room::{self, live};
+        fn runner(session: live::RoomHearingSession, stop: &std::sync::atomic::AtomicBool,
+            health: &mut dyn FnMut(&live::RoomHearingHealth)) -> anyhow::Result<()> {
+            struct Silent;
+            impl room::RoomHearBackend for Silent {
+                fn process_utterance(&mut self, _: &[f32], _: Option<room::AudioBearing>) -> anyhow::Result<room::RoomUtteranceAnalysis> { anyhow::bail!("no audio expected") }
+            }
+            live::run_until_with_listener(session, room::RoomListener::new(Default::default(), Silent)?, stop, health)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(&view, &NodeSettings { mcp_port: 0, maintenance_enabled: true, relays: Some(Default::default()), mesh_seeds: Default::default() }).unwrap();
+        let view = node.config().unwrap();
+        node.create_workspace(&view, "Room").unwrap();
+        node.close().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = port.local_addr().unwrap(); drop(port);
+        let mut config: RoomHearingConfig = serde_json::from_value(serde_json::json!({
+            "workspace":"Room", "soma_url":format!("http://{addr}"), "from":"listener", "to":"table",
+            "silero_vad":{"PilePath":"/synthetic/vad.pile"}, "campplus":{"PilePath":"/synthetic/camp.pile"}, "reconnect_backoff_ms":10
+        })).unwrap();
+        config.runner = Some(runner);
+        let control = StartupControl::new(false).with_room_hearing(config);
+        let mut app = Runtime::start_controlled(&layout, &control).unwrap();
+        wait_for(&app, |s| s.room_hearing_reconnects > 0);
+        let status = app.status();
+        assert!(status.room_hearing_running);
+        assert_eq!(status.room_hearing_utterances, 0);
+        assert_eq!(status.room_hearing_wakes, 0);
+        assert!(status.mcp_url.is_some());
+        #[cfg(target_os = "linux")]
+        {
+            let pile = std::fs::canonicalize(layout.default_pile()).unwrap();
+            let count = std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|e| e.ok())
+                .filter_map(|e| std::fs::read_link(e.path()).ok()).filter(|p| *p == pile).count();
+            assert_eq!(count, 1, "room worker must borrow the single pile descriptor");
+        }
+        let start = std::time::Instant::now();
+        app.finish().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(app.status().room_hearing_state, "stopped");
+    }
+
     #[test]
     fn runtime_in_process_discord_live_shares_single_pile_fd_and_removes_http_bridge() {
         use crate::pile_upgrade::StartupControl;
