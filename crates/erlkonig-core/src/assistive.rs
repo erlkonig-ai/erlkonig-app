@@ -242,6 +242,10 @@ pub enum YieldReason {
         expected: CaretSelection,
         observed: Option<CaretSelection>,
     },
+    UnsettledEdit {
+        expected_caret: CaretSelection,
+        observed_caret: Option<CaretSelection>,
+    },
     ElementDisappearedOrReplaced {
         expected: ElementId,
         observed: Option<ElementId>,
@@ -274,6 +278,10 @@ pub enum TypeOutcome {
         typed: String,
         element: ElementId,
         final_caret: Option<CaretSelection>,
+        /// `true` when the last emitted character's caret/value advance was
+        /// observed settled in accessibility; `false` when the final character
+        /// was posted asynchronously and had not yet appeared on immediate read.
+        observed_settled: bool,
     },
     Yielded {
         reason: YieldReason,
@@ -584,7 +592,9 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
 
         let pinned_id = initial_focus.id.clone();
         let baseline = self.backend.activity_snapshot()?;
-        let mut last_known_caret = initial_focus.caret;
+        let mut caret_expect = initial_focus
+            .caret
+            .map(|c| CaretExpectation::from_initial(c, initial_focus.value()));
         let mut typed = String::new();
         let mut chars = text.char_indices().peekable();
         let mut guard = HeldInputGuard::new(&mut self.backend);
@@ -594,7 +604,7 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
                 guard.backend(),
                 &pinned_id,
                 baseline,
-                last_known_caret,
+                &mut caret_expect,
                 self.config.pointer_yield_deadzone_px,
                 cancel,
             )? {
@@ -615,7 +625,7 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
                     guard.backend(),
                     &pinned_id,
                     baseline,
-                    last_known_caret,
+                    &mut caret_expect,
                     self.config.pointer_yield_deadzone_px,
                     cancel,
                 )? {
@@ -638,13 +648,18 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
             }
 
             typed.push(ch);
+            if let Some(exp) = caret_expect.as_mut() {
+                exp.record_emitted(ch);
+            }
 
-            // Re-read the settled caret immediately after our own emission so
-            // any external caret move during the inter-key pause is caught
-            // regardless of UTF-8/UTF-16/grapheme indexing or selection replace.
+            // Observe immediate caret/value if the backend applied the edit synchronously;
+            // if still in flight asynchronously, `CaretExpectation` remains pending
+            // until checked before the next character (after `sleep`).
             if let Some(after) = guard.backend().focused_element()? {
                 if after.id == pinned_id {
-                    last_known_caret = after.caret;
+                    if let (Some(exp), Some(obs)) = (caret_expect.as_mut(), after.caret) {
+                        exp.observe_after_emit(obs, after.value());
+                    }
                 }
             }
 
@@ -654,18 +669,30 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
         }
 
         drop(guard);
-        let final_caret = self
+        let final_el = self
             .backend
             .focused_element()
             .ok()
             .flatten()
-            .filter(|e| e.id == pinned_id)
+            .filter(|e| e.id == pinned_id);
+        let observed_settled = match (&mut caret_expect, final_el.as_ref()) {
+            (Some(exp), Some(el)) => {
+                if let Some(obs) = el.caret {
+                    exp.observe_after_emit(obs, el.value());
+                }
+                exp.is_settled()
+            }
+            (Some(exp), None) => exp.is_settled(),
+            (None, _) => true,
+        };
+        let final_caret = final_el
             .and_then(|e| e.caret)
-            .or(last_known_caret);
+            .or_else(|| caret_expect.map(CaretExpectation::expected_selection));
         Ok(TypeOutcome::Completed {
             typed,
             element: pinned_id,
             final_caret,
+            observed_settled,
         })
     }
 
@@ -877,6 +904,27 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
             }
         }
 
+        // Final human-activity and pointer-position check AFTER `element_at`
+        // and immediately before `mouse_down`, closing the race where the human
+        // moves the pointer while the accessibility IPC call is in flight.
+        if let Some(reason) = check_pointer_activity_yield(
+            guard.backend(),
+            baseline.human_input_epoch,
+            expected_pointer,
+            self.config.pointer_yield_deadzone_px,
+            cancel,
+        )? {
+            let (released_keys, released_buttons) = guard.release_all_owned();
+            let current_focus = guard.backend().focused_element().ok().flatten();
+            return Ok(ClickOutcome::Yielded {
+                reason,
+                clicks_emitted: 0,
+                current_focus,
+                released_buttons,
+                released_keys,
+            });
+        }
+
         guard.press_button(button)?;
         guard.release_button(button)?;
         Ok(ClickOutcome::Completed {
@@ -960,11 +1008,158 @@ fn check_activity_and_focus_yield<B: AssistiveBackend + ?Sized>(
     Ok(None)
 }
 
+/// Tracks expected caret and plain-text length across synchronous and
+/// asynchronously delivered virtual keystrokes.
+///
+/// Before sending the next character, any previously posted edit must have
+/// settled cleanly:
+/// - If the caret advanced to the expected post-edit offset, it settles.
+/// - If the plain text value changed while the caret stayed at the old offset
+///   (e.g. own character landed and human moved caret back), returns `CaretMoved`.
+/// - If the edit is still completely unsettled before the next character,
+///   returns `UnsettledEdit` rather than blindly typing into an ambiguous state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CaretExpectation {
+    initial: CaretSelection,
+    base: usize,
+    base_value_chars: Option<usize>,
+    pending_chars: usize,
+    pending_utf16: usize,
+    selection_collapse_base: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CaretCheck {
+    Settled,
+    Unsettled,
+    Moved,
+}
+
+impl CaretExpectation {
+    fn from_initial(initial: CaretSelection, value: &TextValue) -> Self {
+        let selection_collapse_base = initial.anchor.map(|a| a.min(initial.caret));
+        let base_value_chars = match value {
+            TextValue::Plain(s) => Some(s.chars().count()),
+            _ => None,
+        };
+        Self {
+            initial,
+            base: initial.caret,
+            base_value_chars,
+            pending_chars: 0,
+            pending_utf16: 0,
+            selection_collapse_base,
+        }
+    }
+
+    fn record_emitted(&mut self, ch: char) {
+        self.pending_chars += 1;
+        self.pending_utf16 += ch.len_utf16();
+    }
+
+    fn is_settled(&self) -> bool {
+        self.pending_chars == 0
+    }
+
+    fn expected_selection(self) -> CaretSelection {
+        if self.pending_chars == 0 {
+            if self.selection_collapse_base.is_some() {
+                self.initial
+            } else {
+                CaretSelection {
+                    caret: self.base,
+                    anchor: None,
+                }
+            }
+        } else {
+            let origin = self.selection_collapse_base.unwrap_or(self.base);
+            CaretSelection {
+                caret: origin + self.pending_chars,
+                anchor: None,
+            }
+        }
+    }
+
+    fn check_and_settle(&mut self, observed: CaretSelection, value: &TextValue) -> CaretCheck {
+        let obs_value_chars = match value {
+            TextValue::Plain(s) => Some(s.chars().count()),
+            _ => None,
+        };
+
+        if self.pending_chars == 0 {
+            if self.selection_collapse_base.is_some() {
+                return if observed == self.initial {
+                    CaretCheck::Settled
+                } else {
+                    CaretCheck::Moved
+                };
+            }
+            return if observed.anchor.is_none() && observed.caret == self.base {
+                CaretCheck::Settled
+            } else {
+                CaretCheck::Moved
+            };
+        }
+
+        // Selection active before first character:
+        if let Some(sel_start) = self.selection_collapse_base {
+            if observed.anchor.is_none()
+                && (observed.caret == sel_start + self.pending_chars
+                    || observed.caret == sel_start + self.pending_utf16)
+            {
+                self.selection_collapse_base = None;
+                self.base = observed.caret;
+                self.base_value_chars = obs_value_chars;
+                self.pending_chars = 0;
+                self.pending_utf16 = 0;
+                return CaretCheck::Settled;
+            }
+            if observed == self.initial && obs_value_chars == self.base_value_chars {
+                return CaretCheck::Unsettled;
+            }
+            return CaretCheck::Moved;
+        }
+
+        if observed.anchor.is_some() {
+            return CaretCheck::Moved;
+        }
+
+        // Exact settlement of pending own keystrokes (Unicode scalars or UTF-16 units):
+        if observed.caret == self.base + self.pending_chars
+            || observed.caret == self.base + self.pending_utf16
+        {
+            self.base = observed.caret;
+            self.base_value_chars = obs_value_chars;
+            self.pending_chars = 0;
+            self.pending_utf16 = 0;
+            return CaretCheck::Settled;
+        }
+
+        // Still at the pre-edit offset: distinguish genuinely delayed delivery
+        // (text value unchanged) from an edit that already landed followed by
+        // the human moving the caret back to the old offset (text value changed).
+        if observed.caret == self.base {
+            if let (Some(base_len), Some(obs_len)) = (self.base_value_chars, obs_value_chars) {
+                if obs_len != base_len {
+                    return CaretCheck::Moved;
+                }
+            }
+            return CaretCheck::Unsettled;
+        }
+
+        CaretCheck::Moved
+    }
+
+    fn observe_after_emit(&mut self, observed: CaretSelection, value: &TextValue) {
+        let _ = self.check_and_settle(observed, value);
+    }
+}
+
 fn check_typing_yield<B: AssistiveBackend + ?Sized>(
     backend: &mut B,
     pinned_id: &ElementId,
     baseline: ActivitySnapshot,
-    expected_caret: Option<CaretSelection>,
+    caret_expect: &mut Option<CaretExpectation>,
     deadzone_px: f64,
     cancel: &AtomicBool,
 ) -> Result<Option<YieldReason>> {
@@ -977,17 +1172,32 @@ fn check_typing_yield<B: AssistiveBackend + ?Sized>(
     )? {
         return Ok(Some(reason));
     }
-    if let Some(exp_caret) = expected_caret {
+    if let Some(exp) = caret_expect.as_mut() {
         let current = backend.focused_element()?;
         match current {
-            Some(el) if &el.id == pinned_id => {
-                if el.caret != Some(exp_caret) {
+            Some(el) if &el.id == pinned_id => match el.caret {
+                Some(obs) => match exp.check_and_settle(obs, el.value()) {
+                    CaretCheck::Settled => {}
+                    CaretCheck::Unsettled => {
+                        return Ok(Some(YieldReason::UnsettledEdit {
+                            expected_caret: exp.expected_selection(),
+                            observed_caret: Some(obs),
+                        }));
+                    }
+                    CaretCheck::Moved => {
+                        return Ok(Some(YieldReason::CaretMoved {
+                            expected: exp.expected_selection(),
+                            observed: Some(obs),
+                        }));
+                    }
+                },
+                None => {
                     return Ok(Some(YieldReason::CaretMoved {
-                        expected: exp_caret,
-                        observed: el.caret,
+                        expected: exp.expected_selection(),
+                        observed: None,
                     }));
                 }
-            }
+            },
             other => {
                 return Ok(Some(YieldReason::FocusChanged {
                     expected: pinned_id.clone(),
@@ -1056,12 +1266,16 @@ mod tests {
         pointer: (f64, f64),
         human_held_keys: Vec<VirtualKey>,
         events: Vec<EmittedEvent>,
+        async_char_delivery: bool,
+        pending_async_chars: Vec<char>,
         sleep_count: usize,
         on_sleep: BTreeMap<usize, Hook>,
         on_key_down: BTreeMap<usize, Hook>,
         key_down_count: usize,
         on_mouse_move: BTreeMap<usize, Hook>,
         mouse_move_count: usize,
+        on_element_at: Option<Hook>,
+        drop_async_chars: bool,
     }
 
     impl MockDesktop {
@@ -1129,12 +1343,16 @@ mod tests {
                 pointer: (100.0, 36.0),
                 human_held_keys: Vec::new(),
                 events: Vec::new(),
+                async_char_delivery: false,
+                pending_async_chars: Vec::new(),
                 sleep_count: 0,
                 on_sleep: BTreeMap::new(),
                 on_key_down: BTreeMap::new(),
                 key_down_count: 0,
                 on_mouse_move: BTreeMap::new(),
                 mouse_move_count: 0,
+                on_element_at: None,
+                drop_async_chars: false,
             }
         }
 
@@ -1176,6 +1394,13 @@ mod tests {
         fn field_text(&self, id: &str) -> &str {
             &self.fields[id].text
         }
+
+        fn flush_async_chars(&mut self) {
+            let queued = std::mem::take(&mut self.pending_async_chars);
+            for ch in queued {
+                self.insert_char_into_focused(ch);
+            }
+        }
     }
 
     impl AssistiveBackend for MockDesktop {
@@ -1188,15 +1413,20 @@ mod tests {
         }
 
         fn element_at(&mut self, x: f64, y: f64) -> Result<Option<AccessibleElement>> {
+            let mut hit = None;
             for id in self.z_order.iter().rev() {
                 if let Some(f) = self.fields.get(id) {
                     if f.bounds.contains(x, y) {
                         let focused = self.focused.as_deref() == Some(id.as_str());
-                        return Ok(Some(f.to_accessible(focused)));
+                        hit = Some(f.to_accessible(focused));
+                        break;
                     }
                 }
             }
-            Ok(None)
+            if let Some(mut hook) = self.on_element_at.take() {
+                hook(self);
+            }
+            Ok(hit)
         }
 
         fn accessibility_tree(&mut self, _max_depth: usize) -> Result<Vec<AccessibleNode>> {
@@ -1260,7 +1490,11 @@ mod tests {
 
         fn type_char(&mut self, ch: char) -> Result<()> {
             self.events.push(EmittedEvent::Char(ch));
-            self.insert_char_into_focused(ch);
+            if self.async_char_delivery {
+                self.pending_async_chars.push(ch);
+            } else {
+                self.insert_char_into_focused(ch);
+            }
             Ok(())
         }
 
@@ -1287,6 +1521,9 @@ mod tests {
 
         fn sleep(&mut self, _duration: Duration) {
             self.sleep_count += 1;
+            if self.async_char_delivery && !self.drop_async_chars {
+                self.flush_async_chars();
+            }
             let idx = self.sleep_count;
             if let Some(mut hook) = self.on_sleep.remove(&idx) {
                 hook(self);
@@ -1325,6 +1562,7 @@ mod tests {
                 typed: "world!".into(),
                 element: ElementId("field_a".into()),
                 final_caret: Some(CaretSelection { caret: 12, anchor: None }),
+                observed_settled: true,
             }
         );
         assert_eq!(desk.backend().field_text("field_a"), "hello world!");
@@ -1650,6 +1888,7 @@ mod tests {
                 typed: "Übersicht Straße €".into(),
                 element: ElementId("field_a".into()),
                 final_caret: Some(CaretSelection { caret: 24, anchor: None }),
+                observed_settled: true,
             }
         );
         assert_eq!(
@@ -1697,5 +1936,202 @@ mod tests {
                 EmittedEvent::KeyUp(VirtualKey::Control),
             ]
         );
+    }
+
+    #[test]
+    fn async_delayed_caret_update_during_sleep_completes_without_false_caret_moved_yield() {
+        // Models asynchronous virtual keyboard delivery (e.g. macOS CGEventPost):
+        // `type_char` queues the character without immediately updating the widget's
+        // accessibility caret; the target app applies the queued character during `sleep`.
+        let mut mock = MockDesktop::two_field_form();
+        mock.async_char_delivery = true;
+        let mut desk = AssistiveDesk::new(mock, fast_config());
+        let cancel = AtomicBool::new(false);
+        let outcome = desk.type_at_caret("async!", None, &cancel).unwrap();
+        assert_eq!(
+            outcome,
+            TypeOutcome::Completed {
+                typed: "async!".into(),
+                element: ElementId("field_a".into()),
+                final_caret: Some(CaretSelection { caret: 11, anchor: None }),
+                observed_settled: false,
+            }
+        );
+        // Drain final queued character as target app finishes processing.
+        desk.backend_mut().flush_async_chars();
+        assert_eq!(desk.backend().field_text("field_a"), "hello async!");
+        assert_eq!(desk.backend().fields["field_a"].caret, 12);
+
+        // Single final character under async delivery also distinguishes posted from observed.
+        let single = desk.type_at_caret("?", None, &cancel).unwrap();
+        assert_eq!(
+            single,
+            TypeOutcome::Completed {
+                typed: "?".into(),
+                element: ElementId("field_a".into()),
+                final_caret: Some(CaretSelection { caret: 12, anchor: None }),
+                observed_settled: false,
+            }
+        );
+        desk.backend_mut().flush_async_chars();
+        assert_eq!(desk.backend().field_text("field_a"), "hello async!?");
+    }
+
+    #[test]
+    fn landed_edit_with_human_caret_move_back_to_old_offset_yields_caret_moved() {
+        // Start at offset 6 ("hello "), type 'x', 'x' lands ("hello x") and
+        // human moves caret back to offset 6 before 'y': value grew while
+        // caret did not advance -> CaretMoved, never emits 'y'.
+        let mut mock = MockDesktop::two_field_form();
+        mock.async_char_delivery = true;
+        mock.on_sleep.insert(
+            1,
+            Box::new(|d| {
+                // flush_async_chars already ran in sleep -> text is "hello x", caret is 7;
+                // human moves caret back to 6.
+                d.fields.get_mut("field_a").unwrap().caret = 6;
+            }),
+        );
+        let mut desk = AssistiveDesk::new(mock, fast_config());
+        let cancel = AtomicBool::new(false);
+        let outcome = desk.type_at_caret("xy", None, &cancel).unwrap();
+        match outcome {
+            TypeOutcome::Yielded {
+                reason: YieldReason::CaretMoved { expected, observed },
+                typed,
+                remaining,
+                ..
+            } => {
+                assert_eq!(expected, CaretSelection { caret: 7, anchor: None });
+                assert_eq!(observed, Some(CaretSelection { caret: 6, anchor: None }));
+                assert_eq!(typed, "x");
+                assert_eq!(remaining, "y");
+            }
+            other => panic!("expected CaretMoved when value grew but caret stayed at 6, got {other:?}"),
+        }
+        assert_eq!(desk.backend().field_text("field_a"), "hello x");
+    }
+
+    #[test]
+    fn unsettled_edit_still_pending_before_next_char_yields_unsettled_edit() {
+        // If posted 'x' still has not settled in accessibility before 'y'
+        // (neither caret nor text updated), yield UnsettledEdit rather than
+        // sending 'y' into an ambiguous state.
+        let mut mock = MockDesktop::two_field_form();
+        mock.async_char_delivery = true;
+        mock.drop_async_chars = true;
+        let mut desk = AssistiveDesk::new(mock, fast_config());
+        let cancel = AtomicBool::new(false);
+        let outcome = desk.type_at_caret("xy", None, &cancel).unwrap();
+        match outcome {
+            TypeOutcome::Yielded {
+                reason: YieldReason::UnsettledEdit { expected_caret, observed_caret },
+                typed,
+                remaining,
+                ..
+            } => {
+                assert_eq!(expected_caret, CaretSelection { caret: 7, anchor: None });
+                assert_eq!(observed_caret, Some(CaretSelection { caret: 6, anchor: None }));
+                assert_eq!(typed, "x");
+                assert_eq!(remaining, "y");
+            }
+            other => panic!("expected UnsettledEdit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn human_input_epoch_wins_even_when_caret_ends_at_expected_offset() {
+        let mut mock = MockDesktop::two_field_form();
+        mock.on_sleep.insert(
+            1,
+            Box::new(|d| {
+                // Physical human input occurs while caret still sits at expected offset 7.
+                d.human_input_epoch += 1;
+            }),
+        );
+        let mut desk = AssistiveDesk::new(mock, fast_config());
+        let cancel = AtomicBool::new(false);
+        let outcome = desk.type_at_caret("xy", None, &cancel).unwrap();
+        match outcome {
+            TypeOutcome::Yielded {
+                reason: YieldReason::HumanInput { start_epoch: 0, observed_epoch: 1 },
+                typed,
+                remaining,
+                ..
+            } => {
+                assert_eq!(typed, "x");
+                assert_eq!(remaining, "y");
+            }
+            other => panic!("expected HumanInput to win at expected caret, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pointer_move_during_element_at_arrival_check_yields_with_zero_presses() {
+        // Human moves the pointer while the pre-click element_at(tx, ty) IPC is
+        // in flight: core re-checks pointer/activity after element_at and
+        // aborts with zero mouse presses.
+        let mut mock = MockDesktop::two_field_form();
+        mock.on_element_at = Some(Box::new(|d| {
+            d.pointer = (d.pointer.0 + 35.0, d.pointer.1);
+        }));
+        let mut desk = AssistiveDesk::new(mock, fast_config());
+        let cancel = AtomicBool::new(false);
+        let outcome = desk
+            .click_element(
+                &ElementId("save_btn".into()),
+                Some(&ElementRole::Button),
+                MouseButton::Left,
+                &cancel,
+            )
+            .unwrap();
+        match outcome {
+            ClickOutcome::Yielded {
+                reason: YieldReason::HumanPointerMoved { .. },
+                clicks_emitted,
+                ..
+            } => {
+                assert_eq!(clicks_emitted, 0);
+            }
+            other => panic!("expected HumanPointerMoved after element_at, got {other:?}"),
+        }
+        assert!(
+            !desk
+                .backend()
+                .events
+                .iter()
+                .any(|e| matches!(e, EmittedEvent::MouseDown(_)))
+        );
+    }
+
+    #[test]
+    fn async_delayed_caret_update_still_yields_when_human_moves_caret_outside_pending_window() {
+        let mut mock = MockDesktop::two_field_form();
+        mock.async_char_delivery = true;
+        mock.on_sleep.insert(
+            2,
+            Box::new(|d| {
+                // Queued own edits settle, then human jumps caret back to offset 1.
+                d.flush_async_chars();
+                d.fields.get_mut("field_a").unwrap().caret = 1;
+            }),
+        );
+        let mut desk = AssistiveDesk::new(mock, fast_config());
+        let cancel = AtomicBool::new(false);
+        let outcome = desk.type_at_caret("world", None, &cancel).unwrap();
+        match outcome {
+            TypeOutcome::Yielded {
+                reason: YieldReason::CaretMoved { observed, .. },
+                typed,
+                remaining,
+                ..
+            } => {
+                assert_eq!(observed, Some(CaretSelection { caret: 1, anchor: None }));
+                assert_eq!(typed, "wo");
+                assert_eq!(remaining, "rld");
+            }
+            other => panic!("expected CaretMoved under async delivery, got {other:?}"),
+        }
+        assert_eq!(desk.backend().field_text("field_a"), "hello wo");
     }
 }

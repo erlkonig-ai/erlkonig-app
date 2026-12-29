@@ -82,11 +82,19 @@ type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFArrayRef = *const c_void;
 type AXUIElementRef = *const c_void;
+type AXObserverRef = *mut c_void;
 type CGEventRef = *mut c_void;
 type CGEventSourceRef = *const c_void;
 type CFMachPortRef = *mut c_void;
 type CFRunLoopSourceRef = *mut c_void;
 type CFRunLoopRef = *mut c_void;
+
+type AXObserverCallback = unsafe extern "C" fn(
+    observer: AXObserverRef,
+    element: AXUIElementRef,
+    notification: CFStringRef,
+    refcon: *mut c_void,
+);
 
 type CGEventTapCallBack = unsafe extern "C" fn(
     proxy: *mut c_void,
@@ -139,6 +147,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -156,6 +166,23 @@ unsafe extern "C" {
         element: *mut AXUIElementRef,
     ) -> i32;
     fn AXValueGetValue(value: CFTypeRef, value_type: u32, value_ptr: *mut c_void) -> u8;
+    fn AXObserverCreate(
+        application: i32,
+        callback: AXObserverCallback,
+        out_observer: *mut AXObserverRef,
+    ) -> i32;
+    fn AXObserverAddNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+        refcon: *mut c_void,
+    ) -> i32;
+    fn AXObserverRemoveNotification(
+        observer: AXObserverRef,
+        element: AXUIElementRef,
+        notification: CFStringRef,
+    ) -> i32;
+    fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> CFRunLoopSourceRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -540,11 +567,130 @@ impl Drop for HumanActivityTap {
     }
 }
 
+struct FocusObserverShared {
+    focus_generation: Arc<AtomicU64>,
+}
+
+unsafe extern "C" fn ax_focus_callback(
+    _observer: AXObserverRef,
+    _element: AXUIElementRef,
+    _notification: CFStringRef,
+    refcon: *mut c_void,
+) {
+    if !refcon.is_null() {
+        let shared = unsafe { &*(refcon as *const FocusObserverShared) };
+        shared.focus_generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Asynchronous `AXObserver` attached to one application's PID for
+/// `AXFocusedUIElementChanged`, incrementing `focus_generation` even on
+/// programmatic intra-app `A -> B -> A` focus bounces between polls.
+///
+/// Scope note: observes focus transitions within the attached application PID;
+/// cross-application activation round-trips entirely between polls without
+/// physical input would additionally require an `NSWorkspace` activation observer.
+pub struct AxFocusWatcher {
+    pid: i32,
+    shared: Arc<FocusObserverShared>,
+    run_loop: Arc<std::sync::Mutex<Option<usize>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AxFocusWatcher {
+    pub fn start(pid: i32, focus_generation: Arc<AtomicU64>) -> Result<Self> {
+        let shared = Arc::new(FocusObserverShared { focus_generation });
+        let run_loop = Arc::new(std::sync::Mutex::new(None));
+        let shared_bg = Arc::clone(&shared);
+        let rl_bg = Arc::clone(&run_loop);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+
+        let thread = std::thread::Builder::new()
+            .name(format!("erlkonig-mac-ax-focus-{pid}"))
+            .spawn(move || {
+                let mut obs: AXObserverRef = ptr::null_mut();
+                let err = unsafe { AXObserverCreate(pid, ax_focus_callback, &mut obs) };
+                if err != 0 || obs.is_null() {
+                    let _ = tx.send(Err(anyhow!("AXObserverCreate({pid}) failed: {err}")));
+                    return;
+                }
+                let app_el = unsafe { CfPtr::from_create(AXUIElementCreateApplication(pid)) };
+                let Some(app_el) = app_el else {
+                    unsafe { CFRelease(obs as CFTypeRef) };
+                    let _ = tx.send(Err(anyhow!("AXUIElementCreateApplication({pid}) returned null")));
+                    return;
+                };
+                let Some(notif) = cf_string("AXFocusedUIElementChanged") else {
+                    unsafe { CFRelease(obs as CFTypeRef) };
+                    let _ = tx.send(Err(anyhow!("CFString creation failed")));
+                    return;
+                };
+                let refcon = Arc::as_ptr(&shared_bg) as *mut c_void;
+                let add_err = unsafe {
+                    AXObserverAddNotification(obs, app_el.as_ptr(), notif.as_ptr(), refcon)
+                };
+                if add_err != 0 {
+                    unsafe { CFRelease(obs as CFTypeRef) };
+                    let _ = tx.send(Err(anyhow!(
+                        "AXObserverAddNotification(AXFocusedUIElementChanged) failed: {add_err}"
+                    )));
+                    return;
+                }
+                let src = unsafe { AXObserverGetRunLoopSource(obs) };
+                if src.is_null() {
+                    unsafe {
+                        let _ = AXObserverRemoveNotification(obs, app_el.as_ptr(), notif.as_ptr());
+                        CFRelease(obs as CFTypeRef);
+                    }
+                    let _ = tx.send(Err(anyhow!("AXObserverGetRunLoopSource returned null")));
+                    return;
+                }
+                let rl = unsafe { CFRunLoopGetCurrent() };
+                if let Ok(mut slot) = rl_bg.lock() {
+                    *slot = Some(rl as usize);
+                }
+                unsafe { CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes) };
+                let _ = tx.send(Ok(()));
+                unsafe {
+                    CFRunLoopRun();
+                    let _ = AXObserverRemoveNotification(obs, app_el.as_ptr(), notif.as_ptr());
+                    CFRelease(obs as CFTypeRef);
+                }
+            })?;
+
+        rx.recv().map_err(|_| anyhow!("AX focus watcher thread exited"))??;
+        Ok(Self {
+            pid,
+            shared,
+            run_loop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+}
+
+impl Drop for AxFocusWatcher {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.run_loop.lock() {
+            if let Some(rl) = slot.take() {
+                unsafe { CFRunLoopStop(rl as CFRunLoopRef) };
+            }
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Live macOS cooperative assistive backend.
 pub struct MacAssistiveBackend {
     system_wide: CfPtr,
     tap: Option<HumanActivityTap>,
-    focus_generation: u64,
+    focus_generation: Arc<AtomicU64>,
+    focus_watcher: Option<AxFocusWatcher>,
     last_focus_id: Option<ElementId>,
     last_pointer: CGPoint,
 }
@@ -569,13 +715,33 @@ impl MacAssistiveBackend {
             None
         };
         let pointer = current_pointer_location().unwrap_or_default();
-        Ok(Self {
+        let mut backend = Self {
             system_wide,
             tap,
-            focus_generation: 0,
+            focus_generation: Arc::new(AtomicU64::new(0)),
+            focus_watcher: None,
             last_focus_id: None,
             last_pointer: pointer,
-        })
+        };
+        backend.ensure_focus_watcher();
+        Ok(backend)
+    }
+
+    fn focused_app_pid(&self) -> Option<i32> {
+        let app = ax_copy_attr(self.system_wide.as_ptr(), "AXFocusedApplication")?;
+        let mut pid: i32 = 0;
+        let err = unsafe { AXUIElementGetPid(app.as_ptr(), &mut pid) };
+        (err == 0 && pid > 0).then_some(pid)
+    }
+
+    fn ensure_focus_watcher(&mut self) {
+        let Some(pid) = self.focused_app_pid() else {
+            return;
+        };
+        if self.focus_watcher.as_ref().is_some_and(|w| w.pid() == pid) {
+            return;
+        }
+        self.focus_watcher = AxFocusWatcher::start(pid, Arc::clone(&self.focus_generation)).ok();
     }
 
     fn focused_app_name(&self) -> Option<String> {
@@ -642,13 +808,14 @@ fn post_tagged_event(ev: CGEventRef) -> Result<()> {
 
 impl AssistiveBackend for MacAssistiveBackend {
     fn focused_element(&mut self) -> Result<Option<AccessibleElement>> {
+        self.ensure_focus_watcher();
         let app_name = self.focused_app_name();
         let focused = ax_copy_attr(self.system_wide.as_ptr(), "AXFocusedUIElement");
         let element = focused.map(|f| read_ax_element(f.as_ptr(), app_name.as_deref(), true));
         let next_id = element.as_ref().map(|e| e.id.clone());
         if next_id != self.last_focus_id {
             self.last_focus_id = next_id;
-            self.focus_generation += 1;
+            self.focus_generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok(element)
     }
@@ -706,7 +873,7 @@ impl AssistiveBackend for MacAssistiveBackend {
         });
         Ok(ActivitySnapshot {
             human_input_epoch: self.tap.as_ref().map_or(0, HumanActivityTap::epoch),
-            focus_generation: self.focus_generation,
+            focus_generation: self.focus_generation.load(Ordering::Acquire),
             pointer,
         })
     }
@@ -770,7 +937,10 @@ impl AssistiveBackend for MacAssistiveBackend {
             MouseButton::Right => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT),
             MouseButton::Middle => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_MOUSE_BUTTON_CENTER),
         };
-        let pt = current_pointer_location().unwrap_or(self.last_pointer);
+        // Emit at the verified virtual target coordinate (`self.last_pointer`)
+        // rather than re-sampling the live cursor, so a concurrent human mouse
+        // move during the pre-click AX read cannot redirect the press.
+        let pt = self.last_pointer;
         let ev = unsafe { CGEventCreateMouseEvent(ptr::null(), etype, pt, mbtn) };
         post_tagged_event(ev)
     }
@@ -781,7 +951,7 @@ impl AssistiveBackend for MacAssistiveBackend {
             MouseButton::Right => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
             MouseButton::Middle => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
         };
-        let pt = current_pointer_location().unwrap_or(self.last_pointer);
+        let pt = self.last_pointer;
         let ev = unsafe { CGEventCreateMouseEvent(ptr::null(), etype, pt, mbtn) };
         post_tagged_event(ev)
     }
