@@ -678,12 +678,6 @@ impl ConfigMcp {
                         "zooid_placement_provision_lost":status.zooid_placement_provision_lost,
                         "zooid_placement_lost_runs":status.zooid_placement_lost_runs,
                         "discord_live_running":status.discord_live_running,
-                        "room_hearing_running":status.room_hearing_running,
-                        "room_hearing_state":if status.room_hearing_state.is_empty() { "disabled" } else { &status.room_hearing_state },
-                        "room_hearing_utterances":status.room_hearing_utterances,
-                        "room_hearing_wakes":status.room_hearing_wakes,
-                        "room_hearing_reconnects":status.room_hearing_reconnects,
-                        "room_hearing_problem":status.room_hearing_problem,
                         "discord_live_failed":status.discord_live_problem.is_some(),
                         "discord_live_restarts":status.discord_live_restarts,
                         "discord_speech_state":media_worker_state_label(&status.discord_media.speech),
@@ -695,6 +689,16 @@ impl ConfigMcp {
                             && status.node.services == crate::status::ServiceState::Stopped},
                     "port_restart_required":view.settings().is_ok_and(|value| value.mcp_port != self.startup_port),
                     "workspaces":workspaces, "unavailable":unavailable});
+                let room = json!({
+                        "room_hearing_running":status.room_hearing_running,
+                        "room_hearing_state":if status.room_hearing_state.is_empty() { "disabled" } else { &status.room_hearing_state },
+                        "room_hearing_utterances":status.room_hearing_utterances,
+                        "room_hearing_wakes":status.room_hearing_wakes,
+                        "room_hearing_reconnects":status.room_hearing_reconnects,
+                        "room_hearing_problem":status.room_hearing_problem
+                });
+                inspected["runtime"].as_object_mut().expect("runtime object")
+                    .extend(room.as_object().expect("room object").clone());
                 if node.writer.keyed().is_some() {
                     inspected["place"] = json!(hex::encode(self.binding.signer));
                 }
