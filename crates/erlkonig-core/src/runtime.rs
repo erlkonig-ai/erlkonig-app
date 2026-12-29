@@ -3937,6 +3937,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn runtime_room_hearing_stream_publishes_to_workspace() {
+        use crate::pile_upgrade::StartupControl;
+        use serde_json::{json, Value};
         use faculties::hear::room::{self, live};
         fn runner(session: live::RoomHearingSession, stop: &std::sync::atomic::AtomicBool,
             health: &mut dyn FnMut(&live::RoomHearingHealth)) -> anyhow::Result<()> {
@@ -4038,6 +4040,7 @@ mod tests {
 
     #[test]
     fn runtime_room_hearing_offline_is_optional_and_stops() {
+        use crate::pile_upgrade::StartupControl;
         use faculties::hear::room::{self, live};
         fn runner(session: live::RoomHearingSession, stop: &std::sync::atomic::AtomicBool,
             health: &mut dyn FnMut(&live::RoomHearingHealth)) -> anyhow::Result<()> {
