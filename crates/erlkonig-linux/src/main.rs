@@ -9,6 +9,9 @@
 mod linux;
 
 #[cfg(target_os = "linux")]
+mod assistive;
+
+#[cfg(target_os = "linux")]
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if (args.len() == 2 && args[0] == "gui" && args[1] == "--help")
