@@ -30,6 +30,7 @@ use erlkonig_core::assistive::{
 /// physical human input.
 pub const OUR_VIRTUAL_EVENT_TAG: i64 = 0x4552_4C4B_4153_5354;
 
+const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_SESSION_EVENT_TAP: u32 = 1;
@@ -41,12 +42,22 @@ const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
 const K_CG_EVENT_KEY_DOWN: u32 = 10;
 const K_CG_EVENT_KEY_UP: u32 = 11;
 const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
 const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
 const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
@@ -187,6 +198,7 @@ unsafe extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateKeyboardEvent(
@@ -205,6 +217,7 @@ unsafe extern "C" {
         mouse_cursor_position: CGPoint,
         mouse_button: u32,
     ) -> CGEventRef;
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventPost(tap: u32, event: CGEventRef);
@@ -388,7 +401,9 @@ pub fn map_ax_role(role: &str, subrole: Option<&str>) -> ElementRole {
 }
 
 /// Map logical `VirtualKey` to macOS virtual keycode (US ANSI hardware codes
-/// for non-character control keys; Unicode text uses `CGEventKeyboardSetUnicodeString`).
+/// for control keys; Unicode text uses `CGEventKeyboardSetUnicodeString` unless
+/// a command/control/alt shortcut modifier is held, in which case `mac_ansi_char_keycode`
+/// supplies the hardware keycode so `Cmd+C` never dispatches as `Cmd+A`).
 pub fn mac_virtual_keycode(key: VirtualKey) -> Option<u16> {
     Some(match key {
         VirtualKey::Shift => 56,
@@ -408,9 +423,66 @@ pub fn mac_virtual_keycode(key: VirtualKey) -> Option<u16> {
     })
 }
 
-fn ax_element_id(el: AXUIElementRef, role: &str, name: &str) -> ElementId {
+/// US ANSI hardware keycodes for ASCII letters and digits used in shortcut
+/// chords (`Cmd+C`, `Cmd+V`, `Ctrl+Z`, etc.).
+pub fn mac_ansi_char_keycode(ch: char) -> Option<u16> {
+    Some(match ch.to_ascii_lowercase() {
+        'a' => 0,
+        's' => 1,
+        'd' => 2,
+        'f' => 3,
+        'h' => 4,
+        'g' => 5,
+        'z' => 6,
+        'x' => 7,
+        'c' => 8,
+        'v' => 9,
+        'b' => 11,
+        'q' => 12,
+        'w' => 13,
+        'e' => 14,
+        'r' => 15,
+        'y' => 16,
+        't' => 17,
+        '1' => 18,
+        '2' => 19,
+        '3' => 20,
+        '4' => 21,
+        '6' => 22,
+        '5' => 23,
+        '9' => 25,
+        '7' => 26,
+        '8' => 28,
+        '0' => 29,
+        'o' => 31,
+        'u' => 32,
+        'i' => 34,
+        'p' => 35,
+        'l' => 37,
+        'j' => 38,
+        'k' => 40,
+        'n' => 45,
+        'm' => 46,
+        _ => return None,
+    })
+}
+
+pub fn mac_modifier_flag(key: VirtualKey) -> u64 {
+    match key {
+        VirtualKey::Shift => K_CG_EVENT_FLAG_MASK_SHIFT,
+        VirtualKey::Control => K_CG_EVENT_FLAG_MASK_CONTROL,
+        VirtualKey::Alt => K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        VirtualKey::Meta => K_CG_EVENT_FLAG_MASK_COMMAND,
+        _ => 0,
+    }
+}
+
+/// Stable element ID derived from `CFHash(el)` and `AXRole` alone (deliberately
+/// excluding mutable `AXTitle` / `AXPlaceholderValue` so typing the first
+/// character into a field with placeholder text does not churn its `ElementId`).
+fn ax_element_id(el: AXUIElementRef, role: &str) -> ElementId {
     let hash = unsafe { CFHash(el) };
-    ElementId(format!("ax:{hash:016x}:{role}:{name}"))
+    ElementId(format!("ax:{hash:016x}:{role}"))
 }
 
 fn read_ax_element(el: AXUIElementRef, app_name: Option<&str>, focused: bool) -> AccessibleElement {
@@ -441,7 +513,7 @@ fn read_ax_element(el: AXUIElementRef, app_name: Option<&str>, focused: bool) ->
     };
 
     AccessibleElement::new(
-        ax_element_id(el, &role_raw, &name),
+        ax_element_id(el, &role_raw),
         role,
         name,
         app_name.map(str::to_owned),
@@ -456,26 +528,42 @@ fn read_ax_element(el: AXUIElementRef, app_name: Option<&str>, focused: bool) ->
 
 struct TapShared {
     human_input_epoch: AtomicU64,
+    tap_port: std::sync::atomic::AtomicUsize,
 }
 
 unsafe extern "C" fn passive_tap_callback(
     _proxy: *mut c_void,
-    _event_type: u32,
+    event_type: u32,
     event: CGEventRef,
     user_info: *mut c_void,
 ) -> CGEventRef {
-    if !event.is_null() && !user_info.is_null() {
-        let tag = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
-        if tag != OUR_VIRTUAL_EVENT_TAG {
-            let shared = unsafe { &*(user_info as *const TapShared) };
+    if !user_info.is_null() {
+        let shared = unsafe { &*(user_info as *const TapShared) };
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            // Re-enable the passive tap immediately so a timeout never silently
+            // freezes `human_input_epoch`, and bump epoch conservatively so any
+            // in-flight action yields instead of running blind through a gap.
+            let raw_port = shared.tap_port.load(Ordering::Acquire) as CFMachPortRef;
+            if !raw_port.is_null() {
+                unsafe { CGEventTapEnable(raw_port, true) };
+            }
             shared.human_input_epoch.fetch_add(1, Ordering::AcqRel);
+            return event;
+        }
+        if !event.is_null() {
+            let tag = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
+            if tag != OUR_VIRTUAL_EVENT_TAG {
+                shared.human_input_epoch.fetch_add(1, Ordering::AcqRel);
+            }
         }
     }
     event
 }
 
 /// Passive listen-only `CGEventTap` watching physical human keyboard, pointer,
-/// and scroll activity while ignoring events tagged with `OUR_VIRTUAL_EVENT_TAG`.
+/// drag, and scroll activity while ignoring events tagged with `OUR_VIRTUAL_EVENT_TAG`.
 pub struct HumanActivityTap {
     shared: Arc<TapShared>,
     run_loop: Arc<std::sync::Mutex<Option<usize>>>,
@@ -486,6 +574,7 @@ impl HumanActivityTap {
     pub fn start() -> Result<Self> {
         let shared = Arc::new(TapShared {
             human_input_epoch: AtomicU64::new(0),
+            tap_port: std::sync::atomic::AtomicUsize::new(0),
         });
         let run_loop = Arc::new(std::sync::Mutex::new(None));
         let shared_bg = Arc::clone(&shared);
@@ -499,6 +588,9 @@ impl HumanActivityTap {
                     | (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
                     | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
                     | (1u64 << K_CG_EVENT_OTHER_MOUSE_DOWN)
+                    | (1u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
+                    | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
+                    | (1u64 << K_CG_EVENT_OTHER_MOUSE_DRAGGED)
                     | (1u64 << K_CG_EVENT_KEY_DOWN)
                     | (1u64 << K_CG_EVENT_FLAGS_CHANGED)
                     | (1u64 << K_CG_EVENT_SCROLL_WHEEL);
@@ -519,8 +611,10 @@ impl HumanActivityTap {
                     )));
                     return;
                 }
+                shared_bg.tap_port.store(tap as usize, Ordering::Release);
                 let source = unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) };
                 if source.is_null() {
+                    shared_bg.tap_port.store(0, Ordering::Release);
                     unsafe { CFRelease(tap as CFTypeRef) };
                     let _ = tx.send(Err(anyhow!("CFMachPortCreateRunLoopSource failed")));
                     return;
@@ -536,6 +630,7 @@ impl HumanActivityTap {
                 let _ = tx.send(Ok(()));
                 unsafe {
                     CFRunLoopRun();
+                    shared_bg.tap_port.store(0, Ordering::Release);
                     CFRelease(source as CFTypeRef);
                     CFRelease(tap as CFTypeRef);
                 }
@@ -688,9 +783,11 @@ impl Drop for AxFocusWatcher {
 /// Live macOS cooperative assistive backend.
 pub struct MacAssistiveBackend {
     system_wide: CfPtr,
+    event_source: CfPtr,
     tap: Option<HumanActivityTap>,
     focus_generation: Arc<AtomicU64>,
     focus_watcher: Option<AxFocusWatcher>,
+    held_flags: u64,
     last_focus_id: Option<ElementId>,
     last_pointer: CGPoint,
 }
@@ -709,6 +806,8 @@ impl MacAssistiveBackend {
         }
         let system_wide = unsafe { CfPtr::from_create(AXUIElementCreateSystemWide()) }
             .ok_or_else(|| anyhow!("AXUIElementCreateSystemWide returned null"))?;
+        let event_source = unsafe { CfPtr::from_create(CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE)) }
+            .ok_or_else(|| anyhow!("CGEventSourceCreate(kCGEventSourceStatePrivate) returned null"))?;
         let tap = if start_human_tap {
             Some(HumanActivityTap::start()?)
         } else {
@@ -717,9 +816,11 @@ impl MacAssistiveBackend {
         let pointer = current_pointer_location().unwrap_or_default();
         let mut backend = Self {
             system_wide,
+            event_source,
             tap,
             focus_generation: Arc::new(AtomicU64::new(0)),
             focus_watcher: None,
+            held_flags: 0,
             last_focus_id: None,
             last_pointer: pointer,
         };
@@ -794,11 +895,12 @@ fn current_pointer_location() -> Option<CGPoint> {
     Some(pt)
 }
 
-fn post_tagged_event(ev: CGEventRef) -> Result<()> {
+fn post_tagged_event(ev: CGEventRef, flags: u64) -> Result<()> {
     if ev.is_null() {
         bail!("CGEvent creation returned null");
     }
     unsafe {
+        CGEventSetFlags(ev, flags);
         CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, OUR_VIRTUAL_EVENT_TAG);
         CGEventPost(K_CG_HID_EVENT_TAP, ev);
         CFRelease(ev as CFTypeRef);
@@ -879,35 +981,63 @@ impl AssistiveBackend for MacAssistiveBackend {
     }
 
     fn key_down(&mut self, key: VirtualKey) -> Result<()> {
+        let mod_flag = mac_modifier_flag(key);
+        if mod_flag != 0 {
+            self.held_flags |= mod_flag;
+        }
         if let Some(code) = mac_virtual_keycode(key) {
-            let ev = unsafe { CGEventCreateKeyboardEvent(ptr::null(), code, true) };
-            return post_tagged_event(ev);
+            let ev = unsafe { CGEventCreateKeyboardEvent(self.event_source.as_ptr(), code, true) };
+            return post_tagged_event(ev, self.held_flags);
         }
         if let VirtualKey::Char(ch) = key {
+            let chord_mods = self.held_flags
+                & (K_CG_EVENT_FLAG_MASK_COMMAND
+                    | K_CG_EVENT_FLAG_MASK_CONTROL
+                    | K_CG_EVENT_FLAG_MASK_ALTERNATE);
+            if chord_mods != 0 {
+                let code = mac_ansi_char_keycode(ch)
+                    .ok_or_else(|| anyhow!("no macOS shortcut keycode for {ch:?}"))?;
+                let ev = unsafe { CGEventCreateKeyboardEvent(self.event_source.as_ptr(), code, true) };
+                return post_tagged_event(ev, self.held_flags);
+            }
             let mut utf16 = [0u16; 2];
             let slice = ch.encode_utf16(&mut utf16);
-            let ev = unsafe { CGEventCreateKeyboardEvent(ptr::null(), 0, true) };
+            let ev = unsafe { CGEventCreateKeyboardEvent(self.event_source.as_ptr(), 0, true) };
             if !ev.is_null() {
                 unsafe { CGEventKeyboardSetUnicodeString(ev, slice.len(), slice.as_ptr()) };
             }
-            return post_tagged_event(ev);
+            return post_tagged_event(ev, self.held_flags);
         }
         Ok(())
     }
 
     fn key_up(&mut self, key: VirtualKey) -> Result<()> {
+        let mod_flag = mac_modifier_flag(key);
+        if mod_flag != 0 {
+            self.held_flags &= !mod_flag;
+        }
         if let Some(code) = mac_virtual_keycode(key) {
-            let ev = unsafe { CGEventCreateKeyboardEvent(ptr::null(), code, false) };
-            return post_tagged_event(ev);
+            let ev = unsafe { CGEventCreateKeyboardEvent(self.event_source.as_ptr(), code, false) };
+            return post_tagged_event(ev, self.held_flags);
         }
         if let VirtualKey::Char(ch) = key {
+            let chord_mods = self.held_flags
+                & (K_CG_EVENT_FLAG_MASK_COMMAND
+                    | K_CG_EVENT_FLAG_MASK_CONTROL
+                    | K_CG_EVENT_FLAG_MASK_ALTERNATE);
+            if chord_mods != 0 {
+                let code = mac_ansi_char_keycode(ch)
+                    .ok_or_else(|| anyhow!("no macOS shortcut keycode for {ch:?}"))?;
+                let ev = unsafe { CGEventCreateKeyboardEvent(self.event_source.as_ptr(), code, false) };
+                return post_tagged_event(ev, self.held_flags);
+            }
             let mut utf16 = [0u16; 2];
             let slice = ch.encode_utf16(&mut utf16);
-            let ev = unsafe { CGEventCreateKeyboardEvent(ptr::null(), 0, false) };
+            let ev = unsafe { CGEventCreateKeyboardEvent(self.event_source.as_ptr(), 0, false) };
             if !ev.is_null() {
                 unsafe { CGEventKeyboardSetUnicodeString(ev, slice.len(), slice.as_ptr()) };
             }
-            return post_tagged_event(ev);
+            return post_tagged_event(ev, self.held_flags);
         }
         Ok(())
     }
@@ -922,13 +1052,13 @@ impl AssistiveBackend for MacAssistiveBackend {
         self.last_pointer = pt;
         let ev = unsafe {
             CGEventCreateMouseEvent(
-                ptr::null(),
+                self.event_source.as_ptr(),
                 K_CG_EVENT_MOUSE_MOVED,
                 pt,
                 K_CG_MOUSE_BUTTON_LEFT,
             )
         };
-        post_tagged_event(ev)
+        post_tagged_event(ev, self.held_flags)
     }
 
     fn mouse_down(&mut self, button: MouseButton) -> Result<()> {
@@ -941,8 +1071,8 @@ impl AssistiveBackend for MacAssistiveBackend {
         // rather than re-sampling the live cursor, so a concurrent human mouse
         // move during the pre-click AX read cannot redirect the press.
         let pt = self.last_pointer;
-        let ev = unsafe { CGEventCreateMouseEvent(ptr::null(), etype, pt, mbtn) };
-        post_tagged_event(ev)
+        let ev = unsafe { CGEventCreateMouseEvent(self.event_source.as_ptr(), etype, pt, mbtn) };
+        post_tagged_event(ev, self.held_flags)
     }
 
     fn mouse_up(&mut self, button: MouseButton) -> Result<()> {
@@ -952,8 +1082,8 @@ impl AssistiveBackend for MacAssistiveBackend {
             MouseButton::Middle => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
         };
         let pt = self.last_pointer;
-        let ev = unsafe { CGEventCreateMouseEvent(ptr::null(), etype, pt, mbtn) };
-        post_tagged_event(ev)
+        let ev = unsafe { CGEventCreateMouseEvent(self.event_source.as_ptr(), etype, pt, mbtn) };
+        post_tagged_event(ev, self.held_flags)
     }
 }
 
@@ -976,11 +1106,16 @@ mod tests {
     }
 
     #[test]
-    fn mac_keycode_table_maps_standard_modifiers_and_leaves_unicode_chars_to_utf16() {
+    fn mac_keycode_table_maps_standard_modifiers_and_ansi_shortcuts() {
         assert_eq!(mac_virtual_keycode(VirtualKey::Shift), Some(56));
         assert_eq!(mac_virtual_keycode(VirtualKey::Meta), Some(55));
         assert_eq!(mac_virtual_keycode(VirtualKey::Escape), Some(53));
         assert_eq!(mac_virtual_keycode(VirtualKey::Char('ä')), None);
+        assert_eq!(mac_ansi_char_keycode('a'), Some(0));
+        assert_eq!(mac_ansi_char_keycode('c'), Some(8));
+        assert_eq!(mac_ansi_char_keycode('V'), Some(9));
+        assert_eq!(mac_ansi_char_keycode('ä'), None);
+        assert_eq!(mac_modifier_flag(VirtualKey::Meta), K_CG_EVENT_FLAG_MASK_COMMAND);
     }
 
     #[test]

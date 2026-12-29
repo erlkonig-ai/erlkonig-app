@@ -409,20 +409,28 @@ pub trait AssistiveBackend {
     }
 }
 
+/// Depth-first search returning the matching `AccessibleNode` subtree.
+pub fn find_node_tree_by_id<'a>(
+    nodes: &'a [AccessibleNode],
+    id: &ElementId,
+) -> Option<&'a AccessibleNode> {
+    for node in nodes {
+        if &node.element.id == id {
+            return Some(node);
+        }
+        if let Some(found) = find_node_tree_by_id(&node.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Depth-first search for an element ID inside an accessibility forest.
 pub fn find_node_by_id<'a>(
     nodes: &'a [AccessibleNode],
     id: &ElementId,
 ) -> Option<&'a AccessibleElement> {
-    for node in nodes {
-        if &node.element.id == id {
-            return Some(&node.element);
-        }
-        if let Some(found) = find_node_by_id(&node.children, id) {
-            return Some(found);
-        }
-    }
-    None
+    find_node_tree_by_id(nodes, id).map(|n| &n.element)
 }
 
 /// RAII guard tracking strictly the virtual keys and mouse buttons pressed by
@@ -818,6 +826,7 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
         let (sx, sy) = baseline.pointer.unwrap_or((tx, ty));
         let steps = self.config.pointer_steps.max(1);
         let mut expected_pointer = baseline.pointer;
+        let mut prev_pointer = baseline.pointer;
         let mut guard = HeldInputGuard::new(&mut self.backend);
 
         for step in 1..=steps {
@@ -825,6 +834,7 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
                 guard.backend(),
                 baseline.human_input_epoch,
                 expected_pointer,
+                prev_pointer,
                 self.config.pointer_yield_deadzone_px,
                 cancel,
             )? {
@@ -841,19 +851,20 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
             let frac = step as f64 / steps as f64;
             let nx = sx + (tx - sx) * frac;
             let ny = sy + (ty - sy) * frac;
+            prev_pointer = expected_pointer;
             guard.backend().mouse_move(nx, ny)?;
             expected_pointer = Some((nx, ny));
-            if step < steps {
-                guard.backend().sleep(self.config.pointer_step_delay);
-            }
+            guard.backend().sleep(self.config.pointer_step_delay);
         }
 
         // Pre-click arrival check: confirm human did not intervene during the
-        // final step AND that the exact element (and role) still sits under `(tx, ty)`.
+        // final step AND that the exact element (or one of its inner label/icon
+        // descendants) still sits under `(tx, ty)`.
         if let Some(reason) = check_pointer_activity_yield(
             guard.backend(),
             baseline.human_input_epoch,
             expected_pointer,
+            prev_pointer,
             self.config.pointer_yield_deadzone_px,
             cancel,
         )? {
@@ -888,13 +899,34 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
                     }
                 }
             }
-            other => {
+            Some(hit) => {
+                // Allow inner label/icon child hits that belong strictly inside `target_id`
+                // while still rejecting any sibling or overlapping modal element.
+                let tree = guard.backend().accessibility_tree(16)?;
+                let is_descendant = find_node_tree_by_id(&tree, target_id)
+                    .is_some_and(|sub| find_node_by_id(&sub.children, &hit.id).is_some());
+                if !is_descendant {
+                    let (released_keys, released_buttons) = guard.release_all_owned();
+                    let current_focus = guard.backend().focused_element().ok().flatten();
+                    return Ok(ClickOutcome::Yielded {
+                        reason: YieldReason::ElementDisappearedOrReplaced {
+                            expected: target_id.clone(),
+                            observed: Some(hit.id),
+                        },
+                        clicks_emitted: 0,
+                        current_focus,
+                        released_buttons,
+                        released_keys,
+                    });
+                }
+            }
+            None => {
                 let (released_keys, released_buttons) = guard.release_all_owned();
                 let current_focus = guard.backend().focused_element().ok().flatten();
                 return Ok(ClickOutcome::Yielded {
                     reason: YieldReason::ElementDisappearedOrReplaced {
                         expected: target_id.clone(),
-                        observed: other.map(|e| e.id),
+                        observed: None,
                     },
                     clicks_emitted: 0,
                     current_focus,
@@ -911,6 +943,7 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
             guard.backend(),
             baseline.human_input_epoch,
             expected_pointer,
+            prev_pointer,
             self.config.pointer_yield_deadzone_px,
             cancel,
         )? {
@@ -945,6 +978,7 @@ fn check_pointer_activity_yield<B: AssistiveBackend + ?Sized>(
     backend: &mut B,
     start_epoch: u64,
     expected_pointer: Option<(f64, f64)>,
+    prev_pointer: Option<(f64, f64)>,
     deadzone_px: f64,
     cancel: &AtomicBool,
 ) -> Result<Option<YieldReason>> {
@@ -959,12 +993,16 @@ fn check_pointer_activity_yield<B: AssistiveBackend + ?Sized>(
         }));
     }
     if let (Some(exp), Some(obs)) = (expected_pointer, snap.pointer) {
-        let delta = pointer_delta(exp, obs);
-        if delta > deadzone_px {
+        let delta_exp = pointer_delta(exp, obs);
+        // Allow an asynchronous pointer move still sitting at the previous
+        // virtual step (`prev_pointer`), while catching any lateral or
+        // unexpected human displacement beyond `deadzone_px`.
+        let within_prev = prev_pointer.is_some_and(|p| pointer_delta(p, obs) <= deadzone_px);
+        if delta_exp > deadzone_px && !within_prev {
             return Ok(Some(YieldReason::HumanPointerMoved {
                 expected: exp,
                 observed: obs,
-                delta_px: delta,
+                delta_px: delta_exp,
             }));
         }
     }
@@ -978,16 +1016,26 @@ fn check_activity_and_focus_yield<B: AssistiveBackend + ?Sized>(
     deadzone_px: f64,
     cancel: &AtomicBool,
 ) -> Result<Option<YieldReason>> {
-    if let Some(reason) = check_pointer_activity_yield(
-        backend,
-        baseline.human_input_epoch,
-        baseline.pointer,
-        deadzone_px,
-        cancel,
-    )? {
-        return Ok(Some(reason));
+    if cancel.load(Ordering::Acquire) {
+        return Ok(Some(YieldReason::Cancelled));
     }
     let snap = backend.activity_snapshot()?;
+    if snap.human_input_epoch != baseline.human_input_epoch {
+        return Ok(Some(YieldReason::HumanInput {
+            start_epoch: baseline.human_input_epoch,
+            observed_epoch: snap.human_input_epoch,
+        }));
+    }
+    if let (Some(exp), Some(obs)) = (baseline.pointer, snap.pointer) {
+        let delta = pointer_delta(exp, obs);
+        if delta > deadzone_px {
+            return Ok(Some(YieldReason::HumanPointerMoved {
+                expected: exp,
+                observed: obs,
+                delta_px: delta,
+            }));
+        }
+    }
     if snap.focus_generation != baseline.focus_generation {
         let current_focus = backend.focused_element()?.map(|e| e.id);
         return Ok(Some(YieldReason::FocusTransitionObserved {
@@ -1163,45 +1211,68 @@ fn check_typing_yield<B: AssistiveBackend + ?Sized>(
     deadzone_px: f64,
     cancel: &AtomicBool,
 ) -> Result<Option<YieldReason>> {
-    if let Some(reason) = check_activity_and_focus_yield(
-        backend,
-        Some(pinned_id),
-        baseline,
-        deadzone_px,
-        cancel,
-    )? {
-        return Ok(Some(reason));
+    // Single `activity_snapshot()` + single `focused_element()` read per character.
+    if cancel.load(Ordering::Acquire) {
+        return Ok(Some(YieldReason::Cancelled));
+    }
+    let snap = backend.activity_snapshot()?;
+    if snap.human_input_epoch != baseline.human_input_epoch {
+        return Ok(Some(YieldReason::HumanInput {
+            start_epoch: baseline.human_input_epoch,
+            observed_epoch: snap.human_input_epoch,
+        }));
+    }
+    if let (Some(exp), Some(obs)) = (baseline.pointer, snap.pointer) {
+        let delta = pointer_delta(exp, obs);
+        if delta > deadzone_px {
+            return Ok(Some(YieldReason::HumanPointerMoved {
+                expected: exp,
+                observed: obs,
+                delta_px: delta,
+            }));
+        }
+    }
+    let current = backend.focused_element()?;
+    if snap.focus_generation != baseline.focus_generation {
+        return Ok(Some(YieldReason::FocusTransitionObserved {
+            start_generation: baseline.focus_generation,
+            observed_generation: snap.focus_generation,
+            current_focus: current.map(|e| e.id),
+        }));
+    }
+    let Some(el) = current else {
+        return Ok(Some(YieldReason::FocusChanged {
+            expected: pinned_id.clone(),
+            observed: None,
+        }));
+    };
+    if &el.id != pinned_id {
+        return Ok(Some(YieldReason::FocusChanged {
+            expected: pinned_id.clone(),
+            observed: Some(el.id),
+        }));
     }
     if let Some(exp) = caret_expect.as_mut() {
-        let current = backend.focused_element()?;
-        match current {
-            Some(el) if &el.id == pinned_id => match el.caret {
-                Some(obs) => match exp.check_and_settle(obs, el.value()) {
-                    CaretCheck::Settled => {}
-                    CaretCheck::Unsettled => {
-                        return Ok(Some(YieldReason::UnsettledEdit {
-                            expected_caret: exp.expected_selection(),
-                            observed_caret: Some(obs),
-                        }));
-                    }
-                    CaretCheck::Moved => {
-                        return Ok(Some(YieldReason::CaretMoved {
-                            expected: exp.expected_selection(),
-                            observed: Some(obs),
-                        }));
-                    }
-                },
-                None => {
+        match el.caret {
+            Some(obs) => match exp.check_and_settle(obs, el.value()) {
+                CaretCheck::Settled => {}
+                CaretCheck::Unsettled => {
+                    return Ok(Some(YieldReason::UnsettledEdit {
+                        expected_caret: exp.expected_selection(),
+                        observed_caret: Some(obs),
+                    }));
+                }
+                CaretCheck::Moved => {
                     return Ok(Some(YieldReason::CaretMoved {
                         expected: exp.expected_selection(),
-                        observed: None,
+                        observed: Some(obs),
                     }));
                 }
             },
-            other => {
-                return Ok(Some(YieldReason::FocusChanged {
-                    expected: pinned_id.clone(),
-                    observed: other.map(|e| e.id),
+            None => {
+                return Ok(Some(YieldReason::CaretMoved {
+                    expected: exp.expected_selection(),
+                    observed: None,
                 }));
             }
         }
@@ -1223,6 +1294,7 @@ mod tests {
         editable: bool,
         text: String,
         caret: usize,
+        anchor: Option<usize>,
     }
 
     impl MockField {
@@ -1238,7 +1310,7 @@ mod tests {
                 true,
                 Some(CaretSelection {
                     caret: self.caret,
-                    anchor: None,
+                    anchor: self.anchor,
                 }),
                 TextValue::Plain(self.text.clone()),
             )
@@ -1291,6 +1363,7 @@ mod tests {
                     editable: true,
                     text: "hello ".into(),
                     caret: 6,
+                    anchor: None,
                 },
             );
             fields.insert(
@@ -1303,6 +1376,7 @@ mod tests {
                     editable: true,
                     text: String::new(),
                     caret: 0,
+                    anchor: None,
                 },
             );
             fields.insert(
@@ -1315,6 +1389,7 @@ mod tests {
                     editable: true,
                     text: "hunter2".into(),
                     caret: 7,
+                    anchor: None,
                 },
             );
             fields.insert(
@@ -1327,6 +1402,7 @@ mod tests {
                     editable: false,
                     text: "Save".into(),
                     caret: 0,
+                    anchor: None,
                 },
             );
             Self {
@@ -1378,6 +1454,17 @@ mod tests {
             };
             if let Some(f) = self.fields.get_mut(&id) {
                 if !f.editable {
+                    return;
+                }
+                if let Some(anchor) = f.anchor.take() {
+                    let lo = anchor.min(f.caret);
+                    let hi = anchor.max(f.caret);
+                    let lo_byte = f.text.char_indices().nth(lo).map(|(i, _)| i).unwrap_or(f.text.len());
+                    let hi_byte = f.text.char_indices().nth(hi).map(|(i, _)| i).unwrap_or(f.text.len());
+                    let mut replacement = String::new();
+                    replacement.push(ch);
+                    f.text.replace_range(lo_byte..hi_byte, &replacement);
+                    f.caret = lo + 1;
                     return;
                 }
                 let byte_idx = f
@@ -1817,6 +1904,7 @@ mod tests {
                         editable: false,
                         text: "Delete Everything".into(),
                         caret: 0,
+                        anchor: None,
                     },
                 );
                 d.z_order.push("delete_modal_btn".into());
@@ -2133,5 +2221,36 @@ mod tests {
             other => panic!("expected CaretMoved under async delivery, got {other:?}"),
         }
         assert_eq!(desk.backend().field_text("field_a"), "hello wo");
+    }
+
+    #[test]
+    fn selection_replacement_with_same_text_and_numeric_caret_settles_on_selection_collapse() {
+        // Start with "a" selected (anchor 0, caret 1) and asynchronously type "ab":
+        // replacing the selection with 'a' leaves both plain text ("a") and numeric
+        // caret (1) unchanged — only the selection collapses (anchor Some(0) -> None).
+        let mut mock = MockDesktop::two_field_form();
+        mock.async_char_delivery = true;
+        {
+            let f = mock.fields.get_mut("field_a").unwrap();
+            f.text = "a".into();
+            f.anchor = Some(0);
+            f.caret = 1;
+        }
+        let mut desk = AssistiveDesk::new(mock, fast_config());
+        let cancel = AtomicBool::new(false);
+        let outcome = desk.type_at_caret("ab", None, &cancel).unwrap();
+        assert_eq!(
+            outcome,
+            TypeOutcome::Completed {
+                typed: "ab".into(),
+                element: ElementId("field_a".into()),
+                final_caret: Some(CaretSelection { caret: 1, anchor: None }),
+                observed_settled: false,
+            }
+        );
+        desk.backend_mut().flush_async_chars();
+        assert_eq!(desk.backend().field_text("field_a"), "ab");
+        assert_eq!(desk.backend().fields["field_a"].caret, 2);
+        assert_eq!(desk.backend().fields["field_a"].anchor, None);
     }
 }

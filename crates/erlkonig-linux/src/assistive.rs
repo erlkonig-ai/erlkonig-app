@@ -37,6 +37,8 @@ const STATE_EDITABLE: u32 = 7;
 const STATE_ENABLED: u32 = 8;
 const STATE_FOCUSED: u32 = 12;
 const STATE_SENSITIVE: u32 = 24;
+const STATE_SHOWING: u32 = 25;
+const STATE_VISIBLE: u32 = 30;
 const COORD_TYPE_SCREEN: u32 = 0;
 
 /// Live AT-SPI2 accessibility bus client backed by blocking `zbus`.
@@ -48,6 +50,7 @@ pub struct LinuxAtSpiReader {
 /// bumps a monotonic `focus_generation` counter so fast `A -> B -> A` bounces
 /// are caught even between polling snapshots.
 pub struct AtSpiFocusWatcher {
+    conn: Option<Connection>,
     generation: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -113,6 +116,7 @@ impl AtSpiFocusWatcher {
             .context("spawn AT-SPI2 focus watcher thread")?;
 
         Ok(Self {
+            conn: Some(conn),
             generation,
             stop,
             thread: Some(thread),
@@ -127,7 +131,14 @@ impl AtSpiFocusWatcher {
 impl Drop for AtSpiFocusWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = self.thread.take();
+        // Close the underlying D-Bus connection so the blocking MessageIterator
+        // wakes immediately and the background watcher thread joins cleanly.
+        if let Some(conn) = self.conn.take() {
+            let _ = conn.close();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -177,10 +188,57 @@ impl LinuxAtSpiReader {
         Ok(apps)
     }
 
-    /// Find the currently focused accessible element (`STATE_FOCUSED`), if any.
+    /// Find the currently focused accessible element (`STATE_FOCUSED`), reading
+    /// text/extents ONLY once the focused node is found (avoiding desktop-wide
+    /// `Text.GetText` dumps on unfocused widgets).
     pub fn focused_element(&self, max_depth: usize) -> Result<Option<AccessibleElement>> {
-        let tree = self.accessibility_tree(max_depth)?;
-        Ok(find_focused(&tree).cloned())
+        let root_count = self.child_count(REGISTRY_NAME, REGISTRY_ROOT_PATH)?;
+        for idx in 0..root_count {
+            let Ok((bus, path)) = self.child_at_index(REGISTRY_NAME, REGISTRY_ROOT_PATH, idx) else {
+                continue;
+            };
+            if bus.is_empty() || path.as_str() == "/org/a11y/atspi/null" {
+                continue;
+            }
+            let app_name = self.name(&bus, path.as_str()).unwrap_or_default();
+            if let Some(el) =
+                self.find_focused_lightweight(&bus, path.as_str(), Some(&app_name), max_depth)
+            {
+                return Ok(Some(el));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_focused_lightweight(
+        &self,
+        bus: &str,
+        path: &str,
+        app_name: Option<&str>,
+        remaining_depth: usize,
+    ) -> Option<AccessibleElement> {
+        let states = self.state_set(bus, path).unwrap_or_default();
+        if has_state(&states, STATE_FOCUSED) {
+            return self.read_element(bus, path, app_name).ok();
+        }
+        if remaining_depth == 0 {
+            return None;
+        }
+        let count = self.child_count(bus, path).unwrap_or(0).clamp(0, 256);
+        for idx in 0..count {
+            let Ok((cbus, cpath)) = self.child_at_index(bus, path, idx) else {
+                continue;
+            };
+            if cbus.is_empty() || cpath.as_str() == "/org/a11y/atspi/null" {
+                continue;
+            }
+            if let Some(el) =
+                self.find_focused_lightweight(&cbus, cpath.as_str(), app_name, remaining_depth - 1)
+            {
+                return Some(el);
+            }
+        }
+        None
     }
 
     /// Read one specific AT-SPI2 accessible element by its `ElementId` (`bus|path`).
@@ -189,11 +247,67 @@ impl LinuxAtSpiReader {
         self.read_element(bus, path, app_name)
     }
 
-    /// Query the deepest accessible element at screen point `(x, y)` inside the
-    /// currently enumerated top-level applications.
+    /// Query the deepest currently visible/showing accessible element at screen
+    /// point `(x, y)` inside the enumerated top-level applications.
     pub fn element_at(&self, x: f64, y: f64, max_depth: usize) -> Result<Option<AccessibleElement>> {
-        let tree = self.accessibility_tree(max_depth)?;
-        Ok(deepest_element_containing(&tree, x, y).cloned())
+        let root_count = self.child_count(REGISTRY_NAME, REGISTRY_ROOT_PATH)?;
+        for idx in (0..root_count).rev() {
+            let Ok((bus, path)) = self.child_at_index(REGISTRY_NAME, REGISTRY_ROOT_PATH, idx) else {
+                continue;
+            };
+            if bus.is_empty() || path.as_str() == "/org/a11y/atspi/null" {
+                continue;
+            }
+            let app_name = self.name(&bus, path.as_str()).unwrap_or_default();
+            if let Some(el) =
+                self.find_visible_at_point(&bus, path.as_str(), Some(&app_name), x, y, max_depth)
+            {
+                return Ok(Some(el));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_visible_at_point(
+        &self,
+        bus: &str,
+        path: &str,
+        app_name: Option<&str>,
+        x: f64,
+        y: f64,
+        remaining_depth: usize,
+    ) -> Option<AccessibleElement> {
+        if remaining_depth > 0 {
+            let count = self.child_count(bus, path).unwrap_or(0).clamp(0, 256);
+            for idx in (0..count).rev() {
+                let Ok((cbus, cpath)) = self.child_at_index(bus, path, idx) else {
+                    continue;
+                };
+                if cbus.is_empty() || cpath.as_str() == "/org/a11y/atspi/null" {
+                    continue;
+                }
+                if let Some(hit) = self.find_visible_at_point(
+                    &cbus,
+                    cpath.as_str(),
+                    app_name,
+                    x,
+                    y,
+                    remaining_depth - 1,
+                ) {
+                    return Some(hit);
+                }
+            }
+        }
+        let states = self.state_set(bus, path).unwrap_or_default();
+        if !has_state(&states, STATE_SHOWING) || !has_state(&states, STATE_VISIBLE) {
+            return None;
+        }
+        let bounds = self.extents(bus, path).ok().flatten()?;
+        if bounds.contains(x, y) {
+            self.read_element(bus, path, app_name).ok()
+        } else {
+            None
+        }
     }
 
     fn read_subtree(
