@@ -789,7 +789,7 @@ pub struct MacAssistiveBackend {
     focus_watcher: Option<AxFocusWatcher>,
     held_flags: u64,
     last_focus_id: Option<ElementId>,
-    last_pointer: CGPoint,
+    last_virtual_pointer: CGPoint,
 }
 
 impl MacAssistiveBackend {
@@ -822,7 +822,7 @@ impl MacAssistiveBackend {
             focus_watcher: None,
             held_flags: 0,
             last_focus_id: None,
-            last_pointer: pointer,
+            last_virtual_pointer: pointer,
         };
         backend.ensure_focus_watcher();
         Ok(backend)
@@ -969,10 +969,9 @@ impl AssistiveBackend for MacAssistiveBackend {
     }
 
     fn activity_snapshot(&mut self) -> Result<ActivitySnapshot> {
-        let pointer = current_pointer_location().map(|p| {
-            self.last_pointer = p;
-            (p.x, p.y)
-        });
+        // Read-only cursor observation: never overwrite `self.last_virtual_pointer`
+        // with a stale pre-move cursor position.
+        let pointer = current_pointer_location().map(|p| (p.x, p.y));
         Ok(ActivitySnapshot {
             human_input_epoch: self.tap.as_ref().map_or(0, HumanActivityTap::epoch),
             focus_generation: self.focus_generation.load(Ordering::Acquire),
@@ -1049,7 +1048,7 @@ impl AssistiveBackend for MacAssistiveBackend {
 
     fn mouse_move(&mut self, x: f64, y: f64) -> Result<()> {
         let pt = CGPoint { x, y };
-        self.last_pointer = pt;
+        self.last_virtual_pointer = pt;
         let ev = unsafe {
             CGEventCreateMouseEvent(
                 self.event_source.as_ptr(),
@@ -1067,10 +1066,9 @@ impl AssistiveBackend for MacAssistiveBackend {
             MouseButton::Right => (K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_RIGHT),
             MouseButton::Middle => (K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_MOUSE_BUTTON_CENTER),
         };
-        // Emit at the verified virtual target coordinate (`self.last_pointer`)
-        // rather than re-sampling the live cursor, so a concurrent human mouse
-        // move during the pre-click AX read cannot redirect the press.
-        let pt = self.last_pointer;
+        // Emit strictly at `self.last_virtual_pointer` (updated only by `mouse_move`),
+        // never a stale observed cursor from `activity_snapshot`.
+        let pt = self.last_virtual_pointer;
         let ev = unsafe { CGEventCreateMouseEvent(self.event_source.as_ptr(), etype, pt, mbtn) };
         post_tagged_event(ev, self.held_flags)
     }
@@ -1081,7 +1079,7 @@ impl AssistiveBackend for MacAssistiveBackend {
             MouseButton::Right => (K_CG_EVENT_RIGHT_MOUSE_UP, K_CG_MOUSE_BUTTON_RIGHT),
             MouseButton::Middle => (K_CG_EVENT_OTHER_MOUSE_UP, K_CG_MOUSE_BUTTON_CENTER),
         };
-        let pt = self.last_pointer;
+        let pt = self.last_virtual_pointer;
         let ev = unsafe { CGEventCreateMouseEvent(self.event_source.as_ptr(), etype, pt, mbtn) };
         post_tagged_event(ev, self.held_flags)
     }

@@ -857,14 +857,15 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
             guard.backend().sleep(self.config.pointer_step_delay);
         }
 
-        // Pre-click arrival check: confirm human did not intervene during the
-        // final step AND that the exact element (or one of its inner label/icon
-        // descendants) still sits under `(tx, ty)`.
+        // Pre-click arrival check: require the observed pointer to have actually
+        // arrived at `(tx, ty)` (`prev_pointer = None`, never accepting a stale
+        // `prev_pointer` over another control) and confirm the target (or one
+        // of its inner label/icon descendants) still sits under `(tx, ty)`.
         if let Some(reason) = check_pointer_activity_yield(
             guard.backend(),
             baseline.human_input_epoch,
             expected_pointer,
-            prev_pointer,
+            None,
             self.config.pointer_yield_deadzone_px,
             cancel,
         )? {
@@ -937,13 +938,13 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
         }
 
         // Final human-activity and pointer-position check AFTER `element_at`
-        // and immediately before `mouse_down`, closing the race where the human
-        // moves the pointer while the accessibility IPC call is in flight.
+        // and immediately before `mouse_down`, requiring observed pointer at
+        // `(tx, ty)` (`prev_pointer = None`).
         if let Some(reason) = check_pointer_activity_yield(
             guard.backend(),
             baseline.human_input_epoch,
             expected_pointer,
-            prev_pointer,
+            None,
             self.config.pointer_yield_deadzone_px,
             cancel,
         )? {
@@ -1348,6 +1349,7 @@ mod tests {
         mouse_move_count: usize,
         on_element_at: Option<Hook>,
         drop_async_chars: bool,
+        stale_pointer_on_move: bool,
     }
 
     impl MockDesktop {
@@ -1429,6 +1431,7 @@ mod tests {
                 mouse_move_count: 0,
                 on_element_at: None,
                 drop_async_chars: false,
+                stale_pointer_on_move: false,
             }
         }
 
@@ -1586,7 +1589,9 @@ mod tests {
         }
 
         fn mouse_move(&mut self, x: f64, y: f64) -> Result<()> {
-            self.pointer = (x, y);
+            if !self.stale_pointer_on_move {
+                self.pointer = (x, y);
+            }
             self.events.push(EmittedEvent::MouseMove(x, y));
             self.mouse_move_count += 1;
             let idx = self.mouse_move_count;
@@ -2252,5 +2257,43 @@ mod tests {
         assert_eq!(desk.backend().field_text("field_a"), "ab");
         assert_eq!(desk.backend().fields["field_a"].caret, 2);
         assert_eq!(desk.backend().fields["field_a"].anchor, None);
+    }
+
+    #[test]
+    fn stale_prev_pointer_at_arrival_with_single_step_yields_with_zero_presses() {
+        // With pointer_steps=1, if the observed OS cursor stays at the stale
+        // start point over another control after mouse_move(tx, ty), arrival
+        // must refuse to click rather than letting tested target and cursor disagree.
+        let mut mock = MockDesktop::two_field_form();
+        mock.stale_pointer_on_move = true;
+        let mut cfg = fast_config();
+        cfg.pointer_steps = 1;
+        let mut desk = AssistiveDesk::new(mock, cfg);
+        let cancel = AtomicBool::new(false);
+        let outcome = desk
+            .click_element(
+                &ElementId("save_btn".into()),
+                Some(&ElementRole::Button),
+                MouseButton::Left,
+                &cancel,
+            )
+            .unwrap();
+        match outcome {
+            ClickOutcome::Yielded {
+                reason: YieldReason::HumanPointerMoved { .. },
+                clicks_emitted,
+                ..
+            } => {
+                assert_eq!(clicks_emitted, 0);
+            }
+            other => panic!("expected HumanPointerMoved on stale arrival pointer, got {other:?}"),
+        }
+        assert!(
+            !desk
+                .backend()
+                .events
+                .iter()
+                .any(|e| matches!(e, EmittedEvent::MouseDown(_)))
+        );
     }
 }
