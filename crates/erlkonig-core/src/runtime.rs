@@ -302,9 +302,10 @@ impl Runtime {
             if control.placement_executor().is_some()
                 || has_local_mind
                 || control.discord_live().is_some()
+                || control.room_hearing().is_some()
                 || control.wemm_upkeep().is_some()
             {
-                bail!("cutover cannot run with placement, local mind, discord live, or wemm upkeep");
+                bail!("cutover cannot run with placement, local mind, discord live, room hearing, or wemm upkeep");
             }
         }
         let cutover_manifest = manifest_path

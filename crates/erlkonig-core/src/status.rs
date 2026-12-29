@@ -131,11 +131,17 @@ pub struct Status {
     /// True while the in-process Discord live worker is running.
     #[serde(default)]
     pub discord_live_running: bool,
+    #[serde(default)]
     pub room_hearing_running: bool,
+    #[serde(default)]
     pub room_hearing_state: String,
+    #[serde(default)]
     pub room_hearing_utterances: u64,
+    #[serde(default)]
     pub room_hearing_wakes: u64,
+    #[serde(default)]
     pub room_hearing_reconnects: u64,
+    #[serde(default)]
     pub room_hearing_problem: Option<String>,
     /// Number of unexpected stops/restarts of the in-process Discord live worker.
     #[serde(default)]
