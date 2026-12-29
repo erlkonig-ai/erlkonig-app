@@ -679,7 +679,7 @@ impl ConfigMcp {
                         "zooid_placement_lost_runs":status.zooid_placement_lost_runs,
                         "discord_live_running":status.discord_live_running,
                         "room_hearing_running":status.room_hearing_running,
-                        "room_hearing_state":status.room_hearing_state,
+                        "room_hearing_state":if status.room_hearing_state.is_empty() { "disabled" } else { &status.room_hearing_state },
                         "room_hearing_utterances":status.room_hearing_utterances,
                         "room_hearing_wakes":status.room_hearing_wakes,
                         "room_hearing_reconnects":status.room_hearing_reconnects,

@@ -193,6 +193,7 @@ impl Status {
             || self.node.problem.is_some() || self.zooid_placement_problem.is_some()
             || !self.codex_delivery_problems.is_empty()
             || self.discord_live_problem.is_some()
+            || self.room_hearing_state == "failed"
             || self.discord_media.any_failed()
         {
             Some("Attention needed")
@@ -256,6 +257,9 @@ impl Status {
         }
         if let Some(problem) = &self.discord_live_problem {
             text.push_str(&format!(" · discord: {problem}"));
+        }
+        if self.room_hearing_state == "failed" {
+            if let Some(problem) = &self.room_hearing_problem { text.push_str(&format!(" · room hearing: {problem}")); }
         }
         for (label, state) in [
             ("discord speech", &self.discord_media.speech),
