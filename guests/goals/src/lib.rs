@@ -82,8 +82,7 @@ fn resolve(host: &Host) -> Result<String, String> {
     Ok(format!("{goal:x}\n"))
 }
 
-/// The priority game's next pair, from the same picker the viewer and the
-/// hosted tool use. Skips hold only for this call; nothing is written.
+/// Use the hosted tool's picker. Skips apply only to this call.
 fn priority_pair(host: &Host) -> Result<String, String> {
     let names = host.checked_argument_names(&["seed", "skip"])?;
     let seed = match host.integer("seed")? {

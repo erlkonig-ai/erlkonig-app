@@ -87,9 +87,6 @@ impl ViewerInterest {
     }
 }
 
-/// The viewer writes only against the configuration the person saw.
-const CONFIG_CHANGED: &str = "Workspaces changed since this list was shown. Check the list and try again.";
-
 impl ViewerNode {
     pub fn is_stopping(&self) -> bool { *self.shutdown.borrow() }
 
@@ -303,45 +300,8 @@ impl ViewerNode {
         })
     }
 
-    /// Runtime::create_project for the viewer's worker. None creates a fresh
-    /// single-collection workspace; Some activates an admitted root.
-    pub fn create_project(
-        &self,
-        expected: &ConfigView,
-        label: &str,
-        root: Option<CollectionHandle>,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Id> {
-        self.with_node(cancelled, |node| {
-            if node.config_changed(expected)? { bail!(CONFIG_CHANGED); }
-            node.create_project(expected, label, root)
-        })
-    }
-
-    /// config_enroll_pending_share for a first enrollment only. Extending or
-    /// replacing a local workspace stays with the connected tools, which
-    /// also settle a provisioned placement first.
-    pub fn enroll_share(
-        &self,
-        expected: &ConfigView,
-        anchor: Id,
-        roots: &BTreeSet<CollectionHandle>,
-        label: &str,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Id> {
-        self.with_node(cancelled, |node| {
-            if node.config_changed(expected)? { bail!(CONFIG_CHANGED); }
-            if node.pending_share_replaces_revision(expected, anchor, roots, Some(label))?.is_some() {
-                bail!("This share extends an active workspace. Use Erlkonig's connected tools for that.");
-            }
-            Ok(node.enroll_pending_share(expected, anchor, roots, Some(label))?.workspace.id)
-        })
-    }
-
-    /// Test fixtures outside this crate: a viewer over a scratch store that
-    /// no Runtime owns. The application only uses Runtime::spawn_faculties.
-    #[doc(hidden)]
-    pub fn scratch(node: crate::node_store::NodeStore) -> Self {
+    #[cfg(test)]
+    fn scratch(node: crate::node_store::NodeStore) -> Self {
         Self {
             node: Arc::new(Mutex::new(Some(node))),
             shutdown: tokio::sync::watch::channel(false).1,
