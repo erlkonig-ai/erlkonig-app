@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use drive::comparison::{
     Frozen, Limits, MiniChatCodec, MiniEffort, MiniTools, NanoChatCodec, NanoTools, Preflight,
-    PreviewFailure,
-    PrivateRecall, PrivateReport, ReadGaps, ReasoningEffort, decode_archived_tool_body,
-    load_mini_codec, load_nano_codec, parse_model_collection_handle, read_closed_moment_from_facts,
+    PreviewFailure, PrivateRecall, PrivateReport, ReadGaps, ReasoningEffort,
+    decode_archived_tool_body, load_indexed_mini_codec, load_indexed_nano_codec, load_mini_codec,
+    load_nano_codec, parse_model_collection_handle, read_closed_moment_from_facts,
     read_model_pile_snapshot_read_only,
 };
 use drive::context::{ModelBudget, WakePair, WakeSelection};
@@ -106,9 +106,45 @@ fn parse_effort(raw: Option<&str>) -> Result<(&'static str, MiniEffort, Reasonin
     }
 }
 
-fn open_model_store(snapshot: &PileSnapshot, model: &ModelRef) -> Result<PileSnapshot> {
+/// Collect every collection handle that serves as a workspace destination or
+/// non-Models workspace route on this node. Those collections hold general
+/// workspace facts and MUST read models through the indexed Rank9 path rather
+/// than the legacy whole-collection `view::<TribleSet>()` union reader.
+fn workspace_data_collections(view: &ConfigView) -> Result<BTreeSet<CollectionHandle>> {
+    let mut collections = BTreeSet::new();
+    for id in view.workspace_ids()? {
+        if let Some((ws, destination)) = view.saved_workspace(id)? {
+            if let Some(dest) = destination {
+                collections.insert(dest);
+            }
+            for (&role, &root) in &ws.routes {
+                if role != faculties::schemas::models::COLLECTION_SCOPE_ID {
+                    collections.insert(root);
+                }
+            }
+        }
+    }
+    Ok(collections)
+}
+
+/// Resolve the snapshot and whether to use the indexed Rank9 model reader for
+/// one `ModelRef`:
+/// - `pile: None` + workspace collection -> owner's frozen snapshot + indexed reader (required).
+/// - `pile: None` + distinct dedicated Models collection -> owner's frozen snapshot + legacy reader
+///   (dedicated Models collections such as Stars' `a741de5e` may lack Rank9).
+/// - `pile: Some(path)` pointing to the owner's own pile -> refused (no second open, no legacy union).
+/// - `pile: Some(path)` naming a workspace collection -> refused (never select legacy union on workspace).
+/// - `pile: Some(path)` dedicated standalone model pile -> read-only open + legacy reader (rollback).
+fn open_model_store(
+    snapshot: &PileSnapshot,
+    model: &ModelRef,
+    collection: CollectionHandle,
+    ws_collections: &BTreeSet<CollectionHandle>,
+    owner_meta: Option<&std::fs::Metadata>,
+) -> Result<(PileSnapshot, bool)> {
+    let is_workspace_collection = ws_collections.contains(&collection);
     match &model.pile {
-        None => Ok(snapshot.clone()),
+        None => Ok((snapshot.clone(), is_workspace_collection)),
         Some(path_str) => {
             let path = Path::new(path_str);
             if !path.is_absolute() {
@@ -116,7 +152,19 @@ fn open_model_store(snapshot: &PileSnapshot, model: &ModelRef) -> Result<PileSna
                     "model pile path must be an absolute path",
                 ));
             }
-            read_model_pile_snapshot_read_only(path)
+            if let (Some(owner), Ok(explicit_meta)) = (owner_meta, std::fs::metadata(path))
+                && crate::node_store::external_import::same_backing_file(owner, &explicit_meta)
+            {
+                return Err(mcp::invalid_arguments(
+                    "model pile path points to this node's own pile; omit pile to use the owner's frozen snapshot",
+                ));
+            }
+            if is_workspace_collection {
+                return Err(mcp::invalid_arguments(
+                    "workspace collection cannot be opened via explicit model.pile path; omit pile to use the owner's indexed workspace snapshot",
+                ));
+            }
+            Ok((read_model_pile_snapshot_read_only(path)?, false))
         }
     }
 }
@@ -557,7 +605,11 @@ fn finish_compare(
     }))
 }
 
-pub(super) fn inspect(view: &ConfigView, args: Request) -> Result<Value> {
+pub(super) fn inspect(
+    view: &ConfigView,
+    args: Request,
+    owner_meta: Option<&std::fs::Metadata>,
+) -> Result<Value> {
     let mini_collection = parse_model_collection_handle(&args.mini_model.collection)
         .map_err(|e| mcp::invalid_arguments(format!("invalid mini_model.collection: {e}")))?;
     let mini_root = parse_exact_id("mini_model.root", &args.mini_model.root)?;
@@ -565,23 +617,56 @@ pub(super) fn inspect(view: &ConfigView, args: Request) -> Result<Value> {
         .map_err(|e| mcp::invalid_arguments(format!("invalid nano_model.collection: {e}")))?;
     let nano_root = parse_exact_id("nano_model.root", &args.nano_model.root)?;
 
+    let ws_collections = workspace_data_collections(view)?;
     let prep = prepare_frozen_inputs(view, &args)?;
-    let mini_store = open_model_store(prep.cache.snapshot, &args.mini_model)?;
-    let mini_codec = load_mini_codec(
-        &mini_store,
+    let (mini_store, mini_indexed) = open_model_store(
+        prep.cache.snapshot,
+        &args.mini_model,
         mini_collection,
-        mini_root,
-        prep.mini_tools.clone(),
-        prep.mini_effort,
-        prep.prompt_budget,
+        &ws_collections,
+        owner_meta,
     )?;
-    let nano_store = open_model_store(prep.cache.snapshot, &args.nano_model)?;
-    let nano_codec = load_nano_codec(
-        &nano_store,
+    let mini_codec = if mini_indexed {
+        load_indexed_mini_codec(
+            &mini_store,
+            mini_collection,
+            mini_root,
+            prep.mini_tools.clone(),
+            prep.mini_effort,
+            prep.prompt_budget,
+        )?
+    } else {
+        load_mini_codec(
+            &mini_store,
+            mini_collection,
+            mini_root,
+            prep.mini_tools.clone(),
+            prep.mini_effort,
+            prep.prompt_budget,
+        )?
+    };
+    let (nano_store, nano_indexed) = open_model_store(
+        prep.cache.snapshot,
+        &args.nano_model,
         nano_collection,
-        nano_root,
-        prep.prompt_budget,
+        &ws_collections,
+        owner_meta,
     )?;
+    let nano_codec = if nano_indexed {
+        load_indexed_nano_codec(
+            &nano_store,
+            nano_collection,
+            nano_root,
+            prep.prompt_budget,
+        )?
+    } else {
+        load_nano_codec(
+            &nano_store,
+            nano_collection,
+            nano_root,
+            prep.prompt_budget,
+        )?
+    };
     finish_compare(&args, &prep, &mini_codec, &nano_codec)
 }
 

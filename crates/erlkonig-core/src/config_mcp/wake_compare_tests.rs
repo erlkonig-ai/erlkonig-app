@@ -168,7 +168,7 @@ fn synthetic_models() -> &'static SyntheticModels {
         pile.commit(col, &key, mini_facts).unwrap();
 
         // 2. Synthetic Nano Tekken v15 tokenizer graph (1,000 specials in 0..1000 with
-        //    all 19 Nano markers at exact IDs + 130,072 ranks in 1000..131_072).
+        //    all 19 Nano markers at exact IDs + 261,144 ranks in 1000..262_144 = VOCAB).
         let nano_root = *genid();
         let mut nano_facts = Fragment::empty();
         let nano_markers: &[(u64, &str)] = &[
@@ -208,7 +208,7 @@ fn synthetic_models() -> &'static SyntheticModels {
             nano_added_ids.push(e.root().unwrap());
             nano_facts += e;
         }
-        let mut nano_vocab_ids = Vec::with_capacity(130_072);
+        let mut nano_vocab_ids = Vec::with_capacity(261_144);
         for b in 0u32..256 {
             let bh = pile
                 .put::<blobencodings::RawBytes, _>(vec![b as u8])
@@ -220,7 +220,7 @@ fn synthetic_models() -> &'static SyntheticModels {
             nano_vocab_ids.push(e.root().unwrap());
             nano_facts += e;
         }
-        for i in 256u32..130_072 {
+        for i in 256u32..261_144 {
             let bytes = vec![0xFF, 0xFE, (i >> 16) as u8, (i >> 8) as u8, i as u8];
             let bh = pile.put::<blobencodings::RawBytes, _>(bytes).unwrap();
             let e = entity! { _ @
@@ -1087,7 +1087,10 @@ fn wake_compare_end_to_end_full_vocab_model_pile() -> Result<()> {
     maintain_collection(&f, shared_root)?;
     let workspace = f.put_local_workspace(
         "full-vocab",
-        BTreeMap::from([(memory::DEFAULT_SCOPE_ID, shared_root)]),
+        BTreeMap::from([
+            (memory::DEFAULT_SCOPE_ID, shared_root),
+            (compass::DEFAULT_SCOPE_ID, shared_root),
+        ]),
     );
     let out = f.call(
         "config_local_wake_compare",
@@ -1111,5 +1114,409 @@ fn wake_compare_end_to_end_full_vocab_model_pile() -> Result<()> {
     assert_eq!(out["equal_allowance"]["mini"]["fits"], true);
     assert_eq!(out["equal_allowance"]["nano"]["fits"], true);
     assert_eq!(out["equal_allowance"]["selected_journal_entries"]["kept"], 1);
+    Ok(())
+}
+
+/// Fast debug-safe discriminating test for Astra `015aae1f` and Pisib `29b8e82f`:
+/// exercises real `wake_compare::inspect` (never `inspect_with_synthetic_codecs`)
+/// to prove:
+/// 1. Explicit `model.pile` pointing at the owner's own pile is refused.
+/// 2. Explicit `model.pile` naming a workspace destination collection is refused.
+/// 3. Omitted `model.pile` on a workspace destination selects `load_indexed_mini_codec`
+///    and `load_indexed_nano_codec` strictly from Rank9 (ignoring an unindexed pending
+///    foundation that would otherwise conflict or fail raw archive union).
+#[test]
+fn wake_compare_routing_enforces_indexed_workspace_and_refuses_owner_pile_bypass() -> Result<()> {
+    let f = Fixture::with_keyed(true);
+    let created = f.call(
+        "config_create_workspace",
+        json!({
+            "observation": f.inspect()["observation"],
+            "label": "d-private-routing",
+            "destination": "new",
+        }),
+    )?;
+    let ws_id = created["workspace"].as_str().unwrap().to_owned();
+    let dest_str = f.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws_id.as_str()))
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dest_handle = parse_handle(&dest_str)?;
+    let mini_root = *genid();
+    let nano_root = *genid();
+    {
+        let mut g = f.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let col = Collection::<blobencodings::SimpleArchive>::open(&n.pile.snapshot()?, dest_handle)?;
+        let ts = |s: f64| {
+            let t = hifitime::Epoch::from_tai_seconds(s);
+            (t, t).try_to_inline().unwrap()
+        };
+        let s1 = n
+            .pile
+            .put::<blobencodings::UTF8String, _>("Routing check memory.".to_owned())?;
+        // Commit a marker tokenizer root into D_private BEFORE Rank9 upkeep.
+        let tok_entity = entity! { _ @ metadata::tag: tok_ty::BPE };
+        let tok_id = tok_entity.root().unwrap();
+        let mut frag = entity! {
+            metadata::tag: &KIND_CHUNK_ID,
+            mem_ctx::summary: s1,
+            mem_ctx::start_at: ts(1_000.0),
+            mem_ctx::end_at: ts(1_000.0),
+            metadata::created_at: ts(1_000.0),
+        };
+        frag += tok_entity;
+        frag += entity! { ExclusiveId::force_ref(&mini_root) @ tok_attrs::tokenizer: tok_id };
+        n.writer.commit(&mut n.pile, col, frag)?;
+        n.pile.flush()?;
+    }
+
+    // 1. Explicit `pile` pointing to the owner's own pile MUST be refused.
+    let err_owner = f
+        .call(
+            "config_local_wake_compare",
+            json!({
+                "workspace": ws_id,
+                "persona": "preview-resident",
+                "system_prompt": "You exist.",
+                "memory_chars": 4_000,
+                "mini_model": {
+                    "collection": dest_str,
+                    "root": format!("{mini_root:X}"),
+                    "pile": f.config.binding.pile.to_str().unwrap(),
+                },
+                "nano_model": {
+                    "collection": dest_str,
+                    "root": format!("{nano_root:X}"),
+                },
+            }),
+        )
+        .expect_err("explicit pile pointing to owner pile must be refused");
+    assert!(
+        format!("{err_owner:#}").contains("owner's frozen snapshot"),
+        "{err_owner:#}"
+    );
+
+    // 2. Explicit `pile` pointing to a separate file while naming a workspace collection
+    //    MUST be refused so no caller can sneak into the legacy union reader.
+    let decoy_dir = tempfile::tempdir()?;
+    let decoy_pile = decoy_dir.path().join("decoy.pile");
+    std::fs::File::create(&decoy_pile)?;
+    let err_ws_explicit = f
+        .call(
+            "config_local_wake_compare",
+            json!({
+                "workspace": ws_id,
+                "persona": "preview-resident",
+                "system_prompt": "You exist.",
+                "memory_chars": 4_000,
+                "mini_model": {
+                    "collection": dest_str,
+                    "root": format!("{mini_root:X}"),
+                    "pile": decoy_pile.to_str().unwrap(),
+                },
+                "nano_model": {
+                    "collection": dest_str,
+                    "root": format!("{nano_root:X}"),
+                },
+            }),
+        )
+        .expect_err("explicit pile naming workspace destination must be refused");
+    assert!(
+        format!("{err_ws_explicit:#}").contains("workspace collection cannot be opened"),
+        "{err_ws_explicit:#}"
+    );
+
+    // 3. Before Rank9 is built on D_private, omitted `pile` MUST fail on missing stored
+    //    fact index (proving it routes through `load_indexed_mini_codec` rather than
+    //    falling back to `load_mini_codec` whole-collection union!).
+    let err_unindexed = f
+        .call(
+            "config_local_wake_compare",
+            json!({
+                "workspace": ws_id,
+                "persona": "preview-resident",
+                "system_prompt": "You exist.",
+                "memory_chars": 4_000,
+                "mini_model": {
+                    "collection": dest_str,
+                    "root": format!("{mini_root:X}"),
+                },
+                "nano_model": {
+                    "collection": dest_str,
+                    "root": format!("{nano_root:X}"),
+                },
+            }),
+        )
+        .expect_err("unindexed workspace destination must not fall back to union reader");
+    let unindexed_msg = format!("{err_unindexed:#}");
+    assert!(
+        unindexed_msg.contains("stored fact index") || unindexed_msg.contains("Rank9"),
+        "expected missing stored fact index error, got: {unindexed_msg}"
+    );
+
+    // 4. After Rank9 upkeep, append an UNINDEXED pending foundation to D_private:
+    //    `drive::nano::indexed_model_facts` fails closed on uncovered foundations
+    //    ("cannot read 1 selected foundation(s)") rather than silently using a stale
+    //    model or building a transient union of the workspace.
+    maintain_collection(&f, dest_handle)?;
+    {
+        let mut g = f.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let col = Collection::<blobencodings::SimpleArchive>::open(&n.pile.snapshot()?, dest_handle)?;
+        let pending_id = genid();
+        n.writer.commit(
+            &mut n.pile,
+            col,
+            entity! { &pending_id @ metadata::name: "unindexed-pending-foundation" },
+        )?;
+        n.pile.flush()?;
+    }
+    let err_pending = f
+        .call(
+            "config_local_wake_compare",
+            json!({
+                "workspace": ws_id,
+                "persona": "preview-resident",
+                "system_prompt": "You exist.",
+                "memory_chars": 4_000,
+                "mini_model": {
+                    "collection": dest_str,
+                    "root": format!("{mini_root:X}"),
+                },
+                "nano_model": {
+                    "collection": dest_str,
+                    "root": format!("{nano_root:X}"),
+                },
+            }),
+        )
+        .expect_err("pending unindexed foundation must be refused by indexed_model_facts");
+    let pending_msg = format!("{err_pending:#}");
+    assert!(
+        pending_msg.contains("cannot read 1 selected foundation"),
+        "expected fail-closed uncovered foundation refusal from indexed reader, got: {pending_msg}"
+    );
+    Ok(())
+}
+
+/// Full 200K+262K-token end-to-end test (run with `--release --ignored`) proving:
+/// - `config_import_external_collection` imports real Mini + Nano tokenizers into `D_private`,
+/// - With a pending unindexed foundation on `D_private`, `config_local_wake_compare` (pile
+///   omitted) fails closed via `load_indexed_*_codec` ("cannot read 1 selected foundation(s)")
+///   rather than falling back to the legacy whole-collection union reader,
+/// - Once Rank9 covers the pending foundation, `config_local_wake_compare` (pile omitted)
+///   loads BOTH full codecs through `load_indexed_mini_codec` + `load_indexed_nano_codec`,
+/// - And an unindexed dedicated Models collection inside the owner's pile (`a741de5e` shape)
+///   with `pile` omitted continues to load Mini cleanly beside indexed Nano in `D_private`.
+#[test]
+#[ignore = "builds full 462K-token Mini+Nano model pile (~10s in release)"]
+fn wake_compare_end_to_end_indexed_workspace_destination_with_pending_foundation() -> Result<()> {
+    let models = synthetic_models();
+    let f = Fixture::with_keyed(true);
+    let created = f.call(
+        "config_create_workspace",
+        json!({
+            "observation": f.inspect()["observation"],
+            "label": "d-private-full-indexed",
+            "destination": "new",
+        }),
+    )?;
+    let ws_id = created["workspace"].as_str().unwrap().to_owned();
+    let dest_str = f.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws_id.as_str()))
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dest_handle = parse_handle(&dest_str)?;
+
+    // Import full real Mini+Nano tokenizer graphs into D_private via our owner-mediated tool!
+    let imported = f.call(
+        "config_import_external_collection",
+        json!({
+            "observation": f.inspect()["observation"],
+            "source_pile": models.pile_path.to_str().unwrap(),
+            "source_collection": models.collection,
+            "destination": dest_str,
+            "apply": true,
+        }),
+    )?;
+    assert_eq!(imported["applied"], true);
+    assert_eq!(imported["missing_after"], 0);
+    assert_eq!(imported["missing_blobs_after"], 0);
+
+    // Add an ordinary memory to D_private and settle Rank9 + BM25 + LWW views.
+    let ts = |s: f64| {
+        let t = hifitime::Epoch::from_tai_seconds(s);
+        (t, t).try_to_inline().unwrap()
+    };
+    {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let col = Collection::<blobencodings::SimpleArchive>::open(
+            &node.pile.snapshot()?,
+            dest_handle,
+        )?;
+        let s1 = node
+            .pile
+            .put::<blobencodings::UTF8String, _>("Indexed D_private real-vocab memory.".to_owned())?;
+        node.writer.commit(
+            &mut node.pile,
+            col,
+            entity! {
+                metadata::tag: &KIND_CHUNK_ID,
+                mem_ctx::summary: s1,
+                mem_ctx::start_at: ts(1_000.0),
+                mem_ctx::end_at: ts(1_000.0),
+                metadata::created_at: ts(1_000.0),
+            },
+        )?;
+        node.pile.flush()?;
+    }
+    maintain_collection(&f, dest_handle)?;
+
+    // Append ONE benign UNINDEXED pending foundation to D_private.
+    // If wake_compare accidentally called `load_mini_codec` / `load_nano_codec` instead of
+    // `load_indexed_*_codec`, this call would silently succeed via whole-collection union!
+    // Instead, `indexed_model_facts` must refuse with "cannot read 1 selected foundation(s)".
+    {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let col = Collection::<blobencodings::SimpleArchive>::open(
+            &node.pile.snapshot()?,
+            dest_handle,
+        )?;
+        let s2 = node
+            .pile
+            .put::<blobencodings::UTF8String, _>("Pending memory before Rank9 tick.".to_owned())?;
+        node.writer.commit(
+            &mut node.pile,
+            col,
+            entity! {
+                metadata::tag: &KIND_CHUNK_ID,
+                mem_ctx::summary: s2,
+                mem_ctx::start_at: ts(2_000.0),
+                mem_ctx::end_at: ts(2_000.0),
+                metadata::created_at: ts(2_000.0),
+            },
+        )?;
+        node.pile.flush()?;
+    }
+    let pending_err = f
+        .call(
+            "config_local_wake_compare",
+            json!({
+                "workspace": ws_id,
+                "persona": "preview-resident",
+                "system_prompt": "You exist.",
+                "memory_chars": 4_000,
+                "mini_model": {
+                    "collection": dest_str,
+                    "root": format!("{:X}", models.mini_root),
+                },
+                "nano_model": {
+                    "collection": dest_str,
+                    "root": format!("{:X}", models.nano_root),
+                },
+            }),
+        )
+        .expect_err("pending foundation on D_private must refuse indexed codec read");
+    assert!(
+        format!("{pending_err:#}").contains("cannot read 1 selected foundation"),
+        "{pending_err:#}"
+    );
+
+    // Once Rank9 indexes the pending foundation, BOTH indexed codecs load cleanly!
+    maintain_collection(&f, dest_handle)?;
+    let out = f.call(
+        "config_local_wake_compare",
+        json!({
+            "workspace": ws_id,
+            "persona": "preview-resident",
+            "system_prompt": "You exist.",
+            "memory_chars": 4_000,
+            "mini_model": {
+                "collection": dest_str,
+                "root": format!("{:X}", models.mini_root),
+            },
+            "nano_model": {
+                "collection": dest_str,
+                "root": format!("{:X}", models.nano_root),
+            },
+        }),
+    )?;
+    assert_eq!(out["equal_allowance"]["mini"]["fits"], true);
+    assert_eq!(out["equal_allowance"]["nano"]["fits"], true);
+    assert_eq!(out["equal_allowance"]["selected_journal_entries"]["kept"], 2);
+    assert_eq!(out["equal_allowance"]["source_gaps"]["uncovered_foundations"], 0);
+
+    // Also verify Astra `015aae1f` nuance: a separate unindexed dedicated Models collection
+    // inside the owner's pile (`a741de5e` shape) with `pile` omitted still loads Mini cleanly
+    // beside indexed Nano in `D_private`!
+    let dedicated_models_str = {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let col = node.pile.collection(
+            "dedicated-models-unindexed",
+            CollectionPolicy::new(AdmissionPolicy::Open, AdmissionPolicy::Open),
+        )?;
+        node.pile.flush()?;
+        format!("blake3:{}", hex::encode(col.handle().raw))
+    };
+    let ext_snap = drive::comparison::read_model_pile_snapshot_read_only(&models.pile_path)?;
+    {
+        let mut guard = f.config.node.lock().unwrap();
+        let node = guard.as_mut().unwrap();
+        let ded_handle = parse_handle(&dedicated_models_str)?;
+        let src_col = parse_handle(&models.collection)?;
+        let survey = triblespace::core::collection::migration::survey_keyed(
+            &ext_snap,
+            &[src_col],
+            CollectionHandle::new([0xAA; 32]),
+            None,
+        )
+        .map_err(|error| anyhow::anyhow!("survey dedicated models source: {error}"))?;
+        let pairs = survey.carried(triblespace::core::collection::migration::Scope::Admitted);
+        let ded_col = Collection::<blobencodings::SimpleArchive>::open(
+            &node.pile.snapshot()?,
+            ded_handle,
+        )?;
+        // All blobs are already resident in node.pile from the D_private import above;
+        // append only the commit claims into `dedicated-models-unindexed` with NO Rank9 upkeep.
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x77; 32]);
+        triblespace::core::collection::migration::carry(&mut node.pile, ded_col.handle(), &key, &pairs)?;
+        node.pile.flush()?;
+    }
+    let mixed = f.call(
+        "config_local_wake_compare",
+        json!({
+            "workspace": ws_id,
+            "persona": "preview-resident",
+            "system_prompt": "You exist.",
+            "memory_chars": 4_000,
+            "mini_model": {
+                "collection": dedicated_models_str,
+                "root": format!("{:X}", models.mini_root),
+            },
+            "nano_model": {
+                "collection": dest_str,
+                "root": format!("{:X}", models.nano_root),
+            },
+        }),
+    )?;
+    assert_eq!(mixed["equal_allowance"]["mini"]["fits"], true);
+    assert_eq!(mixed["equal_allowance"]["nano"]["fits"], true);
+    assert_eq!(
+        mixed["equal_allowance"]["mini"]["prompt_tokens"],
+        out["equal_allowance"]["mini"]["prompt_tokens"]
+    );
     Ok(())
 }
