@@ -1110,10 +1110,11 @@ tests. Signing credentials and external submission are separate release work.
 
 ## Faculties data viewer
 
-Choose **View data** from the crown menu, then select a workspace from the dropdown.
-Choosing it again brings the same window forward; after closing it, the command
-opens a new viewer on the existing app owner.
-Duplicate names have distinct revision suffixes; selection binds the exact
+Choose **View data** from the crown menu, then click a workspace in the
+**Active on this device** table. Selection is local to this window.
+**Available** lists shared workspaces that are not active here. To create or
+activate a workspace, ask an agent to use the configuration tools.
+Duplicate names have distinct revision suffixes. Selection binds the exact
 current workspace value. The window reuses the existing Faculties notebook and
 its ordered cards, including Wiki, Compass, Messages, Files and Memory. The
 Wiki graph, search and Typst pages retain their existing layout and exact
@@ -1122,11 +1123,10 @@ revision links. Expand the sections you want to inspect.
 The viewer shows **local data** and updates as relevant content arrives. The
 app owner's existing refresh cycle checks the observation's native dependencies,
 including payload reads performed later by widgets. It queues one replacement
-observation on the reader worker; completion wakes the window. Unrelated appends
-do not reset the view. **Refresh** requests an explicit observation and resets
-card navigation. Existing widget queries over frozen data and Typst rendering
-still run on the window thread. Activity, Gauge, Compass and Headspace defer their
-queries while collapsed; opening a large section can still be expensive. Each view uses its explicitly configured workspace collection.
+observation on the reader worker. Completion wakes the window. Unrelated appends
+do not reset the view. Widget queries over frozen data and Typst rendering
+still run on the window thread. Opening a large section can be expensive.
+Each view uses its explicitly configured workspace collection.
 Missing roles are omitted, and unavailable views do not hide independent readable
 views. Ordinary collections retain their READ admission; Secrets retains its
 local delivered-envelope possession semantics. No role falls back to a default
@@ -1141,7 +1141,7 @@ observations and actions. It never opens a pile path or creates a Faculty Storag
 peer, key or independent storage owner. The borrowed pile's durable signer is
 the app's signer. Selection and refresh recheck the complete workspace value.
 A transient request generation rejects old completions and resets card navigation
-after Refresh or choosing A → B → A. Automatic presentation updates keep that
+after choosing A → B → A. Automatic presentation updates keep that
 generation and navigation while invalidating workspace presentation caches once
 per relevant update. Native snapshots remain frozen; a missing resident payload
 that arrives through sync triggers a fresh observation without a viewer fetch.
@@ -1158,20 +1158,19 @@ Files observation. Every export gets a fresh owned preview folder. Actions check
 selection and cancellation before filesystem effects and again immediately before
 launching the system viewer. Failed or cancelled exports remove their own partial
 folder; successful previews remain available to the external viewer. Requests are
-never replayed automatically. Config changes refresh the same dropdown choices.
+never replayed automatically. Config changes refresh the workspace table.
 A changed binding clears the old view and invalidates its queued actions. A
 removed or unreadable selected workspace stays selected and unavailable; it
 never silently falls back to another workspace.
 
-Priority answers use the same factored Compass preparation, cycle checks,
-authoring and publication operation through the app's owner. READ/WRITE admission
-and a final cancellation/generation check precede publication; successful writes
-refresh the observation. Skip publishes nothing.
+The viewer is read-only. The Goals board shows existing priorities and notes.
+Agents play the priority game through `goals_priority_pair` and `goals_prioritize`.
+Local previews and index maintenance can still write files or derived data.
 
-Only one viewer is open per app process; its menu row is disabled while open.
+Only one viewer opens per app process. Its menu row is disabled while open.
 Close the window to cancel its worker and release the UI observations. Once the
-worker settles, **Browse Faculties…** is enabled again; the app-owned pile stays
-open. Runtime owns every worker join and joins them before closing NodeStore.
+worker settles, **View data** is enabled again. The app-owned pile stays open.
+Runtime owns every worker join and joins them before closing NodeStore.
 Quit also cancels the viewer. The existing 15-second final process-termination
 fallback does not claim that an unfinished native operation drained cleanly.
 
