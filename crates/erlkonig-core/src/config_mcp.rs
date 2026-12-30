@@ -601,8 +601,13 @@ impl ConfigMcp {
         let result = match name {
             #[cfg(feature = "wake-compare")]
             "config_local_wake_compare" => {
+                let owner_meta = node.backing_file_metadata().ok();
                 drop(guard);
-                wake_compare::inspect(&view, mcp::decode_arguments(arguments)?)?
+                wake_compare::inspect(
+                    &view,
+                    mcp::decode_arguments(arguments)?,
+                    owner_meta.as_ref(),
+                )?
             }
             #[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
             "config_local_turns" => {

@@ -26,6 +26,8 @@ use std::{
     thread,
     time::Duration,
 };
+use triblespace::core::repo::SnapshotSource;
+use triblespace::core::repo::pile::PileSnapshot;
 use triblespace::prelude::Id;
 
 fn default_reasoning_effort() -> String {
@@ -46,7 +48,11 @@ struct Provision {
     kind: String,
     workspace: String,
     model_spec: String,
-    model_pile: PathBuf,
+    /// Optional absolute path to a dedicated standalone read-only model `.pile`
+    /// (retained for rollback). Omit to select Nano directly from the owner's
+    /// indexed workspace snapshot without reopening the pile.
+    #[serde(default)]
+    model_pile: Option<PathBuf>,
     model_collection: String,
     model_root: String,
     system_prompt: String,
@@ -94,9 +100,15 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
     let p: Provision = serde_json::from_slice(bytes).context("read shared Nano provision")?;
     ensure!(p.kind == "nano", "expected local mind kind \"nano\"");
     ensure!(
-        p.model_pile.is_absolute() && !p.system_prompt.trim().is_empty(),
-        "local mind needs an absolute model pile and system prompt"
+        !p.system_prompt.trim().is_empty(),
+        "local mind needs a non-empty system prompt"
     );
+    if let Some(ref pile) = p.model_pile {
+        ensure!(
+            pile.is_absolute(),
+            "local mind model_pile must be an absolute path when set"
+        );
+    }
     crate::config::parse_handle(&p.model_collection)?;
     p.resource_policy.validate()?;
     ensure!(
@@ -126,7 +138,7 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
     let spec = Id::from_hex(&p.model_spec).context("invalid model specification ID")?;
     let root = Id::from_hex(&p.model_root).context("invalid model root")?;
     let options = ModelOptions {
-        path: p.model_pile.clone(),
+        path: p.model_pile.clone().unwrap_or_default(),
         root,
         collection: p.model_collection.clone(),
         reasoning_effort,
@@ -330,7 +342,11 @@ struct Sessions {
 }
 
 impl Sessions {
-    fn acquire_owner(&self, session: &ResidentStop) -> Result<Arc<NanoHost>> {
+    fn acquire_owner(
+        &self,
+        session: &ResidentStop,
+        shared_store: Option<(ModelOptions, PileSnapshot)>,
+    ) -> Result<Arc<NanoHost>> {
         let nano = self.nano.clone();
         self.coordinator.acquire(
             session,
@@ -340,7 +356,7 @@ impl Sessions {
                     .spawn(task)
                     .context("spawn nano-model-owner thread")
             },
-            move |stop, ready| nano.serve(&stop, ready),
+            move |stop, ready| nano.serve(&stop, shared_store, ready),
         )
     }
 }
@@ -349,6 +365,7 @@ impl Nano {
     fn serve(
         &self,
         stop: &ResidentStop,
+        shared_store: Option<(ModelOptions, PileSnapshot)>,
         ready: impl FnOnce(Arc<NanoHost>) -> Result<()>,
     ) -> Result<()> {
         let p = &self.provision;
@@ -368,13 +385,23 @@ impl Nano {
                 host_upload_bytes: p.host_upload_bytes,
             },
         };
-        startup::serve_in_process_with_ownership(
-            self.options.clone(),
-            self.slots(),
-            ownership,
-            stop.flag(),
-            ready,
-        )
+        match shared_store {
+            Some((options, store)) => startup::serve_in_process_with_ownership_from_store(
+                options,
+                store,
+                self.slots(),
+                ownership,
+                stop.flag(),
+                ready,
+            ),
+            None => startup::serve_in_process_with_ownership(
+                self.options.clone(),
+                self.slots(),
+                ownership,
+                stop.flag(),
+                ready,
+            ),
+        }
     }
 }
 
@@ -390,12 +417,47 @@ impl ResidentSessions for Sessions {
             .context("missing admitted workspace")?
             .clone();
         let limit = self.nano.provision.initial_token_price_limit.get();
-        let admitted = startup::prepare_within(
-            self.nano.options.clone(),
-            prepared,
-            native.catalog(),
-            Some(limit),
-        )?;
+        let (admitted, shared_store) = match &self.nano.provision.model_pile {
+            None => {
+                let owner_snapshot = native
+                    .storage()
+                    .with_authored(|a, _| Ok(a.store().store().snapshot()?))
+                    .context("snapshot owner pile for shared Nano selection")?;
+                let mut options = self.nano.options.clone();
+                options.path = native.storage().path().to_path_buf();
+                let admitted = startup::prepare_within_from_store(
+                    options.clone(),
+                    owner_snapshot.clone(),
+                    prepared,
+                    native.catalog(),
+                    Some(limit),
+                )?;
+                (admitted, Some((options, owner_snapshot)))
+            }
+            Some(explicit_pile) => {
+                let owner_path = native.storage().path();
+                if let (Ok(explicit_meta), Ok(owner_meta)) =
+                    (std::fs::metadata(explicit_pile), std::fs::metadata(owner_path))
+                    && crate::node_store::external_import::same_backing_file(
+                        &explicit_meta,
+                        &owner_meta,
+                    )
+                {
+                    anyhow::bail!(
+                        "Nano provision model_pile {} points to the owner's own pile; \
+                         omit model_pile to select Nano from the owner's indexed workspace snapshot",
+                        explicit_pile.display()
+                    );
+                }
+                let admitted = startup::prepare_within(
+                    self.nano.options.clone(),
+                    prepared,
+                    native.catalog(),
+                    Some(limit),
+                )?;
+                (admitted, None)
+            }
+        };
         ensure!(
             admitted.model_spec() == self.nano.spec,
             "prepared release differs from the declared model"
@@ -403,7 +465,7 @@ impl ResidentSessions for Sessions {
         let (prompt, floor) = admitted.initial_token_counts();
         check_initial_token_price(prompt, floor, limit)?;
         eprintln!("Nano initial tokens: prompt={prompt} floor={floor} limit={limit}");
-        let host = self.acquire_owner(&stop)?;
+        let host = self.acquire_owner(&stop, shared_store)?;
         stop.reads().check()?;
         admitted.attach_in_process(&host, move || stop.flag().load(Ordering::Acquire))
     }
@@ -640,5 +702,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn provision_allows_omitting_model_pile_for_shared_owner_selection() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&sample_provision("")).unwrap();
+        // Explicit absolute path remains accepted for rollback.
+        let (with_path, opts_with_path, _) =
+            parse_provision(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            with_path.model_pile.as_deref(),
+            Some(std::path::Path::new("/tmp/model.pile"))
+        );
+        assert_eq!(opts_with_path.path, PathBuf::from("/tmp/model.pile"));
+
+        // Relative model_pile is rejected.
+        value["model_pile"] = serde_json::json!("relative/model.pile");
+        assert!(parse_provision(&serde_json::to_vec(&value).unwrap()).is_err());
+
+        // Omitting model_pile selects shared-owner indexed mode.
+        value.as_object_mut().unwrap().remove("model_pile");
+        let (shared, opts_shared, _) =
+            parse_provision(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(shared.model_pile, None);
+        assert_eq!(opts_shared.path, PathBuf::new());
     }
 }
