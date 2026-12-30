@@ -106,6 +106,7 @@ pub struct Runtime {
     shared_pile: Option<shared_pile::SharedPile>,
     shared_storage: faculties::storage::Storage,
     discord_storage: Option<faculties::storage::Storage>,
+    periodic_storage: Option<faculties::storage::Storage>,
     #[cfg(feature = "wemm")]
     wemm_storage: Option<faculties::storage::Storage>,
     hosted_mcp: Arc<hosted_mcp::HostedMcpAuthority>,
@@ -684,9 +685,23 @@ impl Runtime {
         let services = services.with_placement_drain(placement_drain);
         let periodic_tools_cfg = control.periodic_tools();
         let immune_tier2_cfg = control.immune_tier2();
+        let mut periodic_key = None;
         let startup_cfg_err = periodic_tools_cfg
             .as_ref()
             .and_then(|cfg| cfg.validate().err())
+            .or_else(|| {
+                if periodic_tools_cfg.is_some() {
+                    match binding.storage_key() {
+                        Ok(key) => {
+                            periodic_key = Some(key);
+                            None
+                        }
+                        Err(err) => Some(err),
+                    }
+                } else {
+                    None
+                }
+            })
             .or_else(|| {
                 immune_tier2_cfg.as_ref().and_then(|cfg| {
                     if resolved_tool_gate.is_none() {
@@ -721,6 +736,21 @@ impl Runtime {
             let error = crate::node_store::with_close_error(error, shared_closed);
             return Err(crate::node_store::with_close_error(error, pile_closed));
         }
+        // Dedicated SharedPile-backed Storage handle (matching wemm_storage and
+        // discord_storage) so periodic jobs (code_ingest, code_index, teams_pull)
+        // never hold shared_storage's Mutex<SharedState> across loopback MCP calls.
+        let periodic_storage = periodic_key.map(|key| {
+            let mut storage = faculties::storage::Storage::shared_from_pile(
+                binding.pile.clone(),
+                Some(key),
+                shared_pile.clone(),
+                writer.host(),
+            );
+            if let Some(models_collection) = control.models_collection() {
+                storage = storage.with_host_models_collection(models_collection);
+            }
+            storage
+        });
         let mut app = Self {
             binding,
             status,
@@ -729,6 +759,7 @@ impl Runtime {
             shared_pile: Some(shared_pile),
             shared_storage: shared_storage.clone(),
             discord_storage,
+            periodic_storage: periodic_storage.clone(),
             #[cfg(feature = "wemm")]
             wemm_storage,
             hosted_mcp: hosted_mcp.clone(),
@@ -816,7 +847,6 @@ impl Runtime {
         let periodic_rust_dep_kits = rust_dep_kits.clone();
         let periodic_rustc_analyzer = rustc_analyzer.clone();
         let periodic_tool_gate = tool_gate.clone();
-        let periodic_storage = shared_storage.clone();
         app.workers.push(
             thread::Builder::new()
                 .name("erlkonig-faculties".into())
@@ -907,6 +937,8 @@ impl Runtime {
             let periodic_binding = app.binding.clone();
             let periodic_node = app.node.clone();
             let periodic_activity = app.activity.clone();
+            let periodic_storage = periodic_storage
+                .expect("periodic_storage initialized with periodic_tools_cfg");
             app.workers.push(periodic_tools::spawn(
                 periodic_cfg,
                 periodic_binding,
@@ -1294,6 +1326,11 @@ impl Runtime {
         if let Some(discord_storage) = self.discord_storage.take() {
             if let Err(e) = discord_storage.close() {
                 failures.push(format!("close Discord storage: {e:#}"));
+            }
+        }
+        if let Some(periodic_storage) = self.periodic_storage.take() {
+            if let Err(e) = periodic_storage.close() {
+                failures.push(format!("close periodic-tools storage: {e:#}"));
             }
         }
         #[cfg(feature = "wemm")]
@@ -3351,6 +3388,7 @@ mod tests {
             shared_pile: None,
             shared_storage, hosted_mcp,
             discord_storage: None,
+            periodic_storage: None,
             #[cfg(feature = "wemm")]
             wemm_storage: None,
             binding, status, activity: ActiveWork::default(), node: node.clone(), stop, services,
@@ -4359,6 +4397,211 @@ mod tests {
 
         app.finish().unwrap();
         let _ = accept_thread.join();
+    }
+
+    #[test]
+    fn runtime_periodic_tools_storage_isolates_loopback_mcp_and_shares_single_pile_fd() {
+        use crate::pile_upgrade::StartupControl;
+        use serde_json::{json, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: false,
+                relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let view = node.config().unwrap();
+        let ws_id = node.create_workspace(&view, "private").unwrap();
+        node.close().unwrap();
+
+        let periodic_cfg = PeriodicToolsConfig {
+            jobs: vec![
+                PeriodicToolJob::new("periodic-goals", "private", "goals_list", json!({}), 1)
+                    .with_durations(Duration::from_millis(60), Duration::ZERO),
+            ],
+        };
+        let control = StartupControl::new(false).with_periodic_tools(periodic_cfg);
+        let mut app = Runtime::start_controlled(&layout, &control).unwrap();
+        wait_for(&app, |s| {
+            s.node.services == ServiceState::Running
+                && s.mcp_url.is_some()
+                && s.periodic_tools
+                    .iter()
+                    .any(|j| j.name == "periodic-goals" && j.ok >= 1 && j.errors == 0)
+        });
+        let url = app.status().mcp_url.unwrap();
+
+        // Holding periodic_storage's Mutex<SharedState> (the outer lock spanned by
+        // periodic code_ingest / code_index) must NOT block loopback MCP workspace
+        // writes or reads on shared_storage.
+        let periodic_storage = app
+            .periodic_storage
+            .as_ref()
+            .expect("periodic_tools must use its own SharedPile-backed Storage")
+            .clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            periodic_storage
+                .with_authored(|_author, _rt| {
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let token = std::fs::read_to_string(layout.dir.join("mcp.token"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let init_resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "periodic-isolation-test", "version": "0.1"}
+                }
+            }))
+            .send()
+            .expect("MCP initialize must not block while periodic_storage lock is held");
+        assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .expect("mcp-session-id header")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let _ = init_resp.text().unwrap();
+        let notif_resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .send()
+            .expect("MCP notifications/initialized must not block while periodic_storage lock is held");
+        assert!(
+            notif_resp.status().is_success(),
+            "unexpected notifications/initialized status: {}",
+            notif_resp.status()
+        );
+
+        let ws_hex = format!("{ws_id:X}");
+        let add_resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "goals_add",
+                    "arguments": {
+                        "workspace": ws_hex,
+                        "title": "PERIODIC_ISOLATION_WRITE_OK"
+                    }
+                }
+            }))
+            .send()
+            .expect("MCP goals_add must not block while periodic_storage lock is held");
+        assert_eq!(add_resp.status(), reqwest::StatusCode::OK);
+        let add_body: Value = serde_json::from_str(&add_resp.text().unwrap()).unwrap();
+        assert!(
+            add_body["error"].is_null() && !add_body["result"]["isError"].as_bool().unwrap_or(false),
+            "goals_add returned error while periodic_storage was held: {add_body}"
+        );
+
+        let list_resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Session-Id", &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "goals_list",
+                    "arguments": { "workspace": format!("{ws_id:X}") }
+                }
+            }))
+            .send()
+            .expect("MCP goals_list must not block while periodic_storage lock is held");
+        assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
+        let list_body: Value = serde_json::from_str(&list_resp.text().unwrap()).unwrap();
+        assert!(
+            list_body["error"].is_null()
+                && !list_body["result"]["isError"].as_bool().unwrap_or(false),
+            "goals_list returned error while periodic_storage was held: {list_body}"
+        );
+        let list_text: String = list_body["result"]["content"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        assert!(
+            list_text.contains("PERIODIC_ISOLATION_WRITE_OK"),
+            "goals_list did not return newly added goal while periodic_storage was held: {list_body}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let canonical_pile = std::fs::canonicalize(&layout.default_pile()).unwrap();
+            let open_fds: Vec<String> = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| {
+                    let target = std::fs::read_link(entry.path()).ok()?;
+                    let resolved = std::fs::canonicalize(&target).unwrap_or(target);
+                    (resolved == canonical_pile)
+                        .then(|| entry.file_name().to_string_lossy().into_owned())
+                })
+                .collect();
+            assert_eq!(
+                open_fds.len(),
+                1,
+                "expected exactly 1 open FD to {} across NodeStore, shared_storage, and periodic_storage; got {open_fds:?}",
+                canonical_pile.display()
+            );
+        }
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        app.finish().unwrap();
     }
 
     #[cfg(unix)]
