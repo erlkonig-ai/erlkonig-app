@@ -7787,3 +7787,637 @@ fn external_collection_import_carries_exact_blob_closure_and_closure_inspect_det
     }
     Ok(())
 }
+
+#[test]
+fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_hosted_calls()
+-> Result<()> {
+    use crate::{
+        active_work::ActiveWork,
+        runtime::hosted_mcp::{HostedDispatch, HostedMcpAuthority},
+        status::Status,
+        workspace_dispatch::WorkspaceDispatch,
+    };
+    use faculties::{mcp::http, storage::Storage};
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+    use ed25519_dalek::SigningKey;
+    use triblespace::core::blob::encodings::UnknownBlob;
+    use triblespace::core::blob::{Blob, Bytes};
+    use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
+    use triblespace::core::id::genid;
+    use triblespace::core::metadata;
+    use triblespace::core::repo::{BlobStorePut, StorageFlush};
+
+    // 1. Build standalone read-only external pile with 2-hop transitive closure.
+    let ext_dir = tempfile::tempdir()?;
+    let ext_pile_path = ext_dir.path().join("model.pile");
+    std::fs::File::create(&ext_pile_path)?;
+    let ext_signer = SigningKey::from_bytes(&[0x61; 32]);
+    let src_col_handle = {
+        let mut pile = Pile::open(&ext_pile_path)?;
+        let col = pile.collection(
+            "ext-offload-model",
+            CollectionPolicy::new(
+                AdmissionPolicy::Open,
+                AdmissionPolicy::direct(ext_signer.verifying_key()),
+            ),
+        )?;
+        let weight = pile.put::<UnknownBlob, _>(Blob::<UnknownBlob>::new(Bytes::from_source(
+            b"offload-test-weight-payload-0123456789abcdef".to_vec(),
+        )))?;
+        let nested_id = genid();
+        let weight_as_archive: Inline<inlineencodings::Handle<blobencodings::SimpleArchive>> =
+            *weight.as_transmute();
+        let nested = pile.put::<blobencodings::SimpleArchive, _>(entity! {
+            &nested_id @
+            metadata::name: "offload-nested-manifest",
+            attrs::workspace_source_routes: weight_as_archive,
+        })?;
+        let root_id = genid();
+        pile.commit(
+            col,
+            &ext_signer,
+            entity! {
+                &root_id @
+                metadata::name: "offload-model-root",
+                attrs::workspace_source_routes: nested,
+            },
+        )?;
+        pile.flush()?;
+        pile.close()?;
+        col.handle()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ext_pile_path, std::fs::Permissions::from_mode(0o444))?;
+    }
+    let src_str = format!("blake3:{}", hex::encode(src_col_handle.raw));
+    let ext_path_str = ext_pile_path.to_str().unwrap().to_owned();
+
+    // 2. Start real HTTP MCP server with ConfigMcp + WorkspaceDispatch + HostedDispatch + ActiveWork.
+    let dir = tempfile::tempdir()?;
+    let bootstrap = Bootstrap::new(dir.path());
+    let _legacy = init::prepare(&bootstrap).map_err(|e| anyhow::anyhow!(e))?;
+    crate::node_keys::switched_fixture(&bootstrap.key);
+    let writer = crate::node_keys::NodeWriter::load(&bootstrap.key)?;
+    let writer_host = writer.host();
+    let binding = NodeBinding {
+        pile: bootstrap.pile.clone(),
+        key: bootstrap.key.clone(),
+        signer: writer.place().to_bytes(),
+    };
+    let mut store = NodeStore::open(&bootstrap.pile, writer)?;
+    let view = store.config()?;
+    let ws_id = store.create_direct_workspace_with_quorum(&view, "offload-dest", None, None)?;
+    let view = store.config()?;
+    let ws = view.runtime_workspace(ws_id)?.expect("workspace exists");
+    let dest_handle = view
+        .saved_workspace(ws_id)?
+        .and_then(|(_, dest)| dest)
+        .expect("direct destination");
+    let dest_str = format!("blake3:{}", hex::encode(dest_handle.raw));
+    let shared_pile = store.pile.clone();
+    let node = Arc::new(Mutex::new(Some(store)));
+    let storage = Storage::shared_from_pile(
+        binding.pile.clone(),
+        Some(binding.storage_key()?),
+        shared_pile,
+        writer_host,
+    );
+    let authority = Arc::new(HostedMcpAuthority::new(dir.path().join("hosted-mcp")));
+    let cred_path = authority.provision("cc-hosted-probe", *genid(), *genid(), ws)?;
+    let hosted_token = std::fs::read_to_string(&cred_path)?;
+    let node_token =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned();
+
+    let (parked_tx, parked_rx) = mpsc::channel::<()>();
+    let release_slot: Arc<Mutex<Option<mpsc::Receiver<()>>>> = Arc::new(Mutex::new(None));
+    let release_for_hook = Arc::clone(&release_slot);
+    let hook: OffloadScanHook = Arc::new(move |cancelled: &AtomicBool| {
+        let maybe_rx = release_for_hook.lock().unwrap().take();
+        if let Some(rx) = maybe_rx {
+            let _ = parked_tx.send(());
+            while !cancelled.load(Ordering::Acquire) {
+                match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+    });
+
+    let mut http_cfg = http::Config::new(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        http::BearerToken::new(&node_token)?,
+    )
+    .with_scoped_auth(authority.clone());
+    http_cfg.session_idle_timeout = Duration::from_millis(120);
+    let endpoint = http::Endpoint::bind(http_cfg)?;
+    let url = format!("http://{}/", endpoint.local_addr()?);
+    let (stop, mut stopping) = tokio::sync::watch::channel(false);
+    let (services, _) = ServiceControl::new(Arc::new(Mutex::new(Status::default())), stop.clone());
+    let activity = ActiveWork::default();
+
+    let node_cfg = node.clone();
+    let node_disp = node.clone();
+    let node_host = node.clone();
+    let binding_w = binding.clone();
+    let storage_w = storage.clone();
+    let auth_w = authority.clone();
+    let url_w = url.clone();
+    let activity_w = activity.clone();
+    let worker = thread::spawn(move || -> Result<()> {
+        let config_mcp = ConfigMcp::new(binding_w.clone(), node_cfg, url_w, 0, services)
+            .with_offload_scan_hook(hook);
+        let dispatch = WorkspaceDispatch::with_shared_storage(
+            binding_w.clone(),
+            storage_w.clone(),
+            move || node_disp.lock().unwrap().as_mut().unwrap().config(),
+        )?;
+        let hosted = HostedDispatch::new(binding_w, storage_w, auth_w, move || {
+            node_host.lock().unwrap().as_mut().unwrap().config()
+        });
+        let dispatch_f = activity_w.faculty(&dispatch);
+        let config_f = activity_w.faculty(&config_mcp);
+        let hosted_f = activity_w.scoped_faculty(&hosted);
+        dispatch.finish(endpoint.serve_until_scoped(
+            &[&dispatch_f, &config_f],
+            &hosted_f,
+            async move {
+                let _ = stopping.changed().await;
+            },
+        ))
+    });
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let init_session = |token: &str| -> String {
+        let resp = client
+            .post(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "offload-test", "version": "1" }
+                }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let sid = resp.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+        let ack = client
+            .post(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sid)
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .send()
+            .unwrap();
+        assert_eq!(ack.status().as_u16(), 202);
+        sid
+    };
+    let call_tool = |token: &str, sid: &str, id: u64, name: &str, args: Value| -> Value {
+        let resp = client
+            .post(&url)
+            .bearer_auth(token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", sid)
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().unwrap();
+        assert!(
+            body.get("error").is_none(),
+            "{name} returned JSON-RPC error: {body}"
+        );
+        assert_ne!(
+            body["result"]["isError"],
+            json!(true),
+            "{name} returned tool error: {body}"
+        );
+        body
+    };
+    let parse_text_json = |body: &Value| -> Value {
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    };
+
+    let scan_sess = init_session(&node_token);
+    let probe_sess = init_session(&node_token);
+    let hosted_sess = init_session(&hosted_token);
+
+    let obs = parse_text_json(&call_tool(
+        &node_token,
+        &probe_sess,
+        2,
+        "config_inspect",
+        json!({}),
+    ))["observation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Helper: assert BOTH node config_inspect AND hosted scoped tool return while scan is parked.
+    let assert_concurrent_calls_unblocked = |base_id: u64| {
+        assert_eq!(activity.count(), 1, "parked scan must register active work");
+        let fresh_probe = init_session(&node_token);
+        let inspected = parse_text_json(&call_tool(
+            &node_token,
+            &fresh_probe,
+            base_id,
+            "config_inspect",
+            json!({}),
+        ));
+        assert!(inspected["observation"].is_string());
+        let hosted_res = call_tool(&hosted_token, &hosted_sess, base_id + 1, "goals_list", json!({}));
+        assert!(hosted_res["result"]["content"].is_array());
+    };
+
+    // Phase A: parked apply=false dry-run (also sleeps past 120ms session_idle_timeout).
+    let (rel_tx, rel_rx) = mpsc::channel();
+    *release_slot.lock().unwrap() = Some(rel_rx);
+    let url_a = url.clone();
+    let token_a = node_token.clone();
+    let sess_a = scan_sess.clone();
+    let args_a = json!({
+        "observation": obs,
+        "source_pile": ext_path_str,
+        "source_collection": src_str,
+        "destination": dest_str,
+        "apply": false,
+    });
+    let bg_a = thread::spawn(move || -> Value {
+        let c = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let resp = c
+            .post(&url_a)
+            .bearer_auth(&token_a)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sess_a)
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "config_import_external_collection", "arguments": args_a }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.json().unwrap()
+    });
+    parked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("apply=false scan parked");
+    thread::sleep(Duration::from_millis(180));
+    assert_concurrent_calls_unblocked(20);
+    rel_tx.send(()).unwrap();
+    let dry = parse_text_json(&bg_a.join().unwrap());
+    assert_eq!(dry["applied"], false);
+    assert_eq!(dry["admitted_pairs"], 1);
+    assert_eq!(dry["copied_blob_count"], 0);
+    assert!(dry["closure_blob_count"].as_u64().unwrap() >= 4);
+    assert_eq!(activity.count(), 0);
+
+    // Phase B: parked apply=true external import.
+    let (rel_tx, rel_rx) = mpsc::channel();
+    *release_slot.lock().unwrap() = Some(rel_rx);
+    let url_b = url.clone();
+    let token_b = node_token.clone();
+    let sess_b = scan_sess.clone();
+    let args_b = json!({
+        "observation": obs,
+        "source_pile": ext_path_str,
+        "source_collection": src_str,
+        "destination": dest_str,
+        "apply": true,
+    });
+    let bg_b = thread::spawn(move || -> Value {
+        let c = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let resp = c
+            .post(&url_b)
+            .bearer_auth(&token_b)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sess_b)
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": { "name": "config_import_external_collection", "arguments": args_b }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.json().unwrap()
+    });
+    parked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("apply=true scan parked");
+    assert_concurrent_calls_unblocked(40);
+    rel_tx.send(()).unwrap();
+    let applied = parse_text_json(&bg_b.join().unwrap());
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["admitted_pairs"], 1);
+    assert_eq!(applied["missing_after"], 0);
+    assert_eq!(applied["missing_blobs_after"], 0);
+    assert_eq!(applied["attached_views_settled"], true);
+    assert_eq!(applied["closure_blobs_digest"], dry["closure_blobs_digest"]);
+    assert_eq!(activity.count(), 0);
+
+    // Phase C: parked config_inspect_collection_closure.
+    let (rel_tx, rel_rx) = mpsc::channel();
+    *release_slot.lock().unwrap() = Some(rel_rx);
+    let url_c = url.clone();
+    let token_c = node_token.clone();
+    let sess_c = scan_sess.clone();
+    let args_c = json!({
+        "collection": dest_str,
+        "commit_pairs": applied["commit_pairs"],
+    });
+    let bg_c = thread::spawn(move || -> Value {
+        let c = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let resp = c
+            .post(&url_c)
+            .bearer_auth(&token_c)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sess_c)
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": { "name": "config_inspect_collection_closure", "arguments": args_c }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.json().unwrap()
+    });
+    parked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("closure inspection parked");
+    assert_concurrent_calls_unblocked(60);
+    rel_tx.send(()).unwrap();
+    let inspected = parse_text_json(&bg_c.join().unwrap());
+    assert_eq!(inspected["requested_pairs"], 1);
+    assert_eq!(inspected["admitted_pairs"], 1);
+    assert_eq!(inspected["closure_blobs_digest"], applied["closure_blobs_digest"]);
+    assert_eq!(inspected["indexed_requested_commits"], 1);
+    assert_eq!(activity.count(), 0);
+
+    // Clean shutdown and exclusive pile close.
+    authority.revoke_all();
+    let _ = stop.send(true);
+    worker.join().unwrap()?;
+    storage.close()?;
+    if let Some(node) = node.lock().unwrap().take() {
+        node.close()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&ext_pile_path, std::fs::Permissions::from_mode(0o644));
+    }
+    Ok(())
+}
+
+#[test]
+fn external_import_offload_shutdown_drains_shared_pile_and_writes_zero_commits() -> Result<()> {
+    use crate::{
+        active_work::ActiveWork,
+        status::Status,
+    };
+    use faculties::mcp::http;
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+    use ed25519_dalek::SigningKey;
+    use triblespace::core::collection::{AdmissionPolicy, CollectionPolicy};
+    use triblespace::core::id::genid;
+    use triblespace::core::metadata;
+    use triblespace::core::repo::StorageFlush;
+
+    let ext_dir = tempfile::tempdir()?;
+    let ext_pile_path = ext_dir.path().join("model.pile");
+    std::fs::File::create(&ext_pile_path)?;
+    let ext_signer = SigningKey::from_bytes(&[0x71; 32]);
+    let src_col_handle = {
+        let mut pile = Pile::open(&ext_pile_path)?;
+        let col = pile.collection(
+            "ext-cancel-model",
+            CollectionPolicy::new(
+                AdmissionPolicy::Open,
+                AdmissionPolicy::direct(ext_signer.verifying_key()),
+            ),
+        )?;
+        let root_id = genid();
+        pile.commit(
+            col,
+            &ext_signer,
+            entity! { &root_id @ metadata::name: "cancel-model-root" },
+        )?;
+        pile.flush()?;
+        pile.close()?;
+        col.handle()
+    };
+
+    let dir = tempfile::tempdir()?;
+    let bootstrap = Bootstrap::new(dir.path());
+    let _legacy = init::prepare(&bootstrap).map_err(|e| anyhow::anyhow!(e))?;
+    crate::node_keys::switched_fixture(&bootstrap.key);
+    let writer = crate::node_keys::NodeWriter::load(&bootstrap.key)?;
+    let binding = NodeBinding {
+        pile: bootstrap.pile.clone(),
+        key: bootstrap.key.clone(),
+        signer: writer.place().to_bytes(),
+    };
+    let mut store = NodeStore::open(&bootstrap.pile, writer)?;
+    let view = store.config()?;
+    let ws_id = store.create_direct_workspace_with_quorum(&view, "cancel-dest", None, None)?;
+    let view = store.config()?;
+    let dest_handle = view
+        .saved_workspace(ws_id)?
+        .and_then(|(_, dest)| dest)
+        .expect("direct destination");
+    let dest_str = format!("blake3:{}", hex::encode(dest_handle.raw));
+    let src_str = format!("blake3:{}", hex::encode(src_col_handle.raw));
+    let ext_path_str = ext_pile_path.to_str().unwrap().to_owned();
+    let node = Arc::new(Mutex::new(Some(store)));
+
+    let (parked_tx, parked_rx) = mpsc::sync_channel(1);
+    let cancelled_seen = Arc::new(AtomicBool::new(false));
+    let cancelled_for_hook = Arc::clone(&cancelled_seen);
+    let hook: OffloadScanHook = Arc::new(move |cancelled: &AtomicBool| {
+        let _ = parked_tx.send(());
+        while !cancelled.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Hold SharedPile briefly after cancellation so ConfigMcp::drop must wait.
+        thread::sleep(Duration::from_millis(50));
+        cancelled_for_hook.store(true, Ordering::Release);
+    });
+
+    let token = "1122334455667788112233445566778811223344556677881122334455667788";
+    let endpoint = http::Endpoint::bind(http::Config::new(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        http::BearerToken::new(token)?,
+    ))?;
+    let url = format!("http://{}/", endpoint.local_addr()?);
+    let (stop, mut stopping) = tokio::sync::watch::channel(false);
+    let (services, _) = ServiceControl::new(Arc::new(Mutex::new(Status::default())), stop.clone());
+    let activity = ActiveWork::default();
+
+    let node_cfg = node.clone();
+    let binding_w = binding.clone();
+    let url_w = url.clone();
+    let activity_w = activity.clone();
+    let worker = thread::spawn(move || -> Result<()> {
+        let config_mcp = ConfigMcp::new(binding_w, node_cfg, url_w, 0, services)
+            .with_offload_scan_hook(hook);
+        let config_f = activity_w.faculty(&config_mcp);
+        endpoint.serve_until(&[&config_f], async move {
+            let _ = stopping.changed().await;
+        })
+    });
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let init_resp = client
+        .post(&url)
+        .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "cancel-test", "version": "1" }
+            }
+        }))
+        .send()?;
+    let sid = init_resp.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+    client
+        .post(&url)
+        .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &sid)
+        .header("mcp-protocol-version", "2025-06-18")
+        .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .send()?;
+
+    let inspect_resp: Value = client
+        .post(&url)
+        .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &sid)
+        .header("mcp-protocol-version", "2025-06-18")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "config_inspect", "arguments": {} }
+        }))
+        .send()?
+        .json()?;
+    let obs = serde_json::from_str::<Value>(
+        inspect_resp["result"]["content"][0]["text"].as_str().unwrap(),
+    )?["observation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let url_bg = url.clone();
+    let sid_bg = sid.clone();
+    let bg = thread::spawn(move || {
+        let c = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        c.post(&url_bg)
+            .bearer_auth(token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &sid_bg)
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "config_import_external_collection",
+                    "arguments": {
+                        "observation": obs,
+                        "source_pile": ext_path_str,
+                        "source_collection": src_str,
+                        "destination": dest_str,
+                        "apply": true,
+                    }
+                }
+            }))
+            .send()
+    });
+
+    parked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("import parked");
+    assert_eq!(activity.count(), 1);
+    stop.send_replace(true);
+    // Worker must wait for ConfigMcp::drop to drain the offload thread before exiting.
+    worker.join().unwrap()?;
+    assert!(cancelled_seen.load(Ordering::Acquire));
+    assert_eq!(activity.count(), 0);
+    let _ = bg.join().unwrap();
+
+    // Closing NodeStore exercises SharedPile::close_for_process_exit: must succeed with no StillShared.
+    let node_store = node.lock().unwrap().take().expect("node store present");
+    node_store.close()?;
+
+    // Reopen pile read-only and verify zero commits landed in destination.
+    let writer2 = crate::node_keys::NodeWriter::load(&bootstrap.key)?;
+    let mut reopened = NodeStore::open(&bootstrap.pile, writer2)?;
+    let snap = reopened.pile.snapshot()?;
+    assert!(snap.keyed_commits(dest_handle)?.is_empty());
+    reopened.close()?;
+    Ok(())
+}

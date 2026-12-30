@@ -3,6 +3,9 @@
 //! the resident owner, not a second settings store or a client selection.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
 use faculties::mcp::{self, Bytes, Faculty, Tool};
@@ -169,6 +172,46 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
+#[derive(Default)]
+struct OffloadTracker {
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl OffloadTracker {
+    fn enter(self: &Arc<Self>) -> OffloadGuard {
+        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        *active += 1;
+        OffloadGuard(Arc::clone(self))
+    }
+
+    fn wait_idle(&self) {
+        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        while *active > 0 {
+            active = self.idle.wait(active).unwrap_or_else(|error| error.into_inner());
+        }
+    }
+}
+
+struct OffloadGuard(Arc<OffloadTracker>);
+
+impl Drop for OffloadGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *active -= 1;
+        if *active == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+type OffloadScanHook = Arc<dyn Fn(&AtomicBool) + Send + Sync>;
+
 pub(crate) struct ConfigMcp {
     binding: NodeBinding,
     node: SharedNode,
@@ -176,6 +219,18 @@ pub(crate) struct ConfigMcp {
     startup_port: u16,
     services: ServiceControl,
     tool_list_changes: Option<faculties::mcp::notifications::ToolListChanges>,
+    offloads: Arc<OffloadTracker>,
+    #[cfg(test)]
+    on_offload_scan_enter: Option<OffloadScanHook>,
+}
+
+impl Drop for ConfigMcp {
+    fn drop(&mut self) {
+        // Ensure every cancelled or finishing off-worker import/closure scan
+        // drops its `SharedPile` clone and `PileSnapshot` before `Runtime::finish`
+        // closes the owner pile.
+        self.offloads.wait_idle();
+    }
 }
 
 impl ConfigMcp {
@@ -193,6 +248,9 @@ impl ConfigMcp {
             startup_port,
             services,
             tool_list_changes: None,
+            offloads: Arc::new(OffloadTracker::default()),
+            #[cfg(test)]
+            on_offload_scan_enter: None,
         }
     }
 
@@ -201,6 +259,12 @@ impl ConfigMcp {
         changes: faculties::mcp::notifications::ToolListChanges,
     ) -> Self {
         self.tool_list_changes = Some(changes);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_offload_scan_hook(mut self, hook: OffloadScanHook) -> Self {
+        self.on_offload_scan_enter = Some(hook);
         self
     }
 }
@@ -572,26 +636,274 @@ fn settings_json(value: &NodeSettings) -> Value {
         "mesh_seeds":value.mesh_seeds.iter().cloned().collect::<Vec<_>>()})
 }
 
+fn sanitize_config_error(error: anyhow::Error) -> anyhow::Error {
+    // Native error chains may contain Config payload or text handles.
+    // A handle is a bearer READ capability, not harmless diagnostics.
+    // Preserve protocol argument classification, but not store causes.
+    if error.is::<mcp::InvalidArguments>() {
+        error
+    } else {
+        anyhow::anyhow!(error.to_string())
+    }
+}
+
+fn format_external_import_report(
+    report: crate::node_store::external_import::ExternalImportReport,
+) -> Value {
+    let handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+    let ready = report.blockers.is_empty();
+    json!({
+        "applied": report.applied,
+        "ready_to_apply": ready,
+        "config_unchanged": true,
+        "blockers": report.blockers,
+        "source_collection": handle(report.source_collection),
+        "destination": handle(report.destination),
+        "admitted_pairs": report.admitted_pairs,
+        "carried_net_new": report.carried_net_new,
+        "already_in_target": report.already_in_target,
+        "unadmitted_skipped": report.unadmitted_skipped,
+        "source_invalid_signatures": report.source_invalid_signatures,
+        "source_unavailable": report.source_unavailable,
+        "source_undecided": report.source_undecided,
+        "unresident_source_archives": report.unresident_source_archives,
+        "invalid_source_archives": report.invalid_source_archives,
+        "unreadable_source_blobs": report.unreadable_source_blobs,
+        "target_unavailable": report.target_unavailable,
+        "target_undecided": report.target_undecided,
+        "target_signer_undecided": report.target_signer_undecided,
+        "target_unresident_archives": report.target_unresident_archives,
+        "closure_blob_count": report.closure_blob_count,
+        "closure_blob_bytes": report.closure_blob_bytes,
+        "already_resident_blobs": report.already_resident_blobs,
+        "missing_in_destination_blobs": report.missing_in_destination_blobs,
+        "missing_in_destination_bytes": report.missing_in_destination_bytes,
+        "copied_blob_count": report.copied_blob_count,
+        "copied_blob_bytes": report.copied_blob_bytes,
+        "commit_pairs_digest": report.commit_pairs_digest,
+        "closure_blobs_digest": report.closure_blobs_digest,
+        "commit_pairs": report
+            .commit_pairs
+            .into_iter()
+            .map(|(data, metadata)| json!({
+                "data": handle(data.into()),
+                "metadata": handle(metadata),
+            }))
+            .collect::<Vec<_>>(),
+        "commit_pairs_truncated": report.commit_pairs_truncated,
+        "missing_after": report.missing_after,
+        "outstanding_after": report.outstanding_after,
+        "missing_blobs_after": report.missing_blobs_after,
+        "attached_views_settled": report.attached_views_settled,
+    })
+}
+
+fn format_closure_inspection_report(
+    report: crate::node_store::external_import::CollectionClosureInspection,
+) -> Value {
+    let handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+    json!({
+        "collection": handle(report.collection),
+        "requested_pairs": report.requested_pairs,
+        "admitted_pairs": report.admitted_pairs,
+        "missing_commit_pairs": report
+            .missing_commit_pairs
+            .into_iter()
+            .map(|(data, metadata)| json!({
+                "data": handle(data.into()),
+                "metadata": handle(metadata),
+            }))
+            .collect::<Vec<_>>(),
+        "collection_unavailable": report.collection_unavailable,
+        "collection_undecided": report.collection_undecided,
+        "unresident_archives": report.unresident_archives,
+        "invalid_archives": report.invalid_archives,
+        "unreadable_blobs": report.unreadable_blobs,
+        "closure_blob_count": report.closure_blob_count,
+        "closure_blob_bytes": report.closure_blob_bytes,
+        "commit_pairs_digest": report.commit_pairs_digest,
+        "closure_blobs_digest": report.closure_blobs_digest,
+        "rank9_available": report.rank9_available,
+        "indexed_requested_commits": report.indexed_requested_commits,
+        "uncovered_requested_commits": report.uncovered_requested_commits,
+        "held_set_ready": report.held_set_ready,
+        "held_set_missing_closure_blobs": report.held_set_missing_closure_blobs,
+        "local_snapshot_only": true,
+    })
+}
+
 impl Faculty for ConfigMcp {
     fn tools(&self) -> &[Tool] {
         TOOLS
     }
 
+    fn prepare_pending(&self, name: &str, arguments: Bytes) -> Result<Option<mcp::PendingWork<'_>>> {
+        self.prepare_offload(name, arguments)
+            .map_err(sanitize_config_error)
+    }
+
     fn call(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
-        self.execute(name, arguments, out).map_err(|error| {
-            // Native error chains may contain Config payload or text handles.
-            // A handle is a bearer READ capability, not harmless diagnostics.
-            // Preserve protocol argument classification, but not store causes.
-            if error.is::<mcp::InvalidArguments>() {
-                error
-            } else {
-                anyhow::anyhow!(error.to_string())
-            }
-        })
+        self.execute(name, arguments, out)
+            .map_err(sanitize_config_error)
     }
 }
 
 impl ConfigMcp {
+    fn prepare_offload(&self, name: &str, arguments: Bytes) -> Result<Option<mcp::PendingWork<'_>>> {
+        match name {
+            "config_import_external_collection" => {
+                let args: ImportExternalCollection = mcp::decode_arguments(arguments)?;
+                let (view, dest_snap, mut shared_pile, owner_meta, signer) = {
+                    let mut guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
+                    let node = guard.as_mut().context("node store is closed")?;
+                    let view = node.config().context(
+                        "node configuration is unavailable; native data recovery is required",
+                    )?;
+                    current(&view, &args.observation)?;
+                    let dest_snap = node.pile.snapshot()?;
+                    let shared_pile = node.pile.clone();
+                    let owner_meta = node.backing_file_metadata()?;
+                    let signer = node.writer.id();
+                    (view, dest_snap, shared_pile, owner_meta, signer)
+                };
+                let source_collection = parse_handle(&args.source_collection)?;
+                let destination = parse_handle(&args.destination)?;
+                let source_pile = std::path::PathBuf::from(args.source_pile);
+                let apply = args.apply;
+                let offload_guard = self.offloads.enter();
+                #[cfg(test)]
+                let scan_hook = self.on_offload_scan_enter.clone();
+                let slot: Arc<
+                    Mutex<
+                        Option<(
+                            crate::node_store::external_import::PreparedExternalImport,
+                            (usize, u64),
+                        )>,
+                    >,
+                > = Arc::new(Mutex::new(None));
+                let slot_for_wait = Arc::clone(&slot);
+                Ok(Some(mcp::PendingWork {
+                    wait: Box::new(move |cancelled| {
+                        let _guard = offload_guard;
+                        #[cfg(test)]
+                        if let Some(hook) = scan_hook {
+                            hook(cancelled);
+                        }
+                        let run = (|| -> Result<()> {
+                            let prepared =
+                                crate::node_store::external_import::prepare_external_import_cancellable(
+                                    &dest_snap,
+                                    &owner_meta,
+                                    &signer,
+                                    &source_pile,
+                                    source_collection,
+                                    destination,
+                                    cancelled,
+                                )?;
+                            let staged = if apply {
+                                crate::node_store::external_import::stage_missing_closure_blobs_cancellable(
+                                    &mut shared_pile,
+                                    &prepared,
+                                    cancelled,
+                                )?
+                            } else {
+                                (0, 0)
+                            };
+                            *slot_for_wait
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) =
+                                Some((prepared, staged));
+                            Ok(())
+                        })();
+                        run.map_err(sanitize_config_error)
+                    }),
+                    finish: Box::new(move |out| {
+                        let run = (|| -> Result<()> {
+                            let (prepared, staged) = slot
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .take()
+                                .context("external import offloaded work produced no result")?;
+                            let report = if apply {
+                                let mut guard =
+                                    self.node.lock().unwrap_or_else(|error| error.into_inner());
+                                let node = guard.as_mut().context("node store is closed")?;
+                                node.apply_external_import(&view, prepared, staged)?
+                            } else {
+                                prepared.into_dry_run_report()
+                            };
+                            out.text(serde_json::to_string(&format_external_import_report(report))?)
+                        })();
+                        run.map_err(sanitize_config_error)
+                    }),
+                }))
+            }
+            "config_inspect_collection_closure" => {
+                let args: InspectCollectionClosure = mcp::decode_arguments(arguments)?;
+                let collection = parse_handle(&args.collection)?;
+                let mut pairs = BTreeSet::new();
+                for pair in &args.commit_pairs {
+                    pairs.insert((parse_handle(&pair.data)?.into(), parse_handle(&pair.metadata)?));
+                }
+                let (snapshot, signer) = {
+                    let mut guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
+                    let node = guard.as_mut().context("node store is closed")?;
+                    let _view = node.config().context(
+                        "node configuration is unavailable; native data recovery is required",
+                    )?;
+                    let snapshot = node.pile.snapshot()?;
+                    let signer = node.writer.id();
+                    (snapshot, signer)
+                };
+                let offload_guard = self.offloads.enter();
+                #[cfg(test)]
+                let scan_hook = self.on_offload_scan_enter.clone();
+                let slot: Arc<
+                    Mutex<Option<crate::node_store::external_import::CollectionClosureInspection>>,
+                > = Arc::new(Mutex::new(None));
+                let slot_for_wait = Arc::clone(&slot);
+                Ok(Some(mcp::PendingWork {
+                    wait: Box::new(move |cancelled| {
+                        let _guard = offload_guard;
+                        #[cfg(test)]
+                        if let Some(hook) = scan_hook {
+                            hook(cancelled);
+                        }
+                        let run = (|| -> Result<()> {
+                            let report =
+                                crate::node_store::external_import::inspect_collection_closure_cancellable(
+                                    &snapshot,
+                                    signer,
+                                    collection,
+                                    &pairs,
+                                    cancelled,
+                                )?;
+                            *slot_for_wait
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) = Some(report);
+                            Ok(())
+                        })();
+                        run.map_err(sanitize_config_error)
+                    }),
+                    finish: Box::new(move |out| {
+                        let run = (|| -> Result<()> {
+                            let report = slot
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .take()
+                                .context("closure inspection offloaded work produced no result")?;
+                            out.text(serde_json::to_string(&format_closure_inspection_report(
+                                report,
+                            ))?)
+                        })();
+                        run.map_err(sanitize_config_error)
+                    }),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn execute(&self, name: &str, arguments: Bytes, out: &mut Out<'_>) -> Result<()> {
         let mut guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
         let node = guard.as_mut().context("node store is closed")?;
@@ -1169,52 +1481,7 @@ impl ConfigMcp {
                 } else {
                     prepared.into_dry_run_report()
                 };
-                let handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
-                let ready = report.blockers.is_empty();
-                json!({
-                    "applied": report.applied,
-                    "ready_to_apply": ready,
-                    "config_unchanged": true,
-                    "blockers": report.blockers,
-                    "source_collection": handle(report.source_collection),
-                    "destination": handle(report.destination),
-                    "admitted_pairs": report.admitted_pairs,
-                    "carried_net_new": report.carried_net_new,
-                    "already_in_target": report.already_in_target,
-                    "unadmitted_skipped": report.unadmitted_skipped,
-                    "source_invalid_signatures": report.source_invalid_signatures,
-                    "source_unavailable": report.source_unavailable,
-                    "source_undecided": report.source_undecided,
-                    "unresident_source_archives": report.unresident_source_archives,
-                    "invalid_source_archives": report.invalid_source_archives,
-                    "unreadable_source_blobs": report.unreadable_source_blobs,
-                    "target_unavailable": report.target_unavailable,
-                    "target_undecided": report.target_undecided,
-                    "target_signer_undecided": report.target_signer_undecided,
-                    "target_unresident_archives": report.target_unresident_archives,
-                    "closure_blob_count": report.closure_blob_count,
-                    "closure_blob_bytes": report.closure_blob_bytes,
-                    "already_resident_blobs": report.already_resident_blobs,
-                    "missing_in_destination_blobs": report.missing_in_destination_blobs,
-                    "missing_in_destination_bytes": report.missing_in_destination_bytes,
-                    "copied_blob_count": report.copied_blob_count,
-                    "copied_blob_bytes": report.copied_blob_bytes,
-                    "commit_pairs_digest": report.commit_pairs_digest,
-                    "closure_blobs_digest": report.closure_blobs_digest,
-                    "commit_pairs": report
-                        .commit_pairs
-                        .into_iter()
-                        .map(|(data, metadata)| json!({
-                            "data": handle(data.into()),
-                            "metadata": handle(metadata),
-                        }))
-                        .collect::<Vec<_>>(),
-                    "commit_pairs_truncated": report.commit_pairs_truncated,
-                    "missing_after": report.missing_after,
-                    "outstanding_after": report.outstanding_after,
-                    "missing_blobs_after": report.missing_blobs_after,
-                    "attached_views_settled": report.attached_views_settled,
-                })
+                format_external_import_report(report)
             }
             "config_inspect_collection_closure" => {
                 let args: InspectCollectionClosure = mcp::decode_arguments(arguments)?;
@@ -1229,35 +1496,7 @@ impl ConfigMcp {
                 let report = crate::node_store::external_import::inspect_collection_closure(
                     &snapshot, signer, collection, &pairs,
                 )?;
-                let handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
-                json!({
-                    "collection": handle(report.collection),
-                    "requested_pairs": report.requested_pairs,
-                    "admitted_pairs": report.admitted_pairs,
-                    "missing_commit_pairs": report
-                        .missing_commit_pairs
-                        .into_iter()
-                        .map(|(data, metadata)| json!({
-                            "data": handle(data.into()),
-                            "metadata": handle(metadata),
-                        }))
-                        .collect::<Vec<_>>(),
-                    "collection_unavailable": report.collection_unavailable,
-                    "collection_undecided": report.collection_undecided,
-                    "unresident_archives": report.unresident_archives,
-                    "invalid_archives": report.invalid_archives,
-                    "unreadable_blobs": report.unreadable_blobs,
-                    "closure_blob_count": report.closure_blob_count,
-                    "closure_blob_bytes": report.closure_blob_bytes,
-                    "commit_pairs_digest": report.commit_pairs_digest,
-                    "closure_blobs_digest": report.closure_blobs_digest,
-                    "rank9_available": report.rank9_available,
-                    "indexed_requested_commits": report.indexed_requested_commits,
-                    "uncovered_requested_commits": report.uncovered_requested_commits,
-                    "held_set_ready": report.held_set_ready,
-                    "held_set_missing_closure_blobs": report.held_set_missing_closure_blobs,
-                    "local_snapshot_only": true,
-                })
+                format_closure_inspection_report(report)
             }
             "config_switch_workspace_destination" => {
                 let args: SwitchWorkspaceDestination = mcp::decode_arguments(arguments)?;

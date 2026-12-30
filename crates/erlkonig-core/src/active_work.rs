@@ -99,7 +99,13 @@ impl Faculty for WorkingFaculty<'_> {
     }
     fn prepare_pending(&self, name: &str, arguments: Bytes) -> Result<Option<faculties::mcp::PendingWork<'_>>> {
         let Some(mut prepared) = self.inner.prepare_pending(name, arguments)? else { return Ok(None) };
-        let work = self.activity.enter();
+        let work = Arc::new(self.activity.enter());
+        let wait_work = Arc::clone(&work);
+        let wait = prepared.wait;
+        prepared.wait = Box::new(move |cancelled| {
+            let _work = wait_work;
+            wait(cancelled)
+        });
         let finish = prepared.finish;
         prepared.finish = Box::new(move |out| {
             let _work = work;
@@ -165,7 +171,13 @@ impl ScopedFaculty for WorkingScopedFaculty<'_> {
         let Some(mut prepared) = self.inner.prepare_pending(grant, name, arguments)? else {
             return Ok(None);
         };
-        let work = self.activity.enter();
+        let work = Arc::new(self.activity.enter());
+        let wait_work = Arc::clone(&work);
+        let wait = prepared.wait;
+        prepared.wait = Box::new(move |cancelled| {
+            let _work = wait_work;
+            wait(cancelled)
+        });
         let finish = prepared.finish;
         prepared.finish = Box::new(move |out| {
             let _work = work;
@@ -369,6 +381,56 @@ mod tests {
         assert!(!worker.is_finished());
         release.send(()).unwrap();
         worker.join().unwrap().unwrap();
+        assert_eq!(work.count(), 0);
+    }
+
+    #[test]
+    fn working_faculty_prepare_pending_holds_active_work_until_wait_exits() {
+        use std::sync::atomic::AtomicBool;
+
+        struct PendingStub;
+        impl Faculty for PendingStub {
+            fn tools(&self) -> &[Tool] {
+                &[Tool {
+                    name: "pending_stub",
+                    description: "test",
+                    input_schema: r#"{"type":"object","properties":{}}"#,
+                }]
+            }
+            fn prepare_pending(
+                &self,
+                name: &str,
+                _arguments: Bytes,
+            ) -> Result<Option<faculties::mcp::PendingWork<'_>>> {
+                if name != "pending_stub" {
+                    return Ok(None);
+                }
+                Ok(Some(faculties::mcp::PendingWork {
+                    wait: Box::new(|_| Ok(())),
+                    finish: Box::new(|_| Ok(())),
+                }))
+            }
+            fn call(&self, _: &str, _: Bytes, _: &mut Out<'_>) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let work = ActiveWork::default();
+        let stub = PendingStub;
+        let wrapped = work.faculty(&stub);
+        let prepared = wrapped
+            .prepare_pending("pending_stub", Bytes::from_source(b"{}".as_slice()))
+            .unwrap()
+            .expect("pending work returned");
+        assert_eq!(work.count(), 1);
+        // Simulate cancellation dropping `finish` while `wait` is still running off-worker.
+        drop(prepared.finish);
+        assert_eq!(
+            work.count(),
+            1,
+            "active work must stay accounted until off-worker wait finishes"
+        );
+        (prepared.wait)(&AtomicBool::new(false)).unwrap();
         assert_eq!(work.count(), 0);
     }
 }

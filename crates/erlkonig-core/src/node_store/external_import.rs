@@ -6,6 +6,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use triblespace::core::blob::{Blob, Bytes};
 use triblespace::core::blob::encodings::UnknownBlob;
@@ -100,10 +101,26 @@ pub(crate) struct BlobClosure {
     pub(crate) closure_blobs_digest: String,
 }
 
+fn check_cancelled(cancelled: &AtomicBool, label: &str) -> Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        bail!("{label} cancelled");
+    }
+    Ok(())
+}
+
 pub(crate) fn collect_blob_closure(
     snapshot: &PileSnapshot,
     pairs: &BTreeSet<CommitPair>,
 ) -> Result<BlobClosure> {
+    collect_blob_closure_cancellable(snapshot, pairs, &AtomicBool::new(false))
+}
+
+pub(crate) fn collect_blob_closure_cancellable(
+    snapshot: &PileSnapshot,
+    pairs: &BTreeSet<CommitPair>,
+    cancelled: &AtomicBool,
+) -> Result<BlobClosure> {
+    check_cancelled(cancelled, "blob closure walk")?;
     let mut seeds: BTreeSet<Inline<Handle<SimpleArchive>>> = BTreeSet::new();
     for &(data, metadata) in pairs {
         seeds.insert(data.into());
@@ -117,6 +134,7 @@ pub(crate) fn collect_blob_closure(
     let mut queue = VecDeque::new();
 
     for archive in seeds {
+        check_cancelled(cancelled, "blob closure walk")?;
         if !snapshot
             .contains_blob(archive)
             .map_err(|error| anyhow::anyhow!("check archive residency: {error:?}"))?
@@ -138,6 +156,7 @@ pub(crate) fn collect_blob_closure(
     let mut handles = BTreeSet::new();
     let mut total_bytes = 0u64;
     while let Some(raw) = queue.pop_front() {
+        check_cancelled(cancelled, "blob closure walk")?;
         let Ok(body) = snapshot.get::<Bytes, UnknownBlob>(unknown_handle(raw)) else {
             unreadable_blobs += 1;
             continue;
@@ -405,6 +424,27 @@ pub(crate) fn prepare_external_import(
     source_collection: CollectionHandle,
     destination: CollectionHandle,
 ) -> Result<PreparedExternalImport> {
+    prepare_external_import_cancellable(
+        dest_snap,
+        owner_meta,
+        signer,
+        source_pile,
+        source_collection,
+        destination,
+        &AtomicBool::new(false),
+    )
+}
+
+pub(crate) fn prepare_external_import_cancellable(
+    dest_snap: &PileSnapshot,
+    owner_meta: &std::fs::Metadata,
+    signer: &faculties::storage::NodeId,
+    source_pile: &Path,
+    source_collection: CollectionHandle,
+    destination: CollectionHandle,
+    cancelled: &AtomicBool,
+) -> Result<PreparedExternalImport> {
+    check_cancelled(cancelled, "external collection import")?;
     let discovery = crate::workspace::Discovery::from_snapshot(dest_snap.clone(), signer.clone());
     let choice = discovery.select_root(destination)?;
     if !choice.read {
@@ -446,7 +486,8 @@ pub(crate) fn prepare_external_import(
     let unadmitted_skipped = source_survey.unadmitted().len();
     let source_admitted = source_survey.carried(Scope::Admitted);
 
-    let closure = collect_blob_closure(&source_snapshot, &source_admitted)?;
+    let closure = collect_blob_closure_cancellable(&source_snapshot, &source_admitted, cancelled)?;
+    check_cancelled(cancelled, "external collection import")?;
     let dest_state = inspect_destination_state(dest_snap, destination, signer)?;
 
     let already_in_target = source_admitted
@@ -471,6 +512,7 @@ pub(crate) fn prepare_external_import(
     let mut missing_in_destination_blobs = 0usize;
     let mut missing_in_destination_bytes = 0u64;
     for &raw in &closure.handles {
+        check_cancelled(cancelled, "external collection import")?;
         let h = unknown_handle(raw);
         if dest_snap
             .contains_blob(h)
@@ -580,6 +622,15 @@ pub(crate) fn stage_missing_closure_blobs(
     dest_pile: &mut faculties::storage::SharedPile,
     prepared: &PreparedExternalImport,
 ) -> Result<(usize, u64)> {
+    stage_missing_closure_blobs_cancellable(dest_pile, prepared, &AtomicBool::new(false))
+}
+
+pub(crate) fn stage_missing_closure_blobs_cancellable(
+    dest_pile: &mut faculties::storage::SharedPile,
+    prepared: &PreparedExternalImport,
+    cancelled: &AtomicBool,
+) -> Result<(usize, u64)> {
+    check_cancelled(cancelled, "external collection import")?;
     if !prepared.blockers.is_empty() {
         bail!(
             "cannot import external collection {} into {}: {}",
@@ -592,6 +643,7 @@ pub(crate) fn stage_missing_closure_blobs(
     let mut copied_blob_count = 0usize;
     let mut copied_blob_bytes = 0u64;
     for &raw in &prepared.closure.handles {
+        check_cancelled(cancelled, "external collection import")?;
         let h = unknown_handle(raw);
         if dest_snap
             .contains_blob(h)
@@ -628,6 +680,7 @@ pub(crate) fn stage_missing_closure_blobs(
         copied_blob_bytes = copied_blob_bytes.saturating_add(len);
     }
     drop(dest_snap);
+    check_cancelled(cancelled, "external collection import")?;
     if copied_blob_count > 0 {
         dest_pile
             .flush()
@@ -989,6 +1042,23 @@ pub(crate) fn inspect_collection_closure(
     collection: CollectionHandle,
     requested: &BTreeSet<CommitPair>,
 ) -> Result<CollectionClosureInspection> {
+    inspect_collection_closure_cancellable(
+        snapshot,
+        signer,
+        collection,
+        requested,
+        &AtomicBool::new(false),
+    )
+}
+
+pub(crate) fn inspect_collection_closure_cancellable(
+    snapshot: &PileSnapshot,
+    signer: faculties::storage::NodeId,
+    collection: CollectionHandle,
+    requested: &BTreeSet<CommitPair>,
+    cancelled: &AtomicBool,
+) -> Result<CollectionClosureInspection> {
+    check_cancelled(cancelled, "collection closure inspection")?;
     if requested.is_empty() {
         bail!("commit_pairs must contain at least one (data, metadata) pair");
     }
@@ -1026,7 +1096,8 @@ pub(crate) fn inspect_collection_closure(
         .collect();
     let admitted_pairs = requested.len().saturating_sub(missing_commit_pairs.len());
 
-    let closure = collect_blob_closure(snapshot, requested)?;
+    let closure = collect_blob_closure_cancellable(snapshot, requested, cancelled)?;
+    check_cancelled(cancelled, "collection closure inspection")?;
 
     // Check Rank9 index coverage strictly for the requested `data` archives
     // without decompressing the full FactArchive or unioning unrelated foundations.

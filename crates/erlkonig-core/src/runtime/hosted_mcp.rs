@@ -75,7 +75,7 @@ struct GrantState {
 }
 
 /// Ephemeral per-run hosted MCP grant registry shared between placement and HTTP.
-pub(super) struct HostedMcpAuthority {
+pub(crate) struct HostedMcpAuthority {
     credential_dir: PathBuf,
     grants: Mutex<GrantState>,
     tool_gate: Option<ToolBoundaryGate>,
@@ -83,7 +83,7 @@ pub(super) struct HostedMcpAuthority {
 }
 
 impl HostedMcpAuthority {
-    pub(super) fn new(credential_dir: PathBuf) -> Self {
+    pub(crate) fn new(credential_dir: PathBuf) -> Self {
         Self {
             credential_dir,
             grants: Mutex::new(GrantState::default()),
@@ -176,7 +176,7 @@ impl HostedMcpAuthority {
     /// and `persona` and publish it atomically (mode 0600) to `<name>-<run:x>.mcp-token`.
     /// Fails closed without registering a grant if directory/file setup fails.
     #[cfg(test)]
-    pub(super) fn provision(
+    pub(crate) fn provision(
         &self,
         name: &str,
         persona: Id,
@@ -452,7 +452,7 @@ impl HostedMcpAuthority {
     }
 
     /// Withdraw every active hosted grant and remove its credential file.
-    pub(super) fn revoke_all(&self) {
+    pub(crate) fn revoke_all(&self) {
         let (mut grants, mut paths): (Vec<Id>, Vec<PathBuf>) = {
             let mut state = self.grants.lock().unwrap_or_else(|e| e.into_inner());
             state.by_token.clear();
@@ -654,7 +654,7 @@ struct HostedOwner {
 
 /// Server-side scoped faculty dispatcher for hosted zooid sessions.
 /// Shares the owner's single `Storage` without ever calling `catalog.close()`.
-pub(super) struct HostedDispatch {
+pub(crate) struct HostedDispatch {
     node: NodeBinding,
     storage: Storage,
     authority: Arc<HostedMcpAuthority>,
@@ -666,7 +666,7 @@ pub(super) struct HostedDispatch {
 }
 
 impl HostedDispatch {
-    pub(super) fn new(
+    pub(crate) fn new(
         node: NodeBinding,
         storage: Storage,
         authority: Arc<HostedMcpAuthority>,

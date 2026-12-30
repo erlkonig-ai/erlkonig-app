@@ -39,7 +39,7 @@ use triblespace_net::reconcile::{CLIMB_STEP, Hydration, ReplicationMode};
 
 pub(crate) mod placement;
 mod delivery_authority;
-mod hosted_mcp;
+pub(crate) mod hosted_mcp;
 mod codex_delivery;
 mod delivery_policy;
 mod delivery_profiles;
