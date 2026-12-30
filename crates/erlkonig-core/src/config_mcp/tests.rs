@@ -7914,6 +7914,22 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
             }
         }
     });
+    let (post_parked_tx, post_parked_rx) = mpsc::channel::<()>();
+    let post_release_queue: Arc<Mutex<std::collections::VecDeque<mpsc::Receiver<()>>>> =
+        Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let post_release_for_hook = Arc::clone(&post_release_queue);
+    let post_scan_hook: OffloadScanHook = Arc::new(move |cancelled: &AtomicBool| {
+        let maybe_rx = post_release_for_hook.lock().unwrap().pop_front();
+        if let Some(rx) = maybe_rx {
+            let _ = post_parked_tx.send(());
+            while !cancelled.load(Ordering::Acquire) {
+                match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+    });
 
     let mut http_cfg = http::Config::new(
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -7937,7 +7953,8 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
     let activity_w = activity.clone();
     let worker = thread::spawn(move || -> Result<()> {
         let config_mcp = ConfigMcp::new(binding_w.clone(), node_cfg, url_w, 0, services)
-            .with_offload_scan_hook(hook);
+            .with_offload_scan_hook(hook)
+            .with_offload_post_scan_hook(post_scan_hook);
         let dispatch = WorkspaceDispatch::with_shared_storage(
             binding_w.clone(),
             storage_w.clone(),
@@ -8104,9 +8121,19 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
     assert!(dry["closure_blob_count"].as_u64().unwrap() >= 4);
     assert_eq!(activity.count(), 0);
 
-    // Phase B: parked apply=true external import.
+    // Phase B: parked apply=true external import across ALL THREE off-worker boundaries:
+    //   1. external scan,
+    //   2. post-scan pre-commit destination survey (after blobs staged, before commit),
+    //   3. post-commit verification survey + closure residency + Succinct/Rank9 warm-up.
     let (rel_tx, rel_rx) = mpsc::channel();
     *release_slot.lock().unwrap() = Some(rel_rx);
+    let (post_rel_tx1, post_rel_rx1) = mpsc::channel();
+    let (post_rel_tx2, post_rel_rx2) = mpsc::channel();
+    {
+        let mut q = post_release_queue.lock().unwrap();
+        q.push_back(post_rel_rx1);
+        q.push_back(post_rel_rx2);
+    }
     let url_b = url.clone();
     let token_b = node_token.clone();
     let sess_b = scan_sess.clone();
@@ -8144,6 +8171,21 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
         .expect("apply=true scan parked");
     assert_concurrent_calls_unblocked(40);
     rel_tx.send(()).unwrap();
+
+    // Park #2: post-scan pre-commit destination survey (blobs staged, node mutex free, worker free).
+    post_parked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("apply=true pre-commit destination survey parked");
+    assert_concurrent_calls_unblocked(42);
+    post_rel_tx1.send(()).unwrap();
+
+    // Park #3: post-commit verification survey + closure residency + index warm-up (node mutex free, worker free).
+    post_parked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("apply=true post-commit finalization survey parked");
+    assert_concurrent_calls_unblocked(44);
+    post_rel_tx2.send(()).unwrap();
+
     let applied = parse_text_json(&bg_b.join().unwrap());
     assert_eq!(applied["applied"], true);
     assert_eq!(applied["admitted_pairs"], 1);
@@ -8312,7 +8354,7 @@ fn external_import_offload_shutdown_drains_shared_pile_and_writes_zero_commits()
     let activity_w = activity.clone();
     let worker = thread::spawn(move || -> Result<()> {
         let config_mcp = ConfigMcp::new(binding_w, node_cfg, url_w, 0, services)
-            .with_offload_scan_hook(hook);
+            .with_offload_post_scan_hook(hook);
         let config_f = activity_w.faculty(&config_mcp);
         endpoint.serve_until(&[&config_f], async move {
             let _ = stopping.changed().await;

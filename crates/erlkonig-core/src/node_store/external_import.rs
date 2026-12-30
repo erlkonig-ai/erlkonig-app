@@ -689,6 +689,248 @@ pub(crate) fn stage_missing_closure_blobs_cancellable(
     Ok((copied_blob_count, copied_blob_bytes))
 }
 
+/// Verify destination health and compute net-new `(data, metadata)` commits against
+/// one live snapshot without holding `NodeStore`'s outer mutex or the MCP worker.
+pub(crate) fn precheck_live_destination_cancellable(
+    dest_snap: &PileSnapshot,
+    prepared: &PreparedExternalImport,
+    signer: &faculties::storage::NodeId,
+    cancelled: &AtomicBool,
+) -> Result<BTreeSet<CommitPair>> {
+    check_cancelled(cancelled, "external collection import")?;
+    if !prepared.blockers.is_empty() {
+        bail!(
+            "cannot import external collection {} into {}: {}",
+            format_handle(prepared.source_collection.raw),
+            format_handle(prepared.destination.raw),
+            prepared.blockers.join("; ")
+        );
+    }
+    let live_dest = inspect_destination_state(dest_snap, prepared.destination, signer)?;
+    check_cancelled(cancelled, "external collection import")?;
+    if live_dest.target_unavailable > 0
+        || live_dest.target_undecided > 0
+        || live_dest.target_unresident_archives > 0
+    {
+        bail!(
+            "destination collection {} became incomplete before apply (unavailable={}, undecided={}, unresident_archives={})",
+            format_handle(prepared.destination.raw),
+            live_dest.target_unavailable,
+            live_dest.target_undecided,
+            live_dest.target_unresident_archives
+        );
+    }
+    let net_new: BTreeSet<CommitPair> = prepared
+        .source_admitted
+        .iter()
+        .copied()
+        .filter(|pair| {
+            !live_dest.signer_held.contains(pair) && !live_dest.signer_undecided.contains(pair)
+        })
+        .collect();
+    let signer_undecided_live = prepared
+        .source_admitted
+        .iter()
+        .filter(|pair| {
+            live_dest.signer_undecided.contains(*pair) && !live_dest.signer_held.contains(*pair)
+        })
+        .count();
+    if signer_undecided_live > 0 {
+        bail!(
+            "{signer_undecided_live} destination claim(s) by this signer await detached key/signature blobs"
+        );
+    }
+    Ok(net_new)
+}
+
+/// Complete post-commit completeness verification, closure residency check,
+/// archive validation, and bounded `Succinct` + `Rank9` attached-view warm-up
+/// without holding `NodeStore`'s outer mutex or the single MCP worker.
+pub(crate) fn finalize_external_import_cancellable(
+    dest_pile: &mut faculties::storage::SharedPile,
+    writer: &NodeWriter,
+    post_snap: PileSnapshot,
+    prepared: PreparedExternalImport,
+    staged_blobs: (usize, u64),
+    carried_count: usize,
+    cancelled: &AtomicBool,
+) -> Result<ExternalImportReport> {
+    check_cancelled(cancelled, "external collection import finalization")?;
+    let (copied_blob_count, copied_blob_bytes) = staged_blobs;
+    let target_hex = hex::encode(prepared.destination.raw);
+    let import_prefix = format!(
+        "{copied_blob_count} blob(s) ({copied_blob_bytes} B) and {carried_count} commit(s) were already appended to destination blake3:{target_hex}"
+    );
+
+    // Phase 3: Post-import completeness proof on the post-commit snapshot.
+    let post_dest = inspect_destination_state(&post_snap, prepared.destination, &writer.id())
+        .with_context(|| format!("post-import destination survey failed ({import_prefix})"))?;
+    check_cancelled(cancelled, "external collection import finalization")?;
+    let missing_after = prepared
+        .source_admitted
+        .iter()
+        .filter(|pair| !post_dest.admitted.contains(*pair))
+        .count();
+    let outstanding_after = prepared
+        .source_admitted
+        .iter()
+        .filter(|pair| !post_dest.signer_held.contains(*pair))
+        .count();
+    if missing_after != 0 || outstanding_after != 0 {
+        bail!(
+            "post-import completeness proof failed for destination blake3:{target_hex}: \
+             missing={missing_after}, outstanding={outstanding_after} ({import_prefix})"
+        );
+    }
+    let mut missing_blobs_after = 0usize;
+    for &raw in &prepared.closure.handles {
+        check_cancelled(cancelled, "external collection import finalization")?;
+        if !post_snap
+            .contains_blob(unknown_handle(raw))
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "verify imported blob residency ({import_prefix}): {error:?}"
+                )
+            })?
+        {
+            missing_blobs_after += 1;
+        }
+    }
+    if missing_blobs_after != 0 {
+        bail!(
+            "post-import blob closure check failed for destination blake3:{target_hex}: \
+             {missing_blobs_after} closure blob(s) missing ({import_prefix})"
+        );
+    }
+    for &(data, metadata) in &prepared.source_admitted {
+        check_cancelled(cancelled, "external collection import finalization")?;
+        let data_handle: Inline<Handle<SimpleArchive>> = data.into();
+        for archive in [data_handle, metadata] {
+            let _: View<CanonicalTribles> = post_snap.get(archive).with_context(|| {
+                format!(
+                    "validate imported archive {} in blake3:{target_hex} ({import_prefix})",
+                    format_handle(archive.raw)
+                )
+            })?;
+        }
+    }
+    let target_col =
+        Collection::<SimpleArchive>::open(&post_snap, prepared.destination).map_err(|error| {
+            anyhow::anyhow!(
+                "reopen destination blake3:{target_hex} after import ({import_prefix}): {error:?}"
+            )
+        })?;
+    drop(post_snap);
+
+    // Phase 4: Bounded attached-view warm-up (`Succinct` + `Rank9`) so
+    // indexed readers can immediately query the imported graph without
+    // blocking indefinitely on unrelated backlog.
+    check_cancelled(cancelled, "external collection import finalization")?;
+    let (succinct, rank9) = faculties::storage::attach_fact_indexes(dest_pile, target_col)
+        .with_context(|| {
+            format!(
+                "attach fact indexes for destination blake3:{target_hex} ({import_prefix})"
+            )
+        })?;
+    let mut attached_targets = vec![succinct.handle(), rank9.handle()];
+    let config_facts = writer.config_facts(&dest_pile.snapshot()?)?;
+    crate::runtime::retain_maintained(&config_facts, &mut attached_targets);
+    attached_targets.sort_unstable();
+    attached_targets.dedup();
+    let attached_views_settled = if attached_targets.is_empty() {
+        true
+    } else {
+        let driver = crate::runtime::maintenance_driver(
+            attached_targets
+                .into_iter()
+                .map(trible::maintenance::Target::Handle),
+        )
+        .with_context(|| {
+            format!(
+                "build attached view upkeep driver for blake3:{target_hex} ({import_prefix})"
+            )
+        })?;
+        let upkeep_target_hex = target_hex.clone();
+        let upkeep_note = import_prefix.clone();
+        let run_upkeep = move |pile: &mut faculties::storage::SharedPile,
+                               writer: &NodeWriter|
+              -> Result<bool> {
+            run_attached_view_upkeep(
+                pile,
+                writer,
+                driver,
+                4,
+                false,
+                &upkeep_target_hex,
+                &upkeep_note,
+            )
+        };
+        let settled = if tokio::runtime::Handle::try_current().is_ok() {
+            let pile = &mut *dest_pile;
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || run_upkeep(pile, writer))
+                    .join()
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "external import view upkeep thread panicked ({import_prefix})"
+                        )
+                    })?
+            })?
+        } else {
+            run_upkeep(dest_pile, writer)?
+        };
+        dest_pile
+            .flush()
+            .with_context(|| format!("flush imported attached views ({import_prefix})"))?;
+        settled
+    };
+
+    let total_pairs = prepared.source_admitted.len();
+    let commit_pairs_truncated = total_pairs > MAX_REPORTED_COMMIT_PAIRS;
+    let commit_pairs = prepared
+        .source_admitted
+        .into_iter()
+        .take(MAX_REPORTED_COMMIT_PAIRS)
+        .collect();
+
+    Ok(ExternalImportReport {
+        applied: true,
+        source_collection: prepared.source_collection,
+        destination: prepared.destination,
+        admitted_pairs: total_pairs,
+        carried_net_new: carried_count,
+        already_in_target: prepared.already_in_target,
+        unadmitted_skipped: prepared.unadmitted_skipped,
+        source_invalid_signatures: prepared.source_invalid_signatures,
+        source_unavailable: prepared.source_unavailable,
+        source_undecided: prepared.source_undecided,
+        unresident_source_archives: prepared.closure.unresident_archives,
+        invalid_source_archives: prepared.closure.invalid_archives,
+        unreadable_source_blobs: prepared.closure.unreadable_blobs,
+        target_unavailable: prepared.target_unavailable,
+        target_undecided: prepared.target_undecided,
+        target_signer_undecided: prepared.target_signer_undecided,
+        target_unresident_archives: prepared.target_unresident_archives,
+        closure_blob_count: prepared.closure.handles.len(),
+        closure_blob_bytes: prepared.closure.total_bytes,
+        already_resident_blobs: prepared.already_resident_blobs,
+        missing_in_destination_blobs: prepared.missing_in_destination_blobs,
+        missing_in_destination_bytes: prepared.missing_in_destination_bytes,
+        copied_blob_count,
+        copied_blob_bytes,
+        commit_pairs_digest: prepared.closure.commit_pairs_digest,
+        closure_blobs_digest: prepared.closure.closure_blobs_digest,
+        commit_pairs,
+        commit_pairs_truncated,
+        missing_after: Some(missing_after),
+        outstanding_after: Some(outstanding_after),
+        missing_blobs_after: Some(missing_blobs_after),
+        attached_views_settled: Some(attached_views_settled),
+        blockers: Vec::new(),
+    })
+}
+
 impl NodeStore {
     pub(crate) fn backing_file_metadata(&self) -> Result<std::fs::Metadata> {
         self.pile
@@ -696,23 +938,20 @@ impl NodeStore {
             .context("stat owner pile backing file")
     }
 
-    /// Apply a pre-validated external collection import:
-    /// 1. Ensure all missing closure blobs are copied into `self.pile` and flushed
-    ///    BEFORE appending any commit record (never advertise a commit whose blobs
-    ///    are not resident). Callers may pre-stage blobs via
-    ///    [`stage_missing_closure_blobs`] without holding the outer node mutex.
-    /// 2. Sign and insert all `net_new` `(data, metadata)` commits into `destination`
-    ///    under this node's writer, then flush.
-    /// 3. Prove `missing_after == 0`, `outstanding_after == 0`, `missing_blobs_after == 0`,
-    ///    and canonical archive validation on a fresh owner snapshot.
-    /// 4. Warm attached `Succinct` + `Rank9` views with a bounded tick budget so
-    ///    indexed readers see the imported graph without a whole-collection union.
-    pub(crate) fn apply_external_import(
+    /// Small live-authorized commit critical section for external import:
+    /// checks cancellation, `config_changed`, live destination READ/WRITE
+    /// admission, signs and appends `net_new` commits, flushes, and returns
+    /// the post-commit snapshot plus a cloned `NodeWriter` so all broad
+    /// verification and index warm-up stay off the node mutex and MCP worker.
+    pub(crate) fn commit_prepared_external_import(
         &mut self,
         expected: &ConfigView,
-        prepared: PreparedExternalImport,
+        prepared: &PreparedExternalImport,
+        net_new: &BTreeSet<CommitPair>,
         staged_blobs: (usize, u64),
-    ) -> Result<ExternalImportReport> {
+        cancelled: &AtomicBool,
+    ) -> Result<(usize, PileSnapshot, NodeWriter)> {
+        check_cancelled(cancelled, "external collection import")?;
         if !prepared.blockers.is_empty() {
             bail!(
                 "cannot import external collection {} into {}: {}",
@@ -724,9 +963,6 @@ impl NodeStore {
         if self.config_changed(expected)? {
             bail!("node configuration changed before external import; call config_inspect and retry");
         }
-
-        // Re-check destination state on the live pile right before writing so a
-        // concurrent write between dry-run/prepare and apply never causes a race.
         let dest_snap = self.pile.snapshot()?;
         let discovery =
             crate::workspace::Discovery::from_snapshot(dest_snap.clone(), self.writer.id());
@@ -750,48 +986,10 @@ impl NodeStore {
                 format_handle(prepared.destination.raw)
             );
         }
-        let live_dest = inspect_destination_state(&dest_snap, prepared.destination, &self.writer.id())?;
-        if live_dest.target_unavailable > 0
-            || live_dest.target_undecided > 0
-            || live_dest.target_unresident_archives > 0
-        {
-            bail!(
-                "destination collection {} became incomplete before apply (unavailable={}, undecided={}, unresident_archives={})",
-                format_handle(prepared.destination.raw),
-                live_dest.target_unavailable,
-                live_dest.target_undecided,
-                live_dest.target_unresident_archives
-            );
-        }
-        let net_new: BTreeSet<CommitPair> = prepared
-            .source_admitted
-            .iter()
-            .copied()
-            .filter(|pair| {
-                !live_dest.signer_held.contains(pair) && !live_dest.signer_undecided.contains(pair)
-            })
-            .collect();
-        let signer_undecided_live = prepared
-            .source_admitted
-            .iter()
-            .filter(|pair| {
-                live_dest.signer_undecided.contains(*pair) && !live_dest.signer_held.contains(*pair)
-            })
-            .count();
-        if signer_undecided_live > 0 {
-            bail!(
-                "{signer_undecided_live} destination claim(s) by this signer await detached key/signature blobs"
-            );
-        }
-
-        // Phase 1 (catch-up): Copy any remaining missing closure blobs BEFORE inserting
-        // any commit record (normally zero when `stage_missing_closure_blobs` ran unlocked).
         drop(dest_snap);
-        let (extra_count, extra_bytes) = stage_missing_closure_blobs(&mut self.pile, &prepared)?;
-        let copied_blob_count = staged_blobs.0 + extra_count;
-        let copied_blob_bytes = staged_blobs.1.saturating_add(extra_bytes);
+        check_cancelled(cancelled, "external collection import")?;
 
-        // Phase 2: Sign and append net-new (data, metadata) commit claims.
+        let (copied_blob_count, copied_blob_bytes) = staged_blobs;
         let carried_count = match &self.writer {
             NodeWriter::Keyed(keyed) => {
                 if !net_new.is_empty() {
@@ -800,7 +998,7 @@ impl NodeStore {
                         .map_err(|error| {
                             anyhow::anyhow!("store keyed external import public key: {error:?}")
                         })?;
-                    for &(data, metadata) in &net_new {
+                    for &(data, metadata) in net_new {
                         let (commit, _, signature) = KeyedCommit::sign(
                             keyed.signer(),
                             prepared.destination,
@@ -825,7 +1023,7 @@ impl NodeStore {
                 net_new.len()
             }
             NodeWriter::Legacy(signing_key) => {
-                migration::carry(&mut self.pile, prepared.destination, signing_key, &net_new)
+                migration::carry(&mut self.pile, prepared.destination, signing_key, net_new)
                     .map_err(|error| {
                         anyhow::anyhow!("carry legacy external import commits: {error:?}")
                     })?
@@ -838,175 +1036,54 @@ impl NodeStore {
         self.pile
             .flush()
             .with_context(|| format!("flush imported commits ({import_prefix})"))?;
-
-        // Phase 3: Post-import completeness proof on a fresh owner snapshot.
         let post_snap = self
             .pile
             .snapshot()
             .with_context(|| format!("post-import snapshot failed ({import_prefix})"))?;
-        let post_dest = inspect_destination_state(&post_snap, prepared.destination, &self.writer.id())
-            .with_context(|| format!("post-import destination survey failed ({import_prefix})"))?;
-        let missing_after = prepared
-            .source_admitted
-            .iter()
-            .filter(|pair| !post_dest.admitted.contains(*pair))
-            .count();
-        let outstanding_after = prepared
-            .source_admitted
-            .iter()
-            .filter(|pair| !post_dest.signer_held.contains(*pair))
-            .count();
-        if missing_after != 0 || outstanding_after != 0 {
-            bail!(
-                "post-import completeness proof failed for destination blake3:{target_hex}: \
-                 missing={missing_after}, outstanding={outstanding_after} ({import_prefix})"
-            );
-        }
-        let mut missing_blobs_after = 0usize;
-        for &raw in &prepared.closure.handles {
-            if !post_snap
-                .contains_blob(unknown_handle(raw))
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "verify imported blob residency ({import_prefix}): {error:?}"
-                    )
-                })?
-            {
-                missing_blobs_after += 1;
-            }
-        }
-        if missing_blobs_after != 0 {
-            bail!(
-                "post-import blob closure check failed for destination blake3:{target_hex}: \
-                 {missing_blobs_after} closure blob(s) missing ({import_prefix})"
-            );
-        }
-        for &(data, metadata) in &prepared.source_admitted {
-            let data_handle: Inline<Handle<SimpleArchive>> = data.into();
-            for archive in [data_handle, metadata] {
-                let _: View<CanonicalTribles> = post_snap.get(archive).with_context(|| {
-                    format!(
-                        "validate imported archive {} in blake3:{target_hex} ({import_prefix})",
-                        format_handle(archive.raw)
-                    )
-                })?;
-            }
-        }
-        let target_col =
-            Collection::<SimpleArchive>::open(&post_snap, prepared.destination).map_err(|error| {
-                anyhow::anyhow!(
-                    "reopen destination blake3:{target_hex} after import ({import_prefix}): {error:?}"
-                )
-            })?;
-        drop(post_snap);
+        Ok((carried_count, post_snap, self.writer.clone()))
+    }
 
-        // Phase 4: Bounded attached-view warm-up (`Succinct` + `Rank9`) so
-        // indexed readers can immediately query the imported graph without
-        // blocking indefinitely on unrelated backlog.
-        let (succinct, rank9) = faculties::storage::attach_fact_indexes(&mut self.pile, target_col)
-            .with_context(|| {
-                format!(
-                    "attach fact indexes for destination blake3:{target_hex} ({import_prefix})"
-                )
-            })?;
-        let mut attached_targets = vec![succinct.handle(), rank9.handle()];
-        let config_facts = self.writer.config_facts(&self.pile.snapshot()?)?;
-        crate::runtime::retain_maintained(&config_facts, &mut attached_targets);
-        attached_targets.sort_unstable();
-        attached_targets.dedup();
-        let attached_views_settled = if attached_targets.is_empty() {
-            true
-        } else {
-            let driver = crate::runtime::maintenance_driver(
-                attached_targets
-                    .into_iter()
-                    .map(trible::maintenance::Target::Handle),
-            )
-            .with_context(|| {
-                format!(
-                    "build attached view upkeep driver for blake3:{target_hex} ({import_prefix})"
-                )
-            })?;
-            let upkeep_target_hex = target_hex.clone();
-            let upkeep_note = import_prefix.clone();
-            let run_upkeep = move |pile: &mut faculties::storage::SharedPile,
-                                   writer: &NodeWriter|
-                  -> Result<bool> {
-                run_attached_view_upkeep(
-                    pile,
-                    writer,
-                    driver,
-                    4,
-                    false,
-                    &upkeep_target_hex,
-                    &upkeep_note,
-                )
-            };
-            let settled = if tokio::runtime::Handle::try_current().is_ok() {
-                let pile = &mut self.pile;
-                let writer = &self.writer;
-                std::thread::scope(|scope| {
-                    scope
-                        .spawn(move || run_upkeep(pile, writer))
-                        .join()
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "external import view upkeep thread panicked ({import_prefix})"
-                            )
-                        })?
-                })?
-            } else {
-                run_upkeep(&mut self.pile, &self.writer)?
-            };
-            self.pile
-                .flush()
-                .with_context(|| format!("flush imported attached views ({import_prefix})"))?;
-            settled
-        };
-
-        let total_pairs = prepared.source_admitted.len();
-        let commit_pairs_truncated = total_pairs > MAX_REPORTED_COMMIT_PAIRS;
-        let commit_pairs = prepared
-            .source_admitted
-            .into_iter()
-            .take(MAX_REPORTED_COMMIT_PAIRS)
-            .collect();
-
-        Ok(ExternalImportReport {
-            applied: true,
-            source_collection: prepared.source_collection,
-            destination: prepared.destination,
-            admitted_pairs: total_pairs,
-            carried_net_new: carried_count,
-            already_in_target: prepared.already_in_target,
-            unadmitted_skipped: prepared.unadmitted_skipped,
-            source_invalid_signatures: prepared.source_invalid_signatures,
-            source_unavailable: prepared.source_unavailable,
-            source_undecided: prepared.source_undecided,
-            unresident_source_archives: prepared.closure.unresident_archives,
-            invalid_source_archives: prepared.closure.invalid_archives,
-            unreadable_source_blobs: prepared.closure.unreadable_blobs,
-            target_unavailable: prepared.target_unavailable,
-            target_undecided: prepared.target_undecided,
-            target_signer_undecided: prepared.target_signer_undecided,
-            target_unresident_archives: prepared.target_unresident_archives,
-            closure_blob_count: prepared.closure.handles.len(),
-            closure_blob_bytes: prepared.closure.total_bytes,
-            already_resident_blobs: prepared.already_resident_blobs,
-            missing_in_destination_blobs: prepared.missing_in_destination_blobs,
-            missing_in_destination_bytes: prepared.missing_in_destination_bytes,
-            copied_blob_count,
-            copied_blob_bytes,
-            commit_pairs_digest: prepared.closure.commit_pairs_digest,
-            closure_blobs_digest: prepared.closure.closure_blobs_digest,
-            commit_pairs,
-            commit_pairs_truncated,
-            missing_after: Some(missing_after),
-            outstanding_after: Some(outstanding_after),
-            missing_blobs_after: Some(missing_blobs_after),
-            attached_views_settled: Some(attached_views_settled),
-            blockers: Vec::new(),
-        })
+    /// Apply a pre-validated external collection import synchronously (for direct
+    /// non-HTTP callers). HTTP callers run precheck, blob staging, commit, and
+    /// finalization through the off-worker `PendingWork` path so neither the single
+    /// MCP worker nor `NodeStore`'s mutex is held during broad scans or warm-up.
+    pub(crate) fn apply_external_import(
+        &mut self,
+        expected: &ConfigView,
+        prepared: PreparedExternalImport,
+        staged_blobs: (usize, u64),
+    ) -> Result<ExternalImportReport> {
+        let never = AtomicBool::new(false);
+        let (extra_count, extra_bytes) =
+            stage_missing_closure_blobs_cancellable(&mut self.pile, &prepared, &never)?;
+        let total_staged = (
+            staged_blobs.0 + extra_count,
+            staged_blobs.1.saturating_add(extra_bytes),
+        );
+        let live_snap = self.pile.snapshot()?;
+        let net_new = precheck_live_destination_cancellable(
+            &live_snap,
+            &prepared,
+            &self.writer.id(),
+            &never,
+        )?;
+        drop(live_snap);
+        let (carried_count, post_snap, writer) = self.commit_prepared_external_import(
+            expected,
+            &prepared,
+            &net_new,
+            total_staged,
+            &never,
+        )?;
+        finalize_external_import_cancellable(
+            &mut self.pile,
+            &writer,
+            post_snap,
+            prepared,
+            total_staged,
+            carried_count,
+            &never,
+        )
     }
 }
 

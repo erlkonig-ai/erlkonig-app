@@ -222,6 +222,8 @@ pub(crate) struct ConfigMcp {
     offloads: Arc<OffloadTracker>,
     #[cfg(test)]
     on_offload_scan_enter: Option<OffloadScanHook>,
+    #[cfg(test)]
+    on_offload_post_scan_enter: Option<OffloadScanHook>,
 }
 
 impl Drop for ConfigMcp {
@@ -251,6 +253,8 @@ impl ConfigMcp {
             offloads: Arc::new(OffloadTracker::default()),
             #[cfg(test)]
             on_offload_scan_enter: None,
+            #[cfg(test)]
+            on_offload_post_scan_enter: None,
         }
     }
 
@@ -265,6 +269,12 @@ impl ConfigMcp {
     #[cfg(test)]
     pub(crate) fn with_offload_scan_hook(mut self, hook: OffloadScanHook) -> Self {
         self.on_offload_scan_enter = Some(hook);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_offload_post_scan_hook(mut self, hook: OffloadScanHook) -> Self {
+        self.on_offload_post_scan_enter = Some(hook);
         self
     }
 }
@@ -770,16 +780,14 @@ impl ConfigMcp {
                 let destination = parse_handle(&args.destination)?;
                 let source_pile = std::path::PathBuf::from(args.source_pile);
                 let apply = args.apply;
+                let node_for_commit = Arc::clone(&self.node);
                 let offload_guard = self.offloads.enter();
                 #[cfg(test)]
                 let scan_hook = self.on_offload_scan_enter.clone();
+                #[cfg(test)]
+                let post_scan_hook = self.on_offload_post_scan_enter.clone();
                 let slot: Arc<
-                    Mutex<
-                        Option<(
-                            crate::node_store::external_import::PreparedExternalImport,
-                            (usize, u64),
-                        )>,
-                    >,
+                    Mutex<Option<crate::node_store::external_import::ExternalImportReport>>,
                 > = Arc::new(Mutex::new(None));
                 let slot_for_wait = Arc::clone(&slot);
                 Ok(Some(mcp::PendingWork {
@@ -800,38 +808,68 @@ impl ConfigMcp {
                                     destination,
                                     cancelled,
                                 )?;
-                            let staged = if apply {
-                                crate::node_store::external_import::stage_missing_closure_blobs_cancellable(
+                            let report = if apply {
+                                let staged = crate::node_store::external_import::stage_missing_closure_blobs_cancellable(
                                     &mut shared_pile,
                                     &prepared,
                                     cancelled,
+                                )?;
+                                #[cfg(test)]
+                                if let Some(ref hook) = post_scan_hook {
+                                    hook(cancelled);
+                                }
+                                let live_snap = shared_pile.snapshot()?;
+                                let live_net_new =
+                                    crate::node_store::external_import::precheck_live_destination_cancellable(
+                                        &live_snap,
+                                        &prepared,
+                                        &signer,
+                                        cancelled,
+                                    )?;
+                                drop(live_snap);
+                                let (carried_count, post_snap, writer) = {
+                                    let mut guard = node_for_commit
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    let node = guard.as_mut().context("node store is closed")?;
+                                    node.commit_prepared_external_import(
+                                        &view,
+                                        &prepared,
+                                        &live_net_new,
+                                        staged,
+                                        cancelled,
+                                    )?
+                                };
+                                #[cfg(test)]
+                                if let Some(ref hook) = post_scan_hook {
+                                    hook(cancelled);
+                                }
+                                crate::node_store::external_import::finalize_external_import_cancellable(
+                                    &mut shared_pile,
+                                    &writer,
+                                    post_snap,
+                                    prepared,
+                                    staged,
+                                    carried_count,
+                                    cancelled,
                                 )?
                             } else {
-                                (0, 0)
+                                prepared.into_dry_run_report()
                             };
                             *slot_for_wait
                                 .lock()
-                                .unwrap_or_else(|error| error.into_inner()) =
-                                Some((prepared, staged));
+                                .unwrap_or_else(|error| error.into_inner()) = Some(report);
                             Ok(())
                         })();
                         run.map_err(sanitize_config_error)
                     }),
                     finish: Box::new(move |out| {
                         let run = (|| -> Result<()> {
-                            let (prepared, staged) = slot
+                            let report = slot
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
                                 .take()
                                 .context("external import offloaded work produced no result")?;
-                            let report = if apply {
-                                let mut guard =
-                                    self.node.lock().unwrap_or_else(|error| error.into_inner());
-                                let node = guard.as_mut().context("node store is closed")?;
-                                node.apply_external_import(&view, prepared, staged)?
-                            } else {
-                                prepared.into_dry_run_report()
-                            };
                             out.text(serde_json::to_string(&format_external_import_report(report))?)
                         })();
                         run.map_err(sanitize_config_error)
