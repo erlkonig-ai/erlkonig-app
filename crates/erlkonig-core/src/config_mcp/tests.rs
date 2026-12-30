@@ -7936,7 +7936,7 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
         http::BearerToken::new(&node_token)?,
     )
     .with_scoped_auth(authority.clone());
-    http_cfg.session_idle_timeout = Duration::from_millis(120);
+    http_cfg.session_idle_timeout = Duration::from_millis(500);
     let endpoint = http::Endpoint::bind(http_cfg)?;
     let url = format!("http://{}/", endpoint.local_addr()?);
     let (stop, mut stopping) = tokio::sync::watch::channel(false);
@@ -8042,7 +8042,6 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
         serde_json::from_str(text).unwrap()
     };
 
-    let scan_sess = init_session(&node_token);
     let probe_sess = init_session(&node_token);
     let hosted_sess = init_session(&hosted_token);
 
@@ -8056,6 +8055,20 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
         .as_str()
         .unwrap()
         .to_owned();
+
+    // Prebuild background HTTP clients before opening `scan_sess` so parallel debug
+    // load cannot expire `scan_sess` during client setup before Phase A enters
+    // `prepare_pending`, while still reusing `scan_sess` across Phases A -> B -> C.
+    let bg_client_a = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let bg_client_b = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let bg_client_c = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let scan_sess = init_session(&node_token);
 
     // Helper: assert BOTH node config_inspect AND hosted scoped tool return while scan is parked.
     let assert_concurrent_calls_unblocked = |base_id: u64| {
@@ -8073,7 +8086,7 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
         assert!(hosted_res["result"]["content"].is_array());
     };
 
-    // Phase A: parked apply=false dry-run (also sleeps past 120ms session_idle_timeout).
+    // Phase A: parked apply=false dry-run (also sleeps past 500ms session_idle_timeout).
     let (rel_tx, rel_rx) = mpsc::channel();
     *release_slot.lock().unwrap() = Some(rel_rx);
     let url_a = url.clone();
@@ -8087,11 +8100,7 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
         "apply": false,
     });
     let bg_a = thread::spawn(move || -> Value {
-        let c = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-        let resp = c
+        let resp = bg_client_a
             .post(&url_a)
             .bearer_auth(&token_a)
             .header("Accept", "application/json, text/event-stream")
@@ -8111,7 +8120,7 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
     parked_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("apply=false scan parked");
-    thread::sleep(Duration::from_millis(180));
+    thread::sleep(Duration::from_millis(650));
     assert_concurrent_calls_unblocked(20);
     rel_tx.send(()).unwrap();
     let dry = parse_text_json(&bg_a.join().unwrap());
@@ -8120,6 +8129,15 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
     assert_eq!(dry["copied_blob_count"], 0);
     assert!(dry["closure_blob_count"].as_u64().unwrap() >= 4);
     assert_eq!(activity.count(), 0);
+    // Same-session reuse immediately after parked Phase A proves post-finish touch refreshed `scan_sess`.
+    let post_a_inspect = parse_text_json(&call_tool(
+        &node_token,
+        &scan_sess,
+        25,
+        "config_inspect",
+        json!({}),
+    ));
+    assert!(post_a_inspect["observation"].is_string());
 
     // Phase B: parked apply=true external import across ALL THREE off-worker boundaries:
     //   1. external scan,
@@ -8145,11 +8163,7 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
         "apply": true,
     });
     let bg_b = thread::spawn(move || -> Value {
-        let c = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-        let resp = c
+        let resp = bg_client_b
             .post(&url_b)
             .bearer_auth(&token_b)
             .header("Accept", "application/json, text/event-stream")
@@ -8194,8 +8208,17 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
     assert_eq!(applied["attached_views_settled"], true);
     assert_eq!(applied["closure_blobs_digest"], dry["closure_blobs_digest"]);
     assert_eq!(activity.count(), 0);
+    // Same-session reuse immediately after apply=true finalization proves `scan_sess` survived Phase B.
+    let post_b_inspect = parse_text_json(&call_tool(
+        &node_token,
+        &scan_sess,
+        45,
+        "config_inspect",
+        json!({}),
+    ));
+    assert!(post_b_inspect["observation"].is_string());
 
-    // Phase C: parked config_inspect_collection_closure.
+    // Phase C: parked config_inspect_collection_closure (reusing `scan_sess`).
     let (rel_tx, rel_rx) = mpsc::channel();
     *release_slot.lock().unwrap() = Some(rel_rx);
     let url_c = url.clone();
@@ -8206,11 +8229,7 @@ fn external_import_and_closure_inspect_offload_do_not_block_config_inspect_or_ho
         "commit_pairs": applied["commit_pairs"],
     });
     let bg_c = thread::spawn(move || -> Value {
-        let c = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-        let resp = c
+        let resp = bg_client_c
             .post(&url_c)
             .bearer_auth(&token_c)
             .header("Accept", "application/json, text/event-stream")
