@@ -335,8 +335,10 @@ impl ResidentModel for Mini {
             self.provision.memory_chars,
         ))
     }
-    fn visual_impression_model_root(&self) -> Option<Id> {
-        self.options.vision.then_some(self.options.root)
+    fn visual_impression_model(&self) -> Option<(Id, usize)> {
+        self.options
+            .vision
+            .then_some((self.options.root, drive::context::DEFAULT_NVFP4_VISUAL_HIDDEN))
     }
     fn folds(&self) -> bool {
         false
@@ -855,8 +857,11 @@ mod tests {
                 watcher_slot: Arc::new(Mutex::new(None)),
             }
         };
-        assert_eq!(make_mini(false).visual_impression_model_root(), None);
-        assert_eq!(make_mini(true).visual_impression_model_root(), Some(root));
+        assert_eq!(make_mini(false).visual_impression_model(), None);
+        assert_eq!(
+            make_mini(true).visual_impression_model(),
+            Some((root, drive::context::DEFAULT_NVFP4_VISUAL_HIDDEN))
+        );
     }
 
     #[test]

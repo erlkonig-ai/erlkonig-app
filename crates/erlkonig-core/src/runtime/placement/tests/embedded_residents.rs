@@ -42,7 +42,7 @@ struct Model(
     Arc<Measurements>,
     usize,
     Option<(drive::context::ModelBudget, usize)>,
-    Option<Id>,
+    Option<(Id, usize)>,
     Option<String>,
 );
 impl Model {
@@ -52,10 +52,10 @@ impl Model {
     fn with_visual_memory(
         mut self,
         budget: (drive::context::ModelBudget, usize),
-        visual_root: Option<Id>,
+        visual_model: Option<(Id, usize)>,
     ) -> Self {
         self.2 = Some(budget);
-        self.3 = visual_root;
+        self.3 = visual_model;
         self
     }
     fn with_soma_url(mut self, url: String) -> Self {
@@ -76,7 +76,7 @@ impl ResidentModel for Model {
     fn memory_budget(&self) -> Option<(drive::context::ModelBudget, usize)> {
         self.2
     }
-    fn visual_impression_model_root(&self) -> Option<Id> {
+    fn visual_impression_model(&self) -> Option<(Id, usize)> {
         self.3
     }
     fn folds(&self) -> bool {
@@ -174,7 +174,7 @@ impl ResidentSessions for Model {
             .fetch_add(1, Ordering::SeqCst);
         let mem = faculties::memory::Memory::with_storage(storage.clone());
         let model_root = self.3.unwrap();
-        let _ = mem.pending_visual_impressions(model_root)?;
+        let _ = mem.pending_visual_impressions(model_root.0)?;
         storage.finish(Ok(()))
     }
 }
@@ -1215,7 +1215,7 @@ fn embedded_resident_loads_visual_impression_for_matching_model_root() -> Result
     // 1) Matching visual_impression_model_root receives the attached NVFP4 impression bytes.
     {
         let temp = tempfile::tempdir()?;
-        let model = Model::new(1).with_visual_memory(budget, Some(model_a));
+        let model = Model::new(1).with_visual_memory(budget, Some((model_a, 2304)));
         let (fixture, publisher) = declared(&temp, &model, &[NAMES[0]])?;
         let mem = faculties::memory::Memory::with_storage(publisher.storage().clone());
         let created = mem.create_by("seen on the wooden desk", None, &[], None)?;
@@ -1246,7 +1246,7 @@ fn embedded_resident_loads_visual_impression_for_matching_model_root() -> Result
     // 2) Mismatched visual_impression_model_root receives zero impressions cleanly.
     {
         let temp = tempfile::tempdir()?;
-        let model = Model::new(1).with_visual_memory(budget, Some(model_other));
+        let model = Model::new(1).with_visual_memory(budget, Some((model_other, 2304)));
         let (fixture, publisher) = declared(&temp, &model, &[NAMES[0]])?;
         let mem = faculties::memory::Memory::with_storage(publisher.storage().clone());
         let created = mem.create_by("seen on the wooden desk", None, &[], None)?;
@@ -1270,7 +1270,7 @@ fn embedded_resident_loads_visual_impression_for_matching_model_root() -> Result
         publisher.storage().close()?;
     }
 
-    // 3) Disabled vision (visual_impression_model_root = None) never starts visual maintainer.
+    // 3) Disabled vision (visual_impression_model = None) never starts visual maintainer.
     {
         let temp = tempfile::tempdir()?;
         let model = Model::new(1).with_visual_memory(budget, None);
@@ -1280,6 +1280,58 @@ fn embedded_resident_loads_visual_impression_for_matching_model_root() -> Result
             !model.0.wake_visual_impressions.lock().unwrap().is_empty()
         });
         assert_eq!(model.0.visual_maintainer_starts.load(Ordering::SeqCst), 0);
+        runtime.finish()?;
+        publisher.storage().close()?;
+    }
+
+    // 4) Nano width (hidden=3072): resolves 27,648 B (16x1728) and 20,736 B (12x1728)
+    //    tagged with nano_root while excluding Mini's 20,736 B (16x1296) tagged with model_a.
+    {
+        let nano_root = genid().id;
+        let nano_k16 = vec![0x6Bu8; 16 * 1728]; // 27,648 B (fails if hidden defaults to 2304!)
+        let nano_k12 = vec![0x7Cu8; 12 * 1728]; // 20,736 B (same byte length as Mini K=16)
+        let mini_k16 = vec![0x8Du8; 16 * 1296]; // 20,736 B under model_a
+        let temp = tempfile::tempdir()?;
+        let model = Model::new(1).with_visual_memory(budget, Some((nano_root, 3072)));
+        let (fixture, publisher) = declared(&temp, &model, &[NAMES[0]])?;
+        let mem = faculties::memory::Memory::with_storage(publisher.storage().clone());
+        let c1 = mem.create_by("nano k16 desk scene", None, &[], None)?;
+        mem.attach_visual_impression(
+            c1.id,
+            nano_root,
+            &nano_k16,
+            None,
+            "nvfp4-nano-spatial-v1",
+            faculties::memory::VisualImpressionOrigin::Live,
+        )?;
+        let c2 = mem.create_by("nano k12 vs mini k16 scene", None, &[], None)?;
+        mem.attach_visual_impression(
+            c2.id,
+            model_a,
+            &mini_k16,
+            None,
+            "nvfp4-spatial-v1",
+            faculties::memory::VisualImpressionOrigin::Live,
+        )?;
+        mem.attach_visual_impression(
+            c2.id,
+            nano_root,
+            &nano_k12,
+            None,
+            "nvfp4-nano-spatial-v1",
+            faculties::memory::VisualImpressionOrigin::Live,
+        )?;
+        let mut runtime = fixture.start()?;
+        wait(&runtime, || {
+            !model.0.wake_visual_impressions.lock().unwrap().is_empty()
+        });
+        let seen = model.0.wake_visual_impressions.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1.len(), 2);
+        assert!(seen[0].1.contains(&nano_k16));
+        assert!(seen[0].1.contains(&nano_k12));
+        assert!(!seen[0].1.contains(&mini_k16));
+        assert_eq!(model.0.visual_maintainer_starts.load(Ordering::SeqCst), 1);
         runtime.finish()?;
         publisher.storage().close()?;
     }

@@ -30,7 +30,9 @@ pub trait ResidentModel: Send + Sync {
     fn slots(&self) -> usize;
     fn system(&self, name: &str) -> String;
     fn memory_budget(&self) -> Option<(ModelBudget, usize)>;
-    fn visual_impression_model_root(&self) -> Option<Id> {
+    /// Optional `(model_root, hidden_width)` pair for resolving and maintaining
+    /// `KIND_VISUAL_IMPRESSION_NVFP4` cover memories (`2304` for Mini, `3072` for Nano).
+    fn visual_impression_model(&self) -> Option<(Id, usize)> {
         None
     }
     fn folds(&self) -> bool;
@@ -66,7 +68,7 @@ pub trait ResidentSessions: Send + Sync {
     ) -> Result<(PreparedShell, Box<dyn Mind>)>;
     /// Start background visual-impression maintenance once the model is bound,
     /// using an independent workspace `Storage` borrow. Called at most once
-    /// when [`ResidentModel::visual_impression_model_root`] is `Some(_)`.
+    /// when [`ResidentModel::visual_impression_model`] is `Some(_)`.
     fn start_visual_impressions(&self, storage: Storage) -> Result<()> {
         storage.finish(Ok(()))
     }
@@ -351,7 +353,7 @@ impl Residents {
         let spawn = spawn.clone();
         let tools = session();
         let faculties = self.faculties.clone();
-        let mut visual_storage = if model.visual_impression_model_root().is_some()
+        let mut visual_storage = if model.visual_impression_model().is_some()
             && !visual_started.swap(true, Ordering::AcqRel)
         {
             Some(session())
@@ -611,7 +613,10 @@ fn live(
         config.wake_selection.about = view.briefed.current_text.clone();
         config.wake_selection.preferred_author = existing.as_ref().map(|state| state.person);
         config.wake_selection.neutral_sealed_min_level = Some(1);
-        config.wake_selection.visual_impression_model_root = model.visual_impression_model_root();
+        if let Some((root, hidden)) = model.visual_impression_model() {
+            config.wake_selection.visual_impression_model_root = Some(root);
+            config.wake_selection.visual_impression_hidden = Some(hidden);
+        }
         config
     });
     ensure!(
@@ -659,7 +664,7 @@ fn live(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Some(storage) = visual_storage.take() {
         if let Err(error) = sessions.start_visual_impressions(storage) {
-            eprintln!("Mini visual impression maintainer start failed: {error:#}");
+            eprintln!("Local visual impression maintainer start failed: {error:#}");
         }
     }
     let mut prepared = PreparedShell::workspace_with_presentation(
