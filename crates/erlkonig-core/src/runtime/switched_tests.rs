@@ -284,6 +284,22 @@ fn a_switched_node_reports_its_typed_handle_in_status_config_inspect_and_health_
                 .is_none(),
             "no health observer is named by an Ed25519 key"
         );
+        // Beside H, the observer says its placement name as Spawn's `host`,
+        // a name for the peer view to read: the retained key's public half,
+        // and only that.
+        let places: Vec<ed25519_dalek::VerifyingKey> = find!(
+            place: ed25519_dalek::VerifyingKey,
+            pattern!(&facts, [{ _?node @
+                health::endpoint_key: &handle,
+                faculties::schemas::spawn::spawn::host: ?place,
+            }])
+        )
+        .collect();
+        assert!(!places.is_empty(), "the observer says its placement name");
+        assert!(
+            places.iter().all(|key| hex::encode(key.as_bytes()) == place),
+            "only the retained key's public half: {places:?}"
+        );
         app.finish().unwrap();
     }
     let snapshot = crate::node_store::read_only_snapshot_as(

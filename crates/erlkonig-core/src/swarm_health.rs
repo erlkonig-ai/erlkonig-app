@@ -120,6 +120,19 @@ impl Reporter {
         };
         if fresh {
             report += health_record::vocabulary();
+            // A switched node's observer is named by H, which no reader can
+            // relate to the placement name Spawn uses for this host (goal
+            // 7df30368). Say the placement name beside it, once per session,
+            // as Spawn's own `host` attribute: a name the viewer's peer view
+            // reads, never the observer's identity, never an authority. A
+            // legacy observer's endpoint already is its placement name.
+            if let crate::node_keys::NodeWriter::Keyed(keyed) = &node.writer {
+                let observer = entity! { health_record::attrs::endpoint_key: keyed.handle() };
+                let anchor = observer.root().expect("observer entity has one root");
+                report += entity! { ExclusiveId::force_ref(&anchor) @
+                    faculties::schemas::spawn::spawn::host: node.writer.place(),
+                };
+            }
         }
         node.writer.commit(&mut node.pile, collection, report)?;
         node.pile.flush()?;
