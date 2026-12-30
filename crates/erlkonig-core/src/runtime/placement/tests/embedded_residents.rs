@@ -413,6 +413,21 @@ fn wait(runtime: &Runtime, condition: impl Fn() -> bool) {
         thread::sleep(Duration::from_millis(10));
     }
 }
+const NEWS_ROLES: &[(Id, &str)] = &[
+        (
+            faculties::schemas::swarm_health::DEFAULT_SCOPE_ID,
+            "swarm-health",
+        ),
+        (
+            faculties::schemas::orient::RECEIPTS_SCOPE_ID,
+            "orient-receipts",
+        ),
+        (faculties::schemas::discord::DEFAULT_SCOPE_ID, "discord"),
+        (faculties::schemas::mail::DEFAULT_SCOPE_ID, "mail"),
+        (faculties::schemas::teams::DEFAULT_SCOPE_ID, "teams"),
+        (faculties::schemas::habit::DEFAULT_SCOPE_ID, "habit"),
+];
+
 fn declared(temp: &tempfile::TempDir, model: &Model, names: &[&str]) -> Result<(Scratch, Spawn)> {
     let (layout, signer) = scratch_identity(&temp.path().join("node"))?;
     let policy = triblespace::core::collection::private_policy(signer.verifying_key());
@@ -437,6 +452,12 @@ fn declared(temp: &tempfile::TempDir, model: &Model, names: &[&str]) -> Result<(
     ] {
         let collection = node.writer.private_collection(&mut node.pile, name)?;
         workspace.routes.insert(role, collection.handle());
+    }
+    if model.0.camera_wake {
+        for &(role, name) in NEWS_ROLES {
+            let collection = node.writer.private_collection(&mut node.pile, name)?;
+            workspace.routes.insert(role, collection.handle());
+        }
     }
     fixture.provision.workspace = node.put_workspace(&view, &workspace)?;
     node.close()?;
@@ -1348,20 +1369,7 @@ fn check_resident_goals(non_delegating: bool) -> Result<()> {
         .insert(FACULTY_SELECTION_SCOPE_ID, selection.handle());
     // A real asynchronous guest call can park the shell while it runs.
     // Its host-side Orient wait needs the ordinary news sources too.
-    for (role, name) in [
-        (
-            faculties::schemas::swarm_health::DEFAULT_SCOPE_ID,
-            "swarm-health",
-        ),
-        (
-            faculties::schemas::orient::RECEIPTS_SCOPE_ID,
-            "orient-receipts",
-        ),
-        (faculties::schemas::discord::DEFAULT_SCOPE_ID, "discord"),
-        (faculties::schemas::mail::DEFAULT_SCOPE_ID, "mail"),
-        (faculties::schemas::teams::DEFAULT_SCOPE_ID, "teams"),
-        (faculties::schemas::habit::DEFAULT_SCOPE_ID, "habit"),
-    ] {
+    for &(role, name) in NEWS_ROLES {
         let collection = node.writer.private_collection(&mut node.pile, name)?;
         workspace.routes.insert(role, collection.handle());
     }
@@ -1666,7 +1674,7 @@ fn embedded_resident_camera_change_unparks_without_messages() -> Result<()> {
         while !stop_flag.load(Ordering::Acquire) {
             next_seq += 1;
             let phase = server_phase.load(Ordering::Acquire);
-            let bytes = match phase { 0 => FIRST, 1 => &b"corrupt"[..], _ => LATEST };
+            let bytes = match phase { 0 => FIRST, 1 => &[0xff, 0xd8, 0xff, 0xd9][..], _ => LATEST };
             let mut record = rec_bytes[..56].to_vec();
             record[16..24].copy_from_slice(&next_seq.to_le_bytes());
             record[32..40].copy_from_slice(&(mono_ns + next_seq * 100_000_000).to_le_bytes());
@@ -1758,6 +1766,7 @@ fn embedded_resident_camera_change_unparks_without_messages() -> Result<()> {
     assert!(model.0.sensed.lock().unwrap().iter().any(|(_, _, bytes, cap)| {
         bytes == LATEST && matches!(cap, Some(drive::world::CaptureTiming::CameraSceneChange(h, score)) if h.epoch == epoch && f32::from_bits(*score) >= 0.12)
     }));
+    assert_eq!(camera_hits.load(Ordering::Acquire), 1, "corrupt image must not reconnect transport");
     let refused = model.0.refused_camera.lock().unwrap().expect("one refused preview");
     assert!(!model.0.sensed.lock().unwrap().iter().any(|(_, _, _, cap)| {
         matches!(cap, Some(drive::world::CaptureTiming::CameraSceneChange(h, _)) if h.seq == refused)
