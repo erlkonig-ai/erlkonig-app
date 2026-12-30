@@ -26,8 +26,16 @@ mod audience;
 mod coverage;
 #[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
 mod local_turns;
+#[cfg(feature = "wake-compare")]
+mod wake_compare;
 
 const TOOLS: &[Tool] = &[
+    #[cfg(feature = "wake-compare")]
+    Tool {
+        name: "config_local_wake_compare",
+        description: "Pure read-only CPU comparison of one frozen workspace snapshot (Memory cover, Knowledge beliefs, Goals board, and optional completed text Archive moment) priced through the Mini and Nano chat codecs under equal journal allowance first, plus an optional separate hypothetical Nano allowance. Zero model execution, zero CUDA, zero writes. Returns Summary counts only unless include_private_recall=true. Distinguishes remaining_window_tokens from signed policy_headroom_tokens, labels recall counts as selected_journal_entries, and reports source_gaps independently.",
+        input_schema: r#"{"type":"object","properties":{"workspace":{"type":"string"},"persona":{"type":"string"},"system_prompt":{"type":"string"},"memory_chars":{"type":"integer","minimum":0},"compare_nano_memory_chars":{"type":"integer","minimum":0},"mini_model":{"type":"object","properties":{"collection":{"type":"string"},"root":{"type":"string"},"pile":{"type":"string"}},"required":["collection","root"],"additionalProperties":false},"nano_model":{"type":"object","properties":{"collection":{"type":"string"},"root":{"type":"string"},"pile":{"type":"string"}},"required":["collection","root"],"additionalProperties":false},"about":{"type":"string"},"archive_tip":{"type":"string"},"resume_note":{"type":"string"},"context_window_tokens":{"type":"integer","minimum":1},"response_floor_tokens":{"type":"integer","minimum":0},"mini_initial_token_limit":{"type":"integer","minimum":0},"nano_initial_token_limit":{"type":"integer","minimum":0},"reasoning_effort":{"type":"string","enum":["none","low","high","max"]},"neutral_sealed_min_level":{"type":"integer","minimum":0},"writable":{"type":"boolean"},"delegate":{"type":"boolean"},"include_private_recall":{"type":"boolean"}},"required":["workspace","persona","system_prompt","memory_chars","mini_model","nano_model"],"additionalProperties":false}"#,
+    },
     #[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
     Tool {
         name: "config_local_turns",
@@ -556,6 +564,11 @@ impl ConfigMcp {
             .config()
             .context("node configuration is unavailable; native data recovery is required")?;
         let result = match name {
+            #[cfg(feature = "wake-compare")]
+            "config_local_wake_compare" => {
+                drop(guard);
+                wake_compare::inspect(&view, mcp::decode_arguments(arguments)?)?
+            }
             #[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
             "config_local_turns" => {
                 let signer = node.writer.id();

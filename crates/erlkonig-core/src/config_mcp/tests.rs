@@ -1,4 +1,8 @@
 use super::*;
+
+#[cfg(feature = "wake-compare")]
+#[path = "wake_compare_tests.rs"]
+mod wake_compare_tests;
 use crate::{
     config::Bootstrap, init, node_store::NodeStore, workspace_dispatch::WorkspaceDispatch,
 };
