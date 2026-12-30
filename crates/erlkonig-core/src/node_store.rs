@@ -31,6 +31,7 @@ use crate::node_schema as attrs;
 use crate::workspace::Workspace;
 
 mod direct_migration;
+pub(crate) mod external_import;
 
 /// Structured dry-run / apply audit receipt for [`NodeStore::consolidate_workspace`].
 #[derive(Clone, Debug)]

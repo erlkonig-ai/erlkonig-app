@@ -103,6 +103,16 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"successor_workspace":{"type":"string"},"destination":{"type":"string"},"scope":{"type":"string","enum":["all_workspace_roles"]},"apply":{"type":"boolean","default":false}},"required":["observation","source_workspace","destination","scope"],"additionalProperties":false}"#,
     },
     Tool {
+        name: "config_import_external_collection",
+        description: "Owner-mediated native import of one external read-only pile's collection into an existing destination collection admitted for both READ and WRITE by this node (e.g., importing Mistral 5 Nano from a standalone read-only model pile into D_private). Dry-run by default (apply=false writes nothing and drops the node lock while scanning). Opens source_pile strictly read-only and refuses if source_pile is this node's own pile. Walks the exact transitive 32-byte blob closure from every admitted (data, metadata) commit pair (matching triblespace held sets), validates every archive as CanonicalTribles and every blob by BLAKE3 integrity, copies all missing closure blobs and flushes BEFORE appending any signed commit record, proves missing_after=0, outstanding_after=0, and missing_blobs_after=0 on a fresh snapshot, and runs bounded Succinct+Rank9 warm-up. Returns canonical commit_pairs, commit_pairs_digest, closure_blob_count, closure_blob_bytes, and closure_blobs_digest so remote peers (such as Mac) can verify post-sync arrival via config_inspect_collection_closure without copying the external pile file. Trusted owner MCP only; Config is never modified.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_pile":{"type":"string","minLength":1},"source_collection":{"type":"string","minLength":1},"destination":{"type":"string","minLength":1},"apply":{"type":"boolean","default":false}},"required":["observation","source_pile","source_collection","destination"],"additionalProperties":false}"#,
+    },
+    Tool {
+        name: "config_inspect_collection_closure",
+        description: "Pure read-only local-snapshot check of a named set of (data, metadata) commit pairs inside one READ-admitted collection on this node (e.g., post-sync verification on Stars or Mac against a Sky config_import_external_collection receipt). Zero writes, zero network fetches, and never materializes unrelated commits in the collection. Because the 32-byte word scan walks only resident blobs, compare closure_blob_count, closure_blob_bytes, and closure_blobs_digest directly against the verified source import receipt (not merely missing_commit_pairs=[]). Also reports unresident/invalid archives, unreadable blobs, Rank9 index coverage strictly for the requested commits, and held-set readiness.",
+        input_schema: r#"{"type":"object","properties":{"collection":{"type":"string","minLength":1},"commit_pairs":{"type":"array","minItems":1,"items":{"type":"object","properties":{"data":{"type":"string","minLength":1},"metadata":{"type":"string","minLength":1}},"required":["data","metadata"],"additionalProperties":false}}},"required":["collection","commit_pairs"],"additionalProperties":false}"#,
+    },
+    Tool {
         name: "config_switch_workspace_destination",
         description: "Switch an exact current saved-role workspace onto an agreed existing readable collection handle without copying data (works for both read/write and read-only peers). Requires scope='all_workspace_roles' and an exact blake3:<64-hex> destination (never 'new'). Preview by default (apply=false writes nothing). Blocks unless local READ is met on all saved source roots and destination, missing_in_destination_count is 0, source/destination unavailable and undecided counts are 0, unresident_destination_archives is 0, legacy_keyed counts are 0, and there is no Config/reporting overlap or unrelated workspace aliasing. On apply, drains affected local placement, preserves anchor and label, records immutable workspace_source_routes evidence for post-switch catch-up, and selects destination for sync without changing old root sync choices. Existing declaration rights and delivery profiles do not transfer; reprovision explicitly.",
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"destination":{"type":"string"},"scope":{"type":"string","enum":["all_workspace_roles"]},"apply":{"type":"boolean","default":false}},"required":["observation","source_workspace","destination","scope"],"additionalProperties":false}"#,
@@ -299,6 +309,31 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportExternalCollection {
+    observation: String,
+    source_pile: String,
+    source_collection: String,
+    destination: String,
+    #[serde(default)]
+    apply: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommitPairArg {
+    data: String,
+    metadata: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectCollectionClosure {
+    collection: String,
+    commit_pairs: Vec<CommitPairArg>,
 }
 
 #[derive(Deserialize)]
@@ -1095,6 +1130,128 @@ impl ConfigMcp {
                         "outstanding_after": c.outstanding_after,
                         "attached_views_settled": c.attached_views_settled,
                     })),
+                })
+            }
+            "config_import_external_collection" => {
+                let args: ImportExternalCollection = mcp::decode_arguments(arguments)?;
+                current(&view, &args.observation)?;
+                let source_collection = parse_handle(&args.source_collection)?;
+                let destination = parse_handle(&args.destination)?;
+                let dest_snap = node.pile.snapshot()?;
+                let mut shared_pile = node.pile.clone();
+                let owner_meta = node.backing_file_metadata().ok();
+                let signer = node.writer.id();
+                // Drop the node mutex during external read-only scan, 32-byte
+                // blob-closure walk, and multi-gigabyte blob staging so concurrent
+                // config reads stay responsive.
+                drop(guard);
+                let prepared = crate::node_store::external_import::prepare_external_import(
+                    &dest_snap,
+                    owner_meta.as_ref(),
+                    &signer,
+                    std::path::Path::new(&args.source_pile),
+                    source_collection,
+                    destination,
+                )?;
+                let report = if args.apply {
+                    let staged = crate::node_store::external_import::stage_missing_closure_blobs(
+                        &mut shared_pile,
+                        &prepared,
+                    )?;
+                    let mut guard = self.node.lock().unwrap_or_else(|error| error.into_inner());
+                    let node = guard.as_mut().context("node store is closed")?;
+                    node.apply_external_import(&view, prepared, staged)?
+                } else {
+                    prepared.into_dry_run_report()
+                };
+                let handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+                let ready = report.blockers.is_empty();
+                json!({
+                    "applied": report.applied,
+                    "ready_to_apply": ready,
+                    "config_unchanged": true,
+                    "blockers": report.blockers,
+                    "source_collection": handle(report.source_collection),
+                    "destination": handle(report.destination),
+                    "admitted_pairs": report.admitted_pairs,
+                    "carried_net_new": report.carried_net_new,
+                    "already_in_target": report.already_in_target,
+                    "unadmitted_skipped": report.unadmitted_skipped,
+                    "source_invalid_signatures": report.source_invalid_signatures,
+                    "source_unavailable": report.source_unavailable,
+                    "source_undecided": report.source_undecided,
+                    "unresident_source_archives": report.unresident_source_archives,
+                    "invalid_source_archives": report.invalid_source_archives,
+                    "unreadable_source_blobs": report.unreadable_source_blobs,
+                    "target_unavailable": report.target_unavailable,
+                    "target_undecided": report.target_undecided,
+                    "target_signer_undecided": report.target_signer_undecided,
+                    "target_unresident_archives": report.target_unresident_archives,
+                    "closure_blob_count": report.closure_blob_count,
+                    "closure_blob_bytes": report.closure_blob_bytes,
+                    "already_resident_blobs": report.already_resident_blobs,
+                    "missing_in_destination_blobs": report.missing_in_destination_blobs,
+                    "missing_in_destination_bytes": report.missing_in_destination_bytes,
+                    "copied_blob_count": report.copied_blob_count,
+                    "copied_blob_bytes": report.copied_blob_bytes,
+                    "commit_pairs_digest": report.commit_pairs_digest,
+                    "closure_blobs_digest": report.closure_blobs_digest,
+                    "commit_pairs": report
+                        .commit_pairs
+                        .into_iter()
+                        .map(|(data, metadata)| json!({
+                            "data": handle(data.into()),
+                            "metadata": handle(metadata),
+                        }))
+                        .collect::<Vec<_>>(),
+                    "commit_pairs_truncated": report.commit_pairs_truncated,
+                    "missing_after": report.missing_after,
+                    "outstanding_after": report.outstanding_after,
+                    "missing_blobs_after": report.missing_blobs_after,
+                    "attached_views_settled": report.attached_views_settled,
+                })
+            }
+            "config_inspect_collection_closure" => {
+                let args: InspectCollectionClosure = mcp::decode_arguments(arguments)?;
+                let collection = parse_handle(&args.collection)?;
+                let mut pairs = BTreeSet::new();
+                for pair in &args.commit_pairs {
+                    pairs.insert((parse_handle(&pair.data)?.into(), parse_handle(&pair.metadata)?));
+                }
+                let snapshot = node.pile.snapshot()?;
+                let signer = node.writer.id();
+                drop(guard);
+                let report = crate::node_store::external_import::inspect_collection_closure(
+                    &snapshot, signer, collection, &pairs,
+                )?;
+                let handle = |h: CollectionHandle| format!("blake3:{}", hex::encode(h.raw));
+                json!({
+                    "collection": handle(report.collection),
+                    "requested_pairs": report.requested_pairs,
+                    "admitted_pairs": report.admitted_pairs,
+                    "missing_commit_pairs": report
+                        .missing_commit_pairs
+                        .into_iter()
+                        .map(|(data, metadata)| json!({
+                            "data": handle(data.into()),
+                            "metadata": handle(metadata),
+                        }))
+                        .collect::<Vec<_>>(),
+                    "collection_unavailable": report.collection_unavailable,
+                    "collection_undecided": report.collection_undecided,
+                    "unresident_archives": report.unresident_archives,
+                    "invalid_archives": report.invalid_archives,
+                    "unreadable_blobs": report.unreadable_blobs,
+                    "closure_blob_count": report.closure_blob_count,
+                    "closure_blob_bytes": report.closure_blob_bytes,
+                    "commit_pairs_digest": report.commit_pairs_digest,
+                    "closure_blobs_digest": report.closure_blobs_digest,
+                    "rank9_available": report.rank9_available,
+                    "indexed_requested_commits": report.indexed_requested_commits,
+                    "uncovered_requested_commits": report.uncovered_requested_commits,
+                    "held_set_ready": report.held_set_ready,
+                    "held_set_missing_closure_blobs": report.held_set_missing_closure_blobs,
+                    "local_snapshot_only": true,
                 })
             }
             "config_switch_workspace_destination" => {

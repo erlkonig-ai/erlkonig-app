@@ -7417,3 +7417,373 @@ fn carry_reports_attached_views_settled_and_existing_target_allows_partial_upkee
     assert!(format!("{err:#}").contains("did not settle"), "{err:#}");
     Ok(())
 }
+
+#[test]
+fn external_collection_import_carries_exact_blob_closure_and_closure_inspect_detects_partial_sync() -> Result<()> {
+    use ed25519_dalek::SigningKey;
+    use triblespace::core::blob::{Blob, Bytes};
+    use triblespace::core::blob::encodings::UnknownBlob;
+    use triblespace::core::collection::{
+        AdmissionPolicy, Collection, CollectionPolicy, CollectionStoreExt,
+    };
+    use triblespace::core::repo::pile::Pile;
+    use triblespace::core::repo::{
+        BlobStoreGet, BlobStorePut, KeyedCommitStore, StorageFlush,
+    };
+
+    // 1. Build a standalone read-only (0444) external model pile with:
+    //    - an admitted commit referencing a nested SimpleArchive AND an opaque weight blob,
+    //    - an unadmitted commit from a stranger (must be skipped & counted),
+    //    - an unreferenced orphan blob (must NOT be copied).
+    let ext_dir = tempfile::tempdir()?;
+    let ext_pile_path = ext_dir.path().join("model.pile");
+    std::fs::File::create(&ext_pile_path)?;
+    let ext_signer = SigningKey::from_bytes(&[0x51; 32]);
+    let stranger_signer = SigningKey::from_bytes(&[0x52; 32]);
+    let (src_col_handle, weight_handle, nested_handle, orphan_handle, model_root_id) = {
+        let mut pile = Pile::open(&ext_pile_path)?;
+        let col = pile.collection(
+            "ext-nano-model",
+            CollectionPolicy::new(
+                AdmissionPolicy::Open,
+                AdmissionPolicy::direct(ext_signer.verifying_key()),
+            ),
+        )?;
+
+        let weight_bytes = b"simulated-nano-tensor-weight-payload-0123456789abcdef".to_vec();
+        let weight_handle = pile.put::<UnknownBlob, _>(Blob::<UnknownBlob>::new(
+            Bytes::from_source(weight_bytes),
+        ))?;
+        let orphan_handle = pile.put::<UnknownBlob, _>(Blob::<UnknownBlob>::new(
+            Bytes::from_source(b"orphan-blob-never-referenced-in-source".to_vec()),
+        ))?;
+
+        // Nested SimpleArchive blob referencing `weight_handle` (tests 2-hop transitive closure).
+        let nested_id = genid();
+        let weight_as_archive: Inline<inlineencodings::Handle<blobencodings::SimpleArchive>> =
+            *weight_handle.as_transmute();
+        let nested_facts = entity! {
+            &nested_id @
+            metadata::name: "nested-tensor-manifest",
+            attrs::workspace_source_routes: weight_as_archive,
+        };
+        let nested_handle = pile.put::<blobencodings::SimpleArchive, _>(nested_facts)?;
+
+        // Top-level admitted commit referencing `nested_handle`.
+        let model_root = genid();
+        let commit_facts = entity! {
+            &model_root @
+            metadata::name: "nano-model-root-fixture",
+            attrs::workspace_source_routes: nested_handle,
+        };
+        pile.commit(col, &ext_signer, commit_facts)?;
+
+        // Unadmitted commit by stranger (must be skipped).
+        let rogue_id = genid();
+        let rogue_facts = entity! { &rogue_id @ metadata::name: "unadmitted-stranger-fact" };
+        pile.commit(col, &stranger_signer, rogue_facts)?;
+
+        pile.flush()?;
+        pile.close()?;
+        (col.handle(), weight_handle, nested_handle, orphan_handle, model_root.id)
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ext_pile_path, std::fs::Permissions::from_mode(0o444))?;
+    }
+
+    // 2. Set up a switched ML-DSA-44 owner with a single-collection destination (`D_private` shape)
+    //    holding pre-existing unrelated facts.
+    let f = Fixture::with_keyed(true);
+    let created = f.call(
+        "config_create_workspace",
+        json!({
+            "observation": f.inspect()["observation"],
+            "label": "d-private-ext-import",
+            "destination": "new",
+        }),
+    )?;
+    let ws_id = created["workspace"].as_str().unwrap();
+    let dest_str = f.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(ws_id))
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dest_handle = parse_handle(&dest_str)?;
+    {
+        let mut g = f.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let col = Collection::<blobencodings::SimpleArchive>::open(&n.pile.snapshot()?, dest_handle)?;
+        let existing_id = genid();
+        let existing = entity! { &existing_id @ metadata::name: "preexisting-workspace-fact" };
+        n.writer.commit(&mut n.pile, col, existing)?;
+        n.pile.flush()?;
+    }
+    let src_str = format!("blake3:{}", hex::encode(src_col_handle.raw));
+    let ext_path_str = ext_pile_path.to_str().unwrap().to_owned();
+
+    // 3. Refusal controls before any write:
+    //    (a) relative source_pile path refused
+    assert!(
+        f.call(
+            "config_import_external_collection",
+            json!({
+                "observation": f.inspect()["observation"],
+                "source_pile": "relative/model.pile",
+                "source_collection": src_str,
+                "destination": dest_str,
+            }),
+        )
+        .is_err()
+    );
+    //    (b) owner's own pile refused
+    assert!(
+        f.call(
+            "config_import_external_collection",
+            json!({
+                "observation": f.inspect()["observation"],
+                "source_pile": f.config.binding.pile.to_str().unwrap(),
+                "source_collection": src_str,
+                "destination": dest_str,
+            }),
+        )
+        .is_err()
+    );
+    //    (c) unreadable destination refused
+    let bogus_dest = format!("blake3:{}", hex::encode([0x99u8; 32]));
+    assert!(
+        f.call(
+            "config_import_external_collection",
+            json!({
+                "observation": f.inspect()["observation"],
+                "source_pile": ext_path_str,
+                "source_collection": src_str,
+                "destination": bogus_dest,
+            }),
+        )
+        .is_err()
+    );
+
+    // 4. Dry-run (apply=false) writes ZERO blobs and ZERO commits.
+    let dry = f.call(
+        "config_import_external_collection",
+        json!({
+            "observation": f.inspect()["observation"],
+            "source_pile": ext_path_str,
+            "source_collection": src_str,
+            "destination": dest_str,
+        }),
+    )?;
+    assert_eq!(dry["applied"], false);
+    assert_eq!(dry["ready_to_apply"], true);
+    assert_eq!(dry["admitted_pairs"], 1);
+    assert_eq!(dry["carried_net_new"], 1);
+    assert_eq!(dry["already_in_target"], 0);
+    assert_eq!(dry["unadmitted_skipped"], 1);
+    // Closure includes commit data + metadata + nested archive + weight blob +
+    // referenced UTF8String/schema blobs (strictly >= 4, and MUST exclude orphan_handle).
+    // Standard schema metadata blobs already resident in the owner pile are deduplicated.
+    let expected_blobs = dry["closure_blob_count"].as_u64().unwrap();
+    let expected_already = dry["already_resident_blobs"].as_u64().unwrap();
+    let expected_missing = dry["missing_in_destination_blobs"].as_u64().unwrap();
+    assert!(expected_blobs >= 4, "closure={dry}");
+    assert!(expected_missing >= 4, "closure={dry}");
+    assert_eq!(expected_already + expected_missing, expected_blobs);
+    assert_eq!(dry["copied_blob_count"], 0);
+    {
+        let mut g = f.config.node.lock().unwrap();
+        let snap = g.as_mut().unwrap().pile.snapshot()?;
+        assert!(!snap.contains_blob(weight_handle)?);
+        assert!(!snap.contains_blob(orphan_handle)?);
+    }
+
+    // 5. Apply (apply=true): copies exact missing closure blobs, appends 1 keyed commit, settles Rank9.
+    let applied = f.call(
+        "config_import_external_collection",
+        json!({
+            "observation": f.inspect()["observation"],
+            "source_pile": ext_path_str,
+            "source_collection": src_str,
+            "destination": dest_str,
+            "apply": true,
+        }),
+    )?;
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["admitted_pairs"], 1);
+    assert_eq!(applied["carried_net_new"], 1);
+    assert_eq!(applied["copied_blob_count"], expected_missing);
+    assert_eq!(applied["missing_after"], 0);
+    assert_eq!(applied["outstanding_after"], 0);
+    assert_eq!(applied["missing_blobs_after"], 0);
+    assert_eq!(applied["attached_views_settled"], true);
+    assert_eq!(applied["commit_pairs_digest"], dry["commit_pairs_digest"]);
+    assert_eq!(applied["closure_blobs_digest"], dry["closure_blobs_digest"]);
+    let commit_pairs = applied["commit_pairs"].clone();
+    assert_eq!(commit_pairs.as_array().unwrap().len(), 1);
+
+    // Verify exact residency + indexed Rank9 visibility + orphan exclusion + preexisting fact preservation.
+    {
+        let mut g = f.config.node.lock().unwrap();
+        let snap = g.as_mut().unwrap().pile.snapshot()?;
+        assert!(snap.contains_blob(weight_handle)?);
+        assert!(snap.contains_blob(nested_handle)?);
+        assert!(!snap.contains_blob(orphan_handle)?);
+        let col = Collection::<blobencodings::SimpleArchive>::open(&snap, dest_handle)?;
+        let (facts, unread) = faculties::storage::stored_facts_read(&snap, col)?;
+        assert!(unread.is_empty(), "Rank9 must cover imported commit");
+        assert!(exists!(pattern!(&facts, [{ model_root_id @ metadata::name: "nano-model-root-fixture" }])));
+        assert!(exists!(pattern!(&facts, [{ _?e @ metadata::name: "preexisting-workspace-fact" }])));
+        assert!(!exists!(pattern!(&facts, [{ _?e @ metadata::name: "unadmitted-stranger-fact" }])));
+    }
+
+    // 6. Repeat apply is 100% idempotent (0 net-new commits, 0 copied blobs).
+    let repeat = f.call(
+        "config_import_external_collection",
+        json!({
+            "observation": f.inspect()["observation"],
+            "source_pile": ext_path_str,
+            "source_collection": src_str,
+            "destination": dest_str,
+            "apply": true,
+        }),
+    )?;
+    assert_eq!(repeat["carried_net_new"], 0);
+    assert_eq!(repeat["already_in_target"], 1);
+    assert_eq!(repeat["copied_blob_count"], 0);
+    assert_eq!(repeat["already_resident_blobs"], expected_blobs);
+
+    // 7. Read-only post-sync inspection on this owner matches exact digests & Rank9 coverage.
+    let inspected = f.call(
+        "config_inspect_collection_closure",
+        json!({
+            "collection": dest_str,
+            "commit_pairs": commit_pairs,
+        }),
+    )?;
+    assert_eq!(inspected["requested_pairs"], 1);
+    assert_eq!(inspected["admitted_pairs"], 1);
+    assert_eq!(inspected["missing_commit_pairs"].as_array().unwrap().len(), 0);
+    assert_eq!(inspected["unresident_archives"], 0);
+    assert_eq!(inspected["invalid_archives"], 0);
+    assert_eq!(inspected["unreadable_blobs"], 0);
+    assert_eq!(inspected["closure_blob_count"], expected_blobs);
+    assert_eq!(inspected["closure_blob_bytes"], applied["closure_blob_bytes"]);
+    assert_eq!(inspected["commit_pairs_digest"], applied["commit_pairs_digest"]);
+    assert_eq!(inspected["closure_blobs_digest"], applied["closure_blobs_digest"]);
+    assert_eq!(inspected["rank9_available"], true);
+    assert_eq!(inspected["indexed_requested_commits"], 1);
+    assert_eq!(inspected["uncovered_requested_commits"], 0);
+
+    // 8. Simulate a partial-sync peer (e.g. Mac mid-sync): copy every closure blob
+    //    EXCEPT `weight_handle` and omit Rank9 upkeep.
+    let peer = Fixture::with_keyed(true);
+    let peer_created = peer.call(
+        "config_create_workspace",
+        json!({
+            "observation": peer.inspect()["observation"],
+            "label": "peer-partial-sync",
+            "destination": "new",
+        }),
+    )?;
+    let peer_ws_id = peer_created["workspace"].as_str().unwrap();
+    let peer_col_str = peer.inspect()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace"].as_str() == Some(peer_ws_id))
+        .unwrap()["destination"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let peer_col_handle = parse_handle(&peer_col_str)?;
+    {
+        let mut g = peer.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        let col = Collection::<blobencodings::SimpleArchive>::open(&n.pile.snapshot()?, peer_col_handle)?;
+        let data_h = parse_handle(commit_pairs[0]["data"].as_str().unwrap())?;
+        let meta_h = parse_handle(commit_pairs[0]["metadata"].as_str().unwrap())?;
+        let src_snap = f.config.node.lock().unwrap().as_mut().unwrap().pile.snapshot()?;
+        let full_closure = crate::node_store::external_import::collect_blob_closure(
+            &src_snap,
+            &BTreeSet::from([(data_h.into(), meta_h)]),
+        )?;
+        for &raw in &full_closure.handles {
+            if raw == weight_handle.raw {
+                continue;
+            }
+            let h = Inline::<inlineencodings::Handle<UnknownBlob>>::new(raw);
+            let body: Bytes = src_snap.get::<Bytes, UnknownBlob>(h)?;
+            n.pile.put::<UnknownBlob, _>(Blob::<UnknownBlob>::new(body))?;
+        }
+        if let crate::node_keys::NodeWriter::Keyed(ref keyed) = n.writer {
+            n.pile.put::<triblespace::core::signing::SigningPublicKey, _>(
+                keyed.signer().public_key(),
+            )?;
+            let (commit, _, sig) = triblespace::core::collection::records::KeyedCommit::sign(
+                keyed.signer(),
+                col.handle(),
+                data_h.into(),
+                meta_h,
+            )?;
+            n.pile.put::<triblespace::core::signing::SigningSignature, _>(sig)?;
+            n.pile.insert_keyed_commit(&commit)?;
+        }
+        n.pile.flush()?;
+    }
+    let partial = peer.call(
+        "config_inspect_collection_closure",
+        json!({
+            "collection": peer_col_str,
+            "commit_pairs": commit_pairs,
+        }),
+    )?;
+    assert_eq!(partial["admitted_pairs"], 1);
+    assert_eq!(partial["closure_blob_count"], expected_blobs - 1);
+    assert_ne!(partial["closure_blobs_digest"], applied["closure_blobs_digest"]);
+    assert_eq!(partial["rank9_available"], false);
+    assert_eq!(partial["uncovered_requested_commits"], 1);
+
+    // Once the missing `weight_handle` arrives on the peer, digests match Sky byte-for-byte!
+    {
+        let src_snap = f.config.node.lock().unwrap().as_mut().unwrap().pile.snapshot()?;
+        let body: Bytes = src_snap.get::<Bytes, UnknownBlob>(weight_handle)?;
+        let mut g = peer.config.node.lock().unwrap();
+        let n = g.as_mut().unwrap();
+        n.pile.put::<UnknownBlob, _>(Blob::<UnknownBlob>::new(body))?;
+        n.pile.flush()?;
+    }
+    let synced = peer.call(
+        "config_inspect_collection_closure",
+        json!({
+            "collection": peer_col_str,
+            "commit_pairs": commit_pairs,
+        }),
+    )?;
+    assert_eq!(synced["closure_blob_count"], expected_blobs);
+    assert_eq!(synced["closure_blob_bytes"], applied["closure_blob_bytes"]);
+    assert_eq!(synced["closure_blobs_digest"], applied["closure_blobs_digest"]);
+
+    // Unreadable collection on closure inspect fails closed.
+    assert!(
+        peer.call(
+            "config_inspect_collection_closure",
+            json!({
+                "collection": bogus_dest,
+                "commit_pairs": commit_pairs,
+            }),
+        )
+        .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&ext_pile_path, std::fs::Permissions::from_mode(0o644));
+    }
+    Ok(())
+}
