@@ -7,6 +7,8 @@
 //! directly through `WorkspaceDispatch`. Operator-supplied configuration only;
 //! replicated facts never provision or alter periodic jobs.
 
+mod advisory;
+
 use super::account_quota::{
     DEFAULT_PROBE_TIMEOUT_SECS, DEFAULT_REFRESH_SECS, QuotaDedupeCache, QuotaHomeTarget,
     QuotaObservation, parse_codex_rate_limits, parse_gemini_statusline, probe_codex_home,
@@ -120,6 +122,8 @@ pub enum PeriodicJobAction {
         tool: String,
         arguments: serde_json::Value,
     },
+    /// Check a pinned weekly pace view independently of provider polling.
+    QuotaAdvisory { revision: String, from: String, to: String },
     /// Optionally `git fetch` and resolve `<remote>/<branch>` (or local branch)
     /// across operator-configured Git checkouts, call `code_ingest` directly
     /// over `WorkspaceDispatch`, and run `code_index` once if any repo parsed
@@ -282,6 +286,7 @@ impl PeriodicToolJob {
     fn tool_label(&self) -> &str {
         match &self.action {
             PeriodicJobAction::Tool { tool, .. } => tool.as_str(),
+            PeriodicJobAction::QuotaAdvisory { .. } => "quota_advisory",
             PeriodicJobAction::CodeIngestGit { .. } => "code_ingest_git",
             PeriodicJobAction::AccountQuotaProbe { .. } => "account_quota_probe",
         }
@@ -303,6 +308,9 @@ impl PeriodicToolJob {
             self.name
         );
         match &self.action {
+            PeriodicJobAction::QuotaAdvisory { revision, from, to } => {
+                advisory::validate(revision, from, to)?;
+            }
             PeriodicJobAction::Tool { tool, arguments } => {
                 ensure!(
                     !tool.trim().is_empty(),
@@ -466,7 +474,7 @@ impl PeriodicToolsConfig {
         for j in parsed.jobs {
             let kind = j.kind.as_deref().unwrap_or("tool");
             let job = match kind {
-                "tool" => {
+                "tool" | "quota_advisory" => {
                     ensure!(
                         j.repos.is_none()
                             && j.remote.is_none()
@@ -484,12 +492,21 @@ impl PeriodicToolsConfig {
                         "periodic tool job {:?}: code_ingest_git fields are not valid for kind \"tool\"",
                         j.name
                     );
-                    let tool = j.tool.with_context(|| {
-                        format!("periodic tool job {:?}: tool is required", j.name)
-                    })?;
                     let arguments = j.arguments.unwrap_or_else(default_empty_object);
-                    PeriodicToolJob::new(j.name, j.workspace, tool, arguments, j.every_secs)
-                        .with_initial_delay_secs(j.initial_delay_secs)
+                    if kind == "quota_advisory" {
+                        ensure!(j.tool.is_none(), "quota_advisory cannot specify another tool");
+                        let advisory::Config { revision, from, to } = serde_json::from_value(arguments)?;
+                        let mut job = PeriodicToolJob::new(j.name, j.workspace, kind, default_empty_object(), j.every_secs)
+                            .with_initial_delay_secs(j.initial_delay_secs);
+                        job.action = PeriodicJobAction::QuotaAdvisory { revision, from, to };
+                        job
+                    } else {
+                        let tool = j.tool.with_context(|| {
+                            format!("periodic tool job {:?}: tool is required", j.name)
+                        })?;
+                        PeriodicToolJob::new(j.name, j.workspace, tool, arguments, j.every_secs)
+                            .with_initial_delay_secs(j.initial_delay_secs)
+                    }
                 }
                 "code_ingest_git" => {
                     ensure!(
@@ -724,6 +741,7 @@ struct JobState {
     next_due: Instant,
     status: PeriodicToolStatus,
     quota_dedupe: QuotaDedupeCache,
+    advisory: advisory::Watch,
 }
 
 impl JobState {
@@ -746,6 +764,7 @@ impl JobState {
             next_due,
             status,
             quota_dedupe: QuotaDedupeCache::default(),
+            advisory: advisory::Watch::default(),
         }
     }
 }
@@ -801,10 +820,12 @@ fn record_quota_batch(
 fn invoke_job(
     node: &SharedNode,
     dispatch: &impl Faculty,
-    job: &PeriodicToolJob,
-    quota_dedupe: &mut QuotaDedupeCache,
+    storage: &Storage,
+    state: &mut JobState,
     stop: &watch::Receiver<bool>,
 ) -> Result<()> {
+    let job = &state.job;
+    let quota_dedupe = &mut state.quota_dedupe;
     let workspace = with_node(node, |node| {
         node.config()?
             .select_workspace(&job.workspace)
@@ -812,6 +833,11 @@ fn invoke_job(
     })?;
     let ws_hex = format!("{:X}", workspace.id);
     match &job.action {
+        PeriodicJobAction::QuotaAdvisory { revision, from, to } => {
+            let signer = with_node(node, |node| Ok(node.writer.id()))?;
+            let scoped = storage.clone().with_workspace(workspace, signer);
+            state.advisory.tick(&scoped, revision, from, to, unix_now_secs())
+        }
         PeriodicJobAction::Tool { tool, arguments } => {
             let mut map = arguments.as_object().cloned().unwrap_or_default();
             map.insert("workspace".to_owned(), serde_json::Value::String(ws_hex));
@@ -1014,7 +1040,7 @@ pub(super) fn spawn(
             let node_dispatch = node.clone();
             let mut dispatch = WorkspaceDispatch::with_shared_storage(
                 binding,
-                shared_storage,
+                shared_storage.clone(),
                 move || with_node(&node_dispatch, NodeStore::config),
             )?
             .with_loaded_faculty_runtime(faculty_runtime)
@@ -1064,7 +1090,7 @@ pub(super) fn spawn(
                         if state.next_due > check_now {
                             continue;
                         }
-                        let outcome = invoke_job(&node, &tracked, &state.job, &mut state.quota_dedupe, &stop);
+                        let outcome = invoke_job(&node, &tracked, &shared_storage, state, &stop);
                         let ts = unix_now_secs();
                         state.status.runs = state.status.runs.saturating_add(1);
                         match outcome {

@@ -1,0 +1,83 @@
+alias metrics = id"152499C262382F66861939F5275261C1";
+alias c0 = id"7E9CA0C11613BCAA56E5BFC31AA4B0CC";
+alias d = id"D7E5581C9C259667E13DE5C2DDE2A149";
+alias obs = id"2C0911E918C222D2264729572A8A486B";
+alias c1 = id"2B3240E797C3CC5E85BE860CE1DAE971";
+alias now = id"F1DC1254A2AE5DE556C966CB57BD51C7";
+alias c2 = id"E8F71010280E4FB8C4D5ED8E0A3390FC";
+alias used = id"DFB08BAB2ED9FBEAC99411C247C8B27F";
+alias c3 = id"2E484E3E32659E05688D893D793DF866";
+alias week = id"B443812BB5290613B85EAD4024097118";
+alias c4 = id"B433D18EA42C37C7A9CB859F1476D6A7";
+alias reset = id"FFAE107A869D692AFB03209E407D5772";
+alias zero = id"FFCC667960CF4AAF6A5BA9EA6E5DBE55";
+alias hundred = id"64E1411B245B4735908F83B97B6FF4B4";
+alias c5 = id"AD1DD51A717746CB80950E54F2EEB360";
+alias left = id"094F317813AC2FE10C3606E48AD3B445";
+alias c6 = id"CF30717CC6F8427983612383D1FE61D5";
+alias c7 = id"DCAA1846E26AD544C624E1D1F93DA31F";
+alias c8 = id"6BD0C041540968436BCD53830B5030C8";
+alias elapsed = id"1AFC23C2C01EF802A38130E3FEED53E2";
+alias c9 = id"D4984271B50E5ECCFF6B218201CF94F9";
+alias frac = id"E4E896D37B0D3BBE23592B27407548DE";
+alias c10 = id"CE331A5E4AE7D041EF00177E688FA4ED";
+alias pct = id"5EF77DD6BA4B931A1B48E1DEBD189AAD";
+alias c11 = id"AE9E71A7055372C47507D107AF1C05A8";
+alias gap = id"E7ED721C0F068CC16270BCD96BB6F6D6";
+alias c12 = id"EAC3B6E5A19F576095E42E0B79929279";
+alias answer = id"7102ECED295090BE5A2C039A8BB6E539";
+alias c13 = id"315C1BD35AC6F6B05CE626C2E057ABCE";
+alias c14 = id"42EE399F8FA01D69BF3114BA5690B78F";
+alias c15 = id"7347C1FFDA516ED81B81945D48D9ED69";
+alias under = id"23FD87F3C7D4A042EEED26B5FE445F78";
+alias c16 = id"8B9CF0B9D3D670FCBF873694EEEFABA7";
+alias low = id"B5B87B04FF59FC68A6E4016005D928D9";
+alias slow = id"C398A53141EF6EF3A6D338A35AD0C247";
+alias c17 = id"B801895E48DB3BD022931BA04BD78E70";
+alias c18 = id"4E95B8EDC78E353A5ED50727A530F32A";
+alias over = id"6BF17BDFE95804BC5AF4E85585328103";
+alias c19 = id"E996B591D9A337CA7FBC441CEA8D65DC";
+alias high = id"AB951700152B4C6BF45AA5FB031247CD";
+alias fast = id"CE3739CAC0CA70EB0F284E80723B3697";
+alias c20 = id"C77CB178CD5A070BC7E0F9BB1579824A";
+alias c21 = id"63A20FE67CBE03B69BCC6CF1B6F858E2";
+// Weekly pace at the evaluation instant. Use only fresh, unambiguous current observations as targets.
+// Only the two large deviations are advisory. A missing direction means no nudge.
+rule @metrics {
+  operation POSITIVE;
+  matches @c0 (?d @demand_target ?obs);
+  matches @c1 (?d @demand_as_of ?now);
+  matches @c2 (?obs @quota_used_percent ?used);
+  matches @c3 (?obs @quota_window ?week);
+  matches @c4 (?obs @quota_resets_at ?reset);
+  literal ?week ns_duration(604800000000000);
+  literal ?zero ns_duration(0);
+  literal ?hundred f64(100.0);
+  compute @c5 NS_TAI_DIFF(?reset, ?now) -> ?left;
+  constraint @c6 NS_DURATION_LT(?zero, ?left);
+  constraint @c7 NS_DURATION_LE(?left, ?week);
+  compute @c8 NS_DURATION_SUB(?week, ?left) -> ?elapsed;
+  compute @c9 NS_DURATION_RATIO_F64(?elapsed, ?week) -> ?frac;
+  compute @c10 F64_MUL(?frac, ?hundred) -> ?pct;
+  compute @c11 F64_SUB(?used, ?pct) -> ?gap;
+  core @c12 (?answer @answers ?d);
+  emits @c13 (?answer @quota_used_percent ?used);
+  emits @c14 (?answer @elapsed_percent ?pct);
+  emits @c15 (?answer @pace_delta ?gap);
+}
+rule @under {
+  operation POSITIVE;
+  matches @c16 (?answer @pace_delta ?gap);
+  literal ?low f64(-10.0);
+  literal ?slow genid(@PACE_UNDER);
+  constraint @c17 F64_LE(?gap, ?low);
+  emits @c18 (?answer @pace_state ?slow);
+}
+rule @over {
+  operation POSITIVE;
+  matches @c19 (?answer @pace_delta ?gap);
+  literal ?high f64(20.0);
+  literal ?fast genid(@PACE_OVER);
+  constraint @c20 F64_LE(?high, ?gap);
+  emits @c21 (?answer @pace_state ?fast);
+}
