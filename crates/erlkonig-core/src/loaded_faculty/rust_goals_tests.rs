@@ -109,7 +109,7 @@ impl Fixture {
         });
         // An ordinary write brings the maintained views up to date with the
         // facts committed by hand above.
-        add(&goals, "The last goal", "todo", None, &[]);
+        add(&goals, "The last goal", "curious", None, &[]);
 
         let inputs = CapabilityResource::new([7; 32]);
         let guest =
@@ -219,31 +219,42 @@ fn awkward(goals: &Goals, commit: &dyn Fn(Fragment)) {
     let parent = add(
         goals,
         "Parent — Überschrift",
-        "doing",
+        "committed",
         None,
         &["urgent", "work"],
     );
     note(goals, parent, "one");
     note(goals, parent, "two");
-    let child = add(goals, "Child", "doing", Some(parent), &["work"]);
+    let child = add(goals, "Child", "committed", Some(parent), &["work"]);
     note(goals, child, "only");
-    add(goals, "Grandchild", "doing", Some(child), &[]);
+    add(goals, "Grandchild", "committed", Some(child), &[]);
     add(
         goals,
         "Hidden child of a shown parent",
-        "done",
+        "achieved",
         Some(parent),
         &["urgent"],
     );
     add(goals, "Own column", "review", None, &["urgent"]);
-    let low = add(goals, "Low", "todo", None, &["backlog"]);
-    let high = add(goals, "High", "todo", None, &["urgent"]);
-    let middle = add(goals, "Middle", "todo", None, &[]);
+    let low = add(goals, "Low", "curious", None, &["backlog"]);
+    let high = add(goals, "High", "curious", None, &["urgent"]);
+    let middle = add(goals, "Middle", "curious", None, &[]);
     let hex = |id: Id| format!("{id:x}");
     goals.prioritize(&hex(high), &hex(middle), None).unwrap();
     goals.prioritize(&hex(middle), &hex(low), None).unwrap();
-    goals.move_goal(&hex(low), "doing", None).unwrap();
-    goals.move_goal(&hex(low), "todo", None).unwrap();
+    goals.move_goal(&hex(low), "committed", None).unwrap();
+    goals.move_goal(&hex(low), "maintenance", None).unwrap();
+    // A blocker note on a committed goal, standing.
+    goals
+        .note(
+            &hex(child),
+            "waits on review",
+            NoteOptions {
+                tags: &["blocked".to_owned()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
     // Two titles, two parents.
     let mut facts = entity! { ExclusiveId::force_ref(&child) @
@@ -274,6 +285,22 @@ fn awkward(goals: &Goals, commit: &dyn Fn(Fragment)) {
         metadata::created_at: now,
     };
     facts += entity! { ExclusiveId::force_ref(&snapshot) @ board::priority_of: &two };
+    // Goals recorded under the words before the lanes, as older writers left
+    // them: they read in their lanes, legacy blocked in its own column.
+    for (title, word) in [
+        ("Old todo", "todo"),
+        ("Old doing", "doing"),
+        ("Old done", "done"),
+        ("Old cancelled", "cancelled"),
+        ("Old blocked", "blocked"),
+    ] {
+        let goal = genid().id;
+        facts += entity! { ExclusiveId::force_ref(&goal) @
+            metadata::tag: &KIND_GOAL_ID, board::title: title, board::tag: "urgent",
+            metadata::created_at: now,
+        };
+        facts += faculties::goals::legacy_status_fragment(goal, word, None, now).unwrap();
+    }
     commit(facts);
 }
 
@@ -288,6 +315,9 @@ const CASES: &[&str] = &[
     r#"{"tags":["a-note-tag"]}"#,
     r#"{"statuses":["todo"],"tags":["urgent"]}"#,
     r#"{"statuses":["nobody-uses-this"]}"#,
+    r#"{"statuses":["committed"],"all":true}"#,
+    r#"{"statuses":["blocked"]}"#,
+    r#"{"statuses":["cancelled","maintenance"]}"#,
 ];
 
 #[test]
@@ -308,6 +338,9 @@ fn the_guest_prints_the_hosted_board_byte_for_byte() {
         "Ring two",
         "== REVIEW (1) ==",
         "(2 notes)",
+        "== BLOCKED (LEGACY STATUS) (1) ==",
+        "== ABANDONED (1) ==",
+        "[blocked]",
     ] {
         assert!(full.text.contains(part), "{part}\n{}", full.text);
     }
@@ -342,8 +375,13 @@ fn every_failed_host_operation_is_the_calls_error() {
     // Bulk `goals/read.rs` (`faculties 7a0e838c`) scans `(goal, tag)` once via
     // ops 1..=3 instead of probing per-goal constants via op 16 (which is still
     // tested directly in `guests/erlkonig-guest/tests/same_answers.rs`).
-    for op in [1, 2, 3, 4, 5, 7, 14, 15, 17] {
+    // Status heads come from the facts, so the LWW register ops (4..=6) are
+    // never asked by Goals.
+    for op in [1, 2, 3, 7, 14, 15, 17] {
         assert!(kinds.contains(&op), "op {op} is never asked: {kinds:?}");
+    }
+    for op in [4, 5, 6] {
+        assert!(!kinds.contains(&op), "Goals asked LWW op {op}: {kinds:?}");
     }
 
     for fail in 0..ops.len() {
@@ -396,7 +434,7 @@ fn an_argument_the_tool_does_not_take_is_refused() {
 #[test]
 fn rust_guest_write_ops_enforce_write_roles_and_match_hosted_read_after_write() {
     let fixture = Fixture::new(|_, _| ());
-    let seeded_id = add(&fixture.goals, "Seeded goal", "todo", None, &["alpha"]);
+    let seeded_id = add(&fixture.goals, "Seeded goal", "curious", None, &["alpha"]);
     let seeded_hex = format!("{seeded_id:x}");
     let seeded_prefix = &seeded_hex[..10];
     let before = fixture.hosted(&json!({"all": true}));
@@ -405,7 +443,7 @@ fn rust_guest_write_ops_enforce_write_roles_and_match_hosted_read_after_write() 
     //    and leaves the board completely unchanged.
     for (symbol, args) in [
         (SYMBOL_ADD, json!({"title": "Blocked write"})),
-        (SYMBOL_MOVE, json!({"id": seeded_prefix, "status": "doing"})),
+        (SYMBOL_MOVE, json!({"id": seeded_prefix, "status": "committed"})),
         (SYMBOL_TAG, json!({"id": seeded_prefix, "tags": ["beta"]})),
     ] {
         let err = format!(
@@ -426,7 +464,7 @@ fn rust_guest_write_ops_enforce_write_roles_and_match_hosted_read_after_write() 
             true,
             &json!({
                 "title": "Guest-authored goal",
-                "status": "todo",
+                "status": "curious",
                 "tags": ["write", "rust", "write"],
                 "note": "Check [design](wiki:abcd1234) carefully"
             }),
@@ -450,7 +488,7 @@ fn rust_guest_write_ops_enforce_write_roles_and_match_hosted_read_after_write() 
     assert!(hosted_after_add.text.contains("Guest-authored goal"));
     let shown = fixture.goals.show(goal_hex).unwrap().text;
     assert!(shown.contains("Title: Guest-authored goal"), "{shown}");
-    assert!(shown.contains("Status: todo"), "{shown}");
+    assert!(shown.contains("Status: curious"), "{shown}");
     assert!(shown.contains("Tags: rust, write"), "{shown}");
     assert!(
         shown.contains("Check [design](wiki:abcd1234) carefully"),
@@ -466,7 +504,7 @@ fn rust_guest_write_ops_enforce_write_roles_and_match_hosted_read_after_write() 
             &json!({
                 "title": "Child contacting ada@example.org",
                 "parent": &goal_hex[..10],
-                "status": "todo"
+                "status": "curious"
             }),
         )
         .unwrap();
@@ -480,15 +518,15 @@ fn rust_guest_write_ops_enforce_write_roles_and_match_hosted_read_after_write() 
         fixture.hosted(&json!({"all": true})).text
     );
 
-    // 4. goals_move via prefix: updates maintained LWW status register immediately.
+    // 4. goals_move via prefix: the new status head is readable immediately.
     let moved = fixture
         .guest_call(
             SYMBOL_MOVE,
             true,
-            &json!({"id": &goal_hex[..10], "status": " DOING "}),
+            &json!({"id": &goal_hex[..10], "status": " COMMITTED "}),
         )
         .unwrap();
-    assert_eq!(moved.text, format!("Moved goal {goal_hex} to doing\n"));
+    assert_eq!(moved.text, format!("Moved goal {goal_hex} to committed\n"));
     let hosted_doing = fixture.hosted(&json!({"statuses": ["doing"]}));
     let guest_doing = fixture.guest(&json!({"statuses": ["doing"]})).unwrap();
     assert_eq!(guest_doing.text, hosted_doing.text);
@@ -558,7 +596,7 @@ fn rust_guest_write_ops_enforce_write_roles_and_match_hosted_read_after_write() 
         ),
         (
             SYMBOL_MOVE,
-            json!({"id": goal_hex, "status": "done", "persona": "ada"}),
+            json!({"id": goal_hex, "status": "achieved", "persona": "ada"}),
             "Relations role is required",
         ),
         (
@@ -597,7 +635,7 @@ fn rust_guest_write_ops_enforce_write_roles_and_match_hosted_read_after_write() 
 #[test]
 fn every_failed_host_operation_in_write_tools_rolls_back_cleanly() {
     let fixture = Fixture::new(|_, _| ());
-    let goal_id = add(&fixture.goals, "Rollback target", "todo", None, &["keep"]);
+    let goal_id = add(&fixture.goals, "Rollback target", "curious", None, &["keep"]);
     let goal_prefix = format!("{goal_id:x}")[..10].to_owned();
 
     // Check move (OP_STAGE_INTRINSIC + OP_STAGE_ROOTED + OP_PUT_BLOB + OP_NOW_TAI)
@@ -605,7 +643,7 @@ fn every_failed_host_operation_in_write_tools_rolls_back_cleanly() {
     for (symbol, args, required_ops) in [
         (
             SYMBOL_MOVE,
-            json!({"id": goal_prefix, "status": "doing"}),
+            json!({"id": goal_prefix, "status": "committed"}),
             &[1u32, 2, 8, 9, 10, 11, 14, 17][..],
         ),
         (
@@ -619,7 +657,7 @@ fn every_failed_host_operation_in_write_tools_rolls_back_cleanly() {
         let probe_id = add(
             &probe_fixture.goals,
             "Probe target",
-            "todo",
+            "curious",
             None,
             &["keep"],
         );
@@ -695,7 +733,7 @@ fn rust_guest_resolve_priorities_and_show_match_hosted_byte_for_byte() {
         let g = add(
             goals,
             "Show coverage goal",
-            "doing",
+            "committed",
             None,
             &["show-tag", "alpha"],
         );
@@ -854,8 +892,8 @@ fn rust_guest_goals_note_with_person_and_group_mentions_matches_hosted_parity() 
         .group_add("team-core", &format!("{grace_id:x}"))
         .unwrap();
 
-    let guest_goal = add(&goals, "Guest mention target", "todo", None, &[]);
-    let hosted_goal = add(&goals, "Hosted mention target", "todo", None, &[]);
+    let guest_goal = add(&goals, "Guest mention target", "curious", None, &[]);
+    let hosted_goal = add(&goals, "Hosted mention target", "curious", None, &[]);
     let prior_note = goals
         .note(
             &format!("{guest_goal:x}"),
@@ -1009,7 +1047,7 @@ fn rust_guest_goals_note_with_person_and_group_mentions_matches_hosted_parity() 
         true,
         &json!({
             "title": "Follow up with @ada",
-            "status": "todo",
+            "status": "curious",
             "note": "Notify @team-core",
             "persona": "grace"
         }),
@@ -1026,7 +1064,7 @@ fn rust_guest_goals_note_with_person_and_group_mentions_matches_hosted_parity() 
     invoke(
         SYMBOL_MOVE,
         true,
-        &json!({"id": new_goal_hex, "status": "doing", "persona": "ada"}),
+        &json!({"id": new_goal_hex, "status": "committed", "persona": "ada"}),
     )
     .unwrap();
     let facts_after = make_host(false).read_role_facts(GOALS).unwrap();
@@ -1038,11 +1076,11 @@ fn rust_guest_goals_note_with_person_and_group_mentions_matches_hosted_parity() 
     assert_eq!(note_mentions, BTreeSet::from([group_id]));
     let shown_new = goals.show(new_goal_hex).unwrap().text;
     assert!(
-        shown_new.contains(&format!("todo by {grace_id:x}")),
+        shown_new.contains(&format!("curious by {grace_id:x}")),
         "{shown_new}"
     );
     assert!(
-        shown_new.contains(&format!("doing by {ada_id:x}")),
+        shown_new.contains(&format!("committed by {ada_id:x}")),
         "{shown_new}"
     );
 
@@ -1125,13 +1163,13 @@ fn rust_guest_priority_writes_require_complete_inputs_and_handle_merged_cycles()
         .value
         .person;
 
-    let parent = add(&goals, "Parent", "todo", None, &[]);
-    let child = add(&goals, "Child", "todo", Some(parent), &[]);
-    let high = add(&goals, "High", "todo", None, &[]);
-    let mid = add(&goals, "Mid", "todo", None, &[]);
-    let low = add(&goals, "Low", "todo", None, &[]);
-    let cyc_a = add(&goals, "Cycle A", "todo", None, &[]);
-    let cyc_b = add(&goals, "Cycle B", "todo", None, &[]);
+    let parent = add(&goals, "Parent", "curious", None, &[]);
+    let child = add(&goals, "Child", "curious", Some(parent), &[]);
+    let high = add(&goals, "High", "curious", None, &[]);
+    let mid = add(&goals, "Mid", "curious", None, &[]);
+    let low = add(&goals, "Low", "curious", None, &[]);
+    let cyc_a = add(&goals, "Cycle A", "curious", None, &[]);
+    let cyc_b = add(&goals, "Cycle B", "curious", None, &[]);
     let hex = |id: Id| format!("{id:x}");
 
     let inputs = CapabilityResource::new([11; 32]);
@@ -1466,7 +1504,7 @@ fn the_cost_of_a_board_by_operation() {
     let board = Fixture::new(|store, _| {
         let mut parent = None;
         for n in 0..goals {
-            let status = ["todo", "todo", "todo", "doing", "done"][n % 5];
+            let status = ["curious", "curious", "curious", "committed", "achieved"][n % 5];
             let goal = add(
                 store,
                 &format!("Goal {n}"),
@@ -1570,9 +1608,21 @@ fn rust_guest_priority_pair_matches_hosted_byte_for_byte() {
     let fixture = Fixture::new(|goals, commit| {
         let mut named = ids.borrow_mut();
         // Three or more tied, unranked goals in one layer.
-        named.insert("tie1", add(goals, "Tie one", "todo", None, &[]));
-        named.insert("tie2", add(goals, "Tie two", "doing", None, &[]));
-        named.insert("tie3", add(goals, "Tie three", "blocked", None, &["x"]));
+        named.insert("tie1", add(goals, "Tie one", "curious", None, &[]));
+        named.insert("tie2", add(goals, "Tie two", "committed", None, &[]));
+        // Left in the status before the lanes, as an old writer wrote it:
+        // still open, in its own word.
+        let now = faculties::clock::point_now().unwrap();
+        let (mut old, tie3) = faculties::goals::goal_fragment(
+            "Tie three",
+            vec!["x".to_owned()],
+            None,
+            now,
+        )
+        .unwrap();
+        old += faculties::goals::legacy_status_fragment(tie3, "blocked", None, now).unwrap();
+        commit(old);
+        named.insert("tie3", tie3);
         // No status event at all: open.
         let bare = genid().id;
         commit(entity! { ExclusiveId::force_ref(&bare) @
@@ -1581,19 +1631,19 @@ fn rust_guest_priority_pair_matches_hosted_byte_for_byte() {
         });
         named.insert("bare", bare);
         // Never playable: unclear, recheck, done, a non-open status, no title.
-        let unclear = add(goals, "Unclear", "todo", None, &[]);
+        let unclear = add(goals, "Unclear", "curious", None, &[]);
         goals.mark_unclear(&hex(unclear), None).unwrap();
         named.insert("unclear", unclear);
-        let recheck = add(goals, "Recheck", "todo", None, &[]);
+        let recheck = add(goals, "Recheck", "curious", None, &[]);
         goals.mark_recheck(&hex(recheck), None).unwrap();
         named.insert("recheck", recheck);
-        named.insert("done", add(goals, "Finished", "done", None, &[]));
+        named.insert("done", add(goals, "Finished", "achieved", None, &[]));
         named.insert("review", add(goals, "Under review", "review", None, &[]));
         let untitled = genid().id;
         commit(entity! { ExclusiveId::force_ref(&untitled) @ metadata::tag: &KIND_GOAL_ID });
         named.insert("untitled", untitled);
         // A recheck answered by a superseding note is playable again.
-        let answered = add(goals, "Answered recheck", "todo", None, &[]);
+        let answered = add(goals, "Answered recheck", "curious", None, &[]);
         let flag = goals.mark_recheck(&hex(answered), None).unwrap();
         goals
             .note(
@@ -1609,24 +1659,24 @@ fn rust_guest_priority_pair_matches_hosted_byte_for_byte() {
             .unwrap();
         named.insert("answered", answered);
         // Ordered through a finished middle goal: top > middle > bottom.
-        let top = add(goals, "Path top", "todo", None, &[]);
-        let middle = add(goals, "Path middle", "todo", None, &[]);
-        let bottom = add(goals, "Path bottom", "todo", None, &[]);
+        let top = add(goals, "Path top", "curious", None, &[]);
+        let middle = add(goals, "Path middle", "curious", None, &[]);
+        let bottom = add(goals, "Path bottom", "curious", None, &[]);
         goals.prioritize(&hex(top), &hex(middle), None).unwrap();
         goals.prioritize(&hex(middle), &hex(bottom), None).unwrap();
-        goals.move_goal(&hex(middle), "done", None).unwrap();
+        goals.move_goal(&hex(middle), "achieved", None).unwrap();
         named.extend([("top", top), ("middle", middle), ("bottom", bottom)]);
         // A transitive explicit chain, all open.
-        let first = add(goals, "Chain first", "todo", None, &[]);
-        let second = add(goals, "Chain second", "doing", None, &[]);
-        let third = add(goals, "Chain third", "todo", None, &[]);
+        let first = add(goals, "Chain first", "curious", None, &[]);
+        let second = add(goals, "Chain second", "committed", None, &[]);
+        let third = add(goals, "Chain third", "curious", None, &[]);
         goals.prioritize(&hex(first), &hex(second), None).unwrap();
         goals.prioritize(&hex(second), &hex(third), None).unwrap();
         named.extend([("first", first), ("second", second), ("third", third)]);
         // Child before parent, both open, grandchild below.
-        let parent = add(goals, "Parent", "todo", None, &[]);
-        let child = add(goals, "Child", "todo", Some(parent), &[]);
-        let grandchild = add(goals, "Grandchild", "todo", Some(child), &[]);
+        let parent = add(goals, "Parent", "curious", None, &[]);
+        let child = add(goals, "Child", "curious", Some(parent), &[]);
+        let grandchild = add(goals, "Grandchild", "curious", Some(child), &[]);
         named.extend([
             ("parent", parent),
             ("child", child),
@@ -1674,8 +1724,12 @@ fn rust_guest_priority_pair_matches_hosted_byte_for_byte() {
         sorted.sort();
         pairs.insert(sorted);
         for line in board.text.lines() {
-            let status = line[36..].split(')').next().unwrap();
-            assert!(["todo", "doing", "blocked"].contains(&status), "{line}");
+            assert!(
+                ["(curious) ", "(committed) ", "(blocked (legacy status)) "]
+                    .iter()
+                    .any(|status| line[35..].starts_with(status)),
+                "{line}"
+            );
         }
     }
     // The seeds exercised the tie-break and both display orders.
@@ -1693,8 +1747,8 @@ fn rust_guest_priority_pair_matches_hosted_byte_for_byte() {
             "{name} never offered: {seen_goals:?}"
         );
     }
-    let bare_line = format!("[{}] (todo) No status yet", hex(ids["bare"]));
-    let blocked_line = format!("[{}] (blocked) Tie three", hex(ids["tie3"]));
+    let bare_line = format!("[{}] (curious) No status yet", hex(ids["bare"]));
+    let blocked_line = format!("[{}] (blocked (legacy status)) Tie three", hex(ids["tie3"]));
     let mut lines = BTreeSet::new();
     for seed in 0..48u64 {
         lines.extend(
@@ -1745,8 +1799,8 @@ fn rust_guest_priority_pair_matches_hosted_byte_for_byte() {
 #[test]
 fn rust_guest_priority_pair_refuses_what_the_hosted_tool_refuses() {
     let fixture = Fixture::new(|goals, _| {
-        add(goals, "One", "todo", None, &[]);
-        add(goals, "Two", "todo", None, &[]);
+        add(goals, "One", "curious", None, &[]);
+        add(goals, "Two", "curious", None, &[]);
     });
     let a = "0123456789abcdef0123456789abcdef";
     let b = "fedcba9876543210fedcba9876543210";
@@ -1809,9 +1863,9 @@ fn rust_guest_priority_pair_refuses_what_the_hosted_tool_refuses() {
 fn exhausted_through(remove_middle: impl FnOnce(&Goals, Id)) {
     let ids = RefCell::new(Vec::new());
     let fixture = Fixture::new(|goals, _| {
-        let top = add(goals, "Top", "todo", None, &[]);
-        let middle = add(goals, "Middle", "doing", None, &[]);
-        let bottom = add(goals, "Bottom", "blocked", None, &[]);
+        let top = add(goals, "Top", "curious", None, &[]);
+        let middle = add(goals, "Middle", "committed", None, &[]);
+        let bottom = add(goals, "Bottom", "maintenance", None, &[]);
         goals.prioritize(&hex(top), &hex(middle), None).unwrap();
         goals.prioritize(&hex(middle), &hex(bottom), None).unwrap();
         ids.borrow_mut().extend([top, middle, bottom]);
@@ -1841,7 +1895,7 @@ fn exhausted_through(remove_middle: impl FnOnce(&Goals, Id)) {
 #[test]
 fn rust_guest_priority_pair_follows_paths_through_goals_out_of_play() {
     exhausted_through(|goals, middle| {
-        goals.move_goal(&hex(middle), "done", None).unwrap();
+        goals.move_goal(&hex(middle), "achieved", None).unwrap();
     });
     exhausted_through(|goals, middle| {
         goals.mark_recheck(&hex(middle), None).unwrap();
@@ -1906,18 +1960,18 @@ fn check_pair_dispatch(keyed: bool) -> Result<()> {
 
     let goals = Goals::with_storage(storage.clone().with_collections(ws.routes.clone()));
     for (title, status) in [
-        ("Keyed one", "todo"),
-        ("Keyed two", "doing"),
-        ("Keyed three", "blocked"),
-        ("Keyed four", "todo"),
-        ("Keyed done", "done"),
+        ("Keyed one", "curious"),
+        ("Keyed two", "committed"),
+        ("Keyed three", "maintenance"),
+        ("Keyed four", "curious"),
+        ("Keyed done", "achieved"),
     ] {
         add(&goals, title, status, None, &[]);
     }
-    let one = add(&goals, "Keyed top", "todo", None, &[]);
-    let two = add(&goals, "Keyed bottom", "todo", None, &[]);
+    let one = add(&goals, "Keyed top", "curious", None, &[]);
+    let two = add(&goals, "Keyed bottom", "curious", None, &[]);
     goals.prioritize(&hex(one), &hex(two), None)?;
-    let unclear = add(&goals, "Keyed unclear", "todo", None, &[]);
+    let unclear = add(&goals, "Keyed unclear", "curious", None, &[]);
     goals.mark_unclear(&hex(unclear), None)?;
 
     let dispatch = || {
@@ -2014,8 +2068,8 @@ fn check_pair_dispatch(keyed: bool) -> Result<()> {
 #[test]
 fn priority_pair_raw_json_signed_seed_boundary_matches() {
     let fixture = Fixture::new(|goals, _| {
-        add(goals, "One", "todo", None, &[]);
-        add(goals, "Two", "todo", None, &[]);
+        add(goals, "One", "curious", None, &[]);
+        add(goals, "Two", "curious", None, &[]);
     });
     let maximum: Value = serde_json::from_str(r#"{"seed":9223372036854775807}"#).unwrap();
     assert_eq!(maximum["seed"].as_i64(), Some(i64::MAX));

@@ -772,6 +772,11 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        // A test may lend ConfigMcp the owner's shared Storage; it borrows
+        // the node's pile, so it is closed first, also while unwinding.
+        if let Some(storage) = self.config.storage.take() {
+            let _ = storage.close();
+        }
         self.dispatch.close().unwrap();
         self.config
             .node
@@ -7784,6 +7789,108 @@ fn external_collection_import_carries_exact_blob_closure_and_closure_inspect_det
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&ext_pile_path, std::fs::Permissions::from_mode(0o644));
+    }
+    Ok(())
+}
+
+/// The legacy status migration runs through the owner's config tool on a
+/// direct single-collection workspace (the D_private shape), with the owner's
+/// shared Storage. A preview never writes, not even when it has to refuse an
+/// index that does not cover the collection yet; apply links the old line
+/// once; a retry finds every link already held and writes nothing.
+#[test]
+fn config_link_legacy_goal_status_previews_without_writes_then_links_once() -> Result<()> {
+    use faculties::schemas::compass::{board, DEFAULT_SCOPE_ID as GOALS, KIND_GOAL_ID};
+    for keyed in [false, true] {
+        let mut f = Fixture::with_keyed(keyed);
+        let direct = f.call(
+            "config_create_workspace",
+            json!({"observation": f.inspect()["observation"], "label": "direct", "destination": "new"}),
+        )?["workspace"]
+            .clone();
+        let id = revision(direct.as_str().unwrap())?;
+        let storage = {
+            let mut guard = f.config.node.lock().unwrap();
+            let node = guard.as_mut().unwrap();
+            let runtime = node.config()?.runtime_workspace(id)?.unwrap();
+            faculties::storage::Storage::shared_local_from_pile(
+                f.config.binding.pile.clone(),
+                Some(f.config.binding.storage_key()?),
+                node.pile.clone(),
+                node.writer.host(),
+            )
+            .with_workspace(runtime, node.writer.id())
+        };
+        // The owner's shared Storage, as runtime.rs hands it to ConfigMcp.
+        f.config.storage = Some(storage.clone());
+        let f = f;
+        let tool = |apply: bool| -> Result<Value> {
+            f.call(
+                "config_link_legacy_goal_status",
+                json!({"observation": f.inspect()["observation"], "workspace": direct, "apply": apply}),
+            )
+        };
+        let size = || std::fs::metadata(&f.config.binding.pile).unwrap().len();
+
+        // One goal with two status events written before the DAG.
+        let goal = genid().id;
+        let mut facts = Fragment::empty();
+        facts += entity! { ExclusiveId::force_ref(&goal) @
+            metadata::tag: &KIND_GOAL_ID, board::title: "Old promise",
+            metadata::created_at: faculties::clock::point_now()?,
+        };
+        let first = faculties::clock::point_now()?;
+        facts += faculties::goals::legacy_status_fragment(goal, "todo", None, first)?;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = faculties::clock::point_now()?;
+        facts += faculties::goals::legacy_status_fragment(goal, "doing", None, second)?;
+        storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let target = storage.open_collection_write_as(writer.store(), GOALS, &node, runtime)?;
+            writer.commit(target, facts)?;
+            Ok(())
+        })?;
+
+        // The stored index does not cover the raw commit: refused, no growth.
+        let cold = size();
+        let refused = tool(false).unwrap_err();
+        // ConfigMcp passes only the top-level text across MCP (no store
+        // causes), so the refusal is checked by IncompleteAttachedRead's text.
+        assert!(
+            refused.to_string().starts_with("cannot read 1 selected foundation(s) of collection "),
+            "keyed={keyed}: {refused:#}"
+        );
+        assert_eq!(size(), cold, "keyed={keyed}: a refused preview wrote");
+
+        // An ordinary Goals write attaches the frontier; the preview then reads.
+        let goals = faculties::goals::Goals::with_storage(storage.clone());
+        goals.note(&format!("{goal:x}"), "before the migration", Default::default())?;
+        assert_eq!(goals.reading(&format!("{goal:x}"))?.heads.len(), 2);
+        let warm = size();
+        let preview = tool(false)?;
+        assert_eq!(size(), warm, "keyed={keyed}: a preview wrote");
+        assert_eq!(preview["applied"], false);
+        assert_eq!((preview["goals"].clone(), preview["links"].clone(), preview["verified"].clone()),
+            (json!(1), json!(1), json!(1)), "keyed={keyed}: {preview}");
+        assert_eq!(preview["unorderable"], json!([]));
+
+        let applied = tool(true)?;
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["links"], json!(1), "keyed={keyed}: {applied}");
+        let heads = goals.reading(&format!("{goal:x}"))?.heads;
+        assert_eq!(heads.len(), 1, "keyed={keyed}: {heads:?}");
+        assert_eq!(heads[0].1, "doing");
+
+        let after = size();
+        let retry = tool(false)?;
+        assert_eq!((retry["links"].clone(), retry["held"].clone()), (json!(0), json!(1)), "keyed={keyed}: {retry}");
+        assert_eq!(size(), after);
+        let reapplied = tool(true)?;
+        assert_eq!(reapplied["links"], json!(0));
+        // Close on success so a shutdown error fails the test; the
+        // fixture's close on drop is then a no-op, and only a fallback.
+        storage.close()?;
+        println!("legacy status link keyed={keyed}: refused cold preview and warm preview wrote nothing; apply linked 1; retry held 1, wrote 0");
     }
     Ok(())
 }

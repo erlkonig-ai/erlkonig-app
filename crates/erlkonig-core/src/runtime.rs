@@ -823,7 +823,8 @@ impl Runtime {
                 .spawn(move || {
                     let result = (|| {
                         let config = ConfigMcp::new(binding.clone(), node.clone(), mcp_url, port, services)
-                            .with_tool_list_changes(mcp_tool_changes.clone());
+                            .with_tool_list_changes(mcp_tool_changes.clone())
+                            .with_storage(hosted_storage.clone());
                         let node_dispatch = node.clone();
                         let mut dispatch = WorkspaceDispatch::with_shared_storage(
                             binding.clone(),

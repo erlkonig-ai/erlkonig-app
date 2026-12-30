@@ -263,8 +263,8 @@ fn runtime_serves_host_trusted_rust_faculties_over_http_across_cold_restart_and_
         )
         .unwrap();
     };
-    add_goal(goals_a.handle(), "Runtime Rust A goal", "doing");
-    add_goal(goals_b.handle(), "Runtime Builtin B goal", "todo");
+    add_goal(goals_a.handle(), "Runtime Rust A goal", "committed");
+    add_goal(goals_b.handle(), "Runtime Builtin B goal", "curious");
 
     // Compute exact expected goals_list board for Workspace A from built-in Rust Goals::board.
     let expected_a = {
@@ -1373,11 +1373,11 @@ fn runtime_faculty_mcp_compiles_rust_guests_with_kit_code_and_hotswaps_live() {
     // Seed a couple of real goals through ordinary MCP so we can compare byte-for-byte later.
     call_text(&http.call(
         "goals_add",
-        json!({"workspace": ws, "title": "Rust MCP parent goal", "status": "doing", "tags": ["rust", "urgent"]}),
+        json!({"workspace": ws, "title": "Rust MCP parent goal", "status": "committed", "tags": ["rust", "urgent"]}),
     ));
     call_text(&http.call(
         "goals_add",
-        json!({"workspace": ws, "title": "Rust MCP done goal", "status": "done", "tags": ["shipped"]}),
+        json!({"workspace": ws, "title": "Rust MCP done goal", "status": "achieved", "tags": ["shipped"]}),
     ));
     let builtin_board = call_text(&http.call("goals_list", json!({"workspace": ws})));
     let builtin_board_all =
@@ -1826,10 +1826,13 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
                     now,
                 )?;
                 frag += goal_frag;
-                frag += faculties::goals::status_fragment(goal_id, "todo", None, now)?;
+                let first = faculties::goals::status_fragment(goal_id, "curious", &[], None, now)?;
+                let first_id = first.root().expect("status event exports one root");
+                frag += first;
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 let later = faculties::clock::point_now()?;
-                frag += faculties::goals::status_fragment(goal_id, "doing", None, later)?;
+                frag +=
+                    faculties::goals::status_fragment(goal_id, "committed", &[first_id], None, later)?;
                 store
                     .commit(col, &ro_signer, frag)
                     .map_err(|e| anyhow!("{e:?}"))?;
@@ -1925,12 +1928,11 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
     };
 
     // Seed one baseline goal via built-in `goals_add` so `ws_rw`'s `compass`
-    // collection has its standard attached LWW status register (as on a
-    // maintained workspace); `ws_ro` below deliberately has NO LWW attachment
-    // so both the attached fast path and the unattached fallback are verified.
+    // collection is written as on a maintained workspace. Status heads come
+    // from the facts on both workspaces; neither has a status register.
     call_text(&http.call(
         "goals_add",
-        json!({"workspace": ws_rw, "title": "Hosted baseline goal", "status": "todo"}),
+        json!({"workspace": ws_rw, "title": "Hosted baseline goal", "status": "curious"}),
     ));
 
     // Trust faculty + faculty-selection live.
@@ -2000,7 +2002,7 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
     ));
     std::fs::remove_dir_all(&repo_dir).unwrap();
 
-    let goals_add_schema = r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","default":"todo"},"parent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
+    let goals_add_schema = r#"{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","default":"curious"},"parent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
     let goals_move_schema = r#"{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"string"},"persona":{"type":"string"}},"required":["id","status"],"additionalProperties":false}"#;
     let goals_tag_schema = r#"{"type":"object","properties":{"id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["id","tags"],"additionalProperties":false}"#;
 
@@ -2072,7 +2074,7 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
         json!({
             "workspace": ws_rw,
             "title": "Live Rust write goal",
-            "status": "todo",
+            "status": "curious",
             "tags": ["rust"],
             "note": "Track [spec](wiki:cafe0123)"
         }),
@@ -2087,9 +2089,9 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
 
     let move_out = call_text(&http.call(
         "goals_move",
-        json!({"workspace": ws_rw, "id": &goal_hex[..10], "status": "doing"}),
+        json!({"workspace": ws_rw, "id": &goal_hex[..10], "status": "committed"}),
     ));
-    assert_eq!(move_out, format!("Moved goal {goal_hex} to doing\n"));
+    assert_eq!(move_out, format!("Moved goal {goal_hex} to committed\n"));
 
     let tag_out = call_text(&http.call(
         "goals_tag",
@@ -2101,14 +2103,14 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
     );
 
     let guest_board = call_text(&http.call("goals_list", json!({"workspace": ws_rw})));
-    assert!(guest_board.contains("== DOING (1) =="), "{guest_board}");
+    assert!(guest_board.contains("== COMMITTED (1) =="), "{guest_board}");
     assert!(
         guest_board.contains("Live Rust write goal"),
         "{guest_board}"
     );
     let builtin_show =
         call_text(&http.call("goals_show", json!({"workspace": ws_rw, "id": goal_hex})));
-    assert!(builtin_show.contains("Status: doing"), "{builtin_show}");
+    assert!(builtin_show.contains("Status: committed"), "{builtin_show}");
     assert!(
         builtin_show.contains("Tags: rust, shipped"),
         "{builtin_show}"
@@ -2140,7 +2142,7 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
     ));
     let pin_refused = http.call(
         "goals_move",
-        json!({"workspace": ws_rw, "id": goal_hex, "status": "done"}),
+        json!({"workspace": ws_rw, "id": goal_hex, "status": "achieved"}),
     );
     assert_eq!(
         pin_refused["result"]["isError"],
@@ -2170,12 +2172,12 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
     assert_eq!(
         call_text(&http.call(
             "goals_move",
-            json!({"workspace": ws_rw, "id": goal_hex, "status": "done"}),
+            json!({"workspace": ws_rw, "id": goal_hex, "status": "achieved"}),
         )),
-        format!("Moved goal {goal_hex} to done\n")
+        format!("Moved goal {goal_hex} to achieved\n")
     );
     let done_board = call_text(&http.call("goals_list", json!({"workspace": ws_rw, "all": true})));
-    assert!(done_board.contains("== DONE (1) =="), "{done_board}");
+    assert!(done_board.contains("== ACHIEVED (1) =="), "{done_board}");
 
     // 3. Host consent enforcement: revoking trust on both `faculty` and
     //    `faculty-selection` refuses write tools immediately (while a trusted
@@ -2191,7 +2193,7 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
     );
     let consent_refused = http.call(
         "goals_move",
-        json!({"workspace": ws_rw, "id": goal_hex, "status": "todo"}),
+        json!({"workspace": ws_rw, "id": goal_hex, "status": "curious"}),
     );
     assert_eq!(
         consent_refused["result"]["isError"],
@@ -2214,12 +2216,12 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
     );
 
     // 4. Collection WRITE admission enforcement on `ws_ro` (same trusted faculty
-    //    & `allowed_write_roles: ["compass"]`, but node signer lacks WRITE capability,
-    //    and `ro_goals` has NO attached LWW register — verifying the unattached
-    //    LWW fallback resolves the latest `doing` status accurately):
+    //    & `allowed_write_roles: ["compass"]`, but node signer lacks WRITE capability;
+    //    the facts alone give the status head, the committed event that
+    //    supersedes the first):
     //    read succeeds, Rust guest write refuses, built-in hosted write refuses too.
     let ro_board = call_text(&http.call("goals_list", json!({"workspace": ws_ro})));
-    assert!(ro_board.contains("== DOING (1) =="), "{ro_board}");
+    assert!(ro_board.contains("== COMMITTED (1) =="), "{ro_board}");
     assert!(ro_board.contains("Peer-owned read-only goal"), "{ro_board}");
     let ro_goal_hex = ro_board
         .split('[')
@@ -2229,7 +2231,7 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
         .to_owned();
     let ro_guest_refused = http.call(
         "goals_move",
-        json!({"workspace": ws_ro, "id": ro_goal_hex, "status": "done"}),
+        json!({"workspace": ws_ro, "id": ro_goal_hex, "status": "achieved"}),
     );
     assert_eq!(
         ro_guest_refused["result"]["isError"],
@@ -2255,7 +2257,7 @@ fn runtime_rust_write_guests_enforce_consent_pin_write_roles_and_write_admission
     ));
     let ro_hosted_refused = http.call(
         "goals_move",
-        json!({"workspace": ws_ro, "id": ro_goal_hex, "status": "done"}),
+        json!({"workspace": ws_ro, "id": ro_goal_hex, "status": "achieved"}),
     );
     assert_eq!(
         ro_hosted_refused["result"]["isError"],

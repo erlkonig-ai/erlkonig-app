@@ -348,7 +348,7 @@ fn exercise_goals(retire: bool) {
             &data,
             &url,
             "goals_add",
-            &json!({"workspace": ws, "title": "Serve baseline goal", "status": "todo"}),
+            &json!({"workspace": ws, "title": "Serve baseline goal", "status": "curious"}),
         ));
     }
 
@@ -390,7 +390,7 @@ fn exercise_goals(retire: bool) {
     // 4. Ingest verbatim unmodified `guests/goals/Cargo.toml` + `src/lib.rs`
     //    (from a literal `erlkonig-app` repo) plus `faculties` schema/read
     //    sources into `Code`, delete both repos from disk, and compile/publish
-    //    all 10 Goals tools via live `faculty_compile_publish` manifest mode
+    //    all 11 Goals tools via live `faculty_compile_publish` manifest mode
     //    against the startup-loaded `erlkonig-guest` kit. The manifest itself
     //    must supply every description and schema after the checkouts disappear.
     let raw_toml = fs::read_to_string(guests_dir.join("goals/Cargo.toml")).unwrap();
@@ -463,7 +463,7 @@ fn exercise_goals(retire: bool) {
     fs::remove_dir_all(&app_repo).unwrap();
     fs::remove_dir_all(&fac_repo).unwrap();
 
-    // Omitted `activate` in manifest mode publishes all 10 tools inactive by default.
+    // Omitted `activate` in manifest mode publishes all 11 tools inactive by default.
     let publish_out: Value = serde_json::from_str(&call_text(&cli_call(
         &staged_bin,
         &data,
@@ -502,8 +502,8 @@ fn exercise_goals(retire: bool) {
         .expect("published array");
     assert_eq!(
         published_entries.len(),
-        10,
-        "expected all 10 Goals tools from manifest: {publish_out}"
+        11,
+        "expected all 11 Goals tools from manifest: {publish_out}"
     );
     let listed_before_select: Value = serde_json::from_str(&call_text(&cli_call(
         &staged_bin,
@@ -632,7 +632,7 @@ fn exercise_goals(retire: bool) {
     // must fail specifically with "undeclared write_role" and leave the board
     // untouched.
     let withdrawal_args =
-        json!({"workspace": ws, "title": "Blocked read-only guest goal", "status": "todo"});
+        json!({"workspace": ws, "title": "Blocked read-only guest goal", "status": "curious"});
     let ro_add_reply = cli_call(
         &staged_bin,
         &data,
@@ -711,7 +711,7 @@ fn exercise_goals(retire: bool) {
         &data,
         &url,
         "goals_add",
-        &json!({"workspace": ws, "title": "Live serve Rust goal", "status": "todo", "tags": ["serve"]}),
+        &json!({"workspace": ws, "title": "Live serve Rust goal", "status": "curious", "tags": ["serve"]}),
     ));
     let goal_hex = add_out
         .lines()
@@ -725,9 +725,9 @@ fn exercise_goals(retire: bool) {
             &data,
             &url,
             "goals_move",
-            &json!({"workspace": ws, "id": &goal_hex[..10], "status": "doing"}),
+            &json!({"workspace": ws, "id": &goal_hex[..10], "status": "committed"}),
         )),
-        format!("Moved goal {goal_hex} to doing\n")
+        format!("Moved goal {goal_hex} to committed\n")
     );
     assert_eq!(
         call_text(&cli_call(
@@ -747,7 +747,7 @@ fn exercise_goals(retire: bool) {
         "goals_list",
         &json!({"workspace": ws}),
     ));
-    assert!(guest_board.contains("== DOING (1) =="), "{guest_board}");
+    assert!(guest_board.contains("== COMMITTED (1) =="), "{guest_board}");
     assert!(
         guest_board.contains("Live serve Rust goal"),
         "{guest_board}"

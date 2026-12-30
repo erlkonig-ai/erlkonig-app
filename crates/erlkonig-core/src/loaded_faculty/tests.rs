@@ -202,8 +202,8 @@ fn migrated_goals_list_isolates_two_workspaces_sharing_one_faculty_collection() 
     let shared_faculties = f.private_collection("shared-faculties");
     let goals_a = f.private_collection("goals-workspace-a");
     let goals_b = f.private_collection("goals-workspace-b");
-    f.add_goal(goals_a.handle(), "Alpha studio kiln wiring", "doing");
-    f.add_goal(goals_b.handle(), "Beta studio glaze log", "todo");
+    f.add_goal(goals_a.handle(), "Alpha studio kiln wiring", "committed");
+    f.add_goal(goals_b.handle(), "Beta studio glaze log", "curious");
 
     let ws_a = f.register_workspace(
         "Workspace A",
@@ -292,7 +292,7 @@ fn withheld_domain_collection_access_never_leaks_other_workspace_or_cached_outpu
     let f = Fixture::new();
     let shared_faculties = f.private_collection("shared-faculties-auth");
     let goals_a = f.private_collection("goals-auth-a");
-    f.add_goal(goals_a.handle(), "Alpha private secret goal", "doing");
+    f.add_goal(goals_a.handle(), "Alpha private secret goal", "committed");
 
     // Workspace B points to a goals collection owned by a different key with NO READ grant.
     let stranger = SigningKey::from_bytes(&[77; 32]);
@@ -300,7 +300,7 @@ fn withheld_domain_collection_access_never_leaks_other_workspace_or_cached_outpu
 
     // Workspace C has its own goals collection, but does NOT route the shared faculty collection.
     let goals_c = f.private_collection("goals-auth-c");
-    f.add_goal(goals_c.handle(), "Gamma unenabled goal", "todo");
+    f.add_goal(goals_c.handle(), "Gamma unenabled goal", "curious");
 
     let _rev1 = publish_tool_revision(
         &f.storage,
@@ -384,7 +384,7 @@ fn hot_swap_pins_inflight_revision_rejects_broken_candidate_rolls_back_and_refus
     let faculty_col = f.private_collection("hot-swap-faculties");
     let sel_col = f.private_collection("hot-swap-selection");
     let goals_a = f.private_collection("hot-swap-goals");
-    f.add_goal(goals_a.handle(), "Pinned revision goal", "doing");
+    f.add_goal(goals_a.handle(), "Pinned revision goal", "committed");
 
     let rev_v1 = publish_tool_revision(
         &f.storage,
@@ -617,7 +617,7 @@ fn undeclared_role_is_refused_and_unknown_domain_tool_runs_without_host_knowledg
     let faculty_col = f.private_collection("custom-faculties");
     let goals_col = f.private_collection("custom-goals");
     let secrets_col = f.private_collection("custom-secrets");
-    f.add_goal(goals_col.handle(), "Custom tool visible fact", "todo");
+    f.add_goal(goals_col.handle(), "Custom tool visible fact", "curious");
 
     let _rev = publish_tool_revision(
         &f.storage,
@@ -888,7 +888,7 @@ fn rust_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
             .add(
                 "Alpha parent goal",
                 faculties::goals::AddOptions {
-                    status: "doing",
+                    status: "committed",
                     parent: None,
                     tags: &["urgent".to_owned(), "rust".to_owned()],
                     note: Some("First note on parent"),
@@ -912,7 +912,7 @@ fn rust_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
             .add(
                 "Alpha child goal",
                 faculties::goals::AddOptions {
-                    status: "doing",
+                    status: "committed",
                     parent: Some(&parent_hex),
                     tags: &["rust".to_owned()],
                     note: Some("Single child note"),
@@ -924,7 +924,7 @@ fn rust_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
             .add(
                 "Alpha lower-priority todo",
                 faculties::goals::AddOptions {
-                    status: "todo",
+                    status: "curious",
                     parent: None,
                     tags: &["backlog".to_owned()],
                     note: None,
@@ -936,7 +936,7 @@ fn rust_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
             .add(
                 "Alpha higher-priority todo",
                 faculties::goals::AddOptions {
-                    status: "todo",
+                    status: "curious",
                     parent: None,
                     tags: &["urgent".to_owned()],
                     note: None,
@@ -953,7 +953,7 @@ fn rust_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
         g.add(
             "Alpha finished goal",
             faculties::goals::AddOptions {
-                status: "done",
+                status: "achieved",
                 parent: None,
                 tags: &["shipped".to_owned()],
                 note: None,
@@ -974,7 +974,7 @@ fn rust_dylib_goals_list_isolates_workspaces_and_hotswaps_live_through_mcp() {
         .unwrap();
         let _ = g_child;
     }
-    f.add_goal(goals_b.handle(), "Beta Rust-compiled goal", "todo");
+    f.add_goal(goals_b.handle(), "Beta Rust-compiled goal", "curious");
 
     // Helper: store Rust source blobs, grant COMPILE, compile authorized .dylib,
     // delete build directory, optionally grant LOAD, and publish revision into F.
@@ -1361,8 +1361,8 @@ fn host_trusted_selection_refuses_publisher_only_shared_revision_and_loads_exact
     let private_faculties = f.private_collection("host-trusted-private-faculties");
     let goals_shared = f.private_collection("host-goals-shared");
     let goals_private = f.private_collection("host-goals-private");
-    f.add_goal(goals_shared.handle(), "Shared-tool host goal", "doing");
-    f.add_goal(goals_private.handle(), "Private-tool host goal", "todo");
+    f.add_goal(goals_shared.handle(), "Shared-tool host goal", "committed");
+    f.add_goal(goals_private.handle(), "Private-tool host goal", "curious");
 
     // Workspace 1: shared_col with NO selection collection (publisher-only).
     let ws_unselected = f.register_workspace(
@@ -3452,7 +3452,7 @@ fn pile_built_rust_goals_list_hotswaps_and_rolls_back_through_mcp() {
             .add(
                 "Kit-built parent goal",
                 faculties::goals::AddOptions {
-                    status: "doing",
+                    status: "committed",
                     parent: None,
                     tags: &["urgent".to_owned(), "rust".to_owned()],
                     note: Some("First note"),
@@ -3464,7 +3464,7 @@ fn pile_built_rust_goals_list_hotswaps_and_rolls_back_through_mcp() {
         g.add(
             "Kit-built child goal",
             faculties::goals::AddOptions {
-                status: "doing",
+                status: "committed",
                 parent: Some(&parent_hex),
                 tags: &["rust".to_owned()],
                 note: None,
@@ -3476,7 +3476,7 @@ fn pile_built_rust_goals_list_hotswaps_and_rolls_back_through_mcp() {
             .add(
                 "Lower todo",
                 faculties::goals::AddOptions {
-                    status: "todo",
+                    status: "curious",
                     parent: None,
                     tags: &["backlog".to_owned()],
                     note: None,
@@ -3488,7 +3488,7 @@ fn pile_built_rust_goals_list_hotswaps_and_rolls_back_through_mcp() {
             .add(
                 "Higher todo",
                 faculties::goals::AddOptions {
-                    status: "todo",
+                    status: "curious",
                     parent: None,
                     tags: &["urgent".to_owned()],
                     note: None,
@@ -3505,7 +3505,7 @@ fn pile_built_rust_goals_list_hotswaps_and_rolls_back_through_mcp() {
         g.add(
             "Shipped goal",
             faculties::goals::AddOptions {
-                status: "done",
+                status: "achieved",
                 parent: None,
                 tags: &["shipped".to_owned()],
                 note: None,

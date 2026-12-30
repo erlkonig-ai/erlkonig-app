@@ -172,7 +172,7 @@ fn goal(spawn: &Spawn, title: &str) -> Result<Id> {
         .add(
             title,
             AddOptions {
-                status: "doing",
+                status: "committed",
                 persona: Some(PUBLISHER),
                 ..Default::default()
             },
@@ -663,12 +663,18 @@ fn before_dispatch(owner_stop: bool) -> Result<()> {
     assert_ne!(run, successor);
     assert_eq!(snapshot(&spawn, &name)?.runs.len(), 2);
     assert_eq!(sent(&spawn)?, saved);
+    // A successor's wake names its predecessor's unacknowledged messages, so
+    // the pending goal can appear there too; only delivered news counts as a
+    // delivery. The total of sent messages is checked above (`saved`).
+    let inputs = fs::read_to_string(inputs)?;
     assert_eq!(
-        fs::read_to_string(inputs)?
+        inputs
             .lines()
+            .filter(|line| line.contains("Orient report prepared"))
             .filter(|line| line.contains(&format!("{pending:x}")))
             .count(),
-        1
+        1,
+        "{inputs}"
     );
     drop(spawn);
     runtime.finish()?;

@@ -17,7 +17,6 @@ use faculties::schemas::wiki::{
 };
 use faculties::schemas::{blockdag, compass, memory, relations};
 use triblespace::core::collection::latest::latest_states;
-use triblespace::core::collection::lww_register::register_coordinates;
 use triblespace::core::collection::succinctarchive_union::{raw_to_rank9, simple_to_succinct};
 use triblespace_search::text_bm25::{Bm25Tokenizer, TextAttributeToBm25};
 use triblespace::core::collection::{
@@ -272,10 +271,6 @@ fn maintain_collection(f: &Fixture, handle: CollectionHandle) -> Result<()> {
     let latest = n
         .pile
         .attach(col, latest_states(metadata::supersedes.id()))?;
-    let goals_lww = n.pile.attach(
-        col,
-        register_coordinates(board::status_of.id(), metadata::created_at.id()),
-    )?;
     let topic_bm25 = n.pile.attach(
         col,
         TextAttributeToBm25 {
@@ -289,7 +284,6 @@ fn maintain_collection(f: &Fixture, handle: CollectionHandle) -> Result<()> {
         trible::maintenance::Target::Handle(succinct.handle()),
         trible::maintenance::Target::Handle(rank9.handle()),
         trible::maintenance::Target::Handle(latest.handle()),
-        trible::maintenance::Target::Handle(goals_lww.handle()),
         trible::maintenance::Target::Handle(topic_bm25.handle()),
     ])?;
     let settled = crate::node_store::run_attached_view_upkeep(
@@ -433,9 +427,10 @@ fn wake_compare_equal_allowance_hypothetical_controls_dedup_and_redaction() -> R
         // Astra f4b5f7c3 Goals fixture:
         // - 1 active `doing` goal
         // - 6 `todo` goals
-        // - 1 goal that starts `doing` at t=1601 and moves to `todo` at t=1605 WITHOUT
-        //   metadata::supersedes (proving status_of + created_at LWW register picks `todo`,
-        //   bringing total `todo` count to 7 so todo_limit=5 caps it to 5 of 7!)
+        // - 1 goal that starts `doing` at t=1601 and moves to `todo` at t=1605, the
+        //   later legacy state linked to the earlier by metadata::supersedes, as the
+        //   one-off legacy status migration links it. Its one status head is `todo`,
+        //   bringing total `todo` count to 7 so todo_limit=5 caps it to 5 of 7!
         // - 1 `blocked` goal (must NOT appear in Doing or Todo)
         // - 1 `horizon`-tagged goal with a unique note ("HORIZON_UNIQUE_NOTE_7744")
         let s_doing = node.pile.put::<blobencodings::UTF8String, _>("doing".to_owned())?;
@@ -460,7 +455,7 @@ fn wake_compare_equal_allowance_hypothetical_controls_dedup_and_redaction() -> R
             metadata::created_at: ts(1_601.0),
         };
 
-        // LWW transition goal: doing at 1601 -> todo at 1605 WITHOUT supersedes!
+        // Migrated legacy transition: doing at 1601 -> todo at 1605, linked.
         let g_lww_t = node.pile.put::<blobencodings::UTF8String, _>("LWW_TRANSITION_GOAL".to_owned())?;
         let g_lww = entity! { _ @
             metadata::tag: &KIND_GOAL_ID,
@@ -469,20 +464,26 @@ fn wake_compare_equal_allowance_hypothetical_controls_dedup_and_redaction() -> R
         };
         let g_lww_id = g_lww.root().unwrap();
         facts += g_lww;
-        facts += entity! { _ @
+        let lww_doing = entity! { _ @
             metadata::tag: &KIND_STATUS_ID,
             board::task: g_lww_id,
             board::status_of: g_lww_id,
             board::status: s_doing,
             metadata::created_at: ts(1_601.0),
         };
-        facts += entity! { _ @
+        let lww_doing_id = lww_doing.root().unwrap();
+        facts += lww_doing;
+        let lww_todo = entity! { _ @
             metadata::tag: &KIND_STATUS_ID,
             board::task: g_lww_id,
             board::status_of: g_lww_id,
             board::status: s_todo,
             metadata::created_at: ts(1_605.0),
         };
+        let lww_todo_id = lww_todo.root().unwrap();
+        facts += lww_todo;
+        // The migration's link is an annotation outside the legacy event's core.
+        facts += entity! { ExclusiveId::force_ref(&lww_todo_id) @ metadata::supersedes: lww_doing_id };
 
         // 6 ordinary todo goals (plus LWW_TRANSITION_GOAL = 7 todo goals total -> capped at 5).
         for idx in 1..=6u32 {
@@ -704,7 +705,7 @@ fn wake_compare_equal_allowance_hypothetical_controls_dedup_and_redaction() -> R
         "root": dummy_root,
     });
 
-    // 0. Astra f4b5f7c3 exact Goals + Horizons + LWW status + Knowledge topic parity check.
+    // 0. Astra f4b5f7c3 exact Goals + Horizons + status heads + Knowledge topic parity check.
     {
         let req_with_topic: wake_compare::Request = serde_json::from_value(json!({
             "workspace": format!("{workspace:X}"),
@@ -732,25 +733,27 @@ fn wake_compare_equal_allowance_hypothetical_controls_dedup_and_redaction() -> R
             .iter()
             .find(|(cmd, _)| cmd == "orient goals --doing-limit 5 --todo-limit 5")
             .expect("missing orient goals pair");
-        assert!(goals_out.contains("Doing (1 of 1):"), "goals_out:
+        assert!(goals_out.contains("Committed (1 of 1):"), "goals_out:
 {goals_out}");
         assert!(goals_out.contains("ACTIVE_DOING_GOAL"), "goals_out:
 {goals_out}");
-        assert!(goals_out.contains("Todo (5 of 8):"), "goals_out:
+        assert!(goals_out.contains("Curious (5 of 8):"), "goals_out:
 {goals_out}");
         assert!(
             !goals_out.contains("BLOCKED_GOAL_HIDDEN"),
-            "blocked goal must not appear in Doing/Todo:
+            "legacy blocked goal must not appear in Committed/Curious:
 {goals_out}"
         );
-        // LWW_TRANSITION_GOAL moved doing -> todo without supersedes, so Doing has only 1 goal!
+        // LWW_TRANSITION_GOAL moved doing -> todo (linked by the legacy migration):
+        // legacy facts a writer would now refuse (committed -> curious) still read
+        // as written, so Committed has only 1 goal.
         let doing_section = goals_out
-            .split("Todo (")
+            .split("Curious (")
             .next()
             .unwrap();
         assert!(
             !doing_section.contains("LWW_TRANSITION_GOAL"),
-            "LWW status register without supersedes must move LWW_TRANSITION_GOAL out of Doing:
+            "the linked legacy history must leave LWW_TRANSITION_GOAL's one head curious, out of Committed:
 {doing_section}"
         );
         assert!(

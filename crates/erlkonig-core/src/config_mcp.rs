@@ -106,6 +106,11 @@ const TOOLS: &[Tool] = &[
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_workspace":{"type":"string"},"successor_workspace":{"type":"string"},"destination":{"type":"string"},"scope":{"type":"string","enum":["all_workspace_roles"]},"apply":{"type":"boolean","default":false}},"required":["observation","source_workspace","destination","scope"],"additionalProperties":false}"#,
     },
     Tool {
+        name: "config_link_legacy_goal_status",
+        description: "One-off owner migration of goal status history written before the status DAG, in one exact workspace revision. Per goal, the status events without the DAG tag are ordered as the old last-write-wins register ordered them (raw created_at bytes, then event id) and each later one is linked to the one before it through metadata::supersedes. Events already in the DAG are never touched, a link already present is not written again, and a goal whose old states cannot be put in that order (a state with several times, a state that is not a status event with a word, or existing links that disagree) is reported and left untouched. Preview by default (apply=false writes nothing). Requires a complete Goals read. Reports goals, events, verified goals, links to write or written, links already held, and every unorderable goal with its reason.",
+        input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"workspace":{"type":"string"},"apply":{"type":"boolean","default":false}},"required":["observation","workspace"],"additionalProperties":false}"#,
+    },
+    Tool {
         name: "config_import_external_collection",
         description: "Owner-mediated native import of one external read-only pile's collection into an existing destination collection admitted for both READ and WRITE by this node (e.g., importing Mistral 5 Nano from a standalone read-only model pile into D_private). Dry-run by default (apply=false writes nothing and drops the node lock while scanning). Opens source_pile strictly read-only and refuses if source_pile is this node's own pile. Walks the exact transitive 32-byte blob closure from every admitted (data, metadata) commit pair (matching triblespace held sets), validates every archive as CanonicalTribles and every blob by BLAKE3 integrity, copies all missing closure blobs and flushes BEFORE appending any signed commit record, proves missing_after=0, outstanding_after=0, and missing_blobs_after=0 on a fresh snapshot, and runs bounded Succinct+Rank9 warm-up. Returns canonical commit_pairs, commit_pairs_digest, closure_blob_count, closure_blob_bytes, and closure_blobs_digest so remote peers (such as Mac) can verify post-sync arrival via config_inspect_collection_closure without copying the external pile file. Trusted owner MCP only; Config is never modified.",
         input_schema: r#"{"type":"object","properties":{"observation":{"type":"string"},"source_pile":{"type":"string","minLength":1},"source_collection":{"type":"string","minLength":1},"destination":{"type":"string","minLength":1},"apply":{"type":"boolean","default":false}},"required":["observation","source_pile","source_collection","destination"],"additionalProperties":false}"#,
@@ -219,6 +224,10 @@ pub(crate) struct ConfigMcp {
     startup_port: u16,
     services: ServiceControl,
     tool_list_changes: Option<faculties::mcp::notifications::ToolListChanges>,
+    /// The owner's shared Storage over its running pile, for the few config
+    /// tools that read or write a workspace's faculty collections. Never a
+    /// second pile owner.
+    storage: Option<faculties::storage::Storage>,
     offloads: Arc<OffloadTracker>,
     #[cfg(test)]
     on_offload_scan_enter: Option<OffloadScanHook>,
@@ -250,12 +259,19 @@ impl ConfigMcp {
             startup_port,
             services,
             tool_list_changes: None,
+            storage: None,
             offloads: Arc::new(OffloadTracker::default()),
             #[cfg(test)]
             on_offload_scan_enter: None,
             #[cfg(test)]
             on_offload_post_scan_enter: None,
         }
+    }
+
+    /// Serve workspace-scoped tools through the owner's shared Storage.
+    pub(crate) fn with_storage(mut self, storage: faculties::storage::Storage) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     pub(crate) fn with_tool_list_changes(
@@ -432,6 +448,15 @@ struct Consolidate {
     observation: String,
     workspace: String,
     target: Option<String>,
+    #[serde(default)]
+    apply: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkLegacyGoalStatus {
+    observation: String,
+    workspace: String,
     #[serde(default)]
     apply: bool,
 }
@@ -1434,6 +1459,42 @@ impl ConfigMcp {
                     out["coverage"] = coverage;
                 }
                 out
+            }
+            "config_link_legacy_goal_status" => {
+                let args: LinkLegacyGoalStatus = mcp::decode_arguments(arguments)?;
+                current(&view, &args.observation)?;
+                let id = revision(&args.workspace)?;
+                // The exact revision, projected as the runtime reads it (a
+                // single shared destination routes every role to it).
+                let workspace = view
+                    .runtime_workspace(id)?
+                    .context("workspace is not an exact current revision")?;
+                let signer = node.writer.id();
+                drop(guard);
+                let storage = self
+                    .storage
+                    .clone()
+                    .context("this owner serves no workspace storage to config tools")?
+                    .with_workspace(workspace, signer);
+                let goals = faculties::goals::Goals::with_storage(storage);
+                let report = if args.apply {
+                    goals.link_legacy_status()?
+                } else {
+                    goals.preview_legacy_status_links()?
+                };
+                json!({
+                    "observation": args.observation,
+                    "workspace": format!("{id:X}"),
+                    "applied": args.apply,
+                    "goals": report.goals,
+                    "events": report.events,
+                    "verified": report.verified,
+                    "links": report.written,
+                    "held": report.held,
+                    "unorderable": report.unorderable.iter().map(|(goal, reason)| {
+                        json!({"goal": format!("{goal:x}"), "reason": reason})
+                    }).collect::<Vec<_>>(),
+                })
             }
             "config_carry_workspace_sources" => {
                 let args: CarryWorkspaceSources = mcp::decode_arguments(arguments)?;

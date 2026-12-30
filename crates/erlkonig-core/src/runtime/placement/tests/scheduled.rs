@@ -256,7 +256,7 @@ exit 63
     let goal = Goals::with_storage(publisher.storage().clone()).add(
         "scheduled",
         AddOptions {
-            status: "doing",
+            status: "committed",
             persona: Some(PUBLISHER),
             ..Default::default()
         },
@@ -291,7 +291,7 @@ exit 63
     Goals::with_storage(publisher.storage().clone()).add(
         "after rest",
         AddOptions {
-            status: "doing",
+            status: "committed",
             persona: Some(PUBLISHER),
             ..Default::default()
         },

@@ -329,7 +329,7 @@ fn hosted_session_catalog_matches_standalone_and_enforces_workspace_and_signer_b
         &sess_a,
         json!({
             "jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{"name":"goals_add","arguments":{"title":"Hosted goal in A","status":"todo"}}
+            "params":{"name":"goals_add","arguments":{"title":"Hosted goal in A","status":"curious"}}
         }),
     );
     assert_eq!(status, 200);
@@ -583,7 +583,7 @@ fn check_shared_delivery(direct: bool) {
         &node_sess,
         json!({
             "jsonrpc":"2.0","id":22,"method":"tools/call",
-            "params":{"name":"goals_add","arguments":{"workspace": format!("{:X}", ws_a.id),"title":"After B retired","status":"todo"}}
+            "params":{"name":"goals_add","arguments":{"workspace": format!("{:X}", ws_a.id),"title":"After B retired","status":"curious"}}
         }),
     );
     assert_eq!(st, 200, "{body}");
@@ -659,7 +659,7 @@ fn hosted_stdio_bridge_uses_per_run_credential_and_fails_closed_on_revocation() 
 {"jsonrpc":"2.0","method":"notifications/roots/list_changed"}
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"bridge","version":"1"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"goals_add","arguments":{"title":"Bridge goal","status":"todo"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"goals_add","arguments":{"title":"Bridge goal","status":"curious"}}}
 "#,
             )
             .await

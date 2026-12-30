@@ -538,7 +538,7 @@ fn a_switched_node_keyed_maintenance_merges_roots_and_compresses_rank9_cover() {
 }
 
 /// Switched-node `Driver::tick_keyed` automatically registers and reindexes
-/// adopted workspace roots across all CPU index kinds (Rank9, Latest, LWW,
+/// adopted workspace roots across all CPU index kinds (Rank9, Latest,
 /// Word + Trigram BM25, and Archive BM25 v3), carries roots via KeyedMerge,
 /// incrementally indexes a subsequent write while running, and survives a cold
 /// reopen with the original legacy records unchanged and Host-B isolation.
@@ -552,7 +552,8 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
     };
     use triblespace::core::blob::encodings::utf8string::UTF8String;
     use triblespace::core::collection::latest::LatestBlob;
-    use triblespace::core::collection::lww_register::{LwwIndex, LwwRegisterBlob};
+    use triblespace::core::collection::lww_register::LwwRegisterBlob;
+    use triblespace::core::collection::succinctarchive_union::read_attached;
     use triblespace::core::collection::{
         attached_to, descriptor, Collection, CollectionHandle, CollectionSnapshotExt,
     };
@@ -621,6 +622,7 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
             let goal_id = triblespace::core::id::genid();
             let goal_frag = entity! {
                 compass::board::title: format!("Goal {i}"),
+                metadata::tag: &compass::KIND_STATUS_ID,
                 compass::board::status_of: goal_id.raw(),
                 compass::board::status: "todo",
                 metadata::created_at: tai(i + 20),
@@ -846,7 +848,7 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
 
     // Wait for cold registration + initial reindex across all three roots:
     // Knowledge (7: Succinct, Rank9, Latest, 2x Word BM25, 2x Trigram BM25),
-    // Goals (3: Succinct, Rank9, LWW), Archive (3: Succinct, Rank9, Archive BM25 v3).
+    // Goals (2: Succinct, Rank9), Archive (3: Succinct, Rank9, Archive BM25 v3).
     wait_for(&app, |s| {
         if !s.node.maintenance_running {
             return false;
@@ -862,7 +864,7 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
             && snap.keyed_merges(archive_handle).map(|m| m.len()).unwrap_or(0) >= 1;
         merges_ok
             && all_attached_ready(&snap, wiki_handle, 7, 9, 2)
-            && all_attached_ready(&snap, goals_handle, 3, 9, 2)
+            && all_attached_ready(&snap, goals_handle, 2, 9, 2)
             && all_attached_ready(&snap, archive_handle, 3, 9, 2)
     });
 
@@ -897,6 +899,7 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
             &typed,
             entity! {
                 compass::board::title: "Live Followup Goal",
+                metadata::tag: &compass::KIND_STATUS_ID,
                 compass::board::status_of: goal_id.raw(),
                 compass::board::status: "doing",
                 metadata::created_at: tai(500),
@@ -926,7 +929,7 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
             return false;
         };
         all_attached_ready(&snap, wiki_handle, 7, 10, 3)
-            && all_attached_ready(&snap, goals_handle, 3, 10, 3)
+            && all_attached_ready(&snap, goals_handle, 2, 10, 3)
             && all_attached_ready(&snap, archive_handle, 3, 10, 3)
     });
 
@@ -934,7 +937,7 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
 
     // Cold reopen as Host A: verify no new legacy records and exact search hits for
     // both adopted records and subsequent live writes across BM25 Word, Trigram,
-    // LWW, and Archive BM25 v3.
+    // Goals status heads, and Archive BM25 v3.
     let snap = crate::node_store::read_only_snapshot_as(
         &layout.default_pile(),
         faculties::storage::Host::Keyed(host_handle),
@@ -982,17 +985,37 @@ fn switched_owner_reindexes_adopted_workspace_bm25_latest_lww_and_subsequent_wri
     assert_eq!(word_hits, 1, "expected Word BM25 hit for subsequent wiki write");
     assert!(trigram_hits >= 1, "expected Trigram BM25 hit for subsequent wiki write");
 
-    let goals_lww = attached_to(&snap, goals_handle)
+    // Goals status is read from the facts as DAG heads: the switched owner
+    // attaches its Succinct and Rank9 indexes and no LWW status register.
+    assert!(
+        attached_to(&snap, goals_handle).unwrap().iter().all(|info| {
+            let facts: TribleSet = snap.get(info.handle).unwrap();
+            descriptor::representation(&facts).unwrap() != <LwwRegisterBlob as MetaDescribe>::id()
+        }),
+        "no Goals LWW status register after the status DAG"
+    );
+    // The ten status readings, from the reopened Goals Rank9: nine adopted
+    // legacy `todo` events and the live `doing`, each its goal's one head.
+    let goals_rank9 = attached_to(&snap, goals_handle)
         .unwrap()
         .into_iter()
         .find(|info| {
             let facts: TribleSet = snap.get(info.handle).unwrap();
-            descriptor::representation(&facts).unwrap() == <LwwRegisterBlob as MetaDescribe>::id()
+            descriptor::representation(&facts).unwrap()
+                == <Rank9AcceleratedSuccinctArchiveBlob as MetaDescribe>::id()
         })
-        .expect("Goals LWW index registered by switched owner");
-    let lww_col = Collection::<LwwRegisterBlob>::open(&snap, goals_lww.handle).unwrap();
-    let lww_q = snap.attached(lww_col).unwrap().view::<LwwIndex>().unwrap().query().unwrap();
-    assert_eq!(lww_q.len(), 10);
+        .expect("Goals Rank9 registered by switched owner");
+    let goals_rank9 =
+        Collection::<Rank9AcceleratedSuccinctArchiveBlob>::open(&snap, goals_rank9.handle).unwrap();
+    let goals_attached = snap.attached(goals_rank9).unwrap();
+    assert!(goals_attached.residual().is_empty());
+    let goals_facts = read_attached(&goals_attached).unwrap().into_value();
+    let heads = compass::all_status_heads(&goals_facts);
+    assert_eq!(heads.len(), 10, "{heads:?}");
+    assert!(heads.values().all(|h| h.len() == 1), "{heads:?}");
+    let words: Vec<_> = heads.values().map(|h| h[0].1).collect();
+    let count = |word: &str| words.iter().filter(|w| **w == compass::text_handle(word)).count();
+    assert_eq!((count("todo"), count("doing")), (9, 1), "{heads:?}");
 
     let archive_bm25 = attached_to(&snap, archive_handle)
         .unwrap()
@@ -1537,8 +1560,7 @@ fn check_shared_observer(direct: bool) {
     assert!(obs.refresh_routes(&view, &changes).unwrap().is_empty());
     assert!(!obs.is_empty(), "a current workspace must be observed");
     assert_eq!(node.enrolled_roots().unwrap(), [shared.handle()]);
-    // Ask the real cold registrar which indexes it scheduled, before
-    // opening the expected status register could itself create it.
+    // Ask the real cold registrar which indexes it scheduled.
     let mut selected = AllAccessible::default();
     register_workspace_targets(
         &mut node.pile,
@@ -1546,12 +1568,15 @@ fn check_shared_observer(direct: bool) {
         &mut selected,
         view.maintenance_routes().unwrap(),
     ).unwrap();
-    let status = node.pile.attach(shared,
-        triblespace::core::collection::lww_register::register_coordinates(
+    // Goals status is read from the facts as DAG heads, so no Goals LWW
+    // status register is scheduled (its handle is computed, not registered).
+    let status = triblespace::core::collection::descriptor::attachment_handle_to_read(
+        shared.handle(),
+        &triblespace::core::collection::lww_register::register_coordinates(
             faculties::schemas::compass::board::status_of.id(), metadata::created_at.id(),
         ),
-    ).unwrap();
-    assert!(selected.maintenance.contains(&status.handle()));
+    );
+    assert!(!selected.maintenance.contains(&status));
     let snap0 = node.pile.snapshot().unwrap();
     assert!(obs.check(&snap0, &changes).is_empty());
 

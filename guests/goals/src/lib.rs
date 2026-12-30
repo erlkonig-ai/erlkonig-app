@@ -34,9 +34,9 @@ mod schemas {
 }
 
 use compass::{
-    board, interval_key, latest_status_event, text_handle, IntervalValue, TextHandle,
-    DEFAULT_SCOPE_ID, DEFAULT_STATUSES, KIND_GOAL_ID, KIND_NOTE_ID, KIND_PRIORITY_ID, KIND_SPECS,
-    KIND_STATUS_ID,
+    board, interval_key, text_handle, IntervalValue, TextHandle,
+    DEFAULT_SCOPE_ID, KIND_GOAL_ID, KIND_NOTE_ID, KIND_PRIORITY_ID, KIND_SPECS,
+    KIND_STATUS_DAG_ID, KIND_STATUS_ID, KNOWN_STATUSES,
 };
 
 erlkonig_guest::export_faculty! {
@@ -60,12 +60,7 @@ fn list(host: &Host) -> Result<String, String> {
     let statuses = read::board_statuses(host.strings("statuses")?).map_err(|e| format!("{e:#}"))?;
 
     let facts = host.facts(DEFAULT_SCOPE_ID);
-    let current = host.register(
-        DEFAULT_SCOPE_ID,
-        board::status_of.id(),
-        metadata::created_at.id(),
-    );
-    let board = read::read_board(&host.texts(), &facts, current, &statuses, &tags, all)
+    let board = read::read_board(&host.texts(), &facts, &statuses, &tags, all)
         .map_err(|error| format!("{error:#}"))?;
     for note in &board.notes {
         host.note(note);
@@ -105,12 +100,7 @@ fn priority_pair(host: &Host) -> Result<String, String> {
     let seen = read::priority_pair_skips(&skip).map_err(|e| format!("{e:#}"))?;
 
     let facts = host.facts(DEFAULT_SCOPE_ID);
-    let current = host.register(
-        DEFAULT_SCOPE_ID,
-        board::status_of.id(),
-        metadata::created_at.id(),
-    );
-    read::priority_pair(&host.texts(), &facts, current, seed, &seen)
+    read::priority_pair(&host.texts(), &facts, seed, &seen)
         .map_err(|error| format!("{error:#}"))
 }
 
@@ -120,114 +110,19 @@ fn priorities(host: &Host) -> Result<String, String> {
     let tag_filter = host.strings("tags")?;
     let status_filter =
         read::board_statuses(host.strings("statuses")?).map_err(|e| format!("{e:#}"))?;
-
     let facts = host.facts(DEFAULT_SCOPE_ID);
-    let status_register = host.register(
-        DEFAULT_SCOPE_ID,
-        board::status_of.id(),
-        metadata::created_at.id(),
-    );
-    let reader = host.texts();
-
-    let goals = read::all_goal_ids(&facts);
-    let explicit = read::active_priority_edges(&facts);
-    let edges = read::goal_priority_edges(&facts);
-    let ranks = read::priority_ranks(goals.iter().copied(), &edges);
-    let notes = read::priority_notes(&facts, goals.iter().copied(), &edges);
-
-    let mut selected = BTreeSet::new();
-    for &goal in &goals {
-        let status = latest_status_event(&facts, status_register, goal)
-            .map(|(_, status, _)| status)
-            .unwrap_or_else(|| text_handle("todo"));
-        if status_filter.is_empty() {
-            if !show_done && status == text_handle("done") {
-                continue;
-            }
-        } else if !status_filter.iter().any(|s| text_handle(s) == status) {
-            continue;
-        }
-        if !tag_filter.is_empty()
-            && !tag_filter.iter().any(|tag| {
-                let h = text_handle(tag);
-                exists!(pattern!(&facts, [{ goal @ board::tag: h }]))
-            })
-        {
-            continue;
-        }
-        selected.insert(goal);
-    }
-
-    let mut text = String::from(
-        "Priority layers use the full board, including filtered goals; ID order is display only.\n\
-         Within acyclic layers, goals are incomparable; different layers can also be incomparable.\n",
-    );
-    let mut ordered: Vec<_> = selected.iter().copied().collect();
-    ordered.sort_by_key(|goal| (ranks[goal], *goal));
-    let mut layer = None;
-    for goal in ordered {
-        let rank = ranks[&goal];
-        if layer != Some(rank) {
-            let _ = writeln!(text, "\n== LAYER {} ==", rank + 1);
-            layer = Some(rank);
-        }
-        let status = latest_status_event(&facts, status_register, goal)
-            .map(|(_, status, _)| status)
-            .unwrap_or_else(|| text_handle("todo"));
-        let title = read::task_title(&reader, &facts, goal).map_err(|e| format!("{e:#}"))?;
-        let status_word =
-            read::word(&reader, status, &DEFAULT_STATUSES).map_err(|e| format!("{e:#}"))?;
-        let _ = writeln!(text, "- [{goal:x}] {title} ({status_word})");
-    }
-    if selected.is_empty() {
-        let _ = writeln!(text, "\nNo matching goals.");
-    }
-    let _ = writeln!(
-        text,
-        "\nDirect relations (higher > lower; * = outside selection):"
-    );
-    let mut any = false;
-    for &(higher, lower) in &edges {
-        if !selected.contains(&higher) && !selected.contains(&lower) {
-            continue;
-        }
-        let structural = exists!(pattern!(&facts, [{
-            higher @ metadata::tag: &KIND_GOAL_ID, board::parent: &lower
-        }, { lower @ metadata::tag: &KIND_GOAL_ID }]));
-        let kind = match (explicit.contains(&(higher, lower)), structural) {
-            (true, true) => "explicit + child-before-parent",
-            (true, false) => "explicit",
-            _ => "child-before-parent",
-        };
-        let higher_label = if selected.contains(&higher) {
-            format!(
-                " {}",
-                read::task_title(&reader, &facts, higher).map_err(|e| format!("{e:#}"))?
-            )
-        } else {
-            "*".to_owned()
-        };
-        let lower_label = if selected.contains(&lower) {
-            format!(
-                " {}",
-                read::task_title(&reader, &facts, lower).map_err(|e| format!("{e:#}"))?
-            )
-        } else {
-            "*".to_owned()
-        };
-        let _ = writeln!(
-            text,
-            "- [{higher:x}]{higher_label} > [{lower:x}]{lower_label} ({kind})"
-        );
-        any = true;
-    }
-    if !any {
-        let _ = writeln!(text, "(none touching selected goals)");
-    }
-    for note in &notes {
+    let board = read::read_priority_layers(
+        &host.texts(),
+        &facts,
+        &status_filter,
+        &tag_filter,
+        show_done,
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    for note in &board.notes {
         host.note(note);
     }
-    Ok(text)
+    Ok(board.text)
 }
 
 fn show(host: &Host) -> Result<String, String> {
@@ -237,11 +132,6 @@ fn show(host: &Host) -> Result<String, String> {
         .ok_or_else(|| "missing required argument `id`".to_owned())?;
     let task_id = resolve_goal_id(host, &id)?;
     let facts = host.facts(DEFAULT_SCOPE_ID);
-    let status_register = host.register(
-        DEFAULT_SCOPE_ID,
-        board::status_of.id(),
-        metadata::created_at.id(),
-    );
     let reader = host.texts();
 
     let mut output = String::new();
@@ -253,17 +143,39 @@ fn show(host: &Host) -> Result<String, String> {
         let _ = writeln!(output, "Created: {created}");
     }
 
-    if let Some((_, status, at)) = latest_status_event(&facts, status_register, task_id) {
-        let status_word =
-            read::word(&reader, status, &DEFAULT_STATUSES).map_err(|e| format!("{e:#}"))?;
-        match format_interval(at) {
+    let heads = compass::status_heads(&facts, task_id);
+    let words: Vec<String> = heads
+        .iter()
+        .map(|(_, status, _)| read::word(&reader, *status, &KNOWN_STATUSES))
+        .collect::<anyhow::Result<_>>()
+        .map_err(|e| format!("{e:#}"))?;
+    match heads.as_slice() {
+        [] => {}
+        [(_, _, at)] => match format_interval(*at) {
             Some(at) => {
-                let _ = writeln!(output, "Status: {status_word} (since {at})");
+                let _ = writeln!(output, "Status: {} (since {at})", read::heads_label(&words));
             }
             None => {
-                let _ = writeln!(output, "Status: {status_word}");
+                let _ = writeln!(output, "Status: {}", read::heads_label(&words));
             }
+        },
+        _ => {
+            let _ = writeln!(
+                output,
+                "Status: {} (concurrent; a move from here supersedes every head)",
+                read::heads_label(&words)
+            );
         }
+    }
+
+    let blockers = read::standing_blockers(&facts, task_id);
+    if !blockers.is_empty() {
+        let ids: Vec<String> = blockers.iter().map(|note| format!("{note:x}")).collect();
+        let _ = writeln!(
+            output,
+            "Blocked by: {} (a note that supersedes each clears it)",
+            ids.join(", ")
+        );
     }
 
     let tags = read::task_tags(&reader, &facts, task_id, &[]).map_err(|e| format!("{e:#}"))?;
@@ -296,7 +208,7 @@ fn show(host: &Host) -> Result<String, String> {
             continue;
         };
         let status_word =
-            read::word(&reader, status, &DEFAULT_STATUSES).map_err(|e| format!("{e:#}"))?;
+            read::word(&reader, status, &KNOWN_STATUSES).map_err(|e| format!("{e:#}"))?;
         history.push((key, event, status_word, at, event_actors(&facts, event)));
     }
     if !history.is_empty() {
@@ -412,7 +324,8 @@ fn add(host: &Host) -> Result<String, String> {
     let title = host
         .string("title")?
         .ok_or_else(|| "missing required argument `title`".to_owned())?;
-    let status = canonical_status(host.string("status")?.unwrap_or_else(|| "todo".to_owned()))?;
+    let status = host.string("status")?.unwrap_or_else(|| "curious".to_owned());
+    let status = read::checked_status(&[], &status).map_err(|e| format!("{e:#}"))?;
     let parent = host.string("parent")?;
     let tags = canonical_tags(host.strings("tags")?)?;
     let note = host.string("note")?;
@@ -465,8 +378,9 @@ fn add(host: &Host) -> Result<String, String> {
     stage_mentions(host, goal_id, &title_mentions)?;
 
     let status_handle = host.put::<UTF8String, _>(status)?;
-    let mut status_rows = Vec::with_capacity(5);
+    let mut status_rows = Vec::with_capacity(6);
     status_rows.push((metadata::tag.id(), id_raw(KIND_STATUS_ID)));
+    status_rows.push((metadata::tag.id(), id_raw(KIND_STATUS_DAG_ID)));
     status_rows.push((board::status_of.id(), id_raw(goal_id)));
     status_rows.push((board::status.id(), status_handle.raw));
     if let Some(by) = by_id {
@@ -510,7 +424,6 @@ fn move_goal(host: &Host) -> Result<String, String> {
         .string("status")?
         .ok_or_else(|| "missing required argument `status`".to_owned())?;
     let persona = host.string("persona")?;
-    let status = canonical_status(status)?;
 
     let by_id = match persona.as_deref() {
         Some(p) => {
@@ -524,15 +437,29 @@ fn move_goal(host: &Host) -> Result<String, String> {
     };
 
     let goal = resolve_goal_id(host, &id)?;
+    // The move names every head this view holds and is judged against each.
+    // A head the view missed is not overtaken: the new event stands beside
+    // it as a second head, which every reader shows.
+    let facts = host.facts(DEFAULT_SCOPE_ID);
+    let heads = compass::status_heads(&facts, goal);
+    let words: Vec<TextHandle> = heads.iter().map(|(_, word, _)| *word).collect();
+    let status = read::checked_status(&words, &status).map_err(|e| format!("{e:#}"))?;
+    let mut observed: Vec<Id> = heads.iter().map(|(event, _, _)| *event).collect();
+    observed.sort();
+    observed.dedup();
     let now = host.now_tai()?;
 
     stage_kind_catalog(host)?;
 
     let status_handle = host.put::<UTF8String, _>(status.clone())?;
-    let mut rows = Vec::with_capacity(5);
+    let mut rows = Vec::with_capacity(6 + observed.len());
     rows.push((metadata::tag.id(), id_raw(KIND_STATUS_ID)));
+    rows.push((metadata::tag.id(), id_raw(KIND_STATUS_DAG_ID)));
     rows.push((board::status_of.id(), id_raw(goal)));
     rows.push((board::status.id(), status_handle.raw));
+    for older in &observed {
+        rows.push((metadata::supersedes.id(), id_raw(*older)));
+    }
     if let Some(by) = by_id {
         rows.push((board::by.id(), id_raw(by)));
     }
@@ -975,12 +902,6 @@ fn validate_label(label: &str, value: &str) -> Result<(), String> {
         return Err(format!("{label} contains a NUL byte: {value}"));
     }
     Ok(())
-}
-
-fn canonical_status(value: String) -> Result<String, String> {
-    let value = value.trim().to_ascii_lowercase();
-    validate_label("status", &value)?;
-    Ok(value)
 }
 
 fn canonical_tags(values: Vec<String>) -> Result<Vec<String>, String> {

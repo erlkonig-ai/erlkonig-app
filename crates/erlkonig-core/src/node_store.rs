@@ -1605,8 +1605,8 @@ impl NodeStore {
         drop(store);
         drop(post_snap);
 
-        // Warm all attached faculty views (Succinct, Rank9, Goals LWW status
-        // register, Knowledge Latest + BM25, etc.) on the consolidated target
+        // Warm all attached faculty views (Succinct, Rank9, Knowledge Latest +
+        // BM25, etc.) on the consolidated target
         // BEFORE publishing the new workspace revision so every faculty read
         // sees 100% of the carried content immediately with zero lag.
         let mut attached_targets = Vec::new();

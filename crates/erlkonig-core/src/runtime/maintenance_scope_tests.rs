@@ -117,18 +117,17 @@ fn cold_workspace_covers_every_stored_role_after_remote_appends() {
             };
             let mut extras = Vec::new();
             if *role == schemas::compass::DEFAULT_SCOPE_ID {
-                extras.push(
-                    store
-                        .attach(
-                            *source,
-                            register_coordinates(
-                                schemas::compass::board::status_of.id(),
-                                metadata::created_at.id(),
-                            ),
-                        )
-                        .unwrap()
-                        .handle(),
+                // Goals status is read from the facts as DAG heads: the old
+                // status register is never scheduled. Its handle is computed,
+                // not registered.
+                let obsolete = descriptor::attachment_handle_to_read(
+                    source.handle(),
+                    &register_coordinates(
+                        schemas::compass::board::status_of.id(),
+                        metadata::created_at.id(),
+                    ),
                 );
+                assert!(!selected.maintenance.contains(&obsolete));
             } else if *role == schemas::wiki::DEFAULT_SCOPE_ID {
                 extras.push(
                     store

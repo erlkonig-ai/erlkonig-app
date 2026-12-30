@@ -974,7 +974,7 @@ fn rest_admits_no_successor_and_leaves_the_active_child_to_finish() -> Result<()
 #[cfg(unix)]
 #[test]
 fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> Result<()> {
-    use faculties::goals::{AddOptions, Goals};
+    use faculties::goals::{AddOptions, Goals, NoteOptions};
 
     let directory = tempfile::tempdir()?;
     let (layout, key) = scratch_identity(&directory.path().join("node"))?;
@@ -1014,7 +1014,7 @@ fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> 
     finish(&initial)?;
     let goals = Goals::with_storage(spawn.storage().clone());
     let goal = goals.add("quiet fixture", AddOptions {
-        status: "doing",
+        status: "committed",
         persona: Some(PUBLISHER),
         ..Default::default()
     })?;
@@ -1051,12 +1051,60 @@ fn idle_rule_places_one_turn_after_the_initial_run_without_more_goal_edits() -> 
         ensure!(Instant::now() < deadline, "quiet goal did not wake: {status:?}");
         thread::sleep(Duration::from_millis(100));
     };
-    assert_eq!(call(5, "rules_idle_list", listing()).trim(), format!("{:x}", goal.goal));
+    let goal_hex = format!("{:x}", goal.goal);
+    assert_eq!(call(5, "rules_idle_list", listing()).trim(), goal_hex);
     finish(&next)?;
-    thread::sleep(Duration::from_secs(3));
+    // Time alone brings no second turn for the same last event.
+    thread::sleep(Duration::from_secs(4));
     let occurrences = spawn.occurrences(installed.zooid)?;
     assert_eq!(occurrences.len(), 1);
     assert_eq!(fixture.launcher.starts.lock().unwrap().len(), 2);
+
+    // A standing blocker holds the commitment out of the rule.
+    let blocker = goals
+        .note(
+            &goal_hex,
+            "waits on review",
+            NoteOptions {
+                tags: &["blocked".to_owned()],
+                persona: Some(PUBLISHER),
+                ..Default::default()
+            },
+        )?
+        .note;
+    thread::sleep(Duration::from_secs(5));
+    assert_eq!(call(6, "rules_idle_list", listing()).trim(), "No current quiet goals.");
+    assert_eq!(spawn.occurrences(installed.zooid)?.len(), 1);
+    assert_eq!(fixture.launcher.starts.lock().unwrap().len(), 2);
+
+    // Releasing the last blocker is a new event: after another quiet
+    // interval the rule asks once more, and only once.
+    let released = format!("{blocker:x}");
+    goals.note(
+        &goal_hex,
+        "review done",
+        NoteOptions {
+            supersedes: std::slice::from_ref(&released),
+            persona: Some(PUBLISHER),
+            ..Default::default()
+        },
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let third = loop {
+        let status = runtime.status();
+        if let Some(third) = &status.last_zooid_start {
+            if third.run != initial.run && third.run != next.run {
+                break third.clone();
+            }
+        }
+        ensure!(Instant::now() < deadline, "released goal did not wake: {status:?}");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(call(7, "rules_idle_list", listing()).trim(), goal_hex);
+    finish(&third)?;
+    thread::sleep(Duration::from_secs(4));
+    assert_eq!(spawn.occurrences(installed.zooid)?.len(), 2);
+    assert_eq!(fixture.launcher.starts.lock().unwrap().len(), 3);
     spawn.storage().close()?;
     runtime.finish()?;
     Ok(())
@@ -2108,7 +2156,7 @@ fn hosted_placement_hotswaps_rust_goals_guest_live_on_shared_project_grant_with_
     assert_ne!(lib_v2, lib_v1);
 
     let goals_list_schema = r#"{"type":"object","properties":{"all":{"type":"boolean","default":false},"statuses":{"type":"array","items":{"type":"string"},"default":[]},"tags":{"type":"array","items":{"type":"string"},"default":[]}},"additionalProperties":false}"#;
-    let goals_add_schema = r#"{"type":"object","properties":{"title":{"type":"string","minLength":1},"status":{"type":"string","default":"todo"},"parent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
+    let goals_add_schema = r#"{"type":"object","properties":{"title":{"type":"string","minLength":1},"status":{"type":"string","default":"curious"},"parent":{"type":"string"},"tags":{"type":"array","items":{"type":"string"},"default":[]},"note":{"type":"string"},"persona":{"type":"string"}},"required":["title"],"additionalProperties":false}"#;
 
     // Open BOTH live stdio bridges simultaneously for the SAME run (`bridge_priv` + `bridge_work`).
     let rt = tokio::runtime::Builder::new_current_thread()
