@@ -77,7 +77,7 @@ pub trait ResidentSessions: Send + Sync {
     fn warm_watcher(&self) -> Result<()> {
         Ok(())
     }
-    /// Persist a consented learning resident's changed Layer-23 MXFP8 experts
+    /// Persist a consented learning resident's changed experts (Mini L20..L22 MXFP8 or Nano E67 MXFP4)
     /// into the model collection on clean context exit/rest/rollover.
     fn persist_learned_weights(
         &self,

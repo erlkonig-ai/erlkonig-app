@@ -2206,3 +2206,165 @@ fn unretire_opening_marks_only_prewrite_incomplete_and_recovers_retired_resident
     );
     storage.close()
 }
+
+#[cfg(all(feature = "embedded-nano", target_os = "linux"))]
+#[test]
+fn local_mind_nano_online_learning_provision_validates_and_persists_resident_dag_cleanly() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (fixture, publisher) = declared(&temp, &Model::new(2), &[])?;
+    let path = temp.path().join("shared-nano-ol.json");
+    let model_file = temp.path().join("nano-not-opened.pile");
+    let spec = genid().id;
+    let base_root = genid().id;
+    let collection =
+        publisher.storage().selected_workspace().unwrap().routes[&schema::DEFAULT_SCOPE_ID];
+    let mut provision = serde_json::json!({
+        "kind": "nano",
+        "workspace": format!("{:x}", fixture.provision.workspace),
+        "model_spec": format!("{spec:x}"),
+        "model_root": format!("{base_root:x}"),
+        "model_pile": model_file,
+        "model_collection": hex::encode(collection.raw),
+        "system_prompt": "scratch",
+        "context_window_tokens": 1024,
+        "memory_chars": 256,
+        "initial_token_price_limit": 1024,
+        "required_available_bytes": 1,
+        "resource_policy": {
+            "evidence": "synthetic parser fixture",
+            "bind_host_bytes": 1,
+            "bind_charged_bytes": 1,
+            "reserve_host_bytes": 1,
+            "reserve_charged_bytes": 1,
+            "reclaim_credit_cap_bytes": 0,
+            "full_stall_avg10_limit_percent": 10,
+            "host_full_stall_avg10_limit_percent": 10
+        },
+        "max_sessions": 2,
+        "tensor_pool_bytes": 1024,
+        "online_learning": {
+            "residents": ["resident-alpha"]
+        }
+    });
+    std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+    fixture.provision.clone().with_local_mind(&path)?;
+
+    // Reject invalid lr, negative anchor_weight, empty resident, duplicate resident, bad collection hex.
+    for bad in [
+        serde_json::json!({"lr": 0.0, "residents": ["resident-alpha"]}),
+        serde_json::json!({"lr": -0.1, "residents": ["resident-alpha"]}),
+        serde_json::json!({"anchor_weight": -1.0, "residents": ["resident-alpha"]}),
+        serde_json::json!({"residents": ["   "]}),
+        serde_json::json!({"residents": ["resident-alpha", "resident-alpha"]}),
+        serde_json::json!({"collection": "not-64-hex"}),
+    ] {
+        provision["online_learning"] = bad;
+        std::fs::write(&path, serde_json::to_vec(&provision)?)?;
+        assert!(
+            fixture.provision.clone().with_local_mind(&path).is_err(),
+            "expected invalid Nano online_learning provision to fail closed"
+        );
+    }
+
+    // Storage round-trip: persist step 3, persist step 7, persist another persona at step 99,
+    // verify reload picks step 7 for resident-alpha, ignores resident-beta, and 0-step writes nothing.
+    use drive::nano::startup::{E67_W1_EXPERT_BYTES as E67_W1_BYTES, E67_W2_EXPERT_BYTES as E67_W2_BYTES};
+    let storage = publisher.storage();
+    let opts = drive::nano::OnlineLearnOptions::default();
+    let patch1 = vec![drive::mind::LearnedExpertPatch {
+        layer: 66,
+        expert: 5,
+        w13_codes: Some(vec![0x3Cu8; E67_W1_BYTES]),
+        w2_codes: Some(vec![0x40u8; E67_W2_BYTES]),
+    }];
+    let patch2 = vec![drive::mind::LearnedExpertPatch {
+        layer: 66,
+        expert: 5,
+        w13_codes: Some(vec![0x42u8; E67_W1_BYTES]),
+        w2_codes: None,
+    }];
+    let patch_other = vec![drive::mind::LearnedExpertPatch {
+        layer: 66,
+        expert: 11,
+        w13_codes: Some(vec![0x11u8; E67_W1_BYTES]),
+        w2_codes: None,
+    }];
+
+    assert!(
+        super::super::nano::persist_resident_overrides_to_storage(
+            storage,
+            collection,
+            base_root,
+            "resident-alpha",
+            None,
+            0,
+            &opts,
+            &patch1,
+        )?
+        .is_none()
+    );
+
+    let (r1, leaves1) = super::super::nano::persist_resident_overrides_to_storage(
+        storage,
+        collection,
+        base_root,
+        "resident-alpha",
+        Some(genid().id),
+        3,
+        &opts,
+        &patch1,
+    )?
+    .expect("step 3 persisted");
+    assert_eq!(leaves1, 2);
+
+    let (r2, leaves2) = super::super::nano::persist_resident_overrides_to_storage(
+        storage,
+        collection,
+        base_root,
+        "resident-alpha",
+        Some(genid().id),
+        7,
+        &opts,
+        &patch2,
+    )?
+    .expect("step 7 persisted");
+    assert_eq!(leaves2, 1);
+    assert_ne!(r1, r2);
+
+    let (r_other, leaves_other) = super::super::nano::persist_resident_overrides_to_storage(
+        storage,
+        collection,
+        base_root,
+        "resident-beta",
+        Some(genid().id),
+        99,
+        &opts,
+        &patch_other,
+    )?
+    .expect("resident-beta persisted");
+    assert_eq!(leaves_other, 1);
+    assert_ne!(r_other, r2);
+
+    let (got_root, got_steps, got_patches) =
+        super::super::nano::load_resident_overrides_from_storage(
+            storage,
+            collection,
+            base_root,
+            "resident-alpha",
+        )?
+        .expect("reloaded resident-alpha overrides");
+    assert_eq!(got_root, r2);
+    assert_eq!(got_steps, 7);
+    assert_eq!(got_patches, patch2);
+
+    assert!(
+        super::super::nano::load_resident_overrides_from_storage(
+            storage,
+            collection,
+            base_root,
+            "resident-nobody",
+        )?
+        .is_none()
+    );
+    Ok(())
+}
