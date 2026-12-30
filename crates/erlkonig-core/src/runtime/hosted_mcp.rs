@@ -773,6 +773,7 @@ impl HostedDispatch {
         grant: Id,
         workspace: &Arc<Workspace>,
         signer: faculties::storage::NodeId,
+        access: Access,
         name: &str,
         arguments: Bytes,
     ) -> Result<Bytes> {
@@ -785,6 +786,16 @@ impl HostedDispatch {
             return Err(mcp::invalid_arguments(
                 "hosted MCP session is pinned to its granted workspace; caller-supplied workspace argument is rejected",
             ));
+        }
+        // A non-delegating writer may end its own placement. The actor
+        // is independently pinned below, and neither field grants authority
+        // over another zooid, even one this persona previously started.
+        if name == "zooid_despawn" && !access.delegate {
+            let (own, _) = self.authority.identity_for(grant)
+                .context("hosted MCP grant is withdrawn")?;
+            if !access.writable || map.get("name").and_then(Value::as_str) != Some(own.as_str()) {
+                return Err(mcp::invalid_arguments("this run may only despawn itself"));
+            }
         }
         let Some(binding) = catalog::caller_persona_binding(name, &map) else {
             return Ok(arguments);
@@ -946,6 +957,13 @@ impl HostedDispatch {
     }
 }
 
+// Only hosted dispatch has the authenticated name needed to constrain
+// the target in prepare_hosted_arguments. Do not widen guest capabilities.
+fn allows_hosted_builtin(access: Access, name: &str) -> bool {
+    allows_tool(access.writable, access.delegate, name)
+        || (access.writable && name == "zooid_despawn")
+}
+
 fn is_reserved_hosted_tool(name: &str) -> bool {
     name == "list_workspaces"
         || name.starts_with("config_")
@@ -992,9 +1010,9 @@ impl ScopedFaculty for HostedDispatch {
         // once per request, only when the static catalog is actually queried.
         let selected = std::cell::OnceCell::new();
         Ok(Some(Box::new(move |name: &str| {
-            if !allows_tool(access.writable, access.delegate, name)
-                || !self.workspace_allows_tool(&workspace, name)
-            {
+            // The workspace defines the built-in catalogue. Authority for a
+            // particular operation is checked on dispatch, including its target.
+            if !self.workspace_allows_tool(&workspace, name) {
                 return false;
             }
             if access.delegate || self.loaded_faculty.is_none()
@@ -1042,7 +1060,6 @@ impl ScopedFaculty for HostedDispatch {
                 );
             }
             if self.schema.schemas.contains_key(name.as_str())
-                && allows_tool(access.writable, access.delegate, &name)
                 && self.workspace_allows_tool(&workspace, &name)
             {
                 continue;
@@ -1070,7 +1087,7 @@ impl ScopedFaculty for HostedDispatch {
             return Ok(None);
         }
         let (_, _, access) = self.authority.scope(grant)?;
-        if !allows_tool(access.writable, access.delegate, name) {
+        if !allows_hosted_builtin(access, name) {
             bail!("run lacks permission for {name}")
         }
         let Some(add) = faculties::habits::mcp::ScriptPath::from_arguments(arguments.clone())? else {
@@ -1115,8 +1132,8 @@ impl ScopedFaculty for HostedDispatch {
         let Some(gate) = &self.tool_gate else {
             return Ok(None);
         };
-        let (workspace, signer, _) = self.verify_grant(grant)?;
-        let arguments = self.prepare_hosted_arguments(grant, &workspace, signer, name, arguments)?;
+        let (workspace, signer, access) = self.verify_grant(grant)?;
+        let arguments = self.prepare_hosted_arguments(grant, &workspace, signer, access, name, arguments)?;
         let label = self.subject_label(grant, &workspace);
         let provider = self.authority.provider_for(grant);
         let Some(pause) = gate.prepare_boundary_for_provider(
@@ -1153,7 +1170,7 @@ impl ScopedFaculty for HostedDispatch {
         }
         let (workspace, signer, access) = self.verify_grant(grant)?;
         let arguments =
-            self.prepare_hosted_arguments(grant, &workspace, signer.clone(), name, arguments)?;
+            self.prepare_hosted_arguments(grant, &workspace, signer.clone(), access, name, arguments)?;
         if let Some(gate) = &self.tool_gate {
             let label = self.subject_label(grant, &workspace);
             gate.check_boundary(grant, &label, name, arguments.as_ref())?;
@@ -1191,7 +1208,7 @@ impl ScopedFaculty for HostedDispatch {
                 );
             }
         }
-        if !allows_tool(access.writable, access.delegate, name) {
+        if !allows_hosted_builtin(access, name) {
             bail!("run lacks permission for {name}");
         }
         if !self.schema.schemas.contains_key(name) || !self.workspace_allows_tool(&workspace, name) {

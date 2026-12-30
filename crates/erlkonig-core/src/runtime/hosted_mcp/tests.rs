@@ -2142,6 +2142,7 @@ fn check_scoped_reader(direct: bool) {
     );
     for (name, args) in [
         ("goals_add", json!({"title":"unauthorized"})),
+        ("zooid_despawn", json!({"name":"reader","persona":"reader"})),
         (
             "zooid_spawn",
             json!({"brief":"test","spawner":"reader","rights":["read","write"]}),
@@ -2821,5 +2822,55 @@ fn unified_workspace_confines_loaded_writers_at_commit() -> Result<()> {
     assert!(hosted.dynamic_tools(writer)?.is_empty());
     let err = call(writer, "goals_add", OP_STAGE_INTRINSIC, ordinary).unwrap_err();
     assert!(format!("{err:#}").contains("not available"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn nondelegating_writer_can_only_despawn_its_own_name() -> Result<()> {
+    let (h, ws, _) = Harness::start();
+    let client = h.client();
+    let (_, node_session, _) = h.init_session(&client, &h.node_token);
+    let node_session = node_session.unwrap();
+    let call = |token: &str, session: &str, name: &str, args: Value| {
+        let (_, body) = h.post(&client, token, session, json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":name, "arguments":args}
+        }));
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let node = |name, mut args: Value| {
+        args["workspace"] = json!(format!("{:X}", ws.id));
+        let reply = call(&h.node_token, &node_session, name, args);
+        assert!(reply["result"]["content"].is_array() && reply["result"]["isError"] != true, "{reply}");
+        reply
+    };
+    let alice = *genid();
+    for (name, id) in [("alice", alice), ("bob", *genid())] {
+        node("relations_add", json!({"label":name,"id":format!("{id:x}")}));
+        node("zooid_spawn", json!({"name":name,"brief":format!("Review {name}"),"spawner":"alice","here":true,"rights":["read","write"]}));
+    }
+    let path = h.authority.provision_scoped(
+        "alice", alice, *genid(), ws.clone(), Access { writable: true, delegate: false },
+    )?;
+    let token = fs::read_to_string(path)?;
+    let (_, session, _) = h.init_session(&client, &token);
+    let session = session.unwrap();
+    let (_, listed) = h.post(&client, &token, &session,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
+    let catalog: Value = serde_json::from_str(&listed)?;
+    let tools = catalog["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "zooid_despawn"));
+    assert!(tools.iter().any(|t| t["name"] == "zooid_spawn"));
+    let forbidden = call(&token, &session, "zooid_spawn", json!({"spawner":"alice","brief":"refused"}));
+    assert!(forbidden["result"]["isError"] == true || forbidden["error"].is_object(), "{forbidden}");
+    for (name, actor) in [("bob","alice"), ("alice","bob"), ("bob","bob")] {
+        let refused = call(&token, &session, "zooid_despawn", json!({"name":name,"persona":actor}));
+        assert!(refused["error"].is_object() || refused["result"]["isError"] == true, "{refused}");
+    }
+    let result = call(&token, &session, "zooid_despawn",
+        json!({"name":"alice","persona":"alice","report":"review complete"}));
+    assert!(result["result"]["content"][0]["text"].as_str().unwrap_or("").contains("despawned"), "{result}");
+    assert!(node("zooid_show", json!({"name":"alice"})).to_string().contains("review complete"));
+    assert!(!node("zooid_show", json!({"name":"bob"})).to_string().contains("at rest"));
     Ok(())
 }
