@@ -292,7 +292,7 @@ fn quota_guest_record_and_show_text_and_json_match_hosted_byte_for_byte() {
     let r1_args = json!({
         "provider": "Claude",
         "account": "acct0001aabbccdd",
-        "window_secs": 18_000,
+        "window_secs": 604_800,
         "used": 9,
         "resets_at": 1_792_800_000,
         "observed_at": 1_792_795_000,
@@ -308,7 +308,7 @@ fn quota_guest_record_and_show_text_and_json_match_hosted_byte_for_byte() {
     let r2_args = json!({
         "provider": "claude",
         "account": "acct0001aabbccdd",
-        "window_secs": 18_000,
+        "window_secs": 604_800,
         "used": 12.345,
         "resets_at": now_unix + 7_230,
         "observed_at": now_unix - 150,
@@ -364,9 +364,7 @@ fn quota_guest_record_and_show_text_and_json_match_hosted_byte_for_byte() {
         fx.call_hosted("quota_record", &r5_args).unwrap()
     );
 
-    // 4b. Co-occurring 7d weekly + 5h burst window on the same account: verifies
-    //     longest-first display order, `burst cap (paced by 7d)` text, and
-    //     `burst_subwindow_of_secs` JSON parity between guest and hosted.
+    // A second, short allowance for the same account belongs only in history.
     for (win, bucket, used, reset_delta) in [
         (18_000u64, "gemini-5h", 5.0f64, 4 * 3_600i64),
         (604_800u64, "gemini-weekly", 52.67f64, 21 * 3_600i64),
@@ -468,17 +466,20 @@ fn quota_guest_record_and_show_text_and_json_match_hosted_byte_for_byte() {
 
     // Compare guest `quota_show --json` byte-for-byte against hosted rendered at
     // the exact sub-second `now_tai` instant the guest observed (recovered from
-    // `acct0001aabbccdd`'s running 18,000 s window where `1.8e13 < 2^53`).
+    // `acct0001aabbccdd`'s running 604,800 s window where `6.048e14 < 2^53`).
     let guest_json = fx
         .call_guest(SYM_SHOW, false, &json!({"json": true}))
         .unwrap();
     let doc: Value = serde_json::from_str(&guest_json.text).unwrap();
     let guest_now_unix = doc["now"].as_i64().unwrap();
     assert!((guest_now_unix - now_unix).abs() <= 10);
+    assert!(doc["groups"].as_array().unwrap().iter().all(|g| g["window_secs"] == 604_800));
+    assert!(!guest_json.text.contains("gemini-5h"));
+    assert!(guest_json.text.contains("gemini-weekly"));
     let first_group = &doc["groups"][0];
     assert_eq!(first_group["account"], "acct0001aabbccdd");
     let first_resets_tai = quota::unix_to_tai_ns(first_group["resets_at"].as_i64().unwrap());
-    let first_window_ns = 18_000_i128 * 1_000_000_000;
+    let first_window_ns = 604_800_i128 * 1_000_000_000;
     let first_elapsed = first_group["elapsed_percent"].as_f64().unwrap();
     let guest_now_tai = (first_resets_tai - first_window_ns)
         + ((first_elapsed / 100.0) * first_window_ns as f64).round() as i128;
@@ -585,7 +586,7 @@ fn quota_guest_status_missing_blob_isolates_to_status_error_and_partial_cover_st
         &json!({
             "provider": "claude",
             "account": "acct_resilient",
-            "window_secs": 18_000,
+            "window_secs": 604_800,
             "used": 15.0,
             "resets_at": now_unix + 9_000,
             "observed_at": now_unix - 120,
@@ -613,7 +614,7 @@ fn quota_guest_status_missing_blob_isolates_to_status_error_and_partial_cover_st
     // `quota_show` must STILL succeed and display the valid quota group while
     // isolating the missing status blob into `status_error` / `provider status: unreadable:`.
     let text_res = fx.call_guest(SYM_SHOW, false, &json!({})).unwrap();
-    assert!(text_res.text.contains("claude 5h acct acct_resilie"));
+    assert!(text_res.text.contains("claude 7d acct acct_resilie"));
     assert!(text_res.text.contains("provider status: unreadable:"));
 
     let json_res = fx
