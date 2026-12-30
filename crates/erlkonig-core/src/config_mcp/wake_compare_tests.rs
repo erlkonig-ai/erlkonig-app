@@ -800,6 +800,10 @@ fn wake_compare_equal_allowance_hypothetical_controls_dedup_and_redaction() -> R
     assert_eq!(eq["source_gaps"]["uncovered_foundations"], 0);
     assert_eq!(eq["source_gaps"]["missing_blobs"], 0);
     assert_eq!(eq["source_gaps"]["unavailable_attachments"], 0);
+    assert_eq!(
+        eq["source_gaps"]["unavailable_journal_summaries"], 1,
+        "skipped nonresident journal summary must be visible in Summary-only source_gaps"
+    );
 
     // 2. Private mode exposes exact recall IDs and selector diagnostics.
     let priv_res = call_synthetic(
@@ -834,7 +838,10 @@ fn wake_compare_equal_allowance_hypothetical_controls_dedup_and_redaction() -> R
                     .unwrap()
                     .iter()
             )
-            .any(|line| line.as_str().is_some_and(|s| !s.is_empty()))
+            .any(|line| {
+                line.as_str()
+                    .is_some_and(|s| s.contains("text not resident in this snapshot"))
+            })
     );
 
     // 3. Astra 6a9896e2 control: tighter nano_initial_token_limit trims whole turn(s) while fits=true.
@@ -935,6 +942,18 @@ fn wake_compare_equal_allowance_hypothetical_controls_dedup_and_redaction() -> R
     assert_eq!(hyp["hypothetical_nano_allowance"]["mini"]["memory_chars"], 8_000);
     assert_eq!(hyp["hypothetical_nano_allowance"]["nano"]["memory_chars"], 0);
     assert_eq!(hyp["hypothetical_nano_allowance"]["selected_journal_entries"]["dropped"], 2);
+    assert_eq!(
+        hyp["hypothetical_nano_allowance"]["knowledge_and_goals_fixed_at_primary_allowance"],
+        true
+    );
+    assert_eq!(
+        hyp["hypothetical_nano_allowance"]["primary_topic_allowance_chars"],
+        4_000
+    );
+    assert_eq!(
+        hyp["hypothetical_nano_allowance"]["hypothetical_topic_allowance_chars"],
+        0
+    );
 
     // 6. Visual input in Archive fails loudly AND never leaks PreviewFailure::private_cause.
     let vis_err = call_synthetic(
