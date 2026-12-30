@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 erlkonig-app.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -26,7 +27,6 @@ pollster.workspace = true
 tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-anyhow.workspace = true
 ed25519-dalek.workspace = true
 faculties.workspace = true
 hex.workspace = true
