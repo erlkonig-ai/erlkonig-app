@@ -2010,3 +2010,18 @@ fn check_pair_dispatch(keyed: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn priority_pair_raw_json_signed_seed_boundary_matches() {
+    let fixture = Fixture::new(|goals, _| {
+        add(goals, "One", "todo", None, &[]);
+        add(goals, "Two", "todo", None, &[]);
+    });
+    let maximum: Value = serde_json::from_str(r#"{"seed":9223372036854775807}"#).unwrap();
+    assert_eq!(maximum["seed"].as_i64(), Some(i64::MAX));
+    fixture.pair(&maximum);
+    let overflow: Value = serde_json::from_str(r#"{"seed":9223372036854775808}"#).unwrap();
+    assert_eq!(overflow["seed"].as_u64(), Some(i64::MAX as u64 + 1));
+    assert!(fixture.hosted_mcp("goals_priority_pair", &overflow).is_err());
+    assert!(fixture.guest_call(SYMBOL_PAIR, false, &overflow).is_err());
+}
