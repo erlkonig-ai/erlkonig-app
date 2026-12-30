@@ -1646,7 +1646,7 @@ while IFS= read -r line; do
         exit 0
       fi
       used=$(cat {})
-      printf '{{"jsonrpc":"2.0","id":2,"result":{{"accountId":"stub-codex-acct","rateLimitsByLimitId":{{"codex":{{"limitId":"codex","primary":{{"usedPercent":%s,"windowDurationMins":300,"resetsAt":1893456000}}}}}}}}}}
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"accountId":"stub-codex-acct","rateLimitsByLimitId":{{"codex":{{"limitId":"codex","primary":{{"usedPercent":%s,"windowDurationMins":10080,"resetsAt":1893456000}}}}}}}}}}
 ' "$used"
       exit 0
       ;;
@@ -1668,7 +1668,7 @@ set -eu
 settings="$2"
 [ -L "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ]
 cmd=$(grep -o '"[^"]*capture\.sh"' "$settings" | head -n 1 | tr -d '"')
-printf '{"email":"Stub.User@Example.COM","quota":{"gemini-5h":{"remaining_fraction":0.6,"reset_time":"2030-01-01T00:00:00Z"}}}' | "$cmd"
+printf '{"email":"Stub.User@Example.COM","quota":{"gemini-weekly":{"remaining_fraction":0.6,"reset_time":"2030-01-01T00:00:00Z"}}}' | "$cmd"
 sleep 5
 "#,
         )?;
