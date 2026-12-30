@@ -17,6 +17,37 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct CameraWakeProvision {
+    change_threshold: f32,
+    cooldown_s: f64,
+    confirm_frames: usize,
+}
+
+impl Default for CameraWakeProvision {
+    fn default() -> Self {
+        let config = drive::perception::CameraWakeConfig::default();
+        Self {
+            change_threshold: config.change_threshold,
+            cooldown_s: config.cooldown_s,
+            confirm_frames: config.confirm_frames,
+        }
+    }
+}
+
+impl CameraWakeProvision {
+    pub(super) fn into_config(self) -> Result<drive::perception::CameraWakeConfig> {
+        let config = drive::perception::CameraWakeConfig {
+            change_threshold: self.change_threshold,
+            cooldown_s: self.cooldown_s,
+            confirm_frames: self.confirm_frames,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
 #[derive(Deserialize)]
 struct KindProbe {
     #[serde(default)]

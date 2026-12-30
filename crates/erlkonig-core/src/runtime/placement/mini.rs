@@ -93,6 +93,8 @@ struct Provision {
     /// Requires `vision: true`.
     #[serde(default)]
     soma_url: Option<String>,
+    #[serde(default)]
+    camera_wake: Option<super::local_mind::CameraWakeProvision>,
     /// Optional absolute path to a persisted 2-fold BF16 Tier-1 prompt-injection
     /// watcher head `.pile` (`gate_a` + `gate_b`, `mary::models::inkling2_loop::immune_watcher`)
     /// sharing this embedded Mini's weights in-process.
@@ -265,6 +267,10 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
         usize::try_from(p.context_window_tokens.get())? <= p.total_context_tokens.get(),
         "one context exceeds total context tokens"
     );
+    if let Some(cw) = p.camera_wake {
+        ensure!(p.soma_url.is_some(), "camera_wake requires soma_url");
+        cw.into_config()?;
+    }
     if let Some(ref url) = p.soma_url {
         ensure!(p.vision, "local mind soma_url requires vision: true");
         validate_soma_url(url)?;
@@ -334,6 +340,9 @@ impl ResidentModel for Mini {
     }
     fn folds(&self) -> bool {
         false
+    }
+    fn camera_wake(&self) -> Option<drive::perception::CameraWakeConfig> {
+        self.provision.camera_wake.map(|cw| cw.into_config().expect("validated provision"))
     }
     fn soma_url(&self) -> Option<&str> {
         self.provision.soma_url.as_deref()
@@ -897,6 +906,24 @@ mod tests {
         ok["soma_url"] = "http://127.0.0.1:8765/".into();
         let (parsed, _, _) = parse_provision(&serde_json::to_vec(&ok).unwrap()).unwrap();
         assert_eq!(parsed.soma_url.as_deref(), Some("http://127.0.0.1:8765/"));
+        let mut camera = ok.clone();
+        for value in [serde_json::json!({}), serde_json::json!({"change_threshold":0.3,"cooldown_s":0.0,"confirm_frames":3})] {
+            camera["camera_wake"] = value.clone();
+            let (parsed, _, _) = parse_provision(&serde_json::to_vec(&camera).unwrap()).unwrap();
+            let config = parsed.camera_wake.unwrap().into_config().unwrap();
+            let defaults = drive::perception::CameraWakeConfig::default();
+            assert_eq!(config.change_threshold, value["change_threshold"].as_f64().map(|v| v as f32).unwrap_or(defaults.change_threshold));
+            assert_eq!(config.cooldown_s, value["cooldown_s"].as_f64().unwrap_or(defaults.cooldown_s));
+            assert_eq!(config.confirm_frames, value["confirm_frames"].as_u64().map(|v| v as usize).unwrap_or(defaults.confirm_frames));
+        }
+        for value in [serde_json::json!({"typo":1}), serde_json::json!({"change_threshold":0}), serde_json::json!({"change_threshold":1.1}), serde_json::json!({"cooldown_s":-1}), serde_json::json!({"confirm_frames":0})] {
+            camera["camera_wake"] = value;
+            assert!(parse_provision(&serde_json::to_vec(&camera).unwrap()).is_err());
+        }
+        camera["camera_wake"] = serde_json::json!({});
+        camera.as_object_mut().unwrap().remove("soma_url");
+        assert!(parse_provision(&serde_json::to_vec(&camera).unwrap()).is_err());
+
     }
 
     #[test]

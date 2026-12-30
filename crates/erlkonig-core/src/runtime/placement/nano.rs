@@ -78,6 +78,8 @@ struct Provision {
     /// Optional Soma HTTP(S) origin for live ephemeral `/camera/stream` vision perception.
     #[serde(default)]
     soma_url: Option<String>,
+    #[serde(default)]
+    camera_wake: Option<super::local_mind::CameraWakeProvision>,
 }
 
 #[derive(Clone)]
@@ -114,6 +116,10 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
         min_p: p.min_p,
     };
     sampling.validate()?;
+    if let Some(cw) = p.camera_wake {
+        ensure!(p.soma_url.is_some(), "camera_wake requires soma_url");
+        cw.into_config()?;
+    }
     if let Some(ref url) = p.soma_url {
         validate_soma_url(url)?;
     }
@@ -186,6 +192,9 @@ impl ResidentModel for Nano {
     }
     fn folds(&self) -> bool {
         false
+    }
+    fn camera_wake(&self) -> Option<drive::perception::CameraWakeConfig> {
+        self.provision.camera_wake.map(|cw| cw.into_config().expect("validated provision"))
     }
     fn soma_url(&self) -> Option<&str> {
         self.provision.soma_url.as_deref()
@@ -606,6 +615,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.soma_url.as_deref(), Some("http://127.0.0.1:8765"));
+        let mut camera = serde_json::from_str::<serde_json::Value>(&sample_provision(r#", "soma_url": "http://127.0.0.1:8765""#)).unwrap();
+        for value in [serde_json::json!({}), serde_json::json!({"change_threshold":0.3,"cooldown_s":0.0,"confirm_frames":3})] {
+            camera["camera_wake"] = value.clone();
+            let (parsed, _, _) = parse_provision(&serde_json::to_vec(&camera).unwrap()).unwrap();
+            let config = parsed.camera_wake.unwrap().into_config().unwrap();
+            let defaults = drive::perception::CameraWakeConfig::default();
+            assert_eq!(config.change_threshold, value["change_threshold"].as_f64().map(|v| v as f32).unwrap_or(defaults.change_threshold));
+            assert_eq!(config.cooldown_s, value["cooldown_s"].as_f64().unwrap_or(defaults.cooldown_s));
+            assert_eq!(config.confirm_frames, value["confirm_frames"].as_u64().map(|v| v as usize).unwrap_or(defaults.confirm_frames));
+        }
+        for value in [serde_json::json!({"typo":1}), serde_json::json!({"change_threshold":0}), serde_json::json!({"change_threshold":1.1}), serde_json::json!({"cooldown_s":-1}), serde_json::json!({"confirm_frames":0})] {
+            camera["camera_wake"] = value;
+            assert!(parse_provision(&serde_json::to_vec(&camera).unwrap()).is_err());
+        }
+        camera["camera_wake"] = serde_json::json!({});
+        camera.as_object_mut().unwrap().remove("soma_url");
+        assert!(parse_provision(&serde_json::to_vec(&camera).unwrap()).is_err());
+
 
         assert!(
             parse_provision(

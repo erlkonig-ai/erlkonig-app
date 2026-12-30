@@ -37,6 +37,10 @@ pub trait ResidentModel: Send + Sync {
     fn tool_presentation(&self) -> drive::tool_index::ToolPresentation {
         drive::tool_index::ToolPresentation::Indexed
     }
+    /// Optional scene-change policy for waking a parked resident.
+    fn camera_wake(&self) -> Option<drive::perception::CameraWakeConfig> {
+        None
+    }
     /// Optional Soma HTTP(S) origin attached as ephemeral camera perception (`with_soma`).
     fn soma_url(&self) -> Option<&str> {
         None
@@ -669,6 +673,9 @@ fn live(
     .with_stop_on_context_exhaustion(true);
     if let Some(url) = model.soma_url() {
         prepared = prepared.with_soma(Some(url)).context(Opening)?;
+    }
+    if let Some(cw) = model.camera_wake() {
+        prepared = prepared.with_camera_wake(Some(cw)).context(Opening)?;
     }
     if placement.tip.is_none() {
         let brief = view
