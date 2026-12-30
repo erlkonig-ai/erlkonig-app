@@ -436,13 +436,16 @@ impl ResidentSessions for Sessions {
             }
             Some(explicit_pile) => {
                 let owner_path = native.storage().path();
-                if let (Ok(explicit_meta), Ok(owner_meta)) =
-                    (std::fs::metadata(explicit_pile), std::fs::metadata(owner_path))
-                    && crate::node_store::external_import::same_backing_file(
-                        &explicit_meta,
-                        &owner_meta,
-                    )
-                {
+                let explicit_meta = std::fs::metadata(explicit_pile).with_context(|| {
+                    format!("stat Nano provision model_pile {}", explicit_pile.display())
+                })?;
+                let owner_meta = std::fs::metadata(owner_path).with_context(|| {
+                    format!("stat owner pile {} for Nano selection", owner_path.display())
+                })?;
+                if crate::node_store::external_import::same_backing_file(
+                    &explicit_meta,
+                    &owner_meta,
+                ) {
                     anyhow::bail!(
                         "Nano provision model_pile {} points to the owner's own pile; \
                          omit model_pile to select Nano from the owner's indexed workspace snapshot",

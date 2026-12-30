@@ -172,7 +172,7 @@ pub(crate) fn collect_blob_closure(
 
 fn open_external_read_only(
     source_path: &Path,
-    owner_meta: Option<&std::fs::Metadata>,
+    owner_meta: &std::fs::Metadata,
 ) -> Result<PileSnapshot> {
     if !source_path.is_absolute() {
         bail!("source_pile must be an absolute path");
@@ -182,9 +182,7 @@ fn open_external_read_only(
     let source_meta = file
         .backing_file_metadata()
         .with_context(|| format!("stat external pile {}", source_path.display()))?;
-    if let Some(owner) = owner_meta
-        && same_backing_file(owner, &source_meta)
-    {
+    if same_backing_file(owner_meta, &source_meta) {
         bail!(
             "source_pile {} is this node's own pile; use local carry tools instead of external import",
             source_path.display()
@@ -401,7 +399,7 @@ impl PreparedExternalImport {
 
 pub(crate) fn prepare_external_import(
     dest_snap: &PileSnapshot,
-    owner_meta: Option<&std::fs::Metadata>,
+    owner_meta: &std::fs::Metadata,
     signer: &faculties::storage::NodeId,
     source_pile: &Path,
     source_collection: CollectionHandle,

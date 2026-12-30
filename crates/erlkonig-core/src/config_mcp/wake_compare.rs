@@ -140,7 +140,7 @@ fn open_model_store(
     model: &ModelRef,
     collection: CollectionHandle,
     ws_collections: &BTreeSet<CollectionHandle>,
-    owner_meta: Option<&std::fs::Metadata>,
+    owner_meta: &std::fs::Metadata,
 ) -> Result<(PileSnapshot, bool)> {
     let is_workspace_collection = ws_collections.contains(&collection);
     match &model.pile {
@@ -152,9 +152,9 @@ fn open_model_store(
                     "model pile path must be an absolute path",
                 ));
             }
-            if let (Some(owner), Ok(explicit_meta)) = (owner_meta, std::fs::metadata(path))
-                && crate::node_store::external_import::same_backing_file(owner, &explicit_meta)
-            {
+            let explicit_meta = std::fs::metadata(path)
+                .with_context(|| format!("stat model pile {}", path.display()))?;
+            if crate::node_store::external_import::same_backing_file(owner_meta, &explicit_meta) {
                 return Err(mcp::invalid_arguments(
                     "model pile path points to this node's own pile; omit pile to use the owner's frozen snapshot",
                 ));
@@ -608,7 +608,7 @@ fn finish_compare(
 pub(super) fn inspect(
     view: &ConfigView,
     args: Request,
-    owner_meta: Option<&std::fs::Metadata>,
+    owner_meta: &std::fs::Metadata,
 ) -> Result<Value> {
     let mini_collection = parse_model_collection_handle(&args.mini_model.collection)
         .map_err(|e| mcp::invalid_arguments(format!("invalid mini_model.collection: {e}")))?;

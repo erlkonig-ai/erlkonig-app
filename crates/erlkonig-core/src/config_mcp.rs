@@ -601,12 +601,12 @@ impl ConfigMcp {
         let result = match name {
             #[cfg(feature = "wake-compare")]
             "config_local_wake_compare" => {
-                let owner_meta = node.backing_file_metadata().ok();
+                let owner_meta = node.backing_file_metadata()?;
                 drop(guard);
                 wake_compare::inspect(
                     &view,
                     mcp::decode_arguments(arguments)?,
-                    owner_meta.as_ref(),
+                    &owner_meta,
                 )?
             }
             #[cfg(any(feature = "embedded-mini", feature = "embedded-nano"))]
@@ -1144,7 +1144,7 @@ impl ConfigMcp {
                 let destination = parse_handle(&args.destination)?;
                 let dest_snap = node.pile.snapshot()?;
                 let mut shared_pile = node.pile.clone();
-                let owner_meta = node.backing_file_metadata().ok();
+                let owner_meta = node.backing_file_metadata()?;
                 let signer = node.writer.id();
                 // Drop the node mutex during external read-only scan, 32-byte
                 // blob-closure walk, and multi-gigabyte blob staging so concurrent
@@ -1152,7 +1152,7 @@ impl ConfigMcp {
                 drop(guard);
                 let prepared = crate::node_store::external_import::prepare_external_import(
                     &dest_snap,
-                    owner_meta.as_ref(),
+                    &owner_meta,
                     &signer,
                     std::path::Path::new(&args.source_pile),
                     source_collection,
