@@ -316,6 +316,7 @@ fn report_json(report: &PrivateReport, include_private_recall: bool) -> Value {
             "uncovered_foundations": s.source_gaps.uncovered_foundations,
             "missing_blobs": s.source_gaps.missing_blobs,
             "unavailable_attachments": s.source_gaps.unavailable_attachments,
+            "unavailable_journal_summaries": s.unavailable_journal_summaries,
         },
         "diagnostic_lines": {
             "mini": s.diagnostic_lines[0],
@@ -531,7 +532,15 @@ fn finish_compare(
                 hyp_limits,
             )
             .map_err(strip_private_preview_error)?;
-        Some(report_json(&hyp_report, args.include_private_recall))
+        let mut hyp_obj = report_json(&hyp_report, args.include_private_recall);
+        // Knowledge beliefs/topic readings and Goals stay fixed at the primary allowance
+        // so the hypothetical arm isolates journal allowance; surface both topic-reading
+        // allowances (`min(40_000, budget_chars / 2)`) explicitly so small-allowance diffs
+        // (e.g. 8_000 -> 0) are never confused with a separately rendered wake.
+        hyp_obj["knowledge_and_goals_fixed_at_primary_allowance"] = json!(true);
+        hyp_obj["primary_topic_allowance_chars"] = json!(40_000usize.min(args.memory_chars / 2));
+        hyp_obj["hypothetical_topic_allowance_chars"] = json!(40_000usize.min(hyp_chars / 2));
+        Some(hyp_obj)
     } else {
         None
     };
