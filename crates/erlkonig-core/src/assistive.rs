@@ -229,6 +229,9 @@ pub enum YieldReason {
         observed_generation: u64,
         current_focus: Option<ElementId>,
     },
+    PointerUnavailable {
+        expected: (f64, f64),
+    },
     HumanPointerMoved {
         expected: (f64, f64),
         observed: (f64, f64),
@@ -835,6 +838,7 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
                 baseline.human_input_epoch,
                 expected_pointer,
                 prev_pointer,
+                false,
                 self.config.pointer_yield_deadzone_px,
                 cancel,
             )? {
@@ -866,6 +870,7 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
             baseline.human_input_epoch,
             expected_pointer,
             None,
+            true,
             self.config.pointer_yield_deadzone_px,
             cancel,
         )? {
@@ -945,6 +950,7 @@ impl<B: AssistiveBackend> AssistiveDesk<B> {
             baseline.human_input_epoch,
             expected_pointer,
             None,
+            true,
             self.config.pointer_yield_deadzone_px,
             cancel,
         )? {
@@ -980,6 +986,7 @@ fn check_pointer_activity_yield<B: AssistiveBackend + ?Sized>(
     start_epoch: u64,
     expected_pointer: Option<(f64, f64)>,
     prev_pointer: Option<(f64, f64)>,
+    require_pointer_observation: bool,
     deadzone_px: f64,
     cancel: &AtomicBool,
 ) -> Result<Option<YieldReason>> {
@@ -992,6 +999,11 @@ fn check_pointer_activity_yield<B: AssistiveBackend + ?Sized>(
             start_epoch,
             observed_epoch: snap.human_input_epoch,
         }));
+    }
+    if require_pointer_observation && snap.pointer.is_none() {
+        if let Some(expected) = expected_pointer {
+            return Ok(Some(YieldReason::PointerUnavailable { expected }));
+        }
     }
     if let (Some(exp), Some(obs)) = (expected_pointer, snap.pointer) {
         let delta_exp = pointer_delta(exp, obs);
@@ -1350,6 +1362,7 @@ mod tests {
         on_element_at: Option<Hook>,
         drop_async_chars: bool,
         stale_pointer_on_move: bool,
+        pointer_unavailable: bool,
     }
 
     impl MockDesktop {
@@ -1432,6 +1445,7 @@ mod tests {
                 on_element_at: None,
                 drop_async_chars: false,
                 stale_pointer_on_move: false,
+                pointer_unavailable: false,
             }
         }
 
@@ -1550,7 +1564,7 @@ mod tests {
             Ok(ActivitySnapshot {
                 human_input_epoch: self.human_input_epoch,
                 focus_generation: self.focus_generation,
-                pointer: Some(self.pointer),
+                pointer: (!self.pointer_unavailable).then_some(self.pointer),
             })
         }
 
@@ -2295,5 +2309,44 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, EmittedEvent::MouseDown(_)))
         );
+    }
+
+    #[test]
+    fn missing_pointer_at_arrival_yields_without_mouse_down() {
+        let mut mock = MockDesktop::two_field_form();
+        mock.on_sleep
+            .insert(1, Box::new(|d| d.pointer_unavailable = true));
+        assert_missing_pointer_yields_without_mouse_down(mock);
+    }
+
+    #[test]
+    fn missing_pointer_after_element_at_yields_without_mouse_down() {
+        let mut mock = MockDesktop::two_field_form();
+        mock.on_element_at = Some(Box::new(|d| d.pointer_unavailable = true));
+        assert_missing_pointer_yields_without_mouse_down(mock);
+    }
+
+    fn assert_missing_pointer_yields_without_mouse_down(mock: MockDesktop) {
+        let mut config = fast_config();
+        config.pointer_steps = 1;
+        let mut desk = AssistiveDesk::new(mock, config);
+        let outcome = desk
+            .click_element(
+                &ElementId("save_btn".into()),
+                Some(&ElementRole::Button),
+                MouseButton::Left,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, ClickOutcome::Yielded {
+                reason: YieldReason::PointerUnavailable { expected: (80.0, 198.0) },
+                clicks_emitted: 0,
+                ..
+            }),
+            "{outcome:?}"
+        );
+        assert_eq!(desk.backend().human_input_epoch, 0);
+        assert!(!desk.backend().events.iter().any(|e| matches!(e, EmittedEvent::MouseDown(_))));
     }
 }
