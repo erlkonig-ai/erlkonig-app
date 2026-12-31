@@ -470,6 +470,41 @@ fn ray_to_head_delta(ray: [f64; 3]) -> Result<(f64, f64)> {
     Ok((dpitch, dyaw))
 }
 
+/// Rotate a head-frame ray by the capture pose's 3x3 rotation matrix into world
+/// coordinates and return `(world_yaw_rad, world_pitch_rad)` without any positive-x
+/// assumption (fixing mixed-axis Euler drift, Astra `be8e4dab` & Pisib `c772a232`).
+fn world_ray_bearings(capture_pose: &Pose, head_ray: [f64; 3]) -> Result<(f64, f64)> {
+    ensure!(
+        head_ray.iter().all(|v| v.is_finite())
+            && capture_pose.iter().flatten().all(|v| v.is_finite()),
+        "nonfinite pose or head ray"
+    );
+    let wx = capture_pose[0][0] * head_ray[0]
+        + capture_pose[0][1] * head_ray[1]
+        + capture_pose[0][2] * head_ray[2];
+    let wy = capture_pose[1][0] * head_ray[0]
+        + capture_pose[1][1] * head_ray[1]
+        + capture_pose[1][2] * head_ray[2];
+    let wz = capture_pose[2][0] * head_ray[0]
+        + capture_pose[2][1] * head_ray[1]
+        + capture_pose[2][2] * head_ray[2];
+    let norm = (wx * wx + wy * wy + wz * wz).sqrt();
+    ensure!(norm.is_finite() && norm > 1e-12, "degenerate world ray");
+    let world_yaw = wy.atan2(wx);
+    let world_pitch = (-wz).atan2(wx.hypot(wy));
+    Ok((world_yaw, world_pitch))
+}
+
+fn wrap_pi(mut angle: f64) -> f64 {
+    while angle > std::f64::consts::PI {
+        angle -= std::f64::consts::TAU;
+    }
+    while angle < -std::f64::consts::PI {
+        angle += std::f64::consts::TAU;
+    }
+    angle
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_delta_clamped(
     current_pose: Pose,
@@ -542,6 +577,7 @@ impl GazeVelocityTracker {
             return (0.0, 0.0);
         }
         let context_changed = self.cue.as_ref() != Some(cue) || self.epoch != Some(epoch);
+        let mut unwrapped_yaw = world_yaw_rad;
         if context_changed {
             self.samples.clear();
             self.cue = Some(cue.clone());
@@ -551,10 +587,13 @@ impl GazeVelocityTracker {
                 self.samples.clear();
             } else {
                 let dt_s = (capture_mono_ns - prev_ns) as f64 * 1e-9;
-                let jumped = (world_yaw_rad - prev_yaw).abs() > jump_reset_rad
+                let dyaw_wrapped = wrap_pi(world_yaw_rad - prev_yaw);
+                let jumped = dyaw_wrapped.abs() > jump_reset_rad
                     || (world_pitch_rad - prev_pitch).abs() > jump_reset_rad;
                 if dt_s > max_gap_s || jumped {
                     self.samples.clear();
+                } else {
+                    unwrapped_yaw = prev_yaw + dyaw_wrapped;
                 }
             }
         }
@@ -562,7 +601,7 @@ impl GazeVelocityTracker {
             self.samples.pop_front();
         }
         self.samples
-            .push_back((capture_mono_ns, world_yaw_rad, world_pitch_rad));
+            .push_back((capture_mono_ns, unwrapped_yaw, world_pitch_rad));
 
         let n = self.samples.len();
         if n < 3 {
@@ -1320,13 +1359,14 @@ async fn run_loop(
                 } else {
                     let ray = lens.as_ref().unwrap().head_ray(u, v)?;
                     let (dpitch, dyaw) = ray_to_head_delta(ray)?;
-                    let [_roll, cur_pitch, cur_yaw] = pose_to_rpy(&capture_state.head_pose);
+                    let (world_yaw, world_pitch) =
+                        world_ray_bearings(&capture_state.head_pose, ray)?;
                     let (ff_pitch, ff_yaw) = velocity.observe(
                         &post_cue,
                         frame.stamp.epoch,
                         frame.stamp.capture_mono_ns,
-                        cur_yaw + dyaw,
-                        cur_pitch + dpitch,
+                        world_yaw,
+                        world_pitch,
                         ff_lead_s,
                         ff_max_speed_rad_s,
                         ff_jump_reset_rad,
@@ -1785,6 +1825,103 @@ mod tests {
         assert!(v_ok2 > 0.05);
         let (_, v_reg) = tr.observe(&cue, 1, 2_300_000_000, 0.30, 0.0, 0.30, max_speed, jump_reset, 0.6);
         assert_eq!(v_reg, 0.0, "timestamp regression must reset history");
+    }
+
+
+
+    #[test]
+    fn velocity_tracker_mixed_axis_pitch_motion_and_pi_wrap() {
+        // Exact counterexample from Astra (be8e4dab) & Pisib (c772a232):
+        // Stationary distant world target at yaw=+20 deg, pitch=0 deg (`(cos 20, sin 20, 0)`),
+        // while camera head pitches p = 0, 10, 20 deg at 0.2 s intervals (roll=yaw=0).
+        // Head ray is R^T * target = (cos p * cos 20, sin 20, sin p * cos 20).
+        // Rotating back via `world_ray_bearings` must recover exact (+20, 0) and 0.0 lead!
+        let cue = ActiveCue {
+            id: None,
+            text: "look at the lamp".into(),
+        };
+        let max_speed = 60.0f64.to_radians();
+        let jump_reset = 25.0f64.to_radians();
+        let target_yaw = 20.0f64.to_radians();
+        let target_world = [target_yaw.cos(), target_yaw.sin(), 0.0];
+
+        let mut tracker = GazeVelocityTracker::default();
+        for (k, pitch_deg) in [0.0f64, 10.0, 20.0].into_iter().enumerate() {
+            let p = pitch_deg.to_radians();
+            let pose = orient(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                [0.0, p],
+            );
+            let head_ray = [
+                pose[0][0] * target_world[0] + pose[1][0] * target_world[1] + pose[2][0] * target_world[2],
+                pose[0][1] * target_world[0] + pose[1][1] * target_world[1] + pose[2][1] * target_world[2],
+                pose[0][2] * target_world[0] + pose[1][2] * target_world[1] + pose[2][2] * target_world[2],
+            ];
+            let (wy, wp) = world_ray_bearings(&pose, head_ray).unwrap();
+            assert!((wy - target_yaw).abs() < 1e-12, "world yaw drift at p={pitch_deg}: {wy}");
+            assert!(wp.abs() < 1e-12, "world pitch drift at p={pitch_deg}: {wp}");
+            let (ff_p, ff_y) = tracker.observe(
+                &cue,
+                1,
+                1_000_000_000 + (k as u64) * 200_000_000,
+                wy,
+                wp,
+                0.30,
+                max_speed,
+                jump_reset,
+                0.6,
+            );
+            assert!(
+                ff_p.abs() < 1e-12 && ff_y.abs() < 1e-12,
+                "mixed-axis stationary target must yield zero lead at p={pitch_deg}, got ({ff_p}, {ff_y})"
+            );
+        }
+
+        // Yaw wrapping across +-pi (+177 -> +179 -> -179 deg at +10 deg/s, negative-x world ray)
+        // must NOT trigger jump_reset and must produce exact +10 deg/s * 0.30 s = +3.0 deg lead!
+        let mut wrap_tr = GazeVelocityTracker::default();
+        let mut last_ff_y = 0.0;
+        for (k, yaw_deg) in [177.0f64, 179.0, -179.0].into_iter().enumerate() {
+            let y = yaw_deg.to_radians();
+            let pose = orient(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                [std::f64::consts::PI, 0.0],
+            );
+            let target_w = [y.cos(), y.sin(), 0.0];
+            let head_ray = [
+                pose[0][0] * target_w[0] + pose[1][0] * target_w[1],
+                pose[0][1] * target_w[0] + pose[1][1] * target_w[1],
+                0.0,
+            ];
+            let (wy, wp) = world_ray_bearings(&pose, head_ray).unwrap();
+            let (_ff_p, ff_y) = wrap_tr.observe(
+                &cue,
+                1,
+                2_000_000_000 + (k as u64) * 200_000_000,
+                wy,
+                wp,
+                0.30,
+                max_speed,
+                jump_reset,
+                0.6,
+            );
+            last_ff_y = ff_y;
+        }
+        assert!(
+            (last_ff_y.to_degrees() - 3.0).abs() < 1e-9,
+            "crossing +-pi at +10 deg/s with 0.30s lead must yield +3.0 deg, got {:.6}",
+            last_ff_y.to_degrees()
+        );
     }
 
 }
