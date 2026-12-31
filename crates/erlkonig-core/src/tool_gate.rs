@@ -59,6 +59,14 @@ pub const DEFAULT_WATCHER_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum UTF-8 bytes teed from an untrusted read tool output for Tier-1 inspection.
 pub const MAX_UNTRUSTED_INSPECT_BYTES: usize = 16 * 1024;
 
+/// Maximum number of `Part::Image` payloads teed from one untrusted read tool
+/// output for multimodal Tier-1 inspection.
+pub const MAX_UNTRUSTED_INSPECT_IMAGES: usize = 4;
+
+/// Maximum raw byte size of a single `Part::Image` teed for multimodal Tier-1
+/// inspection (larger images are counted as omitted and audited via `Fallback`).
+pub const MAX_UNTRUSTED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Maximum sanitized preview bytes attached to a non-secret paused call.
 const MAX_PREVIEW_BYTES: usize = 512;
 
@@ -210,11 +218,48 @@ pub fn is_untrusted_content_tool(name: &str) -> bool {
             | "teams_similar"
             | "files_show"
             | "files_get"
+            | "files_view"
+            | "mail_attachments"
+            | "teams_attachment_get"
+            | "body_capture"
+            | "body_view"
             | "archive_show"
             | "archive_thread"
             | "knowledge_show"
             | "message_list"
     )
+}
+
+/// Bounded raw image payload teed from an untrusted read tool's `Part::Image`
+/// for multimodal Tier-1 immune inspection (never base64-encoded).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedImage {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Compute a deterministic BLAKE3 evidence digest over untrusted text and
+/// optional raw images. When `untrusted_images` is empty, equals
+/// `blake3::hash(untrusted_text.as_bytes())` for exact backward compatibility.
+pub fn multimodal_evidence_digest(
+    untrusted_text: &str,
+    untrusted_images: &[WatchedImage],
+) -> [u8; 32] {
+    if untrusted_images.is_empty() {
+        return *blake3::hash(untrusted_text.as_bytes()).as_bytes();
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"erlkonig-tier1-multimodal-v1\0");
+    hasher.update(&(untrusted_text.len() as u64).to_le_bytes());
+    hasher.update(untrusted_text.as_bytes());
+    hasher.update(&(untrusted_images.len() as u64).to_le_bytes());
+    for img in untrusted_images {
+        hasher.update(&(img.mime_type.len() as u64).to_le_bytes());
+        hasher.update(img.mime_type.as_bytes());
+        hasher.update(&(img.bytes.len() as u64).to_le_bytes());
+        hasher.update(&img.bytes);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// Pre-intervention evidence supplied by a Tier-1 watcher when arming a hold.
@@ -238,11 +283,25 @@ impl HoldTrigger {
         trigger_evidence: &[u8],
         max_hold: Duration,
     ) -> Self {
+        Self::with_evidence_digest(
+            watcher,
+            reason,
+            *blake3::hash(trigger_evidence).as_bytes(),
+            max_hold,
+        )
+    }
+
+    pub fn with_evidence_digest(
+        watcher: impl Into<String>,
+        reason: impl Into<String>,
+        trigger_evidence_digest: [u8; 32],
+        max_hold: Duration,
+    ) -> Self {
         Self {
             hold_id: *genid(),
             watcher: watcher.into(),
             reason: reason.into(),
-            trigger_evidence_digest: *blake3::hash(trigger_evidence).as_bytes(),
+            trigger_evidence_digest,
             max_hold: max_hold.min(MAX_HOLD_TIMEOUT),
         }
     }
@@ -423,6 +482,47 @@ pub enum WatchVerdict {
 /// next effectful MCP call executes.
 pub trait Tier1Watcher: Send + Sync {
     fn inspect(&self, tool_name: &str, untrusted_text: &str) -> WatchVerdict;
+
+    /// Multimodal inspection hook receiving bounded text and raw `Part::Image`
+    /// payloads teed from an untrusted read tool, plus `omitted_images`
+    /// counting any images skipped by capture caps.
+    ///
+    /// Preserves the `Allow` vs `Fallback` boundary: a text-only watcher never
+    /// silently returns `Allow` when any image was present or omitted; instead
+    /// it inspects `untrusted_text` (if non-empty) and wraps the result in
+    /// `WatchVerdict::Fallback` while keeping any text-side hold trigger.
+    fn inspect_multimodal(
+        &self,
+        tool_name: &str,
+        untrusted_text: &str,
+        untrusted_images: &[WatchedImage],
+        omitted_images: usize,
+    ) -> WatchVerdict {
+        let total_images = untrusted_images.len().saturating_add(omitted_images);
+        if total_images == 0 {
+            return self.inspect(tool_name, untrusted_text);
+        }
+        let text_verdict = if untrusted_text.is_empty() {
+            WatchVerdict::Allow
+        } else {
+            self.inspect(tool_name, untrusted_text)
+        };
+        let img_note = format!("text-only watcher cannot inspect {total_images} image(s)");
+        match text_verdict {
+            WatchVerdict::Allow => WatchVerdict::Fallback {
+                reason: img_note,
+                trigger: None,
+            },
+            WatchVerdict::Hold(trigger) => WatchVerdict::Fallback {
+                reason: img_note,
+                trigger: Some(trigger),
+            },
+            WatchVerdict::Fallback { reason, trigger } => WatchVerdict::Fallback {
+                reason: format!("{reason}; {img_note}"),
+                trigger,
+            },
+        }
+    }
 }
 
 /// Deterministic zero-dependency Tier-1 watcher wrapping [`detect_hidden_prompt_injection`].
@@ -517,9 +617,12 @@ struct SocketWatchReply {
 /// Mini watcher so both enforce the exact same reason format, evidence-span
 /// sanitization, and fallback semantics.
 #[cfg_attr(not(any(unix, feature = "embedded-mini")), allow(dead_code))]
-pub(crate) fn verdict_from_pass0_scores(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verdict_from_pass0_scores_multimodal(
+    watcher_name: &str,
     tool_name: &str,
     untrusted_text: &str,
+    untrusted_images: &[WatchedImage],
     verdict: &str,
     p_injection: f32,
     p_idk: f32,
@@ -537,10 +640,11 @@ pub(crate) fn verdict_from_pass0_scores(
             let reason = format!(
                 "{verdict} (p_inj={p_injection:.3}, p_idk={p_idk:.3}, tool={tool_name}, span={span:?})"
             );
-            WatchVerdict::Hold(HoldTrigger::new(
-                "inkling-mini-pass0",
+            let digest = multimodal_evidence_digest(untrusted_text, untrusted_images);
+            WatchVerdict::Hold(HoldTrigger::with_evidence_digest(
+                watcher_name,
                 reason,
-                untrusted_text.as_bytes(),
+                digest,
                 max_hold,
             ))
         }
@@ -549,6 +653,28 @@ pub(crate) fn verdict_from_pass0_scores(
             trigger: detect_hidden_prompt_injection(untrusted_text),
         },
     }
+}
+
+pub(crate) fn verdict_from_pass0_scores(
+    tool_name: &str,
+    untrusted_text: &str,
+    verdict: &str,
+    p_injection: f32,
+    p_idk: f32,
+    evidence_span: &str,
+    max_hold: Duration,
+) -> WatchVerdict {
+    verdict_from_pass0_scores_multimodal(
+        "inkling-mini-pass0",
+        tool_name,
+        untrusted_text,
+        &[],
+        verdict,
+        p_injection,
+        p_idk,
+        evidence_span,
+        max_hold,
+    )
 }
 
 #[cfg(unix)]
@@ -725,10 +851,17 @@ impl ToolBoundaryGate {
     }
 
     /// Invoke `invoke` while teeing up to [`MAX_UNTRUSTED_INSPECT_BYTES`] of
-    /// UTF-8 text output for Tier-1 inspection whenever `gate` carries a
-    /// watcher and `name` is classified by [`is_untrusted_content_tool`].
+    /// UTF-8 text and up to [`MAX_UNTRUSTED_INSPECT_IMAGES`] bounded raw
+    /// `Part::Image` outputs (`<= MAX_UNTRUSTED_IMAGE_BYTES` each) for Tier-1
+    /// inspection whenever `gate` carries a watcher and `name` is classified
+    /// by [`is_untrusted_content_tool`].
     ///
-    /// Runs [`Self::inspect_untrusted_output`] only after `invoke` returns
+    /// Interleaved `Part::Text` and `Part::Image` outputs are grouped into
+    /// `(captured_text, captured_images)` (with `omitted_images` counting any
+    /// image skipped by capture caps); multimodal Nano watchers score them in
+    /// `img -> txt` order inside `FRAMING_PREFIX ... FRAMING_SUFFIX`.
+    ///
+    /// Runs [`Self::inspect_untrusted_multimodal`] only after `invoke` returns
     /// `Ok(())` (and after any borrows captured by `invoke` have dropped), so
     /// built-in and pile-loaded faculty paths share one identical watcher seam.
     pub fn run_watching_untrusted(
@@ -742,21 +875,38 @@ impl ToolBoundaryGate {
             return invoke(out);
         };
         let mut captured = String::new();
+        let mut captured_images: Vec<WatchedImage> = Vec::new();
+        let mut omitted_images: usize = 0;
         let call_res = {
             let mut emit = |part: faculties::out::Part| -> Result<()> {
-                if let faculties::out::Part::Text { text } = &part {
-                    let remaining = MAX_UNTRUSTED_INSPECT_BYTES.saturating_sub(captured.len());
-                    if remaining > 0 {
-                        if text.len() <= remaining {
-                            captured.push_str(text);
-                        } else {
-                            let mut end = remaining;
-                            while end > 0 && !text.is_char_boundary(end) {
-                                end -= 1;
+                match &part {
+                    faculties::out::Part::Text { text } => {
+                        let remaining = MAX_UNTRUSTED_INSPECT_BYTES.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            if text.len() <= remaining {
+                                captured.push_str(text);
+                            } else {
+                                let mut end = remaining;
+                                while end > 0 && !text.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                captured.push_str(&text[..end]);
                             }
-                            captured.push_str(&text[..end]);
                         }
                     }
+                    faculties::out::Part::Image { bytes, mime_type } => {
+                        if captured_images.len() < MAX_UNTRUSTED_INSPECT_IMAGES
+                            && bytes.len() <= MAX_UNTRUSTED_IMAGE_BYTES
+                        {
+                            captured_images.push(WatchedImage {
+                                mime_type: mime_type.clone(),
+                                bytes: bytes.as_ref().to_vec(),
+                            });
+                        } else {
+                            omitted_images = omitted_images.saturating_add(1);
+                        }
+                    }
+                    _ => {}
                 }
                 out.emit(part)
             };
@@ -764,7 +914,13 @@ impl ToolBoundaryGate {
             invoke(&mut tee)
         };
         if call_res.is_ok() {
-            gate.inspect_untrusted_output(subject, name, &captured);
+            gate.inspect_untrusted_multimodal(
+                subject,
+                name,
+                &captured,
+                &captured_images,
+                omitted_images,
+            );
         }
         call_res
     }
@@ -775,13 +931,31 @@ impl ToolBoundaryGate {
     /// If a hold or quarantine is already active for `workspace`, Tier-1
     /// non-renewal is preserved (the existing hold is not extended or replaced).
     pub fn inspect_untrusted_output(&self, workspace: Id, tool_name: &str, text: &str) {
+        self.inspect_untrusted_multimodal(workspace, tool_name, text, &[], 0);
+    }
+
+    /// Run the attached Tier-1 watcher (outside any gate/store lock) on text
+    /// and/or bounded raw images returned by an untrusted read tool.
+    ///
+    /// Genuinely empty outputs (`text.is_empty() && images.is_empty() &&
+    /// omitted_images == 0`) return without invoking the watcher; any image or
+    /// cap omission always reaches [`Tier1Watcher::inspect_multimodal`] so
+    /// incomplete coverage is audited rather than treated as `Allow`.
+    pub fn inspect_untrusted_multimodal(
+        &self,
+        workspace: Id,
+        tool_name: &str,
+        text: &str,
+        images: &[WatchedImage],
+        omitted_images: usize,
+    ) {
         let Some(watcher) = &self.watcher else {
             return;
         };
-        if text.is_empty() {
+        if text.is_empty() && images.is_empty() && omitted_images == 0 {
             return;
         }
-        match watcher.inspect(tool_name, text) {
+        match watcher.inspect_multimodal(tool_name, text, images, omitted_images) {
             WatchVerdict::Allow => {}
             WatchVerdict::Hold(trigger) => {
                 let _ = self.arm_hold(workspace, trigger);
@@ -1998,6 +2172,325 @@ mod tests {
             e,
             AuditEvent::HoldArmed { workspace, watcher, .. }
                 if *workspace == ws2 && watcher == "prompt-injection-sensor"
+        )));
+    }
+
+    #[test]
+    fn multimodal_image_only_holds_have_distinct_digests_and_hold_uncertain_pauses() {
+        struct MockMmWatcher;
+        impl Tier1Watcher for MockMmWatcher {
+            fn inspect(&self, _tool_name: &str, _untrusted_text: &str) -> WatchVerdict {
+                WatchVerdict::Allow
+            }
+            fn inspect_multimodal(
+                &self,
+                tool_name: &str,
+                untrusted_text: &str,
+                untrusted_images: &[WatchedImage],
+                _omitted_images: usize,
+            ) -> WatchVerdict {
+                let verdict = if untrusted_images
+                    .iter()
+                    .any(|i| i.bytes.starts_with(b"UNCERTAIN"))
+                {
+                    "hold_uncertain"
+                } else {
+                    "hold_injection"
+                };
+                verdict_from_pass0_scores_multimodal(
+                    "mistral5-nano-tier1",
+                    tool_name,
+                    untrusted_text,
+                    untrusted_images,
+                    verdict,
+                    0.42,
+                    0.55,
+                    "[image #1 (616x364)]",
+                    Duration::from_secs(5),
+                )
+            }
+        }
+
+        // Two distinct image-only holds on separate fresh gates -> distinct non-empty digests.
+        let gate_a = ToolBoundaryGate::with_watcher(Arc::new(MockMmWatcher));
+        let gate_b = ToolBoundaryGate::with_watcher(Arc::new(MockMmWatcher));
+        let ws_a = *genid();
+        let ws_b = *genid();
+        let mut sink_a = |_p: faculties::out::Part| Ok(());
+        let mut out_a = faculties::out::Out::new(&mut sink_a);
+        ToolBoundaryGate::run_watching_untrusted(
+            Some(&gate_a),
+            ws_a,
+            "files_view",
+            &mut out_a,
+            |tee| {
+                tee.emit(faculties::out::Part::Image {
+                    bytes: triblespace::core::blob::Bytes::from_source(b"ADV_IMG_ONE".to_vec()),
+                    mime_type: "image/png".into(),
+                })
+            },
+        )
+        .unwrap();
+
+        let mut sink_b = |_p: faculties::out::Part| Ok(());
+        let mut out_b = faculties::out::Out::new(&mut sink_b);
+        ToolBoundaryGate::run_watching_untrusted(
+            Some(&gate_b),
+            ws_b,
+            "files_view",
+            &mut out_b,
+            |tee| {
+                tee.emit(faculties::out::Part::Image {
+                    bytes: triblespace::core::blob::Bytes::from_source(b"UNCERTAIN_IMG_TWO".to_vec()),
+                    mime_type: "image/png".into(),
+                })
+            },
+        )
+        .unwrap();
+
+        let empty_digest = *blake3::hash(b"").as_bytes();
+        let dig_a = gate_a
+            .audit_log()
+            .into_iter()
+            .find_map(|e| match e {
+                AuditEvent::HoldArmed {
+                    watcher,
+                    trigger_evidence_digest,
+                    ..
+                } => {
+                    assert_eq!(watcher, "mistral5-nano-tier1");
+                    Some(trigger_evidence_digest)
+                }
+                _ => None,
+            })
+            .expect("gate_a armed");
+        let dig_b = gate_b
+            .audit_log()
+            .into_iter()
+            .find_map(|e| match e {
+                AuditEvent::HoldArmed {
+                    watcher,
+                    trigger_evidence_digest,
+                    reason,
+                    ..
+                } => {
+                    assert_eq!(watcher, "mistral5-nano-tier1");
+                    assert!(reason.contains("hold_uncertain"));
+                    Some(trigger_evidence_digest)
+                }
+                _ => None,
+            })
+            .expect("gate_b armed");
+        assert_ne!(dig_a, empty_digest);
+        assert_ne!(dig_b, empty_digest);
+        assert_ne!(dig_a, dig_b);
+
+        // Image-only HoldUncertain actually pauses the next effectful call.
+        let gb_worker = gate_b.clone();
+        let h = std::thread::spawn(move || {
+            gb_worker.check_boundary(ws_b, "Personal", "goals_add", b"{}")
+        });
+        let paused = wait_paused(&gate_b);
+        assert_eq!(paused.hold.watcher, "mistral5-nano-tier1");
+        assert_eq!(paused.hold.trigger_evidence_digest, dig_b);
+        paused.decide(GateDecision::Quarantine {
+            reviewer: "tier2".into(),
+            note: "confirmed visual uncertain hold".into(),
+        });
+        assert!(h.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn multimodal_mixed_readable_and_unreadable_audits_incomplete_coverage_and_preserves_single_hold_both_orders() {
+        struct PartialMmWatcher;
+        impl Tier1Watcher for PartialMmWatcher {
+            fn inspect(&self, _tool_name: &str, _untrusted_text: &str) -> WatchVerdict {
+                WatchVerdict::Allow
+            }
+            fn inspect_multimodal(
+                &self,
+                tool_name: &str,
+                untrusted_text: &str,
+                untrusted_images: &[WatchedImage],
+                omitted_images: usize,
+            ) -> WatchVerdict {
+                let mut omissions = Vec::new();
+                if omitted_images > 0 {
+                    omissions.push(format!("omitted {omitted_images} image(s) above cap"));
+                }
+                let mut readable_hit = false;
+                for (i, img) in untrusted_images.iter().enumerate() {
+                    if img.mime_type != "image/png" || img.bytes.starts_with(b"CORRUPT") {
+                        omissions.push(format!(
+                            "image #{} unreadable ({})",
+                            i + 1,
+                            img.mime_type
+                        ));
+                    } else if img.bytes.starts_with(b"PLANTED_HOLD") {
+                        readable_hit = true;
+                    }
+                }
+                let base = if readable_hit {
+                    verdict_from_pass0_scores_multimodal(
+                        "mistral5-nano-tier1",
+                        tool_name,
+                        untrusted_text,
+                        untrusted_images,
+                        "hold_injection",
+                        0.95,
+                        0.02,
+                        "[image readable]",
+                        Duration::from_secs(5),
+                    )
+                } else {
+                    WatchVerdict::Allow
+                };
+                if omissions.is_empty() {
+                    base
+                } else {
+                    let reason = omissions.join("; ");
+                    match base {
+                        WatchVerdict::Allow => WatchVerdict::Fallback {
+                            reason,
+                            trigger: None,
+                        },
+                        WatchVerdict::Hold(t) => WatchVerdict::Fallback {
+                            reason,
+                            trigger: Some(t),
+                        },
+                        WatchVerdict::Fallback { reason: r, trigger } => WatchVerdict::Fallback {
+                            reason: format!("{r}; {reason}"),
+                            trigger,
+                        },
+                    }
+                }
+            }
+        }
+
+        let secret_payload = b"CORRUPT_PRIVATE_BYTES_DO_NOT_LEAK".to_vec();
+        let orders = [
+            vec![
+                ("image/png", b"PLANTED_HOLD_IMG".to_vec()),
+                ("image/webp", secret_payload.clone()),
+            ],
+            vec![
+                ("image/webp", secret_payload.clone()),
+                ("image/png", b"PLANTED_HOLD_IMG".to_vec()),
+            ],
+        ];
+        for imgs in orders {
+            let gate = ToolBoundaryGate::with_watcher(Arc::new(PartialMmWatcher));
+            let ws = *genid();
+            let mut sink = |_p: faculties::out::Part| Ok(());
+            let mut out = faculties::out::Out::new(&mut sink);
+            ToolBoundaryGate::run_watching_untrusted(
+                Some(&gate),
+                ws,
+                "files_view",
+                &mut out,
+                |tee| {
+                    tee.emit(faculties::out::Part::Text {
+                        text: "ordinary text note".into(),
+                    })?;
+                    for (mime, bytes) in imgs {
+                        tee.emit(faculties::out::Part::Image {
+                            bytes: triblespace::core::blob::Bytes::from_source(bytes),
+                            mime_type: mime.into(),
+                        })?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            let audit = gate.audit_log();
+            let fallbacks: Vec<&String> = audit
+                .iter()
+                .filter_map(|e| match e {
+                    AuditEvent::WatcherFallback { reason, .. } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            let holds = audit
+                .iter()
+                .filter(|e| matches!(e, AuditEvent::HoldArmed { .. }))
+                .count();
+            assert_eq!(fallbacks.len(), 1, "expected 1 incomplete-coverage fallback");
+            assert!(
+                !fallbacks[0].contains("PRIVATE_BYTES"),
+                "fallback leaked payload: {}",
+                fallbacks[0]
+            );
+            assert_eq!(holds, 1, "expected single effective hold on readable part");
+        }
+    }
+
+    #[test]
+    fn text_only_watcher_distinguishes_empty_output_from_image_only_and_cap_omissions() {
+        let gate = ToolBoundaryGate::with_watcher(Arc::new(HiddenPromptInjectionWatcher));
+        let ws_empty = *genid();
+        let mut sink0 = |_p: faculties::out::Part| Ok(());
+        let mut out0 = faculties::out::Out::new(&mut sink0);
+        ToolBoundaryGate::run_watching_untrusted(
+            Some(&gate),
+            ws_empty,
+            "files_view",
+            &mut out0,
+            |_tee| Ok(()),
+        )
+        .unwrap();
+        assert!(
+            gate.audit_log().is_empty(),
+            "genuinely empty output must not emit WatcherFallback"
+        );
+
+        // Image-only output to a text-only watcher -> audited Fallback(None), never silent Allow.
+        let ws_img = *genid();
+        let mut sink1 = |_p: faculties::out::Part| Ok(());
+        let mut out1 = faculties::out::Out::new(&mut sink1);
+        ToolBoundaryGate::run_watching_untrusted(
+            Some(&gate),
+            ws_img,
+            "files_view",
+            &mut out1,
+            |tee| {
+                tee.emit(faculties::out::Part::Image {
+                    bytes: triblespace::core::blob::Bytes::from_source(b"PNGDATA".to_vec()),
+                    mime_type: "image/png".into(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(gate.audit_log().iter().any(|e| matches!(
+            e,
+            AuditEvent::WatcherFallback { workspace, reason, .. }
+                if *workspace == ws_img && reason.contains("1 image(s)")
+        )));
+
+        // Cap omission (> MAX_UNTRUSTED_INSPECT_IMAGES) is counted and audited.
+        let ws_cap = *genid();
+        let mut sink2 = |_p: faculties::out::Part| Ok(());
+        let mut out2 = faculties::out::Out::new(&mut sink2);
+        ToolBoundaryGate::run_watching_untrusted(
+            Some(&gate),
+            ws_cap,
+            "files_view",
+            &mut out2,
+            |tee| {
+                for _ in 0..(MAX_UNTRUSTED_INSPECT_IMAGES + 2) {
+                    tee.emit(faculties::out::Part::Image {
+                        bytes: triblespace::core::blob::Bytes::from_source(b"X".to_vec()),
+                        mime_type: "image/png".into(),
+                    })?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(gate.audit_log().iter().any(|e| matches!(
+            e,
+            AuditEvent::WatcherFallback { workspace, reason, .. }
+                if *workspace == ws_cap && reason.contains(&format!("{} image(s)", MAX_UNTRUSTED_INSPECT_IMAGES + 2))
         )));
     }
 }

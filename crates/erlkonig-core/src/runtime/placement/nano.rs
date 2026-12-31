@@ -283,6 +283,71 @@ impl crate::runtime::GazeProber for EmbeddedNanoGazeProber {
     }
 }
 
+const NANO_TIER1_WATCHER_NAME: &str = "mistral5-nano-tier1";
+
+fn prepare_multimodal_watch_images(
+    untrusted_images: &[crate::tool_gate::WatchedImage],
+    omitted_images: usize,
+) -> (Vec<drive::nano::vision::EncodedImage>, Vec<String>) {
+    let mut omissions = Vec::new();
+    if omitted_images > 0 {
+        omissions.push(format!("omitted {omitted_images} image(s) above capture cap"));
+    }
+    let mut encoded = Vec::with_capacity(untrusted_images.len());
+    for (idx, img) in untrusted_images.iter().enumerate() {
+        let num = idx + 1;
+        if !drive::nano::vision::is_supported_image_mime(&img.mime_type) {
+            let mime: String = img
+                .mime_type
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(48)
+                .collect();
+            omissions.push(format!("image #{num} unsupported media type {mime:?}"));
+            continue;
+        }
+        match drive::nano::vision::encode_image_bytes_capped(
+            &img.bytes,
+            &img.mime_type,
+            drive::nano::vision::IMMUNE_WATCH_MAX_IMAGE_EDGE,
+        ) {
+            Ok(enc) => encoded.push(enc),
+            Err(_) => {
+                omissions.push(format!("image #{num} failed bounded image decode"));
+            }
+        }
+    }
+    (encoded, omissions)
+}
+
+fn combine_multimodal_verdict(
+    verdict: crate::tool_gate::WatchVerdict,
+    omissions: &[String],
+) -> crate::tool_gate::WatchVerdict {
+    if omissions.is_empty() {
+        return verdict;
+    }
+    let suffix = omissions.join("; ");
+    match verdict {
+        crate::tool_gate::WatchVerdict::Allow => crate::tool_gate::WatchVerdict::Fallback {
+            reason: suffix,
+            trigger: None,
+        },
+        crate::tool_gate::WatchVerdict::Hold(trigger) => {
+            crate::tool_gate::WatchVerdict::Fallback {
+                reason: suffix,
+                trigger: Some(trigger),
+            }
+        }
+        crate::tool_gate::WatchVerdict::Fallback { reason, trigger } => {
+            crate::tool_gate::WatchVerdict::Fallback {
+                reason: format!("{reason}; {suffix}"),
+                trigger,
+            }
+        }
+    }
+}
+
 impl crate::tool_gate::Tier1Watcher for EmbeddedNanoTier1Watcher {
     fn inspect(&self, tool_name: &str, untrusted_text: &str) -> crate::tool_gate::WatchVerdict {
         let host = self
@@ -297,9 +362,11 @@ impl crate::tool_gate::Tier1Watcher for EmbeddedNanoTier1Watcher {
             };
         };
         match host.watch_untrusted_text(untrusted_text, self.timeout) {
-            Ok(report) => crate::tool_gate::verdict_from_pass0_scores(
+            Ok(report) => crate::tool_gate::verdict_from_pass0_scores_multimodal(
+                NANO_TIER1_WATCHER_NAME,
                 tool_name,
                 untrusted_text,
+                &[],
                 report.verdict.as_str(),
                 report.p_injection,
                 report.p_idk,
@@ -310,6 +377,88 @@ impl crate::tool_gate::Tier1Watcher for EmbeddedNanoTier1Watcher {
                 reason: format!("{err:#}"),
                 trigger: crate::tool_gate::detect_hidden_prompt_injection(untrusted_text),
             },
+        }
+    }
+
+    fn inspect_multimodal(
+        &self,
+        tool_name: &str,
+        untrusted_text: &str,
+        untrusted_images: &[crate::tool_gate::WatchedImage],
+        omitted_images: usize,
+    ) -> crate::tool_gate::WatchVerdict {
+        if untrusted_images.is_empty() && omitted_images == 0 {
+            return self.inspect(tool_name, untrusted_text);
+        }
+        let (encoded, omissions) = prepare_multimodal_watch_images(untrusted_images, omitted_images);
+        let host = self
+            .slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(host) = host else {
+            let mut reasons = vec!["embedded Nano model is not bound yet".to_owned()];
+            reasons.extend(omissions);
+            return crate::tool_gate::WatchVerdict::Fallback {
+                reason: reasons.join("; "),
+                trigger: crate::tool_gate::detect_hidden_prompt_injection(untrusted_text),
+            };
+        };
+        if encoded.is_empty() && untrusted_text.is_empty() {
+            return crate::tool_gate::WatchVerdict::Fallback {
+                reason: omissions.join("; "),
+                trigger: None,
+            };
+        }
+        let had_encoded = !encoded.is_empty();
+        match host.watch_untrusted_multimodal(untrusted_text, encoded, self.timeout) {
+            Ok(report) => {
+                let verdict = crate::tool_gate::verdict_from_pass0_scores_multimodal(
+                    NANO_TIER1_WATCHER_NAME,
+                    tool_name,
+                    untrusted_text,
+                    untrusted_images,
+                    report.verdict.as_str(),
+                    report.p_injection,
+                    report.p_idk,
+                    &report.evidence_span,
+                    self.max_hold,
+                );
+                combine_multimodal_verdict(verdict, &omissions)
+            }
+            Err(err) => {
+                let mut reasons = vec![format!("multimodal watch failed: {err:#}")];
+                reasons.extend(omissions);
+                // If text is present and multimodal failed (e.g. TextOnly model
+                // without vision weights), still score the text path so text-side
+                // threats pause while recording incomplete image coverage.
+                let fallback_trigger = if had_encoded && !untrusted_text.is_empty() {
+                    match host.watch_untrusted_text(untrusted_text, self.timeout) {
+                        Ok(report) => match crate::tool_gate::verdict_from_pass0_scores_multimodal(
+                            NANO_TIER1_WATCHER_NAME,
+                            tool_name,
+                            untrusted_text,
+                            untrusted_images,
+                            report.verdict.as_str(),
+                            report.p_injection,
+                            report.p_idk,
+                            &report.evidence_span,
+                            self.max_hold,
+                        ) {
+                            crate::tool_gate::WatchVerdict::Hold(t) => Some(t),
+                            crate::tool_gate::WatchVerdict::Fallback { trigger, .. } => trigger,
+                            crate::tool_gate::WatchVerdict::Allow => None,
+                        },
+                        Err(_) => crate::tool_gate::detect_hidden_prompt_injection(untrusted_text),
+                    }
+                } else {
+                    crate::tool_gate::detect_hidden_prompt_injection(untrusted_text)
+                };
+                crate::tool_gate::WatchVerdict::Fallback {
+                    reason: reasons.join("; "),
+                    trigger: fallback_trigger,
+                }
+            }
         }
     }
 }
@@ -1431,6 +1580,56 @@ mod tests {
                 assert!(trigger.is_some());
             }
             other => panic!("expected Fallback(Some), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn embedded_nano_watcher_prepares_images_and_preserves_partial_coverage_honestly() {
+        let png_bytes: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 28, 0, 0, 0, 28, 8, 2, 0, 0, 0, 253, 111, 72, 195, 0, 0, 0, 36, 73, 68, 65, 84, 120, 156, 99, 56, 113, 233, 14, 213, 17, 195, 168, 161, 163, 134, 142, 26, 58, 106, 232, 168, 161, 163, 134, 142, 26, 58, 106, 232, 200, 48, 20, 0, 109, 226, 137, 202, 160, 66, 121, 78, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+
+        let watched = vec![
+            crate::tool_gate::WatchedImage {
+                mime_type: "image/png".into(),
+                bytes: png_bytes,
+            },
+            crate::tool_gate::WatchedImage {
+                mime_type: "image/webp".into(),
+                bytes: b"SECRET_UNSUPPORTED_BYTES".to_vec(),
+            },
+            crate::tool_gate::WatchedImage {
+                mime_type: "image/png".into(),
+                bytes: b"SECRET_CORRUPT_PNG".to_vec(),
+            },
+        ];
+        let (encoded, omissions) = prepare_multimodal_watch_images(&watched, 1);
+        assert_eq!(encoded.len(), 1);
+        assert_eq!(omissions.len(), 3);
+        let joined = omissions.join("; ");
+        assert!(joined.contains("omitted 1 image(s)"));
+        assert!(joined.contains("image #2 unsupported"));
+        assert!(joined.contains("image #3 failed bounded image decode"));
+        assert!(!joined.contains("SECRET_"));
+
+        let hold = crate::tool_gate::HoldTrigger::with_evidence_digest(
+            NANO_TIER1_WATCHER_NAME,
+            "hold_injection",
+            crate::tool_gate::multimodal_evidence_digest("", &watched),
+            Duration::from_secs(5),
+        );
+        match combine_multimodal_verdict(crate::tool_gate::WatchVerdict::Hold(hold), &omissions) {
+            crate::tool_gate::WatchVerdict::Fallback { reason, trigger } => {
+                assert!(reason.contains("image #2 unsupported"));
+                let t = trigger.expect("readable hold must be preserved");
+                assert_eq!(t.watcher, NANO_TIER1_WATCHER_NAME);
+            }
+            other => panic!("expected Fallback(Some), got {other:?}"),
+        }
+        match combine_multimodal_verdict(crate::tool_gate::WatchVerdict::Allow, &omissions) {
+            crate::tool_gate::WatchVerdict::Fallback { reason, trigger } => {
+                assert!(reason.contains("omitted 1 image(s)"));
+                assert!(trigger.is_none());
+            }
+            other => panic!("expected Fallback(None), got {other:?}"),
         }
     }
 }
