@@ -98,6 +98,12 @@ struct Provision {
     soma_url: Option<String>,
     #[serde(default)]
     camera_wake: Option<super::local_mind::CameraWakeProvision>,
+    /// Optional sparse video-stream compression (`Top4Cos` gating + NVFP4 keyframe/delta
+    /// packing) for live Soma camera frames. Changes representation only — `soma_url`
+    /// grants live camera perception independently (absent = ordinary raw JPEG path;
+    /// present without `camera_wake` compresses ambient frames without parked wake).
+    #[serde(default)]
+    live_video_stream: Option<LiveVideoStreamProvision>,
     /// Opt-in wake-time NVFP4 visual-memory resolution (`hidden = 3072`,
     /// `1,728 B/tok`) and background Pixtral impression backfill maintainer.
     #[serde(default)]
@@ -119,6 +125,49 @@ struct Provision {
     /// Absent (or with an empty `residents` list) leaves every resident strictly frozen.
     #[serde(default)]
     online_learning: Option<OnlineLearningProvision>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LiveVideoStreamProvision {
+    tau_cut: f32,
+    tau_delta: f32,
+    delta_top_k: usize,
+    keyframe_tokens: usize,
+    delta_tokens: usize,
+    delta_include_gist: bool,
+    gist_grid: (usize, usize),
+}
+
+impl Default for LiveVideoStreamProvision {
+    fn default() -> Self {
+        let cfg = drive::nano::VideoStreamConfig::nano_pixtral_default();
+        Self {
+            tau_cut: cfg.tau_cut,
+            tau_delta: cfg.tau_delta,
+            delta_top_k: cfg.delta_top_k,
+            keyframe_tokens: cfg.keyframe_tokens,
+            delta_tokens: cfg.delta_tokens,
+            delta_include_gist: cfg.delta_include_gist,
+            gist_grid: cfg.gist_grid,
+        }
+    }
+}
+
+impl LiveVideoStreamProvision {
+    fn into_config(self) -> Result<drive::nano::VideoStreamConfig> {
+        let cfg = drive::nano::VideoStreamConfig {
+            tau_cut: self.tau_cut,
+            tau_delta: self.tau_delta,
+            delta_top_k: self.delta_top_k,
+            keyframe_tokens: self.keyframe_tokens,
+            delta_tokens: self.delta_tokens,
+            delta_include_gist: self.delta_include_gist,
+            gist_grid: self.gist_grid,
+        };
+        drive::nano::validate_live_video_stream_config(&cfg)?;
+        Ok(cfg)
+    }
 }
 
 fn default_learn_lr() -> f32 {
@@ -511,6 +560,10 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
     if let Some(cw) = p.camera_wake {
         ensure!(p.soma_url.is_some(), "camera_wake requires soma_url");
         cw.into_config()?;
+    }
+    if let Some(lvs) = p.live_video_stream {
+        ensure!(p.soma_url.is_some(), "live_video_stream requires soma_url");
+        lvs.into_config()?;
     }
     if let Some(ref url) = p.soma_url {
         validate_soma_url(url)?;
@@ -1004,6 +1057,9 @@ impl ResidentSessions for Sessions {
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(native.persona().to_owned(), prior_steps);
         }
+        if let Some(lvs) = self.nano.provision.live_video_stream {
+            admitted = admitted.with_live_video_stream(Some(lvs.into_config()?))?;
+        }
         let (prompt, floor) = admitted.initial_token_counts();
         check_initial_token_price(prompt, floor, limit)?;
         eprintln!("Nano initial tokens: prompt={prompt} floor={floor} limit={limit}");
@@ -1476,6 +1532,74 @@ mod tests {
             )
             .is_err()
         );
+
+        // Configuration distinction (Astra e45d5c16):
+        // 1. soma_url present + live_video_stream absent -> ordinary raw JPEG camera path.
+        assert!(ok.live_video_stream.is_none());
+        assert!(ok.camera_wake.is_none());
+        // 2. soma_url present + live_video_stream: {} + camera_wake absent
+        //    -> compresses ambient frames with nano_pixtral_default() without parked wake.
+        let (ambient_vs, _, _) = parse_provision(
+            sample_provision(r#", "soma_url": "http://127.0.0.1:8765", "live_video_stream": {}"#)
+                .as_bytes(),
+        )
+        .unwrap();
+        assert!(ambient_vs.camera_wake.is_none());
+        assert_eq!(
+            ambient_vs.live_video_stream.unwrap().into_config().unwrap(),
+            drive::nano::VideoStreamConfig::nano_pixtral_default()
+        );
+        // 2b. Partial JSON with visual_impressions=false and camera_wake absent:
+        //     Nano delta_top_k=4 default (not Mini Top-1) and custom delta_tokens=3 both survive.
+        let (partial_vs, _, _) = parse_provision(
+            sample_provision(
+                r#", "soma_url": "http://127.0.0.1:8765", "visual_impressions": false, "live_video_stream": {"delta_tokens": 3}"#, 
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(!partial_vs.visual_impressions);
+        assert!(partial_vs.camera_wake.is_none());
+        let partial_cfg = partial_vs.live_video_stream.unwrap().into_config().unwrap();
+        assert_eq!(partial_cfg.delta_top_k, 4);
+        assert_eq!(partial_cfg.delta_tokens, 3);
+        assert_eq!(partial_cfg.keyframe_tokens, 16);
+        assert!(partial_cfg.delta_include_gist);
+        assert_eq!(partial_cfg.gist_grid, (2, 2));
+        // 3. Explicit overrides + joint camera_wake + live_video_stream.
+        let (custom_vs, _, _) = parse_provision(
+            sample_provision(
+                r#", "soma_url": "http://127.0.0.1:8765", "camera_wake": {"change_threshold": 0.04, "semantic_threshold": 0.84}, "live_video_stream": {"keyframe_tokens": 12, "delta_tokens": 6, "delta_include_gist": false, "delta_top_k": 4}"#, 
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let custom_cfg = custom_vs.live_video_stream.unwrap().into_config().unwrap();
+        assert_eq!(custom_cfg.keyframe_tokens, 12);
+        assert_eq!(custom_cfg.delta_tokens, 6);
+        assert!(!custom_cfg.delta_include_gist);
+        assert!(custom_vs.camera_wake.is_some());
+        // 4. live_video_stream without soma_url is rejected.
+        assert!(
+            parse_provision(sample_provision(r#", "live_video_stream": {}"#).as_bytes()).is_err()
+        );
+        // 5. Invalid live_video_stream values / over-cap tokens / unknown fields are rejected.
+        let mut vs_json = serde_json::from_str::<serde_json::Value>(&sample_provision(
+            r#", "soma_url": "http://127.0.0.1:8765""#,
+        ))
+        .unwrap();
+        for bad in [
+            serde_json::json!({"typo": 1}),
+            serde_json::json!({"keyframe_tokens": 0}),
+            serde_json::json!({"keyframe_tokens": 17}),
+            serde_json::json!({"delta_tokens": 13, "delta_include_gist": true, "gist_grid": [2, 2]}),
+            serde_json::json!({"delta_top_k": 0}),
+            serde_json::json!({"tau_cut": -0.1}),
+            serde_json::json!({"tau_delta": 2.1}),
+        ] {
+            vs_json["live_video_stream"] = bad;
+            assert!(parse_provision(&serde_json::to_vec(&vs_json).unwrap()).is_err());
+        }
     }
 
     #[test]

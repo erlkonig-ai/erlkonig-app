@@ -34,6 +34,10 @@ struct Measurements {
     semantic_camera_threshold: Option<f32>,
     semantic_veto: std::sync::atomic::AtomicBool,
     semantic_calls: AtomicUsize,
+    live_video_stream: bool,
+    live_video_last: Mutex<Option<Vec<u8>>>,
+    live_video_pending: Mutex<Option<(u64, Vec<u8>)>>,
+    live_video_next_tok: AtomicUsize,
     refused_camera: Mutex<Option<u64>>,
     sensed: Mutex<Vec<(String, String, Vec<u8>, Option<drive::world::CaptureTiming>)>>,
     exhaust_on_first_result: std::sync::atomic::AtomicBool,
@@ -199,6 +203,39 @@ impl Mind for Script {
     }
     fn supports_semantic_scene_change(&self) -> bool {
         self.model.0.semantic_camera_threshold.is_some()
+    }
+    fn preview_live_video_frame(
+        &mut self,
+        jpeg_bytes: &[u8],
+        _camera_epoch: Option<u64>,
+        force_keyframe: bool,
+    ) -> Result<Option<drive::mind::LiveVideoFrame>> {
+        if !self.model.0.live_video_stream {
+            return Ok(None);
+        }
+        let prev = self.model.0.live_video_last.lock().unwrap().clone();
+        if !force_keyframe && prev.as_deref() == Some(jpeg_bytes) {
+            return Ok(Some(drive::mind::LiveVideoFrame::Dropped));
+        }
+        let is_keyframe = force_keyframe || prev.is_none();
+        let tokens = if is_keyframe { 16 } else { 8 };
+        let fill = if is_keyframe { 0xA5u8 } else { 0x5Au8 };
+        let tok = self.model.0.live_video_next_tok.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        *self.model.0.live_video_pending.lock().unwrap() = Some((tok, jpeg_bytes.to_vec()));
+        Ok(Some(drive::mind::LiveVideoFrame::Compressed {
+            bytes: vec![fill; tokens * 1728],
+            is_keyframe,
+            tokens,
+            commit_token: tok,
+        }))
+    }
+    fn commit_live_video_frame(&mut self, commit_token: u64) {
+        let mut pending = self.model.0.live_video_pending.lock().unwrap();
+        if pending.as_ref().is_some_and(|(t, _)| *t == commit_token) {
+            if let Some((_, bytes)) = pending.take() {
+                *self.model.0.live_video_last.lock().unwrap() = Some(bytes);
+            }
+        }
     }
     fn semantic_scene_change_score(&mut self, baseline: &[u8], candidate: &[u8]) -> Result<f32> {
         self.model.0.semantic_calls.fetch_add(1, Ordering::SeqCst);
@@ -377,7 +414,7 @@ impl Mind for Script {
                 Decision::no_action(0, self.position, view.watermark, "stop"),
             );
         }
-        if self.model.0.camera_wake {
+        if self.model.0.camera_wake || self.model.0.live_video_stream {
             return Turn::new(text, Decision::no_action(0, self.position, view.watermark, "park"));
         }
         let (name, args) = if self.model.0.goals {
@@ -470,7 +507,7 @@ fn declared(temp: &tempfile::TempDir, model: &Model, names: &[&str]) -> Result<(
         let collection = node.writer.private_collection(&mut node.pile, name)?;
         workspace.routes.insert(role, collection.handle());
     }
-    if model.0.camera_wake {
+    if model.0.camera_wake || model.0.live_video_stream {
         for &(role, name) in NEWS_ROLES {
             let collection = node.writer.private_collection(&mut node.pile, name)?;
             workspace.routes.insert(role, collection.handle());
@@ -2523,5 +2560,178 @@ fn local_mind_nano_online_learning_provision_validates_and_persists_resident_dag
         )?
         .is_none()
     );
+    Ok(())
+}
+
+#[test]
+fn embedded_resident_live_video_stream_compresses_ambient_without_parked_wake_or_archival() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    const FIRST: &[u8] = include_bytes!("../../../tests/fixtures/camera-first.jpg");
+    const LATEST: &[u8] = include_bytes!("../../../tests/fixtures/camera-latest.jpg");
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let phase = Arc::new(AtomicUsize::new(0));
+    let frame_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&shutdown);
+    let phase_flag = Arc::clone(&phase);
+    let sent_flag = Arc::clone(&frame_sent);
+    let epoch = 77u64;
+    let unix_ns = 1_764_412_800_000_000_000i64;
+    let mono_ns = 10_000_000_000u64;
+    let server = thread::spawn(move || {
+        let mut streams: Vec<std::net::TcpStream> = Vec::new();
+        let mut next_seq = 1u64;
+        while !stop_flag.load(Ordering::Acquire) {
+            let p = phase_flag.load(Ordering::Acquire);
+            let bytes = if p == 0 { FIRST } else { LATEST };
+            let mut record = vec![0u8; 56];
+            record[..8].copy_from_slice(b"SOMACAM1");
+            record[8..16].copy_from_slice(&epoch.to_le_bytes());
+            record[16..24].copy_from_slice(&next_seq.to_le_bytes());
+            record[24..32].copy_from_slice(&(unix_ns + (next_seq as i64) * 100_000_000).to_le_bytes());
+            record[32..40].copy_from_slice(&(mono_ns + next_seq * 100_000_000).to_le_bytes());
+            record[40..44].copy_from_slice(&8u32.to_le_bytes());
+            record[44..48].copy_from_slice(&8u32.to_le_bytes());
+            record[48..52].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            record.extend_from_slice(bytes);
+            next_seq += 1;
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && line.starts_with("GET /camera/stream ") {
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut s = stream;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\
+                         Content-Type: application/vnd.soma.jpeg-frames\r\n\
+                         x-soma-camera-header: magic-8,epoch-u64le,seq-u64le,capture-unix-ns-i64le,capture-mono-ns-u64le,width-u32le,height-u32le,jpeg-len-u32le,flags-u32le\r\n\
+                         x-soma-camera-clock: capture_unix_ns=CLOCK_REALTIME,capture_mono_ns=CLOCK_MONOTONIC,host=producer,instant=capture\r\n\
+                         x-soma-camera-epoch: {epoch}\r\n\
+                         x-soma-camera-source: mock\r\n\r\n"
+                    );
+                    if s.write_all(hdr.as_bytes()).is_ok() {
+                        streams.push(s);
+                    }
+                }
+            }
+            streams.retain_mut(|s| {
+                let ok = write!(s, "{:x}\r\n", record.len()).is_ok()
+                    && s.write_all(&record).is_ok()
+                    && s.write_all(b"\r\n").is_ok()
+                    && s.flush().is_ok();
+                if ok {
+                    sent_flag.store(true, Ordering::Release);
+                }
+                ok
+            });
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    // soma_url + live_video_stream WITHOUT camera_wake: compresses ambient frames
+    // into NVFP4 impressions while leaving parked scene-change wake disabled.
+    let temp = tempfile::tempdir()?;
+    let mut meas = Measurements::default();
+    meas.accepts_image = true;
+    meas.camera_wake = false;
+    meas.live_video_stream = true;
+    let model = Model(
+        Arc::new(meas),
+        1,
+        None,
+        None,
+        Some(format!("http://{addr}")),
+    );
+    let (fixture, publisher) = declared(&temp, &model, &[NAMES[0]])?;
+    model.0.permits[0].store(0, Ordering::Release);
+    let mut runtime = fixture.start()?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !frame_sent.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(frame_sent.load(Ordering::Acquire));
+    thread::sleep(Duration::from_millis(80));
+    model.0.permits[0].store(3, Ordering::Release);
+
+    // Turn 1 admits compressed 16-token Keyframe (NVFP4_VISUAL_IMPRESSION_MIME, NOT raw JPEG).
+    wait(&runtime, || model.0.queries[0].load(Ordering::Acquire) == 1);
+    {
+        let sensed = model.0.sensed.lock().unwrap();
+        assert!(sensed.iter().any(|(_, ct, bytes, _)| {
+            ct == drive::content::NVFP4_VISUAL_IMPRESSION_MIME && bytes.len() == 16 * 1728
+        }));
+        assert!(!sensed.iter().any(|(_, ct, _, _)| ct == "image/jpeg"));
+    }
+
+    // Turn 2: static FIRST stays on camera while text message wakes resident -> static frame Dropped (still 1 visual impression).
+    faculties::message::Message::with_storage(publisher.storage().clone()).send(
+        &faculties::message::operations::SendOptions {
+            from: PUBLISHER,
+            to: NAMES[0],
+            text: "ambient-static-check",
+        },
+    )?;
+    wait(&runtime, || model.0.queries[0].load(Ordering::Acquire) == 2);
+    {
+        let sensed = model.0.sensed.lock().unwrap();
+        let vis_count = sensed
+            .iter()
+            .filter(|(_, ct, _, _)| ct == drive::content::NVFP4_VISUAL_IMPRESSION_MIME)
+            .count();
+        assert_eq!(vis_count, 1, "static ambient repeat must drop with 0 visual tokens");
+    }
+
+    // Turn 3: LATEST arrives while camera_wake is disabled (must NOT self-wake until text news arrives!),
+    // then text news arrives and admits compressed 8-token Delta!
+    phase.store(1, Ordering::Release);
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        model.0.queries[0].load(Ordering::Acquire),
+        2,
+        "live_video_stream without camera_wake must not enable parked scene-change wake"
+    );
+    faculties::message::Message::with_storage(publisher.storage().clone()).send(
+        &faculties::message::operations::SendOptions {
+            from: PUBLISHER,
+            to: NAMES[0],
+            text: "ambient-changed-check",
+        },
+    )?;
+    wait(&runtime, || model.0.queries[0].load(Ordering::Acquire) == 3);
+    let impressions: Vec<Vec<u8>> = {
+        let sensed = model.0.sensed.lock().unwrap();
+        assert!(!sensed.iter().any(|(_, ct, _, _)| ct == "image/jpeg"));
+        sensed
+            .iter()
+            .filter(|(_, ct, _, _)| ct == drive::content::NVFP4_VISUAL_IMPRESSION_MIME)
+            .map(|(_, _, b, _)| b.clone())
+            .collect()
+    };
+    assert_eq!(
+        impressions.iter().map(|b| b.len()).collect::<Vec<_>>(),
+        vec![16 * 1728, 8 * 1728]
+    );
+
+    shutdown.store(true, Ordering::Release);
+    runtime.finish()?;
+    let _ = server.join();
+
+    // Verify ZERO raw JPEG bytes AND ZERO compressed NVFP4 impression bytes entered the node pile.
+    let pile_bytes = std::fs::read(fixture.layout.selected_node()?.0.pile)?;
+    for bytes in [FIRST, LATEST]
+        .into_iter()
+        .chain(impressions.iter().map(|b| b.as_slice()))
+    {
+        assert!(!pile_bytes.windows(bytes.len()).any(|w| w == bytes));
+    }
     Ok(())
 }

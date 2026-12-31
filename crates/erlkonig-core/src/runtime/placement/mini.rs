@@ -932,6 +932,9 @@ mod tests {
         camera["camera_wake"] = serde_json::json!({});
         camera.as_object_mut().unwrap().remove("soma_url");
         assert!(parse_provision(&serde_json::to_vec(&camera).unwrap()).is_err());
+        let mut mini_vs = ok.clone();
+        mini_vs["live_video_stream"] = serde_json::json!({});
+        assert!(parse_provision(&serde_json::to_vec(&mini_vs).unwrap()).is_err());
 
     }
 
